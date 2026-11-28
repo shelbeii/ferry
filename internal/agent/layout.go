@@ -580,6 +580,10 @@ func (a *Agent) ensureDataFor(s *proto.AppSpec, text string) {
 	if exists(data) || !strings.Contains(text, filepath.ToSlash(data)) {
 		return
 	}
+	if proto.IsContainer(s.Type) && s.User == "" {
+		_ = os.Mkdir(data, 0o755)
+		return
+	}
 	if uid, gid, err := a.Sys.LookupUser(s.User); err == nil && os.Mkdir(data, 0o750) == nil {
 		a.Sys.Lchown(data, uid, gid)
 	}

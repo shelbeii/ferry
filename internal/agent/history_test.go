@@ -218,6 +218,52 @@ func TestReadHistoryCountsValidMatches(t *testing.T) {
 	}
 }
 
+func TestHistoryRotateAndCrossFileReadAndSinglePassFacets(t *testing.T) {
+	oldRot := historyRotateAt
+	historyRotateAt = 300
+	defer func() { historyRotateAt = oldRot }()
+
+	f := newFake(t)
+	a := &Agent{Sys: f, req: &proto.Request{Root: f.root, Actor: "alice"}}
+	os.MkdirAll(a.meta(), 0o755)
+	for i := 0; i < 8; i++ {
+		f.now = f.now.Add(time.Minute)
+		actor := "alice"
+		app := "api"
+		if i%2 == 1 {
+			actor = "bob"
+			app = "web"
+		}
+		a.addHistory(proto.HistoryEntry{
+			Action:  "deploy",
+			App:     app,
+			Release: fmt.Sprintf("r-%02d", i),
+			Result:  "OK",
+			Actor:   actor,
+		})
+	}
+	rot := rotatedHistory(a.meta())
+	if len(rot) == 0 {
+		t.Fatalf("超过阈值后应轮转生成 history-*.jsonl.gz")
+	}
+
+	// 跨当前文件与轮转 gz 文件无缝逆序读取，且单次扫描准确收集全部 facets 与 total
+	path := filepath.Join(a.meta(), historyFile)
+	page, err := readHistory(path, nil, proto.HistoryQuery{Limit: 3, Offset: 1, Facets: true}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page.Total != 8 {
+		t.Fatalf("跨轮转文件总数应为 8，实际 %d", page.Total)
+	}
+	if len(page.Items) != 3 || page.Items[0].Release != "r-06" || page.Items[2].Release != "r-04" {
+		t.Fatalf("跨轮转文件分页顺序不对：%+v", page.Items)
+	}
+	if !slices.Equal(page.Actors, []string{"alice", "bob"}) || !slices.Equal(page.Apps, []string{"api", "web"}) {
+		t.Fatalf("单遍 facets 不对：actors=%v apps=%v", page.Actors, page.Apps)
+	}
+}
+
 func TestContainsFold(t *testing.T) {
 	for _, c := range []struct {
 		s, sub string

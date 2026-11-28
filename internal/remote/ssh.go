@@ -81,8 +81,9 @@ type Client struct {
 	rttAt  atomic.Int64 // 量的时间（UnixNano）；0 = 还没量过
 	okAt   atomic.Int64 // 最近一次确认连接通的时间（UnixNano）：保活、量延迟、远程命令正常结束
 
-	probeMu sync.Mutex // 保护 probe
-	probe   *rttProbe  // 正在进行的测延迟（见 Latency）
+	probeMu   sync.Mutex   // 保护 probe
+	probe     *rttProbe    // 正在进行的测延迟（见 Latency）
+	probeSend func() error // 测试用钩子：替代真实 SSH keepalive 发送
 
 	opts    Options       // 建这条连接用的参数：会话数到了服务器的上限时，用它再建连接
 	extraMu sync.Mutex    // 保护 extra
@@ -391,11 +392,22 @@ func (c *Client) runProbe(p *rttProbe) {
 		c.probeMu.Unlock()
 		close(p.done)
 	}()
-	// 连着量两次取小的：服务器没有打开终端时（非交互连接）会把小包攒一下再发，
-	// 刚做完别的操作时第一次常常多出一个来回，第二次才是真正的往返时间
-	for range 2 {
+	// 30 秒内刚刚通信过的活跃连接（TCP 已热且近期已确认可达）只发 1 次保活探针，避免双倍 RTT 开销；
+	// 较久未通信或冷连接仍连测 2 次取最小值以消除首包攒包抖动。
+	probes := 2
+	if c.OKWithin(30 * time.Second) {
+		probes = 1
+	}
+	send := c.probeSend
+	if send == nil {
+		send = func() error {
+			_, _, err := c.ssh.SendRequest("keepalive@openssh.com", true, nil)
+			return err
+		}
+	}
+	for range probes {
 		start := time.Now()
-		if _, _, err := c.ssh.SendRequest("keepalive@openssh.com", true, nil); err != nil {
+		if err := send(); err != nil {
 			c.dead.Store(true)
 			p.d, p.err = 0, err
 			return
@@ -421,6 +433,9 @@ func (c *Client) Close() error {
 	}
 	c.sftpMu.Unlock()
 	c.closeExtra()
+	if c.ssh == nil {
+		return nil
+	}
 	return c.ssh.Close()
 }
 
@@ -992,8 +1007,6 @@ func uploadFile(ctx context.Context, s *sftp.Client, local, remotePath string, m
 	}
 	defer s.Remove(tmp)
 	defer dst.Close()
-	stop := context.AfterFunc(ctx, func() { dst.Close() })
-	defer stop()
 	if err := dst.Chmod(0o600); err != nil {
 		return err
 	}
@@ -1030,6 +1043,48 @@ func (c *Client) MkdirAll(dir string) error {
 		return err
 	}
 	return s.MkdirAll(dir)
+}
+
+// MakePrivateDir 在远端独占新建一个 0700 私有目录（已存在或是符号链接时报错，避免 /tmp 符号链接劫持）。
+func (c *Client) MakePrivateDir(dir string) error {
+	s, err := c.sftpClient()
+	if err != nil {
+		return err
+	}
+	if err := s.Mkdir(dir); err != nil {
+		return err
+	}
+	if err := s.Chmod(dir, 0o700); err != nil {
+		_ = s.RemoveDirectory(dir)
+		return err
+	}
+	return nil
+}
+
+// HasPrivateDir 检查远端路径是否为非符号链接且仅属主可访问（无组/他人权限）的目录。
+func (c *Client) HasPrivateDir(dir string) bool {
+	s, err := c.sftpClient()
+	if err != nil {
+		return false
+	}
+	fi, err := s.Lstat(dir)
+	if err != nil {
+		return false
+	}
+	return fi.IsDir() && fi.Mode()&os.ModeSymlink == 0 && fi.Mode().Perm()&0o077 == 0
+}
+
+// HasRemoteFile 检查远端普通文件是否存在且长度与预期一致（用于断点续传已改名后的校验）。
+func (c *Client) HasRemoteFile(p string, size int64) bool {
+	s, err := c.sftpClient()
+	if err != nil {
+		return false
+	}
+	fi, err := s.Lstat(p)
+	if err != nil {
+		return false
+	}
+	return fi.Mode().IsRegular() && fi.Size() == size
 }
 
 // Join 远程路径拼接。

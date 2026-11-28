@@ -111,3 +111,26 @@ func TestSwunitServiceDetectsImmediateCrash(t *testing.T) {
 		})
 	}
 }
+
+func TestSwunitContainerBlocksFerryManagedControl(t *testing.T) {
+	f := newFake(t)
+	inspectManaged := `docker inspect -f '{{.State.Status}}	{{if .Config.Labels}}{{index .Config.Labels "dev.ferry.managed"}}{{end}}' 'shop-api' 2>&1`
+	inspectThird := `docker inspect -f '{{.State.Status}}	{{if .Config.Labels}}{{index .Config.Labels "dev.ferry.managed"}}{{end}}' 'my-redis' 2>&1`
+	f.shellOut = map[string]string{
+		"command -v docker":                     "/usr/bin/docker\n",
+		inspectManaged:                          "running\ttrue\n",
+		inspectThird:                            "running\t\n",
+		"docker logs --tail 50 'shop-api' 2>&1": "hello from api\n",
+		"docker stop 'my-redis' 2>&1":           "my-redis\n",
+	}
+	// Ferry 托管容器禁止经 swunit 启停（防止与 systemd 状态漂移）
+	for _, act := range []string{"stop", "restart", "start"} {
+		if r := exec1(t, f, "swunit", &proto.Request{SwContainer: "shop-api", Action: act}); r.code != proto.CodeBadInput || !strings.Contains(r.result.Msg, "容器应用") {
+			t.Fatalf("Ferry 托管容器不应允许经 swunit %s：code=%d msg=%s", act, r.code, r.result.Msg)
+		}
+	}
+	// 第三方容器照常允许停止
+	if r := exec1(t, f, "swunit", &proto.Request{SwContainer: "my-redis", Action: "stop"}); r.code != 0 {
+		t.Fatalf("第三方容器应允许停止：code=%d msg=%s", r.code, r.result.Msg)
+	}
+}

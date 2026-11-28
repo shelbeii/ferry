@@ -41,6 +41,21 @@ func (a *Agent) checkServiceRequirements(spec *proto.AppSpec, report *proto.Pref
 				env[key] = value != ""
 			}
 		}
+		if spec.Docker != nil {
+			for _, file := range spec.Docker.EnvFiles {
+				file, ok := plainPath(strings.TrimPrefix(file, "-"))
+				if !ok || isAppSecretsFile(file) {
+					continue
+				}
+				values, err := readEnvFile(file)
+				if err != nil {
+					continue
+				}
+				for key, value := range values {
+					env[key] = value != ""
+				}
+			}
+		}
 		for _, key := range required.AvailableSecretEnv {
 			env[key] = true
 		}

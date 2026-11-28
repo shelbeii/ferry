@@ -24,3 +24,28 @@ func TestJournalArgsLastLines(t *testing.T) {
 		t.Errorf("不够 2 行：%q", got)
 	}
 }
+
+func TestParsePropsNextElapse(t *testing.T) {
+	raw := strings.Join([]string{
+		"Id=ferry-backup-db.timer",
+		"LoadState=loaded",
+		"ActiveState=active",
+		"SubState=waiting",
+		"UnitFileState=enabled",
+		"NextElapseUSecRealtime=Sun 2026-11-29 03:00:00 CST",
+		"",
+		"Id=ferry-backup-files.timer",
+		"LoadState=loaded",
+		"ActiveState=inactive",
+		"SubState=dead",
+		"UnitFileState=disabled",
+		"NextElapseUSecRealtime=n/a",
+	}, "\n")
+	m := parsePropsBlocks(raw)
+	if p := m["ferry-backup-db.timer"]; p.Enabled != "enabled" || p.NextElapse != "Sun 2026-11-29 03:00:00 CST" {
+		t.Fatalf("解析 db timer 失败：%+v", p)
+	}
+	if p := m["ferry-backup-files.timer"]; p.Enabled != "disabled" || p.NextElapse != "n/a" {
+		t.Fatalf("解析 files timer 失败：%+v", p)
+	}
+}

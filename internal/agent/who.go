@@ -40,7 +40,10 @@ func (a *Agent) who() int {
 
 const whoAuthLogCmd = `A=""
 if command -v journalctl >/dev/null 2>&1; then
-  A=$(journalctl -t sshd -t sshd-session --no-pager -o short -n 2000 2>/dev/null | grep 'Accepted ' | tail -n 200)
+  A=$(journalctl -t sshd -t sshd-session --no-pager -o short -g 'Accepted ' -n 200 2>/dev/null)
+  if [ -z "$A" ]; then
+    A=$(journalctl -t sshd -t sshd-session --no-pager -o short -n 2000 2>/dev/null | grep 'Accepted ' | tail -n 200)
+  fi
 fi
 if [ -z "$A" ]; then
   A=$(tail -n 1000 /var/log/auth.log /var/log/secure 2>/dev/null | grep 'Accepted ' | tail -n 200)
@@ -70,7 +73,7 @@ func (p *whoProbe) collect() []string {
 			if p.run == nil {
 				return
 			}
-			if out, err := p.run("ss -atnp 2>/dev/null", 10*time.Second); err == nil {
+			if out, err := p.run("ss -Htnp state established 2>/dev/null || ss -atnp 2>/dev/null", 10*time.Second); err == nil {
 				for _, line := range splitLines(out) {
 					if strings.Contains(line, "sshd") {
 						ssLines = append(ssLines, line)

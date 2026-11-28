@@ -408,3 +408,69 @@ func TestEachParallel(t *testing.T) {
 		}
 	})
 }
+
+func TestVerCacheSaveConcurrentAtomic(t *testing.T) {
+	saved := fileID
+	fileID = func(p string) string { return "id-" + p }
+	defer func() { fileID = saved }()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "cache", "versions.json")
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 10; i++ {
+				c := loadVerCache(path)
+				c.put(fmt.Sprintf("/usr/bin/app-%d-%d", id, i), "ino-1", "1.0.0", "out")
+				c.save()
+			}
+		}(g)
+	}
+	wg.Wait()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("读取版本缓存失败：%v", err)
+	}
+	var m map[string]verCached
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatalf("并发保存后的版本缓存 JSON 损坏：%v\n%s", err, raw)
+	}
+	entries, _ := os.ReadDir(filepath.Dir(path))
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".tmp") {
+			t.Fatalf("不应残留临时文件：%s", e.Name())
+		}
+	}
+}
+
+func TestStoppedFerryInstancesUseUnitPropsMany(t *testing.T) {
+	f := newFastScan(t)
+	f.fp.add(t, 1, 0, "/usr/lib/systemd/systemd", "0::/init.scope\n", "net:[1]")
+	sc := f.scanner(nil)
+	sc.instances = []proto.SoftwareInstance{
+		{Name: "redis-a", Kind: "redis", Title: "Redis A", Unit: "ferry-redis-a.service", Version: "7.2"},
+		{Name: "redis-b", Kind: "redis", Title: "Redis B", Unit: "ferry-redis-b.service", Version: "7.4"},
+	}
+	singleCalls := 0
+	batchCalls := 0
+	sc.unitProps = func(unit string) UnitProps {
+		singleCalls++
+		return UnitProps{Load: "loaded", Active: "inactive"}
+	}
+	sc.unitPropsMany = func(units []string) map[string]UnitProps {
+		batchCalls++
+		out := map[string]UnitProps{}
+		for _, u := range units {
+			out[u] = UnitProps{Load: "loaded", Active: "inactive"}
+		}
+		return out
+	}
+	rep := sc.scan()
+	if batchCalls != 1 || singleCalls != 0 {
+		t.Fatalf("停止中的 Ferry 实例应合并为一次 unitPropsMany：batch=%d single=%d", batchCalls, singleCalls)
+	}
+	if len(rep.Items) != 2 {
+		t.Fatalf("应返回 2 个停止中的 Ferry 实例：%+v", rep.Items)
+	}
+}

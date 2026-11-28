@@ -153,3 +153,27 @@ func TestWhoProbeCollectAuthAndKeys(t *testing.T) {
 		}
 	}
 }
+
+func TestWhoProbeCommandOptimization(t *testing.T) {
+	proc := t.TempDir()
+	os.WriteFile(filepath.Join(proc, "stat"), []byte("btime 1000\n"), 0o644)
+	var cmds []string
+	p := &whoProbe{
+		proc: proc,
+		pts:  t.TempDir(),
+		self: 1,
+		now:  func() time.Time { return time.Unix(2000, 0) },
+		run: func(cmd string, _ time.Duration) (string, error) {
+			cmds = append(cmds, cmd)
+			return "", nil
+		},
+	}
+	p.collect()
+	joined := strings.Join(cmds, "\n")
+	if !strings.Contains(joined, "ss -Htnp state established") || !strings.Contains(joined, "ss -atnp") {
+		t.Errorf("ss 应优先使用 state established 过滤并保留降级：%s", joined)
+	}
+	if !strings.Contains(joined, "-g 'Accepted '") || !strings.Contains(joined, "grep 'Accepted '") {
+		t.Errorf("auth 日志应优先使用 journalctl -g 过滤并保留管道降级：%s", joined)
+	}
+}

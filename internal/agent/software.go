@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/captain/ferry/internal/proto"
@@ -354,14 +355,11 @@ func (sc *swScan) scan() *proto.SoftwareReport {
 		}
 	}
 	var ssPids map[int][]string
-	if ownListen {
-		ssPids = sc.ssListeners()
-	}
 	// 读监听端口（扫 fd 或跑 ss）的总耗时；同一个进程这次只算一次（容器里的进程会被
 	// 「整理进程」和「整理容器」各查一遍）。
 	baseListen := sc.listening
 	listenMemo := map[int][]string{}
-	var listenNs int64
+	var listenNs atomic.Int64
 	sc.listening = func(pid int) []string {
 		if ownListen {
 			if out, ok := listenMemo[pid]; ok {
@@ -379,13 +377,13 @@ func (sc *swScan) scan() *proto.SoftwareReport {
 		} else {
 			out = baseListen(pid)
 		}
-		listenNs += time.Since(t).Nanoseconds()
+		listenNs.Add(time.Since(t).Nanoseconds())
 		if ownListen {
 			listenMemo[pid] = out
 		}
 		return out
 	}
-	defer func() { rep.Took["读监听端口"] = listenNs / int64(time.Millisecond) }()
+	defer func() { rep.Took["读监听端口"] = listenNs.Load() / int64(time.Millisecond) }()
 	instVer := map[string]string{} // Ferry 装的软件：单元 → 安装时记下的版本（不用再运行程序取）
 	for _, in := range sc.instances {
 		if in.Version != "" && in.Unit != "" {
@@ -424,7 +422,7 @@ func (sc *swScan) scan() *proto.SoftwareReport {
 	}
 	took("读进程")
 
-	// 2. 要运行命令的几件事互不相干，同时做：取各程序的版本、读容器列表、读系统服务列表
+	// 2. 要运行命令的几件事互不相干，同时做：读宿主机监听端口(ss)、取各程序的版本、读容器列表、读系统服务列表
 	var dk dockerList
 	var unitFiles string
 	var unitErr error
@@ -433,6 +431,13 @@ func (sc *swScan) scan() *proto.SoftwareReport {
 		func() {
 			unitFiles, unitErr = sc.listUnits()
 		},
+	}
+	if ownListen {
+		tasks = append(tasks, func() {
+			t := time.Now()
+			ssPids = sc.ssListeners()
+			listenNs.Add(time.Since(t).Nanoseconds())
+		})
 	}
 	for _, p := range found {
 		if r := swRules[p.rule]; p.container == "" && len(r.java) == 0 && instVer[p.unit] == "" {
@@ -453,14 +458,32 @@ func (sc *swScan) scan() *proto.SoftwareReport {
 	took("整理进程")
 
 	// 3. Docker 容器
-	rep.Docker = sc.docker(rep, byContainer, dk)
+	var managedPorts []string
+	rep.Docker, managedPorts = sc.docker(rep, byContainer, dk)
 	took("整理容器")
 
 	// 4. 装了但没在运行（或进程没认出来）的系统服务
 	sc.units(rep, unitFiles, unitErr, instVer)
 	took("整理系统服务")
 
-	// 5. Ferry 装的软件：标上实例名（可以启停、卸载）；没在运行的也列出来
+	// 5. Ferry 装的软件：标上实例名（可以启停、卸载）；没在运行的批量读一次单元属性
+	var missingUnits []string
+	for _, in := range sc.instances {
+		foundUnit := false
+		for j := range rep.Items {
+			if rep.Items[j].Unit == in.Unit {
+				foundUnit = true
+				break
+			}
+		}
+		if !foundUnit && in.Unit != "" {
+			missingUnits = append(missingUnits, in.Unit)
+		}
+	}
+	var missingProps map[string]UnitProps
+	if len(missingUnits) > 0 && sc.unitPropsMany != nil {
+		missingProps = sc.unitPropsMany(missingUnits)
+	}
 	for _, in := range sc.instances {
 		i := -1
 		for j := range rep.Items {
@@ -470,7 +493,10 @@ func (sc *swScan) scan() *proto.SoftwareReport {
 			}
 		}
 		if i < 0 {
-			p := sc.unitProps(in.Unit)
+			p, ok := missingProps[in.Unit]
+			if !ok {
+				p = sc.unitProps(in.Unit)
+			}
 			it := proto.Software{State: "stopped", Via: "systemd", Unit: in.Unit, PID: p.PID}
 			if p.Active == "active" || p.Active == "activating" || p.Active == "reloading" {
 				it.State = "running"
@@ -496,8 +522,11 @@ func (sc *swScan) scan() *proto.SoftwareReport {
 	}
 	took("整理Ferry实例")
 
-	// Docker 那一行不列容器的端口：那是 docker-proxy 替容器监听的，容器那一行已经有了
+	// Docker 那一行不列容器的端口：那是 docker-proxy 替容器监听的，容器那一行已经有了（含 Ferry 托管的容器应用）
 	published := map[string]bool{}
+	for _, l := range managedPorts {
+		published[l] = true
+	}
 	for _, it := range rep.Items {
 		if it.Via == "docker" {
 			for _, l := range it.Listen {
@@ -974,16 +1003,16 @@ func (sc *swScan) dockerFetch() dockerList {
 	return dockerList{status: "ok", containers: containers, locations: sc.dockerLocations(containers)}
 }
 
-// docker 给进程认出的软件补上容器信息，再补上其他容器。返回 SoftwareReport.Docker。
-func (sc *swScan) docker(rep *proto.SoftwareReport, byContainer map[string][]int, dk dockerList) string {
+// docker 给进程认出的软件补上容器信息，再补上其他容器。返回 SoftwareReport.Docker 与 Ferry 托管容器的映射端口。
+func (sc *swScan) docker(rep *proto.SoftwareReport, byContainer map[string][]int, dk dockerList) (string, []string) {
 	if dk.noCmd {
 		if len(byContainer) > 0 {
 			rep.Notes = append(rep.Notes, "有软件在容器里运行，但服务器上没有 docker 命令，读不到容器名与端口映射")
 		}
-		return ""
+		return "", nil
 	}
 	if dk.status != "ok" {
-		return dk.status
+		return dk.status, nil
 	}
 	containers, locations := dk.containers, dk.locations
 	// 容器的顶层进程：没认出软件的运行中容器也要 PID、端口、启动时间
@@ -999,7 +1028,17 @@ func (sc *swScan) docker(rep *proto.SoftwareReport, byContainer map[string][]int
 			top[p.container] = pid
 		}
 	}
+	dropIdx := map[int]bool{}
+	var managedPorts []string
 	for _, c := range containers {
+		// Ferry 托管的容器应用（dev.ferry.managed=true）归属「应用」页管理，不混入第三方「软件」列表。
+		if parseLabels(c.Labels)[proto.DockerLabelManaged] == "true" {
+			managedPorts = append(managedPorts, dockerPorts(c.Ports)...)
+			for _, i := range byContainer[c.ID] {
+				dropIdx[i] = true
+			}
+			continue
+		}
 		name := strings.TrimPrefix(strings.Split(c.Names, ",")[0], "/")
 		repo, tag := splitImage(c.Image)
 		manager := containerManager(name, c.Labels)
@@ -1055,7 +1094,16 @@ func (sc *swScan) docker(rep *proto.SoftwareReport, byContainer map[string][]int
 		fill(&it)
 		rep.Items = append(rep.Items, it)
 	}
-	return "ok"
+	if len(dropIdx) > 0 {
+		kept := make([]proto.Software, 0, len(rep.Items)-len(dropIdx))
+		for i, it := range rep.Items {
+			if !dropIdx[i] {
+				kept = append(kept, it)
+			}
+		}
+		rep.Items = kept
+	}
+	return "ok", managedPorts
 }
 
 // dockerLocations 只返回主机上可用的 Compose 目录与持久化挂载；不把容器内部路径当成主机路径。
@@ -1075,8 +1123,12 @@ func (sc *swScan) dockerLocations(containers []dockerPS) map[string][]proto.Soft
 	}
 	var ids []string
 	for _, c := range containers {
+		labels := parseLabels(c.Labels)
+		if labels[proto.DockerLabelManaged] == "true" {
+			continue
+		}
 		ids = append(ids, shellQuote(c.ID))
-		add(c.ID, "Compose 目录", parseLabels(c.Labels)["com.docker.compose.project.working_dir"])
+		add(c.ID, "Compose 目录", labels["com.docker.compose.project.working_dir"])
 	}
 	if len(ids) == 0 {
 		return locations

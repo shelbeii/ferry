@@ -33,6 +33,9 @@ func (a *Agent) appRuntimes() int {
 	case proto.TypeBinary:
 		r.CanSwitch = false
 		r.Reason = "原生程序直接运行自身，没有独立的 JDK 或解释器可切换。请通过版本 / 回滚切换已有程序版本。"
+	case proto.TypeDocker, proto.TypeCompose:
+		r.CanSwitch = false
+		r.Reason = "容器应用的运行环境封装在镜像内，没有独立的宿主机解释器可切换。请更新镜像配置后重新部署，或通过版本历史回滚。"
 	case proto.TypePython:
 		if !strings.Contains(first, "/.venv/bin/") && !strings.HasPrefix(path.Base(first), "python") {
 			r.CanSwitch = false
@@ -52,7 +55,7 @@ func (a *Agent) appRuntimes() int {
 	}
 	if s.Type == proto.TypeStatic {
 		a.nginxRuntimeChoices(s, &r)
-	} else if s.Type != proto.TypeBinary {
+	} else if s.Type != proto.TypeBinary && !proto.IsContainer(s.Type) {
 		p := runtimeProcess(s.Type, a.Sys.Processes(a.Sys.UnitProps(s.Unit).PID), s.FileName)
 		r.Current = p.Exe
 		if r.Current == "" {

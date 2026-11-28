@@ -38,6 +38,16 @@ type FileEntry struct {
 	GID   *uint32   `json:"gid,omitempty"`
 }
 
+// WithCommands 返回共享同一底层 SFTP 会话、但绑定到新命令执行通道的 FileClient 副本。
+// 常驻提权 SFTP 复用时使用，避免多个请求互相覆写或串用各自的 session/context。
+func (c *FileClient) WithCommands(run FileCommand) *FileClient {
+	return &FileClient{sftpClient: c.sftpClient, run: run}
+}
+
+// linkTargetsBatchMin 目录下符号链接达到此数量时启用单条 find -L 批量探测；
+// 少量链接直接并发 SFTP Stat（1 RTT），避免额外开 SSH exec channel 和派生 find 进程。
+var linkTargetsBatchMin = 6
+
 // Home 登录用户的主目录（SFTP 会话的起始目录）。
 func (c *FileClient) Home() (string, error) {
 	s, err := c.sftpClient()
@@ -45,6 +55,15 @@ func (c *FileClient) Home() (string, error) {
 		return "", err
 	}
 	return s.Getwd()
+}
+
+// ResolveTarget 解析远程路径（跟随符号链接）并返回最终规范路径。
+func (c *FileClient) ResolveTarget(p string) (string, error) {
+	s, err := c.sftpClient()
+	if err != nil {
+		return "", err
+	}
+	return resolveFileTarget(s, p)
 }
 
 // FileLocation 目录直接打开；文件（含符号链接）在它所在的目录中定位。
@@ -90,9 +109,12 @@ func (c *FileClient) ListDir(dir string) (string, []FileEntry, error) {
 		}
 		out = append(out, e)
 	}
-	// 链接指向的是目录还是文件：一条命令问清（/usr/lib64 这样的目录有几百个链接，一个个问要几十秒）；
-	// 命令用不了、没问到名字的，再逐个问。
-	rest := c.linkTargets(dir, out, links)
+	// 链接指向的是目录还是文件：数量较多（>= linkTargetsBatchMin，如 /usr/lib64）时一条 find -L 问清，
+	// 少量链接直接走并发 SFTP Stat，省去开 SSH exec 通道与派生子进程。
+	rest := links
+	if len(links) >= linkTargetsBatchMin {
+		rest = c.linkTargets(dir, out, links)
+	}
 	eachLimit(len(rest), 32, func(i int) {
 		e := &out[rest[i]]
 		if st, err := s.Stat(path.Join(dir, e.Name)); err == nil {

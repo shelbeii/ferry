@@ -65,8 +65,8 @@ func (a *Agent) applySlot(s *proto.AppSpec) {
 
 func validateZD(s *proto.AppSpec) error {
 	zd := s.ZD
-	if s.Type != proto.TypeJava && s.Type != proto.TypeBinary && !proto.DirService(s.Type) {
-		return fmt.Errorf("%s：不停机发布只用于 java、binary", s.Name)
+	if s.Type != proto.TypeJava && s.Type != proto.TypeBinary && !proto.DirService(s.Type) && s.Type != proto.TypeDocker {
+		return fmt.Errorf("%s：不停机发布不支持类型 %s", s.Name, s.Type)
 	}
 	for i, sl := range zd.Slots {
 		if sl.Name != []string{"a", "b"}[i] || sl.Port <= 0 || sl.Port > 65535 {

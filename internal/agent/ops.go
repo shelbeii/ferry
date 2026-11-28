@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -61,6 +62,10 @@ func (a *Agent) rollback() int {
 		}
 		if _, err := os.Stat(a.releaseDir(s.Name, to)); err != nil {
 			return a.result(proto.CodeBadInput, "没有版本 "+to, nil)
+		}
+		if err := a.checkRollbackDockerImage(s, to); err != nil {
+			a.fail(proto.EvAbort, s.Name, "%v", err)
+			return a.result(proto.CodeFailed, err.Error(), nil)
 		}
 	}
 	a.info(proto.EvRollback, s.Name, "%s → %s", orNone(cur), to)
@@ -606,6 +611,20 @@ func (a *Agent) status() int {
 	if riskyHint.Load() {
 		fw.start()
 	}
+	// 若有多个运行中的 Docker 应用，先合并一次批量 docker inspect，减少重复子进程启动
+	var dockerNames []string
+	for i := range a.req.Apps {
+		s := &a.req.Apps[i]
+		if s.Type == proto.TypeDocker && a.unitProps(s.Unit).Active == "active" {
+			if ctr := dockerContainerName(s); ctr != "" {
+				dockerNames = append(dockerNames, ctr)
+			}
+		}
+	}
+	if len(dockerNames) > 1 {
+		a.dockerInfos = a.inspectDockerContainers(dockerNames)
+		defer func() { a.dockerInfos = nil }()
+	}
 	// 各应用互不相干（systemctl、健康检查、读文件）：同时查，应用多时不用一个个等
 	out := make([]proto.AppStatus, len(a.req.Apps))
 	eachParallel(len(a.req.Apps), 6, func(i int) {
@@ -615,9 +634,13 @@ func (a *Agent) status() int {
 			fw.start()
 		}
 	})
-	riskyHint.Store(fw.mark(out))
+	riskyHint.Store(fw.mark(a.reqCtx(), out))
 	return a.result(proto.CodeOK, "", out)
 }
+
+// statusFWWait 应用状态里等待防火墙扫描的软上限（测试可调）：正常 < 1s 直接标出防火墙状态；
+// 防火墙异常阻塞（如 D-Bus 卡死）时先返回应用列表，不拖死整页加载。
+var statusFWWait = 3 * time.Second
 
 // riskyHint 上次读应用状态时有没有监听所有地址的不宜对外端口。
 var riskyHint atomic.Bool
@@ -659,7 +682,8 @@ func (f *statusFW) start() {
 }
 
 // mark 给不宜对外、监听所有地址的附加端口标上防火墙的状态；返回有没有这种端口。
-func (f *statusFW) mark(out []proto.AppStatus) bool {
+// 等待期间响应请求取消，并受 statusFWWait 软上限保护，防止防火墙命令卡死拖垮整页状态读取。
+func (f *statusFW) mark(ctx context.Context, out []proto.AppStatus) bool {
 	has := false
 	for i := range out {
 		if exposedRisky(&out[i]) {
@@ -669,7 +693,27 @@ func (f *statusFW) mark(out []proto.AppStatus) bool {
 	if !has || !f.started.Load() { // 上次有、这次没有：不等（后台读完自己结束）
 		return has
 	}
-	<-f.done
+	var cancelCh <-chan struct{}
+	if ctx != nil {
+		cancelCh = ctx.Done()
+	}
+	if statusFWWait > 0 {
+		t := time.NewTimer(statusFWWait)
+		defer t.Stop()
+		select {
+		case <-f.done:
+		case <-cancelCh:
+			return has
+		case <-t.C:
+			return has
+		}
+	} else {
+		select {
+		case <-f.done:
+		case <-cancelCh:
+			return has
+		}
+	}
 	if f.st == nil {
 		return has
 	}
@@ -730,8 +774,60 @@ func (a *Agent) appStatus(s *proto.AppSpec, nginx func() (string, error)) proto.
 				st.Port = strconv.Itoa(port)
 			}
 		}
-		if p.PID > 0 {
+		if p.PID > 0 && !proto.IsContainer(s.Type) {
 			st.Listen, st.Extra = a.classifyPorts(s, st.Port, a.Sys.Listening(p.PID), p.PID)
+		}
+		if s.Type == proto.TypeDocker {
+			st.Container = dockerContainerName(s)
+			if st.Current != nil && st.Current.Docker != nil {
+				st.Image = st.Current.Docker.SourceImage
+				if st.Image == "" {
+					st.Image = shortDigest(st.Current.Docker.ImageID)
+				}
+			}
+			if st.Port == "" {
+				if ps := dockerSpecPorts(s); len(ps) == 1 {
+					st.Port = strconv.Itoa(ps[0])
+				}
+			}
+			if p.Active == "active" && st.Container != "" {
+				info := a.dockerInfos[st.Container]
+				var err error
+				if info == nil {
+					info, err = a.inspectDockerContainer(st.Container)
+				}
+				if err == nil && info != nil {
+					if listen := info.listenAddrs(); len(listen) > 0 {
+						st.Listen = listen
+					}
+					if info.State.Health != nil && info.State.Health.Status == "unhealthy" {
+						unhealthy := false
+						st.Healthy = &unhealthy
+						if st.Problem == "" {
+							st.Problem = "容器健康检查未通过（unhealthy）"
+						}
+					}
+				}
+			}
+		}
+		if s.Type == proto.TypeCompose && s.Compose != nil {
+			st.Container = s.Compose.Project
+			if p.Active == "active" {
+				svcs, ok, prob := a.checkComposeHealth(s.Compose.Project, s.Compose.OneShotServices)
+				st.ComposeServices = svcs
+				if listen := composeListenAddrs(svcs); len(listen) > 0 {
+					st.Listen = listen
+				}
+				if !ok {
+					unhealthy := false
+					st.Healthy = &unhealthy
+					if st.Problem == "" {
+						st.Problem = prob
+					}
+				}
+			} else if svcs, err := a.composePS(s.Compose.Project); err == nil && len(svcs) > 0 {
+				st.ComposeServices = svcs
+			}
 		}
 		if p.Load == "not-found" {
 			st.Problem = "单元不存在"
@@ -794,7 +890,7 @@ func (a *Agent) releases() int {
 		}
 		for _, id := range a.listReleases(s.Name) {
 			ar.Releases = append(ar.Releases, proto.ReleaseInfo{ReleaseMeta: *a.readMeta(s.Name, id), Current: id == cur,
-				Failed: a.isFailed(s.Name, id), LogRuns: len(a.archivedRuns(s.Name, id))})
+				Failed: a.isFailed(s.Name, id), LogRuns: a.countArchivedRuns(s.Name, id)})
 		}
 		out = append(out, ar)
 	}
@@ -837,25 +933,27 @@ func (a *Agent) preflight() int {
 			if a.req.FixPerms != FixApply {
 				a.checkServiceRequirements(s, &p)
 			}
-			if _, ok := p.Users[s.User]; !ok {
-				_, _, err := a.Sys.LookupUser(s.User)
-				switch {
-				case err == nil:
-				case a.req.FixPerms == FixPlan: // 自动修正时一并处理：plan 只列出，apply 时创建
-					p.Fixable = append(p.Fixable, "创建运行用户 "+s.User)
-				case a.req.FixPerms == FixApply:
-					if err = a.createRunUser(s.User); err == nil {
-						p.Fixed = append(p.Fixed, "创建运行用户 "+s.User)
-					} else {
-						p.Problems = append(p.Problems, err.Error())
+			if !proto.IsContainer(s.Type) || s.User != "" {
+				if _, ok := p.Users[s.User]; !ok {
+					_, _, err := a.Sys.LookupUser(s.User)
+					switch {
+					case err == nil:
+					case a.req.FixPerms == FixPlan: // 自动修正时一并处理：plan 只列出，apply 时创建
+						p.Fixable = append(p.Fixable, "创建运行用户 "+s.User)
+					case a.req.FixPerms == FixApply:
+						if err = a.createRunUser(s.User); err == nil {
+							p.Fixed = append(p.Fixed, "创建运行用户 "+s.User)
+						} else {
+							p.Problems = append(p.Problems, err.Error())
+						}
+					default:
+						p.Problems = append(p.Problems, fmt.Sprintf("运行用户 %s 不存在（可执行：useradd -r -m -s /sbin/nologin %s）", s.User, s.User))
 					}
-				default:
-					p.Problems = append(p.Problems, fmt.Sprintf("运行用户 %s 不存在（可执行：useradd -r -m -s /sbin/nologin %s）", s.User, s.User))
+					p.Users[s.User] = err == nil
 				}
-				p.Users[s.User] = err == nil
-			}
-			if p.Users[s.User] && p.UID == 0 {
-				a.checkServiceAccess(s, &p, access)
+				if !proto.IsContainer(s.Type) && p.Users[s.User] && p.UID == 0 {
+					a.checkServiceAccess(s, &p, access)
+				}
 			}
 			if b, err := os.ReadFile(a.unitPath(s.Unit)); err == nil {
 				if strings.HasPrefix(string(b), ManagedMarker) {
@@ -912,6 +1010,7 @@ func (a *Agent) preflight() int {
 
 	a.checkJavas(&p)
 	a.checkDirRuntimes(&p)
+	a.checkDockerPreflight(&p)
 	p.Runtimes = a.installedRuntimes()
 	var pinLinks []string
 	for _, s := range a.req.Apps {

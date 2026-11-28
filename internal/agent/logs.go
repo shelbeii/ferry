@@ -116,8 +116,14 @@ func (a *Agent) beginRun(s *proto.AppSpec, id string) {
 	if top == "" {
 		return
 	}
-	uid, gid, err := a.Sys.LookupUser(s.User)
-	if err != nil {
+	uid, gid := 0, 0
+	if s.User != "" {
+		var err error
+		uid, gid, err = a.Sys.LookupUser(s.User)
+		if err != nil {
+			return
+		}
+	} else if !proto.IsContainer(s.Type) {
 		return
 	}
 	vdir := a.releaseDir(s.Name, id)
@@ -221,8 +227,12 @@ func (a *Agent) rotateLogs(s *proto.AppSpec, from string) {
 		return
 	}
 	gid := -1
-	if _, g, err := a.Sys.LookupUser(s.User); err == nil {
-		gid = g
+	if s.User != "" {
+		if _, g, err := a.Sys.LookupUser(s.User); err == nil {
+			gid = g
+		}
+	} else if proto.IsContainer(s.Type) {
+		gid = 0
 	}
 	now := a.Sys.Now()
 	id := now.Format("20060102-150405")
@@ -293,7 +303,11 @@ func (a *Agent) rotateLogs(s *proto.AppSpec, from string) {
 	a.writeRunMeta(s.Name, from, meta)
 	if movedData {
 		// data 下的日志目录从空的开始
-		if uid, g, err := a.Sys.LookupUser(s.User); err == nil {
+		if proto.IsContainer(s.Type) {
+			if _, err := a.ensureDockerData(s); err != nil {
+				a.warn(proto.EvLogs, s.Name, "重建日志目录失败：%v", err)
+			}
+		} else if uid, g, err := a.Sys.LookupUser(s.User); err == nil {
 			if err := a.ensureShared(s, uid, g); err != nil {
 				a.warn(proto.EvLogs, s.Name, "重建日志目录失败：%v", err)
 			}
@@ -530,13 +544,47 @@ func (a *Agent) archivedRuns(app, rel string) []proto.LogRun {
 	return out
 }
 
+// countArchivedRuns 轻量统计某个版本归档的运行日志次数（不递归 WalkDir 列出文件），供 releases 列表使用。
+func (a *Agent) countArchivedRuns(app, rel string) int {
+	n := 0
+	relDir := a.releaseDir(app, rel)
+	metaDir := a.verMetaDir(app, rel)
+	for _, r := range a.runMetas(app, rel) {
+		d := a.runDirAbs(app, rel, r.Dir)
+		if d != relDir && !within(relDir, d) && d != metaDir && !within(metaDir, d) {
+			continue
+		}
+		n++
+	}
+	dir := a.logsDir(app, rel)
+	ents, _ := os.ReadDir(dir)
+	for _, e := range ents {
+		name := e.Name()
+		if id, ok := strings.CutSuffix(name, ".json"); ok && reRunID.MatchString(id) {
+			n++
+		} else if id, ok := strings.CutPrefix(name, ".pending-"); ok && e.IsDir() && reRunID.MatchString(id) {
+			n++
+		}
+	}
+	return n
+}
+
 // ---------------------------------------------------------------- agent 命令
 
 func (a *Agent) logruns() int {
 	if len(a.req.Apps) != 1 {
 		return a.result(proto.CodeBadInput, "一次只能查看一个应用的日志", nil)
 	}
-	return a.result(proto.CodeOK, "", a.logRuns(&a.req.Apps[0]))
+	s := &a.req.Apps[0]
+	// 日志检索（journald / Compose 子服务）只需要单次运行的时间范围，直接定向 pickRun 避免全量扫描所有历史归档目录。
+	if a.req.LogJournal {
+		run, err := a.pickRun(s, a.req.LogRelease, a.req.LogRun)
+		if err != nil {
+			return a.result(proto.CodeOK, "", []proto.LogRun{})
+		}
+		return a.result(proto.CodeOK, "", []proto.LogRun{run})
+	}
+	return a.result(proto.CodeOK, "", a.logRuns(s))
 }
 
 // tailLines 读到结尾，保留最后 n 行（单行过长时截断）。

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,11 +22,11 @@ func init() { procDir = filepath.Join(os.TempDir(), "ferry-test-no-proc") }
 type probeSys struct {
 	*fakeSys
 	down   bool // 健康检查不通
-	probes int
+	probes atomic.Int32
 }
 
 func (p *probeSys) Probe(proto.Health) error {
-	p.probes++
+	p.probes.Add(1)
 	if p.down {
 		return errors.New("http://127.0.0.1:8080/health：connection refused")
 	}
@@ -37,8 +38,7 @@ func TestMonitorHealthCheck(t *testing.T) {
 	sys := &probeSys{fakeSys: f}
 	unit := "shop-api.service"
 	os.WriteFile(filepath.Join(f.unitDir, unit), []byte(ManagedMarker+" — 由 ferry 生成\n# project=shop app=api target=prod\n[Service]\n"), 0o644)
-	f.shellOut = map[string]string{"systemctl is-enabled 'shop-api.service' 2>/dev/null": "enabled\n"}
-	f.units[unit] = &fakeUnit{active: "active", sub: "running", pid: 10}
+	f.units[unit] = &fakeUnit{active: "active", sub: "running", pid: 10, enabled: true}
 	a := &Agent{Sys: sys, Out: io.Discard, req: &proto.Request{Root: f.root, FerryDir: t.TempDir()}}
 	h := proto.Health{HTTP: "http://127.0.0.1:8080/health"}
 	a.req.Monitor = &proto.MonitorSpec{Action: "on", Project: "shop", Target: "prod",
@@ -53,15 +53,16 @@ func TestMonitorHealthCheck(t *testing.T) {
 		return nil
 	}
 	a.monitorRun(send)
-	if len(sent) != 0 || sys.probes != 1 {
-		t.Fatalf("通的时候探一次、不发：%d %+v", sys.probes, sent)
+	if len(sent) != 0 || sys.probes.Load() != 1 {
+		t.Fatalf("通的时候探一次、不发：%d %+v", sys.probes.Load(), sent)
 	}
 
 	// 进程在、接口不通：探 3 次都不通才告警
-	sys.down, sys.probes = true, 0
+	sys.down = true
+	sys.probes.Store(0)
 	a.monitorRun(send)
-	if sys.probes != 3 || len(sent) != 1 || !strings.Contains(sent[0].Lines[0], "应用 api 在运行，但健康检查不通过") {
-		t.Fatalf("%d %+v", sys.probes, sent)
+	if sys.probes.Load() != 3 || len(sent) != 1 || !strings.Contains(sent[0].Lines[0], "应用 api 在运行，但健康检查不通过") {
+		t.Fatalf("%d %+v", sys.probes.Load(), sent)
 	}
 	sys.down = false
 	a.monitorRun(send)

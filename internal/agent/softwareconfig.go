@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -104,7 +105,40 @@ func (a *Agent) configSoftware(q *proto.SoftwareConfigRequest) (proto.Software, 
 	if q.Unit == "" && q.Container == "" && q.PID <= 0 {
 		return proto.Software{}, nil, errors.New("没有选择软件实例")
 	}
-	sc := &swScan{proc: "/proc", unitDir: a.Sys.UnitDir(), run: a.Sys.Shell, unitProps: a.Sys.UnitProps, readlink: os.Readlink, listening: func(int) []string { return nil }, instances: a.instances()}
+	// 1. 优先按单位 / 容器 / 进程号定向单目标查询，避免为打开一个配置而执行全机 swScan（docker ps + 全量 /proc + list-unit-files）。
+	instances := a.instances()
+	if q.Unit != "" {
+		for _, in := range instances {
+			if in.Unit == q.Unit {
+				loaded, err := a.loadInstance(in.Name)
+				if err == nil {
+					return proto.Software{Kind: loaded.Kind, Name: loaded.Title, Instance: loaded.Name, Dir: loaded.Dir, Unit: loaded.Unit, Via: "systemd", Manager: "Ferry", PID: a.Sys.UnitProps(loaded.Unit).PID, Hosting: loaded.Hosting}, loaded, nil
+				}
+			}
+		}
+		if it, ok := a.configSoftwareByUnit(q.Unit); ok {
+			return it, nil, nil
+		}
+	}
+	if q.Container != "" {
+		if it, ok := a.configSoftwareByContainer(q.Container); ok {
+			return it, nil, nil
+		}
+	}
+	if q.PID > 0 {
+		if it, ok := a.configSoftwareByPID(q.PID); ok {
+			return it, nil, nil
+		}
+	}
+
+	// 2. 极少数定向无法识别的场景再回退全机扫描，同时挂接 verCache 与批量 UnitPropsMany 降低开销。
+	cache := loadVerCache(filepath.Join(a.ferryDir(), "cache", "versions.json"))
+	sc := &swScan{
+		proc: "/proc", unitDir: a.Sys.UnitDir(), run: a.Sys.Shell,
+		unitProps: a.Sys.UnitProps, unitPropsMany: a.Sys.UnitPropsMany,
+		readlink: os.Readlink, listening: func(int) []string { return nil },
+		instances: instances, cache: cache,
+	}
 	for _, it := range sc.scan().Items {
 		if q.Unit != "" && it.Unit == q.Unit || q.Container != "" && it.Container == q.Container || q.PID > 0 && it.PID == q.PID {
 			if it.Instance != "" {
@@ -115,6 +149,98 @@ func (a *Agent) configSoftware(q *proto.SoftwareConfigRequest) (proto.Software, 
 		}
 	}
 	return proto.Software{}, nil, errors.New("没有找到此软件，可能已卸载或进程已退出，请刷新软件列表")
+}
+
+func (a *Agent) configSoftwareByUnit(unit string) (proto.Software, bool) {
+	p := a.Sys.UnitProps(unit)
+	if p.Load == "" || p.Load == "not-found" {
+		return proto.Software{}, false
+	}
+	exe := execStartBin(p.ExecStart)
+	var args []string
+	if p.PID > 0 {
+		if procArgs := a.Sys.ProcArgs(p.PID); len(procArgs) > 0 {
+			args = procArgs[0]
+			if exe == "" && len(args) > 0 {
+				exe = args[0]
+			}
+		}
+	}
+	ri := matchRule(exe, args)
+	if ri < 0 {
+		ri = unitRule(strings.TrimSuffix(unit, ".service"))
+	}
+	if ri < 0 {
+		return proto.Software{}, false
+	}
+	r := swRules[ri]
+	state := "stopped"
+	if p.Active == "active" || p.Active == "activating" || p.Active == "reloading" {
+		state = "running"
+	}
+	return proto.Software{Kind: r.kind, Name: r.name, State: state, Via: "systemd", Unit: unit, PID: p.PID, Path: exe}, true
+}
+
+func (a *Agent) configSoftwareByContainer(ctr string) (proto.Software, bool) {
+	if !reContainerNm.MatchString(ctr) {
+		return proto.Software{}, false
+	}
+	out, err := a.Sys.Shell("docker inspect --format '{{.Config.Image}}\t{{.State.Running}}\t{{.State.Pid}}' "+shellQuote(ctr)+" 2>/dev/null", 10*time.Second)
+	if err != nil {
+		return proto.Software{}, false
+	}
+	f := strings.Split(strings.TrimSpace(out), "\t")
+	if len(f) < 3 {
+		return proto.Software{}, false
+	}
+	img := strings.TrimSpace(f[0])
+	running := strings.TrimSpace(f[1]) == "true"
+	pid, _ := strconv.Atoi(strings.TrimSpace(f[2]))
+	repo, _, _ := strings.Cut(img, ":")
+	ri := imageRule(repo)
+	kind, name := "", img
+	if ri >= 0 {
+		kind, name = swRules[ri].kind, swRules[ri].name
+	}
+	state := "stopped"
+	if running {
+		state = "running"
+	}
+	return proto.Software{Kind: kind, Name: name, State: state, Via: "docker", Container: ctr, Image: img, PID: pid}, true
+}
+
+func (a *Agent) configSoftwareByPID(pid int) (proto.Software, bool) {
+	argsList := a.Sys.ProcArgs(pid)
+	var args []string
+	var exe string
+	if len(argsList) > 0 && len(argsList[0]) > 0 {
+		args = argsList[0]
+		exe = args[0]
+	}
+	if realExe, err := os.Readlink(filepath.Join("/proc", strconv.Itoa(pid), "exe")); err == nil && realExe != "" {
+		exe = strings.TrimSuffix(realExe, " (deleted)")
+	}
+	if exe == "" && len(args) == 0 {
+		return proto.Software{}, false
+	}
+	ri := matchRule(exe, args)
+	if ri < 0 {
+		return proto.Software{}, false
+	}
+	r := swRules[ri]
+	return proto.Software{Kind: r.kind, Name: r.name, State: "running", Via: "process", PID: pid, Path: exe}, true
+}
+
+// execStartBin 从 systemd ExecStart={ path=/usr/sbin/nginx ; argv[]=... } 中提取可执行文件路径。
+func execStartBin(execStart string) string {
+	if i := strings.Index(execStart, "path="); i >= 0 {
+		rest := execStart[i+len("path="):]
+		if j := strings.IndexAny(rest, " ;}"); j >= 0 {
+			return strings.TrimSpace(rest[:j])
+		}
+		return strings.TrimSpace(rest)
+	}
+	return ""
 }
 
 var configCandidates = map[string][]string{

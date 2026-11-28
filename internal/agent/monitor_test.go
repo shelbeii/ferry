@@ -5,7 +5,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/captain/ferry/internal/notify"
 	"github.com/captain/ferry/internal/proto"
@@ -17,8 +20,7 @@ func TestMonitorAlertsOnChange(t *testing.T) {
 	unit := "shop-api.service"
 	os.WriteFile(filepath.Join(f.unitDir, unit), []byte(ManagedMarker+" — 由 ferry 生成\n# project=shop app=api target=prod\n[Service]\n"), 0o644)
 	os.WriteFile(filepath.Join(f.unitDir, "other.service"), []byte("[Service]\n"), 0o644) // 不是 Ferry 的：不管
-	f.shellOut = map[string]string{"systemctl is-enabled 'shop-api.service' 2>/dev/null": "enabled\n"}
-	f.units[unit] = &fakeUnit{active: "active", sub: "running", pid: 10}
+	f.units[unit] = &fakeUnit{active: "active", sub: "running", pid: 10, enabled: true}
 	a := &Agent{Sys: f, Out: io.Discard, req: &proto.Request{Root: f.root, FerryDir: ferryDir}}
 
 	// 打开监控
@@ -121,5 +123,74 @@ func TestExposed(t *testing.T) {
 		if exposed(c.p) != c.want {
 			t.Errorf("%+v", c.p)
 		}
+	}
+}
+
+type parallelProbeSys struct {
+	*fakeSys
+	mu      sync.Mutex
+	cur     int
+	maxCur  int
+	probed  atomic.Int32
+	isEnCmd atomic.Int32
+}
+
+func (p *parallelProbeSys) Probe(proto.Health) error {
+	p.probed.Add(1)
+	p.mu.Lock()
+	p.cur++
+	if p.cur > p.maxCur {
+		p.maxCur = p.cur
+	}
+	p.mu.Unlock()
+	time.Sleep(60 * time.Millisecond)
+	p.mu.Lock()
+	p.cur--
+	p.mu.Unlock()
+	return nil
+}
+
+func (p *parallelProbeSys) Shell(cmd string, d time.Duration) (string, error) {
+	if strings.Contains(cmd, "is-enabled") && strings.Contains(cmd, "shop-") {
+		p.isEnCmd.Add(1)
+	}
+	return p.fakeSys.Shell(cmd, d)
+}
+
+func TestMonitorBatchUnitPropsAndParallelHealthProbes(t *testing.T) {
+	f := newFake(t)
+	sys := &parallelProbeSys{fakeSys: f}
+	ferryDir := t.TempDir()
+	apps := make([]proto.MonitorApp, 0, 4)
+	for _, name := range []string{"a1", "a2", "a3", "a4"} {
+		u := "shop-" + name + ".service"
+		os.WriteFile(filepath.Join(f.unitDir, u), []byte(ManagedMarker+" — 由 ferry 生成\n# project=shop app="+name+" target=prod\n[Service]\n"), 0o644)
+		f.units[u] = &fakeUnit{active: "active", sub: "running", pid: 10, enabled: true}
+		apps = append(apps, proto.MonitorApp{App: name, Unit: u, Health: proto.Health{HTTP: "http://127.0.0.1:8080/" + name}})
+	}
+	a := &Agent{Sys: sys, Out: io.Discard, req: &proto.Request{Root: f.root, FerryDir: ferryDir}}
+	a.req.Monitor = &proto.MonitorSpec{
+		Action: "on", Project: "shop", Target: "prod",
+		Channels: []proto.MonitorChannel{{Name: "群", Kind: "webhook", URL: "http://x"}},
+		Apps:     apps,
+	}
+	if rc := a.monitor(); rc != 0 {
+		t.Fatal("打开监控失败")
+	}
+	f.propsCalls, f.propsBatchCalls = 0, 0
+
+	a.monitorRun(func([]proto.MonitorChannel, notify.Event) map[string]string { return nil })
+
+	if f.propsBatchCalls != 1 {
+		t.Fatalf("应使用一次 UnitPropsMany 批量查询，实际 batch=%d single=%d", f.propsBatchCalls, f.propsCalls)
+	}
+	if f.propsCalls != 0 {
+		t.Fatalf("监控巡检不应逐个调用 UnitProps，实际 %d 次", f.propsCalls)
+	}
+	if sys.isEnCmd.Load() != 0 {
+		t.Fatalf("已有 UnitFileState 时不应再调用 systemctl is-enabled，实际 %d 次", sys.isEnCmd.Load())
+	}
+	if sys.probed.Load() != 4 || sys.maxCur < 2 {
+		t.Fatalf("4 个健康探针应并发执行：probed=%d maxConcurrency=%d", sys.probed.Load(), sys.maxCur)
 	}
 }

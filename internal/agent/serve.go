@@ -22,10 +22,20 @@ const (
 )
 
 // Serve 常驻（ferry-agent serve）：一行行读请求，同时处理，输出每行前面加请求号（协议见 proto/serve.go）。
-// 读到结尾（本机关了这个会话、连接断了）时等手上的做完再返回。只处理 proto.ServeCmds 里的只读命令。
+// 读到结尾（本机关了这个会话、连接断了）时立即取消全部在途只读请求，等子进程收尾后再返回。只处理 proto.ServeEligible 放行的只读命令。
 // 本机取消一个请求（{"id":…,"cancel":true}）时：还在排队的不做了，正在做的停下正在运行的命令。
 func Serve(sys System, in io.Reader, out io.Writer) int {
-	w := &serveOut{w: out}
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	cancels := map[string]context.CancelFunc{}
+	cancelAll := func() {
+		mu.Lock()
+		for _, c := range cancels {
+			c()
+		}
+		mu.Unlock()
+	}
+	w := &serveOut{w: out, onErr: cancelAll}
 	w.line("0", proto.ServeHello+strconv.Itoa(os.Getpid()))
 	light := make(chan struct{}, serveLight)
 	heavy := make(chan struct{}, serveHeavy)
@@ -33,9 +43,6 @@ func Serve(sys System, in io.Reader, out io.Writer) int {
 	fw := &fwCache{}
 	si := &serverInfoState{}
 	si.prime("/proc")
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-	cancels := map[string]context.CancelFunc{}
 	r := bufio.NewReaderSize(in, 64<<10)
 	for {
 		line, err := r.ReadBytes('\n')
@@ -52,7 +59,7 @@ func Serve(sys System, in io.Reader, out io.Writer) int {
 				mu.Unlock()
 			case sr.Req == nil:
 				fmt.Fprintf(os.Stderr, "ferry-agent serve：请求 %s 没有内容\n", sr.ID)
-			case !proto.ServeCmds[sr.Cmd]:
+			case !proto.ServeEligible(sr.Cmd, sr.Req):
 				w.line(sr.ID, resultLine(proto.CodeBadInput, "常驻的 agent 不处理 "+sr.Cmd))
 				w.end(sr.ID, proto.CodeBadInput)
 			default:
@@ -61,7 +68,7 @@ func Serve(sys System, in io.Reader, out io.Writer) int {
 				cancels[sr.ID] = cancel
 				mu.Unlock()
 				sem := light
-				if proto.ServeHeavy[sr.Cmd] {
+				if proto.IsServeHeavy(sr.Cmd, sr.Req) {
 					sem = heavy
 				}
 				wg.Add(1)
@@ -86,6 +93,9 @@ func Serve(sys System, in io.Reader, out io.Writer) int {
 					a := &Agent{Sys: ctxSys{System: sys, ctx: ctx}, Out: lw, bgSys: sys, fw: fw, si: si}
 					code := a.Run(sr.Cmd, sr.Req) // Run 自己拦下 panic，返回失败的结果
 					lw.flush()
+					if lw.resultFailed && code == proto.CodeOK {
+						code = proto.CodeFailed
+					}
 					w.end(sr.ID, code)
 				}()
 			}
@@ -94,6 +104,8 @@ func Serve(sys System, in io.Reader, out io.Writer) int {
 			break
 		}
 	}
+	// 客户端已断开或关闭输入：立即取消所有在途只读请求，避免重扫描变成孤儿进程。
+	cancelAll()
 	wg.Wait()
 	return 0
 }
@@ -106,14 +118,18 @@ func resultLine(code int, msg string) string {
 
 // serveOut 几个请求共用的输出：一次写完整的一行，不会和别的请求的行交错在一行里。
 type serveOut struct {
-	mu sync.Mutex
-	w  io.Writer
+	mu    sync.Mutex
+	w     io.Writer
+	onErr func()
 }
 
 func (o *serveOut) line(id, s string) {
 	o.mu.Lock()
-	defer o.mu.Unlock()
-	io.WriteString(o.w, id+" "+s+"\n")
+	_, err := io.WriteString(o.w, id+" "+s+"\n")
+	o.mu.Unlock()
+	if err != nil && o.onErr != nil {
+		o.onErr()
+	}
 }
 
 func (o *serveOut) end(id string, code int) {
@@ -131,41 +147,90 @@ var serveTooLong = func() string {
 	return string(b)
 }()
 
+// serveResultTooLong 当超长行本身是最终 result 时，改为回传明确失败的 Result，避免本机收到 !end 0 却没有结果。
+var serveResultTooLong = resultLine(proto.CodeFailed, "返回结果超过 8 MB 单行上限，已丢弃（请缩小查询范围后重试）")
+
 // serveLines 一个请求的输出：按行切开，每行加上请求号。
 type serveLines struct {
-	id   string
-	out  *serveOut
-	buf  []byte
-	over bool // 这一行超过上限：丢掉它剩下的部分
+	id           string
+	out          *serveOut
+	buf          []byte
+	over         bool // 这一行超过上限：丢掉它剩下的部分
+	overRes      bool // 正在丢弃的超长行是一条 result 行
+	resultFailed bool // 曾因 result 超长改发失败结果
+}
+
+func isResultPrefix(b []byte) bool {
+	head := bytes.TrimLeft(b[:min(len(b), 128)], " \t")
+	return bytes.HasPrefix(head, []byte(`{"t":"result"`))
+}
+
+func (l *serveLines) emitOver() {
+	if l.overRes {
+		l.resultFailed = true
+		l.out.line(l.id, serveResultTooLong)
+	} else {
+		l.out.line(l.id, serveTooLong)
+	}
+	l.over = false
+	l.overRes = false
 }
 
 func (l *serveLines) Write(p []byte) (int, error) {
+	origLen := len(p)
+	if l.over {
+		if i := bytes.IndexByte(p, '\n'); i < 0 {
+			return origLen, nil
+		} else {
+			l.emitOver()
+			p = p[i+1:]
+		}
+	}
 	l.buf = append(l.buf, p...)
 	for {
 		i := bytes.IndexByte(l.buf, '\n')
 		if i < 0 {
 			if len(l.buf) > maxServeLine {
 				l.over = true
-				l.buf = l.buf[:0]
+				l.overRes = isResultPrefix(l.buf)
+				if cap(l.buf) > 256<<10 {
+					l.buf = nil
+				} else {
+					l.buf = l.buf[:0]
+				}
 			}
 			break
 		}
-		if l.over {
-			l.out.line(l.id, serveTooLong)
-			l.over = false
+		if i > maxServeLine {
+			l.over = true
+			l.overRes = isResultPrefix(l.buf[:i])
+			l.emitOver()
 		} else {
 			l.out.line(l.id, string(l.buf[:i]))
 		}
-		l.buf = l.buf[i+1:]
+		rem := len(l.buf) - (i + 1)
+		if rem == 0 {
+			if cap(l.buf) > 256<<10 {
+				l.buf = nil
+			} else {
+				l.buf = l.buf[:0]
+			}
+		} else {
+			copy(l.buf, l.buf[i+1:])
+			l.buf = l.buf[:rem]
+		}
 	}
-	return len(p), nil
+	return origLen, nil
 }
 
 func (l *serveLines) flush() {
 	switch {
 	case l.over:
-		l.out.line(l.id, serveTooLong)
-		l.over = false
+		l.emitOver()
+	case len(l.buf) > maxServeLine:
+		l.over = true
+		l.overRes = isResultPrefix(l.buf)
+		l.emitOver()
 	case len(l.buf) > 0:
 		l.out.line(l.id, string(l.buf))
 	}

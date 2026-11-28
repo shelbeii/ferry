@@ -3,6 +3,7 @@ package agent
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -108,7 +109,7 @@ func TestStatusFirewallMark(t *testing.T) {
 		{Name: "Auth", Extra: []proto.ExtraPort{{Addr: "*:8080", Risky: true}, {Addr: "127.0.0.1:8720", Risky: true}, {Addr: "*:3306", Risky: true}}},
 	}
 	fw.start()
-	if !fw.mark(out) {
+	if !fw.mark(context.Background(), out) {
 		t.Fatal("有不宜对外的端口")
 	}
 	got := map[string]string{}
@@ -129,7 +130,39 @@ func TestStatusFirewallMark(t *testing.T) {
 
 	// 没有不宜对外的端口：不查防火墙
 	fw = &statusFW{scan: func() *fwState { t.Error("不该查防火墙"); return nil }}
-	if fw.mark([]proto.AppStatus{{Extra: []proto.ExtraPort{{Addr: "127.0.0.1:8721", Risky: true}}}}) {
+	if fw.mark(context.Background(), []proto.AppStatus{{Extra: []proto.ExtraPort{{Addr: "127.0.0.1:8721", Risky: true}}}}) {
 		t.Error("只监听本机的不算")
+	}
+}
+
+func TestJarLibsCacheHitAndInvalidation(t *testing.T) {
+	jarPath := filepath.Join(t.TempDir(), "app.jar")
+	if err := os.WriteFile(jarPath, fatJar(t, "BOOT-INF/lib/sentinel-transport-1.8.6.jar"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	opens := 0
+	prev := jarLibsOpenHook
+	jarLibsOpenHook = func(string) { opens++ }
+	defer func() { jarLibsOpenHook = prev }()
+
+	libs1 := jarLibs(jarPath)
+	libs2 := jarLibs(jarPath)
+	if len(libs1) == 0 || !reflect.DeepEqual(libs1, libs2) {
+		t.Fatalf("jarLibs 结果不一致：%v vs %v", libs1, libs2)
+	}
+	if opens != 1 {
+		t.Fatalf("未变更的 JAR 应命中缓存只打开 1 次 zip，实际 %d 次", opens)
+	}
+
+	// 覆盖写入新内容与新大小，触发缓存失效并重新扫描
+	if err := os.WriteFile(jarPath, fatJar(t, "BOOT-INF/lib/xxl-job-core-2.4.0.jar", "BOOT-INF/lib/extra-lib-1.0.jar"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	libs3 := jarLibs(jarPath)
+	if opens != 2 {
+		t.Fatalf("JAR 变更后应重新扫描 zip，实际打开 %d 次", opens)
+	}
+	if reflect.DeepEqual(libs1, libs3) || len(libs3) == 0 {
+		t.Fatalf("JAR 变更后应返回新依赖：%v", libs3)
 	}
 }

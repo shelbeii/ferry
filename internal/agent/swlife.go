@@ -640,14 +640,22 @@ func readSwEnvFile(file string) map[string]string {
 
 // swMonitor Ferry 装的软件：开机自启的没在运行、在反复重启（在 Ferry 里停掉的会取消开机自启，不算）。
 func (a *Agent) swMonitor() []finding {
+	return a.swMonitorInstances(a.instances())
+}
+
+func (a *Agent) swMonitorInstances(instances []proto.SoftwareInstance) []finding {
 	var out []finding
-	for _, in := range a.instances() {
-		enabled, _ := a.Sys.Shell("systemctl is-enabled "+shellQuote(in.Unit)+" 2>/dev/null", 10*time.Second)
-		if strings.TrimSpace(enabled) != "enabled" {
+	for _, in := range instances {
+		p := a.unitProps(in.Unit)
+		enabled := strings.TrimSpace(p.Enabled)
+		if enabled == "" {
+			enabled, _ = a.Sys.Shell("systemctl is-enabled "+shellQuote(in.Unit)+" 2>/dev/null", 10*time.Second)
+			enabled = strings.TrimSpace(enabled)
+		}
+		if enabled != "enabled" {
 			continue
 		}
 		what := strings.TrimSpace(in.Title + "（" + in.Name + "）")
-		p := a.Sys.UnitProps(in.Unit)
 		switch {
 		case p.Sub == "auto-restart":
 			out = append(out, finding{proto.MonitorProblem{Key: "sw:" + in.Name, Level: "bad", Text: fmt.Sprintf("软件 %s启动失败，正在反复重启（%s）", what, in.Unit)}, ""})

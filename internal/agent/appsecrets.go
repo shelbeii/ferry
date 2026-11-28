@@ -153,6 +153,35 @@ func (a *Agent) updateAppSecrets(s *proto.AppSpec, id string) (string, error) {
 	if s.Secrets == nil || id == "" {
 		return "", errors.New("请先声明应用密钥并部署一次")
 	}
+	if s.Type == proto.TypeCompose {
+		override, err := os.ReadFile(filepath.Join(a.releaseDir(s.Name, id), proto.ComposeOverrideFile))
+		if err != nil || !strings.Contains(string(override), proto.ComposeRuntimeEnvFile) {
+			return "", errors.New("当前版本没有启用此应用的密钥，请先部署")
+		}
+		file := filepath.Join(a.releaseDir(s.Name, id), proto.ComposeRuntimeEnvFile)
+		old, err := readAppSecrets(file)
+		if err != nil {
+			return "", fmt.Errorf("读取当前版本的密钥文件失败：%w", err)
+		}
+		data, names := composeRuntimeEnvContent(*s.Secrets)
+		if err := writeAppSecrets(file, data); err != nil {
+			return "", fmt.Errorf("写入当前版本的密钥文件失败：%w", err)
+		}
+		if a.req.RestartSecrets && isRunning(a.Sys.UnitProps(s.Unit)) {
+			if err := a.restartWithAppSecrets(s); err != nil {
+				if restoreErr := writeAppSecrets(file, old); restoreErr != nil {
+					return "", fmt.Errorf("使用新密钥重启失败，恢复旧密钥文件也失败：%w", restoreErr)
+				}
+				if restoreErr := a.restartWithAppSecrets(s); restoreErr != nil {
+					return "", errors.New("使用新密钥重启失败。已恢复旧密钥文件，但服务未能恢复运行")
+				}
+				return "", errors.New("使用新密钥重启失败。已恢复旧密钥并重启服务")
+			}
+			a.info(proto.EvReady, s.Name, "服务已重启")
+		}
+		a.info(proto.EvInfo, s.Name, "已更新 %s 版本的应用密钥（%s）", id, orNone(strings.Join(names, "、")))
+		return "应用密钥：" + orNone(strings.Join(names, "、")), nil
+	}
 	running := a.runningDir(s.Name)
 	if i := a.activeSlot(s); i >= 0 {
 		if s.ZD == nil {

@@ -1,9 +1,12 @@
 package agent
 
 import (
+	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -98,5 +101,112 @@ func TestServerInfoNativePrimedAndCached(t *testing.T) {
 func TestUnescapeMountPath(t *testing.T) {
 	if got := unescapeMountPath(`/data\040with\040spaces\134sub`); got != `/data with spaces\sub` {
 		t.Fatalf("got %q", got)
+	}
+}
+
+// 卡死的 NFS 挂载点超时一次后进入熔断冷却期，期间不再重复调用 statMount；伪文件系统直接跳过。
+func TestServerInfoHungMountCircuitBreakerAndPseudoFS(t *testing.T) {
+	proc := t.TempDir()
+	os.WriteFile(filepath.Join(proc, "stat"), []byte("cpu 100 0 100 700 0 0 0 0 0 0\ncpu0 100 0 100 700 0 0 0 0 0 0\n"), 0o644)
+	os.WriteFile(filepath.Join(proc, "mounts"), []byte(
+		"/dev/vda1 / ext4 rw 0 0\n"+
+			"proc /proc proc rw 0 0\n"+
+			"sysfs /sys sysfs rw 0 0\n"+
+			"cgroup2 /sys/fs/cgroup cgroup2 rw 0 0\n"+
+			"hung:/export /mnt/hung nfs4 rw 0 0\n",
+	), 0o644)
+
+	state := &serverInfoState{}
+	t0 := time.Date(2026, 11, 24, 10, 0, 0, 0, time.UTC)
+	state.setCPU(readCPUStat(proc), t0)
+	now := t0.Add(5 * time.Second)
+
+	unblock := make(chan struct{})
+	defer close(unblock)
+	var hungCalls atomic.Int32
+	var pseudoCalls atomic.Int32
+
+	p := &serverInfoProbe{
+		proc:         proc,
+		state:        state,
+		mountTimeout: 60 * time.Millisecond,
+		now:          func() time.Time { return now },
+		sleep:        func(time.Duration) {},
+		hostname:     func() (string, error) { return "h", nil },
+		uname:        func() (string, string, string) { return "6.6", "x86_64", "h" },
+		statMount: func(mp string) (mountStat, error) {
+			switch mp {
+			case "/":
+				return mountStat{bsize: 4096, blocks: 100, bfree: 50, bavail: 50}, nil
+			case "/mnt/hung":
+				hungCalls.Add(1)
+				<-unblock
+				return mountStat{}, errors.New("hung")
+			default:
+				pseudoCalls.Add(1)
+				return mountStat{}, nil
+			}
+		},
+	}
+
+	// 第 1 次采集：/mnt/hung 超时触发熔断，伪文件系统完全不调用 statMount
+	r1 := p.collect()
+	if pseudoCalls.Load() != 0 {
+		t.Fatalf("伪文件系统不应调用 statMount，实际 %d 次", pseudoCalls.Load())
+	}
+	if hungCalls.Load() != 1 {
+		t.Fatalf("第 1 次应尝试探测卡死挂载点 1 次，实际 %d 次", hungCalls.Load())
+	}
+	if len(r1.Mounts) != 1 || r1.Mounts[0].Path != "/" {
+		t.Fatalf("应仅返回健康挂载点 /：%+v", r1.Mounts)
+	}
+	if len(r1.Notes) == 0 {
+		t.Fatal("超时后应返回部分挂载点提示")
+	}
+
+	// 第 2 次采集（冷却期内）：直接跳过 /mnt/hung，不再泄漏新的 statMount goroutine
+	now = now.Add(time.Minute)
+	r2 := p.collect()
+	if hungCalls.Load() != 1 {
+		t.Fatalf("熔断冷却期内不应重复探测 /mnt/hung，实际 %d 次", hungCalls.Load())
+	}
+	if len(r2.Notes) == 0 {
+		t.Fatal("熔断跳过后仍应提示部分挂载点不可读")
+	}
+
+	// 第 3 次采集（超过冷却期后）：恢复探测
+	now = now.Add(serverMountHungCooldown + time.Second)
+	p.collect()
+	if hungCalls.Load() != 2 {
+		t.Fatalf("超过冷却期后应重新探测 /mnt/hung，实际 %d 次", hungCalls.Load())
+	}
+}
+
+// 取消请求时 serverInfo 的 CPU 采样等待应立即中断，不会硬等 1 秒。
+func TestServerInfoCancelInterruptsSleep(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	f := newFake(t)
+	a := &Agent{Sys: ctxSys{System: f, ctx: ctx}, Out: io.Discard, req: &proto.Request{Root: f.root}}
+	cancel()
+	start := time.Now()
+	p := &serverInfoProbe{
+		ctx:  a.reqCtx(),
+		proc: t.TempDir(),
+		now:  time.Now,
+		sleep: func(d time.Duration) {
+			t := time.NewTimer(d)
+			defer t.Stop()
+			select {
+			case <-t.C:
+			case <-ctx.Done():
+			}
+		},
+		hostname:  func() (string, error) { return "h", nil },
+		uname:     func() (string, string, string) { return "6.6", "x86_64", "h" },
+		statMount: func(string) (mountStat, error) { return mountStat{}, nil },
+	}
+	p.collect()
+	if elapsed := time.Since(start); elapsed > 300*time.Millisecond {
+		t.Fatalf("已取消的采集不应阻塞 1 秒，实际耗时 %s", elapsed)
 	}
 }

@@ -75,28 +75,45 @@ func (c *verCache) put(key, file, v, raw string) {
 	c.dirty = true
 }
 
-// save 有新取的、或有不再用到的时写回（先写临时文件再改名，写到一半不会留下坏文件）。
+// verCacheSaveMu 进程级写锁：防止并发 software() 刷新同时覆盖同一份版本缓存。
+var verCacheSaveMu sync.Mutex
+
+// save 有新取的、或有不再用到的时写回（唯一临时文件 + 原子改名，并发安全且写到一半不会留下坏文件）。
 func (c *verCache) save() {
 	if c == nil {
 		return
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if !c.dirty && len(c.used) == len(c.old) {
+		c.mu.Unlock()
 		return
 	}
 	b, err := json.Marshal(c.used)
+	c.mu.Unlock()
 	if err != nil {
 		return
 	}
-	if os.MkdirAll(filepath.Dir(c.path), 0o755) != nil {
+	dir := filepath.Dir(c.path)
+	if os.MkdirAll(dir, 0o755) != nil {
 		return
 	}
-	tmp := c.path + ".tmp"
-	if os.WriteFile(tmp, b, 0o644) != nil {
+	verCacheSaveMu.Lock()
+	defer verCacheSaveMu.Unlock()
+	tf, err := os.CreateTemp(dir, "versions.json.*.tmp")
+	if err != nil {
+		return
+	}
+	tmp := tf.Name()
+	if _, err := tf.Write(b); err != nil {
+		tf.Close()
 		os.Remove(tmp)
 		return
 	}
+	if err := tf.Close(); err != nil {
+		os.Remove(tmp)
+		return
+	}
+	_ = os.Chmod(tmp, 0o644)
 	if os.Rename(tmp, c.path) != nil {
 		os.Remove(tmp)
 	}

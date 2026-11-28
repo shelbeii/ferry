@@ -45,6 +45,15 @@ func (a *Agent) portBusy(port int, mine ...string) string {
 			return ""
 		}
 	}
+	if ctr != "" || unit == "docker.service" {
+		owned, ferryMsg := a.dockerPortCheckOwner(port, ctr, mine)
+		if owned {
+			return ""
+		}
+		if ferryMsg != "" {
+			return ferryMsg
+		}
+	}
 	switch {
 	case ctr != "":
 		return fmt.Sprintf("端口 %d 已被 Docker 容器 %s 占用", port, shortID(ctr))
@@ -138,6 +147,18 @@ func (a *Agent) portCheck() int {
 		ports := sitePorts(s)
 		if s.Type != proto.TypeStatic {
 			ports = healthPorts(s.Health)
+			for _, dp := range dockerSpecPorts(s) {
+				found := false
+				for _, x := range ports {
+					if x == dp {
+						found = true
+						break
+					}
+				}
+				if !found {
+					ports = append(ports, dp)
+				}
+			}
 		}
 		for _, p := range ports {
 			msg := a.portBusy(p, mine...)

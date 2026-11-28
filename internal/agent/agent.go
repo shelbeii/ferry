@@ -56,6 +56,8 @@ type Agent struct {
 
 	// props 本次命令里批量读到的单元属性（status 用）；没读到的还是走 Sys.UnitProps。
 	props map[string]UnitProps
+	// dockerInfos 本次 status 批量读到的容器检查结果；未命中时回退 inspectDockerContainer。
+	dockerInfos map[string]*dockerContainerInfo
 	// bgSys 常驻 agent 里不带请求上下文的系统调用（防火墙缓存的后台刷新用）；一次性运行时为 nil。
 	bgSys System
 	// fw 常驻 agent 里跨请求共用的防火墙结果；一次性运行时为 nil，每次现查。
@@ -106,6 +108,9 @@ func (a *Agent) Run(cmd string, req *proto.Request) (code int) {
 		a.applySlot(&req.Apps[i])
 	}
 	code = a.dispatch(cmd)
+	if isFirewallMutateCmd(cmd) {
+		a.bumpFirewallGen()
+	}
 	a.auditRun(cmd, code)
 	return code
 }
@@ -283,6 +288,44 @@ func validateApp(s *proto.AppSpec) error {
 		for _, d := range s.ArchiveLogs {
 			if d == "" || d == "." || strings.HasPrefix(d, "/") || strings.Contains(d, "..") {
 				return fmt.Errorf("%s：archiveLogs 必须是 data（shared）下的相对路径 %q", s.Name, d)
+			}
+		}
+	case proto.TypeDocker, proto.TypeCompose:
+		if !strings.HasSuffix(s.Unit, ".service") || !reSafe.MatchString(strings.ReplaceAll(s.Unit, "@", "_")) {
+			return fmt.Errorf("%s：单元名无效 %q", s.Name, s.Unit)
+		}
+		if !strings.HasPrefix(s.UnitText, ManagedMarker) {
+			return fmt.Errorf("%s：单元文件缺少 ferry 标记", s.Name)
+		}
+		if s.User == "root" {
+			return fmt.Errorf("%s：需要非 root 的运行用户", s.Name)
+		}
+		for _, c := range s.Conflict {
+			if !strings.HasSuffix(c, ".service") || strings.ContainsAny(c, "/ ") {
+				return fmt.Errorf("%s：conflicts 无效 %q", s.Name, c)
+			}
+		}
+		for _, d := range s.SharedDirs {
+			if d == "" || strings.HasPrefix(d, "/") || strings.Contains(d, "..") {
+				return fmt.Errorf("%s：sharedDirs 必须是相对路径 %q", s.Name, d)
+			}
+		}
+		for _, d := range s.ArchiveLogs {
+			if d == "" || d == "." || strings.HasPrefix(d, "/") || strings.Contains(d, "..") {
+				return fmt.Errorf("%s：archiveLogs 必须是 data（shared）下的相对路径 %q", s.Name, d)
+			}
+		}
+		if s.Type == proto.TypeDocker {
+			if s.Docker == nil || !reSafe.MatchString(s.Docker.Container) {
+				return fmt.Errorf("%s：缺少有效的 Docker 容器配置", s.Name)
+			}
+			if s.Docker.Transfer != proto.DockerTransferSave && s.Docker.Transfer != proto.DockerTransferRegistry {
+				return fmt.Errorf("%s：docker.transfer 无效 %q", s.Name, s.Docker.Transfer)
+			}
+		}
+		if s.Type == proto.TypeCompose {
+			if s.Compose == nil || !reSafe.MatchString(s.Compose.Project) || len(s.Compose.Files) == 0 {
+				return fmt.Errorf("%s：缺少有效的 Docker Compose 配置", s.Name)
 			}
 		}
 	case proto.TypeStatic:
@@ -573,7 +616,12 @@ func (a *Agent) addHistory(e proto.HistoryEntry) {
 		e.Actor = a.req.Actor
 	}
 	b, _ := json.Marshal(e)
-	f, err := os.OpenFile(filepath.Join(a.meta(), "history.jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o640)
+	dir := a.meta()
+	if unlock, lerr := a.Sys.Lock(filepath.Join(dir, "history.lock"), 5*time.Second); lerr == nil {
+		defer unlock()
+		rotateHistory(dir, e.Time)
+	}
+	f, err := os.OpenFile(filepath.Join(dir, historyFile), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o640)
 	if err != nil {
 		a.warn(proto.EvWarn, e.App, "写部署历史失败：%v", err)
 		return

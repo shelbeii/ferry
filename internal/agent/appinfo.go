@@ -120,7 +120,11 @@ func (a *Agent) appInfo() int {
 	r := proto.AppInfo{Name: s.Name, Type: s.Type, CollectedAt: a.Sys.Now()}
 	r.Status = a.appStatus(&s, a.Sys.NginxDump)
 	if current != "" && isService(&s) {
-		if data, err := readAppSecrets(a.appSecretsPath(s.Name, current)); err == nil {
+		secFile := a.appSecretsPath(s.Name, current)
+		if s.Type == proto.TypeCompose {
+			secFile = filepath.Join(a.releaseDir(s.Name, current), proto.ComposeRuntimeEnvFile)
+		}
+		if data, err := readAppSecrets(secFile); err == nil {
 			r.AppliedSecrets = appSecretNames(data)
 		}
 	}
@@ -441,6 +445,10 @@ func (a *Agent) runtimeDetails(s *proto.AppSpec, f *infoFields, r *proto.AppInfo
 				f.add("Go 主模块", build.Main.Path+" "+build.Main.Version)
 			}
 		}
+	case proto.TypeDocker:
+		a.dockerRuntimeDetails(s, f, r)
+	case proto.TypeCompose:
+		a.composeRuntimeDetails(s, f, r)
 	case proto.TypeStatic:
 		a.staticRuntimeDetails(s, f, r, p, in, running)
 	}
@@ -679,5 +687,14 @@ func infoCommand(args []string) string {
 	return strings.Join(out, " ")
 }
 func appTypeTitle(kind string) string {
-	return map[string]string{"java": "Java（JAR）", "binary": "原生程序", "static": "前端静态站点", "python": "Python 服务", "node": "Node.js 服务", "dotnet": ".NET 服务"}[kind]
+	return map[string]string{
+		"java":    "Java（JAR）",
+		"binary":  "原生程序",
+		"static":  "前端静态站点",
+		"python":  "Python 服务",
+		"node":    "Node.js 服务",
+		"dotnet":  ".NET 服务",
+		"docker":  "Docker 容器",
+		"compose": "Docker Compose 栈",
+	}[kind]
 }

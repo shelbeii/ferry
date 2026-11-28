@@ -176,6 +176,16 @@ func (a *Agent) hookEnv(s *proto.AppSpec, ph hookPhase, release, prev string) ([
 	} {
 		vars[k] = v
 	}
+	if proto.IsContainer(s.Type) {
+		if m := a.readDockerImageMeta(s.Name, release); m != nil {
+			if m.ImageID != "" {
+				vars["FERRY_IMAGE"] = m.ImageID
+			}
+			if m.AnchorTag != "" {
+				vars["FERRY_IMAGE_TAG"] = m.AnchorTag
+			}
+		}
+	}
 	keys := make([]string, 0, len(vars))
 	for k := range vars {
 		keys = append(keys, k)

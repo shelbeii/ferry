@@ -18,15 +18,49 @@ import (
 
 // serverInfoState 常驻 agent 跨请求共用的服务器信息状态：
 // 1. 启动时立即记录一次 /proc/stat 基线，首次打开「服务器信息」页时无需再硬等 sleep 1；
-// 2. 缓存不变的静态字段（虚拟化类型、lscpu 型号），避免每次刷新派生子进程。
+// 2. 缓存不变的静态字段（虚拟化类型、lscpu 型号），避免每次刷新派生子进程；
+// 3. 记录曾经超时卡死的挂载点（冷却期内熔断跳过），防止 NFS/autofs 故障持续泄漏 Statfs goroutine。
 type serverInfoState struct {
-	mu      sync.Mutex
-	cpuPrev []string
-	cpuAt   time.Time
+	mu         sync.Mutex
+	cpuPrev    []string
+	cpuAt      time.Time
+	hungMounts map[string]time.Time
 
 	staticOnce sync.Once
 	virt       string
 	lscpuModel string
+}
+
+// serverMountHungCooldown 超时卡死的挂载点熔断冷却期（测试可调）。
+var serverMountHungCooldown = 5 * time.Minute
+
+func (s *serverInfoState) isMountHung(mp string, now time.Time) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	until, ok := s.hungMounts[mp]
+	if !ok {
+		return false
+	}
+	if !now.Before(until) {
+		delete(s.hungMounts, mp)
+		return false
+	}
+	return true
+}
+
+func (s *serverInfoState) markMountHung(mp string, now time.Time) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.hungMounts == nil {
+		s.hungMounts = map[string]time.Time{}
+	}
+	s.hungMounts[mp] = now.Add(serverMountHungCooldown)
+	s.mu.Unlock()
 }
 
 // prime 在常驻 agent 启动时采一次 /proc/stat 基线（仅读一个 proc 文件，耗时不到 1 ms）。
@@ -73,25 +107,40 @@ type mountStat struct {
 }
 
 type serverInfoProbe struct {
-	proc      string
-	osFiles   []string
-	state     *serverInfoState
-	now       func() time.Time
-	sleep     func(time.Duration)
-	hostname  func() (string, error)
-	uname     func() (kernel, arch, nodename string)
-	statMount func(string) (mountStat, error)
-	addrs     func() []proto.ServerAddr
-	run       func(cmd string, timeout time.Duration) (string, error)
+	ctx          context.Context
+	proc         string
+	osFiles      []string
+	state        *serverInfoState
+	mountTimeout time.Duration
+	now          func() time.Time
+	sleep        func(time.Duration)
+	hostname     func() (string, error)
+	uname        func() (kernel, arch, nodename string)
+	statMount    func(string) (mountStat, error)
+	addrs        func() []proto.ServerAddr
+	run          func(cmd string, timeout time.Duration) (string, error)
 }
 
 func (a *Agent) serverInfo() int {
+	reqCtx := a.reqCtx()
 	p := &serverInfoProbe{
-		proc:      "/proc",
-		osFiles:   []string{"/etc/os-release", "/usr/lib/os-release"},
-		state:     a.si,
-		now:       a.Sys.Now,
-		sleep:     a.Sys.Sleep,
+		ctx:     reqCtx,
+		proc:    "/proc",
+		osFiles: []string{"/etc/os-release", "/usr/lib/os-release"},
+		state:   a.si,
+		now:     a.Sys.Now,
+		sleep: func(d time.Duration) {
+			if reqCtx != nil {
+				t := time.NewTimer(d)
+				defer t.Stop()
+				select {
+				case <-t.C:
+				case <-reqCtx.Done():
+				}
+				return
+			}
+			a.Sys.Sleep(d)
+		},
 		hostname:  os.Hostname,
 		uname:     unameInfo,
 		statMount: statMount,
@@ -380,6 +429,8 @@ func (p *serverInfoProbe) readMounts() ([]proto.ServerMount, bool) {
 	type rawMount struct {
 		device, path, fsType string
 	}
+	now := p.now()
+	partial := false
 	var raw []rawMount
 	for _, line := range strings.Split(string(b), "\n") {
 		f := strings.Fields(line)
@@ -390,10 +441,17 @@ func (p *serverInfoProbe) readMounts() ([]proto.ServerMount, bool) {
 		if !strings.HasPrefix(mp, "/") {
 			continue
 		}
+		if isServerPseudoFS(f[2]) {
+			continue
+		}
+		if p.state.isMountHung(mp, now) {
+			partial = true
+			continue
+		}
 		raw = append(raw, rawMount{device: unescapeMountPath(f[0]), path: mp, fsType: f[2]})
 	}
 	if len(raw) == 0 {
-		return []proto.ServerMount{}, false
+		return []proto.ServerMount{}, partial
 	}
 	type statRes struct {
 		st  mountStat
@@ -403,7 +461,15 @@ func (p *serverInfoProbe) readMounts() ([]proto.ServerMount, bool) {
 	done := make([]bool, len(raw))
 	var mu sync.Mutex
 
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	parent := p.ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+	timeout := p.mountTimeout
+	if timeout <= 0 {
+		timeout = 8 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	finished := make(chan struct{})
 	go func() {
@@ -419,16 +485,24 @@ func (p *serverInfoProbe) readMounts() ([]proto.ServerMount, bool) {
 			mu.Unlock()
 		})
 	}()
+	timedOut := false
 	select {
 	case <-finished:
 	case <-ctx.Done():
+		timedOut = parent.Err() == nil
 	}
 
-	partial := false
 	mounts := make([]proto.ServerMount, 0, len(raw))
 	mu.Lock()
 	for i, rm := range raw {
-		if !done[i] || results[i].err != nil {
+		if !done[i] {
+			partial = true
+			if timedOut {
+				p.state.markMountHung(rm.path, p.now())
+			}
+			continue
+		}
+		if results[i].err != nil {
 			partial = true
 			continue
 		}
@@ -468,13 +542,23 @@ func (p *serverInfoProbe) readMounts() ([]proto.ServerMount, bool) {
 	return mounts, partial
 }
 
-func isTemporaryFS(fsType string) bool {
+// isServerPseudoFS 纯内核虚拟文件系统：不含有效磁盘容量，直接跳过避免无谓 Statfs 与卡死风险。
+func isServerPseudoFS(fsType string) bool {
 	switch fsType {
-	case "tmpfs", "devtmpfs", "ramfs", "proc", "sysfs", "devpts", "cgroup", "cgroup2", "mqueue", "hugetlbfs",
-		"securityfs", "debugfs", "tracefs", "pstore", "configfs", "fusectl", "autofs", "binfmt_misc", "bpf", "rpc_pipefs", "nsfs", "efivarfs":
+	case "proc", "sysfs", "devpts", "cgroup", "cgroup2", "mqueue", "hugetlbfs",
+		"securityfs", "debugfs", "tracefs", "pstore", "configfs", "fusectl",
+		"autofs", "binfmt_misc", "bpf", "rpc_pipefs", "nsfs", "efivarfs":
 		return true
 	}
 	return false
+}
+
+func isTemporaryFS(fsType string) bool {
+	switch fsType {
+	case "tmpfs", "devtmpfs", "ramfs", "overlay":
+		return true
+	}
+	return isServerPseudoFS(fsType)
 }
 
 // unescapeMountPath /proc/mounts 里把空格、制表符、换行、反斜杠写成八进制 \040 等，还原成原路径。

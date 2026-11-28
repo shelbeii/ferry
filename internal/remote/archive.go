@@ -7,6 +7,8 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/rand"
+	_ "embed"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -19,13 +21,119 @@ import (
 	"github.com/pkg/sftp"
 )
 
+//go:embed file_archive_linux.py
+var fileArchiveProgram string
+
+// errArchiveFallback 远端无法运行 Python 归档脚本时回退到 SFTP 通道实现。
+var errArchiveFallback = errors.New("fallback to sftp archive")
+
+type remoteArchiveResult struct {
+	OK      bool   `json:"ok"`
+	Kind    string `json:"kind"`
+	Message string `json:"message"`
+}
+
+func (c *FileClient) runRemoteArchive(ctx context.Context, op string, args []string, progress func(string)) error {
+	if c.run == nil {
+		return errArchiveFallback
+	}
+	cmdArgs := make([]string, 0, len(args)+2)
+	cmdArgs = append(cmdArgs, sudoQuote(fileArchiveProgram), sudoQuote(op))
+	for _, a := range args {
+		cmdArgs = append(cmdArgs, sudoQuote(a))
+	}
+	var rawResult string
+	res, err := c.run(ctx, "/usr/bin/python3 -I -c "+strings.Join(cmdArgs, " "), nil, func(line string) {
+		if name, ok := strings.CutPrefix(line, "P\t"); ok {
+			if progress != nil {
+				progress(name)
+			}
+			return
+		}
+		if r, ok := strings.CutPrefix(line, "R\t"); ok {
+			rawResult = r
+		}
+	})
+	if ctx.Err() != nil {
+		return ErrCanceled
+	}
+	if err != nil {
+		var sudo *SudoError
+		if errors.As(err, &sudo) {
+			return err
+		}
+		return errArchiveFallback
+	}
+	if rawResult == "" {
+		// /usr/bin/python3 不存在、被策略禁止或输出未收到结果行：无缝回退到 SFTP
+		if res.Code != 0 {
+			return errArchiveFallback
+		}
+		return errArchiveFallback
+	}
+	var out remoteArchiveResult
+	if json.Unmarshal([]byte(rawResult), &out) != nil {
+		return errArchiveFallback
+	}
+	if out.OK {
+		return nil
+	}
+	switch out.Kind {
+	case "permission":
+		return fs.ErrPermission
+	case "notfound":
+		return fs.ErrNotExist
+	case "exists", "bad", "failed":
+		if out.Message != "" {
+			return errors.New(out.Message)
+		}
+	}
+	return errors.New("服务器归档操作失败")
+}
+
+func (c *FileClient) absArchivePaths(paths ...string) ([]string, error) {
+	var home string
+	out := make([]string, len(paths))
+	for i, p := range paths {
+		p = path.Clean(p)
+		if !path.IsAbs(p) {
+			if home == "" {
+				var err error
+				home, err = c.Home()
+				if err != nil {
+					return nil, err
+				}
+			}
+			p = path.Join(home, p)
+		}
+		out[i] = p
+	}
+	return out, nil
+}
+
 // CompressFiles writes a ZIP next to the selected files and publishes it after it is complete.
+// Prefer running under the same SSH/sudo identity directly on the server to avoid 2x network transfer;
+// fall back transparently to SFTP when command execution or python3 is unavailable.
 func (c *FileClient) CompressFiles(ctx context.Context, sources []string, destination string, progress func(string)) error {
+	dst := path.Clean(destination)
+	if len(sources) == 0 || !strings.EqualFold(path.Ext(dst), ".zip") {
+		return fileErr("压缩", dst, errors.New("请选择要压缩的项目并指定 .zip 文件名"))
+	}
+	if c.run != nil {
+		if abs, err := c.absArchivePaths(append([]string{dst}, sources...)...); err == nil {
+			rerr := c.runRemoteArchive(ctx, "compress", abs, progress)
+			if !errors.Is(rerr, errArchiveFallback) {
+				if ctx.Err() != nil && rerr != nil {
+					return ErrCanceled
+				}
+				return fileErr("压缩", dst, rerr)
+			}
+		}
+	}
 	s, err := c.sftpClient()
 	if err != nil {
 		return err
 	}
-	dst := path.Clean(destination)
 	err = writeRemoteZIP(ctx, s, sources, dst, progress)
 	if ctx.Err() != nil && err != nil {
 		return ErrCanceled
@@ -131,12 +239,25 @@ func addRemoteZIPEntry(ctx context.Context, s *sftp.Client, z *zip.Writer, src, 
 }
 
 // ExtractArchive expands an archive into a new directory beside it.
+// Prefer running directly on the server under the same identity; fall back to SFTP if unavailable.
 func (c *FileClient) ExtractArchive(ctx context.Context, source, destination string, progress func(string)) error {
+	src, dst := path.Clean(source), path.Clean(destination)
+	if c.run != nil {
+		if abs, err := c.absArchivePaths(src, dst); err == nil {
+			rerr := c.runRemoteArchive(ctx, "extract", abs, progress)
+			if !errors.Is(rerr, errArchiveFallback) {
+				if ctx.Err() != nil && rerr != nil {
+					return ErrCanceled
+				}
+				return fileErr("解压", source, rerr)
+			}
+		}
+	}
 	s, err := c.sftpClient()
 	if err != nil {
 		return err
 	}
-	err = extractRemoteArchive(ctx, s, path.Clean(source), path.Clean(destination), progress)
+	err = extractRemoteArchive(ctx, s, src, dst, progress)
 	if ctx.Err() != nil && err != nil {
 		return ErrCanceled
 	}

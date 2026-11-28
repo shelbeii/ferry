@@ -1,29 +1,68 @@
 package agent
 
 import (
+	"bufio"
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
 	"time"
 
 	"github.com/captain/ferry/internal/proto"
 )
 
-// 部署历史（<root>/.ferry/history.jsonl）一行一条，按时间先后追加，从不改写。
-// 从文件末尾分块读取，只保留当前页。计数时检查匹配所需的字段，避免逐条构建完整记录。
+// 部署历史（<root>/.ferry/history.jsonl）一行一条，按时间先后追加，从不改写；
+// 超过 historyRotateAt 自动压缩轮转为 history-<时间>.jsonl.gz，最多保留 historyKeep 个。
+// 从文件末尾分块读取，只保留当前页；计数时检查匹配所需的字段，并在单次扫描内顺带收集 facets。
+
+const (
+	historyFile = "history.jsonl"
+	historyKeep = 10
+)
+
+// historyRotateAt 单文件超过 10 MiB 时轮转压缩（测试可改小）。
+var historyRotateAt int64 = 10 << 20
+
+// rotateHistory 超过 historyRotateAt 时压缩成 history-<时间>.jsonl.gz，只留最近 historyKeep 个。
+func rotateHistory(dir string, now time.Time) {
+	p := filepath.Join(dir, historyFile)
+	st, err := os.Stat(p)
+	if err != nil || st.Size() < historyRotateAt {
+		return
+	}
+	dst := filepath.Join(dir, "history-"+now.Format("20060102-150405")+".jsonl.gz")
+	if err := gzipFile(p, dst); err != nil {
+		os.Remove(dst)
+		return
+	}
+	os.Remove(p)
+	old := rotatedHistory(dir)
+	for len(old) > historyKeep {
+		os.Remove(old[len(old)-1])
+		old = old[:len(old)-1]
+	}
+}
+
+// rotatedHistory 轮转出去的部署历史文件，新的在前。
+func rotatedHistory(dir string) []string {
+	ms, _ := filepath.Glob(filepath.Join(dir, "history-*.jsonl.gz"))
+	sort.Sort(sort.Reverse(sort.StringSlice(ms)))
+	return ms
+}
 
 func (a *Agent) history() int {
-	path := filepath.Join(a.meta(), "history.jsonl")
+	path := filepath.Join(a.meta(), historyFile)
 	var apps []string
 	for _, s := range a.req.Apps {
 		apps = append(apps, s.Name)
 	}
 	if q := a.req.HistoryQuery; q != nil {
-		page, err := readHistory(path, append(apps, q.Apps...), *q, true)
+		page, err := readHistoryCtx(path, append(apps, q.Apps...), *q, true, a.canceled)
 		if err != nil {
 			return a.result(proto.CodeFailed, "读部署历史失败："+err.Error(), nil)
 		}
@@ -33,7 +72,7 @@ func (a *Agent) history() int {
 	if limit <= 0 {
 		limit = 50
 	}
-	page, err := readHistory(path, apps, proto.HistoryQuery{Limit: limit}, false)
+	page, err := readHistoryCtx(path, apps, proto.HistoryQuery{Limit: limit}, false, a.canceled)
 	if err != nil {
 		return a.result(proto.CodeFailed, "读部署历史失败："+err.Error(), nil)
 	}
@@ -48,6 +87,10 @@ const historyFacetLines = 2000
 
 // readHistory 按条件读一页（新的在前）。total 为 false 时这一页够了就停，不数总条数。
 func readHistory(path string, apps []string, q proto.HistoryQuery, total bool) (proto.HistoryPage, error) {
+	return readHistoryCtx(path, apps, q, total, nil)
+}
+
+func readHistoryCtx(path string, apps []string, q proto.HistoryQuery, total bool, canceled func() bool) (proto.HistoryPage, error) {
 	page := proto.HistoryPage{Items: []proto.HistoryEntry{}}
 	if q.Limit <= 0 {
 		q.Limit = 50
@@ -59,103 +102,222 @@ func readHistory(path string, apps []string, q proto.HistoryQuery, total bool) (
 	if q.Snapshot != nil && *q.Snapshot < 0 {
 		return page, fmt.Errorf("部署历史已变动，请重新读取第一页")
 	}
-	f, err := os.Open(path)
+	dir := filepath.Dir(path)
+	rotated := rotatedHistory(dir)
+
+	var f *os.File
+	var snapSize int64
+	opened, err := os.Open(path)
 	if os.IsNotExist(err) {
 		if q.Snapshot != nil && *q.Snapshot > 0 {
 			return page, fmt.Errorf("部署历史已变动，请重新读取第一页")
 		}
-		return page, nil
-	}
-	if err != nil {
-		return page, err
-	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return page, err
-	}
-	page.Snapshot = st.Size()
-	if q.Snapshot != nil {
-		if *q.Snapshot > st.Size() {
-			return page, fmt.Errorf("部署历史已变动，请重新读取第一页")
+		if len(rotated) == 0 {
+			return page, nil
 		}
-		page.Snapshot = *q.Snapshot
+	} else if err != nil {
+		return page, err
+	} else {
+		f = opened
+		defer f.Close()
+		st, err := f.Stat()
+		if err != nil {
+			return page, err
+		}
+		snapSize = st.Size()
+		if q.Snapshot != nil {
+			if *q.Snapshot > st.Size() {
+				return page, fmt.Errorf("部署历史已变动，请重新读取第一页")
+			}
+			snapSize = *q.Snapshot
+		}
+		page.Snapshot = snapSize
 	}
+
 	m := newHistoryMatcher(apps, q)
 	n := 0
-	err = eachLineBack(f, page.Snapshot, func(line []byte) bool {
+	var seenActor, seenApp map[string]bool
+	var facetActors, facetApps []string
+	facetSeenLines := 0
+	if q.Facets {
+		seenActor = map[string]bool{}
+		seenApp = map[string]bool{}
+	}
+	collectFacet := func(actor, app string) {
+		if actor != "" && !seenActor[actor] {
+			seenActor[actor] = true
+			facetActors = append(facetActors, actor)
+		}
+		if app != "" && !seenApp[app] {
+			seenApp[app] = true
+			facetApps = append(facetApps, app)
+		}
+	}
+	collectFacetLine := func(line []byte) {
+		if !q.Facets || facetSeenLines >= historyFacetLines {
+			return
+		}
+		facetSeenLines++
+		// 绝大多数行是标准紧凑 JSON：先用快速提取；有空格或非标准格式则回退轻量解码
+		if bytes.HasPrefix(line, historyTimeKey) && !bytes.Contains(line, []byte(`": `)) &&
+			!bytes.Contains(line, []byte(`" :`)) && !bytes.ContainsAny(line, "\t\r") {
+			if json.Valid(line) {
+				collectFacet(string(rawString(line, keyActor)), string(rawString(line, keyApp)))
+			}
+			return
+		}
+		var fe struct{ Actor, App string }
+		if json.Unmarshal(line, &fe) == nil {
+			collectFacet(fe.Actor, fe.App)
+		}
+	}
+
+	stopped := false
+	processLine := func(line []byte) bool {
+		if canceled != nil && canceled() {
+			stopped = true
+			return false
+		}
 		inPage := n >= q.Offset && n-q.Offset < q.Limit
 		if !bytes.HasPrefix(line, historyTimeKey) || bytes.Contains(line, []byte(`": `)) ||
 			bytes.Contains(line, []byte(`" :`)) || bytes.ContainsAny(line, "\t\r") {
 			var e proto.HistoryEntry
-			if json.Unmarshal(line, &e) != nil || !m.match(e) {
+			if json.Unmarshal(line, &e) != nil {
+				if q.Facets && facetSeenLines < historyFacetLines {
+					facetSeenLines++
+				}
+				return true
+			}
+			if q.Facets && facetSeenLines < historyFacetLines {
+				facetSeenLines++
+				collectFacet(e.Actor, e.App)
+			}
+			if !m.match(e) {
 				return true
 			}
 			if inPage {
 				page.Items = append(page.Items, e)
 			}
 			n++
-			return total || n-q.Offset < q.Limit
+			if !total && n-q.Offset >= q.Limit && (!q.Facets || facetSeenLines >= historyFacetLines) {
+				stopped = true
+				return false
+			}
+			return true
 		}
 		if m.timed {
 			t, ok := lineTime(line)
 			if !ok {
+				collectFacetLine(line)
 				return true
 			}
 			if !q.Until.IsZero() && t.After(q.Until) {
+				collectFacetLine(line)
 				return true
 			}
 			if !q.Since.IsZero() && t.Before(q.Since) {
+				collectFacetLine(line)
 				return true
 			}
 		}
 		if !m.quick(line) {
+			collectFacetLine(line)
 			return true
 		}
 		if inPage {
 			var e proto.HistoryEntry
-			if json.Unmarshal(line, &e) != nil || !m.match(e) {
+			if json.Unmarshal(line, &e) != nil {
+				if q.Facets && facetSeenLines < historyFacetLines {
+					facetSeenLines++
+				}
+				return true
+			}
+			if q.Facets && facetSeenLines < historyFacetLines {
+				facetSeenLines++
+				collectFacet(e.Actor, e.App)
+			}
+			if !m.match(e) {
 				return true
 			}
 			page.Items = append(page.Items, e)
-		} else if (m.decode && !m.rawMatch(line)) || !json.Valid(line) {
-			return true
+		} else {
+			if (m.decode && !m.rawMatch(line)) || !json.Valid(line) {
+				collectFacetLine(line)
+				return true
+			}
+			if q.Facets && facetSeenLines < historyFacetLines {
+				facetSeenLines++
+				collectFacet(string(rawString(line, keyActor)), string(rawString(line, keyApp)))
+			}
 		}
 		n++
-		return total || n-q.Offset < q.Limit
-	})
-	if err != nil {
-		return page, err
+		if !total && n-q.Offset >= q.Limit && (!q.Facets || facetSeenLines >= historyFacetLines) {
+			stopped = true
+			return false
+		}
+		return true
+	}
+
+	if f != nil && snapSize > 0 {
+		if err := eachLineBackCancel(f, snapSize, canceled, processLine); err != nil {
+			return page, err
+		}
+	}
+	// 当前 history.jsonl 读完后，若还需继续统计或凑满本页（且未取消），按从新到旧顺序继续读轮转的 .jsonl.gz。
+	for _, rp := range rotated {
+		if stopped || (canceled != nil && canceled()) {
+			break
+		}
+		if !total && n-q.Offset >= q.Limit && (!q.Facets || facetSeenLines >= historyFacetLines) {
+			break
+		}
+		_ = eachGzipLineBack(rp, canceled, processLine)
 	}
 	page.Total = n
 	if q.Facets {
-		page.Actors, page.Apps, err = historyFacets(f, page.Snapshot)
+		slices.Sort(facetActors)
+		slices.Sort(facetApps)
+		page.Actors, page.Apps = facetActors, facetApps
 	}
-	return page, err
+	return page, nil
 }
 
-// historyFacets 最近的记录里有哪些操作人、应用（按名字排好）。
-func historyFacets(r io.ReaderAt, size int64) (actors, apps []string, err error) {
-	seenActor, seenApp := map[string]bool{}, map[string]bool{}
-	n := 0
-	err = eachLineBack(r, size, func(line []byte) bool {
-		var e struct{ Actor, App string }
-		if json.Unmarshal(line, &e) == nil {
-			if e.Actor != "" && !seenActor[e.Actor] {
-				seenActor[e.Actor] = true
-				actors = append(actors, e.Actor)
-			}
-			if e.App != "" && !seenApp[e.App] {
-				seenApp[e.App] = true
-				apps = append(apps, e.App)
-			}
+// eachGzipLineBack 将单个轮转的 history-*.jsonl.gz 解压后按逆序逐行交给 fn（文件上限 10MiB，只保留该单个文件切片）。
+func eachGzipLineBack(p string, canceled func() bool, fn func(line []byte) bool) error {
+	f, err := os.Open(p)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	zr, err := gzip.NewReader(f)
+	if err != nil {
+		return err
+	}
+	defer zr.Close()
+	var lines [][]byte
+	sc := bufio.NewScanner(zr)
+	sc.Buffer(make([]byte, 64<<10), backMaxLine)
+	for sc.Scan() {
+		if canceled != nil && canceled() {
+			return nil
 		}
-		n++
-		return n < historyFacetLines
-	})
-	slices.Sort(actors)
-	slices.Sort(apps)
-	return actors, apps, err
+		b := bytes.TrimSuffix(sc.Bytes(), []byte{'\r'})
+		if len(b) == 0 || len(b) > backMaxLine {
+			continue
+		}
+		cp := make([]byte, len(b))
+		copy(cp, b)
+		lines = append(lines, cp)
+	}
+	for i := len(lines) - 1; i >= 0; i-- {
+		if canceled != nil && canceled() {
+			return nil
+		}
+		if !fn(lines[i]) {
+			return nil
+		}
+	}
+	return sc.Err()
 }
 
 // historyMatcher 条件。quick 只看原样的文字：应用、操作、结果是整个值对上（"app":"api" 这样连引号一起找，
@@ -275,8 +437,9 @@ func (m *historyMatcher) rawMatch(line []byte) bool {
 }
 
 var (
+	keyApp   = []byte(`"app":"`)
 	keyActor = []byte(`"actor":"`)
-	textKeys = [][]byte{[]byte(`"app":"`), []byte(`"release":"`), []byte(`"commit":"`), keyActor, []byte(`"msg":"`)}
+	textKeys = [][]byte{keyApp, []byte(`"release":"`), []byte(`"commit":"`), keyActor, []byte(`"msg":"`)}
 )
 
 // rawString 行里 "key":"…" 这个字段的值。别的字段的值里的引号都写成了 \"，所以 "key":" 只会是这个字段本身；
@@ -405,11 +568,18 @@ const backMaxLine = 4 << 20
 // eachLineBack 从末尾往前一行一行地交给 fn（不含换行，新的在前），fn 返回 false 时停下。
 // fn 不能留着 line：下一块会复用。
 func eachLineBack(r io.ReaderAt, size int64, fn func(line []byte) bool) error {
+	return eachLineBackCancel(r, size, nil, fn)
+}
+
+func eachLineBackCancel(r io.ReaderAt, size int64, canceled func() bool, fn func(line []byte) bool) error {
 	buf := make([]byte, 0, backChunk)
 	var rest []byte // 右边读过、还没找到行首的那一截
 	long := false   // 正在跳过一行太长的：下一个换行右边那截也是它的
 	pos := size
 	for pos > 0 {
+		if canceled != nil && canceled() {
+			return nil
+		}
 		n := int64(backChunk)
 		if pos < n {
 			n = pos
@@ -444,6 +614,9 @@ func eachLineBack(r io.ReaderAt, size int64, fn func(line []byte) bool) error {
 			rest, long = rest[:0], true
 		}
 		buf = data
+	}
+	if canceled != nil && canceled() {
+		return nil
 	}
 	if line := bytes.TrimSuffix(rest, []byte{'\r'}); len(line) > 0 && !long {
 		fn(line)

@@ -31,6 +31,8 @@ type fakeUnit struct {
 	pid         int
 	enabled     bool
 	since       string // ActiveEnterTimestamp
+	execStart   string
+	nextElapse  string
 }
 
 type fakeSys struct {
@@ -161,7 +163,7 @@ func (f *fakeSys) UnitProps(unit string) UnitProps {
 	if u.enabled {
 		enabled = "enabled"
 	}
-	return UnitProps{Load: load, Active: u.active, Sub: u.sub, PID: u.pid, Since: u.since, Enabled: enabled}
+	return UnitProps{Load: load, Active: u.active, Sub: u.sub, PID: u.pid, Since: u.since, Enabled: enabled, ExecStart: u.execStart, NextElapse: u.nextElapse}
 }
 
 // UnitPropsMany 和真实实现一样一次读一批（不计入 propsCalls，测试用来确认没有逐个查）。
@@ -178,7 +180,7 @@ func (f *fakeSys) UnitPropsMany(units []string) map[string]UnitProps {
 		if u.enabled {
 			enabled = "enabled"
 		}
-		out[unit] = UnitProps{Load: load, Active: u.active, Sub: u.sub, PID: u.pid, Since: u.since, Enabled: enabled}
+		out[unit] = UnitProps{Load: load, Active: u.active, Sub: u.sub, PID: u.pid, Since: u.since, Enabled: enabled, ExecStart: u.execStart, NextElapse: u.nextElapse}
 	}
 	return out
 }

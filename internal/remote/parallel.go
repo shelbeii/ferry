@@ -29,9 +29,20 @@ type UploadItem struct {
 // 切片大小与每次写入的大小：切片决定连接间怎样分活，写入粒度决定进度刷新的频率
 // （经 VPN 单条连接可能只有 0.2 MB/s，4 MB 一片要写 20 秒，进度不能按片报）。
 const (
-	chunkSize = 4 << 20
-	writeSize = 256 << 10
+	chunkSize      = 4 << 20
+	smallChunkSize = 1 << 20
+	smallChunkMax  = 16 << 20
+	writeSize      = 256 << 10
 )
+
+// chunkSizeFor 按文件大小选切片粒度：中等文件（如 ~6 MB 的压缩 agent）用 1 MB 切片，
+// 既能充分吃满 2～3 条并行连接，也能在慢速网络中断时按 1 MB 细粒度续传。
+func chunkSizeFor(size int64) int64 {
+	if size > 0 && size <= smallChunkMax {
+		return smallChunkSize
+	}
+	return chunkSize
+}
 
 // writeAhead 每条连接同时在路上的写入数（8 × 256 KB = 2 MB）。变量：手动测量时改成 1 对比。
 var writeAhead = 8
@@ -189,8 +200,9 @@ func UploadParallel(ctx context.Context, primary *Client, extra []*Client, items
 	}
 	var tasks []task
 	for i, it := range items {
-		for off := int64(0); off < it.Size; off += chunkSize {
-			n := int64(chunkSize)
+		cs := chunkSizeFor(it.Size)
+		for off := int64(0); off < it.Size; off += cs {
+			n := cs
 			if off+n > it.Size {
 				n = it.Size - off
 			}
@@ -214,6 +226,16 @@ func UploadParallel(ctx context.Context, primary *Client, extra []*Client, items
 		}
 		defer f.Close()
 		locals[i] = f
+	}
+
+	// 取消时立刻关闭额外连接（不动共享主连接），让阻塞在 WriteAt 上的并行协程马上退出。
+	if len(extra) > 0 && ctx.Done() != nil {
+		stopExtra := context.AfterFunc(ctx, func() {
+			for _, ec := range extra {
+				ec.Close()
+			}
+		})
+		defer stopExtra()
 	}
 
 	// 3. 每条连接一个工作者，从队列里取片写入
@@ -293,8 +315,20 @@ func UploadParallel(ctx context.Context, primary *Client, extra []*Client, items
 					return chunkErr != nil
 				}
 				for off := t.offset; off < t.offset+t.length && !bad(); {
+					if ctx.Err() != nil {
+						setErr(ErrCanceled)
+						break
+					}
 					n := min(int64(writeSize), t.offset+t.length-off)
-					buf := <-free // 在路上的写入满了时等一个写完
+					var buf []byte
+					select {
+					case buf = <-free: // 在路上的写入满了时等一个写完
+					case <-ctx.Done():
+						setErr(ErrCanceled)
+					}
+					if buf == nil {
+						break
+					}
 					if _, err := locals[t.item].ReadAt(buf[:n], off); err != nil && !errors.Is(err, io.EOF) {
 						free <- buf
 						setErr(err)

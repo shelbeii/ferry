@@ -391,13 +391,44 @@ func (a *Agent) monitorCheck(entries []monitorEntry, st *monitorState) ([]findin
 		byProject[entryKey(e.Project, e.Target)] = e
 	}
 	since := map[string]string{}
-	// 1. 应用
+	// 1. 应用 + Ferry 软件统一批量读一次 UnitPropsMany（含 UnitFileState），替代 2*(N+M) 次串行 systemctl 子进程
 	units := a.managedUnits()
 	names := make([]string, 0, len(units))
 	for u := range units {
 		names = append(names, u)
 	}
 	sort.Strings(names)
+	instances := a.instances()
+	var batchUnits []string
+	seenBatch := map[string]bool{}
+	addBatch := func(u string) {
+		if u != "" && !seenBatch[u] {
+			seenBatch[u] = true
+			batchUnits = append(batchUnits, u)
+		}
+	}
+	for _, u := range names {
+		addBatch(u)
+		if a.hasBootTimer(u) {
+			addBatch(bootTimer(u))
+		}
+	}
+	for _, in := range instances {
+		addBatch(in.Unit)
+	}
+	var allProps map[string]UnitProps
+	if len(batchUnits) > 0 {
+		allProps = a.Sys.UnitPropsMany(batchUnits)
+		prevProps := a.props
+		a.props = allProps
+		defer func() { a.props = prevProps }()
+	}
+	type activeProbe struct {
+		unit, app, ek string
+		path          string
+		e             monitorEntry
+	}
+	var activeProbes []activeProbe
 	for _, u := range names {
 		info := units[u]
 		ek := entryKey(info[0], info[2])
@@ -412,16 +443,21 @@ func (a *Agent) monitorCheck(entries []monitorEntry, st *monitorState) ([]findin
 			out = append(out, a.jobFindings(u, info[1], ek)...) // 定时任务：平时就是停着的，看定时器和上次运行
 			continue
 		}
-		enabled, _ := a.Sys.Shell("systemctl is-enabled "+shellQuote(u)+" 2>/dev/null", 10*time.Second)
+		p := a.unitProps(u)
+		enabled := strings.TrimSpace(p.Enabled)
+		if enabled == "" {
+			// 仅当模拟系统或极老 systemd 未返回 UnitFileState 时回退 is-enabled
+			enabled, _ = a.Sys.Shell("systemctl is-enabled "+shellQuote(u)+" 2>/dev/null", 10*time.Second)
+			enabled = strings.TrimSpace(enabled)
+		}
 		path := filepath.Join(a.Sys.UnitDir(), u)
 		delay := unitBootDelay(path)
-		if strings.TrimSpace(enabled) != "enabled" && delay > 0 && a.hasBootTimer(u) {
-			enabled = a.bootEnabled(u, strings.TrimSpace(enabled)) // 开机自启交给了定时器
+		if enabled != "enabled" && delay > 0 && a.hasBootTimer(u) {
+			enabled = a.bootEnabled(u, enabled) // 开机自启交给了定时器
 		}
-		if strings.TrimSpace(enabled) != "enabled" && !unitNoAutostart(path) {
+		if enabled != "enabled" && !unitNoAutostart(path) {
 			continue // 没设开机自启的：在服务器上用 systemctl 停掉、关掉的（autostart: false 的应用除外，它也应该在运行）
 		}
-		p := a.Sys.UnitProps(u)
 		if up, ok := sinceBoot(); ok && delay > 0 && up < time.Duration(delay)*time.Second+2*time.Minute && (p.Active == "inactive" || p.Active == "activating") {
 			continue // 开机后还在等 autostartDelay（多留 2 分钟启动）
 		}
@@ -443,16 +479,31 @@ func (a *Agent) monitorCheck(entries []monitorEntry, st *monitorState) ([]findin
 			if ok && old != cur && p.Since != "" && !plannedSince(e.Root, info[1], st.LastRun) {
 				out = append(out, finding{proto.MonitorProblem{Level: "warn", Text: fmt.Sprintf("应用 %s 重启过（%s 起），不是部署、启停引起的：可能崩溃后自动重启了，看看日志", info[1], sinceShort(p.Since))}, ek})
 			}
-			// 进程在，接口不通：假死（线程池满、Full GC、连不上数据库……）
-			if h, ok := healthOf(e, info[1], u); ok {
-				if err := a.probeAgain(h); err != nil {
-					out = append(out, finding{proto.MonitorProblem{Key: "health:" + u, Level: "bad", Text: fmt.Sprintf("应用 %s 在运行，但健康检查不通过：%v", info[1], err)}, ek})
-				}
-			}
+			activeProbes = append(activeProbes, activeProbe{unit: u, app: info[1], ek: ek, path: path, e: e})
 		}
 	}
-	// 1b. Ferry 装的软件
-	out = append(out, a.swMonitor()...)
+	// 健康探针与 Compose 栈检查并发执行，避免单个超时应用拖慢其余应用的检查
+	if len(activeProbes) > 0 {
+		probeFindings := make([][]finding, len(activeProbes))
+		eachParallel(len(activeProbes), 6, func(i int) {
+			ap := activeProbes[i]
+			if h, ok := healthOf(ap.e, ap.app, ap.unit); ok {
+				if err := a.probeAgain(h); err != nil {
+					probeFindings[i] = append(probeFindings[i], finding{proto.MonitorProblem{Key: "health:" + ap.unit, Level: "bad", Text: fmt.Sprintf("应用 %s 在运行，但健康检查不通过：%v", ap.app, err)}, ap.ek})
+				}
+			}
+			if proj, oneShot := unitComposeInfo(ap.path); proj != "" {
+				if _, ok, prob := a.checkComposeHealth(proj, oneShot); !ok {
+					probeFindings[i] = append(probeFindings[i], finding{proto.MonitorProblem{Key: "compose:" + ap.unit, Level: "bad", Text: fmt.Sprintf("应用 %s（Compose 栈 %s）：%s", ap.app, proj, prob)}, ap.ek})
+				}
+			}
+		})
+		for _, pf := range probeFindings {
+			out = append(out, pf...)
+		}
+	}
+	// 1b. Ferry 装的软件（复用已批量查询的 a.props）
+	out = append(out, a.swMonitorInstances(instances)...)
 	// 2. 磁盘
 	paths := []string{"/"}
 	maxPct := 99

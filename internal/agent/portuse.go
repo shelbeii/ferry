@@ -2,9 +2,11 @@ package agent
 
 import (
 	"archive/zip"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/captain/ferry/internal/proto"
 )
@@ -172,11 +174,60 @@ func (a *Agent) jarPath(s *proto.AppSpec) string {
 	return filepath.Join(a.releaseDir(s.Name, cur), s.FileName)
 }
 
+type jarLibsEntry struct {
+	modTime int64
+	size    int64
+	hit     map[int]bool
+}
+
+var (
+	jarLibsMu    sync.Mutex
+	jarLibsCache = map[string]jarLibsEntry{}
+)
+
 // jarLibs jar 里打包了 libPorts 中的哪些依赖（只读 zip 目录，不解压）。
+// 按 (path, mtime, size) 在进程内缓存，常驻 agent 轮询 status 时不反复打开解析几十 MB 的 fat jar。
 func jarLibs(jar string) map[int]bool {
-	hit := map[int]bool{}
 	if jar == "" {
-		return hit
+		return map[int]bool{}
+	}
+	fi, err := os.Stat(jar)
+	if err != nil {
+		return map[int]bool{}
+	}
+	mt, sz := fi.ModTime().UnixNano(), fi.Size()
+	jarLibsMu.Lock()
+	if ent, ok := jarLibsCache[jar]; ok && ent.modTime == mt && ent.size == sz {
+		cp := make(map[int]bool, len(ent.hit))
+		for k, v := range ent.hit {
+			cp[k] = v
+		}
+		jarLibsMu.Unlock()
+		return cp
+	}
+	jarLibsMu.Unlock()
+
+	hit := scanJarLibs(jar)
+	jarLibsMu.Lock()
+	if len(jarLibsCache) > 256 {
+		clear(jarLibsCache)
+	}
+	stored := make(map[int]bool, len(hit))
+	for k, v := range hit {
+		stored[k] = v
+	}
+	jarLibsCache[jar] = jarLibsEntry{modTime: mt, size: sz, hit: stored}
+	jarLibsMu.Unlock()
+	return hit
+}
+
+// jarLibsOpenHook 测试用钩子：统计实际打开 zip 的次数。
+var jarLibsOpenHook func(string)
+
+func scanJarLibs(jar string) map[int]bool {
+	hit := map[int]bool{}
+	if jarLibsOpenHook != nil {
+		jarLibsOpenHook(jar)
 	}
 	z, err := zip.OpenReader(jar)
 	if err != nil {

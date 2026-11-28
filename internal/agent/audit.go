@@ -2,6 +2,7 @@ package agent
 
 import (
 	"bufio"
+	"bytes"
 	"compress/gzip"
 	"encoding/base64"
 	"encoding/json"
@@ -50,28 +51,52 @@ func (a *Agent) auditCmd() int {
 	if a.req.AuditQuery != nil {
 		q = *a.req.AuditQuery
 	}
-	out, err := readAudit(a.ferryDir(), q)
+	limit := auditLimit(q.Limit)
+	offset := max(q.Offset, 0)
+	// 若合并 syslog 中的登录审计，需要至少 offset+limit 条再排序截取
+	mergedQuery := q
+	mergedQuery.Offset = 0
+	mergedQuery.Limit = min(offset+limit, 2000)
+	out, err := readAuditCtx(a.ferryDir(), mergedQuery, a.canceled)
 	if err != nil {
 		return a.result(proto.CodeFailed, "读审计记录失败："+err.Error(), nil)
 	}
-	if out = append(out, a.loginAudit(q)...); len(out) > 1 {
+	if login := a.loginAudit(q); len(login) > 0 {
+		out = append(out, login...)
 		sort.SliceStable(out, func(i, j int) bool { return out[i].Time.After(out[j].Time) })
-		limit := q.Limit
-		if limit <= 0 {
-			limit = 200
-		}
-		out = out[:min(len(out), limit, 2000)]
+	}
+	if offset >= len(out) {
+		out = []proto.AuditEntry{}
+	} else {
+		out = out[offset:min(len(out), offset+limit)]
 	}
 	return a.result(proto.CodeOK, "", out)
 }
 
+func auditLimit(limit int) int {
+	if limit <= 0 {
+		return 200
+	}
+	return min(limit, 2000)
+}
+
 func (a *Agent) loginAudit(q proto.AuditQuery) []proto.AuditEntry {
-	journal, err := a.Sys.Shell("journalctl -t ferry-audit --no-pager -o json -n 2000", 3*time.Second)
+	cmd := "journalctl -t ferry-audit --no-pager -o json -n 2000"
+	if !q.Since.IsZero() {
+		cmd += fmt.Sprintf(" --since @%d", q.Since.Unix())
+	}
+	if !q.Until.IsZero() {
+		cmd += fmt.Sprintf(" --until @%d", q.Until.Unix())
+	}
+	journal, err := a.Sys.Shell(cmd, 3*time.Second)
 	if err != nil {
 		return nil
 	}
 	var out []proto.AuditEntry
 	for _, line := range strings.Split(journal, "\n") {
+		if a.canceled() {
+			break
+		}
 		if !strings.Contains(line, proto.AuditJournalMarker) {
 			continue
 		}
@@ -88,7 +113,16 @@ func (a *Agent) loginAudit(q proto.AuditQuery) []proto.AuditEntry {
 		}
 		body, err := base64.RawStdEncoding.DecodeString(encoded)
 		var entry proto.AuditEntry
-		if err != nil || json.Unmarshal(body, &entry) != nil || entry.Project != a.req.Project || entry.Target != a.req.Target || entry.Time.Before(q.Since) || !auditMatch(entry, q) {
+		if err != nil || json.Unmarshal(body, &entry) != nil || entry.Project != a.req.Project || entry.Target != a.req.Target {
+			continue
+		}
+		if !q.Since.IsZero() && entry.Time.Before(q.Since) {
+			continue
+		}
+		if !q.Until.IsZero() && entry.Time.After(q.Until) {
+			continue
+		}
+		if !auditMatch(entry, q) {
 			continue
 		}
 		entry.Source = "journal:uid=" + record.UID
@@ -221,17 +255,28 @@ func rotatedAudit(dir string) []string {
 
 // readAudit 按条件读，新的在前：先读 audit.jsonl，不够再往前读轮转出去的。
 func readAudit(dir string, q proto.AuditQuery) ([]proto.AuditEntry, error) {
-	limit := q.Limit
-	if limit <= 0 {
-		limit = 200
+	return readAuditCtx(dir, q, nil)
+}
+
+func readAuditCtx(dir string, q proto.AuditQuery, canceled func() bool) ([]proto.AuditEntry, error) {
+	limit := auditLimit(q.Limit)
+	offset := max(q.Offset, 0)
+	need := offset + limit
+	if need > 4000 {
+		need = 4000
 	}
-	if limit > 2000 {
-		limit = 2000
-	}
+	pre := newAuditPrefilter(q)
 	out := []proto.AuditEntry{}
 	files := append([]string{filepath.Join(dir, auditFile)}, rotatedAudit(dir)...)
 	for i, p := range files {
-		got, older, err := readAuditFile(p, q)
+		if canceled != nil && canceled() {
+			break
+		}
+		remain := need - len(out)
+		if remain <= 0 {
+			break
+		}
+		got, older, err := readAuditFileBack(p, q, pre, remain, canceled)
 		if err != nil {
 			if os.IsNotExist(err) {
 				continue
@@ -241,52 +286,186 @@ func readAudit(dir string, q proto.AuditQuery) ([]proto.AuditEntry, error) {
 			}
 			continue
 		}
-		for j := len(got) - 1; j >= 0 && len(out) < limit; j-- {
-			out = append(out, got[j])
-		}
-		if len(out) >= limit || older {
+		out = append(out, got...)
+		if len(out) >= need || older {
 			break
 		}
 	}
-	return out, nil
+	if offset >= len(out) {
+		return []proto.AuditEntry{}, nil
+	}
+	return out[offset:min(len(out), offset+limit)], nil
 }
 
-// readAuditFile 一个文件里符合条件的（按时间先后）；older 为 true 表示这个文件里已经有早于 Since 的，不用再往前读了。
-func readAuditFile(p string, q proto.AuditQuery) (list []proto.AuditEntry, older bool, err error) {
+type auditPrefilter struct {
+	kindNeed  []byte
+	actorFold []byte
+	queryFold []byte
+}
+
+func newAuditPrefilter(q proto.AuditQuery) auditPrefilter {
+	var pf auditPrefilter
+	if k := q.Kind; k != "" {
+		if strings.HasSuffix(k, "-") {
+			pf.kindNeed = []byte(`"kind":"` + k)
+		} else {
+			pf.kindNeed = []byte(`"kind":"` + k + `"`)
+		}
+	}
+	if a := strings.TrimSpace(q.Actor); a != "" {
+		if b := []byte(a); !needsJSONEscape(b) {
+			pf.actorFold = lowerASCII(b)
+		}
+	}
+	if kw := strings.TrimSpace(q.Query); kw != "" {
+		if b := []byte(kw); !needsJSONEscape(b) {
+			pf.queryFold = lowerASCII(b)
+		}
+	}
+	return pf
+}
+
+func (pf auditPrefilter) quick(line []byte) bool {
+	if len(pf.kindNeed) > 0 && !bytes.Contains(line, pf.kindNeed) {
+		return false
+	}
+	if len(pf.actorFold) > 0 && !containsFold(line, pf.actorFold) {
+		return false
+	}
+	if len(pf.queryFold) > 0 && !containsFold(line, pf.queryFold) {
+		return false
+	}
+	return true
+}
+
+// readAuditFileBack 读取单个审计文件并返回最新在前的匹配记录（最多 need 条）。
+// 普通 audit.jsonl 从文件尾部 64KB/128KB 分块逆序读取，满足 need 条或时间早于 Since 即提前停止；
+// 轮转的 .jsonl.gz 流式扫描并按有界环形缓冲仅保留最新的 need 条。
+func readAuditFileBack(p string, q proto.AuditQuery, pre auditPrefilter, need int, canceled func() bool) (list []proto.AuditEntry, older bool, err error) {
 	f, err := os.Open(p)
 	if err != nil {
 		return nil, false, err
 	}
 	defer f.Close()
-	var r io.Reader = f
-	if strings.HasSuffix(p, ".gz") {
-		zr, err := gzip.NewReader(f)
+	if !strings.HasSuffix(p, ".gz") {
+		st, err := f.Stat()
 		if err != nil {
 			return nil, false, err
 		}
-		defer zr.Close()
-		r = zr
+		if st.Size() == 0 {
+			return nil, false, nil
+		}
+		// 容忍多进程并发追加时的极小时间戳乱序（10 秒窗口）后再提前截断
+		stopBefore := time.Time{}
+		if !q.Since.IsZero() {
+			stopBefore = q.Since.Add(-10 * time.Second)
+		}
+		err = eachLineBackCancel(f, st.Size(), canceled, func(line []byte) bool {
+			// 快速提取时间判断早停（仅对标准 {"time":"..."} 紧凑格式生效）
+			if !q.Since.IsZero() && bytes.HasPrefix(line, historyTimeKey) {
+				if t, ok := lineTime(line); ok {
+					if t.Before(q.Since) {
+						older = true
+						if t.Before(stopBefore) {
+							return false
+						}
+						return true
+					}
+					if !q.Until.IsZero() && t.After(q.Until) {
+						return true
+					}
+				}
+			}
+			if !pre.quick(line) {
+				return true
+			}
+			var e proto.AuditEntry
+			if json.Unmarshal(line, &e) != nil {
+				return true
+			}
+			if !q.Since.IsZero() && e.Time.Before(q.Since) {
+				older = true
+				if e.Time.Before(stopBefore) {
+					return false
+				}
+				return true
+			}
+			if !q.Until.IsZero() && e.Time.After(q.Until) {
+				return true
+			}
+			if !auditMatch(e, q) {
+				return true
+			}
+			list = append(list, e)
+			return len(list) < need
+		})
+		return list, older, err
 	}
-	sc := bufio.NewScanner(r)
+
+	zr, err := gzip.NewReader(f)
+	if err != nil {
+		return nil, false, err
+	}
+	defer zr.Close()
+	sc := bufio.NewScanner(zr)
 	sc.Buffer(make([]byte, 64<<10), 1<<20)
+	ring := make([]proto.AuditEntry, 0, min(need, 256))
+	ringStart := 0
 	for sc.Scan() {
+		if canceled != nil && canceled() {
+			break
+		}
+		line := sc.Bytes()
+		if !pre.quick(line) {
+			if !q.Since.IsZero() && bytes.HasPrefix(line, historyTimeKey) {
+				if t, ok := lineTime(line); ok && t.Before(q.Since) {
+					older = true
+				}
+			}
+			continue
+		}
 		var e proto.AuditEntry
-		if json.Unmarshal(sc.Bytes(), &e) != nil {
+		if json.Unmarshal(line, &e) != nil {
 			continue
 		}
 		if !q.Since.IsZero() && e.Time.Before(q.Since) {
 			older = true
 			continue
 		}
+		if !q.Until.IsZero() && e.Time.After(q.Until) {
+			continue
+		}
 		if !auditMatch(e, q) {
 			continue
 		}
-		list = append(list, e)
+		if len(ring) < need {
+			ring = append(ring, e)
+		} else {
+			ring[ringStart] = e
+			ringStart = (ringStart + 1) % need
+		}
 	}
-	return list, older, sc.Err()
+	if len(ring) == 0 {
+		return nil, older, sc.Err()
+	}
+	// 环形缓冲里是旧到新，反转为新到旧
+	out := make([]proto.AuditEntry, 0, len(ring))
+	if len(ring) < need || ringStart == 0 {
+		for i := len(ring) - 1; i >= 0; i-- {
+			out = append(out, ring[i])
+		}
+	} else {
+		for i := ringStart - 1; i >= 0; i-- {
+			out = append(out, ring[i])
+		}
+		for i := len(ring) - 1; i >= ringStart; i-- {
+			out = append(out, ring[i])
+		}
+	}
+	return out, older, sc.Err()
 }
 
-// auditMatch 类型（以 - 结尾按前缀）、操作人（含这几个字）对得上。
+// auditMatch 类型（以 - 结尾按前缀）、操作人（含这几个字）、关键词对得上。
 func auditMatch(e proto.AuditEntry, q proto.AuditQuery) bool {
 	if k := q.Kind; k != "" {
 		if strings.HasSuffix(k, "-") {
@@ -299,6 +478,14 @@ func auditMatch(e proto.AuditEntry, q proto.AuditQuery) bool {
 	}
 	if q.Actor != "" && !strings.Contains(strings.ToLower(e.Actor), strings.ToLower(q.Actor)) {
 		return false
+	}
+	if kw := strings.ToLower(strings.TrimSpace(q.Query)); kw != "" {
+		if !strings.Contains(strings.ToLower(e.Object), kw) &&
+			!strings.Contains(strings.ToLower(e.Detail), kw) &&
+			!strings.Contains(strings.ToLower(e.Error), kw) &&
+			!strings.Contains(strings.ToLower(e.Actor), kw) {
+			return false
+		}
 	}
 	return true
 }

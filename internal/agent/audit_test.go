@@ -225,3 +225,57 @@ func TestAuditRotate(t *testing.T) {
 		t.Fatalf("%d", len(got))
 	}
 }
+
+func TestAuditTailReadFiltersOffsetAndJournalSince(t *testing.T) {
+	dir := t.TempDir()
+	base := time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC)
+	var b bytes.Buffer
+	for i := 0; i < 400; i++ {
+		e := proto.AuditEntry{
+			Time:   base.Add(time.Duration(i) * time.Minute),
+			Actor:  fmt.Sprintf("user%d", i%3),
+			Kind:   "file-save",
+			Object: fmt.Sprintf("/srv/conf/%03d.yaml", i),
+			Detail: fmt.Sprintf("update item %03d", i),
+			Result: "ok",
+		}
+		if i%2 == 0 {
+			e.Kind = "deploy"
+		}
+		raw, _ := json.Marshal(e)
+		b.Write(raw)
+		b.WriteByte('\n')
+	}
+	if err := os.WriteFile(filepath.Join(dir, auditFile), b.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Offset + Limit + Query + Since/Until 组合筛选
+	got, err := readAudit(dir, proto.AuditQuery{
+		Kind:   "file-save",
+		Query:  "item 39",
+		Since:  base.Add(380 * time.Minute),
+		Until:  base.Add(398 * time.Minute),
+		Offset: 1,
+		Limit:  2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 符合 390..398 的奇数项有 397, 395, 393, 391；跳过 1 条（397），取 2 条 → 395, 393
+	if len(got) != 2 || got[0].Object != "/srv/conf/395.yaml" || got[1].Object != "/srv/conf/393.yaml" {
+		t.Fatalf("尾部逆序分块与筛选结果不对：%+v", got)
+	}
+
+	// 验证 loginAudit 带 --since 与 --until
+	f := newFake(t)
+	a := &Agent{Sys: f, req: &proto.Request{Root: f.root, FerryDir: dir, Project: "p", Target: "t"}}
+	since := base.Add(10 * time.Minute)
+	until := base.Add(20 * time.Minute)
+	_ = a.loginAudit(proto.AuditQuery{Since: since, Until: until})
+	joined := strings.Join(f.calls, "\n")
+	if !strings.Contains(joined, fmt.Sprintf("--since @%d", since.Unix())) ||
+		!strings.Contains(joined, fmt.Sprintf("--until @%d", until.Unix())) {
+		t.Fatalf("loginAudit 未下推 --since/--until：%s", joined)
+	}
+}

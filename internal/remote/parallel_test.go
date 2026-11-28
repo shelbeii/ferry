@@ -39,3 +39,15 @@ func TestUploadState(t *testing.T) {
 		t.Fatalf("reset 后 done=%d", st.Done())
 	}
 }
+
+func TestChunkSizeFor(t *testing.T) {
+	if got := chunkSizeFor(6 << 20); got != smallChunkSize {
+		t.Fatalf("6MB 文件应使用 1MB 切片，实际 %d", got)
+	}
+	if got := chunkSizeFor(16 << 20); got != smallChunkSize {
+		t.Fatalf("16MB 文件应使用 1MB 切片，实际 %d", got)
+	}
+	if got := chunkSizeFor(32 << 20); got != chunkSize {
+		t.Fatalf("32MB 文件应使用 4MB 切片，实际 %d", got)
+	}
+}

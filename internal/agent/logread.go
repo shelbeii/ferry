@@ -142,7 +142,7 @@ func (src *logSource) each(files []proto.LogFile, tail int64, fn func(name strin
 			}
 			var r io.Reader = file
 			var skip int64
-			if tail > 0 && f.Size > tail && !strings.HasSuffix(f.Path, ".gz") {
+			if tail > 0 && f.Size > tail && !strings.HasSuffix(strings.ToLower(f.Path), ".gz") {
 				if _, err := file.Seek(f.Size-tail, io.SeekStart); err == nil {
 					br := bufio.NewReader(file)
 					head, _ := br.ReadString('\n') // 开头多半是半行，丢掉
@@ -170,6 +170,7 @@ func (src *logSource) each(files []proto.LogFile, tail int64, fn func(name strin
 	if err != nil {
 		return errors.New("日志归档已损坏：" + err.Error())
 	}
+	defer gz.Close()
 	tr := tar.NewReader(gz)
 	for {
 		h, err := tr.Next()
@@ -251,7 +252,7 @@ func (a *Agent) logread() int {
 	if err != nil {
 		return a.result(proto.CodeBadInput, err.Error(), nil)
 	}
-	text, err := src.tail(file, n, a.req.Around)
+	text, err := src.tailAt(file, n, a.req.Around, a.req.AroundOffset, a.canceled)
 	if err != nil {
 		return a.result(proto.CodeFailed, err.Error(), nil)
 	}
@@ -260,6 +261,11 @@ func (a *Agent) logread() int {
 
 // tail 读文件 file（可以有通配符：最近修改的那个）的最后 n 行，或第 around 行附近。
 func (src *logSource) tail(file string, n, around int) (proto.LogText, error) {
+	return src.tailAt(file, n, around, 0, nil)
+}
+
+// tailAt 支持按字节偏移（aroundOff > 0）O(1) Seek 定位上下文，压缩文件或未提供偏移时回退按行号或尾部读取。
+func (src *logSource) tailAt(file string, n, around int, aroundOff int64, canceled func() bool) (proto.LogText, error) {
 	files := src.match(file)
 	if len(files) == 0 {
 		if hasGlob(file) {
@@ -271,10 +277,18 @@ func (src *logSource) tail(file string, n, around int) (proto.LogText, error) {
 	var text proto.LogText
 	found := false
 	err := src.each(files[:1], 0, func(_ string, r io.Reader, _ int64) error {
+		if canceled != nil && canceled() {
+			return errCanceled
+		}
 		found = true
 		switch f, ok := r.(*os.File); {
+		case ok && aroundOff > 0:
+			text = aroundOffsetFile(f, aroundOff, n, around)
 		case around > 0:
-			text = aroundLines(r, around, n/2)
+			text = aroundLinesCancel(r, around, n/2, canceled)
+			if canceled != nil && canceled() {
+				return errCanceled
+			}
 		case ok: // 没压缩的文件：从末尾往前读，大文件不用从头读
 			text = tailOpenFile(f, n)
 		default:
@@ -336,23 +350,131 @@ func tailEnd(f io.ReaderAt, size int64, n int) proto.LogText {
 	return text
 }
 
+// aroundOffsetFile 按字节偏移 O(1) 读取普通日志文件的前后上下文；如同时已知行号 around，会推算精确 First 行号。
+func aroundOffsetFile(f *os.File, offset int64, n, around int) proto.LogText {
+	st, err := f.Stat()
+	if err != nil {
+		if around > 0 {
+			return aroundLines(f, around, n/2)
+		}
+		return tailLines(f, n)
+	}
+	text := aroundOffset(f, st.Size(), offset, n)
+	if around > 0 && text.Highlight > 0 && text.First == 0 {
+		text.First = max(1, around-(text.Highlight-1))
+	}
+	return text
+}
+
+// aroundOffset 从 offset 向前块读凑出 half 行，再向后读取目标行及后续 half 行，全过程仅访问 offset 附近局部字节。
+func aroundOffset(f io.ReaderAt, size, offset int64, n int) proto.LogText {
+	if size <= 0 {
+		return proto.LogText{Lines: []string{}}
+	}
+	half := max(n/2, 20)
+	if offset < 0 {
+		offset = 0
+	}
+	if offset >= size {
+		offset = size - 1
+	}
+	const chunk = 64 << 10
+	const maxBack = 4 << 20
+	// 从 offset 向前找第 (half + 1) 个换行符（offset 前最近的一个 \n 是前一行结尾）
+	off := offset
+	start := int64(0)
+	skipFirstPartial := false
+	nl := 0
+	buf := make([]byte, chunk)
+	for off > 0 && offset-off < maxBack {
+		step := min(int64(chunk), off)
+		off -= step
+		b := buf[:step]
+		k, err := f.ReadAt(b, off)
+		b = b[:k]
+		for i := len(b) - 1; i >= 0; i-- {
+			if b[i] != '\n' {
+				continue
+			}
+			nl++
+			if nl == half+1 {
+				start = off + int64(i) + 1
+				goto foundStart
+			}
+		}
+		if err != nil && err != io.EOF {
+			break
+		}
+	}
+	start = off
+	if start > 0 {
+		skipFirstPartial = true
+	}
+
+foundStart:
+	lr := newLineReader(io.NewSectionReader(f, start, size-start))
+	if skipFirstPartial {
+		lr.next()
+	}
+	var out []string
+	highlight := 0
+	after := 0
+	maxTotal := half*2 + 2
+	for len(out) < maxTotal {
+		line, lineRelOff, ok := lr.next()
+		if !ok {
+			break
+		}
+		lineStart := start + lineRelOff
+		lineEnd := start + lr.off
+		out = append(out, clipLineBytes(line))
+		if highlight == 0 && (lineStart >= offset || (lineStart <= offset && offset < lineEnd)) {
+			highlight = len(out)
+		} else if highlight > 0 {
+			after++
+			if after >= half {
+				break
+			}
+		}
+	}
+	if out == nil {
+		out = []string{}
+	}
+	first := 0
+	if start == 0 && !skipFirstPartial && len(out) > 0 {
+		first = 1
+	}
+	return proto.LogText{Lines: out, Truncated: start > 0, First: first, Highlight: highlight}
+}
+
 // aroundLines 第 line 行前后各 half 行（单行过长时截断）。
 func aroundLines(r io.Reader, line, half int) proto.LogText {
+	return aroundLinesCancel(r, line, half, nil)
+}
+
+func aroundLinesCancel(r io.Reader, line, half int, canceled func() bool) proto.LogText {
 	if half < 20 {
 		half = 20
 	}
 	from := max(1, line-half)
 	to := line + half
 	var out []string
-	sc := newLineScanner(r)
-	for i := 1; sc.Scan(); i++ {
+	lr := newLineReader(r)
+	for i := 1; ; i++ {
+		if i&1023 == 0 && canceled != nil && canceled() {
+			break
+		}
+		b, _, ok := lr.next()
+		if !ok {
+			break
+		}
 		if i < from {
 			continue
 		}
 		if i > to {
 			break
 		}
-		out = append(out, clipLine(sc.Text()))
+		out = append(out, clipLineBytes(b))
 	}
 	return proto.LogText{Lines: out, Truncated: from > 1, First: from}
 }
@@ -367,11 +489,61 @@ func clipLine(s string) string {
 	return s
 }
 
-// newLineScanner 按行读；超长的行不会让它停下（截断处理在 clipLine）。
-func newLineScanner(r io.Reader) *bufio.Scanner {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 64<<10), 8<<20)
-	return sc
+func clipLineBytes(b []byte) string {
+	if len(b) > 0 && b[len(b)-1] == '\r' {
+		b = b[:len(b)-1]
+	}
+	if len(b) > maxLine {
+		return string(b[:maxLine]) + " …（这一行太长，已截断）"
+	}
+	return string(b)
+}
+
+// lineReader 零分配按行读取并记录精确字节偏移；单行超过 8MB 时截断保留前段不报错。
+type lineReader struct {
+	br  *bufio.Reader
+	buf []byte
+	off int64
+}
+
+func newLineReader(r io.Reader) *lineReader {
+	return &lineReader{br: bufio.NewReaderSize(r, 64<<10)}
+}
+
+func (lr *lineReader) next() (line []byte, startOff int64, ok bool) {
+	const maxScanLine = 8 << 20
+	startOff = lr.off
+	lr.buf = lr.buf[:0]
+	truncated := false
+	for {
+		chunk, err := lr.br.ReadSlice('\n')
+		lr.off += int64(len(chunk))
+		if !truncated {
+			if len(lr.buf)+len(chunk) > maxScanLine {
+				rem := maxScanLine - len(lr.buf)
+				if rem > 0 {
+					lr.buf = append(lr.buf, chunk[:rem]...)
+				}
+				truncated = true
+			} else {
+				lr.buf = append(lr.buf, chunk...)
+			}
+		}
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		if len(lr.buf) == 0 && !truncated && err != nil {
+			return nil, startOff, false
+		}
+		b := lr.buf
+		if len(b) > 0 && b[len(b)-1] == '\n' {
+			b = b[:len(b)-1]
+		}
+		if len(b) > 0 && b[len(b)-1] == '\r' {
+			b = b[:len(b)-1]
+		}
+		return b, startOff, true
+	}
 }
 
 // ---------------------------------------------------------------- 搜索
@@ -381,16 +553,23 @@ const maxGrepMatches = 1000
 // maxGrepBytes 搜索时每个大文件只看最近这么多字节（测试里改小）。要搜完整文件用 GrepAll。
 var maxGrepBytes = 128 << 20
 
-// countLinesBefore 数文件前 skip 个字节里有多少行：只在搜到结果、要给出真实行号时才读这一段。
-func countLinesBefore(base, name string, skip int64) int {
+// maxExactLinePrefix 末尾窗口搜索时，跳过的前缀不超过此字节数才补算精确行号；
+// 超过（GB 级超大日志）则跳过全前缀扫盘，靠 Match.Offset 实现 O(1) 上下文跳转。
+var maxExactLinePrefix int64 = 64 << 20
+
+// countLinesBefore 数文件前 skip 个字节里有多少行：支持取消中断。
+func countLinesBefore(base, name string, skip int64, canceled func() bool) (int, bool) {
 	f, err := openRegular(base, filepath.FromSlash(name))
 	if err != nil {
-		return 0
+		return 0, false
 	}
 	defer f.Close()
 	buf := make([]byte, 256<<10)
 	n := 0
 	for off := int64(0); off < skip; {
+		if canceled != nil && canceled() {
+			return 0, true
+		}
 		k, err := f.ReadAt(buf[:min(int64(len(buf)), skip-off)], off)
 		n += bytes.Count(buf[:k], []byte{'\n'})
 		off += int64(k)
@@ -398,7 +577,7 @@ func countLinesBefore(base, name string, skip int64) int {
 			break
 		}
 	}
-	return n
+	return n, false
 }
 
 // loggrep 在某次运行的日志文件里找包含关键字的行（LogFile 为空 = 全部文件，可以写通配符）。
@@ -430,7 +609,7 @@ func (a *Agent) loggrep() int {
 	res := proto.LogSearch{Matches: []proto.LogMatch{}}
 	total := 0
 	// 大文件只搜最近 maxGrepBytes：GB 级日志从头读一遍要几十秒，而要看的多半是最近的。
-	// 搜到结果时再数一遍前面有多少行，行号照样是文件里的真实行号（点进去看前后不受影响）。
+	// 普通文件每条结果都记录字节偏移 Offset，点击可 O(1) 定位上下文；跳过前段 <= maxExactLinePrefix 时补算精确行号。
 	tail := int64(maxGrepBytes)
 	if a.req.GrepAll {
 		tail = 0
@@ -444,24 +623,39 @@ func (a *Agent) loggrep() int {
 		if a.canceled() {
 			return errCanceled
 		}
+		isPlain := src.TarGz == "" && !strings.HasSuffix(strings.ToLower(name), ".gz")
 		if skip > 0 {
 			res.TailBytes = tail
 			if len(ms) > 0 {
-				base := countLinesBefore(src.Base, name, skip)
-				for i := range ms {
-					ms[i].Line += base
+				if skip <= maxExactLinePrefix {
+					base, stopped := countLinesBefore(src.Base, name, skip, a.canceled)
+					if stopped {
+						return errCanceled
+					}
+					for i := range ms {
+						ms[i].Line += base
+					}
+				} else {
+					for i := range ms {
+						ms[i].Line = 0
+					}
 				}
 			}
 		}
 		for i := range ms {
 			ms[i].File = name
+			if isPlain {
+				ms[i].Offset += skip
+			} else {
+				ms[i].Offset = 0
+			}
 		}
 		per[name] = ms
 		total += len(ms)
-		if more || total >= limit {
-			res.Truncated = res.Truncated || more
+		if more {
+			res.Truncated = true
 		}
-		if total >= limit && src.TarGz == "" {
+		if total >= limit && (src.TarGz == "" || res.Truncated) {
 			res.Truncated = true
 			return errStop
 		}
@@ -476,44 +670,136 @@ func (a *Agent) loggrep() int {
 	return a.result(proto.CodeOK, "", res)
 }
 
+// makeByteMatcher 构造字节级关键字匹配器：ASCII 与无大小写变化的 UTF-8（如中文）均走零分配字节匹配。
+func makeByteMatcher(kw string, caseSensitive bool) func([]byte) bool {
+	if caseSensitive {
+		needle := []byte(kw)
+		return func(b []byte) bool { return bytes.Contains(b, needle) }
+	}
+	ascii := true
+	for i := 0; i < len(kw); i++ {
+		if kw[i] >= 0x80 {
+			ascii = false
+			break
+		}
+	}
+	if ascii {
+		needle := make([]byte, len(kw))
+		for i := 0; i < len(kw); i++ {
+			c := kw[i]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			needle[i] = c
+		}
+		return func(b []byte) bool { return bytesContainsASCIIFold(b, needle) }
+	}
+	if strings.ToLower(kw) == strings.ToUpper(kw) {
+		needle := []byte(kw)
+		return func(b []byte) bool { return bytes.Contains(b, needle) }
+	}
+	lower := strings.ToLower(kw)
+	return func(b []byte) bool { return strings.Contains(strings.ToLower(string(b)), lower) }
+}
+
+func bytesContainsASCIIFold(hay, lowerNeedle []byte) bool {
+	n := len(lowerNeedle)
+	if n == 0 {
+		return true
+	}
+	if len(hay) < n {
+		return false
+	}
+	first := lowerNeedle[0]
+	firstUp := first
+	if first >= 'a' && first <= 'z' {
+		firstUp = first - ('a' - 'A')
+	}
+	limit := len(hay) - n
+	for i := 0; i <= limit; i++ {
+		c := hay[i]
+		if c != first && c != firstUp {
+			continue
+		}
+		ok := true
+		for j := 1; j < n; j++ {
+			hc := hay[i+j]
+			if hc >= 'A' && hc <= 'Z' {
+				hc += 'a' - 'A'
+			}
+			if hc != lowerNeedle[j] {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return true
+		}
+	}
+	return false
+}
+
 // grepReader 找包含 kw 的行，最多 limit 条；more 为 true 表示后面还有。
 func grepReader(r io.Reader, kw string, caseSensitive bool, ctx, limit int) (out []proto.LogMatch, more bool) {
+	match := makeByteMatcher(kw, caseSensitive)
 	if limit <= 0 {
-		return nil, grepAny(r, kw, caseSensitive) // 已经够了：只看还有没有
+		return nil, grepAnyMatch(r, match) // 已经够了：只看还有没有
 	}
-	needle := kw
-	if !caseSensitive {
-		needle = strings.ToLower(kw)
-	}
-	var before []string
+	var before [][]byte
 	var open []int // 还在收集「后面几行」的结果
-	sc := newLineScanner(r)
-	for i := 1; sc.Scan(); i++ {
-		line := clipLine(sc.Text())
-		for j := 0; j < len(open); {
-			m := &out[open[j]]
-			m.After = append(m.After, line)
-			if len(m.After) >= ctx {
-				open = append(open[:j], open[j+1:]...)
-				continue
+	lr := newLineReader(r)
+	for i := 1; ; i++ {
+		raw, startOff, ok := lr.next()
+		if !ok {
+			break
+		}
+		clipped := ""
+		getClipped := func() string {
+			if clipped == "" && len(raw) > 0 {
+				clipped = clipLineBytes(raw)
 			}
-			j++
+			return clipped
 		}
-		hay := line
-		if !caseSensitive {
-			hay = strings.ToLower(line)
+		if len(open) > 0 {
+			line := getClipped()
+			for j := 0; j < len(open); {
+				m := &out[open[j]]
+				m.After = append(m.After, line)
+				if len(m.After) >= ctx {
+					open = append(open[:j], open[j+1:]...)
+					continue
+				}
+				j++
+			}
 		}
-		if strings.Contains(hay, needle) {
+		// 截断前的原始行和截断后的显示行一致地匹配（只搜可见部分，避免 8MB 单行无意义扫描）
+		scanSlice := raw
+		if len(scanSlice) > maxLine {
+			scanSlice = scanSlice[:maxLine]
+		}
+		if match(scanSlice) {
 			if len(out) >= limit {
 				return out, true
 			}
-			out = append(out, proto.LogMatch{Line: i, Text: line, Before: append([]string{}, before...)})
+			var prev []string
+			if len(before) > 0 {
+				prev = make([]string, len(before))
+				for k, b := range before {
+					prev[k] = clipLineBytes(b)
+				}
+			}
+			out = append(out, proto.LogMatch{Line: i, Offset: startOff, Text: getClipped(), Before: prev})
 			if ctx > 0 {
 				open = append(open, len(out)-1)
 			}
 		}
 		if ctx > 0 {
-			before = append(before, line)
+			keep := raw
+			if len(keep) > maxLine {
+				keep = keep[:maxLine]
+			}
+			cp := append([]byte(nil), keep...)
+			before = append(before, cp)
 			if len(before) > ctx {
 				before = before[1:]
 			}
@@ -523,19 +809,18 @@ func grepReader(r io.Reader, kw string, caseSensitive bool, ctx, limit int) (out
 }
 
 func grepAny(r io.Reader, kw string, caseSensitive bool) bool {
-	needle := kw
-	if !caseSensitive {
-		needle = strings.ToLower(kw)
-	}
-	sc := newLineScanner(r)
-	for sc.Scan() {
-		hay := sc.Text()
-		if !caseSensitive {
-			hay = strings.ToLower(hay)
+	return grepAnyMatch(r, makeByteMatcher(kw, caseSensitive))
+}
+
+func grepAnyMatch(r io.Reader, match func([]byte) bool) bool {
+	lr := newLineReader(r)
+	for {
+		raw, _, ok := lr.next()
+		if !ok {
+			return false
 		}
-		if strings.Contains(hay, needle) {
+		if match(raw) {
 			return true
 		}
 	}
-	return false
 }

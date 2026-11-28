@@ -32,6 +32,17 @@ func (a *Agent) logtail() int {
 	out := proto.LogTail{Run: run, Text: proto.LogText{Lines: []string{}}}
 	follow := a.req.LogFollow && run.Current
 
+	if svc := strings.TrimSpace(a.req.LogService); svc != "" {
+		if !a.req.LogJournal || a.req.LogFile != "" {
+			return a.result(proto.CodeBadInput, "指定 service 查看 Compose 子服务日志时不能同时指定日志文件", nil)
+		}
+		tail, err := a.composeServiceTail(s, svc, run, n, follow)
+		if err != nil {
+			return a.result(proto.CodeBadInput, err.Error(), nil)
+		}
+		return a.result(proto.CodeOK, "", tail)
+	}
+
 	if a.req.LogJournal {
 		sh := func(cmd string) (string, error) { return a.Sys.Shell(cmd+" 2>/dev/null", 2*time.Minute) }
 		lines, cursor, err := journalTail(sh, s.Unit, run, n)
@@ -66,8 +77,8 @@ func (a *Agent) logtail() int {
 	if !validLogPath(rel) {
 		return a.result(proto.CodeBadInput, "日志文件路径无效："+rel, nil)
 	}
-	if a.req.Around > 0 || strings.HasSuffix(strings.ToLower(rel), ".gz") {
-		follow = false // 看某一行附近、压缩的旧日志：不会再有新内容
+	if a.req.Around > 0 || a.req.AroundOffset > 0 || strings.HasSuffix(strings.ToLower(rel), ".gz") {
+		follow = false // 看某一行/偏移附近、压缩的旧日志：不会再有新内容
 	}
 	if follow && run.Dir != "" {
 		p := path.Join(run.Dir, rel)
@@ -94,25 +105,64 @@ func (a *Agent) logtail() int {
 		out.Path, out.Follow = p, fmt.Sprintf("tail -c +%d -F -- %s", st.Size()+1, shellQuote(p))
 		return a.result(proto.CodeOK, "", out)
 	}
-	src, err := a.logSource(s, run.Release, run.ID)
+	src, err := a.logSourceForRun(s, run)
 	if err != nil {
 		return a.result(proto.CodeBadInput, err.Error(), nil)
 	}
-	if out.Text, err = src.tail(rel, n, a.req.Around); err != nil {
+	if out.Text, err = src.tailAt(rel, n, a.req.Around, a.req.AroundOffset, a.canceled); err != nil {
 		return a.result(proto.CodeFailed, err.Error(), nil)
 	}
 	return a.result(proto.CodeOK, "", out)
 }
 
-// pickRun 要看的那次运行：release、id 都为空 = 当前运行；release 有、id 为空 = 这个版本最近一次归档的。
-func (a *Agent) pickRun(s *proto.AppSpec, release, id string) (proto.LogRun, error) {
-	for _, r := range a.logRuns(s) {
-		if (release == "" && id == "" && r.Current) || (release != "" && r.Release == release && !r.Current && (id == "" || r.ID == id)) {
-			return r, nil
+// logSourceForRun 直接复用已定位好的 LogRun 构造 logSource，避免 logtail 重复扫目录。
+func (a *Agent) logSourceForRun(s *proto.AppSpec, run proto.LogRun) (*logSource, error) {
+	if run.Current {
+		if run.Dir == "" {
+			return nil, errors.New("还没有部署过")
 		}
+		return &logSource{Base: run.Dir, Files: run.Files}, nil
 	}
+	if run.Dir != "" {
+		return &logSource{Base: run.Dir, Files: run.Files}, nil
+	}
+	dir := a.logsDir(s.Name, run.Release)
+	if p := filepath.Join(dir, ".pending-"+run.ID); isDir(p) {
+		return &logSource{Base: p, Files: run.Files}, nil
+	}
+	return &logSource{TarGz: filepath.Join(dir, run.ID+".tar.gz"), Files: run.Files}, nil
+}
+
+// pickRun 定向定位要看的那次运行：
+// - release、id 都为空：仅读取当前运行元数据（不扫描任何历史版本目录）；
+// - 指定 release：仅读取该版本的归档，不扫描其他历史版本。
+func (a *Agent) pickRun(s *proto.AppSpec, release, id string) (proto.LogRun, error) {
 	if release == "" && id == "" {
-		return proto.LogRun{Current: true}, nil // 还没部署过：只看服务输出
+		cur := a.current(s.Name)
+		if cur == "" {
+			return proto.LogRun{Current: true, Files: []proto.LogFile{}}, nil // 还没部署过：只看服务输出
+		}
+		r := proto.LogRun{Release: cur, Current: true, Files: []proto.LogFile{}}
+		if run := a.readRun(s.Name); run.Release == cur {
+			r.Start = run.Start
+		}
+		base, dirs := a.currentLogs(s, cur)
+		r.Dir = base
+		// journald 模式只需 Start/Dir 元数据，无需 WalkDir 扫描磁盘日志文件
+		if !a.req.LogJournal {
+			r.Files, r.Size = listFiles(base, dirs)
+			if r.Files == nil {
+				r.Files = []proto.LogFile{}
+			}
+		}
+		return r, nil
+	}
+	if release != "" && reID.MatchString(release) {
+		for _, r := range a.archivedRuns(s.Name, release) {
+			if id == "" || r.ID == id {
+				return r, nil
+			}
+		}
 	}
 	if id != "" {
 		return proto.LogRun{}, fmt.Errorf("没有版本 %s 以前运行的日志（%s）", release, id)

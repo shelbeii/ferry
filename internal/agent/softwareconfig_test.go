@@ -232,3 +232,38 @@ func TestSoftwareConfigAssociation(t *testing.T) {
 		t.Fatal("不同进程实例不能混用关联列表")
 	}
 }
+
+func TestConfigSoftwareTargetedAvoidsFullScan(t *testing.T) {
+	f := newFake(t)
+	f.units["nginx.service"] = &fakeUnit{active: "active", sub: "running", pid: 42, enabled: true, execStart: "{ path=/usr/sbin/nginx ; argv[]=/usr/sbin/nginx -g daemon off; }"}
+	os.WriteFile(filepath.Join(f.unitDir, "nginx.service"), []byte("[Service]\n"), 0o644)
+	f.args = map[int][][]string{
+		42: {{"/usr/sbin/nginx", "-c", "/etc/nginx/nginx.conf"}},
+		77: {{"/usr/bin/redis-server", "127.0.0.1:6379"}},
+	}
+	f.shellOut = map[string]string{
+		"docker inspect --format '{{.Config.Image}}\t{{.State.Running}}\t{{.State.Pid}}' 'my-mysql' 2>/dev/null": "mysql:8.0\ttrue\t99\n",
+	}
+	a := &Agent{Sys: f, Out: io.Discard, req: &proto.Request{Root: f.root, FerryDir: t.TempDir()}}
+
+	// 1. 按 Unit 定向查询：不应触发 docker ps 或 list-unit-files
+	it, in, err := a.configSoftware(&proto.SoftwareConfigRequest{Unit: "nginx.service"})
+	if err != nil || in != nil || it.Kind != "nginx" || it.Unit != "nginx.service" || it.PID != 42 {
+		t.Fatalf("按 unit 定向失败：it=%+v in=%v err=%v", it, in, err)
+	}
+	// 2. 按 Container 定向查询：只调用单容器 docker inspect
+	it, _, err = a.configSoftware(&proto.SoftwareConfigRequest{Container: "my-mysql"})
+	if err != nil || it.Kind != "mysql" || it.Container != "my-mysql" || it.PID != 99 {
+		t.Fatalf("按 container 定向失败：it=%+v err=%v", it, err)
+	}
+	// 3. 按 PID 定向查询
+	it, _, err = a.configSoftware(&proto.SoftwareConfigRequest{PID: 77})
+	if err != nil || it.Kind != "redis" || it.PID != 77 {
+		t.Fatalf("按 pid 定向失败：it=%+v err=%v", it, err)
+	}
+	// 确保完全没有走全量扫描（docker ps / systemctl list-unit-files）
+	joined := strings.Join(f.calls, "\n")
+	if strings.Contains(joined, "docker ps") || strings.Contains(joined, "list-unit-files") {
+		t.Fatalf("定向查询不应触发全量扫描：%s", joined)
+	}
+}

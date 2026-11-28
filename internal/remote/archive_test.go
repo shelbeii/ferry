@@ -123,3 +123,62 @@ func assertArchiveAbsent(t *testing.T, dir, name string) {
 		}
 	}
 }
+
+// 远端同身份通道可用时优先在服务器端完成压缩与解压（转发进度、零 SFTP 大文件往返）；
+// 远端无 python3 时无缝回退至 SFTP 实现；远端返回的业务错误（如目标已存在）直接返回不重复尝试。
+func TestRemoteArchiveCommandAndFallback(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := previewTestClient(t, dir)
+
+	// 1. 远端命令成功路径：验证进度事件与结果处理，不触发 SFTP 读写循环
+	var gotCmd string
+	var progressItems []string
+	fc := c.Files().WithCommands(func(_ context.Context, cmd string, _ []byte, onLine func(string)) (RunResult, error) {
+		gotCmd = cmd
+		onLine("P\ta.txt")
+		onLine("R\t{\"ok\":true}")
+		return RunResult{Code: 0}, nil
+	})
+	if err := fc.CompressFiles(context.Background(), []string{"/srv/a.txt"}, "/srv/out.zip", func(n string) {
+		progressItems = append(progressItems, n)
+	}); err != nil {
+		t.Fatalf("远端压缩应成功：%v", err)
+	}
+	if !strings.Contains(gotCmd, "/usr/bin/python3 -I -c ") || !strings.Contains(gotCmd, "'compress'") {
+		t.Fatalf("远端命令格式不对：%s", gotCmd)
+	}
+	if len(progressItems) != 1 || progressItems[0] != "a.txt" {
+		t.Fatalf("进度未透传：%v", progressItems)
+	}
+
+	// 2. 远端返回目标已存在：直接报错，不回退 SFTP 覆盖
+	fcExists := c.Files().WithCommands(func(_ context.Context, _ string, _ []byte, onLine func(string)) (RunResult, error) {
+		onLine("R\t{\"kind\":\"exists\",\"message\":\"/srv/out.zip 已经存在，请使用其他名字\"}")
+		return RunResult{Code: 0}, nil
+	})
+	if err := fcExists.CompressFiles(context.Background(), []string{"/srv/a.txt"}, "/srv/out.zip", nil); err == nil || !strings.Contains(err.Error(), "已经存在") {
+		t.Fatalf("远端 exists 错误应直接透传：%v", err)
+	}
+
+	// 3. 远端无 python3（退出码 127 且无 R\t 输出）：自动回退 SFTP 完成压缩与解压
+	fallbackCalls := 0
+	fcFallback := c.Files().WithCommands(func(_ context.Context, _ string, _ []byte, _ func(string)) (RunResult, error) {
+		fallbackCalls++
+		return RunResult{Code: 127, Stderr: "/usr/bin/python3: not found"}, nil
+	})
+	if err := fcFallback.CompressFiles(context.Background(), []string{"a.txt"}, "fb.zip", func(string) {}); err != nil {
+		t.Fatalf("无 python3 时应无缝回退 SFTP 压缩：%v", err)
+	}
+	if err := fcFallback.ExtractArchive(context.Background(), "fb.zip", "fb-out", func(string) {}); err != nil {
+		t.Fatalf("无 python3 时应无缝回退 SFTP 解压：%v", err)
+	}
+	if fallbackCalls != 2 {
+		t.Fatalf("应各尝试一次远端通道后回退 SFTP，实际 %d 次", fallbackCalls)
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, "fb-out", "a.txt")); err != nil || string(b) != "hello" {
+		t.Fatalf("回退解压结果不对：%q %v", b, err)
+	}
+}

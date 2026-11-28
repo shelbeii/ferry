@@ -195,14 +195,18 @@ func (a *Agent) configureBackendHTTPS(s *proto.AppSpec, port int) error {
 		return err
 	}
 	if port == 0 {
-		_, upstreamPort, _ := net.SplitHostPort(h.Upstream)
-		n, _ := strconv.Atoi(upstreamPort)
-		if pid := a.unitProps(s.Unit).PID; n > 0 && pid > 0 {
-			for _, listen := range a.Sys.Listening(pid) {
-				addr, bound := splitSiteListen(listen)
-				if bound == n && (addr == "*" || addr == "0.0.0.0" || addr == "[::]" || addr == "::") {
-					a.warn(proto.EvCert, s.Name, "后端端口 %d 也监听非本机地址；只经 HTTPS 对外时请让后端监听 127.0.0.1", n)
-					break
+		if s.Docker != nil && s.Docker.ExposeWarn {
+			a.warn(proto.EvCert, s.Name, "docker.ports 包含非回环地址监听；只经 HTTPS 对外时请改为 127.0.0.1:端口:容器端口，避免容器绕过防火墙直接暴露")
+		} else {
+			_, upstreamPort, _ := net.SplitHostPort(h.Upstream)
+			n, _ := strconv.Atoi(upstreamPort)
+			if pid := a.unitProps(s.Unit).PID; n > 0 && pid > 0 {
+				for _, listen := range a.Sys.Listening(pid) {
+					addr, bound := splitSiteListen(listen)
+					if bound == n && (addr == "*" || addr == "0.0.0.0" || addr == "[::]" || addr == "::") {
+						a.warn(proto.EvCert, s.Name, "后端端口 %d 也监听非本机地址；只经 HTTPS 对外时请让后端监听 127.0.0.1", n)
+						break
+					}
 				}
 			}
 		}

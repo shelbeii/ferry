@@ -55,3 +55,38 @@ func TestServeLinesNormal(t *testing.T) {
 		t.Fatalf("%q", got)
 	}
 }
+
+// result 行超过上限时：必须改发明确的失败 Result（而非静默丢弃），且返回完整写入长度。
+func TestServeLinesOversizedResult(t *testing.T) {
+	saved := maxServeLine
+	maxServeLine = 64
+	defer func() { maxServeLine = saved }()
+	var buf bytes.Buffer
+	l := &serveLines{id: "r4", out: &serveOut{w: &buf}}
+	big := `{"t":"result","rc":0,"data":"` + strings.Repeat("a", 200) + `"}` + "\n"
+	n, err := l.Write([]byte(big))
+	if err != nil || n != len(big) {
+		t.Fatalf("Write 返回 (%d, %v)，应为 (%d, nil)", n, err, len(big))
+	}
+	l.flush()
+	if !l.resultFailed {
+		t.Fatal("应当标记 resultFailed")
+	}
+	got := strings.TrimSpace(buf.String())
+	if !strings.HasPrefix(got, `r4 {"t":"result","rc":1,`) || !strings.Contains(got, "单行上限") {
+		t.Fatalf("超长 result 应转为失败 Result：%q", got)
+	}
+}
+
+// 多次写入后底层切片必须压实，不会无限向右增长。
+func TestServeLinesCompactsBuffer(t *testing.T) {
+	var buf bytes.Buffer
+	l := &serveLines{id: "r5", out: &serveOut{w: &buf}}
+	for range 500 {
+		l.Write([]byte("hello-line\npartial"))
+		l.Write([]byte("-rest\n"))
+	}
+	if cap(l.buf) > 4096 {
+		t.Fatalf("缓冲区容量异常增长：%d", cap(l.buf))
+	}
+}

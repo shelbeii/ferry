@@ -3,6 +3,7 @@ package agent
 import (
 	"bytes"
 	"compress/gzip"
+	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
@@ -232,5 +233,48 @@ func TestPathsBackupRestore(t *testing.T) {
 	}
 	if st, _ := os.Stat(filepath.Join(dir, "a", "1.txt")); st.Mode().Perm() != 0o640 {
 		t.Fatalf("权限：%v", st.Mode())
+	}
+}
+
+func TestBackupStatusIncludeFilesAndBatchTimers(t *testing.T) {
+	f, a := backupAgent(t)
+	it1 := proto.BackupItem{Name: "db1", Kind: "command", Command: "echo one", OnCalendar: "*-*-* 03:00:00", Keep: 7}
+	it2 := proto.BackupItem{Name: "db2", Kind: "command", Command: "echo two", OnCalendar: "*-*-* 04:00:00", Keep: 7}
+	f.pipeOut = map[string]string{"echo one": "one", "echo two": "two"}
+
+	a.req.Backup = &proto.BackupSpec{Action: "on", Project: "shop", Target: "prod", Items: []proto.BackupItem{it1, it2}}
+	if rc := a.backup(); rc != 0 {
+		t.Fatal("打开定时备份失败")
+	}
+	a.req.Backup = &proto.BackupSpec{Action: "run", Project: "shop", Target: "prod", Items: []proto.BackupItem{it1, it2}, Name: "db1"}
+	if rc := a.backup(); rc != 0 {
+		t.Fatal("手动备份失败")
+	}
+	t1 := backupUnitBase(f.root, "db1") + ".timer"
+	t2 := backupUnitBase(f.root, "db2") + ".timer"
+	f.units[t1].nextElapse = "Sun 2026-11-29 03:00:00 CST"
+	f.units[t2].nextElapse = "Sun 2026-11-29 04:00:00 CST"
+	f.propsBatchCalls = 0
+	f.calls = nil
+
+	var out bytes.Buffer
+	a.Out = &out
+	a.req.Backup = &proto.BackupSpec{Action: "status", Project: "shop", Target: "prod", Items: []proto.BackupItem{it1, it2}, IncludeFiles: true}
+	if rc := a.backup(); rc != 0 {
+		t.Fatal("获取备份状态失败")
+	}
+	if f.propsBatchCalls != 1 {
+		t.Fatalf("多个备份定时器应通过一次 UnitPropsMany 批量查询，实际 %d 次", f.propsBatchCalls)
+	}
+	var res proto.Result
+	var st proto.BackupStatus
+	if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &res); err != nil || json.Unmarshal(res.Data, &st) != nil {
+		t.Fatalf("解析输出失败：%s", out.String())
+	}
+	if len(st.Items) != 2 || st.Items[0].Next != "Sun 2026-11-29 03:00:00 CST" || st.Items[1].Next != "Sun 2026-11-29 04:00:00 CST" {
+		t.Fatalf("下次备份时间未从批量属性解析：%+v", st.Items)
+	}
+	if len(st.Files) != 1 || st.Files[0].Item != "db1" {
+		t.Fatalf("IncludeFiles=true 应在同一次 RPC 返回文件列表：%+v", st.Files)
 	}
 }

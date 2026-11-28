@@ -227,3 +227,27 @@ func TestKeepMatch(t *testing.T) {
 		}
 	}
 }
+
+func TestCountFilesCapAndCancel(t *testing.T) {
+	dir := t.TempDir()
+	for i := 0; i < 25; i++ {
+		os.WriteFile(filepath.Join(dir, "f-"+string(rune('a'+i))+".txt"), []byte("x"), 0o644)
+	}
+	oldCap := maxKeepWalkFiles
+	maxKeepWalkFiles = 10
+	defer func() { maxKeepWalkFiles = oldCap }()
+
+	n, capped := countFilesCtx(dir, nil)
+	if n != 10 || !capped {
+		t.Fatalf("应在上界 10 处停止：n=%d capped=%v", n, capped)
+	}
+
+	calls := 0
+	n2, _ := countFilesCtx(dir, func() bool {
+		calls++
+		return calls > 3
+	})
+	if n2 >= 10 {
+		t.Fatalf("取消后应提前终止扫描：n=%d", n2)
+	}
+}

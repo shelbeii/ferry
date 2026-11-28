@@ -88,16 +88,32 @@ func keepMatches(src string, k proto.KeepItem) []string {
 	return out
 }
 
+// maxKeepWalkFiles keepscan 统计目录文件数时的上限，避免百万级上传目录阻塞巡检。
+var maxKeepWalkFiles = 50000
+
 // countFiles 目录里的普通文件个数（不跟链接）；是文件时为 1。
 func countFiles(p string) int {
+	n, _ := countFilesCtx(p, nil)
+	return n
+}
+
+func countFilesCtx(p string, canceled func() bool) (int, bool) {
 	n := 0
-	filepath.WalkDir(p, func(_ string, d fs.DirEntry, err error) error {
+	capped := false
+	_ = filepath.WalkDir(p, func(_ string, d fs.DirEntry, err error) error {
+		if canceled != nil && canceled() {
+			return fs.SkipAll
+		}
 		if err == nil && d.Type().IsRegular() {
 			n++
+			if maxKeepWalkFiles > 0 && n >= maxKeepWalkFiles {
+				capped = true
+				return fs.SkipAll
+			}
 		}
 		return nil
 	})
-	return n
+	return n, capped
 }
 
 // keepFiles 把要保留的带进新版本：dst 是新版本里站点文件 / 程序所在的目录（包里的已经放好）。返回保留了的（记进版本记录）。
@@ -361,7 +377,8 @@ func (a *Agent) keepState(s *proto.AppSpec, src string, k proto.KeepItem) proto.
 		st.Server = "link"
 	case fi.IsDir():
 		st.Server = "dir"
-		st.Size = int64(countFiles(p))
+		n, _ := countFilesCtx(p, a.canceled)
+		st.Size = int64(n)
 	case fi.Mode().IsRegular():
 		st.Server = "file"
 		st.Size = fi.Size()

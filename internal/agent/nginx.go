@@ -289,6 +289,18 @@ func portNum(l string) int {
 // NginxDump 运行 nginx -T。优先用正在运行的 master 进程的程序与 -c 配置；
 // master 在别的挂载命名空间（容器里）时读不到它的配置。
 func (realSystem) NginxDump() (string, error) {
+	return nginxDumpContext(context.Background())
+}
+
+// NginxDumpContext 同 NginxDump；parent 取消时（常驻 agent 收到取消）立即中止 nginx -T。
+func (realSystem) NginxDumpContext(parent context.Context) (string, error) {
+	return nginxDumpContext(parent)
+}
+
+func nginxDumpContext(parent context.Context) (string, error) {
+	if parent != nil && parent.Err() != nil {
+		return "", errCanceled
+	}
 	bin, conf := "", ""
 	if pid, args := nginxMaster("/proc"); pid > 0 {
 		if self, _ := os.Readlink("/proc/self/ns/mnt"); self != "" {
@@ -320,12 +332,20 @@ func (realSystem) NginxDump() (string, error) {
 	if conf != "" {
 		args = append(args, "-c", conf)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 	defer cancel()
 	var stdout, stderr bytes.Buffer
 	cmd := exec.CommandContext(ctx, bin, args...)
+	setPgid(cmd)
+	cmd.WaitDelay = 3 * time.Second
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
+		if parent.Err() != nil {
+			return "", errCanceled
+		}
 		if ctx.Err() != nil {
 			return "", errors.New("nginx -T 超时")
 		}

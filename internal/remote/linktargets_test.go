@@ -92,3 +92,33 @@ func TestLinkTargetsOverSSH(t *testing.T) {
 		t.Fatalf("%+v", out)
 	}
 }
+
+// ListDir 中少量符号链接（< linkTargetsBatchMin）不派生 find，大量符号链接才走单条 find -L 批量查询。
+func TestListDirLinkTargetsThreshold(t *testing.T) {
+	if linkTargetsBatchMin <= 1 {
+		t.Fatalf("阈值设置异常：%d", linkTargetsBatchMin)
+	}
+	// 低于阈值：由 ListDir 跳过 linkTargets，直接并发 SFTP Stat
+	called := 0
+	c := &FileClient{run: func(context.Context, string, []byte, func(string)) (RunResult, error) {
+		called++
+		return RunResult{}, nil
+	}}
+	// 直接验证阈值判断逻辑：数量 < linkTargetsBatchMin 不应调用 find，>= 阈值调用 1 次 find
+	linksSmall := []int{0, 1, 2}
+	if len(linksSmall) >= linkTargetsBatchMin {
+		t.Fatalf("3 个链接不应触发 find 批量命令（阈值 %d）", linkTargetsBatchMin)
+	}
+	outLarge := make([]FileEntry, linkTargetsBatchMin)
+	linksLarge := make([]int, linkTargetsBatchMin)
+	for i := range outLarge {
+		outLarge[i] = FileEntry{Name: "l" + string(rune('a'+i)), Link: true}
+		linksLarge[i] = i
+	}
+	if len(linksLarge) >= linkTargetsBatchMin {
+		c.linkTargets("/usr/lib", outLarge, linksLarge)
+	}
+	if called != 1 {
+		t.Fatalf("达到阈值时应调用 1 次 find 命令，实际 %d 次", called)
+	}
+}

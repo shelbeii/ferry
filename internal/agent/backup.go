@@ -334,6 +334,32 @@ func (a *Agent) backupStatus(root string, cfg backupConfig, st backupState, req 
 		items = cfg.Items
 	}
 	files := listBackupFiles(root, "")
+	// 若客户端请求一并返回文件列表（如桌面版备份弹窗），直接复用已扫出的 files，避免发第二次 RPC 与二次扫盘。
+	if a.req != nil && a.req.Backup != nil && a.req.Backup.IncludeFiles {
+		out.Files = files
+	}
+	// 开启定时备份时一次批量查询所有 timer 的 NextElapseUSecRealtime，替代 N 次串行 systemctl show --value（同时兼容 systemd 219）。
+	var timerProps map[string]UnitProps
+	if cfg.On {
+		seenTimer := map[string]bool{}
+		var timers []string
+		addTimer := func(name string) {
+			u := backupUnitBase(root, name) + ".timer"
+			if !seenTimer[u] {
+				seenTimer[u] = true
+				timers = append(timers, u)
+			}
+		}
+		for _, it := range items {
+			addTimer(it.Name)
+		}
+		for _, it := range req {
+			addTimer(it.Name)
+		}
+		if len(timers) > 0 {
+			timerProps = a.Sys.UnitPropsMany(timers)
+		}
+	}
 	add := func(it proto.BackupItem) proto.BackupItemStatus {
 		s := proto.BackupItemStatus{BackupItem: it}
 		runs := st.Runs[it.Name]
@@ -353,8 +379,14 @@ func (a *Agent) backupStatus(root string, cfg backupConfig, st backupState, req 
 			}
 		}
 		if cfg.On {
-			if v, err := a.Sys.Shell("systemctl show -p NextElapseUSecRealtime --value "+backupUnitBase(root, it.Name)+".timer 2>/dev/null", 10*time.Second); err == nil {
-				s.Next = sdNext(v)
+			tu := backupUnitBase(root, it.Name) + ".timer"
+			if p, ok := timerProps[tu]; ok && p.NextElapse != "" {
+				s.Next = sdNext(p.NextElapse)
+			} else if p.Load == "" {
+				// 极老或模拟系统未提供 NextElapse 字段时兼容回退
+				if v, err := a.Sys.Shell("systemctl show -p NextElapseUSecRealtime --value "+tu+" 2>/dev/null", 10*time.Second); err == nil {
+					s.Next = sdNext(v)
+				}
 			}
 			if i := findItem(req, it.Name); i < 0 {
 				s.Removed = len(req) > 0

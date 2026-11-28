@@ -81,6 +81,12 @@ func (a *Agent) prepare() int {
 			}
 		}
 	}
+	if len(a.req.DockerImages) > 0 {
+		out.DockerHaveImages = a.checkDockerHaveImages(a.req.DockerImages)
+	}
+	if a.req.DockerLayers {
+		out.DockerLayers = a.listDockerLayerCache()
+	}
 	ents, _ := os.ReadDir(a.uploadCacheDir(stage))
 	for _, e := range ents {
 		n := e.Name()
@@ -163,8 +169,24 @@ func (a *Agent) deploy() int {
 	}
 	rels := map[string]proto.ReleaseSpec{}
 	for _, r := range req.Releases {
-		if !reID.MatchString(r.ID) || !reSafe.MatchString(r.File) || !zipx.IsSHA256(r.SHA256) {
+		if !reID.MatchString(r.ID) {
 			return a.result(proto.CodeBadInput, "版本信息无效："+r.App, nil)
+		}
+		if r.Docker == nil && r.Compose == nil {
+			if !reSafe.MatchString(r.File) || !zipx.IsSHA256(r.SHA256) {
+				return a.result(proto.CodeBadInput, "版本信息无效："+r.App, nil)
+			}
+		} else {
+			if r.Docker != nil && r.Docker.Transfer == proto.DockerTransferSave && !r.Docker.FastPath {
+				if !reSafe.MatchString(r.Docker.Plan) || !zipx.IsSHA256(r.Docker.PlanSHA256) {
+					return a.result(proto.CodeBadInput, "Docker 镜像计划信息无效："+r.App, nil)
+				}
+			}
+			if r.Compose != nil {
+				if !reSafe.MatchString(r.Compose.Bundle) || !zipx.IsSHA256(r.Compose.BundleSHA256) {
+					return a.result(proto.CodeBadInput, "Compose 配置包信息无效："+r.App, nil)
+				}
+			}
 		}
 		if (r.Plan != "" && !reSafe.MatchString(r.Plan)) || (r.Pack != "" && !reSafe.MatchString(r.Pack)) {
 			return a.result(proto.CodeBadInput, "增量文件名无效："+r.App, nil)
@@ -172,8 +194,17 @@ func (a *Agent) deploy() int {
 		rels[r.App] = r
 	}
 	for _, s := range req.Apps {
-		if _, ok := rels[s.Name]; !ok {
+		r, ok := rels[s.Name]
+		if !ok {
 			return a.result(proto.CodeBadInput, "缺少版本信息："+s.Name, nil)
+		}
+		switch {
+		case s.Type == proto.TypeDocker && r.Docker == nil:
+			return a.result(proto.CodeBadInput, "缺少 Docker 镜像发布信息："+s.Name, nil)
+		case s.Type == proto.TypeCompose && r.Compose == nil:
+			return a.result(proto.CodeBadInput, "缺少 Compose 发布信息："+s.Name, nil)
+		case !proto.IsContainer(s.Type) && (!reSafe.MatchString(r.File) || !zipx.IsSHA256(r.SHA256)):
+			return a.result(proto.CodeBadInput, "版本信息无效："+s.Name, nil)
 		}
 	}
 	if _, err := os.Stat(stage); err != nil {
@@ -268,25 +299,27 @@ func (a *Agent) verifyStage(stage string, apps []proto.AppSpec, rels map[string]
 	}
 	for _, s := range apps {
 		r := rels[s.Name]
-		p := filepath.Join(stage, r.File)
-		got, size, err := zipx.FileSHA256(p)
-		if err != nil {
-			return fmt.Errorf("%s 缺少上传文件 %s", s.Name, r.File)
+		if !proto.IsContainer(s.Type) {
+			p := filepath.Join(stage, r.File)
+			got, size, err := zipx.FileSHA256(p)
+			if err != nil {
+				return fmt.Errorf("%s 缺少上传文件 %s", s.Name, r.File)
+			}
+			if size != r.Size {
+				return fmt.Errorf("%s 文件大小不一致（%d ≠ %d）", s.Name, size, r.Size)
+			}
+			if got != r.SHA256 {
+				return fmt.Errorf("%s sha256 不一致，文件在传输中损坏", s.Name)
+			}
+			a.info(proto.EvVerify, s.Name, "%s", got[:12])
 		}
-		if size != r.Size {
-			return fmt.Errorf("%s 文件大小不一致（%d ≠ %d）", s.Name, size, r.Size)
-		}
-		if got != r.SHA256 {
-			return fmt.Errorf("%s sha256 不一致，文件在传输中损坏", s.Name)
-		}
-		a.info(proto.EvVerify, s.Name, "%s", got[:12])
 		if r.Files == "" {
 			continue
 		}
-		if s.Type != proto.TypeJava && s.Type != proto.TypeBinary {
-			return fmt.Errorf("%s：附带文件只用于 java、binary", s.Name)
+		if s.Type != proto.TypeJava && s.Type != proto.TypeBinary && !proto.IsContainer(s.Type) {
+			return fmt.Errorf("%s：附带文件只用于 java、binary、docker、compose", s.Name)
 		}
-		got, size, err = zipx.FileSHA256(filepath.Join(stage, r.Files))
+		got, size, err := zipx.FileSHA256(filepath.Join(stage, r.Files))
 		if err != nil {
 			return fmt.Errorf("%s 缺少上传文件 %s", s.Name, r.Files)
 		}
@@ -311,6 +344,12 @@ func (a *Agent) verifyStage(stage string, apps []proto.AppSpec, rels map[string]
 				return fmt.Errorf("%s 拼装站点失败：%v", s.Name, err)
 			}
 		}
+	}
+	if err := a.verifyDockerStage(stage, apps, rels); err != nil {
+		return err
+	}
+	if err := a.verifyComposeStage(stage, apps, rels); err != nil {
+		return err
 	}
 	return nil
 }
@@ -342,9 +381,9 @@ func (a *Agent) purgeBadLibs(plan string) {
 
 // ---------------------------------------------------------------- 单个应用
 
-// isService 由 systemd 运行的应用：java、binary，以及由 Ferry 的 nginx 运行的静态站点。
+// isService 由 systemd 运行的应用：java、binary、目录类服务、容器类应用，以及由 Ferry 的 nginx 运行的静态站点。
 func isService(s *proto.AppSpec) bool {
-	return s.Type == proto.TypeJava || s.Type == proto.TypeBinary || proto.DirService(s.Type) || servedStatic(s)
+	return s.Type == proto.TypeJava || s.Type == proto.TypeBinary || proto.DirService(s.Type) || proto.IsContainer(s.Type) || servedStatic(s)
 }
 
 // servedStatic 由 Ferry 提供的 nginx 运行的静态站点（static.port）。
@@ -368,7 +407,13 @@ func (a *Agent) deployOne(s *proto.AppSpec, rel proto.ReleaseSpec, stage string)
 		return failNow(err)
 	}
 	gid := 0
-	if isService(s) {
+	if proto.IsContainer(s.Type) {
+		g, err := a.ensureDockerData(s)
+		if err != nil {
+			return failNow(err)
+		}
+		gid = g
+	} else if isService(s) {
 		uid, g, err := a.Sys.LookupUser(s.User)
 		if err != nil {
 			return failNow(err)
@@ -512,7 +557,38 @@ func (a *Agent) placeRelease(s *proto.AppSpec, rel proto.ReleaseSpec, stage stri
 	src := filepath.Join(stage, rel.File)
 	var fileSums map[string]string
 	var kept []string
+	var dockerMeta *proto.ReleaseDockerMeta
 	switch s.Type {
+	case proto.TypeDocker:
+		var err error
+		if dockerMeta, err = a.placeDockerRelease(s, rel, stage, tmp, meta); err != nil {
+			return err
+		}
+		if rel.Files != "" {
+			sums, err := a.placeContainerFiles(filepath.Join(stage, rel.Files), tmp, gid)
+			if err != nil {
+				return fmt.Errorf("放附带文件失败：%v", err)
+			}
+			fileSums = sums
+		}
+		if err := os.WriteFile(filepath.Join(meta, "unit.service"), []byte(s.UnitText), 0o644); err != nil {
+			return err
+		}
+	case proto.TypeCompose:
+		var err error
+		if dockerMeta, err = a.placeComposeRelease(s, rel, stage, tmp, meta); err != nil {
+			return err
+		}
+		if rel.Files != "" {
+			sums, err := a.placeContainerFiles(filepath.Join(stage, rel.Files), tmp, gid)
+			if err != nil {
+				return fmt.Errorf("放附带文件失败：%v", err)
+			}
+			fileSums = sums
+		}
+		if err := os.WriteFile(filepath.Join(meta, "unit.service"), []byte(s.UnitText), 0o644); err != nil {
+			return err
+		}
 	case proto.TypeStatic:
 		site := tmp // 站点文件直接放在版本目录里；Ferry 的 nginx 的放在 www/（日志 logs/ 与它并列）
 		if servedStatic(s) {
@@ -591,7 +667,7 @@ func (a *Agent) placeRelease(s *proto.AppSpec, rel proto.ReleaseSpec, stage stri
 	if err := saveJobTimer(meta, s); err != nil {
 		return err
 	}
-	if isService(s) {
+	if isService(s) && s.Type != proto.TypeCompose {
 		file := filepath.Join(tmp, proto.AppSecretsFile)
 		if lexists(file) {
 			return fmt.Errorf("%s 是 Ferry 管理的应用密钥文件，发布包不能占用", proto.AppSecretsFile)
@@ -607,6 +683,10 @@ func (a *Agent) placeRelease(s *proto.AppSpec, rel proto.ReleaseSpec, stage stri
 	m.ID, m.App, m.SHA256, m.Size = rel.ID, s.Name, rel.SHA256, rel.Size
 	m.FileSums = fileSums
 	m.Kept = kept
+	m.Docker = dockerMeta
+	if dockerMeta != nil && m.Size == 0 {
+		m.Size = dockerMeta.ImageSize
+	}
 	m.DeployedAt = a.Sys.Now()
 	if m.DeployedBy == "" {
 		m.DeployedBy = a.req.Actor
@@ -1034,6 +1114,11 @@ func (a *Agent) waitReady(s *proto.AppSpec, unit string) error {
 			pid0 = p.PID
 		}
 		healthy := p.Active == "active"
+		if healthy && s.Type == proto.TypeCompose && s.Compose != nil {
+			if _, ok, prob := a.checkComposeHealth(s.Compose.Project, s.Compose.OneShotServices); !ok {
+				healthy, lastErr = false, errors.New(prob)
+			}
+		}
 		if healthy && probe {
 			if err := a.Sys.Probe(h); err != nil {
 				healthy, lastErr = false, err
@@ -1248,6 +1333,7 @@ func (a *Agent) diag(s *proto.AppSpec, unit string) {
 	display := append(append([]string{}, reasons...), tail...)
 	display = append(display, exitHints(append(reasons, journal...), s.UnitText)...)
 	display = append(display, a.inUseHints(s, lines, unit)...)
+	display = append(display, a.dockerDiagHints(s)...)
 	seen := map[string]bool{}
 	for _, l := range display {
 		if seen[l] {
@@ -1327,6 +1413,9 @@ func (a *Agent) pruneReleases(s *proto.AppSpec) {
 		if i < s.KeepReleases || keep[id] {
 			continue
 		}
+		if proto.IsContainer(s.Type) {
+			a.pruneDockerRelease(s, id)
+		}
 		if os.RemoveAll(a.releaseDir(s.Name, id)) == nil {
 			os.RemoveAll(a.verMetaDir(s.Name, id))
 			removed = append(removed, id)
@@ -1340,6 +1429,9 @@ func (a *Agent) pruneReleases(s *proto.AppSpec) {
 	}
 	if len(removed) > 0 {
 		a.info(proto.EvPrune, s.Name, "清理旧版本 %s", strings.Join(removed, ", "))
+	}
+	if proto.IsContainer(s.Type) {
+		a.pruneDockerLayerCache()
 	}
 }
 

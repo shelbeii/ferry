@@ -44,6 +44,8 @@ type UnitProps struct {
 	ExecMainStatus      int
 	// ExecStart 单元启动命令的原始属性（systemctl 的 { path=... ; argv[]=... }）
 	ExecStart string
+	// NextElapse 定时器单元下次触发时间（NextElapseUSecRealtime，兼容 systemd 219）
+	NextElapse string
 }
 
 // System 对操作系统的全部依赖。真实实现见 realSystem；测试用假实现。
@@ -201,7 +203,7 @@ const unitPropsTimeout = 5 * time.Second
 var unitPropsFields = []string{
 	"Id", "LoadState", "ActiveState", "SubState", "MainPID", "ActiveEnterTimestamp",
 	"UnitFileState", "Restart", "RestartUSec", "NRestarts", "Result", "ExecMainStatus",
-	"FragmentPath", "DropInPaths", "ExecStart",
+	"FragmentPath", "DropInPaths", "ExecStart", "NextElapseUSecRealtime",
 }
 
 // systemctlShow 读这些单元的属性；多个单元的输出按空行分段。
@@ -304,6 +306,8 @@ func parseProps(s string) UnitProps {
 			p.ExecMainStatus, _ = strconv.Atoi(v)
 		case "ExecStart":
 			p.ExecStart = v
+		case "NextElapseUSecRealtime":
+			p.NextElapse = v
 		}
 	}
 	return p
@@ -1005,6 +1009,32 @@ func (s snapSys) ProcArgs(pid int) [][]string {
 	return procArgs(s.t.proc, s.t.tree(pid))
 }
 
+// ShellContext 透传到底层 System（如 realSystem），避免 shareProcs 包一层 snapSys 后丢掉 ctxSys 的取消能力。
+func (s snapSys) ShellContext(ctx context.Context, cmd string, timeout time.Duration) (string, error) {
+	if sc, ok := s.System.(interface {
+		ShellContext(context.Context, string, time.Duration) (string, error)
+	}); ok {
+		return sc.ShellContext(ctx, cmd, timeout)
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return "", errCanceled
+	}
+	return s.System.Shell(cmd, timeout)
+}
+
+// NginxDumpContext 透传到底层 System，确保 status() 中 nginx -T 也能响应取消。
+func (s snapSys) NginxDumpContext(ctx context.Context) (string, error) {
+	if nc, ok := s.System.(interface {
+		NginxDumpContext(context.Context) (string, error)
+	}); ok {
+		return nc.NginxDumpContext(ctx)
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return "", errCanceled
+	}
+	return s.System.NginxDump()
+}
+
 // shareProcs 这次查看里共用一份进程表（只在真实系统上；测试的假系统不变）；返回恢复原样的函数。
 // 只用于只读的查看：部署、启停时进程在变，要读最新的。
 func (a *Agent) shareProcs() func() {
@@ -1042,6 +1072,18 @@ func (s ctxSys) Shell(cmd string, timeout time.Duration) (string, error) {
 		return "", errCanceled
 	}
 	return s.System.Shell(cmd, timeout)
+}
+
+func (s ctxSys) NginxDump() (string, error) {
+	if nc, ok := s.System.(interface {
+		NginxDumpContext(context.Context) (string, error)
+	}); ok {
+		return nc.NginxDumpContext(s.ctx)
+	}
+	if s.ctx.Err() != nil {
+		return "", errCanceled
+	}
+	return s.System.NginxDump()
 }
 
 // canceled 本机已经不要这次的结果了（常驻 agent 收到取消）：长时间的扫描在合适的地方停下。

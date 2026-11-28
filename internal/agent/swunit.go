@@ -126,9 +126,12 @@ func (a *Agent) swunitContainer(ctr, action string, n int) int {
 	if _, err := a.Sys.Shell("command -v docker", 10*time.Second); err != nil {
 		return a.result(proto.CodeFailed, "服务器上没有 docker 命令", nil)
 	}
-	state, err := a.containerState(ctr)
+	state, managed, err := a.containerState(ctr)
 	if err != nil {
 		return a.result(proto.CodeFailed, err.Error(), nil)
+	}
+	if managed && action != "logs" {
+		return a.result(proto.CodeBadInput, ctr+" 是 Ferry 部署的容器应用：请在「应用」里启停（不要直接操作底层容器以免与 systemd 状态不同步）", nil)
 	}
 	if action == "logs" {
 		out, err := a.Sys.Shell(fmt.Sprintf("docker logs --tail %d %s 2>&1", n, shellQuote(ctr)), time.Minute)
@@ -149,7 +152,7 @@ func (a *Agent) swunitContainer(ctr, action string, n int) int {
 	if action != "stop" {
 		a.Sys.Sleep(3 * time.Second)
 	}
-	state, _ = a.containerState(ctr)
+	state, _, _ = a.containerState(ctr)
 	switch {
 	case action == "stop":
 		a.info(proto.EvStop, ctr, "已停止（%s）", state)
@@ -167,15 +170,17 @@ func (a *Agent) swunitContainer(ctr, action string, n int) int {
 	return a.result(proto.CodeOK, "", nil)
 }
 
-// containerState 容器的状态（running、exited……）；没有这个容器时报错。
-func (a *Agent) containerState(ctr string) (string, error) {
-	out, err := a.Sys.Shell("docker inspect -f '{{.State.Status}}' "+shellQuote(ctr)+" 2>&1", 30*time.Second)
+// containerState 容器的状态（running、exited……）及是否带有 Ferry 托管标签；没有这个容器时报错。
+func (a *Agent) containerState(ctr string) (string, bool, error) {
+	out, err := a.Sys.Shell(`docker inspect -f '{{.State.Status}}	{{if .Config.Labels}}{{index .Config.Labels "dev.ferry.managed"}}{{end}}' `+shellQuote(ctr)+" 2>&1", 30*time.Second)
 	if err != nil {
 		msg := strings.TrimSpace(out)
 		if strings.Contains(msg, "No such") {
-			return "", errors.New("服务器上没有容器 " + ctr)
+			return "", false, errors.New("服务器上没有容器 " + ctr)
 		}
-		return "", errors.New("读容器状态失败：" + msg)
+		return "", false, errors.New("读容器状态失败：" + msg)
 	}
-	return strings.TrimSpace(out), nil
+	line := strings.TrimSpace(out)
+	state, managed, _ := strings.Cut(line, "\t")
+	return strings.TrimSpace(state), strings.TrimSpace(managed) == "true", nil
 }

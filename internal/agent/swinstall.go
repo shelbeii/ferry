@@ -2057,15 +2057,16 @@ func (a *Agent) swlogs() int {
 			return a.result(proto.CodeFailed, "这个软件没有单独的日志文件：看系统服务输出", nil)
 		}
 		f := in.Logs[0]
-		lines, err := tailFile(f, n+1)
+		fh, err := os.Open(f)
 		if err != nil {
 			return a.result(proto.CodeFailed, "读 "+f+" 失败："+err.Error(), nil)
 		}
-		trunc := len(lines) > n
-		if trunc {
-			lines = lines[1:]
+		defer fh.Close()
+		text := tailOpenFile(fh, n)
+		if text.Lines == nil {
+			text.Lines = []string{}
 		}
-		return a.result(proto.CodeOK, f, proto.LogText{Lines: lines, Truncated: trunc})
+		return a.result(proto.CodeOK, f, text)
 	}
 	lines := a.Sys.Journal(in.Unit, n, time.Time{})
 	return a.result(proto.CodeOK, "journalctl -u "+in.Unit, proto.LogText{Lines: lines, Truncated: len(lines) >= n})
