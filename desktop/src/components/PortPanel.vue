@@ -21,6 +21,7 @@ import { glass } from '../glass/runtime'
 import { readCall, ReadCanceled, useReadRequests } from '../readRequests'
 import { useManualRefresh } from '../manualRefresh'
 import { useInteractionScope } from '../interactionScope'
+import { filterIndexed, portSearchText } from '../searchFilter'
 
 const props = defineProps<{
   config: string
@@ -43,17 +44,18 @@ const probe = computed(() => probes[key.value] ?? {})
 const reads = useReadRequests()
 const probeReads = useReadRequests()
 const loading = computed(() => !!reads.loading.value[key.value])
+const readHint = computed(() => reads.status.value[key.value])
 onBeforeUnmount(reads.cancelAll)
 
-async function load(_background = false, signal?: AbortSignal) {
+async function load(_background = false, signal?: AbortSignal, onActivity?: () => void) {
   const k = key.value
   const config = props.config
   const target = props.target
   try {
-    await reads.run(k, async (s) => {
-      cache[k] = await readCall<PortReport>(['port', target, '-c', config], s)
+    await reads.run(k, async (s, { onLine }) => {
+      cache[k] = await readCall<PortReport>(['port', target, '-c', config], s, {}, onLine)
       delete errors[k]
-    }, { signal })
+    }, { signal, onActivity, onWarn: (msg) => ElMessage.warning({ message: msg, duration: 10000 }) })
   } catch (e) {
     if (e instanceof ReadCanceled || signal?.aborted) return
     const err = e as FerryError
@@ -80,7 +82,11 @@ watch(trustedTick, () => errors[key.value] && load())
 const fw = computed(() => report.value?.firewall)
 const ports = computed<PortInfo[]>(() => report.value?.ports ?? [])
 const portQuery = ref('')
-const matchingPorts = computed(() => ports.value.filter((p) => JSON.stringify(p).toLowerCase().includes(portQuery.value.trim().toLowerCase())))
+const indexedPorts = computed(() => ports.value.map((p) => ({
+  item: p,
+  text: portSearchText(p, p.unit ? props.apps?.[p.unit] : undefined, reachText[reach(p)]),
+})))
+const matchingPorts = computed(() => filterIndexed(indexedPorts.value, portQuery.value))
 const guard = computed(() => report.value?.dockerGuard)
 
 // ---------------------------------------------------------------- 外部能不能连
@@ -743,7 +749,8 @@ const fwName = computed(() => {
 
     <LoadingBlock
       v-if="loading && !report && !error"
-      :text="connected ? `正在查看 ${target} 的端口和防火墙（复用已有连接）…` : `正在连接 ${target}，查看端口和防火墙…`"
+      :text="readHint?.text || (connected ? `正在查看 ${target} 的端口和防火墙（复用已有连接）…` : `正在连接 ${target}，查看端口和防火墙…`)"
+      :progress="readHint?.percent"
       :rows="6"
       min-height="220px"
       class="pp-loading"

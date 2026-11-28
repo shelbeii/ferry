@@ -19,7 +19,7 @@ import DbCsvImport from './DbCsvImport.vue'
 import DbMigrate from './DbMigrate.vue'
 import DbNativeMigration from './DbNativeMigration.vue'
 import {
-  dbOpen, dbConns, closeOnOutside, dbOpened, isDbOpened, markDbOpened, refreshDbOpened, dbRequest, dbPasswordRequest, loadDbConns, dbCall, saveDbConn, removeDbConn, closeDbConn, confirmSql, passwordEnv,
+  dbOpen, dbConns, closeOnOutside, dbOpened, isDbOpened, markDbOpened, refreshDbOpened, dbRequest, dbPasswordRequest, loadDbConns, dbCall, fetchDbTables, invalidateDbTables, saveDbConn, removeDbConn, closeDbConn, confirmSql, passwordEnv,
   humanSize, kindLabel, dbCapabilities, exportTo, routineCallSql, nextQueryTitle, type ExportKind, type DbConn, type DbDatabase, type DbTable, type DbResult, type DbFrom,
   type DbRoutine, type DbFileItem, type DbObjItem, type DbObjWhat, type DbMigrationTable,
 } from '../../db'
@@ -114,8 +114,8 @@ async function loadNode(node: Node, resolve: (d: TreeData[]) => void, reject: ()
       // 有非默认模式时先列模式，保存的查询和备份按库。
       if (kind === 'postgres' || kind === 'sqlserver' || kind === 'kingbase' || kind === 'dm') {
         const defaultSchema = kind === 'sqlserver' ? 'dbo' : kind === 'dm' ? d.conn.user : 'public'
-        const r = await dbCall<{ tables: DbTable[] }>(d.conn, 'tables', d.db)
-        const schemas = [...new Set(r.tables.map((t) => t.schema ?? defaultSchema))]
+        const tables = await fetchDbTables(d.conn, d.db!, { detail: !dbCapabilities[kind].limitedDesktop })
+        const schemas = [...new Set(tables.map((t) => t.schema ?? defaultSchema))]
         markDbOpened(d.conn.id, d.db!)
         if (schemas.some((s) => s !== defaultSchema)) {
           return resolve([
@@ -132,9 +132,9 @@ async function loadNode(node: Node, resolve: (d: TreeData[]) => void, reject: ()
     } else if (d.type === 'grp') {
       const inSchema = (s?: string) => !d.schema || (s || 'public') === d.schema
       if (d.group === 'tables' || d.group === 'views') {
-        const r = await dbCall<{ tables: DbTable[] }>(d.conn, 'tables', d.db)
+        const tables = await fetchDbTables(d.conn, d.db!, { detail: !dbCapabilities[d.conn.kind].limitedDesktop })
         const want = d.group === 'tables' ? 'table' : 'view'
-        const ts = r.tables.filter((t) => t.type === want && inSchema(t.schema))
+        const ts = tables.filter((t) => t.type === want && inSchema(t.schema))
         resolve(ts.length ? ts.map((t) => tableLeaf(d, t)) : [none(d, `（没有${d.label}）`)])
       } else if (d.group === 'funcs') {
         const r = await dbCall<{ routines: DbRoutine[] }>(d.conn, 'routines', d.db)
@@ -155,22 +155,32 @@ async function loadNode(node: Node, resolve: (d: TreeData[]) => void, reject: ()
   }
 }
 
+function invalidateByNode(d?: TreeData) {
+  if (!d) return
+  if (d.db) invalidateDbTables(d.conn.id, d.db)
+  else invalidateDbTables(d.conn.id)
+}
 /** 「对象」列表跟着刷新（表删了、改名了、导入了、存了查询……） */
 function reloadObjects() {
   const o = tabs.value.find((t) => t.kind === 'objects')
-  if (o) refs[o.key]?.reload?.()
+  if (o) {
+    invalidateDbTables(o.conn.id, o.db)
+    refs[o.key]?.reload?.()
+  }
 }
 /** 收起来、忘掉读过的下一级（断开连接、关闭库）：下次展开重新读 */
 function resetNode(id: string) {
   const n = tree.value?.getNode(id) as Node | undefined
   if (!n) return
+  invalidateByNode(n.data as TreeData)
   n.collapse()
   n.loaded = false
   n.childNodes = []
 }
 function refreshNode(id: string) {
-  reloadObjects()
   const n = tree.value?.getNode(id) as Node | undefined
+  invalidateByNode(n?.data as TreeData | undefined)
+  reloadObjects()
   if (!n) return
   n.loaded = false
   n.childNodes = []
@@ -184,11 +194,13 @@ function groupNodeId(conn: DbConn, db: string, g: GroupKind, schema?: string) {
   return `d:${conn.id}:${db}`
 }
 function refreshGroup(conn: DbConn, db: string, g: GroupKind, schema?: string) {
+  if (g === 'tables' || g === 'views') invalidateDbTables(conn.id, db)
   const id = groupNodeId(conn, db, g, schema)
   if (id.startsWith('g:')) refreshNode(id)
   else reloadObjects()
 }
 async function refreshAll() {
+  invalidateDbTables()
   await loadDbConns()
   treeKey.value++
 }

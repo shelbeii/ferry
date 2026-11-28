@@ -29,6 +29,7 @@ import { softwareLocations, type FileLocation } from '../fileLocations'
 import { readCall, ReadCanceled, useReadRequests } from '../readRequests'
 import { useManualRefresh } from '../manualRefresh'
 import { useInteractionScope } from '../interactionScope'
+import { filterIndexed, softwareSearchText } from '../searchFilter'
 const FilesDrawer = defineAsyncComponent(() => import('./FilesDrawer.vue'))
 const SoftwareWebDialog = defineAsyncComponent(() => import('./SoftwareWebDialog.vue'))
 
@@ -44,17 +45,18 @@ const report = computed(() => cache[key.value])
 const error = computed(() => errors[key.value])
 const reads = useReadRequests()
 const loading = computed(() => !!reads.loading.value[key.value])
+const readHint = computed(() => reads.status.value[key.value])
 onBeforeUnmount(reads.cancelAll)
 
-async function load(_background = false, signal?: AbortSignal) {
+async function load(_background = false, signal?: AbortSignal, onActivity?: () => void) {
   const k = key.value
   const t = props.target
   const config = props.config
   try {
-    await reads.run(k, async (s) => {
-      cache[k] = await readCall<SoftwareReport>(['software', t, '-c', config], s)
+    await reads.run(k, async (s, { onLine }) => {
+      cache[k] = await readCall<SoftwareReport>(['software', t, '-c', config], s, {}, onLine)
       delete errors[k]
-    }, { signal })
+    }, { signal, onActivity, onWarn: (msg) => ElMessage.warning({ message: msg, duration: 10000 }) })
   } catch (e) {
     if (e instanceof ReadCanceled || signal?.aborted) return
     const err = e as FerryError
@@ -360,11 +362,15 @@ function goPort(p: number) {
 
 const softwareQuery = ref('')
 const allItems = computed<Software[]>(() => report.value?.items ?? [])
+const indexedItems = computed(() => allItems.value.map((item) => ({ item, text: softwareSearchText(item) })))
 // 项目页上方概览里点「运行中 / 已停止」：只看这些
 const swFilter = defineModel<'all' | 'up' | 'down'>('filter', { default: 'all' })
-const items = computed(() => allItems.value.filter((i) =>
-  (swFilter.value === 'all' || (i.state === 'running') === (swFilter.value === 'up'))
-  && JSON.stringify(i).toLowerCase().includes(softwareQuery.value.trim().toLowerCase())))
+const items = computed(() => {
+  const matched = filterIndexed(indexedItems.value, softwareQuery.value)
+  if (swFilter.value === 'all') return matched
+  const wantRunning = swFilter.value === 'up'
+  return matched.filter((i) => (i.state === 'running') === wantRunning)
+})
 const running = computed(() => allItems.value.filter((i) => i.state === 'running').length)
 // 项目页上方的概览用：还没读到时为 null
 const counts = computed(() => (report.value ? { total: allItems.value.length, running: running.value } : null))
@@ -455,7 +461,8 @@ function listenTip(l: string): string {
 
     <LoadingBlock
       v-if="loading && !report && !error"
-      :text="connected ? `正在查看 ${target} 上已有的软件（复用已有连接）…` : `正在连接 ${target}，查看已有的软件…`"
+      :text="readHint?.text || (connected ? `正在查看 ${target} 上已有的软件（复用已有连接）…` : `正在连接 ${target}，查看已有的软件…`)"
+      :progress="readHint?.percent"
       :rows="6"
       min-height="220px"
       class="sw-loading"

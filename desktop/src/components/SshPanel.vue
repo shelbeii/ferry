@@ -52,20 +52,21 @@ const matchingSessions = computed(() => filterSessions(sessions.value, sessionFi
 const shownCount = computed(() => matchingSessions.value.length)
 const reads = useReadRequests()
 const loading = computed(() => !!reads.loading.value[key.value])
+const readHint = computed(() => reads.status.value[key.value])
 onBeforeUnmount(reads.cancelAll)
 const kicking = ref(false)
 const selected = ref<SSHSession[]>([])
 
-async function load(_background = false, signal?: AbortSignal) {
+async function load(_background = false, signal?: AbortSignal, onActivity?: () => void) {
   const k = key.value
   const config = props.config
   const target = props.target
   try {
-    await reads.run(k, async (s) => {
-      cache[k] = await readCall<typeof cache[string]>(['who', target, '-c', config], s)
+    await reads.run(k, async (s, { onLine }) => {
+      cache[k] = await readCall<typeof cache[string]>(['who', target, '-c', config], s, {}, onLine)
       loadedAt[k] = Date.now()
       delete errors[k]
-    }, { signal })
+    }, { signal, onActivity, onWarn: (msg) => ElMessage.warning({ message: msg, duration: 10000 }) })
   } catch (e) {
     if (e instanceof ReadCanceled || signal?.aborted) return
     const err = e as FerryError
@@ -220,7 +221,8 @@ defineExpose({ load, refresh, refreshing, loading, error, counts, shownCount, se
 
     <LoadingBlock
       v-if="loading && !report && !error"
-      :text="connected ? `正在查看 ${target} 上连着的 SSH（复用已有连接）…` : `正在连接 ${target}，查看连着的 SSH…`"
+      :text="readHint?.text || (connected ? `正在查看 ${target} 上连着的 SSH（复用已有连接）…` : `正在连接 ${target}，查看连着的 SSH…`)"
+      :progress="readHint?.percent"
       :rows="4"
       min-height="180px"
       class="sp-loading"

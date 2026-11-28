@@ -11,6 +11,7 @@ const observations = reactive<Record<string, { at: number; cpu: number | null; m
 
 <script setup lang="ts">
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
+import { ElMessage } from 'element-plus'
 import { Key, Refresh } from '@element-plus/icons-vue'
 import { FerryError } from '../ferry'
 import { readCall, ReadCanceled, useReadRequests } from '../readRequests'
@@ -28,6 +29,7 @@ const error = computed(() => errors[key.value])
 const cards = computed(() => serverInfoCards(report.value))
 const reads = useReadRequests()
 const loading = computed(() => !!reads.loading.value[key.value])
+const readHint = computed(() => reads.status.value[key.value])
 const shown = ref(true)
 const temporary = ref(false)
 const mounts = computed(() => visibleMounts(report.value?.mounts ?? [], temporary.value).sort((a, b) => (b.usage ?? -1) - (a.usage ?? -1)))
@@ -43,20 +45,20 @@ const autoTip = computed(() => interval.value < 0 ? '自动刷新已关闭' : !p
 const serverTime = computed(() => report.value?.now ? new Date(report.value.now * 1000).toISOString().replace('T', ' ').replace('.000Z', ' UTC') : '—')
 
 let timer: ReturnType<typeof setInterval> | undefined
-async function load(background = false, signal?: AbortSignal) {
+async function load(background = false, signal?: AbortSignal, onActivity?: () => void) {
   if (background && loading.value) return
   const k = key.value
   const config = props.config
   const target = props.target
   attempts[k] = Date.now()
   try {
-    await reads.run(k, async (s) => {
-      const r = await readCall<ServerInfo>(['server-info', target, '-c', config, ...(background ? ['--background'] : [])], s)
+    await reads.run(k, async (s, { onLine }) => {
+      const r = await readCall<ServerInfo>(['server-info', target, '-c', config, ...(background ? ['--background'] : [])], s, {}, onLine)
       if (!r) throw new Error('读取服务器信息失败')
       cache[k] = { report: r, at: Date.now() }
       observations[k] = [...(observations[k] ?? []), { at: Date.now(), cpu: r.cpu.usage, memory: usagePercent(r.memory.used, r.memory.total) ?? null }].slice(-40)
       delete errors[k]
-    }, { signal })
+    }, { signal, onActivity, onWarn: background ? undefined : (msg) => ElMessage.warning({ message: msg, duration: 10000 }) })
   } catch (e) {
     if (e instanceof ReadCanceled || signal?.aborted || background) return
     const err = e as FerryError
@@ -108,7 +110,13 @@ defineExpose({ load, refresh, refreshing, loading, error, report, cards, readTim
       <div v-if="report" class="small">下面保留上次采样结果，请刷新后查看最新使用情况。</div>
       <el-button v-if="error.unknownHost" type="primary" size="small" :icon="Key" @click="trustRequest = { target, config }">核对并记录主机公钥</el-button>
     </el-alert>
-    <LoadingBlock v-if="loading && !report && !error" :text="connected ? '正在采集系统、CPU、内存与挂载点信息（约需 1 秒）…' : `正在连接 ${target}，读取服务器信息…`" :rows="6" min-height="280px" />
+    <LoadingBlock
+      v-if="loading && !report && !error"
+      :text="readHint?.text || (connected ? '正在采集系统、CPU、内存与挂载点信息（约需 1 秒）…' : `正在连接 ${target}，读取服务器信息…`)"
+      :progress="readHint?.percent"
+      :rows="6"
+      min-height="280px"
+    />
     <template v-if="report">
       <div v-if="bar" class="overview">
         <div v-for="c in cards" :key="c.label" class="overview-card">

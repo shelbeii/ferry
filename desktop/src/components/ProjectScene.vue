@@ -85,6 +85,8 @@ const families: Record<string, { label: string; mark: string; color: string }> =
   python: { label: 'Python', mark: 'PY', color: '#eab308' },
   node: { label: 'Node', mark: 'NODE', color: '#10b981' },
   dotnet: { label: '.NET', mark: '.NET', color: '#a855f7' },
+  docker: { label: 'Docker', mark: 'DCK', color: '#0ea5e9' },
+  compose: { label: 'Compose', mark: 'CMP', color: '#3b82f6' },
 }
 
 const types = computed(() => Object.keys(families).filter((type) => props.traits?.types.includes(type)))

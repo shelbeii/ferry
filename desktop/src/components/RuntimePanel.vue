@@ -36,6 +36,7 @@ const key = computed(() => `${props.config}|${props.target}`)
 const captureContext = useInteractionScope(() => key.value)
 const reads = useReadRequests()
 const loading = computed(() => !!reads.loading.value[key.value])
+const readHint = computed(() => reads.status.value[key.value])
 const manual = useManualRefresh(() => key.value)
 const refreshing = manual.refreshing
 const rows = computed(() => cache[key.value]?.rows)
@@ -65,17 +66,17 @@ const shown = computed(() => {
     [runtimeType(row), row.id, row.version, row.arch, row.path].some((value) => value?.toLowerCase().includes(term)))
 })
 
-async function load(_background = false, signal?: AbortSignal) {
+async function load(_background = false, signal?: AbortSignal, onActivity?: () => void) {
   const { config, target } = props
   const k = key.value
   const current = captureContext()
   try {
-    await reads.run(k, async (s) => {
-      const result = await readCall<InstalledRuntime[]>(['software', 'runtime', 'list', target, '-c', config], s)
+    await reads.run(k, async (s, { onLine }) => {
+      const result = await readCall<InstalledRuntime[]>(['software', 'runtime', 'list', target, '-c', config], s, {}, onLine)
       if (!current()) return
       cache[k] = { rows: result, at: Date.now() }
       error.value = undefined
-    }, { signal })
+    }, { signal, onActivity, onWarn: (msg) => ElMessage.warning({ message: msg, duration: 10000 }) })
   } catch (e) {
     if (!current() || e instanceof ReadCanceled || signal?.aborted) return
     const err = e as Error
@@ -184,7 +185,11 @@ defineExpose({ load, loading, refreshing, error, counts })
       </el-button>
     </el-alert>
 
-    <LoadingBlock v-if="loading && !rows && !error" :text="connected ? '正在读取运行环境…' : `正在连接 ${target}，查看运行环境…`" />
+    <LoadingBlock
+      v-if="loading && !rows && !error"
+      :text="readHint?.text || (connected ? '正在读取运行环境…' : `正在连接 ${target}，查看运行环境…`)"
+      :progress="readHint?.percent"
+    />
     <template v-else-if="rows">
       <el-empty v-if="!shown.length" :description="query.trim() || kindFilter !== 'all' ? '没有匹配的运行环境' : '还没有 Ferry 管理的运行环境'" :image-size="64" />
       <div v-else-if="mode === 'card'" class="cards" aria-label="运行环境卡片">

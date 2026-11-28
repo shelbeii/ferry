@@ -2,7 +2,7 @@ import type { Document } from 'yaml'
 import type { NginxSite } from '../ferry'
 import { append, hasAlias, keysAt, listAt, nodeAt, scalarAt, setList, setScalar } from './configDoc'
 
-export type AppType = 'java' | 'binary' | 'static' | 'python' | 'node' | 'dotnet'
+export type AppType = 'java' | 'binary' | 'static' | 'python' | 'node' | 'dotnet' | 'docker' | 'compose'
 export interface DeploymentRequest { apps: string[]; targets: string[] }
 export interface RuntimeProbe {
   javas?: { path: string; version: string; major: number }[] | null
@@ -38,6 +38,16 @@ export interface AppSetup {
   sites?: Record<string, string>
   /** serve 为 site 时：已有站点的端口（部署后检查首页能打开；空 = 不检查） */
   sitePort?: string
+  /** docker / compose 容器设置 */
+  dockerBuild?: string
+  dockerfile?: string
+  dockerImage?: string
+  dockerTransfer?: '' | 'save' | 'registry'
+  dockerPorts?: string
+  dockerVolumes?: string
+  dockerNetwork?: string
+  composeFiles?: string
+  composeProject?: string
 }
 
 export const lines = (text: string) => text.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
@@ -49,15 +59,23 @@ function portOK(value: string) {
 }
 
 export function setupError(doc: Document, f: AppSetup): string {
+  const isContainer = f.type === 'docker' || f.type === 'compose'
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(f.name.trim())) return '应用名只能用字母、数字、. _ -，字母或数字开头'
   if (appNames(doc).some((n) => n.toLowerCase() === f.name.trim().toLowerCase())) return `已经有叫 ${f.name.trim()} 的应用了`
-  if (!f.path.trim()) return '请选择或填写产物路径'
+  if (!isContainer && !f.path.trim()) return '请选择或填写产物路径'
   const targets = keysAt(doc, ['targets'])
   if (!f.targets.length || f.targets.some((t) => !targets.includes(t))) return '请选择目标服务器'
   if (hasAlias(doc, ['apps']) || targets.some((t) => hasAlias(doc, ['targets', t, 'apps']) || hasAlias(doc, ['targets', t, 'vars']))) return '应用或服务器使用了 YAML 别名，请在 YAML 页添加应用'
   if (!appNames(doc).length && f.targets.length !== targets.length) return '项目的第一个应用需要选择全部服务器；之后可分别设置应用范围'
-  if (f.build === '@inline' && !f.buildCommand.trim()) return '请填写构建命令'
-  if (f.build && f.build !== '@inline' && !keysAt(doc, ['builds']).includes(f.build)) return '选择的构建已不存在，请重新选择'
+  if (!isContainer) {
+    if (f.build === '@inline' && !f.buildCommand.trim()) return '请填写构建命令'
+    if (f.build && f.build !== '@inline' && !keysAt(doc, ['builds']).includes(f.build)) return '选择的构建已不存在，请重新选择'
+  }
+  if (f.type === 'docker') {
+    if (!f.dockerBuild?.trim() && !f.dockerImage?.trim()) return '请填写 Dockerfile 构建目录或镜像名'
+    if (f.dockerTransfer === 'registry' && !f.dockerImage?.trim()) return '选择经镜像仓库传输时必须填写镜像名'
+  }
+  if (f.type === 'compose' && !lines(f.composeFiles ?? '').length) return '请填写 Compose 文件路径（每行一个，如 compose.yaml）'
   if (f.type === 'static') {
     if (f.serve === 'site') {
       if (f.targets.some((t) => !f.sites?.[t]?.startsWith('/'))) return '请为每台目标服务器选择已有的站点'
@@ -76,7 +94,7 @@ export function setupError(doc: Document, f: AppSetup): string {
       }
     }
   }
-  if (f.type !== 'static' || f.serve === 'standalone') {
+  if (!isContainer && (f.type !== 'static' || f.serve === 'standalone')) {
     if (f.user.trim() === 'root' || (f.user.trim() && !/^[a-z_][a-z0-9_-]*\$?$/.test(f.user.trim()))) return '运行用户须为非 root 的 Linux 用户'
     if (!f.user.trim() && f.targets.some((t) => !scalarAt(doc, ['targets', t, 'runAs']))) return '请填写运行用户；服务器上没有时会在部署时自动创建'
   }
@@ -93,11 +111,14 @@ export function setupError(doc: Document, f: AppSetup): string {
 export function applyAppSetup(doc: Document, f: AppSetup): number {
   const error = setupError(doc, f)
   if (error) throw new Error(error)
+  const isContainer = f.type === 'docker' || f.type === 'compose'
   const name = f.name.trim()
   const oldApps = appNames(doc)
-  const app: Record<string, unknown> = { name, type: f.type, artifact: { path: f.path.trim() } }
-  if (f.build === '@inline') app.build = { command: f.buildCommand.trim(), ...(f.buildWorkdir.trim() ? { workdir: f.buildWorkdir.trim() } : {}) }
-  else if (f.build) app.build = f.build
+  const app: Record<string, unknown> = isContainer ? { name, type: f.type } : { name, type: f.type, artifact: { path: f.path.trim() } }
+  if (!isContainer) {
+    if (f.build === '@inline') app.build = { command: f.buildCommand.trim(), ...(f.buildWorkdir.trim() ? { workdir: f.buildWorkdir.trim() } : {}) }
+    else if (f.build) app.build = f.build
+  }
 
   function perTarget(prefix: string, values: Record<string, string>): string {
     const unique = [...new Set(f.targets.map((t) => values[t]))]
@@ -109,7 +130,31 @@ export function applyAppSetup(doc: Document, f: AppSetup): number {
     return '${' + key + '}'
   }
 
-  if (f.type === 'static') {
+  if (f.type === 'docker') {
+    const docker: Record<string, unknown> = {}
+    if (f.dockerBuild?.trim()) docker.build = f.dockerBuild.trim()
+    if (f.dockerfile?.trim()) docker.dockerfile = f.dockerfile.trim()
+    if (f.dockerImage?.trim()) docker.image = f.dockerImage.trim()
+    if (f.dockerTransfer) docker.transfer = f.dockerTransfer
+    if (lines(f.dockerPorts ?? '').length) docker.ports = lines(f.dockerPorts ?? '')
+    if (lines(f.dockerVolumes ?? '').length) docker.volumes = lines(f.dockerVolumes ?? '')
+    if (f.dockerNetwork?.trim()) docker.network = f.dockerNetwork.trim()
+    app.docker = docker
+    const service: Record<string, unknown> = {}
+    if (lines(f.env).length) service.env = Object.fromEntries(lines(f.env).map((l) => { const i = l.indexOf('='); return [l.slice(0, i), l.slice(i + 1)] }))
+    if (f.port.trim()) service.health = { tcp: f.port.trim() }
+    if (Object.keys(service).length) app.service = service
+  } else if (f.type === 'compose') {
+    const cfs = lines(f.composeFiles ?? '')
+    const compose: Record<string, unknown> = { file: cfs.length === 1 ? cfs[0] : cfs }
+    if (f.composeProject?.trim()) compose.project = f.composeProject.trim()
+    if (f.dockerTransfer) compose.transfer = f.dockerTransfer
+    app.compose = compose
+    const service: Record<string, unknown> = {}
+    if (lines(f.env).length) service.env = Object.fromEntries(lines(f.env).map((l) => { const i = l.indexOf('='); return [l.slice(0, i), l.slice(i + 1)] }))
+    if (f.port.trim()) service.health = { tcp: f.port.trim() }
+    if (Object.keys(service).length) app.service = service
+  } else if (f.type === 'static') {
     if (f.serve === 'site') {
       app.static = {
         siteDir: perTarget('siteDir', f.sites ?? {}),

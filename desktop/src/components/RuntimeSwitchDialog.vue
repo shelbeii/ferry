@@ -97,7 +97,7 @@ async function save(deploy:boolean) {
       </template>
       <el-alert v-if="error || draft.error" :title="error || draft.error" type="error" :closable="false" show-icon class="switch-error" />
     </div>
-    <template #footer><el-button :disabled="saving" @click="visible=false">取消</el-button><el-button v-if="data && !data.canSwitch && ['binary','dotnet'].includes(data.type)" type="primary" @click="emit('versions')">查看已有版本</el-button><el-button v-if="data?.canSwitch" :disabled="!canSave" :loading="saving" @click="save(false)">仅保存配置</el-button><el-button v-if="data?.canSwitch" type="primary" :disabled="!canSave" :loading="saving" @click="save(true)">保存并部署</el-button></template>
+    <template #footer><el-button :disabled="saving" @click="visible=false">取消</el-button><el-button v-if="data && !data.canSwitch && ['binary','dotnet','docker','compose'].includes(data.type)" type="primary" @click="emit('versions')">查看已有版本</el-button><el-button v-if="data?.canSwitch" :disabled="!canSave" :loading="saving" @click="save(false)">仅保存配置</el-button><el-button v-if="data?.canSwitch" type="primary" :disabled="!canSave" :loading="saving" @click="save(true)">保存并部署</el-button></template>
   </el-dialog>
 </template>
 

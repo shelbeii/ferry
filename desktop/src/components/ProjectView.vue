@@ -240,6 +240,7 @@ const historyOpen = ref(false)
 // AI 助手：每台服务器一个对话（切换服务器时各自保留）
 const aiOpen = ref<Record<string, boolean>>({})
 const aiTargets = ref<string[]>([])
+const aiStatus = ref<Record<string, { running: boolean; pending: boolean }>>({})
 // 抽屉首次异步加载时，先把问题留在对应的服务器上，等抽屉接收。
 const aiQuestions = shallowReactive(new Map<string, AiQuestion>())
 function openAi(t: string, question = '') {
@@ -464,16 +465,21 @@ async function loadInspect(signal?: AbortSignal) {
 }
 
 // background：定时的自动刷新（间隔见设置 → 连接）。只用已有的连接、不推迟空闲断开；读不到（连接刚好断开）就算了，不显示错误
-async function loadStatus(background = false, t = activeTarget.value, signal?: AbortSignal) {
+async function loadStatus(background = false, t = activeTarget.value, signal?: AbortSignal, onActivity?: () => void) {
   if (!t) return
   try {
-    await statusReads.run(t, async (s) => {
-      const rows = await readCall<AppStatus[]>(['status', t, '-c', props.project.path, ...(background ? ['--background'] : [])], s)
+    await statusReads.run(t, async (s, { onLine }) => {
+      const rows = await readCall<AppStatus[]>(['status', t, '-c', props.project.path, ...(background ? ['--background'] : [])], s, {}, onLine)
       statuses.value[t] = rows
       statusAt.value[t] = Date.now()
       now.value = Date.now()
       delete statusError.value[t]
-    }, { signal, timeoutMessage: `读取 ${t} 的应用状态超时（60 秒），已保留上次读取的数据，请检查网络后重试` })
+    }, {
+      signal,
+      onActivity,
+      timeoutMessage: `读取 ${t} 的应用状态超时（60 秒无进展），已保留上次读取的数据，请检查网络后重试`,
+      onWarn: background ? undefined : (msg) => ElMessage.warning({ message: msg, duration: 10000 }),
+    })
   } catch (e) {
     if (background || e instanceof ReadCanceled || signal?.aborted) return
     const err = e as FerryError
@@ -491,6 +497,8 @@ async function loadStatus(background = false, t = activeTarget.value, signal?: A
   }
 }
 
+const statusHint = computed(() => statusReads.status.value[activeTarget.value])
+
 // 点「刷新」：重新读配置、应用状态和当前打开的面板。
 // 刷新时盖一层「正在刷新」，完了提示一下：数据没变时也看得出刷新过
 const refreshing = computed(() => !!refreshReads.loading.value[activeTarget.value])
@@ -503,13 +511,13 @@ async function refresh() {
   const started = Date.now()
   statusReads.cancel(t)
   try {
-    const ok = await refreshReads.run(t, async (signal) => {
+    const ok = await refreshReads.run(t, async (signal, { touch }) => {
       if (!await loadInspect(signal) || signal.aborted) return false
-      await Promise.all([loadStatus(false, t, signal), panel?.load(false, signal)])
+      await Promise.all([loadStatus(false, t, signal, touch), panel?.load(false, signal, touch)])
       // 复用连接时至少显示半秒，避免一闪而过。
       await new Promise((r) => setTimeout(r, Math.max(0, 500 - (Date.now() - started))))
       return !loadError.value && !(panel ? panel.error : statusError.value[t])
-    }, { timeoutMessage: `刷新 ${t} 超时（60 秒），已保留上次读取的数据，请检查网络后重试` })
+    }, { timeoutMessage: `刷新 ${t} 超时（60 秒无进展），已保留上次读取的数据，请检查网络后重试` })
     if (ok && active && activeTarget.value === t) ElMessage.success({ message: '已刷新', duration: 1500 })
   } catch (e) {
     if (e instanceof ReadCanceled) return
@@ -559,9 +567,12 @@ function targetState(name: string) {
 
 async function loadConns() {
   if (!active) return
+  const targetName = activeTarget.value
   try {
     await connReads.run('pool', async (signal) => {
-      const list = await readCall<ConnStatus[]>(['pool', '-c', props.project.path], signal)
+      const args = ['pool', '-c', props.project.path]
+      if (targetName) args.push('--target', targetName)
+      const list = await readCall<ConnStatus[]>(args, signal)
       conns.value = Object.fromEntries(list.map((c) => [c.target, c]))
     }, { timeout: 8000 })
   } catch {
@@ -585,20 +596,39 @@ const connTip = computed(() => {
   const idle = appSettings.value?.connect.idleMinutes ?? 15
   if (!c?.connected) return `未连接：下次操作时自动连接，之后的操作复用这条连接（空闲 ${idle} 分钟后断开）`
   const using = c.inUse ? `，${c.inUse} 个操作正在使用` : ''
-  return `${c.label}${latency.value ? `，往返 ${latency.value.text}` : ''}，连接于 ${time(c.since)}，最近使用 ${time(c.lastUsed)}${using}；空闲 ${idle} 分钟后自动断开`
+  const agent = c.agentBusy ? '，正在准备服务器组件' : ''
+  return `${c.label}${latency.value ? `，往返 ${latency.value.text}` : ''}，连接于 ${time(c.since)}，最近使用 ${time(c.lastUsed)}${using}${agent}；空闲 ${idle} 分钟后自动断开`
 })
 
 // 项目页切走后保留（KeepAlive）：切回来先显示上次的状态，再在后台刷新；连接本来就一直保持（直到空闲超时）
 let connTimer: ReturnType<typeof setInterval> | undefined
 let mounted = false
 let active = true // 切到别的项目后，这一页的后台刷新暂停
-const startTimer = () => {
+const stopTimer = () => {
   clearInterval(connTimer)
+  connTimer = undefined
+}
+const startTimer = () => {
+  stopTimer()
+  if (!active || document.hidden) return
   connTimer = setInterval(() => {
     now.value = Date.now()
-    if (document.hidden) return // 窗口最小化、在后台时不去量延迟（每次都要和服务器来回一趟）
+    if (document.hidden) {
+      stopTimer()
+      return
+    }
     loadConns().then(autoRefresh)
   }, 10000)
+}
+const onVisibilityChange = () => {
+  if (!active) return
+  if (document.hidden) {
+    stopTimer()
+    return
+  }
+  now.value = Date.now()
+  startTimer()
+  void loadConns().then(autoRefresh)
 }
 
 // 应用状态自动更新：页面开着、窗口没最小化、到这台服务器的连接还连着时，按设置的间隔读（默认每分钟，复用连接，很快）。
@@ -612,7 +642,7 @@ const now = ref(Date.now())
 function autoRefresh() {
   const t = activeTarget.value
   if (!active || !t || document.hidden || refreshing.value || loadingTargets.value[t]) return
-  if (autoMinutes.value < 0 || !conns.value[t]?.connected || statusError.value[t]) return
+  if (autoMinutes.value < 0 || !conns.value[t]?.connected || !conns.value[t]?.agentReady || statusError.value[t]) return
   if (Date.now() - (statusAt.value[t] ?? 0) < autoMinutes.value * 60_000) return
   loadStatus(true)
 }
@@ -626,10 +656,13 @@ const readTip = computed(() =>
   autoMinutes.value < 0
     ? '已关闭自动读取应用状态（在 设置 → 连接 里可以打开）；点右上角的刷新马上读'
     : conn.value?.connected
-      ? `连着服务器时每${autoMinutes.value === 1 ? '' : ` ${autoMinutes.value} `}分钟自动读一次应用状态（在 设置 → 连接 里可以改）；点右上角的刷新马上读`
+      ? conn.value?.agentReady
+        ? `连着服务器时每${autoMinutes.value === 1 ? '' : ` ${autoMinutes.value} `}分钟自动读一次应用状态（在 设置 → 连接 里可以改）；点右上角的刷新马上读`
+        : '已建立 SSH 连接，服务器组件尚未就绪；点右上角的刷新准备组件并读取'
       : '连接已断开，不再自动读取（下次操作时自动连接）；点右上角的刷新重新读',
 )
 onMounted(async () => {
+  document.addEventListener('visibilitychange', onVisibilityChange)
   startTimer()
   await loadInspect()
   if (!active) { mounted = true; return }
@@ -643,6 +676,7 @@ function connsFirst() {
 }
 onActivated(async () => {
   active = true
+  document.addEventListener('visibilitychange', onVisibilityChange)
   if (!mounted) return // 第一次显示时 onMounted 已经在加载
   startTimer()
   await connsFirst()
@@ -656,7 +690,8 @@ onActivated(async () => {
 onDeactivated(() => {
   targetDetails.value = false
   active = false
-  clearInterval(connTimer)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+  stopTimer()
   cancelReads()
 })
 function cancelReads() {
@@ -665,7 +700,12 @@ function cancelReads() {
   inspectReads.cancelAll()
   connReads.cancelAll()
 }
-onBeforeUnmount(() => { active = false; clearInterval(connTimer); cancelReads() })
+onBeforeUnmount(() => {
+  active = false
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+  stopTimer()
+  cancelReads()
+})
 // 任务（部署、启停、日志等）结束后刷新连接状态
 watch(
   () => tasks.filter((t) => t.status === 'running').length,
@@ -1227,10 +1267,18 @@ async function onSaved(deployment?: DeploymentRequest) {
           </el-tooltip>
           <el-tooltip
             :show-after="HOVER_DELAY"
-            :content="(compact ? 'AI 助手：' : '') + '让 AI 查看、排查这台服务器；允许改动时，每个改动都先问你'"
+            :content="
+              aiStatus[target.name]?.pending
+                ? 'AI 助手：有一项操作等待确认'
+                : aiStatus[target.name]?.running
+                  ? 'AI 助手：正在后台处理中'
+                  : (compact ? 'AI 助手：' : '') + '让 AI 查看、排查这台服务器；允许改动时，每个改动都先问你'
+            "
             placement="bottom"
           >
-            <GlassButton :icon="ChatDotRound" aria-label="AI 助手" @click="openAi(target.name)">AI 助手</GlassButton>
+            <GlassButton :icon="ChatDotRound" aria-label="AI 助手" @click="openAi(target.name)">
+              AI 助手<span v-if="aiStatus[target.name]?.pending" class="ai-btn-dot pending" aria-label="等待确认" /><span v-else-if="aiStatus[target.name]?.running" class="ai-btn-dot running" aria-label="运行中" />
+            </GlassButton>
           </el-tooltip>
         </template>
         <el-tooltip :show-after="HOVER_DELAY" content="编辑配置（ferry.yaml）" placement="bottom" :disabled="!compact">
@@ -1479,7 +1527,7 @@ async function onSaved(deployment?: DeploymentRequest) {
         ref="serverPanel"
         :config="project.path"
         :target="activeTarget"
-        :connected="!!conn?.connected"
+        :connected="!!(conn?.connected && conn?.agentReady)"
         :active="view === 'server'"
         @loaded="loadConns"
       />
@@ -1490,7 +1538,7 @@ async function onSaved(deployment?: DeploymentRequest) {
         :config="project.path"
         :target="activeTarget"
         :host="target?.host ?? ''"
-        :connected="!!conn?.connected"
+        :connected="!!(conn?.connected && conn?.agentReady)"
         v-model:mode="swViewMode"
         @loaded="loadConns"
         @go-port="goPort"
@@ -1502,7 +1550,7 @@ async function onSaved(deployment?: DeploymentRequest) {
         v-model:mode="runtimeViewMode"
         :config="project.path"
         :target="activeTarget"
-        :connected="!!conn?.connected"
+        :connected="!!(conn?.connected && conn?.agentReady)"
         @loaded="loadConns"
       />
       <SshPanel
@@ -1512,7 +1560,7 @@ async function onSaved(deployment?: DeploymentRequest) {
         v-model:filter="sshFilter"
         :config="project.path"
         :target="activeTarget"
-        :connected="!!conn?.connected"
+        :connected="!!(conn?.connected && conn?.agentReady)"
         @loaded="loadConns"
       />
       <PortPanel
@@ -1521,7 +1569,7 @@ async function onSaved(deployment?: DeploymentRequest) {
         v-model:filter="portFilter"
         :config="project.path"
         :target="activeTarget"
-        :connected="!!conn?.connected"
+        :connected="!!(conn?.connected && conn?.agentReady)"
         :apps="appUnits"
         :risky="riskyUse"
         :focus="portFocus"
@@ -1549,7 +1597,8 @@ async function onSaved(deployment?: DeploymentRequest) {
 
         <LoadingBlock
           v-if="loadingStatus && rows.length === 0 && !statusError[activeTarget]"
-          :text="conn?.connected ? `正在读取 ${activeTarget} 上各应用的状态（复用已有连接）…` : `正在连接 ${activeTarget}，读取各应用状态…`"
+          :text="statusHint?.text || (conn?.connected && conn?.agentReady ? `正在读取 ${activeTarget} 上各应用的状态（复用已有连接）…` : conn?.connected && conn?.agentBusy ? `正在准备 ${activeTarget} 的服务器组件…` : `正在连接 ${activeTarget}，读取各应用状态…`)"
+          :progress="statusHint?.percent"
           :rows="6"
           min-height="220px"
           class="status-loading"
@@ -1798,6 +1847,7 @@ async function onSaved(deployment?: DeploymentRequest) {
       :production="info?.targets.find((x) => x.name === tn)?.production"
       :no-changes="info?.targets.find((x) => x.name === tn)?.aiChanges === false"
       @question-handled="onAiQuestionHandled(tn, $event)"
+      @status-change="aiStatus[tn] = $event"
     />
     <MonitorDialog v-if="monitorOpen" :config="project.path" :target="activeTarget" @close="monitorOpen = false" />
     <AuditDialog v-if="auditOpen" :config="project.path" :target="activeTarget" @close="auditOpen = false" />
@@ -2640,5 +2690,24 @@ button.stat:hover {
   margin: 4px 0 0;
   padding-left: 18px;
   line-height: 1.7;
+}
+.ai-btn-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-left: 5px;
+  border-radius: 50%;
+  vertical-align: middle;
+}
+.ai-btn-dot.pending {
+  background: var(--el-color-warning);
+}
+.ai-btn-dot.running {
+  background: var(--el-color-primary);
+  animation: ai-dot-pulse 1.2s ease-in-out infinite;
+}
+@keyframes ai-dot-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
 }
 </style>

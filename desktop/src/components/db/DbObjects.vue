@@ -5,7 +5,7 @@ import { computed, nextTick, onMounted, ref, watch, type Component } from 'vue'
 import {
   Refresh, Search, Grid, View, Plus, Delete, EditPen, Upload, Download, FolderOpened, ArrowDown, ArrowUp, VideoPlay, Document, Box, RefreshLeft, Folder,
 } from '@element-plus/icons-vue'
-import { dbCall, dbCapabilities, humanSize, exportLabels, type DbConn, type DbTable, type DbRoutine, type DbFileItem, type DbObjItem, type DbObjWhat } from '../../db'
+import { dbCall, fetchDbTables, dbCapabilities, humanSize, exportLabels, type DbConn, type DbTable, type DbRoutine, type DbFileItem, type DbObjItem, type DbObjWhat } from '../../db'
 
 const props = defineProps<{ conn: DbConn; db: string; schema?: string; what: DbObjWhat }>()
 const emit = defineEmits<{
@@ -31,15 +31,15 @@ const isTables = computed(() => props.what === 'all' || props.what === 'table' |
 const inSchema = (s?: string) => !props.schema || (s || 'public') === props.schema
 
 let seq = 0
-async function load() {
+async function load(force = false) {
   const my = ++seq
   loading.value = true
   error.value = ''
   try {
     let items: DbObjItem[]
     if (isTables.value) {
-      const r = await dbCall<{ tables: DbTable[] }>(props.conn, 'tables', props.db, { detail: true })
-      items = r.tables
+      const tables = await fetchDbTables(props.conn, props.db, { detail: !limitedDesktop.value, force })
+      items = tables
         .filter((t) => inSchema(t.schema) && (props.what === 'all' || t.type === props.what))
         .map((t) => ({ kind: t.type, key: `${t.schema ?? ''}.${t.name}`, name: t.name, t }))
     } else if (props.what === 'func') {
@@ -242,7 +242,7 @@ async function onKey(e: KeyboardEvent) {
   body.value?.querySelector('tr.on')?.scrollIntoView({ block: 'nearest' })
 }
 
-defineExpose({ reload: load })
+defineExpose({ reload: () => load(true) })
 </script>
 
 <template>
@@ -303,7 +303,7 @@ defineExpose({ reload: load })
         <el-button size="small" :icon="Delete" :disabled="!current" @click="act('delete-backup')">删除</el-button>
         <el-button size="small" :icon="Folder" @click="emit('action', 'reveal', current)">打开所在文件夹</el-button>
       </template>
-      <el-button size="small" :icon="Refresh" :loading="loading" @click="load">刷新</el-button>
+      <el-button size="small" :icon="Refresh" :loading="loading" @click="load(true)">刷新</el-button>
       <span class="grow" />
       <el-input v-model="filter" size="small" :prefix-icon="Search" :placeholder="what === 'query' ? '按名称、内容筛选' : what === 'backup' ? '按名称筛选' : '按名称、注释筛选'" clearable class="filter" />
     </div>

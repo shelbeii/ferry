@@ -169,4 +169,89 @@ describe('连接页面的只读请求', () => {
     await canceled
     expect(spawn).not.toHaveBeenCalled()
   })
+
+  it('后台输出实时阶段与 agent 上传进度会展示给页面，持续有进展时续期空闲超时并清理全部定时器', async () => {
+    vi.useFakeTimers()
+    const reads = useReadRequests()
+    let emitLine: ((line: import('./ferry').FerryLine) => void) | undefined
+    const res = deferred<FerryResult<string>>()
+    const kill = vi.fn(() => Promise.resolve())
+    spawn.mockImplementationOnce((_args: string[], onLine?: (line: import('./ferry').FerryLine) => void) => {
+      emitLine = onLine
+      return { done: res.promise, kill } satisfies Running<string>
+    })
+    const warns: string[] = []
+    const pending = reads.run('41', (s, { onLine }) => readCall<string>(['status', '41'], s, {}, onLine), {
+      timeout: 60_000,
+      maxTimeout: 300_000,
+      onWarn: (msg) => warns.push(msg),
+    })
+    await Promise.resolve()
+    expect(emitLine).toBeDefined()
+
+    // 40 秒时收到阶段说明和上传进度：空闲 60 秒定时器应续期，不提前超时。
+    await vi.advanceTimersByTimeAsync(40_000)
+    emitLine!({ kind: 'step', msg: '检查服务器组件 41…' })
+    expect(reads.status.value['41']?.text).toBe('检查服务器组件 41…')
+    emitLine!({ kind: 'progress', label: 'agent', done: 3 << 20, total: 6 << 20 })
+    expect(reads.status.value['41']?.percent).toBe(50)
+    expect(reads.status.value['41']?.text).toContain('agent')
+    expect(reads.status.value['41']?.text).toContain('50%')
+    // 相同告警只提示一次。
+    emitLine!({ kind: 'warn', msg: 'sudo 较慢' })
+    emitLine!({ kind: 'warn', msg: 'sudo 较慢' })
+    expect(warns).toEqual(['sudo 较慢'])
+
+    // 再过 40 秒（总计 80 秒 > 60 秒）：因为第 40 秒有进展，仍在等待而未超时。
+    await vi.advanceTimersByTimeAsync(40_000)
+    emitLine!({ kind: 'progress', label: 'agent', done: 6 << 20, total: 6 << 20 })
+    expect(reads.status.value['41']?.percent).toBe(100)
+    emitLine!({ kind: 'step', msg: '正在校验并安装服务器端组件 agent…' })
+    expect(reads.status.value['41']).toEqual({ text: '正在校验并安装服务器端组件 agent…' })
+
+    res.resolve({ ok: true, data: 'ok' })
+    await expect(pending).resolves.toBe('ok')
+    expect(reads.status.value).toEqual({})
+    expect(reads.loading.value).toEqual({})
+    expect(vi.getTimerCount()).toBe(0)
+    expect(kill).not.toHaveBeenCalled()
+  })
+
+  it('持续上报进度超过总上限（maxTimeout）时仍会兜底超时并唤醒外层刷新定时器', async () => {
+    vi.useFakeTimers()
+    const parent = useReadRequests()
+    const child = useReadRequests()
+    let emitLine: ((line: import('./ferry').FerryLine) => void) | undefined
+    const res = deferred<FerryResult<string>>()
+    const kill = vi.fn(() => Promise.resolve())
+    spawn.mockImplementationOnce((_args: string[], onLine?: (line: import('./ferry').FerryLine) => void) => {
+      emitLine = onLine
+      return { done: res.promise, kill } satisfies Running<string>
+    })
+
+    const pending = parent.run('41', (signal, { touch }) => child.run('41', (s, { onLine }) => readCall<string>(['status', '41'], s, {}, onLine), {
+      signal,
+      timeout: 60_000,
+      maxTimeout: 150_000,
+      onActivity: touch,
+    }), { timeout: 60_000, maxTimeout: 150_000 })
+    const failed = expect(pending).rejects.toThrow('读取超时（150 秒）')
+    await Promise.resolve()
+    await Promise.resolve()
+
+    // 第 50 秒、第 100 秒均有进展，子读取和父刷新都不会在第 60 / 120 秒被误杀。
+    await vi.advanceTimersByTimeAsync(50_000)
+    emitLine!({ kind: 'progress', label: 'agent', done: 1 << 20, total: 6 << 20 })
+    await vi.advanceTimersByTimeAsync(50_000)
+    emitLine!({ kind: 'progress', label: 'agent', done: 2 << 20, total: 6 << 20 })
+    expect(kill).not.toHaveBeenCalled()
+
+    // 到第 150 秒命中 maxTimeout 兜底。
+    await vi.advanceTimersByTimeAsync(50_000)
+    await failed
+    expect(kill).toHaveBeenCalledOnce()
+    expect(parent.status.value).toEqual({})
+    expect(child.status.value).toEqual({})
+    expect(vi.getTimerCount()).toBe(0)
+  })
 })

@@ -62,6 +62,7 @@ function setLoading(on: boolean) {
 
 const loadingText = computed(() => {
   if (around.value) return `正在读取 ${path.value} 第 ${around.value} 行附近…`
+  if (aroundOffset.value) return `正在读取 ${path.value} 偏移 ${bytes(aroundOffset.value)} 附近…`
   const what = file.value ? path.value || '日志文件' : '服务输出'
   const run = isCurrent.value ? '' : '这次运行的'
   return `正在读取${run}${what}的最后 ${count.value} 行…`
@@ -88,7 +89,7 @@ async function flush() {
   buffered.value = 0
   lines.value = next
   await nextTick()
-  if (around.value) {
+  if (around.value || aroundOffset.value) {
     box.value?.querySelector('.hit')?.scrollIntoView({ block: 'center' })
   } else if (box.value && stickBottom.value) {
     box.value.scrollTop = box.value.scrollHeight
@@ -118,9 +119,11 @@ async function copyLog() {
   try { await navigator.clipboard.writeText(text.value); ElMessage.success('已复制当前已加载的日志') } catch { ElMessage.error('复制失败，请手动选择日志文本') }
 }
 
-// 看某一行附近（从搜索结果点进来）：around 为行号，firstLine 为显示的第一行的行号
+// 看某一行或字节偏移附近（从搜索结果点进来）：around 为行号，aroundOffset 为文件字节偏移
 const around = ref(0)
+const aroundOffset = ref(0)
 const firstLine = ref(0)
+const highlightIdx = ref(0)
 
 // 各次运行的日志：当前运行 + 每次切换版本时归档的
 const runs = ref<LogRun[]>([])
@@ -174,6 +177,7 @@ async function loadRuns() {
 }
 
 const reAround = /^==> .* 第 (\d+) 行起$/
+const reAroundOffset = /^==> .* 偏移 \d+ 高亮第 (\d+) 行$/
 let loadSeq = 0
 
 async function start() {
@@ -193,12 +197,15 @@ async function start() {
   stickBottom.value = true
   error.value = ''
   firstLine.value = 0
+  highlightIdx.value = 0
+  const isAround = around.value > 0 || aroundOffset.value > 0
   const args = ['logs', props.target, props.app, '-c', props.config, '-n', String(count.value)]
   const r = run.value
   if (!isCurrent.value && r) args.push('--release', r.release, '--run', r.id!)
-  if (isCurrent.value && follow.value && !around.value) args.push('-f', '--loaded-mark')
+  if (isCurrent.value && follow.value && !isAround) args.push('-f', '--loaded-mark')
   if (file.value) args.push(...(path.value ? ['--log', path.value] : ['--file']))
   if (file.value && around.value) args.push('--line', String(around.value))
+  if (file.value && aroundOffset.value) args.push('--offset', String(aroundOffset.value))
   let first = true
   setLoading(true)
   streaming.value = true
@@ -213,6 +220,11 @@ async function start() {
       const m = reAround.exec(l)
       if (m) {
         firstLine.value = Number(m[1])
+        return
+      }
+      const mo = reAroundOffset.exec(l)
+      if (mo) {
+        highlightIdx.value = Number(mo[1])
         return
       }
     }
@@ -238,6 +250,7 @@ function stop() {
 function reload() {
   clearSearch()
   around.value = 0
+  aroundOffset.value = 0
   start()
 }
 
@@ -304,12 +317,13 @@ function clearSearch() {
 }
 watch([runKey, file, path, scope, caseSensitive, searchAll], clearSearch)
 
-/** 搜索结果点进去：打开那个文件的这一行附近 */
+/** 搜索结果点进去：打开那个文件的这一行/偏移附近 */
 function openMatch(m: LogSearch['matches'][number]) {
   if (!m.file) return
   file.value = true
   path.value = m.file
   around.value = m.line
+  aroundOffset.value = m.offset ?? 0
   clearSearch()
   // watch 清理旧结果后再开始读取，避免模式切换和搜索的响应交叉。
   nextTick(start)
@@ -330,7 +344,7 @@ const scopeTip = computed(() => {
 })
 
 const logNotice = computed(() => {
-  if (!isCurrent.value || !follow.value || around.value || searching.value || result.value) return
+  if (!isCurrent.value || !follow.value || around.value || aroundOffset.value || searching.value || result.value) return
   if (paused.value) {
     return {
       text: `已缓冲 ${buffered.value} 行${dropped.value ? ` · 丢掉最早的 ${dropped.value} 行` : ''}`,
@@ -375,7 +389,7 @@ onBeforeUnmount(() => {
         <span class="log-state"><i :class="{ live: isCurrent && follow && streaming && !paused }" />{{ loading ? '正在读取日志' : isCurrent && follow ? streaming ? paused ? '显示已暂停' : '持续接收日志' : '接收已结束' : '日志快照' }}</span>
         <span class="muted">{{ lines.length }} 行已加载</span>
         <el-button v-if="!result && lines.length" size="small" text @click="copyLog">复制日志</el-button>
-        <el-button v-if="!result && !around && !stickBottom" size="small" text type="primary" @click="followLatest">回到最新输出</el-button>
+        <el-button v-if="!result && !around && !aroundOffset && !stickBottom" size="small" text type="primary" @click="followLatest">回到最新输出</el-button>
       </div>
       <div class="log-notice">
         <el-tooltip v-if="logNotice" placement="bottom" :trigger="['hover', 'focus']" :show-after="HOVER_DELAY" :content="`${logNotice.text}。${logNotice.detail}`">
@@ -415,7 +429,7 @@ onBeforeUnmount(() => {
         <el-checkbox v-model="follow" :disabled="!isCurrent" @change="reload">持续输出</el-checkbox>
       </el-tooltip>
       <el-tooltip :show-after="HOVER_DELAY" content="暂停滚动：新的输出先攒着（最多 5000 行），方便看清楚；点「继续」接着显示" placement="top">
-        <el-button v-if="isCurrent && follow && !around" size="small" :type="paused ? 'warning' : 'default'" @click="togglePause">{{ paused ? '继续' : '暂停' }}</el-button>
+        <el-button v-if="isCurrent && follow && !around && !aroundOffset" size="small" :type="paused ? 'warning' : 'default'" @click="togglePause">{{ paused ? '继续' : '暂停' }}</el-button>
       </el-tooltip>
       </div>
       <div class="log-control-group">
@@ -455,7 +469,7 @@ onBeforeUnmount(() => {
       </div>
       <div v-if="!result.matches.length" class="empty">没有找到</div>
       <div v-for="(m, i) in result.matches" :key="i" class="match">
-        <div v-if="m.file" class="where" @click="openMatch(m)">{{ m.file }} · 第 {{ m.line }} 行（点击看前后）</div>
+        <div v-if="m.file" class="where" @click="openMatch(m)">{{ m.file }} · {{ m.line > 0 ? `第 ${m.line} 行` : `偏移 ${bytes(m.offset ?? 0)}` }}（点击看前后）</div>
         <div v-for="(l, j) in m.before ?? []" :key="'b' + j" class="ctx">{{ l }}</div>
         <div class="hitline" v-html="mark(m.text)" />
         <div v-for="(l, j) in m.after ?? []" :key="'a' + j" class="ctx">{{ l }}</div>
@@ -464,8 +478,8 @@ onBeforeUnmount(() => {
 
     <template v-else>
       <el-alert v-if="error" type="error" :title="error" :closable="false" show-icon class="err" />
-      <div v-if="around" class="hint muted">
-        {{ path }} 第 {{ around }} 行附近
+      <div v-if="around || aroundOffset" class="hint muted">
+        {{ path }} {{ around ? `第 ${around} 行附近` : `偏移 ${bytes(aroundOffset)} 附近` }}
         <el-button link size="small" type="primary" @click="reload">回到末尾</el-button>
       </div>
       <div ref="box" class="log mono" :class="{ busy: loading && !lines.length }" role="region" aria-label="日志内容" tabindex="0" @scroll="onScroll">
@@ -479,6 +493,9 @@ onBeforeUnmount(() => {
         </div>
         <template v-if="firstLine">
           <div v-for="(l, i) in lines" :key="i" :class="{ hit: firstLine + i === around }"><span class="ln">{{ firstLine + i }}</span>{{ l }}</div>
+        </template>
+        <template v-else-if="highlightIdx">
+          <div v-for="(l, i) in lines" :key="i" :class="{ hit: i + 1 === highlightIdx }">{{ l }}</div>
         </template>
         <pre v-else class="log-text">{{ text }}</pre>
         <div v-if="!lines.length && !error && !loading" class="empty">

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import LoadingBlock from './LoadingBlock.vue'
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Download } from '@element-plus/icons-vue'
 import { AUDIT_GROUPS, auditKindText, time, type AuditEntry } from '../ferry'
@@ -16,6 +16,7 @@ const visible = ref(true)
 const loading = ref(true)
 const error = ref('')
 const rows = ref<AuditEntry[]>([])
+const knownActors = ref<string[]>([])
 const reads = useReadRequests()
 
 // 服务器上的：团队里每个人在这台服务器上做的（服务器上的 Ferry 组件记的）；这台电脑上的：只有自己做的，连不上服务器时也能看
@@ -30,20 +31,32 @@ const ranges = [
 const who = ref('')
 const kind = ref('')
 const query = ref('')
+let queryTimer: ReturnType<typeof setTimeout> | undefined
 
 const LIMIT = 1000
 function args(): string[] {
   const a = ['audit', props.target, '-c', props.config, '--limit', String(LIMIT)]
   if (range.value) a.push('--since', range.value)
+  if (who.value) a.push('--actor', who.value)
+  if (kind.value && !kind.value.startsWith('group:')) a.push('--kind', kind.value)
+  const kw = query.value.trim()
+  if (kw) a.push('--q', kw)
   if (where.value === 'local') a.push('--local')
   return a
 }
 
 async function load() {
+  reads.cancel('audit')
   loading.value = true
   error.value = ''
   try {
-    rows.value = (await reads.run('audit', (s) => readCall<AuditEntry[] | null>(args(), s))) ?? []
+    const data = (await reads.run('audit', (s) => readCall<AuditEntry[] | null>(args(), s))) ?? []
+    rows.value = data
+    const nextActors = new Set(knownActors.value)
+    for (const r of data) {
+      if (r.actor) nextActors.add(r.actor)
+    }
+    knownActors.value = [...nextActors].sort()
   } catch (e) {
     if (e instanceof ReadCanceled) return
     rows.value = []
@@ -53,9 +66,24 @@ async function load() {
   }
 }
 onMounted(load)
-watch([where, range], load)
+onBeforeUnmount(() => {
+  if (queryTimer) clearTimeout(queryTimer)
+})
+watch([where, range], () => {
+  knownActors.value = []
+  void load()
+})
+watch([who, kind], () => {
+  void load()
+})
+watch(query, () => {
+  if (queryTimer) clearTimeout(queryTimer)
+  queryTimer = setTimeout(() => {
+    void load()
+  }, 260)
+})
 
-const actors = computed(() => [...new Set(rows.value.map((r) => r.actor).filter(Boolean))].sort())
+const actors = computed(() => knownActors.value)
 // 类型：选一组（group:<组名>）或其中一种
 const kindOk = (r: AuditEntry) => {
   if (!kind.value) return true
@@ -68,7 +96,7 @@ const kindOk = (r: AuditEntry) => {
 const shown = computed(() => {
   const q = query.value.trim().toLowerCase()
   return rows.value.filter(
-    (r) => (!who.value || r.actor === who.value) && kindOk(r) && (!q || `${r.object ?? ''} ${r.detail ?? ''} ${r.error ?? ''}`.toLowerCase().includes(q)),
+    (r) => (!who.value || r.actor === who.value) && kindOk(r) && (!q || `${r.object ?? ''} ${r.detail ?? ''} ${r.error ?? ''} ${r.actor ?? ''}`.toLowerCase().includes(q)),
   )
 })
 
@@ -80,7 +108,12 @@ async function exportCsv() {
   const out = await pickSaveFile('导出审计记录', `审计记录-${props.target}.csv`, 'CSV 表格', ['csv'])
   if (!out) return
   try {
-    const r = await readCall<{ path: string; count: number }>([...args(), '--out', out], new AbortController().signal)
+    // 直接导出当前已拉取并筛选后的记录，避免二次连接服务器重拉
+    const r = await readCall<{ path: string; count: number }>(
+      ['audit', '--out', out],
+      new AbortController().signal,
+      { FERRY_AUDIT_CSV: JSON.stringify(shown.value) },
+    )
     ElMessage.success({ message: `已导出 ${r.count} 条到 ${r.path}`, duration: 4000 })
     void reveal(r.path)
   } catch (e) {

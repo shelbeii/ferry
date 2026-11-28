@@ -45,7 +45,7 @@ async function load() {
 onMounted(load)
 onMounted(loadSecrets)
 onBeforeUnmount(() => { disposed = true; sequence++; reads.cancelAll() })
-const typeNames: Record<string, string> = { java: 'Java（JAR）', binary: '原生程序', static: '前端静态站点', python: 'Python 服务', node: 'Node.js 服务', dotnet: '.NET 服务' }
+const typeNames: Record<string, string> = { java: 'Java（JAR）', binary: '原生程序', static: '前端静态站点', python: 'Python 服务', node: 'Node.js 服务', dotnet: '.NET 服务', docker: 'Docker 容器', compose: 'Docker Compose 栈' }
 const state = computed(() => {
   const s = data.value?.status
   if (!s) return ''

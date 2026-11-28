@@ -1,11 +1,11 @@
 <script setup lang="ts">
 // 一张表的标签页：数据（翻页、排序、筛选、改格子、加行、删行，保存前看 SQL）、结构、建表语句。
-import { computed, onMounted, reactive, ref, shallowRef } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Refresh, Plus, Delete, Check, RefreshLeft, Download, EditPen, CopyDocument, ArrowLeft, ArrowRight } from '@element-plus/icons-vue'
 import DbGrid from './DbGrid.vue'
 import DbFilterBar from './DbFilterBar.vue'
-import { dbCall, confirmSql, exportTo, exportLabels, type DbConn, type DbResult, type DbTableInfo, type DbChange, type DbCell, type DbFilter, type DbSort, type ExportKind } from '../../db'
+import { dbCall, dbRun, getCachedTableRows, confirmSql, exportTo, exportLabels, type DbConn, type DbResult, type DbTableInfo, type DbChange, type DbCell, type DbFilter, type DbSort, type ExportKind } from '../../db'
 import { HOVER_DELAY } from '../../ui'
 
 const props = defineProps<{ conn: DbConn; db: string; schema?: string; table: string; view?: boolean }>()
@@ -63,39 +63,86 @@ async function confirmDiscard(): Promise<boolean> {
   }
 }
 
+const estimatedRows = computed(() =>
+  filters.value.length === 0 && !where.value.trim()
+    ? getCachedTableRows(props.conn.id, props.db, props.schema, props.table)
+    : undefined,
+)
+
+let loadSeq = 0
+let activeRows: { cancel: () => void } | null = null
+let countSeq = 0
+let activeCount: { cancel: () => void } | null = null
+
+function cancelRows() {
+  activeRows?.cancel()
+  activeRows = null
+}
+
+function cancelCount() {
+  countSeq++
+  activeCount?.cancel()
+  activeCount = null
+  counting.value = false
+}
+
 async function loadInfo() {
   info.value = await dbCall<DbTableInfo>(props.conn, 'table', props.db, { schema: props.schema, table: props.table })
 }
 
 async function load(keepCount = true) {
+  const seq = ++loadSeq
+  cancelRows()
+  if (!keepCount) {
+    cancelCount()
+    total.value = null
+  }
   loading.value = true
   error.value = ''
+  const rowsReq = dbRun<DbResult>(props.conn, 'rows', props.db, { schema: props.schema, table: props.table, ...browse(), offset: offset.value, limit: pageSize.value })
+  activeRows = rowsReq
   try {
-    if (!info.value) await loadInfo()
-    const r = await dbCall<DbResult>(props.conn, 'rows', props.db, { schema: props.schema, table: props.table, ...browse(), offset: offset.value, limit: pageSize.value })
+    // 首次打开表时并行加载表结构与首屏数据，避免串行叠加隧道 RTT
+    const infoPromise = !info.value ? loadInfo() : Promise.resolve()
+    const [r] = await Promise.all([rowsReq.done, infoPromise])
+    if (seq !== loadSeq) return
     result.value = r
     resetChanges()
     grid.value?.clearSelection()
-    if (!keepCount) total.value = null
-    if (total.value === null && (r.more || offset.value > 0)) void count()
-    else if (!r.more && offset.value === 0) total.value = r.rows?.length ?? 0
+    if (!r.more && offset.value === 0) total.value = r.rows?.length ?? 0
   } catch (e) {
+    if (seq !== loadSeq) return
     error.value = (e as Error).message
   } finally {
-    loading.value = false
+    if (activeRows === rowsReq) activeRows = null
+    if (seq === loadSeq) loading.value = false
   }
 }
 
 async function count() {
+  cancelCount()
+  const seq = ++countSeq
   counting.value = true
+  const run = dbRun<{ count: number }>(props.conn, 'count', props.db, { schema: props.schema, table: props.table, ...browse() })
+  activeCount = run
   try {
-    total.value = (await dbCall<{ count: number }>(props.conn, 'count', props.db, { schema: props.schema, table: props.table, ...browse() })).count
+    const r = await run.done
+    if (seq !== countSeq) return
+    total.value = r.count
   } catch {
+    if (seq !== countSeq) return
     total.value = null
   } finally {
-    counting.value = false
+    if (activeCount === run) activeCount = null
+    if (seq === countSeq) counting.value = false
   }
 }
+
+onBeforeUnmount(() => {
+  loadSeq++
+  cancelRows()
+  cancelCount()
+})
 
 async function reload() {
   if (!(await confirmDiscard())) return
@@ -301,7 +348,10 @@ defineExpose({ hasChanges: () => changeCount.value > 0, reload: () => { info.val
         </el-select>
         <span class="muted">
           <template v-if="total !== null">共 {{ total.toLocaleString() }} 行</template>
-          <el-button v-else link size="small" :loading="counting" @click="count">数一下共多少行</el-button>
+          <template v-else>
+            <template v-if="estimatedRows !== undefined">约 {{ estimatedRows.toLocaleString() }} 行 · </template>
+            <el-button link size="small" :loading="counting" @click="count">数一下共多少行</el-button>
+          </template>
         </span>
         <span class="grow" />
         <span v-if="result" class="muted">{{ result.ms }} 毫秒</span>

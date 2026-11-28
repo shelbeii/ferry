@@ -119,13 +119,15 @@ const buildFields = (): Record<string, SchemaNode> => ({
 
 const build = obj('构建', '一条构建命令。多个应用引用同一条构建时，一次部署只执行一次', buildFields())
 
-// service 里只用于 java / binary / python / node / dotnet 的字段（static 的应用只能写 unit、user、description）
+// service 里各字段适用的应用类型（static 的应用只能写 unit、user、description）
 const svc = ['java', 'binary', 'python', 'node', 'dotnet']
+const svcAndDocker = [...svc, 'docker']
+const allSvc = [...svc, 'docker', 'compose']
 
 const service = obj('服务', 'systemd 服务：怎样启动程序', {
   unit: str('服务名', 'systemd 单元名（自动补 .service）；已存在且不是 Ferry 生成的会被接管', { default: '<项目名>-<应用名小写>' }),
   description: str('服务描述', '单元文件里的 Description', { default: '<项目名> <应用名>' }),
-  user: str('运行用户', '不能是 root', { default: '服务器的 runAs' }),
+  user: str('运行用户', '不能是 root；docker / compose 默认无需填写，仅在开启独立 nginx 的 HTTPS / 不停机转发或未指定用户的 hooks 时需要', { default: '服务器的 runAs' }),
   workdir: str('工作目录', '程序启动时所在的目录；按相对路径写的日志也就和程序在一起', { default: '${running}（运行中的版本目录）', appTypes: svc }),
   runtime: obj(
     'Ferry 提供的 JDK',
@@ -147,10 +149,10 @@ const service = obj('服务', 'systemd 服务：怎样启动程序', {
     appTypes: svc,
     required: ['python', 'node', 'dotnet'],
   }),
-  env: strMap('环境变量', '写进单元文件的 Environment=', { appTypes: svc }),
-  envFile: list('环境变量文件', '服务器上的文件（EnvironmentFile=），- 开头表示文件不存在也不报错。密码等放这里', { appTypes: svc, single: true }),
+  env: strMap('环境变量', '写进单元文件的 Environment=（docker 透传给容器，compose 注入编排环境）', { appTypes: allSvc }),
+  envFile: list('环境变量文件', '服务器上的文件（EnvironmentFile=；docker 传给 --env-file，不支持 - 前缀）。密码等推荐放 service.secrets', { appTypes: svcAndDocker, single: true }),
   secrets: {
-    ...list('应用密钥', '只写环境变量名，值在应用详情中填写，或由 CI 的 FERRY_SECRET_<应用>_<变量> 提供。部署时随版本保存', { appTypes: svc }),
+    ...list('应用密钥', '只写环境变量名，值在应用详情中填写，或由 CI 的 FERRY_SECRET_<应用>_<变量> 提供。部署时随版本保存', { appTypes: allSvc }),
     kind: 'objList',
     item: obj('应用密钥', '大写环境变量名，或 {name, optional, doc}', {
       name: str('变量名', '只能使用大写英文字母、数字和下划线，且不能以数字开头', { required: true }),
@@ -158,12 +160,12 @@ const service = obj('服务', 'systemd 服务：怎样启动程序', {
       doc: str('说明', '用于在填写时说明这个变量的用途'),
     }, { type: '字符串或对象', short: 'name' }),
   },
-  execStartPre: list('启动前执行', '原样写入 ExecStartPre=', { appTypes: svc }),
-  conflicts: list('要替换的旧服务', '同端口的其他单元：部署前停止，成功后取消它的开机自启，失败回滚时恢复', { appTypes: svc }),
-  sharedDirs: list('数据目录', 'data 下要创建的目录（归运行用户，不随版本变化）；不写时不建 data', { appTypes: svc }),
-  diagLogs: list('启动失败时看的日志', '启动失败时显示这些日志文件的末尾，如 ${logs}/error.log（相对路径为相对 data）', { appTypes: svc }),
-  archiveLogs: list('随版本归档的日志目录', 'data 下的日志目录，切换版本时随离开的版本归档；写 [] 表示不归档', { appTypes: svc, default: 'sharedDirs 里的 logs（有的话）' }),
-  health: { ...health(), appTypes: svc },
+  execStartPre: list('启动前执行', '原样写入 ExecStartPre=', { appTypes: allSvc }),
+  conflicts: list('要替换的旧服务', '同端口的其他单元：部署前停止，成功后取消它的开机自启，失败回滚时恢复', { appTypes: allSvc }),
+  sharedDirs: list('数据目录', 'data 下要创建的目录（不随版本变化）；不写时不建 data', { appTypes: allSvc }),
+  diagLogs: list('启动失败时看的日志', '启动失败时显示这些日志文件的末尾，如 ${logs}/error.log（相对路径为相对 data）', { appTypes: allSvc }),
+  archiveLogs: list('随版本归档的日志目录', 'data 下的日志目录，切换版本时随离开的版本归档；写 [] 表示不归档', { appTypes: allSvc, default: 'sharedDirs 里的 logs（有的话）' }),
+  health: { ...health(), appTypes: allSvc },
   preflight: obj('部署预检', '上传前检查目标服务器上的环境变量和外部依赖', {
     requiredEnv: list('必需环境变量', '非空的服务环境变量名。值可以来自 env、服务器上的 envFile 或 Ferry 应用密钥'),
     dependencies: {
@@ -175,7 +177,7 @@ const service = obj('服务', 'systemd 服务：怎样启动程序', {
         address: str('地址', 'TCP、MySQL、Redis 用主机:端口；HTTP、Nacos 用健康检查 URL', { required: true }),
       }),
     },
-  }, { appTypes: svc }),
+  }, { appTypes: allSvc }),
   restart: {
     ...obj(
       '意外退出后重启',
@@ -201,41 +203,75 @@ const service = obj('服务', 'systemd 服务：怎样启动程序', {
       },
     ),
     type: '字符串或对象',
-    appTypes: svc,
+    appTypes: allSvc,
     default: '出错退出时等 5 秒重启，一直重启',
   },
-  autostart: bool('开机自启', '服务器重启后自动启动。在 Ferry 里手动「停止」的应用开机不会起来，「启动」后恢复', { appTypes: svc, default: 'true' }),
+  autostart: bool('开机自启', '服务器重启后自动启动。在 Ferry 里手动「停止」的应用开机不会起来，「启动」后恢复', { appTypes: allSvc, default: 'true' }),
   autostartDelay: dur(
     '开机后等多久再启动',
     '开机后过这么久才启动应用（1 秒～1 小时），比如等数据库、注册中心先就绪。只影响开机：部署、重启、意外退出后的重启都不等。服务器上用 systemd 定时器做，几乎不占资源',
-    { appTypes: svc, default: '不等，开机马上启动', min: 1, max: 3600 },
+    { appTypes: allSvc, default: '不等，开机马上启动', min: 1, max: 3600 },
   ),
-  after: list('开机时先等这些服务', '开机时这些服务先启动、再启动应用（After=），如 mysqld、redis、docker（自动补 .service）；只管顺序，不会替你启动它们', { appTypes: svc }),
+  after: list('开机时先等这些服务', '开机时这些服务先启动、再启动应用（After=），如 mysqld、redis、docker（自动补 .service）；只管顺序，不会替你启动它们', { appTypes: allSvc }),
   zeroDowntime: obj(
     '不停机发布',
-    '两个端口轮流用，新版本在空着的端口启动、就绪后再停旧的（失败时旧版本一直没停过）。${port} 是这次用的端口，程序还会拿到环境变量 SERVER_PORT、PORT；切换时两个版本同时运行，内存要够两份',
+    '两个端口轮流用，新版本在空着的端口启动、就绪后再停旧的（失败时旧版本一直没停过）。${port} 是这次用的端口，程序还会拿到环境变量 SERVER_PORT、PORT；docker 应用请在 docker.ports 写 127.0.0.1:${port}:<容器端口>',
     {
       ports: list('两个端口', '轮流用，如 [9201, 19201]', { numbers: true, required: true }),
       listen: str('对外端口', '直接对外的应用：Ferry 的 nginx 监听这个端口（8080 或 0.0.0.0:8080），转发到运行中的版本'),
       drain: dur('停旧版本前等多久', '新版本接上后等多久再停旧版本（还在处理的请求做完、注册中心摘掉旧版本），最多 10 分钟', { default: '30s', min: 0, max: 600 }),
       nginx: str('nginx 版本', 'listen 用的 nginx 版本系列，如 1.30', { needs: 'listen', default: '服务器上 Ferry 已装的' }),
     },
-    { appTypes: svc },
+    { appTypes: svcAndDocker },
   ),
   unitExtra: obj(
     '单元文件追加内容',
     '追加到单元文件各段末尾的原样行（后出现的单值设置会覆盖前面的）',
     { unit: list('[Unit] 段', '原样行'), service: list('[Service] 段', '原样行'), install: list('[Install] 段', '原样行') },
-    { appTypes: svc },
+    { appTypes: allSvc },
   ),
 }, { oneOf: [['runtime', 'java']] })
+
+const docker = obj('Docker 容器', '容器镜像来源与运行参数（build 与 image 至少填其一）', {
+  build: str('构建上下文目录', '包含 Dockerfile 的本机目录（相对配置文件所在目录）'),
+  dockerfile: str('Dockerfile', '相对 build 目录（或绝对路径）', { default: 'Dockerfile', needs: 'build' }),
+  target: str('构建阶段', '多阶段 Dockerfile 的 --target', { needs: 'build' }),
+  args: strMap('构建参数', '传给 docker build 的 --build-arg（不要放运行时密钥）', { needs: 'build' }),
+  platform: str('目标平台', '如 linux/amd64、linux/arm64', { default: '按目标服务器架构自动选择' }),
+  image: str('镜像名', '现成镜像（如 nginx:1.27），或 build + transfer: registry 时要推送的目标仓库镜像名'),
+  transfer: pick('传输方式', 'save：本机按层增量直传服务器（无需仓库）；registry：由镜像仓库拉取（有 build 时先推送再拉取）', ['save', 'registry'], { default: '有 build 时 save，仅 image 时 registry' }),
+  pull: pick('拉取策略', '使用 registry 或本机拉取 image 时的策略', ['always', 'missing', 'never'], { default: 'always' }),
+  ports: list('端口映射', 'docker run -p，如 127.0.0.1:8080:8080；省略地址（如 8080:8080）默认补 127.0.0.1 防止绕过防火墙；对外开放请显式写 0.0.0.0:8080:8080'),
+  volumes: list('数据卷挂载', 'docker run -v，支持 ${data}/...、${running}/...、绝对路径或命名卷，可带 :ro/:rw/:z/:Z'),
+  network: str('Docker 网络', 'docker run --network，如 bridge、host 或已有自定义网络（如 1panel-network）'),
+  extraHosts: list('额外主机映射', 'docker run --add-host，如 host.docker.internal:host-gateway'),
+  user: str('容器内用户', 'docker run --user，如 1000:1000；不写按镜像默认 USER'),
+  entrypoint: list('覆盖入口点', '覆盖镜像 ENTRYPOINT（docker run --entrypoint）'),
+  command: list('覆盖启动命令', '覆盖镜像 CMD，追加在镜像 ID 之后'),
+  stopTimeout: dur('停止超时', 'docker stop -t 优雅等待时长，1s～10m', { default: '30s', min: 1, max: 600 }),
+  logMaxSize: str('容器日志上限', 'json-file 单文件上限（最多保留 3 份），如 20m、100m', { default: '20m' }),
+  run: list('额外运行参数', '透传给 docker run 的其他参数（如 --memory=1g、--cpus=1）；禁止 -d、--name、--rm、--restart、-it、--env-file'),
+}, { appTypes: ['docker'], required: ['docker'] })
+
+const compose = obj('Docker Compose', '多服务 Compose 栈编排与镜像传输设置', {
+  file: list('Compose 文件', 'compose.yaml 路径（相对配置文件所在目录），支持单个或多个覆盖文件', { required: true, single: true }),
+  project: str('Compose 项目名', 'docker compose -p 项目名（小写字母、数字、_ -）', { default: '跟随 service.unit 去掉 .service' }),
+  profiles: list('启用 Profiles', '传给 docker compose --profile'),
+  transfer: pick('本地构建传输方式', 'compose 中含 build: 的服务镜像的传输方式', ['save', 'registry'], { default: 'save' }),
+  pull: pick('镜像拉取策略', '纯 image: 服务在服务器上的拉取策略', ['always', 'missing', 'never'], { default: 'missing' }),
+  stopTimeout: dur('停止超时', 'docker compose down --timeout 优雅等待时长，1s～10m', { default: '30s', min: 1, max: 600 }),
+  secretsServices: list('注入密钥的服务', '将 service.secrets 经 env_file 注入到哪些服务；不填 = 全部服务'),
+  oneShotServices: list('一次性服务', '允许正常退出（退出码 0）的初始化/迁移服务名，就绪检查和告警不会把它们误判为停机'),
+}, { appTypes: ['compose'], required: ['compose'] })
+
+const nonContainer = ['java', 'binary', 'static', 'python', 'node', 'dotnet']
 
 const app: SchemaNode = obj('应用', '一个可部署的应用', {
   name: str('应用名', '不区分大小写，不能重复', { required: true }),
   type: pick(
     '类型',
-    'java（jar）、binary（原生程序）、static（前端）、python、node（Node 服务端）、dotnet（.NET）；后三种上传整个目录，用 service.exec 启动',
-    ['java', 'binary', 'static', 'python', 'node', 'dotnet'],
+    'java（jar）、binary（原生程序）、static（前端）、python、node（Node 服务端）、dotnet（.NET）、docker（单容器镜像）、compose（Docker Compose 多服务）',
+    ['java', 'binary', 'static', 'python', 'node', 'dotnet', 'docker', 'compose'],
     { required: true },
   ),
   order: num('顺序', '部署与启动顺序（小的先），停止按反过来的顺序', { default: '0，再按配置里的先后' }),
@@ -245,8 +281,11 @@ const app: SchemaNode = obj('应用', '一个可部署的应用', {
     short: '@build',
     default: '不构建',
   },
-  artifact: obj('构建产物', '要上传的文件或目录', {
-    path: str('产物路径', 'java / binary 是文件（文件名就是服务器上的文件名），static、python、node、dotnet 是目录；相对配置文件所在目录', { required: true }),
+  artifact: obj('构建产物', '要上传的文件或目录（docker / compose 仅需附带配置文件时填写 artifact.files）', {
+    path: str('产物路径', 'java / binary 是文件（文件名就是服务器上的文件名），static、python、node、dotnet 是目录；相对配置文件所在目录', {
+      required: nonContainer,
+      appTypes: nonContainer,
+    }),
     exclude: list('不上传的', '目录里不上传的：文件名或相对路径，可以用 * ?', {
       appTypes: ['static', 'python', 'node', 'dotnet'],
       default: 'python 不传 .venv、__pycache__……，node 不传 node_modules……',
@@ -258,32 +297,35 @@ const app: SchemaNode = obj('应用', '一个可部署的应用', {
       }, { appTypes: ['java'] }),
       static: obj('静态目录检查', '前端目录里必须有某个文件', { index: str('必须有的文件', '相对产物目录', { default: 'index.html' }) }, { appTypes: ['static'] }),
       minSize: num('最小字节数', '产物比这个小就不上传；目录（static、python、node、dotnet）按要上传的文件加起来算', { min: 0, unit: '字节' }),
-    }),
+    }, { appTypes: nonContainer }),
     files: {
-      ...list('附带文件', '配置文件、证书目录等：和程序放在同一级目录（程序的工作目录），每次部署都上传，回滚时一起回滚；程序只能读'),
+      ...list('附带文件', '配置文件、证书目录等：放到版本目录（${running}/），每次部署都上传，回滚时一起回滚；docker / compose 可用 ${running}/... 挂载进容器'),
       kind: 'objList',
-      appTypes: ['java', 'binary'],
+      appTypes: ['java', 'binary', 'docker', 'compose'],
       item: obj('附带文件', '本机路径（放过去同名），或 {from, to, exec}', {
         from: str('本机路径', '文件或目录，相对配置文件所在目录，可以用 ${变量}，如 deploy/${target}/application.yml', { required: true }),
-        to: str('放到服务器上叫什么', '程序所在目录下的相对路径，如 config/application.yml', { default: '本机的文件名' }),
+        to: str('放到服务器上叫什么', '版本目录下的相对路径，如 config/application.yml', { default: '本机的文件名' }),
         exec: bool('可执行', '脚本要勾上'),
       }, { type: '字符串或对象', short: 'from' }),
     },
     keep: {
       ...list('保留服务器上的', '部署时不用包里的、用服务器上运行中的版本里的：配置文件等。服务器上还没有时用包里的。部署窗口里也能勾选'),
       kind: 'objList',
+      appTypes: nonContainer,
       item: obj('保留', '相对版本目录（静态站点是站点目录）的路径，或 {path, shared}', {
         path: str('路径', '文件或目录，如 config.js、conf/*.json（不共用的可以用 * ?）', { required: true }),
         shared: bool('共用', '放在应用的 data/ 下，每个版本链接过去（上传目录等）：只有一份，回滚时不动'),
       }, { type: '字符串或对象', short: 'path' }),
     },
-  }, { required: true }),
+  }, { required: nonContainer }),
   deps: obj('装依赖', '部署时在服务器上装依赖（requirements.txt / package.json），依赖文件没变就用上次装好的', {
     registry: str('镜像源', 'pip 的 index-url（如 https://mirrors.aliyun.com/pypi/simple）/ npm 的 registry（如 https://registry.npmmirror.com）'),
     python: str('Python', '建 venv 用的 Python', { default: 'python3' }),
     off: bool('不装依赖', '依赖已经在上传的目录里'),
   }, { appTypes: ['python', 'node'] }),
-  service: { ...service, appTypes: [...svc, 'static'] },
+  service: { ...service, appTypes: [...allSvc, 'static'] },
+  docker,
+  compose,
   https: obj('后端 HTTPS', '通过 nginx 转发到运行中的后端。Ferry 自动申请并续期证书，也可以使用服务器上的证书', {
     domains: list('域名', '如 api.example.com；HTTP 验证要求域名指向服务器且外网可访问 80 端口', { required: true }),
     email: str('联系邮箱', '提交给证书服务，可留空'),
@@ -291,13 +333,13 @@ const app: SchemaNode = obj('应用', '一个可部署的应用', {
     dns: pick('DNS 验证', '在设置 → 部署中填写 DNS 密钥', ['aliyun', 'dnspod', 'cloudflare', 'huaweicloud', 'route53']),
     ca: pick('证书服务', '可填写 HTTPS ACME 目录地址', ['letsencrypt', 'letsencrypt-staging'], { open: true, default: 'letsencrypt' }),
     redirect: bool('HTTP 跳到 HTTPS', '仅在 HTTP 验证时默认启用 80 端口；显式打开也可在 DNS 验证或自带证书时启用'),
-    upstream: str('后端地址', '如 127.0.0.1:8080；留空时从健康检查推断，不停机发布时自动转发到当前槽位'),
+    upstream: str('后端地址', '如 127.0.0.1:8080；留空时从健康检查或 docker 唯一回环端口推断，不停机发布时自动转发到当前槽位'),
     nginxInstance: str('共享 nginx 实例', '软件中已安装的 nginx 实例名，或 system:nginx.service；留空由 Ferry 启动 nginx'),
     maxBody: str('请求体上限', '如 100m', { default: '100m' }),
     websocket: bool('WebSocket 转发', '', { default: 'true' }),
     cert: str('自带证书', '服务器上的 PEM 证书链绝对路径，与私钥一起填写'),
     key: str('自带证书私钥', '服务器上的 PEM 私钥绝对路径，与证书一起填写'),
-  }, { appTypes: svc }),
+  }, { appTypes: allSvc }),
   static: obj('静态站点', '选择软件中已安装的 nginx 实例托管站点；旧配置仍兼容独立运行', {
     nginxInstance: str('nginx 实例', '软件中安装的实例名称，或 system:nginx.service 使用现有系统 nginx（需 http include 站点目录）；支持目标变量，如 ${nginxInstance}', { needs: 'port' }),
     domains: list('站点域名', '同一个 nginx 可按域名托管多个站点；不填为此端口的默认站点', { needs: 'port' }),
@@ -334,7 +376,7 @@ const app: SchemaNode = obj('应用', '一个可部署的应用', {
     timeout: dur('最长运行多久', '超过就停掉，算失败；1s～168h', { default: '6h' }),
     catchUp: bool('补跑错过的', '关机、停着的时候错过的那次，开机后补跑一次', { default: 'true' }),
     runOnDeploy: bool('部署后马上运行一次', '成功才算部署成功（数据迁移这类）'),
-  }, { appTypes: svc }),
+  }, { appTypes: svcAndDocker }),
   keepReleases: num('保留几个版本', '至少 2', { default: '服务器的设置（5）', min: 2, unit: '个' }),
   root: str('部署根目录', '应用自己的部署根目录（应用目录为 <root>/apps/<应用>），用于把它放到另一个分区；可以用 ${变量}（如各服务器 vars 里的数据盘路径）', { default: '服务器的 root' }),
   vars: strMap('变量', '应用自己的变量（优先于服务器、项目的变量）'),

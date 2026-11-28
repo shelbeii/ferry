@@ -74,11 +74,21 @@ interface AppForm {
   svcEnv: string
   exclude: string
   registry: string
+  // docker / compose
+  dockerBuild: string
+  dockerfile: string
+  dockerImage: string
+  dockerTransfer: '' | 'save' | 'registry'
+  dockerPorts: string
+  dockerVolumes: string
+  composeFiles: string
+  composeProject: string
 }
 
-type AppType = 'java' | 'binary' | 'static' | 'python' | 'node' | 'dotnet'
+type AppType = 'java' | 'binary' | 'static' | 'python' | 'node' | 'dotnet' | 'docker' | 'compose'
 /** 上传整个目录、由启动命令运行的类型 */
 const isDirApp = (t: AppType) => t === 'python' || t === 'node' || t === 'dotnet'
+const isContainerApp = (t: AppType) => t === 'docker' || t === 'compose'
 /** 手动添加、换类型时的默认启动命令 */
 const defaultExec: Record<string, string> = {
   python: '${running}/.venv/bin/uvicorn\nmain:app\n--host\n127.0.0.1\n--port\n8000',
@@ -206,6 +216,14 @@ function appForm(s: Detected['apps'][number]): AppForm {
     svcEnv: Object.entries(s.serviceEnv ?? {}).map(([k, v]) => `${k}=${v}`).join('\n'),
     exclude: (s.exclude ?? []).join('\n'),
     registry: '',
+    dockerBuild: s.dockerBuild ?? '',
+    dockerfile: s.dockerfile ?? '',
+    dockerImage: s.dockerImage ?? '',
+    dockerTransfer: '',
+    dockerPorts: (s.dockerPorts ?? []).join('\n'),
+    dockerVolumes: '',
+    composeFiles: (s.composeFiles ?? []).join('\n'),
+    composeProject: '',
   }
 }
 
@@ -352,11 +370,13 @@ async function addExisting(p: string) {
 
 function addApp(type: AppForm['type']) {
   const a: AppForm = {
-    include: true, name: type === 'static' ? 'web' : 'app', type, lastType: type, kind: '手动添加', notes: [], workdir: '.', command: '', env: {},
-    artifact: type === 'static' ? 'dist' : type === 'java' ? 'target/app.jar' : type === 'dotnet' ? 'build/publish' : isDirApp(type) ? '.' : 'build/app', files: [], configFiles: [], root: '', sharedBuild: false,
+    include: true, name: type === 'static' ? 'web' : type === 'compose' ? 'stack' : 'app', type, lastType: type, kind: '手动添加', notes: [], workdir: '.', command: '', env: {},
+    artifact: type === 'static' ? 'dist' : type === 'java' ? 'target/app.jar' : type === 'dotnet' ? 'build/publish' : isDirApp(type) ? '.' : isContainerApp(type) ? '' : 'build/app', files: [], configFiles: [], root: '', sharedBuild: false,
     buildGroup: '', groupCommand: '', module: '', unit: '', java: '/usr/bin/java', jvmArgs: type === 'java' ? '-Xms256m\n-Xmx512m' : '',
     args: '', port: undefined, needJava: undefined, javaSource: 'ferry', runtimeJava: 17, more: false, health: 'none', healthUrl: '', fileLogs: type === 'java', link: '', reload: '',
     serve: 'ferry', proxies: [], spa: true, exec: defaultExec[type] ?? '', svcEnv: '', exclude: '', registry: '',
+    dockerBuild: type === 'docker' ? '.' : '', dockerfile: '', dockerImage: '', dockerTransfer: '', dockerPorts: '', dockerVolumes: '',
+    composeFiles: type === 'compose' ? 'compose.yaml' : '', composeProject: '',
   }
   if (type === 'dotnet') a.command = 'dotnet publish -c Release -r linux-x64 --self-contained true -o build/publish'
   if (isDirApp(type)) {
@@ -425,6 +445,12 @@ function onTypeChange(a: AppForm) {
     if (/\.jar$/i.test(a.artifact) || a.artifact.startsWith('build/')) a.artifact = 'dist'
     a.serve = 'ferry'
     a.port = nextWebPort(a)
+  } else if (a.type === 'docker') {
+    if (prev === 'static') a.port = undefined
+    if (!a.dockerBuild && !a.dockerImage) a.dockerBuild = a.workdir || '.'
+  } else if (a.type === 'compose') {
+    if (prev === 'static') a.port = undefined
+    if (!a.composeFiles.trim()) a.composeFiles = 'compose.yaml'
   } else {
     if (prev === 'static') a.port = undefined
     if (a.type === 'java' && !/\.jar$/i.test(a.artifact)) a.artifact = 'target/app.jar'
@@ -463,7 +489,7 @@ function newTarget(): TargetForm {
 }
 
 const included = computed(() => apps.value.filter((a) => a.include))
-const needsRunAs = computed(() => included.value.some((a) => a.type !== 'static'))
+const needsRunAs = computed(() => included.value.some((a) => a.type !== 'static' && !isContainerApp(a.type)))
 const needsNginx = computed(() => included.value.some((a) => a.type === 'static' && a.serve === 'ferry'))
 
 onMounted(() => {
@@ -637,7 +663,12 @@ const stepError = computed(() => {
       if (!reName.test(a.name)) return `应用名「${a.name}」只能包含字母、数字和 . _ -`
       if (names.has(a.name.toLowerCase())) return `应用名「${a.name}」重复`
       names.add(a.name.toLowerCase())
-      if (!a.artifact.trim()) return `${a.name}：请填写或选择产物`
+      if (!isContainerApp(a.type) && !a.artifact.trim()) return `${a.name}：请填写或选择产物`
+      if (a.type === 'docker') {
+        if (!a.dockerBuild.trim() && !a.dockerImage.trim()) return `${a.name}：请填写 Dockerfile 构建目录或镜像名`
+        if (a.dockerTransfer === 'registry' && !a.dockerImage.trim()) return `${a.name}：选择经镜像仓库传输时必须填写镜像名`
+      }
+      if (a.type === 'compose' && !lines(a.composeFiles).length) return `${a.name}：请填写 Compose 文件路径`
       if (a.type !== 'static') {
         const tos = new Set<string>()
         for (const f of a.files) {
@@ -788,7 +819,15 @@ function spec() {
       proxy: a.type === 'static' && a.serve === 'ferry' ? proxyMap(a) : {}, noSpa: a.type === 'static' && a.serve === 'ferry' && !a.spa,
       nginxInstance: a.type === 'static' && a.serve === 'ferry' ? '${nginxInstance}' : '', domains: a.domains?.split(/[,\s]+/).filter(Boolean) ?? [],
       exec: isDirApp(a.type) ? lines(a.exec) : [], exclude: isDirApp(a.type) ? lines(a.exclude) : [],
-      serviceEnv: isDirApp(a.type) ? envMap(a.svcEnv) : {}, registry: a.type === 'python' || a.type === 'node' ? a.registry.trim() : '',
+      serviceEnv: isDirApp(a.type) || isContainerApp(a.type) ? envMap(a.svcEnv) : {}, registry: a.type === 'python' || a.type === 'node' ? a.registry.trim() : '',
+      dockerBuild: a.type === 'docker' ? a.dockerBuild.trim() : '',
+      dockerfile: a.type === 'docker' ? a.dockerfile.trim() : '',
+      dockerImage: a.type === 'docker' ? a.dockerImage.trim() : '',
+      dockerTransfer: isContainerApp(a.type) ? a.dockerTransfer : '',
+      dockerPorts: a.type === 'docker' ? lines(a.dockerPorts) : [],
+      dockerVolumes: a.type === 'docker' ? lines(a.dockerVolumes) : [],
+      composeFiles: a.type === 'compose' ? lines(a.composeFiles) : [],
+      composeProject: a.type === 'compose' ? a.composeProject.trim() : '',
     })),
   }
 }
@@ -859,6 +898,8 @@ const typeLabel: Record<AppForm['type'], string> = {
   python: 'Python',
   node: 'Node 服务端',
   dotnet: '.NET',
+  docker: 'Docker 容器',
+  compose: 'Docker Compose',
 }
 
 const registryHint: Record<string, string> = { python: '可选，如 https://mirrors.aliyun.com/pypi/simple', node: '可选，如 https://registry.npmmirror.com' }
@@ -898,6 +939,13 @@ function appSummary(a: AppForm): string {
   if (a.type === 'java') {
     const jdk = a.javaSource === 'ferry' ? `JDK ${a.runtimeJava}（由 Ferry 提供）` : `用服务器上的 ${a.java}`
     return `${a.name}：Java 程序，${jdk}${port}。${build}`
+  }
+  if (a.type === 'docker') {
+    const src = a.dockerBuild ? `构建 ${a.dockerBuild}${a.dockerImage ? ' → ' + a.dockerImage : ''}` : `镜像 ${a.dockerImage}`
+    return `${a.name}：Docker 容器（${src}）${port}。`
+  }
+  if (a.type === 'compose') {
+    return `${a.name}：Docker Compose 栈（${lines(a.composeFiles).join('、')}）${port}。`
   }
   if (isDirApp(a.type)) return `${a.name}：${typeLabel[a.type]}（${a.kind}）${port}，启动命令 ${lines(a.exec).join(' ')}。${build}`
   return `${a.name}：原生程序${port}。${build}`
@@ -1023,6 +1071,8 @@ const levelIcon = { ok: CircleCheckFilled, warn: WarningFilled, error: CircleClo
                 <el-dropdown-item command="python">Python（FastAPI、Flask、Django）</el-dropdown-item>
                 <el-dropdown-item command="node">Node 服务端（Next.js、NestJS、Express）</el-dropdown-item>
                 <el-dropdown-item command="dotnet">.NET（ASP.NET Core）</el-dropdown-item>
+                <el-dropdown-item command="docker">Docker 容器（Dockerfile / 镜像）</el-dropdown-item>
+                <el-dropdown-item command="compose">Docker Compose 栈</el-dropdown-item>
               </el-dropdown-menu>
             </template>
           </el-dropdown>
@@ -1041,7 +1091,7 @@ const levelIcon = { ok: CircleCheckFilled, warn: WarningFilled, error: CircleClo
                 <span class="muted small">{{ a.kind }}</span>
                 <span v-if="a.port && usesPort(a)" class="muted small">端口 {{ a.port }}</span>
                 <span v-else-if="a.include && a.type !== 'static'" class="warn-text small">没填端口</span>
-                <span class="muted small mono ellipsis">{{ a.artifact }}</span>
+                <span class="muted small mono ellipsis">{{ a.type === 'docker' ? (a.dockerImage || a.dockerBuild) : a.type === 'compose' ? lines(a.composeFiles).join(', ') : a.artifact }}</span>
               </div>
             </template>
             <el-form :label-width="form.labelWidth" size="small" :disabled="!a.include">
@@ -1053,17 +1103,17 @@ const levelIcon = { ok: CircleCheckFilled, warn: WarningFilled, error: CircleClo
                   </el-select>
                 </el-form-item>
               </div>
-              <el-form-item v-if="a.buildGroup" label="共用构建">
+              <el-form-item v-if="!isContainerApp(a.type) && a.buildGroup" label="共用构建">
                 <el-checkbox v-model="a.sharedBuild">和同一个 Maven 工程的其他应用一起部署时只打包一次</el-checkbox>
                 <div v-if="a.sharedBuild" class="muted small mono">{{ a.groupCommand }}（module = {{ a.module }}）</div>
               </el-form-item>
-              <template v-if="!a.sharedBuild || !a.buildGroup">
+              <template v-if="!isContainerApp(a.type) && (!a.sharedBuild || !a.buildGroup)">
                 <el-form-item label="构建命令">
                   <el-input v-model="a.command" class="mono" placeholder="不填 = 不构建，直接用现有产物" />
                 </el-form-item>
                 <el-form-item label="构建目录"><el-input v-model="a.workdir" class="mono" placeholder="." /></el-form-item>
               </template>
-              <el-form-item label="构建产物">
+              <el-form-item v-if="!isContainerApp(a.type)" label="构建产物">
                 <el-input v-model="a.artifact" class="mono">
                   <template #append>
                     <el-button :icon="FolderOpened" @click="pickArtifact(a)">{{ a.type === 'static' || isDirApp(a.type) ? '选择文件夹' : '选择文件' }}</el-button>
@@ -1071,6 +1121,41 @@ const levelIcon = { ok: CircleCheckFilled, warn: WarningFilled, error: CircleClo
                 </el-input>
                 <div class="muted small">{{ artifactHint(a) }}</div>
               </el-form-item>
+              <template v-if="a.type === 'docker'">
+                <div class="grid">
+                  <el-form-item label="构建目录"><el-input v-model="a.dockerBuild" class="mono" placeholder="本机 Dockerfile 所在目录，如 .；用现成镜像时留空" /></el-form-item>
+                  <el-form-item label="镜像名"><el-input v-model="a.dockerImage" class="mono" placeholder="现成镜像或推送目标，如 ghcr.io/org/app:v1" /></el-form-item>
+                </div>
+                <div class="grid">
+                  <el-form-item label="Dockerfile"><el-input v-model="a.dockerfile" class="mono" placeholder="可选，默认 Dockerfile" /></el-form-item>
+                  <el-form-item label="传输方式">
+                    <el-select v-model="a.dockerTransfer">
+                      <el-option value="" label="默认（构建用 save，纯镜像用 registry）" />
+                      <el-option value="save" label="save（本机增量直传镜像层）" />
+                      <el-option value="registry" label="registry（经镜像仓库拉取 / 推送）" />
+                    </el-select>
+                  </el-form-item>
+                </div>
+                <div class="grid">
+                  <el-form-item label="端口映射"><el-input v-model="a.dockerPorts" type="textarea" :rows="2" class="mono" placeholder="一行一条，如 127.0.0.1:8080:8080" /></el-form-item>
+                  <el-form-item label="挂载卷"><el-input v-model="a.dockerVolumes" type="textarea" :rows="2" class="mono" placeholder="一行一条，如 ${data}:/data" /></el-form-item>
+                </div>
+                <el-form-item label="环境变量"><el-input v-model="a.svcEnv" type="textarea" :rows="2" class="mono" placeholder="一行一个 KEY=值（敏感密钥建议在项目创建后用 service.secrets 配置）" /></el-form-item>
+              </template>
+              <template v-if="a.type === 'compose'">
+                <el-form-item label="Compose 文件"><el-input v-model="a.composeFiles" type="textarea" :rows="2" class="mono" placeholder="一行一个相对项目目录的路径，如 compose.yaml" /></el-form-item>
+                <div class="grid">
+                  <el-form-item label="项目名"><el-input v-model="a.composeProject" class="mono" placeholder="可选，默认跟随 systemd 单元名" /></el-form-item>
+                  <el-form-item label="构建传输">
+                    <el-select v-model="a.dockerTransfer">
+                      <el-option value="" label="默认（save 增量直传）" />
+                      <el-option value="save" label="save（本机增量直传镜像层）" />
+                      <el-option value="registry" label="registry（经镜像仓库推送）" />
+                    </el-select>
+                  </el-form-item>
+                </div>
+                <el-form-item label="环境变量"><el-input v-model="a.svcEnv" type="textarea" :rows="2" class="mono" placeholder="一行一个 KEY=值，写入 .ferry-compose.env 供 compose 插值" /></el-form-item>
+              </template>
               <template v-if="isDirApp(a.type)">
                 <el-form-item label="启动命令">
                   <el-input v-model="a.exec" type="textarea" :rows="3" class="mono" :placeholder="execPlaceholder" />
@@ -1208,7 +1293,7 @@ const levelIcon = { ok: CircleCheckFilled, warn: WarningFilled, error: CircleClo
                   <el-form-item v-if="a.type === 'java'" label="JVM 参数">
                     <el-input v-model="a.jvmArgs" type="textarea" :rows="2" class="mono" placeholder="一行一个" />
                   </el-form-item>
-                  <el-form-item v-if="!isDirApp(a.type)" label="程序参数">
+                  <el-form-item v-if="!isDirApp(a.type) && !isContainerApp(a.type)" label="程序参数">
                     <el-input v-model="a.args" type="textarea" :rows="2" class="mono" placeholder="一行一个，如 --spring.profiles.active=prod" />
                   </el-form-item>
                 </div>

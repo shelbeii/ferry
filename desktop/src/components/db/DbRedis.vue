@@ -4,7 +4,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } 
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Refresh, Plus, Search, Monitor, Folder, Key, Delete } from '@element-plus/icons-vue'
 import DbRedisKey from './DbRedisKey.vue'
-import { closeOnOutside, dbCall, redisTypes, rstr, type DbConn, type RedisEdit, type RedisKey, type RedisKeys } from '../../db'
+import { closeOnOutside, dbCall, dbRun, redisTypes, rstr, type DbConn, type RedisEdit, type RedisKey, type RedisKeys } from '../../db'
 
 const props = defineProps<{ conn: DbConn; db: string }>()
 const emit = defineEmits<{ console: []; changed: [] }>()
@@ -27,11 +27,26 @@ function globOf(s: string) {
   return /[*?[]/.test(s) ? s : `*${s}*`
 }
 
+let loadSeq = 0
+let activeScan: { cancel: () => void } | null = null
+
+function cancelScan() {
+  activeScan?.cancel()
+  activeScan = null
+}
+
 async function load(more = false) {
+  const seq = ++loadSeq
+  cancelScan()
   loading.value = true
   error.value = ''
+  const run = dbRun<RedisKeys>(props.conn, 'redis-keys', props.db, {
+    scan: { pattern: globOf(pattern.value), type: type.value, cursor: more ? cursor.value : '', count: 1000 },
+  })
+  activeScan = run
   try {
-    const r = await dbCall<RedisKeys>(props.conn, 'redis-keys', props.db, { scan: { pattern: globOf(pattern.value), type: type.value, cursor: more ? cursor.value : '', count: 1000 } })
+    const r = await run.done
+    if (seq !== loadSeq) return
     if (more) {
       const seen = new Set(keys.value.map(keyId))
       keys.value = [...keys.value, ...r.keys.filter((k) => !seen.has(keyId(k)))]
@@ -41,9 +56,11 @@ async function load(more = false) {
     cursor.value = r.cursor
     total.value = r.total
   } catch (e) {
+    if (seq !== loadSeq) return
     error.value = (e as Error).message
   } finally {
-    loading.value = false
+    if (activeScan === run) activeScan = null
+    if (seq === loadSeq) loading.value = false
   }
 }
 onMounted(() => void load())
@@ -104,7 +121,7 @@ onMounted(() => {
   ro2 = new ResizeObserver(() => { height.value = Math.max(100, box.value?.clientHeight ?? 400) })
   ro2.observe(box.value)
 })
-onBeforeUnmount(() => { ro2?.disconnect(); offMenu?.() })
+onBeforeUnmount(() => { clearTimeout(timer); loadSeq++; cancelScan(); ro2?.disconnect(); offMenu?.() })
 
 const current = ref<RedisKey | null>(null)
 const detail = ref<InstanceType<typeof DbRedisKey>>()

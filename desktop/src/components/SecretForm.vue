@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // AI 助手要你填的密码、账号（ask_secret）：填的值只交给本机的 Ferry，AI 只拿到代号，看不到值。
-import { computed, reactive, ref } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref } from 'vue'
 import { Lock } from '@element-plus/icons-vue'
 
 export interface SecretField {
@@ -23,6 +23,13 @@ const values = reactive<Record<string, string>>({})
 const again = reactive<Record<string, string>>({})
 const remember = ref(false)
 const tried = ref(false)
+const formEl = ref<HTMLFormElement>()
+
+onMounted(() => {
+  nextTick(() => {
+    formEl.value?.querySelector<HTMLInputElement>('input:not([disabled])')?.focus()
+  })
+})
 
 function problem(f: SecretField): string {
   if (!values[f.name]) return '还没填'
@@ -45,7 +52,7 @@ function submit() {
 </script>
 
 <template>
-  <form class="secret-form" autocomplete="off" @submit.prevent="submit">
+  <form ref="formEl" class="secret-form" autocomplete="off" @submit.prevent="submit" @keydown.esc.stop.prevent="emit('cancel')">
     <div class="muted small tip"><el-icon><Lock /></el-icon>填的内容只交给这台电脑上的 Ferry，执行时才用上；AI 只拿到代号，看不到内容</div>
     <div v-for="f in fields" :key="f.name" class="row">
       <label class="lbl small">{{ f.label }}</label>

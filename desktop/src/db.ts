@@ -600,6 +600,105 @@ export function dbRun<T>(conn: DbConn, sub: string, db: string | undefined, req:
   return { done, cancel: () => { canceled = true; void current?.kill() } }
 }
 
+/** 表列表共享缓存（按连接 ID + 库名）：解决左侧树展开与右侧「对象」面板同时触发重复全库 tables 查询的问题。 */
+export interface DbTablesCache {
+  fetch(conn: DbConn, db: string, opts?: { detail?: boolean; force?: boolean }): Promise<DbTable[]>
+  invalidate(connId?: string, db?: string): void
+  getRows(connId: string, db: string, schema: string | undefined, table: string): number | undefined
+}
+
+export function createTableCache(
+  fetcher: (conn: DbConn, db: string, detail: boolean) => Promise<DbTable[]>,
+  ttlMs = 30_000,
+  now: () => number = () => Date.now(),
+): DbTablesCache {
+  type Entry = { tables: DbTable[]; detail: boolean; at: number }
+  type Flight = { promise: Promise<DbTable[]>; detail: boolean; gen: number }
+  const cache = new Map<string, Entry>()
+  const inflight = new Map<string, Flight>()
+  let gen = 0
+  const keyOf = (connId: string, db: string) => `${connId}${DB_SEP}${db}`
+
+  function invalidate(connId?: string, db?: string) {
+    gen++
+    if (!connId) {
+      cache.clear()
+      inflight.clear()
+      return
+    }
+    if (db !== undefined) {
+      const k = keyOf(connId, db)
+      cache.delete(k)
+      inflight.delete(k)
+      return
+    }
+    const prefix = connId + DB_SEP
+    for (const k of cache.keys()) if (k.startsWith(prefix)) cache.delete(k)
+    for (const k of inflight.keys()) if (k.startsWith(prefix)) inflight.delete(k)
+  }
+
+  async function fetch(conn: DbConn, db: string, opts: { detail?: boolean; force?: boolean } = {}): Promise<DbTable[]> {
+    const wantDetail = !!opts.detail
+    const k = keyOf(conn.id, db)
+    if (!opts.force) {
+      const hit = cache.get(k)
+      if (hit && now() - hit.at <= ttlMs && (!wantDetail || hit.detail)) {
+        return hit.tables
+      }
+      const cur = inflight.get(k)
+      if (cur && (!wantDetail || cur.detail)) {
+        return cur.promise
+      }
+    }
+    const myGen = gen
+    const p = fetcher(conn, db, wantDetail).then(
+      (tables) => {
+        if (inflight.get(k)?.promise === p) inflight.delete(k)
+        if (gen === myGen) {
+          const prev = cache.get(k)
+          // 保留更完整的 detail 缓存不被低信息量结果降级覆盖（除非强制刷新）
+          if (opts.force || !prev || wantDetail || !prev.detail || now() - prev.at > ttlMs) {
+            cache.set(k, { tables, detail: wantDetail, at: now() })
+          }
+        }
+        return tables
+      },
+      (err) => {
+        if (inflight.get(k)?.promise === p) inflight.delete(k)
+        throw err
+      },
+    )
+    inflight.set(k, { promise: p, detail: wantDetail, gen: myGen })
+    return p
+  }
+
+  function getRows(connId: string, db: string, schema: string | undefined, table: string): number | undefined {
+    const hit = cache.get(keyOf(connId, db))
+    if (!hit) return undefined
+    const found = hit.tables.find((t) => t.name === table && (!schema || !t.schema || t.schema === schema))
+    return typeof found?.rows === 'number' ? found.rows : undefined
+  }
+
+  return { fetch, invalidate, getRows }
+}
+
+const tableCache = createTableCache(async (conn, db, detail) => {
+  const r = await dbCall<{ tables: DbTable[] }>(conn, 'tables', db, detail ? { detail: true } : {})
+  return r.tables
+})
+
+export function fetchDbTables(conn: DbConn, db: string, opts?: { detail?: boolean; force?: boolean }): Promise<DbTable[]> {
+  return tableCache.fetch(conn, db, opts)
+}
+
+export function invalidateDbTables(connId?: string, db?: string) {
+  tableCache.invalidate(connId, db)
+}
+
+export function getCachedTableRows(connId: string, db: string, schema: string | undefined, table: string): number | undefined {
+  return tableCache.getRows(connId, db, schema, table)
+}
+
 /** 保存连接（新建时 id 为空）。password 为 undefined 表示不改密码。 */
 export async function saveDbConn(c: Partial<DbConn>, password?: string, aiPassword?: string): Promise<DbConn> {
   const env: Record<string, string> = { FERRY_DB_CONN: JSON.stringify(c) }
@@ -609,6 +708,7 @@ export async function saveDbConn(c: Partial<DbConn>, password?: string, aiPasswo
   if (password && !saved.savePassword) sessionEnv[passwordEnv(saved.id)] = password
   if (!saved.savePassword && !password) delete sessionEnv[passwordEnv(saved.id)]
   delete dbOpened[saved.id]
+  invalidateDbTables(saved.id)
   await loadDbConns()
   return saved
 }
@@ -625,6 +725,7 @@ export async function testDbConn(c: Partial<DbConn>, password?: string, aiPasswo
 export async function removeDbConn(id: string) {
   await call(['db', 'remove', id])
   delete sessionEnv[passwordEnv(id)]
+  invalidateDbTables(id)
   await loadDbConns()
 }
 
@@ -632,6 +733,7 @@ export async function closeDbConn(id: string) {
   await call(['db', 'close', id])
   delete dbOpened[id]
   forgetDbs(id)
+  invalidateDbTables(id)
 }
 
 export function closeDbSession(id: string, session: string) {

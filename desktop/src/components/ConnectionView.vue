@@ -34,6 +34,7 @@ const serverUsed = ref(false)
 const serverPanel = ref<InstanceType<typeof ServerInfoPanel>>()
 const aiOpen = ref(false)
 const aiUsed = ref(false) // 第一次打开后才创建（之后关掉再打开还是原来的对话）
+const aiStatus = ref({ running: false, pending: false })
 
 const addr = computed(() => `${props.conn.user}@${props.conn.host}:${props.conn.port}`)
 // 有终端连着（或正在连接）：显示「断开」
@@ -80,6 +81,7 @@ watch(
     tabs.forEach(drop)
     tabs.splice(0)
     filesOpen.value = sshOpen.value = serverOpen.value = aiOpen.value = false
+    aiStatus.value = { running: false, pending: false }
     runtimeOpen.value = false
   },
 )
@@ -113,8 +115,14 @@ onBeforeUnmount(() => tabs.forEach(drop))
         <el-tooltip :show-after="HOVER_DELAY" content="系统、CPU、内存和各挂载点的资源使用情况" placement="bottom">
           <GlassButton :icon="Monitor" @click="(serverUsed = true), (serverOpen = true)">服务器信息</GlassButton>
         </el-tooltip>
-        <el-tooltip :show-after="HOVER_DELAY" content="让 AI 查看、排查这台服务器；允许改动时，每个改动都先问你" placement="bottom">
-          <GlassButton :icon="ChatDotRound" @click="(aiUsed = true), (aiOpen = true)">AI 助手</GlassButton>
+        <el-tooltip
+          :show-after="HOVER_DELAY"
+          :content="aiStatus.pending ? 'AI 助手：有一项操作等待确认' : aiStatus.running ? 'AI 助手：正在后台处理中' : '让 AI 查看、排查这台服务器；允许改动时，每个改动都先问你'"
+          placement="bottom"
+        >
+          <GlassButton :icon="ChatDotRound" @click="(aiUsed = true), (aiOpen = true)">
+            AI 助手<span v-if="aiStatus.pending" class="ai-btn-dot pending" aria-label="等待确认" /><span v-else-if="aiStatus.running" class="ai-btn-dot running" aria-label="运行中" />
+          </GlassButton>
         </el-tooltip>
         <el-tooltip :show-after="HOVER_DELAY" content="断开这台服务器的所有终端和 SSH 连接（终端标签留着，按回车重新连接）" placement="bottom">
           <GlassButton v-if="live" :icon="SwitchButton" @click="hangupConnection(conn.name, conn.title)">断开</GlassButton>
@@ -154,7 +162,7 @@ onBeforeUnmount(() => tabs.forEach(drop))
     <el-drawer v-if="serverUsed" v-model="serverOpen" direction="rtl" size="80%" append-to-body :title="`服务器信息：${conn.title}`" @open="serverPanel?.load()">
       <ServerInfoPanel ref="serverPanel" :config="config" :target="conn.name" :connected="tabs.some((t) => t.state === 'open')" :active="shown && serverOpen" bar />
     </el-drawer>
-    <AiDrawer v-if="aiUsed" v-model="aiOpen" :config="config" :target="conn.name" :server="conn" :title="conn.title" plain />
+    <AiDrawer v-if="aiUsed" v-model="aiOpen" :config="config" :target="conn.name" :server="conn" :title="conn.title" plain @status-change="aiStatus = $event" />
   </div>
 </template>
 
@@ -251,5 +259,24 @@ h2 {
   display: flex;
   align-items: center;
   justify-content: center;
+}
+.ai-btn-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-left: 5px;
+  border-radius: 50%;
+  vertical-align: middle;
+}
+.ai-btn-dot.pending {
+  background: var(--el-color-warning);
+}
+.ai-btn-dot.running {
+  background: var(--el-color-primary);
+  animation: ai-dot-pulse 1.2s ease-in-out infinite;
+}
+@keyframes ai-dot-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
 }
 </style>

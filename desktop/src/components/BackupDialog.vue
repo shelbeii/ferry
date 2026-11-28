@@ -106,13 +106,13 @@ async function load() {
   const current = captureContext()
   error.value = ''
   try {
-    const [s, list] = await reads.run('backups', signal => Promise.all([
-      readCall<Status>(['backup', props.target, 'status', '-c', props.config], signal),
-      readCall<Status>(['backup', props.target, 'list', '-c', props.config], signal),
-    ]))
+    // 合并 status 与 list 为单次常驻 RPC，避免并发启动 2 份 agent 重复扫盘
+    const s = await reads.run('backups', signal =>
+      readCall<Status>(['backup', props.target, 'status', '--with-files', '-c', props.config], signal),
+    )
     if (!current()) return
     status.value = s
-    files.value = list.files ?? []
+    files.value = s.files ?? []
   } catch (e) {
     if (!current() || e instanceof ReadCanceled) return
     error.value = (e as Error).message
