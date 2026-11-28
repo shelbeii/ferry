@@ -5,12 +5,23 @@
 //
 // 这里还记着（只在这次打开 Ferry 期间）：
 //   - 拒绝过的：同一个请求 2 分钟内再来直接拒绝；选了「这次连接不再接受」的，这次连接的请求都直接拒绝
+//   - 改数据库（非高危）：用户可选「5 分钟内本次连接相同 SQL 自动放行」，仅记在本次打开 Ferry 的内存里
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElNotification } from 'element-plus'
 import { getCurrentWindow, UserAttentionType } from '@tauri-apps/api/window'
 import { call, ferry, type FerryLine, type Running } from '../ferry'
 import { isTauri } from '../platform'
 import { addProject, noteConfigWritten, notifyUser, startTask, type Task } from '../state'
+import {
+  canAutoApproveSameSql,
+  dbTargetKey,
+  filterBatchRequest,
+  isMultiTargetDbReq,
+  peerTargetLabel,
+  SameSqlGrantStore,
+  sameSqlPeers,
+  type McpDBTarget,
+} from '../mcpApprovals'
 import SecretForm, { type SecretField, type SecretValue } from './SecretForm.vue'
 
 interface McpRequest {
@@ -68,7 +79,7 @@ interface McpRequest {
   confirmNote?: string
   detail?: string[]
   reason?: string
-  /** db-exec：在数据库连接 db（dbName 是名称）的库 database 里执行 stmts；经服务器连时 target 是那台服务器 */
+  /** db-exec：在数据库连接 db（dbName 是名称）的库 database 里执行 stmts；多库批量时列在 dbTargets 中 */
   db?: string
   dbName?: string
   dbKind?: string
@@ -77,6 +88,7 @@ interface McpRequest {
   dbEstimateMax?: number
   database?: string
   stmts?: string[]
+  dbTargets?: McpDBTarget[]
 }
 
 const TIMEOUT_MS = 5 * 60 * 1000
@@ -123,10 +135,26 @@ const queue = ref<McpRequest[]>([])
 const current = computed(() => queue.value[0])
 // 关闭动画期间还显示刚才那个请求（不然框里先空了）
 const shown = ref<McpRequest>()
+// 多库批量确认时用户勾选的子集（默认全选）
+const selectedDbKeys = ref<string[]>([])
+const selectedDbSet = computed(() => new Set(selectedDbKeys.value))
+const isBatchDB = (r: McpRequest | undefined) => !!r && isMultiTargetDbReq(r)
+const batchApproveDisabled = computed(() => isBatchDB(shown.value) && selectedDbKeys.value.length === 0)
+// 方案 2a：队列里同会话、相同 SQL/命令且风险等级一致的单库排队请求
+const sameSqlBatch = computed(() => sameSqlPeers(current.value, queue.value))
+// 方案 2b：非高危 db-exec 才允许 5 分钟同 SQL 自动放行
+const canAllowSameSql = computed(() => !!shown.value && canAutoApproveSameSql(shown.value))
+
 watch(current, (r) => {
   if (r) {
     shown.value = r
-    if (isDB(r)) void estimateRows(r)
+    if (isMultiTargetDbReq(r)) {
+      selectedDbKeys.value = r.dbTargets!.map((t) => dbTargetKey(t))
+      estimate.value = null
+    } else {
+      selectedDbKeys.value = []
+      if (isDB(r)) void estimateRows(r)
+    }
   }
 })
 
@@ -160,6 +188,7 @@ const left = computed(() => {
 
 const rejected = new Map<string, number>() // 拒绝的时间
 const blocked = new Set<string>() // 不再接受请求的连接
+const sameSqlGrants = new SameSqlGrantStore() // 方案 2b：5 分钟内同会话相同非高危 SQL 自动放行
 const watchers = new Map<number, () => void>() // 执行中的任务：步骤变了就报给编程软件
 const runningTasks = new Map<string, Task>() // MCP 请求 ID → 运行中的桌面任务（支持从 MCP 侧停止）
 const keyOf = (r: McpRequest) =>
@@ -176,6 +205,8 @@ const keyOf = (r: McpRequest) =>
     r.backup,
     r.db,
     r.database,
+    (r.dbTargets ?? []).map((t) => dbTargetKey(t)).join(','),
+    r.onFailure,
     (r.stmts ?? []).join('\n'),
     r.tool,
     r.input ? JSON.stringify(r.input) : '',
@@ -186,7 +217,11 @@ const channelLabel = (ch?: string) =>
   ch === 'mcp-app' ? '编程软件卡片确认' : ch === 'elicitation' ? '编程软件表单确认' : ch === 'two-step' ? '编程软件两段式确认' : '客户端确认'
 const viaOf = (r: McpRequest) => (r.clientConfirmed ? `${clientOf(r)} · MCP（${channelLabel(r.confirmChannel)}）` : `${clientOf(r)} · MCP`)
 const titleOf = (r: McpRequest) => {
-  if (isDB(r)) return `${VERBS[r.action]} ${r.dbName ?? ''}（${r.stmts?.length ?? 0} 条${r.dbKind === 'redis' ? '命令' : r.dbKind === 'mongodb' ? '操作' : '语句'}）`
+  if (isDB(r)) {
+    const unit = r.dbKind === 'redis' ? '命令' : r.dbKind === 'mongodb' ? '操作' : '语句'
+    if (isMultiTargetDbReq(r)) return `批量改数据库 ${r.dbTargets!.length} 个库（${r.stmts?.length ?? 0} 条${unit}）`
+    return `${VERBS[r.action]} ${r.dbName ?? ''}（${r.stmts?.length ?? 0} 条${unit}）`
+  }
   if (r.action === 'create') return `新建项目 ${r.project}`
   if (isCfg(r)) return cfgLocal(r) ? '改这台电脑的本机设置' : '改项目配置 ferry.yaml'
   if (r.action.startsWith('sw-')) return `${VERBS[r.action]} ${r.software ?? String(r.input?.name ?? '')}`
@@ -220,7 +255,10 @@ function subscribe() {
       runningTasks.get(id)?.kill?.()
     } else if (l.kind === 'mcp-unblock') {
       const sess = String(line.session ?? '')
-      if (sess) blocked.delete(sess)
+      if (sess) {
+        blocked.delete(sess)
+        sameSqlGrants.revokeSession(sess)
+      }
     }
   })
   running.done.then(() => {
@@ -258,6 +296,19 @@ async function arrive(r: McpRequest) {
     await reply(r, false, '2 分钟内刚拒绝过同样的请求')
     return
   }
+  if (sameSqlGrants.hasValid(r, nowMs)) {
+    const note = '已按 5 分钟内同连接相同 SQL 授权自动同意'
+    if (await reply(r, true, note)) {
+      execute(r)
+      ElNotification({
+        type: 'info',
+        title: '已自动放行相同的数据库修改',
+        message: `${titleOf(r)}${r.target ? '（' + r.target + '）' : ''}：命中 5 分钟内相同 SQL 授权`,
+        duration: 4000,
+      })
+    }
+    return
+  }
   queue.value.push(r)
   attention()
   notifyUser(`${clientOf(r)} 请求改动服务器`, `${titleOf(r)}${r.target ? '（' + r.target + '）' : ''}：到 Ferry 里同意或拒绝，5 分钟内有效`, true)
@@ -293,24 +344,88 @@ async function reply(r: McpRequest, approve: boolean, note = '', blockSession = 
   }
 }
 
-async function decide(approve: boolean, blockSession = false) {
+async function drainGrantedQueuedPeers(excludeId: string) {
+  const matched = queue.value.filter((x) => x.id !== excludeId && sameSqlGrants.hasValid(x))
+  if (matched.length === 0) return
+  const doneIds = new Set<string>()
+  for (const peer of matched) {
+    doneIds.add(peer.id)
+    if (await reply(peer, true, '已按 5 分钟内同连接相同 SQL 授权自动同意')) {
+      execute(peer)
+    }
+  }
+  queue.value = queue.value.filter((x) => !doneIds.has(x.id))
+}
+
+async function decide(approve: boolean, blockSession = false, allowSameSql = false) {
   const r = current.value
   if (!r) return
+  if (approve && isMultiTargetDbReq(r) && selectedDbKeys.value.length === 0) {
+    ElMessage.warning('请至少勾选一个要执行的数据库')
+    return
+  }
   deciding.value = true
   try {
     if (approve) {
-      if (await reply(r, true)) {
-        execute(r)
+      let execReq = r
+      const notes: string[] = []
+      if (isMultiTargetDbReq(r)) {
+        execReq = filterBatchRequest(r, selectedDbSet.value)
+        const total = r.dbTargets!.length
+        const kept = execReq.dbTargets?.length ?? 0
+        if (kept < total) notes.push(`用户仅勾选执行 ${kept}/${total} 个数据库`)
+      }
+      const granted = allowSameSql && sameSqlGrants.grant(r)
+      if (granted) notes.push('5 分钟内本次连接相同 SQL 自动放行')
+      if (await reply(r, true, notes.join('；'))) {
+        execute(execReq)
+      }
+      if (granted) {
+        await drainGrantedQueuedPeers(r.id)
       }
     } else {
       rejected.set(keyOf(r), Date.now())
-      if (blockSession && r.session) blocked.add(r.session)
+      if (blockSession && r.session) {
+        blocked.add(r.session)
+        sameSqlGrants.revokeSession(r.session)
+      }
       await reply(r, false, blockSession ? `你在 Ferry 里拒绝了，并且不再接受 ${clientOf(r)} 这次连接的改动请求` : '', blockSession)
     }
   } finally {
     queue.value = queue.value.filter((x) => x.id !== r.id)
     deciding.value = false
   }
+}
+
+/** 方案 2a：合并同意队列里同会话、相同 SQL/命令的全部排队请求。 */
+async function decideBatch(allowSameSql = false) {
+  const peers = sameSqlPeers(current.value, queue.value)
+  if (peers.length <= 1) {
+    await decide(true, false, allowSameSql)
+    return
+  }
+  deciding.value = true
+  const processedIds = new Set<string>()
+  try {
+    const granted = allowSameSql && sameSqlGrants.grant(peers[0])
+    const note = granted
+      ? `已合并同意本批 ${peers.length} 个相同 SQL 请求，并允许 5 分钟内同连接相同 SQL 自动放行`
+      : `已合并同意本批 ${peers.length} 个相同 SQL 请求`
+    for (const peer of peers) {
+      processedIds.add(peer.id)
+      if (await reply(peer, true, note)) {
+        execute(peer)
+      }
+    }
+  } finally {
+    queue.value = queue.value.filter((x) => !processedIds.has(x.id))
+    deciding.value = false
+  }
+}
+
+function toggleAllBatchTargets(checked: boolean) {
+  if (!shown.value?.dbTargets) return
+  selectedDbKeys.value = checked ? shown.value.dbTargets.map((t) => dbTargetKey(t)) : []
 }
 
 const scopeOf = (r: McpRequest) => `mcp-${r.session ?? ''}`
@@ -463,6 +578,7 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   stopped = true
+  sameSqlGrants.clear()
   window.clearInterval(tick)
   window.clearTimeout(retry)
   running?.kill()
@@ -497,32 +613,65 @@ const actionType = (a: string) =>
         <span class="muted small from">来自 {{ clientOf(shown) }}</span>
       </div>
       <el-descriptions :column="1" border size="small" label-width="80px">
-        <el-descriptions-item v-if="isDB(shown)" label="数据库">
-          {{ shown.dbName }}<span class="muted mono ml">{{ shown.dbKind === 'redis' ? `Redis · db${shown.database || 0}` : `库 ${shown.database || '（默认）'}` }}</span>
-        </el-descriptions-item>
-        <el-descriptions-item v-if="!isDB(shown) || shown.project" label="项目">{{ shown.project }}</el-descriptions-item>
-        <el-descriptions-item v-if="isDB(shown) && !shown.target" label="服务器"><span class="muted">这台电脑直接连</span></el-descriptions-item>
-        <el-descriptions-item v-else-if="shown.action === 'create' || isCfg(shown)" label="配置文件">
-          <span class="mono">{{ shown.config }}</span>
-        </el-descriptions-item>
-        <el-descriptions-item v-else label="服务器">
-          {{ shown.target }}<span class="muted mono ml">{{ shown.host }}</span>
-        </el-descriptions-item>
+        <template v-if="isBatchDB(shown)">
+          <el-descriptions-item label="目标库">
+            <div class="batch-head">
+              <span>共 {{ shown.dbTargets!.length }} 个（已选 {{ selectedDbKeys.length }} 个）</span>
+              <span class="batch-ops">
+                <el-button link type="primary" size="small" @click="toggleAllBatchTargets(true)">全选</el-button>
+                <el-button link size="small" @click="toggleAllBatchTargets(false)">清空</el-button>
+              </span>
+            </div>
+            <el-checkbox-group v-model="selectedDbKeys" class="db-target-list">
+              <label v-for="t in shown.dbTargets!" :key="dbTargetKey(t)" class="db-target-item">
+                <el-checkbox :value="dbTargetKey(t)" />
+                <span class="db-target-main">
+                  <span class="db-target-name">{{ t.dbName || t.db }}</span>
+                  <span class="muted mono">{{ t.dbKind === 'redis' ? `db${t.database || 0}` : t.database || '（默认）' }}</span>
+                  <span class="muted small">{{ t.target ? `${t.target}${t.host ? ' · ' + t.host : ''}` : '本机直连' }}</span>
+                </span>
+                <span v-if="t.dbEstimate" class="db-target-est" :class="{ 'big-rows': (t.dbEstimateMax ?? 0) >= 1000 }">{{ t.dbEstimate }}</span>
+              </label>
+            </el-checkbox-group>
+          </el-descriptions-item>
+          <el-descriptions-item label="遇错策略">
+            {{ shown.onFailure === 'continue' ? '出错后继续执行其余库并汇总' : '任一库出错立即停止' }}
+          </el-descriptions-item>
+        </template>
+        <template v-else>
+          <el-descriptions-item v-if="isDB(shown)" label="数据库">
+            {{ shown.dbName }}<span class="muted mono ml">{{ shown.dbKind === 'redis' ? `Redis · db${shown.database || 0}` : `库 ${shown.database || '（默认）'}` }}</span>
+          </el-descriptions-item>
+          <el-descriptions-item v-if="!isDB(shown) || shown.project" label="项目">{{ shown.project }}</el-descriptions-item>
+          <el-descriptions-item v-if="isDB(shown) && !shown.target" label="服务器"><span class="muted">这台电脑直接连</span></el-descriptions-item>
+          <el-descriptions-item v-else-if="shown.action === 'create' || isCfg(shown)" label="配置文件">
+            <span class="mono">{{ shown.config }}</span>
+          </el-descriptions-item>
+          <el-descriptions-item v-else label="服务器">
+            {{ shown.target }}<span class="muted mono ml">{{ shown.host }}</span>
+          </el-descriptions-item>
+          <el-descriptions-item v-if="isDB(shown) && estimate?.id === shown.id" label="影响行数">
+            <span v-if="estimate.busy" class="muted">正在估算…</span>
+            <span v-else-if="estimate.error" class="muted">估算不了：{{ estimate.error }}</span>
+            <span v-else-if="estimate.text" :class="{ 'big-rows': estimate.max >= 1000 }">{{ estimate.text }}</span>
+            <span v-else class="muted">估算不了（表可能在这批语句里才建）</span>
+            <div class="muted small">数据库按统计信息估的（EXPLAIN，不执行语句），可能和实际差不少</div>
+          </el-descriptions-item>
+        </template>
         <el-descriptions-item v-for="(d, i) in isBlock(shown) || shown.action === 'secret' ? [] : (shown.detail ?? [])" :key="i" :label="i === 0 ? '详情' : ''">
           <span class="detail">{{ d }}</span>
-        </el-descriptions-item>
-        <el-descriptions-item v-if="isDB(shown) && estimate?.id === shown.id" label="影响行数">
-          <span v-if="estimate.busy" class="muted">正在估算…</span>
-          <span v-else-if="estimate.error" class="muted">估算不了：{{ estimate.error }}</span>
-          <span v-else-if="estimate.text" :class="{ 'big-rows': estimate.max >= 1000 }">{{ estimate.text }}</span>
-          <span v-else class="muted">估算不了（表可能在这批语句里才建）</span>
-          <div class="muted small">数据库按统计信息估的（EXPLAIN，不执行语句），可能和实际差不少</div>
         </el-descriptions-item>
         <el-descriptions-item label="理由">
           <span v-if="shown.reason" class="reason">{{ shown.reason }}</span>
           <span v-else class="muted">（没有说明）</span>
         </el-descriptions-item>
       </el-descriptions>
+      <div v-if="sameSqlBatch.length > 1 && current?.id === shown.id" class="same-sql-batch">
+        <div class="same-sql-title">队列中还有 {{ sameSqlBatch.length - 1 }} 个相同{{ shown.dbKind === 'redis' ? '命令' : ' SQL ' }}的请求（共 {{ sameSqlBatch.length }} 个库）：</div>
+        <div class="same-sql-tags">
+          <el-tag v-for="p in sameSqlBatch" :key="p.id" size="small" type="info" effect="plain" disable-transitions>{{ peerTargetLabel(p) }}</el-tag>
+        </div>
+      </div>
       <div v-if="isBlock(shown) && shown.detail?.length" class="yaml">
         <div class="muted small">{{ shown.detail[0] }}</div>
         <pre class="mono"><span v-for="(ln, k) in detailLines(shown.detail)" :key="k" :class="{ add: ln.startsWith('+ '), del: ln.startsWith('- ') }">{{ ln }}
@@ -554,7 +703,62 @@ const actionType = (a: string) =>
           </el-dropdown-menu>
         </template>
       </el-dropdown>
-      <el-button v-if="shown?.action !== 'secret'" type="primary" class="ml" :loading="deciding" @click="decide(true)">同意执行</el-button>
+      <template v-if="shown?.action !== 'secret'">
+        <template v-if="sameSqlBatch.length > 1 && current?.id === shown?.id">
+          <el-button class="ml" :disabled="deciding" @click="decide(true)">仅同意当前</el-button>
+          <el-dropdown
+            v-if="canAllowSameSql"
+            split-button
+            type="primary"
+            class="ml"
+            :disabled="deciding"
+            trigger="click"
+            @click="decideBatch(false)"
+            @command="decideBatch(true)"
+          >
+            合并同意这 {{ sameSqlBatch.length }} 个
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item command="allow-same-sql">
+                  合并同意，且 5 分钟内本次连接相同{{ shown?.dbKind === 'redis' ? '命令' : ' SQL ' }}自动放行
+                </el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
+          <el-button v-else :type="shown?.danger ? 'danger' : 'primary'" class="ml" :loading="deciding" @click="decideBatch(false)">
+            合并同意这 {{ sameSqlBatch.length }} 个
+          </el-button>
+        </template>
+        <el-dropdown
+          v-else-if="canAllowSameSql"
+          split-button
+          type="primary"
+          class="ml"
+          :disabled="deciding || batchApproveDisabled"
+          trigger="click"
+          @click="decide(true)"
+          @command="decide(true, false, true)"
+        >
+          {{ isBatchDB(shown) ? `同意执行（${selectedDbKeys.length} 个库）` : '同意执行' }}
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item command="allow-same-sql">
+                同意，5 分钟内本次连接相同{{ shown?.dbKind === 'redis' ? '命令' : ' SQL ' }}自动放行
+              </el-dropdown-item>
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
+        <el-button
+          v-else
+          :type="shown?.danger ? 'danger' : 'primary'"
+          class="ml"
+          :loading="deciding"
+          :disabled="batchApproveDisabled"
+          @click="decide(true)"
+        >
+          {{ isBatchDB(shown) ? `同意执行（${selectedDbKeys.length} 个库）` : '同意执行' }}
+        </el-button>
+      </template>
     </template>
   </el-dialog>
 </template>
@@ -635,5 +839,75 @@ const actionType = (a: string) =>
 .left {
   float: left;
   line-height: 32px;
+}
+.batch-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.batch-ops {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.db-target-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 168px;
+  overflow: auto;
+  padding: 6px 8px;
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 6px;
+  background: var(--el-fill-color-lighter);
+}
+.db-target-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  line-height: 1.4;
+}
+.db-target-item :deep(.el-checkbox) {
+  height: auto;
+}
+.db-target-item :deep(.el-checkbox__label) {
+  display: none;
+}
+.db-target-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  flex: 1;
+  min-width: 0;
+}
+.db-target-name {
+  font-weight: 600;
+}
+.db-target-est {
+  font-size: 12px;
+  color: var(--el-color-warning);
+  flex-shrink: 0;
+}
+.same-sql-batch {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--el-color-primary-light-7);
+  background: var(--el-color-primary-light-9);
+}
+.same-sql-title {
+  font-size: 12px;
+  font-weight: 600;
+  margin-bottom: 6px;
+  color: var(--el-text-color-primary);
+}
+.same-sql-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 6px;
 }
 </style>

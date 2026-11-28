@@ -3,22 +3,28 @@
 // （执行命令、写文件、启停应用、装软件、保存软件模板），但每个改动都先停下来给用户看，用户同意后才执行。
 // 每句话（或每次确认）调用一次 ferry ai，对话的上下文和待确认的操作保存在 ferry 那边（按对话 ID 接着来）。
 // 能看图片的模型可以附图片：粘贴截图、选文件、拖进输入框。
-import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, toRaw, watch } from 'vue'
 import { ElMessage, type PopoverInstance } from 'element-plus'
-import { Promotion, VideoPause, Plus, Setting, CaretRight, CaretBottom, Loading, WarningFilled, Clock, Delete, Cpu, Opportunity, ArrowDown, EditPen, Download, Close, Picture, FullScreen, Lock, InfoFilled } from '@element-plus/icons-vue'
-import MarkdownIt from 'markdown-it'
+import { Promotion, VideoPause, Plus, Setting, CaretRight, CaretBottom, Loading, WarningFilled, Clock, Delete, Cpu, Opportunity, ArrowDown, EditPen, Download, Close, Picture, FullScreen, Lock, InfoFilled, CopyDocument, RefreshRight, Check } from '@element-plus/icons-vue'
 import { auditKindText, call, ferry, isSecretKind, type FerryLine } from '../ferry'
 import { onFileDrop, openUrl, pickSaveFile } from '../platform'
 import { appSettings, secretRequest, trustRequest, settingsRequest, noteConfigWritten } from '../state'
-import { defaultEffort, effortLabel, effortOptions, modelEffort, addUsage, zeroUsage, usageText, findModelByName, cost, money, tokens, type AiQuestion, type Usage } from '../ai'
+import { defaultEffort, effortLabel, effortOptions, modelEffort, addUsage, zeroUsage, usageText, formatTotalUsage, findModelByName, type AiQuestion, type Usage } from '../ai'
 import { supportsImages, prepareImage, base64Blob, imageUrl, MAX_IMAGES, type AiImage } from '../ai'
+import { renderMarkdown, classifyAiError, type AiErrorKind } from '../aiMarkdown'
+import { buildDisplayEntries, formatDuration } from '../aiGrouping'
 import { useAiAccess, type AiAccessServer } from '../aiAccess'
 import GlassPane from './glass/GlassPane.vue'
-import { glass, setVar } from '../glass/runtime'
+import { glass, reducedMotion, setVar } from '../glass/runtime'
 import { glassMotionKey } from '../glass/context'
 import GlassSwitch from './glass/GlassSwitch.vue'
 import GlassButton from './glass/GlassButton.vue'
 import SecretForm, { type SecretField, type SecretValue } from './SecretForm.vue'
+import AiMarkdownView from './AiMarkdownView.vue'
+import AiThinkingView from './AiThinkingView.vue'
+import { createStreamPacer, effectUsesCanvas, normalizeAiStreamEffect } from '../aiStreamEffect'
+import { AiStreamFx } from '../aiStreamFx'
+import '../aiStreamStyles.css'
 
 const props = defineProps<{
   config: string
@@ -32,7 +38,10 @@ const props = defineProps<{
   /** 配置里不允许 AI 改动：只能查看 */
   noChanges?: boolean
 }>()
-const emit = defineEmits<{ 'question-handled': [question: AiQuestion] }>()
+const emit = defineEmits<{
+  'question-handled': [question: AiQuestion]
+  'status-change': [status: { running: boolean; pending: boolean }]
+}>()
 const expandedPanel = ref(false)
 const open = defineModel<boolean>({ required: true })
 // 首次生成位移图会占用主线程和显卡，滑入/滑出时暂停计算，已有玻璃材质继续复用。
@@ -53,6 +62,11 @@ interface Approval {
   danger?: string
   once?: string // 每次都要确认的原因
   asRoot?: boolean
+  batchKey?: string // 同轮相同 SQL/命令的归并标识
+  batchCount?: number // 本轮同批待确认调用总数（>1 时可一键合并确认）
+  batchTargets?: string[] // 本轮同批调用涉及的目标库列表
+  exactKey?: string // 非高危精确 SQL/命令短时免重复确认指纹
+  exactLabel?: string // 短时放行按钮文案
   fields?: SecretField[] // 要你填的密码、账号（ask_secret）
 }
 interface Item {
@@ -68,7 +82,22 @@ interface Item {
   expanded?: boolean
   approval?: Approval // 要确认的改动
   waiting?: boolean // 等用户确认
-  decision?: 'approve' | 'always' | 'reject' | 'skipped' | 'allowed' | 'auto'
+  decision?: 'approve' | 'approve-batch' | 'always' | 'reject' | 'skipped' | 'allowed' | 'auto'
+  reason?: string // 拒绝时附带的修改意见
+  usage?: Usage // 从历史恢复的本轮用量
+  model?: string
+  startedAt?: number
+  durationMs?: number
+  errorKind?: AiErrorKind
+  retry?: () => void
+  /** 本次实时对话中新出现的条目，用于触发温和淡入（历史加载的条目不触发） */
+  fresh?: boolean
+}
+
+interface QueuedMessage {
+  text: string
+  images: AiImage[]
+  secrets: SecretValue[]
 }
 
 const items = ref<Item[]>([])
@@ -76,17 +105,85 @@ const input = ref('')
 const running = ref(false)
 const conv = ref('')
 const box = ref<HTMLElement>()
+const bodyWrap = ref<HTMLElement>()
+const fxCanvasEl = ref<HTMLCanvasElement>()
+let streamFx: AiStreamFx | undefined
+const streamEffect = computed(() => normalizeAiStreamEffect(appSettings.value?.ui.aiStreamEffect))
+const streamStaggerMs = ref(0)
+
+watch([bodyWrap, fxCanvasEl], ([host, canvas]) => {
+  streamFx?.destroy()
+  streamFx = host && canvas ? new AiStreamFx(canvas, host) : undefined
+})
+
+watch(streamEffect, () => {
+  streamFx?.clear()
+})
+
+function onStreamElement(el: Element) {
+  if (!effectUsesCanvas(streamEffect.value)) return
+  streamFx?.triggerAtElement(streamEffect.value, el)
+}
 const following = ref(true)
+const userScrolledAway = ref(false)
 const stopping = ref(false)
 const loadingConversation = ref(true)
+const statusText = ref('')
+const elapsedSec = ref(0)
+const queuedMsg = ref<QueuedMessage | null>(null)
+const expandedGroups = ref<Record<string, boolean>>({})
+const rejectingId = ref('')
+const rejectReason = ref('')
+let elapsedTimer: ReturnType<typeof setInterval> | undefined
+let runStartedAt = 0
 let conversationSeq = 0
 let disposed = false
 let kill: (() => Promise<void>) | undefined
+const liveEls = new Map<string, HTMLElement>()
 
 const { allowChange, shareData, autoConfirm } = useAiAccess(props, () => open.value)
 const autoConfirmAvailable = computed(() => !props.production && !props.noChanges && !props.plain)
 
 const waitingItem = computed(() => items.value.find((x) => x.waiting))
+const hasActiveTool = computed(() => items.value.some((x) => x.kind === 'tool' && !x.done && !x.waiting))
+const displayEntries = computed(() => buildDisplayEntries(items.value))
+const lastBotTextIndex = computed(() => {
+  for (let i = items.value.length - 1; i >= 0; i--) {
+    if (items.value[i].kind === 'text' && !items.value[i].streaming) return i
+  }
+  return -1
+})
+
+watch(
+  [running, () => !!waitingItem.value],
+  ([isRunning, isPending]) => {
+    emit('status-change', { running: isRunning, pending: isPending })
+  },
+  { immediate: true },
+)
+
+function startElapsedTimer() {
+  stopElapsedTimer()
+  runStartedAt = Date.now()
+  elapsedSec.value = 0
+  elapsedTimer = setInterval(() => {
+    elapsedSec.value = Math.floor((Date.now() - runStartedAt) / 1000)
+  }, 1000)
+}
+
+function stopElapsedTimer() {
+  if (elapsedTimer !== undefined) {
+    clearInterval(elapsedTimer)
+    elapsedTimer = undefined
+  }
+  elapsedSec.value = 0
+}
+
+function setLiveEl(id: string | undefined, el: unknown) {
+  if (!id) return
+  if (el instanceof HTMLElement) liveEls.set(id, el)
+  else liveEls.delete(id)
+}
 
 // 用哪个模型、思考强度（设置 → AI 里的模型列表；记住上次选的模型，思考强度默认用模型设置的）
 const MODEL_KEY = 'ferry.ai.model'
@@ -145,7 +242,7 @@ function cannotSee() {
 }
 
 async function addImages(blobs: Blob[]) {
-  if (!blobs.length || running.value) return
+  if (!blobs.length) return
   if (!canImages.value) return cannotSee()
   const room = MAX_IMAGES - attachments.value.length - adding
   if (room <= 0) {
@@ -202,7 +299,6 @@ onMounted(async () => {
       return open.value && !!r && r.width > 0 && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
     },
     async (paths) => {
-      if (running.value) return
       if (!canImages.value) return cannotSee()
       try {
         const r = await call<{ images: AiImage[] }>(['ai-image', ...paths])
@@ -215,7 +311,7 @@ onMounted(async () => {
   )
   if (disposed) unlisten?.()
 })
-onBeforeUnmount(() => { disposed = true; unlisten?.(); conversationSeq++; historySeq++; kill?.(); layoutObserver?.disconnect() })
+onBeforeUnmount(() => { disposed = true; clearStreamTimer(); stopElapsedTimer(); streamFx?.destroy(); streamFx = undefined; liveEls.clear(); queuedMsg.value = null; unlisten?.(); conversationSeq++; historySeq++; kill?.(); layoutObserver?.disconnect() })
 
 // 液态玻璃打开时，标题栏（和等待确认的提示条）浮在对话上方、输入框浮在下方，对话从它们下面滚过。
 // 量出它们的高度写到抽屉上，对话上下各留出这么多，最早和最新的内容不会被挡住。
@@ -261,25 +357,7 @@ function removeImage(i: number) {
 let turnUsage: Usage = zeroUsage() // 这一轮（一句话或一次确认）
 let turnModel = ''
 const convUsage = ref<Record<string, Usage>>({}) // 这个对话各模型一共用了多少
-const totalText = computed(() => {
-  let all = zeroUsage()
-  let money_ = 0
-  let currency = ''
-  let priced = false
-  for (const [name, u] of Object.entries(convUsage.value)) {
-    all = addUsage(all, u)
-    const m = findModelByName(models.value, name)
-    const c = cost(m, u)
-    if (c !== undefined) {
-      money_ += c
-      priced = true
-      currency = currency || m!.currency || '¥'
-    }
-  }
-  const n = all.input + (all.cacheRead ?? 0) + (all.cacheWrite ?? 0) + all.output
-  if (!n) return ''
-  return `本对话 ${tokens(n)} tokens` + (priced ? ` · 约 ${money(money_, currency)}` : '')
-})
+const totalText = computed(() => formatTotalUsage(convUsage.value, models.value))
 function pickModel(id: string) {
   modelId.value = id
   try {
@@ -293,20 +371,34 @@ const examples = computed(() => {
   if (props.plain) {
     return allowChange.value
       ? ['看看这台服务器的磁盘、内存和负载', '帮我装一个 Redis，只允许本机访问', '清理一下 journal 日志，只保留 500M']
-      : ['看看这台服务器的磁盘、内存和负载', '哪些端口在监听，分别是什么程序', '最近的系统日志里有没有报错']
+      : ['看看这台服务器的磁盘、内存和负载', '哪些端口在监听，分别是什么程序', '哪些进程占用了最多的 CPU 或内存']
   }
   return allowChange.value
     ? ['各应用现在运行得怎么样，有没有问题', '帮我装一个 Redis，只允许本机访问', '重启有问题的应用，再看看日志']
     : ['各应用现在运行得怎么样，有没有问题', '看看最近的错误日志，分析一下原因', '磁盘、内存够不够用']
 })
 
+function onUserScrollIntent() {
+  userScrolledAway.value = true
+}
 function onConversationScroll() {
   const el = box.value
-  if (el) following.value = el.scrollHeight - el.scrollTop - el.clientHeight < 60
+  if (!el) return
+  streamFx?.resetAnchor()
+  const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 48
+  if (atBottom) {
+    following.value = true
+    userScrolledAway.value = false
+  } else if (userScrolledAway.value) {
+    following.value = false
+  }
 }
 async function scroll(force = false) {
   await nextTick()
-  if (force) following.value = true
+  if (force) {
+    following.value = true
+    userScrolledAway.value = false
+  }
   if (box.value && following.value) box.value.scrollTop = box.value.scrollHeight
 }
 function showApproval() {
@@ -319,11 +411,88 @@ function findTool(id: string) {
 
 const LIVE_MAX = 200_000
 
+// 自适应变速流式缓冲：
+// - 开启流式动效时，通过 60fps 比例追赶算法把慢速抖动、高速 Flash 和中转攒包统一转化为丝滑逐字呈现；
+// - 关闭动画或系统开启减少动态效果时，回退 50ms 合并刷新，零额外动效开销。
+let streamKind: 'text' | 'thinking' | '' = ''
+let streamBuf = ''
+let streamTimer: ReturnType<typeof setTimeout> | undefined
+
+function applyStreamDelta(kind: 'text' | 'thinking', chunk: string, staggerMs: number) {
+  if (!chunk) return
+  streamStaggerMs.value = staggerMs
+  const last = items.value[items.value.length - 1]
+  if (last?.kind === kind && last.streaming) {
+    last.text = (last.text ?? '') + chunk
+  } else {
+    if (kind === 'text') finishStreaming()
+    streamFx?.resetAnchor()
+    items.value.push({ kind, text: chunk, streaming: true, startedAt: Date.now(), fresh: true })
+  }
+  scroll()
+}
+
+const streamPacer = createStreamPacer((delta, staggerMs) => {
+  if (!streamKind) return
+  applyStreamDelta(streamKind, delta, staggerMs)
+})
+
+function clearStreamTimer() {
+  if (streamTimer !== undefined) {
+    clearTimeout(streamTimer)
+    streamTimer = undefined
+  }
+  streamPacer.reset()
+  streamKind = ''
+  streamBuf = ''
+  streamStaggerMs.value = 0
+}
+
+function flushStream() {
+  if (streamTimer !== undefined) {
+    clearTimeout(streamTimer)
+    streamTimer = undefined
+  }
+  if (streamPacer.pending > 0) {
+    streamPacer.flush()
+  }
+  if (!streamBuf || !streamKind) {
+    streamKind = ''
+    streamBuf = ''
+    return
+  }
+  const kind = streamKind
+  const chunk = streamBuf
+  streamKind = ''
+  streamBuf = ''
+  applyStreamDelta(kind, chunk, 0)
+}
+
+function enqueueStream(kind: 'text' | 'thinking', chunk: string) {
+  if (!chunk) return
+  if (streamKind && streamKind !== kind) {
+    flushStream()
+    streamFx?.resetAnchor()
+  }
+  streamKind = kind
+  if (streamEffect.value === 'none' || reducedMotion()) {
+    streamBuf += chunk
+    if (streamTimer === undefined) {
+      streamTimer = setTimeout(flushStream, 50)
+    }
+    return
+  }
+  streamPacer.push(chunk)
+}
+
 // 正在生成的回答、思考都结束了
 function finishStreaming() {
+  flushStream()
+  const now = Date.now()
   for (const it of items.value) {
     if (it.streaming) {
       it.streaming = false
+      if (it.kind === 'thinking' && it.startedAt) it.durationMs = now - it.startedAt
       // 只剩空白的半段回答不留
       if (it.kind === 'text' && !it.text?.trim()) it.text = ''
     }
@@ -345,23 +514,28 @@ function onLine(l: FerryLine) {
     usage?: Usage
     model?: string
   }
-  const last = items.value[items.value.length - 1]
+  if (ev.type === 'status' && ev.text) {
+    statusText.value = ev.text
+    return
+  }
   if (ev.type === 'delta' && ev.text) {
-    // 回答逐段到达：接在正在生成的那段后面
-    if (last?.kind === 'text' && last.streaming) last.text = (last.text ?? '') + ev.text
-    else {
-      finishStreaming()
-      items.value.push({ kind: 'text', text: ev.text, streaming: true })
-    }
-  } else if (ev.type === 'thinking' && ev.text) {
-    if (last?.kind === 'thinking' && last.streaming) last.text = (last.text ?? '') + ev.text
-    else items.value.push({ kind: 'thinking', text: ev.text, streaming: true })
-  } else if (ev.type === 'text' && ev.text) {
+    statusText.value = '正在回答…'
+    enqueueStream('text', ev.text)
+    return
+  }
+  if (ev.type === 'thinking' && ev.text) {
+    statusText.value = '正在思考…'
+    enqueueStream('thinking', ev.text)
+    return
+  }
+  flushStream()
+  const last = items.value[items.value.length - 1]
+  if (ev.type === 'text' && ev.text) {
     // 完整的回答：替换逐段拼起来的那段（以它为准）
     if (last?.kind === 'text' && last.streaming) {
       last.text = ev.text
       last.streaming = false
-    } else items.value.push({ kind: 'text', text: ev.text })
+    } else items.value.push({ kind: 'text', text: ev.text, fresh: true })
     finishStreaming()
   } else if (ev.type === 'usage' && ev.usage) {
     turnUsage = addUsage(turnUsage, ev.usage)
@@ -371,16 +545,20 @@ function onLine(l: FerryLine) {
     finishStreaming()
   } else if (ev.type === 'call' && ev.call) {
     finishStreaming()
+    statusText.value = '正在执行：' + callTitle(ev.call)
     // 确认后接着执行时不会再发 call（卡片已经在了）
     if (!findTool(ev.call.id)) {
       items.value.push({
         kind: 'tool',
         call: ev.call,
+        startedAt: Date.now(),
         approval: ev.allowed || ev.autoApproved ? ev.approval : undefined,
         decision: ev.autoApproved ? 'auto' : ev.allowed ? 'allowed' : undefined,
+        fresh: true,
       })
     }
   } else if (ev.type === 'confirm' && ev.call) {
+    statusText.value = ''
     const it = findTool(ev.call.id)
     if (it) {
       it.approval = ev.approval
@@ -389,10 +567,18 @@ function onLine(l: FerryLine) {
   } else if (ev.type === 'output' && ev.call) {
     const it = findTool(ev.call.id)
     if (it) {
+      const liveEl = liveEls.get(ev.call.id)
+      const stickBottom = !liveEl || liveEl.scrollHeight - liveEl.scrollTop - liveEl.clientHeight < 80
       let s = (it.live ?? '') + (ev.text ?? '') + '\n'
       if (s.length > LIVE_MAX) s = '…\n' + s.slice(s.length - LIVE_MAX)
       it.live = s
       it.expanded = true
+      if (stickBottom) {
+        nextTick(() => {
+          const el = liveEls.get(ev.call!.id)
+          if (el) el.scrollTop = el.scrollHeight
+        })
+      }
     }
   } else if (ev.type === 'result' && ev.call) {
     const it = findTool(ev.call.id)
@@ -401,6 +587,7 @@ function onLine(l: FerryLine) {
       it.isError = ev.isError
       it.done = true
       it.waiting = false
+      if (it.startedAt) it.durationMs = Date.now() - it.startedAt
       if (it.call?.name === 'config_edit' && !ev.isError) noteConfigWritten(props.config)
       // 改动的结果默认展开（看得到执行了什么），查看的出错才展开
       it.expanded = !!ev.isError || (!!it.approval && it.decision !== 'reject')
@@ -410,8 +597,10 @@ function onLine(l: FerryLine) {
 }
 
 // 调用一次 ferry ai：说一句话（message，可以附图片），或对待确认的操作做决定（decide）
-async function run(message: string, decide?: { choice: string; id: string }, retry?: () => void, rewind = 0, images: AiImage[] = [], secrets: SecretValue[] = []) {
+async function run(message: string, decide?: { choice: string; id: string; reason?: string }, retry?: () => void, rewind = 0, images: AiImage[] = [], secrets: SecretValue[] = []) {
   running.value = true
+  statusText.value = allowChange.value ? '正在准备处理…' : '正在准备查看…'
+  startElapsedTimer()
   turnUsage = zeroUsage()
   turnModel = ''
   scroll()
@@ -429,19 +618,24 @@ async function run(message: string, decide?: { choice: string; id: string }, ret
   if (!decide) {
     env.FERRY_AI_MESSAGE = message
     if (images.length) env.FERRY_AI_IMAGES = JSON.stringify(images)
+  } else if (decide.reason?.trim()) {
+    env.FERRY_AI_REASON = decide.reason.trim()
   }
   if (secrets.length) env.FERRY_AI_SECRETS = JSON.stringify(secrets)
+  const conversation = conversationSeq
   const r0 = ferry<{ conv?: string; pending?: boolean; approvalId?: string }>(args, onLine, env)
   kill = r0.kill
   const r = await r0.done
   if (disposed) return
   running.value = false
+  statusText.value = ''
+  stopElapsedTimer()
   kill = undefined
   finishStreaming()
   if (r.data?.conv) conv.value = r.data.conv
   // 这一轮用了多少（每次请求都会带上前面的对话，所以对话越长每轮越多）
   if (turnUsage.input + turnUsage.output > 0) {
-    items.value.push({ kind: 'usage', text: usageText(turnUsage, findModelByName(models.value, turnModel)) })
+    items.value.push({ kind: 'usage', text: usageText(turnUsage, findModelByName(models.value, turnModel)), fresh: true })
   }
   if (!r.ok) {
     const d = r.detail
@@ -450,13 +644,30 @@ async function run(message: string, decide?: { choice: string; id: string }, ret
     } else if (d && isSecretKind(d.kind) && retry) {
       secretRequest.value = { detail: d, config: props.config, retry }
     }
-    items.value.push({ kind: 'error', text: r.error ?? '出错了' })
+    const errText = r.error ?? '出错了'
+    const errKind = classifyAiError(errText)
+    items.value.push({
+      kind: 'error',
+      text: errKind === 'cancelled' ? '已停止生成' : errText,
+      errorKind: errKind,
+      retry,
+      fresh: true,
+    })
     // 进行到一半的工具调用不会再有结果
     for (const it of items.value) {
       if (it.kind === 'tool' && !it.done && !it.waiting) it.done = true
     }
   }
   scroll()
+  // 若用户在本轮运行期间排队了下一句话且当前没有待确认操作，自动接着发送
+  if (r.ok && !waitingItem.value && queuedMsg.value && !disposed && conversation === conversationSeq) {
+    const next = queuedMsg.value
+    queuedMsg.value = null
+    for (const s of next.secrets) {
+      if (!secureValues.some((x) => x.name === s.name)) secureValues.push(s)
+    }
+    void nextTick(() => send(next.text, false, next.images))
+  }
   return r
 }
 
@@ -489,9 +700,9 @@ async function send(text = input.value, retry = false, images = attachments.valu
     if (at >= 0) items.value = items.value.slice(0, at)
   }
   editing.value = 0
-  // 这句话里用到的安全输入的值（随这句交给 Ferry）
+  // 这句话里用到的安全输入的值（随这句交给 Ferry）；仅在发送成功后清理，失败重试或编辑重发时不丢失
   const secrets = secureValues.filter((x) => text.includes(`{{secret:${x.name}}}`))
-  if (!retry) secureValues = []
+  const usedNames = new Set(secrets.map((x) => x.name))
   if (!retry) {
     // 有等确认的操作时接着说了别的：那个操作不执行了
     const w = waitingItem.value
@@ -500,46 +711,121 @@ async function send(text = input.value, retry = false, images = attachments.valu
       w.done = true
       w.decision = 'skipped'
     }
-    items.value.push({ kind: 'user', text, images: images.length ? images : undefined })
+    items.value.push({ kind: 'user', text, images: images.length ? images : undefined, fresh: true })
     input.value = ''
     attachments.value = []
   }
   following.value = true
   const conversation = conversationSeq
-  await run(text, undefined, () => {
+  const res = await run(text, undefined, () => {
     if (disposed || conversation !== conversationSeq) return
-    secureValues.push(...secrets)
+    for (const s of secrets) {
+      if (!secureValues.some((x) => x.name === s.name)) secureValues.push(s)
+    }
     send(text, true, images)
   }, rewind, images, secrets)
+  if (res?.ok && conversation === conversationSeq) {
+    secureValues = secureValues.filter((x) => !usedNames.has(x.name))
+  }
 }
 
 function canApprove(it: Item) {
   return it.call?.name === 'files_list_sudo' ? shareData.value : allowChange.value && !props.noChanges
 }
 
-async function decide(it: Item, choice: 'approve' | 'reject', secrets: SecretValue[] = []) {
+function queueCurrentInput() {
+  const text = input.value.trim()
+  const images = [...attachments.value]
+  if ((!text && !images.length) || loadingConversation.value || adding) return
+  const secrets = secureValues.filter((x) => text.includes(`{{secret:${x.name}}}`))
+  if (queuedMsg.value) {
+    queuedMsg.value = {
+      text: [queuedMsg.value.text, text].filter(Boolean).join('\n'),
+      images: [...queuedMsg.value.images, ...images].slice(0, MAX_IMAGES),
+      secrets: [...queuedMsg.value.secrets, ...secrets.filter((s) => !queuedMsg.value!.secrets.some((x) => x.name === s.name))],
+    }
+  } else {
+    queuedMsg.value = { text, images, secrets }
+  }
+  input.value = ''
+  attachments.value = []
+}
+
+function unqueueToInput() {
+  if (!queuedMsg.value) return
+  const q = queuedMsg.value
+  queuedMsg.value = null
+  input.value = input.value.trim() ? `${q.text}\n${input.value}` : q.text
+  attachments.value = [...q.images, ...attachments.value].slice(0, MAX_IMAGES)
+}
+
+async function interruptAndSendQueued() {
+  const q = queuedMsg.value
+  if (!q) return
+  queuedMsg.value = null
+  if (running.value) await stop()
+  for (const s of q.secrets) {
+    if (!secureValues.some((x) => x.name === s.name)) secureValues.push(s)
+  }
+  void send(q.text, false, q.images)
+}
+
+function regenerateLast() {
+  if (running.value || loadingConversation.value) return
+  let lastUserIdx = -1
+  let userOrdinal = 0
+  for (let i = 0; i < items.value.length; i++) {
+    if (items.value[i].kind === 'user') {
+      lastUserIdx = i
+      userOrdinal++
+    }
+  }
+  if (lastUserIdx < 0) return
+  const prev = items.value[lastUserIdx]
+  editing.value = userOrdinal
+  void send(prev.text ?? '', false, [...(prev.images ?? [])])
+}
+
+async function decide(it: Item, choice: 'approve' | 'approve-batch' | 'always' | 'reject', secrets: SecretValue[] = [], reason = '') {
   if (running.value) return
   if (!it.approval?.id) {
     ElMessage.warning('这是旧版待确认操作，请重新发起。')
     return
   }
-  if (choice === 'approve' && !canApprove(it)) {
+  if (choice !== 'reject' && !canApprove(it)) {
     ElMessage.warning(it.call?.name === 'files_list_sudo' ? '请先开启「允许读取并发送排查明细」。' : '请先核对服务器，并打开「允许改动」。')
     return
   }
   const id = it.approval.id
+  const trimmedReason = choice === 'reject' ? reason.trim() : ''
   it.waiting = false
   it.decision = choice
+  it.reason = trimmedReason || undefined
+  it.startedAt = Date.now()
+  if (rejectingId.value === id) {
+    rejectingId.value = ''
+    rejectReason.value = ''
+  }
   const conversation = conversationSeq
-  const result = await run('', { choice, id }, () => {
-    if (!disposed && conversation === conversationSeq) decide(it, choice, secrets)
+  const result = await run('', { choice, id, reason: trimmedReason }, () => {
+    if (!disposed && conversation === conversationSeq) decide(it, choice, secrets, trimmedReason)
   }, 0, [], secrets)
   if (disposed || conversation !== conversationSeq) return
   if (!result?.ok && result?.data?.approvalId === id) {
     it.waiting = true
     it.done = false
     it.decision = undefined
+    it.reason = undefined
   }
+}
+
+function startRejectWithReason(id: string) {
+  rejectingId.value = rejectingId.value === id ? '' : id
+  rejectReason.value = ''
+}
+
+function submitRejectWithReason(it: Item) {
+  void decide(it, 'reject', [], rejectReason.value)
 }
 
 async function stop() {
@@ -553,6 +839,8 @@ function newConv() {
   restored = true // 用户主动新建对话时不再恢复上次的。
   conversationSeq++
   loadingConversation.value = false
+  clearStreamTimer()
+  streamFx?.clear()
   following.value = true
   items.value = []
   conv.value = ''
@@ -561,6 +849,10 @@ function newConv() {
   attachments.value = []
   input.value = ''
   secureValues = []
+  queuedMsg.value = null
+  expandedGroups.value = {}
+  rejectingId.value = ''
+  rejectReason.value = ''
   secureOpen.value = false
   secureLabel.value = ''
 }
@@ -628,6 +920,8 @@ function loadHistory(force = false): Promise<boolean> {
 async function openConv(id: string, closeHistory = true) {
   if (running.value) return
   const seq = ++conversationSeq
+  clearStreamTimer()
+  streamFx?.clear()
   loadingConversation.value = true
   try {
     const r = await call<{ id: string; items: Item[]; usage?: Record<string, Usage> }>(['ai-history', 'show', id])
@@ -638,6 +932,11 @@ async function openConv(id: string, closeHistory = true) {
     editing.value = 0
     input.value = ''
     attachments.value = []
+    secureValues = []
+    queuedMsg.value = null
+    expandedGroups.value = {}
+    rejectingId.value = ''
+    rejectReason.value = ''
     if (closeHistory) historyOpen.value = false
     scroll(true)
   } catch (e) {
@@ -680,6 +979,7 @@ function onOpened() {
 function onClose() {
   moving.value = true
   historyOpen.value = false
+  streamFx?.clear()
   layoutObserver?.disconnect()
 }
 async function restoreConversation() {
@@ -714,8 +1014,20 @@ function onKey(e: KeyboardEvent) {
   if (e.key === 'Escape' && editing.value) { e.preventDefault(); cancelEdit(); return }
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
     e.preventDefault()
-    send()
+    if (running.value) queueCurrentInput()
+    else send()
   }
+}
+
+function groupSummary(list: Item[]): string {
+  const names = list.map((x) => (x.call ? callTitle(x.call) : '')).filter(Boolean)
+  const head = names.slice(0, 3).join('、')
+  return names.length > 3 ? `${head} 等` : head
+}
+
+function lineCount(text?: string): number {
+  if (!text) return 0
+  return text.replace(/\n$/, '').split('\n').length
 }
 
 const verbs: Record<string, string> = { start: '启动', stop: '停止', restart: '重启' }
@@ -803,8 +1115,12 @@ function callTitle(c: Call): string {
       return i.table ? `看表结构 ${i.table}` : i.database ? `看库 ${i.database} 里的表` : '看有哪些库'
     case 'db_query':
       return `查询数据库${i.database ? ' ' + i.database : ''}`
-    case 'db_execute':
-      return `改数据库${i.connection ? ' ' + i.connection : ''}${i.database ? ' · ' + i.database : ''}`
+    case 'db_execute': {
+      const conns = (c.input.connections as string[] | undefined) ?? []
+      if (conns.length > 1) return `批量改数据库（${conns.length} 个库）`
+      const conn = i.connection || conns[0] || ''
+      return `改数据库${conn ? ' ' + conn : ''}${i.database ? ' · ' + i.database : ''}`
+    }
     case 'config_schema':
       return i.query ? `查配置项：${i.query}` : i.path ? `查配置项 ${i.path} 的说明` : '查有哪些配置项'
     case 'config_get':
@@ -816,8 +1132,13 @@ function callTitle(c: Call): string {
     }
     case 'redis_query':
       return `Redis：${String(i.command ?? '').slice(0, 60)}`
-    case 'redis_execute':
-      return `改 Redis${i.connection ? ' ' + i.connection : ''}（${String(i.commands ?? '').split('\n').filter((l) => l.trim()).length} 条命令）`
+    case 'redis_execute': {
+      const conns = (c.input.connections as string[] | undefined) ?? []
+      const cnt = String(i.commands ?? '').split('\n').filter((l) => l.trim()).length
+      if (conns.length > 1) return `批量改 Redis（${conns.length} 个连接，${cnt} 条命令）`
+      const conn = i.connection || conns[0] || ''
+      return `改 Redis${conn ? ' ' + conn : ''}（${cnt} 条命令）`
+    }
     case 'files_list':
       return i.path ? `列目录 ${i.path}` : '列目录'
     case 'files_list_sudo':
@@ -846,12 +1167,13 @@ function callTitle(c: Call): string {
 
 const decisionText: Record<string, string> = {
   approve: '已同意执行',
-  always: '已同意，本次对话同类不再询问',
+  'approve-batch': '已合并同意执行本批相同操作',
+  always: '已同意，5 分钟内同目标相同操作不再询问',
   reject: '没有执行（你拒绝了）',
   filled: '已填写（AI 只拿到代号）',
   unfilled: '没有填写',
   skipped: '没有执行（你接着说了别的）',
-  allowed: '同类已允许，直接执行',
+  allowed: '相同操作已允许，直接执行',
   auto: '已按设置自动确认',
 }
 
@@ -860,19 +1182,37 @@ function detailLines(d: string) {
   return d.split('\n').map((t) => ({ t, c: t.startsWith('+ ') ? 'add' : t.startsWith('- ') ? 'del' : '' }))
 }
 
-// 模型的回答按 Markdown 显示（表格、列表、引用、代码块、链接等）。不放行 HTML，链接只认 http(s)。
-const markdown = new MarkdownIt({ html: false, linkify: true, breaks: true })
-markdown.validateLink = (url) => /^https?:\/\//i.test(url.trim())
-// 表格放进可横向滚动的框里，宽表格不撑破抽屉
-markdown.renderer.rules.table_open = () => '<div class="table-wrap"><table>'
-markdown.renderer.rules.table_close = () => '</table></div>'
-function md(text: string): string {
-  return markdown.render(text)
+const mdCache = new WeakMap<object, { text: string; html: string }>()
+function mdItem(it: Item): string {
+  const raw = toRaw(it)
+  const text = it.text ?? ''
+  const hit = mdCache.get(raw)
+  if (hit && hit.text === text) return hit.html
+  const html = renderMarkdown(text)
+  mdCache.set(raw, { text, html })
+  return html
 }
 
-// 链接用系统浏览器打开（不在应用窗口里跳转）
+// 处理回复内的代码块一键复制与外部链接打开（不在应用窗口里跳转）
 function onBotClick(e: MouseEvent) {
-  const a = (e.target as HTMLElement).closest('a')
+  const target = e.target as HTMLElement
+  const copyBtn = target.closest<HTMLButtonElement>('[data-copy-code]')
+  if (copyBtn) {
+    const code = copyBtn.closest('.code-block')?.querySelector('pre code')?.textContent ?? ''
+    if (code) {
+      navigator.clipboard?.writeText(code).then(() => {
+        const old = copyBtn.textContent
+        copyBtn.textContent = '已复制'
+        copyBtn.classList.add('copied')
+        setTimeout(() => {
+          copyBtn.textContent = old || '复制'
+          copyBtn.classList.remove('copied')
+        }, 1500)
+      })
+    }
+    return
+  }
+  const a = target.closest('a')
   if (!a) return
   e.preventDefault()
   const href = a.getAttribute('href') ?? ''
@@ -975,7 +1315,8 @@ function copy(text: string) {
                 <div class="ai-disclosure-copy">
                   <p><strong>开启后，AI 可按需读取这些明细并发送给模型</strong></p>
                   <ul>
-                    <li>应用、软件和构建日志，服务器审计记录</li>
+                    <li>应用、软件和构建日志，服务器审计记录与历史运行信息</li>
+                    <li>服务器目录列表、文本文件预览与下载、应用运行详情与保留文件扫描</li>
                     <li>Ferry 项目配置、本机项目设置、部署差异</li>
                     <li>已授权的数据库结构、SQL 和 Redis 查询结果</li>
                     <li>SSH 登录用户、来源 IP，以及你批准执行的自定义命令输出</li>
@@ -1023,7 +1364,8 @@ function copy(text: string) {
     </template>
 
     <div v-if="waitingItem" class="pending-banner" role="status"><el-icon><WarningFilled /></el-icon><span>有一项操作等待确认 · {{ waitingItem.approval?.title }}</span><el-button size="small" text type="warning" @click="showApproval">查看操作</el-button></div>
-    <div ref="box" class="ai-body" role="region" aria-label="对话内容" tabindex="0" @scroll.passive="onConversationScroll">
+    <div ref="bodyWrap" class="ai-body-wrap">
+    <div ref="box" class="ai-body ai-stream-scope" :class="'ai-stream-' + streamEffect" role="region" aria-label="对话内容" tabindex="0" @scroll.passive="onConversationScroll" @wheel.passive="onUserScrollIntent" @pointerdown.passive="onUserScrollIntent" @touchmove.passive="onUserScrollIntent">
       <div v-if="loadingConversation" class="ai-empty muted" role="status"><el-icon class="is-loading"><Loading /></el-icon> 正在读取对话…</div>
       <div v-else-if="!items.length" class="ai-empty">
         <div class="muted">
@@ -1033,18 +1375,59 @@ function copy(text: string) {
           <el-button v-for="e in examples" :key="e" size="small" round @click="send(e)">{{ e }}</el-button>
         </div>
       </div>
-      <template v-for="(it, i) in items" :key="i">
-        <div v-if="it.kind === 'user'" class="user-row">
-          <el-tooltip v-if="!running" :show-after="HOVER_DELAY" content="改这句话重新发（它后面的对话会被替换）" placement="left">
-            <el-button class="edit-btn" text size="small" :icon="EditPen" @click="startEdit(i)" />
-          </el-tooltip>
-          <div class="msg user" :class="{ editing: editing > 0 && items.slice(0, i + 1).filter((x) => x.kind === 'user').length === editing }">
-            <div v-if="it.images?.length" class="msg-imgs">
+      <template v-for="entry in displayEntries" :key="entry.key">
+        <!-- 连续已完成的只读工具折叠为紧凑的过程摘要组 -->
+        <div v-if="entry.kind === 'tool-group'" class="tool-group" :class="{ 'ai-enter': entry.items.some((x) => x.fresh) }">
+          <div
+            class="tool-group-head"
+            role="button"
+            tabindex="0"
+            data-glass-motion="local"
+            :aria-expanded="!!expandedGroups[entry.key]"
+            @click="expandedGroups[entry.key] = !expandedGroups[entry.key]"
+            @keydown.enter.prevent="expandedGroups[entry.key] = !expandedGroups[entry.key]"
+            @keydown.space.prevent="expandedGroups[entry.key] = !expandedGroups[entry.key]"
+          >
+            <el-icon><component :is="expandedGroups[entry.key] ? CaretBottom : CaretRight" /></el-icon>
+            <el-icon class="tool-group-ok"><Check /></el-icon>
+            <span class="tool-group-title">已完成 {{ entry.items.length }} 项查看（{{ groupSummary(entry.items) }}）</span>
+            <span v-if="entry.totalMs" class="muted small tool-dur">{{ formatDuration(entry.totalMs) }}</span>
+          </div>
+          <div v-if="expandedGroups[entry.key]" class="tool-group-list">
+            <div v-for="(git, gi) in entry.items" :key="git.call?.id ?? gi" class="tool compact">
+              <div class="tool-head" @click="git.expanded = !git.expanded">
+                <el-icon><component :is="git.expanded ? CaretBottom : CaretRight" /></el-icon>
+                <span v-if="git.call?.name === 'run_command'" class="mono cmd">$ {{ callTitle(git.call!) }}</span>
+                <span v-else class="cmd">{{ callTitle(git.call!) }}</span>
+                <span v-if="git.durationMs" class="muted small tool-dur">{{ formatDuration(git.durationMs) }}</span>
+              </div>
+              <div v-if="git.call?.input?.purpose" class="muted small purpose">AI 提供的理由：{{ git.call.input.purpose }}</div>
+              <div v-if="git.expanded && git.result" class="out-wrap">
+                <div class="out-bar">
+                  <span class="muted small">{{ lineCount(git.result) }} 行</span>
+                  <button type="button" class="out-copy" @click="copy(git.result!)">复制</button>
+                </div>
+                <pre class="tool-out mono">{{ git.result }}</pre>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div v-else-if="entry.item.kind === 'user'" class="user-row" :class="{ 'ai-enter': entry.item.fresh }">
+          <div class="user-actions">
+            <el-tooltip v-if="entry.item.text" :show-after="HOVER_DELAY" content="复制提问" placement="top">
+              <el-button class="edit-btn" text size="small" :icon="CopyDocument" aria-label="复制提问" @click="copy(entry.item.text!)" />
+            </el-tooltip>
+            <el-tooltip v-if="!running" :show-after="HOVER_DELAY" content="改这句话重新发（它后面的对话会被替换）" placement="top">
+              <el-button class="edit-btn" text size="small" :icon="EditPen" aria-label="编辑重发" @click="startEdit(entry.index)" />
+            </el-tooltip>
+          </div>
+          <div class="msg user" :class="{ editing: editing > 0 && items.slice(0, entry.index + 1).filter((x) => x.kind === 'user').length === editing }">
+            <div v-if="entry.item.images?.length" class="msg-imgs">
               <el-image
-                v-for="(im, k) in it.images"
+                v-for="(im, k) in entry.item.images"
                 :key="k"
                 :src="imageUrl(im)"
-                :preview-src-list="it.images.map(imageUrl)"
+                :preview-src-list="entry.item.images.map(imageUrl)"
                 :initial-index="k"
                 preview-teleported
                 hide-on-click-modal
@@ -1052,72 +1435,176 @@ function copy(text: string) {
                 class="msg-img"
               />
             </div>
-            <div v-if="it.text">{{ it.text }}</div>
+            <div v-if="entry.item.text">{{ entry.item.text }}</div>
           </div>
         </div>
-        <div v-else-if="it.kind === 'thinking'" class="think">
-          <div class="think-head" @click="it.expanded = !it.expanded">
-            <el-icon v-if="it.streaming" class="is-loading"><Loading /></el-icon>
-            <el-icon v-else><component :is="it.expanded ? CaretBottom : CaretRight" /></el-icon>
-            <span>{{ it.streaming ? '正在思考…' : `思考过程（${it.text?.length ?? 0} 字）` }}</span>
+        <div v-else-if="entry.item.kind === 'thinking'" class="think" :class="{ 'ai-enter': entry.item.fresh }">
+          <div class="think-head" @click="entry.item.expanded = !entry.item.expanded">
+            <el-icon v-if="entry.item.streaming" class="is-loading"><Loading /></el-icon>
+            <el-icon v-else><component :is="entry.item.expanded ? CaretBottom : CaretRight" /></el-icon>
+            <span :class="{ 'ai-shimmer-label': entry.item.streaming }">{{ entry.item.streaming ? '正在思考…' : `思考过程（${entry.item.durationMs ? formatDuration(entry.item.durationMs) + ' · ' : ''}${entry.item.text?.length ?? 0} 字）` }}</span>
           </div>
-          <!-- 思考中：固定高度、总是显示最新的几行（上面渐隐），不截断文字 -->
-          <div v-if="it.streaming && !it.expanded" class="think-body live">
-            <div>{{ it.text }}</div>
+          <!-- 思考中：固定高度、总是显示最新的几行（上面渐隐），逐字应用与回答一致的流式动效 -->
+          <div v-if="entry.item.streaming && !entry.item.expanded" class="think-body live">
+            <AiThinkingView
+              :text="entry.item.text ?? ''"
+              :animate="!!entry.item.fresh"
+              :streaming="true"
+              :effect="streamEffect"
+              :stagger-step-ms="streamStaggerMs"
+              :on-emit-element="onStreamElement"
+            />
           </div>
-          <div v-else-if="it.expanded" class="think-body">{{ it.text }}</div>
+          <div v-else-if="entry.item.expanded" class="think-body">
+            <AiThinkingView
+              :text="entry.item.text ?? ''"
+              :animate="!!entry.item.fresh && !!entry.item.streaming"
+              :streaming="!!entry.item.streaming"
+              :effect="streamEffect"
+              :stagger-step-ms="streamStaggerMs"
+              :on-emit-element="onStreamElement"
+            />
+          </div>
         </div>
-        <div v-else-if="it.kind === 'usage'" class="usage muted">{{ it.text }}</div>
-        <div v-else-if="it.kind === 'text'" class="bot-answer"><div class="msg bot" :class="{ streaming: it.streaming }" @click="onBotClick" v-html="md(it.text ?? '')" /><el-button v-if="!it.streaming" size="small" text class="copy-answer" @click="copy(it.text ?? '')">复制回复</el-button></div>
-        <div v-else-if="it.kind === 'error'" class="msg err">{{ it.text }}</div>
-        <div v-else class="tool" :class="{ bad: it.isError, change: !!it.approval, danger: !!it.approval?.danger, ask: it.waiting }">
-          <div class="tool-head" @click="(it.done || it.live) && (it.expanded = !it.expanded)">
-            <el-icon v-if="it.waiting" class="warn"><WarningFilled /></el-icon>
-            <el-icon v-else-if="!it.done" class="is-loading"><Loading /></el-icon>
-            <el-icon v-else><component :is="it.expanded ? CaretBottom : CaretRight" /></el-icon>
-            <span v-if="it.call?.name === 'run_command'" class="mono cmd">$ {{ callTitle(it.call!) }}</span>
-            <span v-else class="cmd">{{ callTitle(it.call!) }}</span>
+        <div v-else-if="entry.item.kind === 'usage'" class="usage muted" :class="{ 'ai-enter': entry.item.fresh }">{{ entry.item.text }}</div>
+        <div v-else-if="entry.item.kind === 'text'" class="bot-answer">
+          <AiMarkdownView
+            :html="mdItem(entry.item)"
+            :animate="!!entry.item.fresh"
+            :streaming="!!entry.item.streaming"
+            :effect="streamEffect"
+            :stagger-step-ms="streamStaggerMs"
+            :on-emit-element="onStreamElement"
+            @click="onBotClick"
+          />
+          <div v-if="!entry.item.streaming" class="bot-foot" :class="{ 'ai-enter': entry.item.fresh }">
+            <el-button size="small" text class="copy-answer" :icon="CopyDocument" @click="copy(entry.item.text ?? '')">复制回复</el-button>
+            <el-button v-if="entry.index === lastBotTextIndex && !running && !waitingItem" size="small" text class="copy-answer" :icon="RefreshRight" @click="regenerateLast">重新生成</el-button>
+            <span v-if="entry.item.usage && items[entry.index + 1]?.kind !== 'usage'" class="usage-inline muted small">{{ usageText(entry.item.usage, findModelByName(models, entry.item.model ?? '')) }}</span>
           </div>
-          <div v-if="it.call?.input?.purpose" class="muted small purpose">AI 提供的理由：{{ it.call.input.purpose }}</div>
+        </div>
+        <div v-else-if="entry.item.kind === 'error'" class="msg" :class="[entry.item.errorKind === 'cancelled' ? 'stopped' : 'err', { 'ai-enter': entry.item.fresh }]">
+          <span class="err-text">{{ entry.item.text }}</span>
+          <div v-if="!running" class="err-actions">
+            <el-button v-if="entry.item.retry" size="small" :type="entry.item.errorKind === 'cancelled' ? 'default' : 'primary'" plain :icon="RefreshRight" @click="entry.item.retry()">{{ entry.item.errorKind === 'cancelled' ? '重新发送' : '重试' }}</el-button>
+            <el-button v-if="entry.item.errorKind === 'auth'" size="small" text type="primary" @click="openSettings">打开模型设置</el-button>
+          </div>
+        </div>
+        <div v-else class="tool" :class="{ bad: entry.item.isError, change: !!entry.item.approval, danger: !!entry.item.approval?.danger, ask: entry.item.waiting, 'ai-enter': entry.item.fresh }">
+          <div class="tool-head" @click="(entry.item.done || entry.item.live) && (entry.item.expanded = !entry.item.expanded)">
+            <el-icon v-if="entry.item.waiting" class="warn"><WarningFilled /></el-icon>
+            <el-icon v-else-if="!entry.item.done" class="is-loading"><Loading /></el-icon>
+            <el-icon v-else><component :is="entry.item.expanded ? CaretBottom : CaretRight" /></el-icon>
+            <span v-if="entry.item.call?.name === 'run_command'" class="mono cmd">$ {{ callTitle(entry.item.call!) }}</span>
+            <span v-else class="cmd">{{ callTitle(entry.item.call!) }}</span>
+            <span v-if="entry.item.durationMs" class="muted small tool-dur">{{ formatDuration(entry.item.durationMs) }}</span>
+          </div>
+          <div v-if="entry.item.call?.input?.purpose" class="muted small purpose">AI 提供的理由：{{ entry.item.call.input.purpose }}</div>
 
           <!-- 要确认的操作 -->
-          <div v-if="it.waiting && it.approval" class="confirm">
+          <div v-if="entry.item.waiting && entry.item.approval" class="confirm ai-enter">
             <div class="confirm-title">
-              <span>{{ it.approval.title }}</span>
-              <el-tag v-if="it.approval.asRoot" size="small" type="warning" effect="plain">以 root 执行</el-tag>
-              <el-tag v-if="it.approval.danger" size="small" type="danger" effect="dark">危险：{{ it.approval.danger }}</el-tag>
+              <span>{{ entry.item.approval.title }}</span>
+              <el-tag v-if="entry.item.approval.asRoot" size="small" type="warning" effect="plain">以 root 执行</el-tag>
+              <el-tag v-if="entry.item.approval.danger" size="small" type="danger" effect="dark">危险：{{ entry.item.approval.danger }}</el-tag>
             </div>
-            <div v-if="it.approval.destination" class="muted small">{{ it.approval.destination }}</div>
-            <div v-if="!it.approval.id" class="muted small">这项旧版确认已失效，请重新发起。</div>
-            <SecretForm v-if="it.approval.fields?.length" :fields="it.approval.fields" :disabled="running || !canApprove(it) || !it.approval.id" @submit="(v) => decide(it, 'approve', v)" @cancel="decide(it, 'reject')" />
+            <div v-if="entry.item.approval.destination" class="muted small">{{ entry.item.approval.destination }}</div>
+            <div v-if="!entry.item.approval.id" class="muted small">这项旧版确认已失效，请重新发起。</div>
+            <SecretForm v-if="entry.item.approval.fields?.length" :fields="entry.item.approval.fields" :disabled="running || !canApprove(entry.item) || !entry.item.approval.id" @submit="(v) => decide(entry.item, 'approve', v)" @cancel="decide(entry.item, 'reject')" />
             <template v-else>
-            <div v-if="it.approval.once && !it.approval.danger" class="muted small once">每次都要确认：{{ it.approval.once }}</div>
-            <pre v-if="it.approval.detail" class="tool-out mono detail"><span v-for="(ln, k) in detailLines(it.approval.detail)" :key="k" :class="ln.c">{{ ln.t }}
+            <div v-if="entry.item.approval.once && !entry.item.approval.danger" class="muted small once">每次都要确认：{{ entry.item.approval.once }}</div>
+            <div v-if="(entry.item.approval.batchCount ?? 0) > 1" class="confirm-batch">
+              <div class="confirm-batch-title">本轮共有 {{ entry.item.approval.batchCount }} 个相同操作的待确认调用：</div>
+              <div v-if="entry.item.approval.batchTargets?.length" class="confirm-batch-targets">
+                <el-tag v-for="(bt, bi) in entry.item.approval.batchTargets" :key="bi" size="small" type="info" effect="plain" disable-transitions>{{ bt }}</el-tag>
+              </div>
+            </div>
+            <div v-if="entry.item.approval.detail" class="out-wrap">
+              <div class="out-bar">
+                <span class="muted small">操作预览 · {{ lineCount(entry.item.approval.detail) }} 行</span>
+                <button type="button" class="out-copy" @click="copy(entry.item.approval.detail!)">复制</button>
+              </div>
+              <pre class="tool-out mono detail"><span v-for="(ln, k) in detailLines(entry.item.approval.detail)" :key="k" :class="ln.c">{{ ln.t }}
 </span></pre>
-            <div v-if="it.call?.name === 'files_list_sudo'" class="muted small">
-              {{ shareData ? `接收方：${curModel?.name || '所选模型服务'}` : '查看前请开启「允许读取并发送排查明细」。' }}
+            </div>
+            <div v-if="entry.item.call?.name === 'files_list_sudo'" class="muted small unlock-row">
+              <span>{{ shareData ? `接收方：${curModel?.name || '所选模型服务'}` : '查看前请开启「允许读取并发送排查明细」。' }}</span>
+              <el-button v-if="!shareData && !running" size="small" type="primary" link @click="shareData = true">立即开启</el-button>
+            </div>
+            <div v-else-if="!allowChange && !noChanges && !production && !running" class="muted small unlock-row">
+              <span>当前处于只读模式，需先开启「允许改动」才可执行。</span>
+              <el-button size="small" type="warning" link @click="allowChange = true">立即开启</el-button>
             </div>
             <div class="confirm-btns">
-              <el-button size="small" :type="it.approval.danger ? 'danger' : 'primary'" :disabled="running || !canApprove(it) || !it.approval.id" @click="decide(it, 'approve')">{{ it.call?.name === 'files_list_sudo' ? '同意本次查看' : '执行此操作' }}</el-button>
-              <el-button size="small" :disabled="running || !it.approval.id" @click="decide(it, 'reject')">{{ it.call?.name === 'files_list_sudo' ? '不查看' : '不执行' }}</el-button>
+              <template v-if="(entry.item.approval.batchCount ?? 0) > 1 && !production">
+                <el-button size="small" :type="entry.item.approval.danger ? 'danger' : 'primary'" :disabled="running || !canApprove(entry.item) || !entry.item.approval.id" @click="decide(entry.item, 'approve-batch')">{{ entry.item.approval.danger ? `确认高危合并执行（${entry.item.approval.batchCount} 个）` : `合并执行全部 ${entry.item.approval.batchCount} 个` }}</el-button>
+                <el-button size="small" :disabled="running || !canApprove(entry.item) || !entry.item.approval.id" @click="decide(entry.item, 'approve')">仅执行当前 1 个</el-button>
+              </template>
+              <el-button v-else size="small" :type="entry.item.approval.danger ? 'danger' : 'primary'" :disabled="running || !canApprove(entry.item) || !entry.item.approval.id" @click="decide(entry.item, 'approve')">{{ entry.item.call?.name === 'files_list_sudo' ? '同意本次查看' : entry.item.approval.danger ? '确认执行高危操作' : '执行此操作' }}</el-button>
+              <el-button v-if="entry.item.approval.exactKey && !entry.item.approval.danger && !production" size="small" type="primary" plain :disabled="running || !canApprove(entry.item) || !entry.item.approval.id" @click="decide(entry.item, 'always')">{{ entry.item.approval.exactLabel || '执行，5 分钟内同目标相同 SQL 不再询问' }}</el-button>
+              <el-button size="small" :disabled="running || !entry.item.approval.id" @click="decide(entry.item, 'reject')">{{ entry.item.call?.name === 'files_list_sudo' ? '不查看' : '不执行' }}</el-button>
+              <el-button v-if="entry.item.approval.id" size="small" text :disabled="running" @click="startRejectWithReason(entry.item.approval.id)">提意见并拒绝</el-button>
+            </div>
+            <div v-if="rejectingId && rejectingId === entry.item.approval.id" class="reject-reason-box">
+              <el-input
+                v-model="rejectReason"
+                size="small"
+                placeholder="告诉 AI 如何调整方案（如：端口改 16379 / 先只操作 api），按 Enter 发送"
+                :disabled="running"
+                @keydown.enter.prevent="submitRejectWithReason(entry.item)"
+                @keydown.esc.prevent="rejectingId = ''"
+              />
+              <el-button size="small" type="warning" plain :disabled="running || !rejectReason.trim()" @click="submitRejectWithReason(entry.item)">发送意见</el-button>
             </div>
             </template>
           </div>
-          <div v-else-if="it.decision" class="muted small decision" :class="{ no: it.decision === 'reject' || it.decision === 'skipped' }">
-            {{ decisionText[it.approval?.fields?.length && it.decision !== 'skipped' ? (it.decision === 'reject' ? 'unfilled' : 'filled') : it.decision] }}
+          <div v-else-if="entry.item.decision" class="muted small decision" :class="{ no: entry.item.decision === 'reject' || entry.item.decision === 'skipped' }">
+            {{
+              entry.item.decision === 'reject' && entry.item.reason
+                ? `没有执行（已附意见：${entry.item.reason}）`
+                : decisionText[entry.item.approval?.fields?.length && entry.item.decision !== 'skipped' ? (entry.item.decision === 'reject' ? 'unfilled' : 'filled') : entry.item.decision]
+            }}
           </div>
 
-          <pre v-if="it.expanded && !it.done && it.live" class="tool-out mono">{{ it.live }}</pre>
-          <pre v-else-if="it.expanded && it.result" class="tool-out mono" @dblclick="copy(it.result)">{{ it.result }}</pre>
+          <div v-if="entry.item.expanded && !entry.item.done && entry.item.live" class="out-wrap">
+            <div class="out-bar">
+              <span class="muted small">实时输出 · {{ lineCount(entry.item.live) }} 行</span>
+              <button type="button" class="out-copy" @click="copy(entry.item.live!)">复制</button>
+            </div>
+            <pre :ref="(el) => setLiveEl(entry.item.call?.id, el)" class="tool-out mono">{{ entry.item.live }}</pre>
+          </div>
+          <div v-else-if="entry.item.expanded && entry.item.result" class="out-wrap">
+            <div class="out-bar">
+              <span class="muted small">输出结果 · {{ lineCount(entry.item.result) }} 行</span>
+              <button type="button" class="out-copy" @click="copy(entry.item.result!)">复制</button>
+            </div>
+            <pre class="tool-out mono">{{ entry.item.result }}</pre>
+          </div>
         </div>
       </template>
-      <div v-if="running && !items[items.length - 1]?.streaming" class="thinking muted"><el-icon class="is-loading"><Loading /></el-icon> {{ allowChange ? '正在处理…' : '正在查看…' }}</div>
+      <div v-if="running && !items[items.length - 1]?.streaming && !hasActiveTool" class="thinking muted ai-enter" role="status">
+        <el-icon class="is-loading"><Loading /></el-icon>
+        <span>{{ statusText || (allowChange ? '正在处理…' : '正在查看…') }}</span>
+        <span v-if="elapsedSec >= 3" class="small">· {{ elapsedSec }}s</span>
+      </div>
+      <div v-else-if="running && hasActiveTool && elapsedSec >= 3" class="thinking muted small ai-enter" role="status">
+        <span>{{ statusText || '正在执行工具…' }} · 已耗时 {{ elapsedSec }}s</span>
+      </div>
+    </div>
+    <canvas ref="fxCanvasEl" class="ai-fx-canvas" aria-hidden="true" />
     </div>
 
     <div class="ai-input">
       <div v-if="!following && items.length" class="conversation-position">
-        <component :is="glass.enabled ? GlassPane : 'div'" class="position-pill" :radius="glass.enabled ? 'pill' : undefined"><span class="muted small">正在查看较早的内容</span><el-button size="small" text type="primary" @click="scroll(true)">回到最新内容</el-button></component>
+        <component :is="glass.enabled ? GlassPane : 'div'" class="position-pill" :radius="glass.enabled ? 'pill' : undefined"><span class="muted small">{{ running ? '正在生成新内容' : '正在查看较早的内容' }}</span><el-button size="small" text type="primary" @click="scroll(true)">回到最新内容</el-button></component>
       </div>
+      <component :is="glass.enabled ? GlassPane : 'div'" v-if="queuedMsg" class="queue-bar" :radius="glass.enabled ? 10 : undefined">
+        <el-icon><Clock /></el-icon>
+        <span class="queue-text" :title="queuedMsg.text">已排队，本轮完成后自动发送：{{ queuedMsg.text || `（${queuedMsg.images.length} 张图片）` }}</span>
+        <el-button text size="small" type="primary" @click="interruptAndSendQueued">立即发送</el-button>
+        <el-button text size="small" @click="unqueueToInput">编辑</el-button>
+        <el-button text size="small" :icon="Close" aria-label="取消排队" @click="queuedMsg = null" />
+      </component>
       <!-- 输入框和模型、思考强度、发送放在一个框里 -->
       <component :is="glass.enabled ? GlassPane : 'div'" v-if="editing" class="edit-bar" :radius="glass.enabled ? 10 : undefined">
         <el-icon><EditPen /></el-icon>
@@ -1128,7 +1615,7 @@ function copy(text: string) {
       <div
         ref="composerEl"
         class="composer"
-        :class="{ disabled: running, over: dropOver }"
+        :class="{ over: dropOver }"
         @dragover.prevent="dropOver = true"
         @dragleave="dropOver = false"
         @drop.prevent="onDrop"
@@ -1148,8 +1635,8 @@ function copy(text: string) {
           class="composer-text"
           :autosize="{ minRows: 2, maxRows: 8 }"
           resize="none"
-          :placeholder="waitingItem ? '上面有等你确认的操作；也可以直接说别的（那个操作就不执行了）' : '说说要查什么、做什么…'"
-          :disabled="running || loadingConversation"
+          :placeholder="running ? 'AI 处理中，可提前输入下一句（Enter 加入排队，当前完成后自动发）…' : waitingItem ? '上面有等你确认的操作；也可以直接说别的（那个操作就不执行了）' : '说说要查什么、做什么…'"
+          :disabled="loadingConversation"
           aria-label="给 AI 助手的消息"
           @keydown="onKey"
           @paste="onPaste"
@@ -1194,21 +1681,26 @@ function copy(text: string) {
             :content="canImages ? '附图片（也可以直接粘贴截图，或把图片拖进来）' : `${curModel?.name ?? '当前模型'} 不能看图片（在「模型设置」里可以改）`"
             placement="top"
           >
-            <button type="button" class="chip" :class="{ off: running || !canImages }" :aria-disabled="running || !canImages" aria-label="附图片" @click="!running && canImages && pickImages()">
+            <button type="button" class="chip" :class="{ off: !canImages }" :aria-disabled="!canImages" aria-label="附图片" @click="canImages && pickImages()">
               <el-icon><Picture /></el-icon>
             </button>
           </el-tooltip>
           <el-tooltip v-if="models.length" :show-after="HOVER_DELAY" content="安全输入密码、账号：AI 只拿到代号，看不到内容" placement="top">
-            <button type="button" class="chip" :class="{ off: running }" :aria-disabled="running" aria-label="安全输入密码" @click="!running && (secureOpen = true)">
+            <button type="button" class="chip" aria-label="安全输入密码" @click="secureOpen = true">
               <el-icon><Lock /></el-icon>
             </button>
           </el-tooltip>
           <span class="spacer" />
           <span v-if="totalText" class="muted hint total">{{ totalText }}</span>
-          <span v-else class="muted hint">Enter 发送 · Shift+Enter 换行</span>
-          <el-tooltip v-if="running" :show-after="HOVER_DELAY" content="停止" placement="top">
-            <el-button circle type="danger" plain :icon="VideoPause" :loading="stopping" aria-label="停止 AI 回答" @click="stop" />
-          </el-tooltip>
+          <span v-else class="muted hint">Enter {{ running ? '排队' : '发送' }} · Shift+Enter 换行</span>
+          <template v-if="running">
+            <el-tooltip v-if="input.trim() || attachments.length" :show-after="HOVER_DELAY" content="加入排队（当前完成后自动发送）" placement="top">
+              <el-button circle type="primary" plain :icon="Promotion" aria-label="加入排队" @click="queueCurrentInput" />
+            </el-tooltip>
+            <el-tooltip :show-after="HOVER_DELAY" content="停止" placement="top">
+              <el-button circle type="danger" plain :icon="VideoPause" :loading="stopping" aria-label="停止 AI 回答" @click="stop" />
+            </el-tooltip>
+          </template>
           <el-button v-else circle type="primary" :icon="Promotion" aria-label="发送消息" :disabled="(!input.trim() && !attachments.length) || !!adding || !models.length || loadingConversation" @click="send()" />
         </div>
       </div>
@@ -1432,6 +1924,23 @@ html.dark[data-theme="obsidian"] .cg.composer-glass { --cg-fill: linear-gradient
 .small {
   font-size: 12px;
 }
+.ai-body-wrap {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.ai-fx-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 1;
+}
 .ai-body {
   flex: 1;
   min-width: 0;
@@ -1553,6 +2062,49 @@ html.dark[data-theme="obsidian"] .cg.composer-glass { --cg-fill: linear-gradient
   -webkit-box-decoration-break: clone;
   box-decoration-break: clone;
 }
+.msg.bot :deep(.code-block) {
+  margin: 8px 0;
+  border: 1px solid var(--ferry-stroke);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--el-fill-color-light);
+}
+.msg.bot :deep(.code-head) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--ferry-stroke);
+  background: color-mix(in srgb, var(--el-fill-color) 65%, transparent);
+  font-size: 12px;
+}
+.msg.bot :deep(.code-lang) {
+  color: var(--el-text-color-secondary);
+  font-family: 'Cascadia Mono', Consolas, monospace;
+}
+.msg.bot :deep(.code-copy) {
+  border: 0;
+  background: transparent;
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+  cursor: pointer;
+  padding: 1px 6px;
+  border-radius: 4px;
+  transition: color 0.15s, background 0.15s;
+}
+.msg.bot :deep(.code-copy:hover) {
+  color: var(--el-text-color-primary);
+  background: var(--el-fill-color);
+}
+.msg.bot :deep(.code-copy.copied) {
+  color: var(--el-color-success);
+}
+.msg.bot :deep(.code-block pre) {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
 .msg.bot :deep(pre) {
   background: var(--el-fill-color-light);
   border: 1px solid var(--ferry-stroke);
@@ -1608,25 +2160,177 @@ html.dark[data-theme="obsidian"] .cg.composer-glass { --cg-fill: linear-gradient
 .user-row .msg.user {
   max-width: none;
 }
-.edit-btn {
-  visibility: hidden;
+.user-actions {
+  display: flex;
+  align-items: center;
+  gap: 0;
   margin-top: 4px;
 }
-.user-row:hover .edit-btn {
-  visibility: visible;
+.edit-btn {
+  opacity: 0;
+  padding: 4px;
+  margin: 0;
+  transition: opacity 0.15s;
+}
+.user-row:hover .edit-btn,
+.user-row:focus-within .edit-btn {
+  opacity: 1;
+}
+.bot-foot {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  margin-top: 2px;
+}
+.usage-inline {
+  margin-left: auto;
+}
+.msg.err,
+.msg.stopped {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: 8px;
+}
+.msg.err {
+  background: var(--el-color-danger-light-9);
+  border: 1px solid var(--el-color-danger-light-7);
+}
+.msg.stopped {
+  color: var(--el-text-color-secondary);
+  background: var(--el-fill-color-light);
+  border: 1px solid var(--ferry-stroke);
+  font-size: 13px;
+}
+.err-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: pre-wrap;
+}
+.err-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.tool-group {
+  border: 1px solid var(--ferry-stroke);
+  border-radius: 8px;
+  padding: 7px 12px;
+  font-size: 13px;
+  background: var(--el-fill-color-lighter);
+}
+.tool-group-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  color: var(--el-text-color-secondary);
+  user-select: none;
+  border-radius: 4px;
+}
+.tool-group-head:hover {
+  color: var(--el-text-color-primary);
+}
+.tool-group-head:focus-visible {
+  outline: 2px solid var(--el-color-primary);
+  outline-offset: 2px;
+}
+.tool-group-ok {
+  color: var(--el-color-success);
+}
+.tool-group-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tool-group-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--ferry-stroke);
+}
+.tool.compact {
+  padding: 6px 10px;
+  background: var(--ferry-surface);
+}
+.tool-dur {
+  flex: none;
+  margin-left: auto;
+}
+.out-wrap {
+  margin: 6px 0 2px;
+  border: 1px solid var(--ferry-stroke);
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--ferry-surface);
+}
+.out-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 3px 10px;
+  border-bottom: 1px solid var(--ferry-stroke);
+  background: var(--el-fill-color-lighter);
+}
+.out-copy {
+  border: 0;
+  background: transparent;
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+  cursor: pointer;
+  padding: 1px 6px;
+  border-radius: 4px;
+}
+.out-copy:hover {
+  color: var(--el-text-color-primary);
+  background: var(--el-fill-color);
+}
+.out-wrap .tool-out {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+}
+.unlock-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+.reject-reason-box {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+.queue-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--el-text-color-regular);
+  background: var(--el-fill-color-light);
+  border: 1px solid var(--ferry-stroke);
+  border-radius: 8px;
+  padding: 4px 8px 4px 10px;
+  margin-bottom: 6px;
+}
+.queue-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .msg.user.editing {
   outline: 2px solid var(--el-color-primary-light-5);
-}
-.msg.bot.streaming::after {
-  content: '▍';
-  color: var(--el-color-primary);
-  animation: blink 1s steps(2) infinite;
-}
-@keyframes blink {
-  50% {
-    opacity: 0;
-  }
 }
 .think {
   font-size: 13px;
@@ -1766,6 +2470,24 @@ html.dark[data-theme="obsidian"] .cg.composer-glass { --cg-fill: linear-gradient
 }
 .confirm-btns .el-button {
   margin: 0;
+}
+.confirm-batch {
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--el-color-primary-light-7);
+  background: var(--el-color-primary-light-9);
+}
+.confirm-batch-title {
+  font-size: 12px;
+  font-weight: 600;
+  margin-bottom: 4px;
+  color: var(--el-text-color-primary);
+}
+.confirm-batch-targets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 6px;
 }
 .scope {
   margin-top: 4px;

@@ -21,18 +21,30 @@ interface Tool {
   name: string
   title: string
   description: string
+  group?: string
+  groupLabel?: string
+  enabled?: boolean
   change: boolean
   server: boolean
   params: Param[]
 }
 
+interface ToolGroup {
+  id: string
+  label: string
+  count: number
+}
+
 const tools = ref<Tool[]>([])
+const groups = ref<ToolGroup[]>([])
 const loading = ref(true)
 const error = ref('')
 
 onMounted(async () => {
   try {
-    tools.value = (await call<{ tools: Tool[] }>(['mcp-tools'])).tools
+    const r = await call<{ tools: Tool[]; groups?: ToolGroup[] }>(['mcp-tools'])
+    tools.value = r.tools
+    groups.value = r.groups ?? []
   } catch (e) {
     error.value = (e as Error).message
   } finally {
@@ -43,6 +55,7 @@ onMounted(async () => {
 // ---------------------------------------------------------------- 筛选
 
 const kind = ref<'' | 'read' | 'change'>('')
+const group = ref('')
 const keyword = ref('')
 
 const readCount = computed(() => tools.value.filter((t) => !t.change).length)
@@ -50,14 +63,19 @@ const changeCount = computed(() => tools.value.filter((t) => t.change).length)
 
 function matches(t: Tool, q: string) {
   if (!q) return true
-  const hay = [t.name, t.title, t.description, ...t.params.flatMap((p) => [p.name, p.description ?? ''])]
+  const hay = [t.name, t.title, t.description, t.groupLabel ?? '', ...t.params.flatMap((p) => [p.name, p.description ?? ''])]
   return hay.some((s) => s.toLowerCase().includes(q))
 }
 
 // 查看的在前，改动的在后（各自按注册的顺序）
 const shown = computed(() => {
   const q = keyword.value.trim().toLowerCase()
-  const list = tools.value.filter((t) => (kind.value === '' || (kind.value === 'change') === t.change) && matches(t, q))
+  const list = tools.value.filter(
+    (t) =>
+      (kind.value === '' || (kind.value === 'change') === t.change) &&
+      (!group.value || (t.group || 'core') === group.value) &&
+      matches(t, q),
+  )
   return [...list.filter((t) => !t.change), ...list.filter((t) => t.change)]
 })
 
@@ -86,7 +104,7 @@ const active = ref('')
 const current = computed(() => active.value || shown.value[0]?.name || '')
 
 // 换了筛选回到最上面
-watch([kind, keyword], () => {
+watch([kind, group, keyword], () => {
   active.value = ''
   if (listEl.value) listEl.value.scrollTop = 0
 })
@@ -119,6 +137,9 @@ function onScroll() {
         <el-radio-button value="read">查看 {{ readCount }}</el-radio-button>
         <el-radio-button value="change">改动 {{ changeCount }}</el-radio-button>
       </el-radio-group>
+      <el-select v-if="groups.length" v-model="group" size="small" clearable placeholder="全部模块" class="group-select">
+        <el-option v-for="g in groups" :key="g.id" :value="g.id" :label="`${g.label}（${g.count}）`" />
+      </el-select>
       <el-input v-model="keyword" size="small" clearable :prefix-icon="Search" placeholder="搜索工具名、作用、参数…" class="keyword" />
     </div>
     <p class="muted small intro">
@@ -145,7 +166,9 @@ function onScroll() {
             <span class="mono name">{{ t.name }}</span>
             <el-tag v-if="t.change" size="small" type="warning" disable-transitions>改动 · 要你确认</el-tag>
             <el-tag v-else size="small" type="success" disable-transitions>只读</el-tag>
+            <el-tag v-if="t.groupLabel" size="small" type="info" effect="plain" disable-transitions>{{ t.groupLabel }}</el-tag>
             <el-tag size="small" type="info" disable-transitions>{{ t.server ? '连服务器' : '只用本机' }}</el-tag>
+            <el-tag v-if="t.enabled === false" size="small" type="danger" effect="plain" disable-transitions>当前已隐藏</el-tag>
           </div>
           <p class="desc">{{ t.description }}</p>
           <table v-if="t.params.length" class="params">
@@ -182,6 +205,9 @@ function onScroll() {
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+}
+.bar .group-select {
+  width: 190px;
 }
 .bar .keyword {
   width: 260px;

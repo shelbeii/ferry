@@ -2,6 +2,7 @@
 import { spawnFerry } from './platform'
 import { reactive } from 'vue'
 import type { ThemeSetting } from './theme'
+import type { AiStreamEffect } from './aiStreamEffect'
 
 export interface FerryLine {
   kind: 'step' | 'info' | 'warn' | 'error' | 'event' | 'progress' | 'confirm-required' | 'result' | string
@@ -424,7 +425,7 @@ export interface LocalReport {
 
 export interface InspectApp {
   name: string
-  type: 'java' | 'binary' | 'static' | 'python' | 'node' | 'dotnet'
+  type: 'java' | 'binary' | 'static' | 'python' | 'node' | 'dotnet' | 'docker' | 'compose'
   order: number
   artifact: string
   /** 应用自己的部署根目录（原样，可能含变量） */
@@ -434,6 +435,12 @@ export interface InspectApp {
   hasSecrets?: boolean
   /** 部署时保留服务器上的（artifact.keep） */
   keep?: KeepItem[]
+  /** docker / compose 容器信息 */
+  image?: string
+  dockerBuild?: string
+  container?: string
+  composeFiles?: string[]
+  composeProject?: string
 }
 
 /** 部署时保留服务器上的一个文件或目录（不用包里的）；shared = 放在 data/ 下共用 */
@@ -505,6 +512,15 @@ export interface ReleaseMeta {
   files?: string[]
   /** 部署时保留了服务器上的（共用的带「（共用）」） */
   kept?: string[]
+  /** 容器应用的镜像元数据 */
+  docker?: {
+    image?: string
+    imageId?: string
+    digest?: string
+    anchorTag?: string
+    transfer?: string
+    services?: Record<string, { image?: string; imageId?: string; anchorTag?: string }>
+  }
 }
 
 /** 正拿着部署锁的操作：谁、在做什么 */
@@ -553,6 +569,18 @@ export interface AppStatus {
   stopped?: boolean
   /** 定时任务（配置里写了 job）：定时器开没开、下次运行、上次结果 */
   job?: JobStatus
+  /** docker / compose：容器名、镜像、子服务状态 */
+  container?: string
+  image?: string
+  composeServices?: {
+    service: string
+    container?: string
+    state: string
+    health?: string
+    exitCode?: number
+    image?: string
+    ports?: string[]
+  }[]
 }
 
 export interface JobRun {
@@ -1286,7 +1314,7 @@ export function time(t?: string): string {
 export interface Suggestion {
   name: string
   kind: string
-  type: 'java' | 'binary' | 'static' | 'python' | 'node' | 'dotnet'
+  type: 'java' | 'binary' | 'static' | 'python' | 'node' | 'dotnet' | 'docker' | 'compose'
   workdir: string
   command: string
   env?: Record<string, string>
@@ -1306,6 +1334,13 @@ export interface Suggestion {
   exec?: string[]
   serviceEnv?: Record<string, string>
   exclude?: string[]
+  /** docker / compose */
+  hasDockerfile?: boolean
+  dockerBuild?: string
+  dockerfile?: string
+  dockerImage?: string
+  dockerPorts?: string[]
+  composeFiles?: string[]
   /** AI 识别新加或改过的（要用户核对）和它的判断依据 */
   ai?: boolean
   reason?: string
@@ -1346,6 +1381,10 @@ export interface LogRun {
 export interface ConnStatus {
   target: string
   connected: boolean
+  /** 该连接上的服务器端组件 agent 已校验就绪（此时读取列表才是真正的秒级复用） */
+  agentReady?: boolean
+  /** 该连接正在后台检查、上传或安装服务器端组件 agent */
+  agentBusy?: boolean
   label?: string
   since?: string
   lastUsed?: string
@@ -1409,7 +1448,20 @@ export interface AppSettings {
   logs: { buildLogDays: number }
   deploy: { skipBuild: boolean; full: boolean; keepPerms: boolean; allowPublicPerms?: boolean }
   runtime: { source: string; cacheDir: string; nginxSource: string; githubMirror: string; mysqlSource: string }
-  ui: { theme: ThemeSetting; taskKeep: number; taskKeepDays: number; taskMaxMB: number; confirmClose: boolean; notify: boolean; glass: boolean; glassTransparency: number; particles: boolean; checkUpdate: boolean }
+  ui: {
+    theme: ThemeSetting
+    taskKeep: number
+    taskKeepDays: number
+    taskMaxMB: number
+    confirmClose: boolean
+    notify: boolean
+    glass: boolean
+    glassTransparency: number
+    particles: boolean
+    checkUpdate: boolean
+    aiStreamEffect?: AiStreamEffect
+    onboardingDone?: boolean
+  }
   ai: { models: AiModel[]; default: string; keepDays: number; maxMB: number }
   /** targets：只允许这些目标（「项目/目标」）；空 = 全部非生产目标 */
   mcp: {
@@ -1423,6 +1475,8 @@ export interface AppSettings {
     logMaxMB: number
     downloadKeepDays?: number
     downloadMaxMB?: number
+    hideChangesWhenReadOnly?: boolean
+    disabledToolGroups?: string[] | null
   }
   notify: { channels: NotifyChannel[] }
   desktop: { projects: { path: string; name: string }[] | null; current: string }
@@ -1456,6 +1510,8 @@ export interface DataDirInfo {
 export interface SettingsResponse {
   /** 后台支持设置与凭据批量提交的协议版本。 */
   secretsTransaction?: number
+  /** 首次安装尚无 settings.json 且未完成引导时为 true。 */
+  firstRun?: boolean
   settings: AppSettings
   dataDir: DataDirInfo
   file: string
@@ -1511,7 +1567,7 @@ export function padWidth(s: string, n: number): string {
 
 /** ferry logs --grep 的结果 */
 export interface LogSearch {
-  matches: { file: string; line: number; text: string; before?: string[]; after?: string[] }[]
+  matches: { file: string; line: number; offset?: number; text: string; before?: string[]; after?: string[] }[]
   files: number
   truncated: boolean
   /** 有文件太大、只搜了每个文件最近这么多字节；没有就是搜的完整文件 */

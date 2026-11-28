@@ -197,6 +197,21 @@ export function rubber(offset: number, limit: number): number {
   return limit * Math.tanh(offset / (limit * 2.5))
 }
 
+/** 计算液态按钮按压与拖动时的目标缩放：宽高均按像素上限约束，防止宽条按钮横向过度拉伸。 */
+export function buttonPressScale(width: number, height: number, compact: boolean, press: number, dx: number, dy: number) {
+  const w = Math.max(1, width), h = Math.max(1, height)
+  const maxGrow = Math.min(compact ? .08 : .16, 6 / h, (compact ? 8 : 14) / w)
+  const grow = 1 + press * maxGrow
+  const maxPullX = Math.min(.07, (compact ? 4 : 8) / w)
+  const maxPullY = Math.min(.07, 4 / h)
+  const pullX = Math.abs(dx) / 8 * maxPullX
+  const pullY = Math.abs(dy) / 8 * maxPullY
+  return {
+    scaleX: grow * (1 + pullX - pullY * .5),
+    scaleY: grow * (1 + pullY - pullX * .5),
+  }
+}
+
 /** 只使用按钮原位和可见区边缘之间的空隙，让回弹结束时能平滑回到原位。 */
 export function fitButtonAxis(center: number, size: number, start: number, end: number, offset: number, scale: number) {
   const half = size / 2

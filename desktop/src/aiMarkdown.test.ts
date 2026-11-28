@@ -1,0 +1,32 @@
+import { describe, expect, it } from 'vitest'
+import { classifyAiError, renderMarkdown } from './aiMarkdown'
+
+describe('AI Markdown 渲染与代码块复制头', () => {
+  it('围栏代码块输出语言标签和复制按钮，并转义代码与裸 HTML', () => {
+    const html = renderMarkdown('```bash\necho "<script>alert(1)</script>"\n```')
+    expect(html).toContain('class="code-block"')
+    expect(html).toContain('<span class="code-lang">bash</span>')
+    expect(html).toContain('data-copy-code="1"')
+    expect(html).not.toContain('<script>alert(1)</script>')
+    expect(html).toContain('&lt;script&gt;alert(1)&lt;/script&gt;')
+  })
+
+  it('未标注语言的代码块回退为 text，禁止 javascript: 链接，仅放行 http(s) 链接，表格套横向滚动容器', () => {
+    const html = renderMarkdown('```\nplain\n```\n\n[xss](javascript:alert(1)) [ok](https://example.com)\n\n| A | B |\n| - | - |\n| 1 | 2 |')
+    expect(html).toContain('<span class="code-lang">text</span>')
+    expect(html).not.toContain('href="javascript:')
+    expect(html).toContain('<a href="https://example.com">ok</a>')
+    expect(html).toContain('<div class="table-wrap"><table>')
+  })
+})
+
+describe('AI 错误分类', () => {
+  it('区分主动停止、鉴权配置错误、临时限流/超时和普通错误', () => {
+    expect(classifyAiError('已停止')).toBe('cancelled')
+    expect(classifyAiError('模型接口返回 401：invalid api key')).toBe('auth')
+    expect(classifyAiError('还没有设置 AI 模型的 API Key')).toBe('auth')
+    expect(classifyAiError('模型接口返回 429：rate limit exceeded')).toBe('transient')
+    expect(classifyAiError('读取模型的回复中断了：EOF')).toBe('transient')
+    expect(classifyAiError('目标服务器不存在')).toBe('generic')
+  })
+})

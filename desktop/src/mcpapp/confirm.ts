@@ -5,6 +5,17 @@ import {
   type McpUiHostContext,
 } from '@modelcontextprotocol/ext-apps'
 
+export interface ConfirmDBTarget {
+  db: string
+  dbName?: string
+  dbKind?: string
+  database?: string
+  target?: string
+  host?: string
+  dbEstimate?: string
+  dbEstimateMax?: number
+}
+
 export interface ConfirmCardData {
   kind: 'ferry-confirm-card'
   approvalId: string
@@ -22,6 +33,8 @@ export interface ConfirmCardData {
   database?: string
   dbEstimate?: string
   dbEstimateMax?: number
+  dbTargets?: ConfirmDBTarget[]
+  onFailure?: string
   config?: string
   danger?: string
   detail?: string[]
@@ -30,6 +43,13 @@ export interface ConfirmCardData {
   client?: string
   desktopOnline: boolean
   expiresAt: string
+}
+
+export function formatDbTargetLine(t: ConfirmDBTarget): string {
+  const name = t.dbName || t.db
+  const dbPart = t.dbKind === 'redis' ? `db${t.database || '0'}` : t.database || '默认库'
+  const where = t.target ? `${t.target}${t.host ? ' · ' + t.host : ''}` : '本机直连'
+  return `${name} / ${dbPart}（${where}）`
 }
 
 export interface OpSnapshot {
@@ -395,8 +415,13 @@ function mount() {
       )
     }
     if (card.project) addRow('项目', card.project)
-    if (card.targetSummary) addRow('目标', card.targetSummary, 'mono')
-    if (card.dbEstimate) {
+    if (card.dbTargets && card.dbTargets.length > 1) {
+      addRow('批量目标', `共 ${card.dbTargets.length} 个数据库`)
+      addRow('遇错策略', card.onFailure === 'continue' ? '出错后继续执行其余库并汇总' : '任一库出错立即停止')
+    } else if (card.targetSummary) {
+      addRow('目标', card.targetSummary, 'mono')
+    }
+    if (card.dbEstimate && !(card.dbTargets && card.dbTargets.length > 1)) {
       const big = (card.dbEstimateMax ?? 0) >= 1000
       addRow('影响行数', `${card.dbEstimate}（EXPLAIN 估算）`, big ? 'danger' : 'warn')
     }
@@ -406,6 +431,28 @@ function mount() {
       el('div', { class: 'head' }, headChildren),
       el('div', { class: 'meta' }, rows),
     ]
+
+    if (card.dbTargets && card.dbTargets.length > 1) {
+      const list = el('div', { class: 'db-targets-list' })
+      for (const t of card.dbTargets) {
+        const rowChildren: (Node | string)[] = [
+          el('span', { class: 'mono' }, [formatDbTargetLine(t)]),
+        ]
+        if (t.dbEstimate) {
+          const big = (t.dbEstimateMax ?? 0) >= 1000
+          rowChildren.push(
+            el('span', { class: `db-target-est ${big ? 'danger' : 'warn'}` }, [t.dbEstimate]),
+          )
+        }
+        list.append(el('div', { class: 'db-target-row' }, rowChildren))
+      }
+      bodyNodes.push(
+        el('div', { class: 'code-wrap' }, [
+          el('div', { class: 'code-title' }, [`将依次执行以下 ${card.dbTargets.length} 个数据库：`]),
+          list,
+        ]),
+      )
+    }
 
     if (card.detail && card.detail.length > 0) {
       const hasMultiline = card.detail.some((d) => d.includes('\n'))

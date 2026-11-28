@@ -11,6 +11,7 @@ import { mergeRetries, queuedRequest } from './requestQueue'
 import type { SettingsSecretChange } from './settingsSecrets'
 import { syncAppIcon, syncFavicon, waitForAppIcon } from './appIcon'
 import { currentResolvedTheme, isDarkTheme, isThemeSetting, resolveTheme, type ResolvedTheme } from './theme'
+import { normalizeAiStreamEffect } from './aiStreamEffect'
 import type { CustomInstallDraft } from './customInstall'
 
 // ---------------------------------------------------------------- 设置
@@ -29,6 +30,7 @@ export function loadSettings(): Promise<AppSettings> {
 
 function acceptSettings(r: SettingsResponse) {
   r.settings.ui.glassTransparency ??= GLASS_TRANSPARENCY_DEFAULT // 旧版 ferry 没有这一项
+  r.settings.ui.aiStreamEffect = normalizeAiStreamEffect(r.settings.ui.aiStreamEffect)
   settingsInfo.value = r
   appSettings.value = r.settings
   // 启动缓存只记录已保存的设置，设置窗口中的预览不写入。
@@ -879,6 +881,8 @@ export const busyRequest = queuedRequest<{ config: string; target: string; items
 
 /** 打开设置并切到某一页（如 AI 助手里点「模型设置」） */
 export const settingsRequest = ref('')
+/** 手动重新打开初次启动引导（从「设置 → 界面」触发） */
+export const onboardingRequest = ref(false)
 
 /** 需要用户输入密码 / 私钥密码；retry 在填好后重新执行原来的操作 */
 /** 导入的配置在这台电脑上缺东西（别的电脑上的私钥、源码目录）：进入项目后打开「本机设置」 */

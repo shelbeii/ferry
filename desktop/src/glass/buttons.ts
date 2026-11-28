@@ -1,10 +1,10 @@
 import { watch } from 'vue'
-import { createSprings, fitButtonAxis, rubber } from './optics'
+import { buttonPressScale, createSprings, fitButtonAxis, rubber } from './optics'
 import { glass, lensImage, reducedMotion } from './runtime'
 import './buttons.css'
 
 // 事件委托也覆盖挂在 body 上的 ElMessageBox、el-popconfirm 和按需渲染的按钮。
-const buttons = 'button:not(.cg-switch, .cg-tab, .el-collapse-item__header, .theme-card), .el-button, [role="button"], .install-template-card'
+const buttons = 'button:not(.cg-switch, .cg-tab, .el-collapse-item__header, .theme-card, .effect-card), .el-button, [role="button"], .install-template-card'
 const compact = '.is-link, .is-text, [role="button"], .rail-btn, .cg-menu-item'
 const svgNS = 'http://www.w3.org/2000/svg'
 const filterId = 'ferry-pressed-button-lens'
@@ -128,10 +128,9 @@ function draw([press, dx, dy]: number[]) {
     reset()
     return
   }
-  const grow = 1 + press * Math.min(motion.compact ? .08 : .16, 6 / Math.max(1, button.offsetHeight))
-  const pullX = Math.abs(dx) / 8 * .07, pullY = Math.abs(dy) / 8 * .07
-  const horizontal = fitButtonAxis(x, width, area.left, area.right, dx * unitX, grow * (1 + pullX - pullY * .5))
-  const vertical = fitButtonAxis(y, height, area.top, area.bottom, dy * unitY, grow * (1 + pullY - pullX * .5))
+  const { scaleX, scaleY } = buttonPressScale(button.offsetWidth, button.offsetHeight, motion.compact, press, dx, dy)
+  const horizontal = fitButtonAxis(x, width, area.left, area.right, dx * unitX, scaleX)
+  const vertical = fitButtonAxis(y, height, area.top, area.bottom, dy * unitY, scaleY)
   motion.x = horizontal.offset / unitX
   motion.y = vertical.offset / unitY
   motion.scaleX = horizontal.scale

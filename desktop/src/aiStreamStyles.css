@@ -1,0 +1,253 @@
+/* AI 助手 4 套流式回答/思考动效样式（激光蚀刻 / 神经电弧 / 墨韵磁浮 / 量子解码），
+   由 AIDrawer 与设置/首次引导里的实时预览条共用，保证所见即所得。 */
+
+@keyframes ai-shimmer-text {
+  0% { background-position: 180% 0; }
+  100% { background-position: -80% 0; }
+}
+.ai-shimmer-label {
+  background: linear-gradient(
+    90deg,
+    var(--el-text-color-secondary) 0%,
+    var(--el-text-color-secondary) 34%,
+    var(--el-text-color-primary) 50%,
+    var(--el-text-color-secondary) 66%,
+    var(--el-text-color-secondary) 100%
+  );
+  background-size: 240% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: ai-shimmer-text 1.6s linear infinite;
+}
+
+@keyframes ai-item-enter {
+  from { opacity: 0; translate: 0 6px; }
+  to { opacity: 1; translate: 0 0; }
+}
+@keyframes ai-row-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+.ai-enter {
+  animation: ai-item-enter 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.ai-stream-scope .ai-reveal-row {
+  animation: ai-row-fade 240ms ease-out both;
+}
+
+/* ----------------------------------------------------------------
+   1. 激光蚀刻 (laser · 默认) — 炽热焦点冷却 + Canvas 飞溅火星
+   ---------------------------------------------------------------- */
+@keyframes ai-laser-ch {
+  0% {
+    color: #fff6d6;
+    text-shadow: 0 0 6px #ff9d2e, 0 0 14px #ff4d00;
+    transform: scale(1.15);
+  }
+  38% {
+    color: #f97316;
+    text-shadow: 0 0 8px rgba(249, 115, 22, 0.7);
+    transform: scale(1.02);
+  }
+  100% {
+    color: inherit;
+    text-shadow: none;
+    transform: scale(1);
+  }
+}
+@keyframes ai-laser-block {
+  0% { clip-path: inset(0 100% 0 0); }
+  100% { clip-path: inset(0 0 0 0); }
+}
+@keyframes ai-laser-dot {
+  0%, 100% { transform: scale(0.9); box-shadow: 0 0 6px 1px #ff9d2e, 0 0 14px 2px rgba(255, 77, 0, 0.72); }
+  50% { transform: scale(1.22); box-shadow: 0 0 10px 2px #fff2b2, 0 0 18px 4px rgba(255, 115, 0, 0.88); }
+}
+.ai-stream-laser .ai-ch {
+  display: inline-block;
+  animation: ai-laser-ch 360ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.ai-stream-laser .ai-reveal-block {
+  animation: ai-laser-block 260ms ease-out both;
+}
+.ai-stream-laser .ai-stream-active::after {
+  content: '';
+  display: inline-block;
+  vertical-align: middle;
+  width: 6px;
+  height: 6px;
+  margin-left: 4px;
+  border-radius: 999px;
+  background: #fff7d6;
+  animation: ai-laser-dot 0.45s ease-in-out infinite;
+}
+
+/* ----------------------------------------------------------------
+   2. 神经电弧 (arc) — Canvas 实时跃迁微电弧 + 瞬态充能光晕
+   ---------------------------------------------------------------- */
+@keyframes ai-arc-ch {
+  0% {
+    color: var(--el-color-primary);
+    text-shadow: 0 0 10px var(--el-color-primary), 0 0 4px #38bdf8;
+    transform: scale(1.12);
+  }
+  45% {
+    color: color-mix(in srgb, var(--el-color-primary) 72%, var(--el-text-color-primary));
+    text-shadow: 0 0 5px color-mix(in srgb, var(--el-color-primary) 48%, transparent);
+    transform: scale(1.01);
+  }
+  100% {
+    color: inherit;
+    text-shadow: none;
+    transform: scale(1);
+  }
+}
+@keyframes ai-arc-block {
+  0% { opacity: 0.2; translate: 0 4px; }
+  100% { opacity: 1; translate: 0 0; }
+}
+@keyframes ai-arc-node {
+  0%, 100% { transform: scale(0.9); box-shadow: 0 0 6px var(--el-color-primary), 0 0 12px #38bdf8; }
+  50% { transform: scale(1.25); box-shadow: 0 0 10px #fff, 0 0 16px var(--el-color-primary); }
+}
+.ai-stream-arc .ai-ch {
+  display: inline-block;
+  animation: ai-arc-ch 320ms ease-out both;
+}
+.ai-stream-arc .ai-reveal-block {
+  animation: ai-arc-block 300ms ease-out both;
+}
+.ai-stream-arc .ai-stream-active::after {
+  content: '';
+  display: inline-block;
+  vertical-align: middle;
+  width: 6px;
+  height: 6px;
+  margin-left: 4px;
+  border-radius: 999px;
+  background: #38bdf8;
+  animation: ai-arc-node 0.5s ease-in-out infinite;
+}
+
+/* ----------------------------------------------------------------
+   3. 墨韵磁浮 (ink-float) — 柔焦墨雾尾迹 + 轻盈磁浮微弹落位
+   ---------------------------------------------------------------- */
+@keyframes ai-ink-float-ch {
+  0% {
+    opacity: 0;
+    filter: blur(5.5px);
+    transform: translateY(6px) scale(0.93);
+    color: color-mix(in srgb, var(--el-text-color-secondary) 66%, transparent);
+  }
+  40% {
+    opacity: 0.45;
+    filter: blur(2.2px);
+    transform: translateY(1.2px) scale(0.99);
+    color: color-mix(in srgb, var(--el-text-color-primary) 74%, var(--el-text-color-secondary));
+  }
+  74% {
+    opacity: 0.92;
+    filter: blur(0.3px);
+    transform: translateY(-0.8px) scale(1.012);
+    color: inherit;
+  }
+  100% {
+    opacity: 1;
+    filter: blur(0);
+    transform: translateY(0) scale(1);
+    color: inherit;
+  }
+}
+@keyframes ai-ink-float-block {
+  0% { opacity: 0; filter: blur(3.5px); transform: translateY(8px) scale(0.988); }
+  70% { opacity: 1; filter: blur(0); transform: translateY(-1px) scale(1.002); }
+  100% { opacity: 1; filter: blur(0); transform: translateY(0) scale(1); }
+}
+@keyframes ai-ink-float-orb {
+  0% {
+    opacity: 0.45;
+    transform: scale(0.88);
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--el-color-primary) 55%, transparent);
+  }
+  55% {
+    opacity: 0.98;
+    transform: scale(1.08);
+    box-shadow: 0 0 8px 2px color-mix(in srgb, var(--el-color-primary) 28%, transparent);
+  }
+  100% {
+    opacity: 0.45;
+    transform: scale(0.88);
+    box-shadow: 0 0 0 7px transparent;
+  }
+}
+.ai-stream-ink-float .ai-ch {
+  display: inline-block;
+  animation: ai-ink-float-ch 400ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.ai-stream-ink-float .ai-reveal-block {
+  animation: ai-ink-float-block 340ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.ai-stream-ink-float .ai-stream-active::after {
+  content: '';
+  display: inline-block;
+  vertical-align: middle;
+  width: 6.5px;
+  height: 6.5px;
+  margin-left: 4px;
+  border-radius: 999px;
+  background: var(--el-color-primary);
+  animation: ai-ink-float-orb 1.25s ease-out infinite;
+}
+
+/* ----------------------------------------------------------------
+   4. 量子解码 (decode) — 乱码高速破译定格 + 终端发光块光标
+   ---------------------------------------------------------------- */
+@keyframes ai-decode-lock {
+  0% { color: var(--el-color-primary); }
+  100% { color: inherit; }
+}
+@keyframes ai-decode-block {
+  0% { clip-path: inset(0 100% 0 0); }
+  100% { clip-path: inset(0 0 0 0); }
+}
+@keyframes ai-decode-caret {
+  0%, 49% { opacity: 0.95; }
+  50%, 100% { opacity: 0.18; }
+}
+.ai-stream-decode .ai-ch-scrambling {
+  color: var(--el-color-primary);
+  font-weight: 500;
+}
+.ai-stream-decode .ai-ch-locked {
+  animation: ai-decode-lock 220ms ease-out both;
+}
+.ai-stream-decode .ai-reveal-block {
+  animation: ai-decode-block 240ms cubic-bezier(0.2, 0.9, 0.3, 1) both;
+}
+.ai-stream-decode .ai-stream-active::after {
+  content: '';
+  display: inline-block;
+  vertical-align: middle;
+  width: 7px;
+  height: 13px;
+  margin-left: 4px;
+  border-radius: 1.5px;
+  background: var(--el-color-primary);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--el-color-primary) 65%, transparent);
+  animation: ai-decode-caret 0.75s steps(1) infinite;
+}
+
+/* ----------------------------------------------------------------
+   5. 关闭动画 (none) — 简洁光标，无额外文字动效
+   ---------------------------------------------------------------- */
+.ai-stream-none .ai-stream-active::after {
+  content: '';
+  display: inline-block;
+  vertical-align: middle;
+  width: 2px;
+  height: 13px;
+  margin-left: 4px;
+  background: var(--el-color-primary);
+  opacity: 0.7;
+}

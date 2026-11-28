@@ -129,6 +129,25 @@ export function usageText(u: Usage, m?: AiModel): string {
   return parts.join(' · ')
 }
 
+/** 整个对话的汇总用量与按币种分组的估算费用（避免把 $ 和 ¥ 直接相加） */
+export function formatTotalUsage(convUsage: Record<string, Usage>, models: AiModel[]): string {
+  let all = zeroUsage()
+  const byCurrency = new Map<string, number>()
+  for (const [name, u] of Object.entries(convUsage)) {
+    all = addUsage(all, u)
+    const m = findModelByName(models, name)
+    const c = cost(m, u)
+    if (c !== undefined) {
+      const cur = m!.currency || '¥'
+      byCurrency.set(cur, (byCurrency.get(cur) ?? 0) + c)
+    }
+  }
+  const n = all.input + (all.cacheRead ?? 0) + (all.cacheWrite ?? 0) + all.output
+  if (!n) return ''
+  const costs = [...byCurrency.entries()].map(([cur, v]) => money(v, cur))
+  return `本对话 ${tokens(n)} tokens` + (costs.length ? ` · 约 ${costs.join(' + ')}` : '')
+}
+
 /** 接口地址是 http（不加密）而且不是本机、内网：API Key 会明文传出去 */
 export function plainHttpOutside(url: string): boolean {
   let u: URL

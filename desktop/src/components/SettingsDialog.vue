@@ -9,9 +9,11 @@ import AiModels from './AiModels.vue'
 import NotifyChannels from './NotifyChannels.vue'
 import DnsKeys from './DnsKeys.vue'
 import CliMcp from './CliMcp.vue'
-import { appSettings, applyTheme, dropTasks, loadSettings, saveSettings, settingsInfo, settingsRequest, startTask, tasks } from '../state'
+import { appSettings, applyTheme, dropTasks, loadSettings, onboardingRequest, saveSettings, settingsInfo, settingsRequest, startTask, tasks } from '../state'
 import { appIconPath } from '../appIcon'
 import { THEMES } from '../theme'
+import { normalizeAiStreamEffect } from '../aiStreamEffect'
+import AiStreamEffectPicker from './AiStreamEffectPicker.vue'
 import { appInfo, browserDataUsage, clearBrowserData, clearUiCache, isTauri, uiCacheUsage, openUrl, pickDir, pickFile, reveal } from '../platform'
 import { clearHistory } from '../browser/address'
 import { glass, GLASS_TRANSPARENCY_DEFAULT } from '../glass/runtime'
@@ -34,7 +36,7 @@ const sections = [
   { name: 'storage', label: '存储', group: '常规', description: '管理数据位置、磁盘占用和记录保留策略。', keywords: '目录 日志 清理 任务 浏览器 缓存 Cookie 界面缓存 临时文件' },
   { name: 'connect', label: '连接', group: '常规', description: '设置连接、上传和自动刷新行为。', keywords: 'SSH 超时 密钥 端口' },
   { name: 'secrets', label: '凭据', group: '常规', description: '查看和管理保存在本机系统凭据库中的密码与密钥。', keywords: '密码 key token' },
-  { name: 'ui', label: '界面', group: '常规', description: '调整主题、任务展示与通知体验。', keywords: '主题 深色 浅色 暖纸 护眼 琥珀 雾岚 森绿 极夜 通知 液态玻璃 玻璃 动画 检查更新' },
+  { name: 'ui', label: '界面', group: '常规', description: '调整主题、AI 回答动效、任务展示与通知体验。', keywords: '主题 深色 浅色 暖纸 护眼 琥珀 雾岚 森绿 极夜 通知 液态玻璃 玻璃 动画 检查更新 流式 激光 蚀刻 电弧 墨韵 磁浮 解码 引导' },
   { name: 'build', label: '构建', group: '部署与运行', description: '为构建程序配置环境变量与工具路径。', keywords: 'JAVA_HOME PATH Maven' },
   { name: 'deploy', label: '部署', group: '部署与运行', description: '配置团队身份、部署默认行为与证书密钥。', keywords: '团队 DNS HTTPS' },
   { name: 'notify', label: '通知', group: '部署与运行', description: '将部署和回滚结果发送到团队使用的通知渠道。', keywords: '企业微信 钉钉 飞书 机器人' },
@@ -593,9 +595,12 @@ function resetForm() {
   s.mcp.logMaxMB ||= 20
   s.mcp.downloadKeepDays ||= 30
   s.mcp.downloadMaxMB ||= 1024
+  s.mcp.hideChangesWhenReadOnly ??= false
+  s.mcp.disabledToolGroups ??= []
   s.notify ??= { channels: [] }
   s.notify.channels ??= []
   s.team ??= { name: '' }
+  s.ui.aiStreamEffect = normalizeAiStreamEffect(s.ui.aiStreamEffect)
   form.value = s
   envRows.value = Object.entries(s.build.env ?? {}).map(([key, value]) => ({ key, value }))
   pathRows.value = [...(s.build.path ?? [])]
@@ -645,6 +650,11 @@ function restoreTheme() {
   glass.enabled = appSettings.value.ui.glass !== false
   glass.transparency = appSettings.value.ui.glassTransparency ?? GLASS_TRANSPARENCY_DEFAULT
   setParticles(appSettings.value.ui.particles !== false)
+}
+
+function reopenOnboarding() {
+  visible.value = false
+  onboardingRequest.value = true
 }
 
 async function save() {
@@ -1335,6 +1345,12 @@ async function pickKeyDir() {
               <div class="muted small">打开时细小的粒子收拢成窗口，关闭时窗口化成粒子散开。关掉后是普通的淡入淡出；系统设置了「减少动态效果」时也不显示</div>
             </div>
           </el-form-item>
+          <el-form-item label="AI 回答动效">
+            <div class="ai-stream-setting">
+              <AiStreamEffectPicker v-model="form.ui.aiStreamEffect!" />
+              <div class="muted small">作用于 AI 助手的思考过程与回答正文，自动适配慢速推理、极速 Flash 与中转攒包等不同模型输出速度；历史对话打开时直接静态显示，系统开启「减少动态效果」时自动关闭</div>
+            </div>
+          </el-form-item>
           <el-form-item label="关闭窗口">
             <GlassToggle v-model="form.ui.confirmClose">有任务进行中或终端连着时先确认</GlassToggle>
           </el-form-item>
@@ -1351,8 +1367,9 @@ async function pickKeyDir() {
             </div>
           </el-form-item>
         </el-form>
-        <p class="muted small">
-          任务面板里的任务记录保留多少，在<el-button link type="primary" class="inline-link" @click="tab = 'storage'">「存储」</el-button>里设置。
+        <p class="muted small ui-foot-links">
+          <span>任务面板里的任务记录保留多少，在<el-button link type="primary" class="inline-link" @click="tab = 'storage'">「存储」</el-button>里设置。</span>
+          <el-button link type="primary" class="inline-link" @click="reopenOnboarding">重新打开初次引导</el-button>
         </p>
       </el-tab-pane>
       <!-- 关于 -->
@@ -1698,5 +1715,18 @@ h4.sub {
   border-radius: 3px;
   border: 1px solid rgb(128 128 128 / .25);
   display: block;
+}
+.ai-stream-setting {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+}
+.ui-foot-links {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 </style>

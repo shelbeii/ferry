@@ -8,7 +8,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import { isTauri } from './platform'
 import { call, FerryError, type Connection, type Inspect } from './ferry'
 import { appSecretsRequest, connectionsPath as connPath, CONN_PREFIX, pageTerminals, loadTaskHistory } from './state'
-import { projects, currentPath, loadProjects, addProject, removeProject, relocateProject, selectProject, connGen, hangupConnection, tasks, drawerOpen, browserOpen, browserRequest, localRequest, trustRequest, trustedTick, secretRequest, busyRequest, settingsRequest, appSettings, terminals, terminalShown, terminalHeight, connections, loadConnections, projectSummary, projectTraits, uiPref, setUiPref } from './state'
+import { projects, currentPath, loadProjects, addProject, removeProject, relocateProject, selectProject, connGen, hangupConnection, tasks, drawerOpen, browserOpen, browserRequest, localRequest, trustRequest, trustedTick, secretRequest, busyRequest, settingsRequest, onboardingRequest, appSettings, settingsInfo, terminals, terminalShown, terminalHeight, connections, loadConnections, projectSummary, projectTraits, uiPref, setUiPref } from './state'
 import ProjectScene from './components/ProjectScene.vue'
 import FerryLogo from './components/FerryLogo.vue'
 import ProjectView from './components/ProjectView.vue'
@@ -24,6 +24,7 @@ import { openUpdateDialog, startAutoCheck, updater } from './update'
 
 // 用到时才加载（编辑器、终端、AI 助手和各个对话框不放进启动时加载的代码里）
 const SettingsDialog = defineAsyncComponent(() => import('./components/SettingsDialog.vue'))
+const WelcomeSetupDialog = defineAsyncComponent(() => import('./components/WelcomeSetupDialog.vue'))
 const NewProjectDialog = defineAsyncComponent(() => import('./components/NewProjectDialog.vue'))
 const ConnectionDialog = defineAsyncComponent(() => import('./components/ConnectionDialog.vue'))
 const BusyDialog = defineAsyncComponent(() => import('./components/BusyDialog.vue'))
@@ -48,6 +49,12 @@ watch(dbRequest, (v) => v && (dbOpen.value = true))
 const settingsOpen = ref(false)
 watch(settingsRequest, (t) => {
   if (t) settingsOpen.value = true
+})
+const onboardingOpen = ref<'first' | 'revisit' | false>(false)
+watch(onboardingRequest, (v) => {
+  if (!v) return
+  onboardingRequest.value = false
+  onboardingOpen.value = 'revisit'
 })
 const newOpen = ref(false)
 /** 新建连接（null）/ 修改某个连接；undefined = 不显示 */
@@ -89,6 +96,9 @@ async function initialize() {
 }
 onMounted(async () => {
   await initialize()
+  if (!startupError.value && settingsInfo.value?.firstRun === true && !appSettings.value?.ui.onboardingDone && !projects.value.length && !connections.value.length) {
+    onboardingOpen.value = 'first'
+  }
   startAutoCheck() // GitHub 上有新版本时提示（设置 → 关于 →「自动检查更新」）
   if (isTauri) {
     // 有任务进行中时关闭窗口先确认（设置 → 界面）
@@ -450,6 +460,7 @@ async function moveConfig(path: string) {
     <TerminalHost />
     <McpApprovals />
     <SettingsDialog v-if="settingsOpen" @close="settingsOpen = false" />
+    <WelcomeSetupDialog v-if="onboardingOpen" :revisit="onboardingOpen === 'revisit'" @close="onboardingOpen = false" />
     <UpdateDialog v-if="updater.dialog" />
     <NewProjectDialog v-if="newOpen" @close="newOpen = false" />
     <TrustDialog

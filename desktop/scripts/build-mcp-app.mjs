@@ -110,6 +110,27 @@ body {
 .meta-val.reason { font-weight: 600; color: var(--color-text-primary, inherit); }
 .meta-val.warn { font-weight: 600; color: var(--color-text-warning, #b45309); }
 .meta-val.danger { font-weight: 600; color: var(--color-text-danger, #dc2626); }
+.db-targets-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 150px;
+  overflow: auto;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--color-border-secondary, rgba(128,128,128,0.24));
+  background: var(--color-background-primary, rgba(0,0,0,0.03));
+}
+.db-target-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+.db-target-est { font-size: 11.5px; font-weight: 600; flex-shrink: 0; }
+.db-target-est.warn { color: var(--color-text-warning, #b45309); }
+.db-target-est.danger { color: var(--color-text-danger, #dc2626); }
 .detail-list {
   margin: 0;
   padding-left: 18px;

@@ -20,6 +20,8 @@ const props = defineProps<{
     clientConfirmScope?: string
     clientConfirmFallback?: string
     forceDesktopOnDanger?: boolean
+    hideChangesWhenReadOnly?: boolean
+    disabledToolGroups?: string[] | null
   }
 }>()
 const emit = defineEmits<{ goto: [tab: string] }>()
@@ -55,6 +57,84 @@ const forceDesktopOnDanger = computed({
     props.mcp.forceDesktopOnDanger = v
   },
 })
+
+// ---------------------------------------------------------------- MCP 工具范围与上下文优化
+
+interface ToolGroupMeta {
+  id: string
+  label: string
+  description: string
+  alwaysOn?: boolean
+  count: number
+}
+
+interface ToolBrief {
+  name: string
+  group?: string
+  change: boolean
+}
+
+const DEFAULT_TOOL_GROUPS: ToolGroupMeta[] = [
+  { id: 'core', label: '核心应用与诊断', description: '项目列表、应用状态/日志/部署/启停/回滚、定时任务、预检、监控告警与审计（常开）', alwaysOn: true, count: 25 },
+  { id: 'database', label: '数据库与 Redis', description: '已授权数据库连接查看、库表结构、SQL / MongoDB / Redis 查询与变更', count: 6 },
+  { id: 'files', label: '文件与服务器命令', description: '服务器目录浏览、文件预览/下载/上传、写文件与改动类 shell 命令', count: 8 },
+  { id: 'software', label: '软件管理、模板与备份', description: '服务器软件状态/日志/启停/安装/升级/恢复、模板库与数据备份', count: 13 },
+  { id: 'network', label: '端口、防火墙与 SSH 会话', description: '端口监听与连通测试、防火墙管理、SSH 会话查看与断开', count: 6 },
+  { id: 'config', label: '项目配置与新建项目', description: 'ferry.yaml 与本机设置的查阅、校验、修改，以及自动识别与新建项目', count: 6 },
+]
+
+const toolGroups = ref<ToolGroupMeta[]>(DEFAULT_TOOL_GROUPS)
+const allToolBriefs = ref<ToolBrief[]>([])
+
+const hideChangesWhenReadOnly = computed({
+  get: () => !!props.mcp.hideChangesWhenReadOnly,
+  set: (v: boolean) => {
+    props.mcp.hideChangesWhenReadOnly = v
+  },
+})
+
+function isGroupEnabled(id: string): boolean {
+  return !(props.mcp.disabledToolGroups ?? []).includes(id)
+}
+
+function toggleGroup(id: string, on: boolean) {
+  const list = new Set(props.mcp.disabledToolGroups ?? [])
+  if (on) list.delete(id)
+  else list.add(id)
+  props.mcp.disabledToolGroups = [...list].sort()
+}
+
+const optionalGroups = computed(() => toolGroups.value.filter((g) => !g.alwaysOn))
+const coreGroup = computed(() => toolGroups.value.find((g) => g.alwaysOn))
+
+const visibleToolCount = computed(() => {
+  if (!allToolBriefs.value.length) return null
+  const disabled = new Set(props.mcp.disabledToolGroups ?? [])
+  const twoStepOn = confirmIn.value === 'client' && clientFallback.value === 'two_step'
+  const hideChanges = hideChangesWhenReadOnly.value && !props.mcp.allowChanges
+  let n = 0
+  for (const t of allToolBriefs.value) {
+    if (t.name === 'confirm_change') {
+      if (twoStepOn) n++
+      continue
+    }
+    const g = t.group || 'core'
+    if (g !== 'core' && disabled.has(g)) continue
+    if (hideChanges && t.change && t.name !== 'create_project') continue
+    n++
+  }
+  return n
+})
+
+async function loadToolGroups() {
+  try {
+    const r = await call<{ tools?: ToolBrief[]; groups?: ToolGroupMeta[] }>(['mcp-tools'])
+    if (r.groups?.length) toolGroups.value = r.groups
+    if (r.tools?.length) allToolBriefs.value = r.tools
+  } catch {
+    // 保留默认静态分组定义
+  }
+}
 
 // ---------------------------------------------------------------- 允许改动的目标
 
@@ -292,6 +372,7 @@ async function loadCallCount() {
 onMounted(() => {
   loadCallCount()
   loadSessions()
+  loadToolGroups()
 })
 </script>
 
@@ -394,6 +475,40 @@ onMounted(() => {
         </div>
       </div>
     </div>
+
+    <div class="tool-scope-box">
+      <div class="tool-scope-head">
+        <span class="tool-scope-title">MCP 工具范围与上下文优化</span>
+        <span v-if="visibleToolCount !== null" class="muted small">当前将暴露 {{ visibleToolCount }} / {{ allToolBriefs.length }} 个工具</span>
+      </div>
+      <div class="tool-scope-row">
+        <GlassToggle v-model="hideChangesWhenReadOnly">
+          只读模式下隐藏改动类工具（未开启上方「允许改动」时，不向 AI 暴露改动工具以节省上下文，并提示 AI 引导开启）
+        </GlassToggle>
+      </div>
+      <div class="tool-groups">
+        <div v-if="coreGroup" class="group-item">
+          <div class="group-head">
+            <GlassToggle :model-value="true" disabled>{{ coreGroup.label }}</GlassToggle>
+            <el-tag size="small" type="info" effect="plain" disable-transitions>{{ coreGroup.count }} 个 · 常开</el-tag>
+          </div>
+          <div class="muted small group-desc">{{ coreGroup.description }}</div>
+        </div>
+        <div v-for="g in optionalGroups" :key="g.id" class="group-item">
+          <div class="group-head">
+            <GlassToggle :model-value="isGroupEnabled(g.id)" @update:model-value="(v: boolean) => toggleGroup(g.id, v)">
+              {{ g.label }}
+            </GlassToggle>
+            <el-tag size="small" type="info" effect="plain" disable-transitions>{{ g.count }} 个</el-tag>
+          </div>
+          <div class="muted small group-desc">{{ g.description }}</div>
+        </div>
+      </div>
+      <p class="muted small confirm-hint">
+        默认全部开启以保留完整能力；关闭不常用的模块可显著节省上下文 Token，且 Ferry 仍会告知 AI 这些能力可随时重新开启。保存后支持热刷新的客户端会自动更新工具列表，其余客户端重新连接 MCP 生效。
+      </p>
+    </div>
+
     <el-radio-group v-model="tool" size="small" class="mb">
       <el-radio-button v-for="t in tools" :key="t.id" :value="t.id">{{ t.label }}</el-radio-button>
     </el-radio-group>
@@ -579,5 +694,49 @@ h4.first {
 .session-client {
   font-weight: 600;
   font-size: 12.5px;
+}
+.tool-scope-box {
+  margin: 8px 0 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 6px;
+  background: var(--el-fill-color-lighter);
+}
+.tool-scope-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.tool-scope-title {
+  font-size: 13px;
+  font-weight: 600;
+}
+.tool-scope-row {
+  margin-bottom: 8px;
+}
+.tool-groups {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.group-item {
+  padding: 6px 8px;
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 6px;
+  background: var(--el-bg-color);
+}
+.group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.group-desc {
+  margin-top: 3px;
+  line-height: 1.45;
 }
 </style>

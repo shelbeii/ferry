@@ -4,6 +4,7 @@ import {
   classifyCodeLine,
   extractStructuredData,
   formatCountdown,
+  formatDbTargetLine,
   formatOutcomeMessage,
   type ConfirmCardData,
 } from './confirm'
@@ -77,5 +78,17 @@ describe('MCP App 确认卡片辅助逻辑', () => {
     })
     expect(errMsg).toContain('执行失败：systemd 启动超时')
     expect(errMsg).toContain('line1\nline2')
+  })
+
+  it('格式化批量数据库目标行（SQL / Redis / 本机直连 / 经服务器）', () => {
+    expect(
+      formatDbTargetLine({ db: 'c1', dbName: '业务库A', dbKind: 'mysql', database: 'app', target: 'srv-a', host: '10.0.0.1' }),
+    ).toBe('业务库A / app（srv-a · 10.0.0.1）')
+    expect(
+      formatDbTargetLine({ db: 'c2', dbName: '本机库', dbKind: 'sqlite', database: '' }),
+    ).toBe('本机库 / 默认库（本机直连）')
+    expect(
+      formatDbTargetLine({ db: 'r1', dbName: '缓存1', dbKind: 'redis', database: '3', target: 'srv-r' }),
+    ).toBe('缓存1 / db3（srv-r）')
   })
 })

@@ -1,5 +1,28 @@
 import { describe, expect, it } from 'vitest'
-import { createSprings, fitButtonAxis, lensField, refractionProfile, rubber, stepSpring } from './optics'
+import { buttonPressScale, createSprings, fitButtonAxis, lensField, refractionProfile, rubber, stepSpring } from './optics'
+
+describe('液态按钮按压缩放', () => {
+  it('常规小按钮保持原有弹性比例', () => {
+    const normal = buttonPressScale(80, 32, false, 1, 0, 0)
+    expect(normal.scaleX).toBeCloseTo(1.16, 4)
+    expect(normal.scaleY).toBeCloseTo(1.16, 4)
+    const compact = buttonPressScale(60, 24, true, 1, 0, 0)
+    expect(compact.scaleX).toBeCloseTo(1.08, 4)
+    expect(compact.scaleY).toBeCloseTo(1.08, 4)
+  })
+
+  it('宽条按钮按像素上限约束横向放大与拖动拉伸，不超出内容框', () => {
+    const wide = buttonPressScale(660, 24, true, 1, 0, 0)
+    expect((wide.scaleX - 1) * 660).toBeLessThanOrEqual(8.01)
+    expect(wide.scaleY).toBeCloseTo(wide.scaleX, 4)
+
+    const dragged = buttonPressScale(660, 24, true, 1, 8, 0)
+    expect((dragged.scaleX - 1) * 660).toBeLessThanOrEqual(12.2)
+
+    const wideNormal = buttonPressScale(500, 36, false, 1, 8, 0)
+    expect((wideNormal.scaleX - 1) * 500).toBeLessThanOrEqual(22.5)
+  })
+})
 
 describe('玻璃按钮拖动边界', () => {
   it('有空间时保留拖动偏移和放大比例', () => {
