@@ -125,7 +125,7 @@ func checkAppHTTPS(a *App, where string, units map[string]string, bad func(strin
 		if z.Listen != "" && !rePort.MatchString(z.Listen) {
 			bad("%s：zeroDowntime.listen 要写端口或 IP:端口", at)
 		}
-	} else if h.Upstream == "" && a.Service.Health.TCP == "" && a.Service.Health.HTTP == "" {
+	} else if h.Upstream == "" && a.Service.Health.TCP == "" && a.Service.Health.HTTP == "" && DockerHTTPSUpstream(a) == "" {
 		bad("%s 请填写 upstream，或在 service.health 里填写后端端口", at)
 	}
 	if h.Upstream != "" && !strings.Contains(h.Upstream, "${") {

@@ -6,19 +6,66 @@ package proto
 // agent 回：每行前面加请求号和一个空格：「7 <原来一次性运行时输出的那一行>」；这个请求做完时「7 !end <退出码>」。
 // 几个请求同时做，输出按行交错。
 
-// ServeCmds 交给常驻 agent 的命令：只读、很快结束的查看。
+// ServeCmds 纯只读、可直接交给常驻 agent 的命令。
 // 改动服务器的（部署、启停……）仍然每次单独运行：本机取消或连接断开后它们要在服务器上照常做完，
 // 不能跟着常驻的 agent 一起结束。
 var ServeCmds = map[string]bool{
 	"status": true, "appinfo": true, "appruntimes": true, "releases": true, "history": true,
-	"logruns": true, "logread": true, "loggrep": true, "software": true, "ports": true,
-	"portcheck": true, "keepscan": true, "swinfo": true, "jdklist": true, "runtimelist": true,
+	"logruns": true, "logread": true, "logtail": true, "loggrep": true,
+	"software": true, "ports": true, "portcheck": true, "keepscan": true,
+	"swinfo": true, "swlogs": true, "swcheck": true, "swresolve": true, "repoprobe": true,
+	"jdklist": true, "runtimelist": true, "runtimecheck": true,
 	"swtask": true, "serverinfo": true, "who": true,
 }
 
 // ServeHeavy 其中费时的扫描（读很多文件、运行很多命令）：和很快的查看分开排队，占满了也不耽误后者。
 var ServeHeavy = map[string]bool{
-	"loggrep": true, "logread": true, "software": true, "ports": true, "keepscan": true,
+	"loggrep": true, "software": true, "ports": true, "portcheck": true, "keepscan": true,
+	"appruntimes": true, "who": true, "preflight": true, "swcheck": true, "swresolve": true, "repoprobe": true,
+}
+
+// ServeEligible 判断一次命令调用是否严格只读、可安全路由至常驻 ferry-agent serve。
+// 引擎（session.call）与服务端（agent.Serve）共用此函数，避免两端路由策略漂移。
+func ServeEligible(cmd string, req *Request) bool {
+	if ServeCmds[cmd] {
+		return true
+	}
+	switch cmd {
+	case "audit":
+		// Audit == nil 为只读查询；Audit != nil 为追加写入
+		return req != nil && req.Audit == nil
+	case "swconfig":
+		return req != nil && req.SoftwareConfig != nil &&
+			(req.SoftwareConfig.Operation == "list" || req.SoftwareConfig.Operation == "read")
+	case "backup":
+		return req != nil && req.Backup != nil &&
+			(req.Backup.Action == "" || req.Backup.Action == "status" || req.Backup.Action == "list")
+	case "monitor":
+		return req != nil && req.Monitor != nil &&
+			(req.Monitor.Action == "" || req.Monitor.Action == "status" || req.Monitor.Action == "check")
+	case "swunit":
+		return req != nil && req.Action == "logs"
+	case "swservice":
+		return req != nil && (req.Action == "" || req.Action == "get")
+	case "preflight":
+		return req == nil || req.FixPerms != "apply"
+	}
+	return false
+}
+
+// IsServeHeavy 判断一次常驻请求是否属于耗时重扫描，应进入 heavy 并发槽位。
+func IsServeHeavy(cmd string, req *Request) bool {
+	if ServeHeavy[cmd] {
+		return true
+	}
+	switch cmd {
+	case "monitor":
+		return req != nil && req.Monitor != nil && req.Monitor.Action == "check"
+	case "logread":
+		// 无字节偏移、按行号从头扫定位时归入重队列；尾部读取和 AroundOffset 均为 O(1) 轻请求
+		return req != nil && req.Around > 0 && req.AroundOffset == 0
+	}
+	return false
 }
 
 // ServeRequest 发给常驻 agent 的一个请求。

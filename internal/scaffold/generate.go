@@ -77,6 +77,24 @@ type AppSpec struct {
 	ServiceEnv map[string]string `json:"serviceEnv"`
 	Exclude    []string          `json:"exclude"`
 	Registry   string            `json:"registry"`
+	// docker
+	DockerBuild    string   `json:"dockerBuild,omitempty"`
+	Dockerfile     string   `json:"dockerfile,omitempty"`
+	DockerImage    string   `json:"dockerImage,omitempty"`
+	DockerTransfer string   `json:"dockerTransfer,omitempty"`
+	DockerPull     string   `json:"dockerPull,omitempty"`
+	DockerPorts    []string `json:"dockerPorts,omitempty"`
+	DockerVolumes  []string `json:"dockerVolumes,omitempty"`
+	DockerNetwork  string   `json:"dockerNetwork,omitempty"`
+	DockerCommand  []string `json:"dockerCommand,omitempty"`
+	DockerUser     string   `json:"dockerUser,omitempty"`
+	// compose
+	ComposeFiles           []string `json:"composeFiles,omitempty"`
+	ComposeProject         string   `json:"composeProject,omitempty"`
+	ComposePull            string   `json:"composePull,omitempty"`
+	ComposeProfiles        []string `json:"composeProfiles,omitempty"`
+	ComposeOneShotServices []string `json:"composeOneShotServices,omitempty"`
+	ComposeSecretsServices []string `json:"composeSecretsServices,omitempty"`
 }
 
 // FileSpec 一个附带文件或目录。
@@ -195,32 +213,25 @@ func Generate(s Spec, configPath string) (string, error) {
 		w(1, "- name: %s", q(a.Name))
 		w(2, "type: %s", a.Type)
 		w(2, "order: %d", (i+1)*10)
-		switch {
-		case a.SharedBuild && groups[a.BuildGroup] != "":
-			w(2, "build: %s", groups[a.BuildGroup])
-			w(2, "vars: {module: %s}", q(a.Module))
-		case strings.TrimSpace(a.Command) != "":
-			w(2, "build:")
-			w(3, "command: %s", q(a.Command))
-			if a.Workdir != "" && a.Workdir != "." || rel(".") != "." {
-				w(3, "workdir: %s", q(rel(a.Workdir)))
-			}
-			if len(a.Env) > 0 {
-				w(3, "env:")
-				for _, k := range sortedKeys(a.Env) {
-					w(4, "%s: %s", k, q(a.Env[k]))
+		isContainer := a.Type == "docker" || a.Type == "compose"
+		if !isContainer {
+			switch {
+			case a.SharedBuild && groups[a.BuildGroup] != "":
+				w(2, "build: %s", groups[a.BuildGroup])
+				w(2, "vars: {module: %s}", q(a.Module))
+			case strings.TrimSpace(a.Command) != "":
+				w(2, "build:")
+				w(3, "command: %s", q(a.Command))
+				if a.Workdir != "" && a.Workdir != "." || rel(".") != "." {
+					w(3, "workdir: %s", q(rel(a.Workdir)))
+				}
+				if len(a.Env) > 0 {
+					w(3, "env:")
+					for _, k := range sortedKeys(a.Env) {
+						w(4, "%s: %s", k, q(a.Env[k]))
+					}
 				}
 			}
-		}
-		w(2, "artifact:")
-		w(3, "path: %s", q(rel(a.Artifact)))
-		if a.Type == "java" {
-			w(3, "verify:")
-			w(4, "springBoot: {}   # 检查是可执行的 Spring Boot jar")
-		}
-		dirApp := a.Type == "python" || a.Type == "node" || a.Type == "dotnet"
-		if dirApp && len(a.Exclude) > 0 {
-			list(&b, 3, "exclude", a.Exclude)
 		}
 		var files []FileSpec
 		for _, x := range a.Files {
@@ -228,24 +239,109 @@ func Generate(s Spec, configPath string) (string, error) {
 				files = append(files, x)
 			}
 		}
-		if a.Type != "static" && len(files) > 0 {
-			w(3, "files:   # 附带文件：和程序放在同一级目录，每次部署都上传，回滚时一起回滚")
-			for _, x := range files {
-				from := rel(strings.TrimSpace(x.From))
-				to := strings.TrimRight(strings.TrimSpace(x.To), "/")
-				if (to == "" || to == path.Base(filepath.ToSlash(from))) && !x.Exec {
-					w(4, "- %s", q(from))
-					continue
+		if isContainer {
+			if a.Type == "docker" {
+				w(2, "docker:")
+				if strings.TrimSpace(a.DockerBuild) != "" {
+					w(3, "build: %s", q(rel(strings.TrimSpace(a.DockerBuild))))
 				}
-				w(4, "- from: %s", q(from))
-				if to != "" {
-					w(5, "to: %s", q(to))
+				if strings.TrimSpace(a.Dockerfile) != "" {
+					w(3, "dockerfile: %s", q(strings.TrimSpace(a.Dockerfile)))
 				}
-				if x.Exec {
-					w(5, "exec: true")
+				if strings.TrimSpace(a.DockerImage) != "" {
+					w(3, "image: %s", q(strings.TrimSpace(a.DockerImage)))
+				}
+				if strings.TrimSpace(a.DockerTransfer) != "" {
+					w(3, "transfer: %s", q(strings.TrimSpace(a.DockerTransfer)))
+				}
+				if strings.TrimSpace(a.DockerPull) != "" {
+					w(3, "pull: %s", q(strings.TrimSpace(a.DockerPull)))
+				}
+				list(&b, 3, "ports", a.DockerPorts)
+				list(&b, 3, "volumes", a.DockerVolumes)
+				if strings.TrimSpace(a.DockerNetwork) != "" {
+					w(3, "network: %s", q(strings.TrimSpace(a.DockerNetwork)))
+				}
+				list(&b, 3, "command", a.DockerCommand)
+				if strings.TrimSpace(a.DockerUser) != "" {
+					w(3, "user: %s", q(strings.TrimSpace(a.DockerUser)))
+				}
+			} else {
+				w(2, "compose:")
+				var cfs []string
+				for _, cf := range a.ComposeFiles {
+					if cf = strings.TrimSpace(cf); cf != "" {
+						cfs = append(cfs, rel(cf))
+					}
+				}
+				if len(cfs) == 1 {
+					w(3, "file: %s", q(cfs[0]))
+				} else if len(cfs) > 1 {
+					list(&b, 3, "file", cfs)
+				}
+				if strings.TrimSpace(a.ComposeProject) != "" {
+					w(3, "project: %s", q(strings.TrimSpace(a.ComposeProject)))
+				}
+				if strings.TrimSpace(a.DockerTransfer) != "" {
+					w(3, "transfer: %s", q(strings.TrimSpace(a.DockerTransfer)))
+				}
+				if strings.TrimSpace(a.ComposePull) != "" {
+					w(3, "pull: %s", q(strings.TrimSpace(a.ComposePull)))
+				}
+				list(&b, 3, "profiles", a.ComposeProfiles)
+				list(&b, 3, "oneShotServices", a.ComposeOneShotServices)
+				list(&b, 3, "secretsServices", a.ComposeSecretsServices)
+			}
+			if len(files) > 0 {
+				w(2, "artifact:")
+				w(3, "files:   # 附带文件：放进运行中版本目录，可通过 ${running}/... 挂载进容器")
+				for _, x := range files {
+					from := rel(strings.TrimSpace(x.From))
+					to := strings.TrimRight(strings.TrimSpace(x.To), "/")
+					if (to == "" || to == path.Base(filepath.ToSlash(from))) && !x.Exec {
+						w(4, "- %s", q(from))
+						continue
+					}
+					w(4, "- from: %s", q(from))
+					if to != "" {
+						w(5, "to: %s", q(to))
+					}
+					if x.Exec {
+						w(5, "exec: true")
+					}
+				}
+			}
+		} else {
+			w(2, "artifact:")
+			w(3, "path: %s", q(rel(a.Artifact)))
+			if a.Type == "java" {
+				w(3, "verify:")
+				w(4, "springBoot: {}   # 检查是可执行的 Spring Boot jar")
+			}
+			dirApp := a.Type == "python" || a.Type == "node" || a.Type == "dotnet"
+			if dirApp && len(a.Exclude) > 0 {
+				list(&b, 3, "exclude", a.Exclude)
+			}
+			if a.Type != "static" && len(files) > 0 {
+				w(3, "files:   # 附带文件：和程序放在同一级目录，每次部署都上传，回滚时一起回滚")
+				for _, x := range files {
+					from := rel(strings.TrimSpace(x.From))
+					to := strings.TrimRight(strings.TrimSpace(x.To), "/")
+					if (to == "" || to == path.Base(filepath.ToSlash(from))) && !x.Exec {
+						w(4, "- %s", q(from))
+						continue
+					}
+					w(4, "- from: %s", q(from))
+					if to != "" {
+						w(5, "to: %s", q(to))
+					}
+					if x.Exec {
+						w(5, "exec: true")
+					}
 				}
 			}
 		}
+		dirApp := a.Type == "python" || a.Type == "node" || a.Type == "dotnet"
 		if a.Root != "" {
 			w(2, "root: %s   # 这个应用单独的部署目录（如另一个分区）", q(a.Root))
 		}
@@ -299,6 +395,30 @@ func Generate(s Spec, configPath string) (string, error) {
 		}
 		if (a.Type == "python" || a.Type == "node") && strings.TrimSpace(a.Registry) != "" {
 			w(2, "deps: {registry: %s}   # 服务器上装依赖用的镜像源", q(strings.TrimSpace(a.Registry)))
+		}
+		if isContainer {
+			hasSvc := a.Unit != "" || len(a.ServiceEnv) > 0 || a.Health == "http" || (a.Health == "tcp" && a.Port > 0)
+			if hasSvc {
+				w(2, "service:")
+				if a.Unit != "" {
+					w(3, "unit: %s", q(a.Unit))
+				}
+				if len(a.ServiceEnv) > 0 {
+					w(3, "env:")
+					for _, k := range sortedKeys(a.ServiceEnv) {
+						w(4, "%s: %s", k, q(a.ServiceEnv[k]))
+					}
+				}
+				switch a.Health {
+				case "http":
+					w(3, "health: {http: %s, timeout: 180s}", q(a.HealthURL))
+				case "tcp":
+					if a.Port > 0 {
+						w(3, "health: {tcp: %s, timeout: 180s}", q(strconv.Itoa(a.Port)))
+					}
+				}
+			}
+			continue
 		}
 		w(2, "service:")
 		if a.Unit != "" {

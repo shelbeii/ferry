@@ -14,7 +14,7 @@ import (
 )
 
 // Version 协议版本。引擎与 agent 版本不一致时 agent 拒绝执行（agent 按内容寻址上传，版本总是匹配的）。
-const Version = 18
+const Version = 19
 
 // 结果码（同时是 agent 的进程退出码）。
 const (
@@ -77,6 +77,9 @@ type Request struct {
 	Seed bool `json:"seed,omitempty"` // 从各 Java 应用的当前版本抽取依赖到缓存
 	// Sites prepare 时同时返回各静态站点当前版本的文件清单（静态站点只传变化的文件）
 	Sites bool `json:"sites,omitempty"`
+	// DockerImages / DockerLayers prepare 时查询目标服务器 dockerd 已有的镜像 ID 与缓存的层 diffID
+	DockerImages []string `json:"dockerImages,omitempty"`
+	DockerLayers bool     `json:"dockerLayers,omitempty"`
 
 	// history
 	Limit int `json:"limit,omitempty"`
@@ -90,10 +93,13 @@ type Request struct {
 	Lines      int    `json:"lines,omitempty"`
 	// Around logread：看第 Around 行附近（搜索结果点进来）；0 = 看末尾
 	Around int `json:"around,omitempty"`
+	// AroundOffset logread：按文件字节偏移直接定位（O(1) Seek）；优先于 Around 用于普通未压缩日志文件
+	AroundOffset int64 `json:"aroundOffset,omitempty"`
 	// logtail：看服务输出（journald）还是日志文件；LogDiag 为 diagLogs 的第一个（LogFile 为空时看它）；
-	// LogFollow 之后要持续输出（返回从哪里接着看）
+	// LogService 仅用于 type: compose，按子服务名查看容器日志；LogFollow 之后要持续输出（返回从哪里接着看）
 	LogJournal bool   `json:"logJournal,omitempty"`
 	LogDiag    string `json:"logDiag,omitempty"`
+	LogService string `json:"logService,omitempty"`
 	LogFollow  bool   `json:"logFollow,omitempty"`
 	// loggrep：关键字、区分大小写、每条结果带前后几行
 	Grep        string `json:"grep,omitempty"`
@@ -232,6 +238,9 @@ type AppSpec struct {
 	HTTPS *BackendHTTPS `json:"https,omitempty"`
 	// Job 定时任务：Unit 是 oneshot 的服务（不开机自启），由 Job.Timer 这个定时器按时启动
 	Job *JobSpec `json:"job,omitempty"`
+	// Docker / Compose 容器应用描述
+	Docker  *DockerSpec  `json:"docker,omitempty"`
+	Compose *ComposeSpec `json:"compose,omitempty"`
 }
 
 type ServiceRequirements struct {
@@ -358,6 +367,8 @@ type BackupSpec struct {
 	File    string       `json:"file,omitempty"`
 	// Force restore：恢复前备份现在的数据失败了也照样恢复
 	Force bool `json:"force,omitempty"`
+	// IncludeFiles status：同时返回所有备份文件列表，避免弹窗发两次请求
+	IncludeFiles bool `json:"includeFiles,omitempty"`
 }
 
 // BackupItem 一项备份（配置里的 backups，变量已展开）。Kind：mysql | postgres | paths | command。
@@ -509,10 +520,12 @@ type ReleaseSpec struct {
 	SHA256    string `json:"sha256"`
 	Size      int64  `json:"size"`
 	// Files 附带文件（配置文件等）打成的 tar.gz（上传目录中的文件名）：解到版本目录里，和程序放在一起
-	Files       string      `json:"files,omitempty"`
-	FilesSHA256 string      `json:"filesSha256,omitempty"`
-	FilesSize   int64       `json:"filesSize,omitempty"`
-	Meta        ReleaseMeta `json:"meta"`
+	Files       string          `json:"files,omitempty"`
+	FilesSHA256 string          `json:"filesSha256,omitempty"`
+	FilesSize   int64           `json:"filesSize,omitempty"`
+	Docker      *DockerRelease  `json:"docker,omitempty"`
+	Compose     *ComposeRelease `json:"compose,omitempty"`
+	Meta        ReleaseMeta     `json:"meta"`
 }
 
 // ReleaseMeta 写进版本目录的 release.json。
@@ -533,7 +546,8 @@ type ReleaseMeta struct {
 	// FileSums 附带文件里每个文件的 sha256（相对版本目录的路径 → sha256）：下次部署时比较哪些文件改了
 	FileSums map[string]string `json:"fileSums,omitempty"`
 	// Kept 部署时保留了服务器上的（用的不是包里的）：路径，共用的后面带「（共用）」
-	Kept []string `json:"kept,omitempty"`
+	Kept   []string           `json:"kept,omitempty"`
+	Docker *ReleaseDockerMeta `json:"docker,omitempty"`
 }
 
 // reservedFileNames 版本目录里归 Ferry 用的名字（运行日志、站点文件、以前放在版本目录里的 Ferry 文件）：附带文件不能用。
@@ -651,6 +665,8 @@ type Preflight struct {
 	JavaFound      []Java            `json:"javaFound,omitempty"` // 服务器上找到的其他 JDK
 	// Nginx 部署根目录下 Ferry 提供的 nginx：链接名（nginx、nginx-1.30）→ 当前指向的
 	Nginx map[string]Runtime `json:"nginx,omitempty"`
+	// Docker 服务器上的 Docker / Compose 运行环境（包含容器应用时采集）
+	Docker *DockerPreflight `json:"docker,omitempty"`
 }
 
 // RuntimeSpec 要安装的运行环境：JDK（上传目录里的 tar.gz，装到 FerryDir）或 nginx（单个程序，装到部署根目录）。
@@ -729,6 +745,10 @@ type Prepared struct {
 	Seeded int      `json:"seeded"` // 本次从各应用当前版本抽取的新依赖数
 	// Sites 各静态站点当前版本的文件（请求了 Sites 时）；没有当前版本、文件太多时没有这个应用
 	Sites map[string][]SiteFile `json:"sites,omitempty"`
+	// DockerHaveImages 目标服务器 dockerd 中已经存在的镜像 ID（零字节快路径）
+	DockerHaveImages []string `json:"dockerHaveImages,omitempty"`
+	// DockerLayers 目标服务器层缓存中已有的 diffID（64 位小写 sha256）
+	DockerLayers []string `json:"dockerLayers,omitempty"`
 }
 
 // SiteFile 静态站点里的一个文件（路径相对站点目录，用 /）。
@@ -775,8 +795,11 @@ type AppStatus struct {
 	// Stopped 在 Ferry 里手动停止的（开机也不会起来）
 	Stopped bool `json:"stopped,omitempty"`
 	// Job 定时任务的下次运行、上次结果（定时任务才有）
-	Job   *JobStatus   `json:"job,omitempty"`
-	HTTPS *HTTPSStatus `json:"https,omitempty"`
+	Job             *JobStatus             `json:"job,omitempty"`
+	HTTPS           *HTTPSStatus           `json:"https,omitempty"`
+	Container       string                 `json:"container,omitempty"`       // 容器名（docker）或 compose 项目名
+	Image           string                 `json:"image,omitempty"`           // 当前镜像标识（docker）
+	ComposeServices []ComposeServiceStatus `json:"composeServices,omitempty"` // compose 栈内各服务状态
 }
 
 type HTTPSStatus struct {
@@ -878,9 +901,10 @@ type LogFile struct {
 // LogText logread 的结果：文件末尾若干行。
 type LogText struct {
 	Lines     []string `json:"lines"`
-	Truncated bool     `json:"truncated"`       // 前面还有更早的行
-	File      string   `json:"file,omitempty"`  // 实际读的文件（写了通配符时是匹配到的那个）
-	First     int      `json:"first,omitempty"` // 看某一行附近时：第一行的行号（从 1 数）
+	Truncated bool     `json:"truncated"`           // 前面还有更早的行
+	File      string   `json:"file,omitempty"`      // 实际读的文件（写了通配符时是匹配到的那个）
+	First     int      `json:"first,omitempty"`     // 看某一行附近时：第一行的行号（从 1 数）
+	Highlight int      `json:"highlight,omitempty"` // 按字节偏移定位时：匹配行在 Lines 中的 1-based 序号
 }
 
 // LogTail logtail 的结果：选中的那次运行和最后几行，一次来回就能显示；持续输出时从哪里接着看。
@@ -906,8 +930,9 @@ type LogSearch struct {
 
 // LogMatch 一处搜索结果。
 type LogMatch struct {
-	File   string   `json:"file"` // 相对 shared；服务输出为空
-	Line   int      `json:"line"` // 行号（从 1 数）；服务输出为 0
+	File   string   `json:"file"`             // 相对 shared；服务输出为空
+	Line   int      `json:"line"`             // 行号（从 1 数）；服务输出或超大文件跳过前段时为 0
+	Offset int64    `json:"offset,omitempty"` // 匹配行在普通日志文件中的起始字节偏移（用于 O(1) 定位上下文）
 	Text   string   `json:"text"`
 	Before []string `json:"before,omitempty"`
 	After  []string `json:"after,omitempty"`

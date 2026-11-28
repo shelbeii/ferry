@@ -123,12 +123,14 @@ func (t *Target) NeedConfirm() bool { return t.Confirm == nil || *t.Confirm }
 // App 一个可部署的应用。
 type App struct {
 	Name     string    `yaml:"name"`
-	Type     string    `yaml:"type"` // java | binary | static | python | node | dotnet
+	Type     string    `yaml:"type"` // java | binary | static | python | node | dotnet | docker | compose
 	Order    int       `yaml:"order"`
 	Build    *BuildRef `yaml:"build"`
 	Artifact Artifact  `yaml:"artifact"`
 	Service  Service   `yaml:"service"`
 	Static   Static    `yaml:"static"`
+	Docker   *Docker   `yaml:"docker"`
+	Compose  *Compose  `yaml:"compose"`
 	// Deps python、node：部署时在服务器上装依赖（requirements.txt / package.json），依赖文件没变就用上次装好的
 	Deps         Deps              `yaml:"deps"`
 	KeepReleases int               `yaml:"keepReleases"`

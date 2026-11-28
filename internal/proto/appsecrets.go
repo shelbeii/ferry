@@ -10,10 +10,11 @@ import (
 
 const AppSecretsFile = ".ferry-secrets.env"
 
-// IsAppSecretsPath 包括原子更新期间暂存的同目录文件。
+// IsAppSecretsPath 包括 Ferry 管理的普通/Docker 密钥文件、Compose 运行时密钥文件及原子更新期间暂存的同目录文件。
 func IsAppSecretsPath(p string) bool {
 	name := path.Base(p)
-	return name == AppSecretsFile || strings.HasPrefix(name, AppSecretsFile+".tmp-")
+	return name == AppSecretsFile || strings.HasPrefix(name, AppSecretsFile+".tmp-") ||
+		name == ComposeRuntimeEnvFile || strings.HasPrefix(name, ComposeRuntimeEnvFile+".tmp-")
 }
 
 func AppSecretsDirective(running string) string {

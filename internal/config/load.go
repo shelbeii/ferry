@@ -308,7 +308,7 @@ func (f *File) normalize(setupTarget string) error {
 				bad("%s：build.command 不能为空", where)
 			}
 		}
-		if a.Artifact.Path == "" {
+		if a.Artifact.Path == "" && !proto.IsContainer(a.Type) {
 			bad("%s：artifact.path 不能为空", where)
 		}
 		checkExtraFiles(a, where, bad)
@@ -320,6 +320,12 @@ func (f *File) normalize(setupTarget string) error {
 
 		if a.Type != "python" && a.Type != "node" && (a.Deps != Deps{}) {
 			bad("%s：deps 只用于 type: python、node", where)
+		}
+		if a.Type != proto.TypeDocker && a.Docker != nil {
+			bad("%s：docker 只用于 type: docker", where)
+		}
+		if a.Type != proto.TypeCompose && a.Compose != nil {
+			bad("%s：compose 只用于 type: compose", where)
 		}
 		switch a.Type {
 		case "java", "binary", "python", "node", "dotnet":
@@ -486,8 +492,12 @@ func (f *File) normalize(setupTarget string) error {
 			if a.Artifact.Verify.Static.Index == "" {
 				a.Artifact.Verify.Static.Index = "index.html"
 			}
+		case proto.TypeDocker:
+			checkDockerApp(f, a, where, units, bad)
+		case proto.TypeCompose:
+			checkComposeApp(f, a, where, units, bad)
 		default:
-			bad("%s：type 只能是 java、binary、static、python、node、dotnet（当前 %q）", where, a.Type)
+			bad("%s：type 只能是 java、binary、static、python、node、dotnet、docker、compose（当前 %q）", where, a.Type)
 		}
 	}
 
@@ -544,6 +554,20 @@ func (f *File) normalize(setupTarget string) error {
 // RequiresTargetRunAs 当前应用的服务或钩子是否需要目标提供默认运行用户。
 func (a *App) RequiresTargetRunAs() bool {
 	if a.Service.User != "" {
+		return false
+	}
+	if proto.IsContainer(a.Type) {
+		if a.HTTPS != nil && a.HTTPS.NginxInstance == "" {
+			return true
+		}
+		if a.Service.ZeroDowntime != nil && a.Service.ZeroDowntime.Listen != "" {
+			return true
+		}
+		for _, hooks := range [][]*Hook{a.Hooks.BeforeSwitch, a.Hooks.AfterSwitch} {
+			if slices.ContainsFunc(hooks, func(h *Hook) bool { return h != nil && h.User == "" }) {
+				return true
+			}
+		}
 		return false
 	}
 	if a.Type != "static" {
@@ -615,13 +639,16 @@ func checkExtraFiles(a *App, where string, bad func(string, ...any)) {
 	if len(a.Artifact.Files) == 0 {
 		return
 	}
-	if a.Type != "java" && a.Type != "binary" {
-		bad("%s：artifact.files 只用于 java、binary（静态站点的文件都放在产物目录里）", where)
+	if a.Type != "java" && a.Type != "binary" && !proto.IsContainer(a.Type) {
+		bad("%s：artifact.files 只用于 java、binary、docker、compose（静态站点的文件都放在产物目录里）", where)
 		return
 	}
-	program := filepath.Base(filepath.FromSlash(a.Artifact.Path))
-	if strings.Contains(program, "${") {
-		program = "" // 带变量的在渲染时按展开后的再查
+	program := ""
+	if !proto.IsContainer(a.Type) {
+		program = filepath.Base(filepath.FromSlash(a.Artifact.Path))
+		if strings.Contains(program, "${") {
+			program = "" // 带变量的在渲染时按展开后的再查
+		}
 	}
 	var seen []string
 	for i, x := range a.Artifact.Files {
@@ -642,7 +669,13 @@ func checkExtraFiles(a *App, where string, bad func(string, ...any)) {
 			bad("%s：to 不能用变量（%s）", w, x.To)
 			continue
 		}
-		if err := proto.CheckExtraFile(x.To, program); err != nil {
+		var err error
+		if proto.IsContainer(a.Type) {
+			err = proto.CheckContainerExtraFile(x.To)
+		} else {
+			err = proto.CheckExtraFile(x.To, program)
+		}
+		if err != nil {
 			bad("%s：%v", w, err)
 			continue
 		}

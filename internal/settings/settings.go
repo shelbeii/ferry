@@ -87,6 +87,18 @@ type MCP struct {
 	// 通过 MCP 下载到本机的文件（数据目录的 downloads/）：保留多少天、最多占用多少 MB（超出时从最旧的删起）
 	DownloadKeepDays int `json:"downloadKeepDays"` // 默认 30
 	DownloadMaxMB    int `json:"downloadMaxMB"`    // 默认 1024
+	// HideChangesWhenReadOnly 当 AllowChanges 为 false 时，在 MCP tools/list 中隐藏需要改动权限的工具（节省上下文，并在 instructions 引导 AI 提示用户开启）
+	HideChangesWhenReadOnly bool `json:"hideChangesWhenReadOnly,omitempty"`
+	// DisabledToolGroups 用户主动关闭的可选 MCP 工具模块（config | database | files | software | network）；空 = 全部开启
+	DisabledToolGroups []string `json:"disabledToolGroups,omitempty"`
+}
+
+// OptionalMCPToolGroups 允许在「设置 → 命令行与 MCP」中按需开关的可选工具模块 ID（core 常开，不在其中）。
+var OptionalMCPToolGroups = []string{"config", "database", "files", "software", "network"}
+
+// ToolGroupDisabled 判断某个可选 MCP 工具模块是否被用户关闭。
+func (m MCP) ToolGroupDisabled(group string) bool {
+	return slices.Contains(m.DisabledToolGroups, group)
 }
 
 // ConfirmInClient 是否优先在编程软件中确认改动。
@@ -256,6 +268,10 @@ type UI struct {
 	Particles bool `json:"particles"`
 	// CheckUpdate 桌面版自动检查 GitHub 上有没有新版本（打开后和之后每隔几小时；默认 true）
 	CheckUpdate bool `json:"checkUpdate"`
+	// AIStreamEffect AI 助手回答与思考过程的流式动效样式：laser（激光蚀刻，默认）| arc（神经电弧）| ink-float（墨韵磁浮）| decode（量子解码）| none（关闭）
+	AIStreamEffect string `json:"aiStreamEffect"`
+	// OnboardingDone 首次打开桌面版时的外观与流式样式引导已完成或已跳过
+	OnboardingDone bool `json:"onboardingDone,omitempty"`
 }
 
 // Desktop 桌面版的项目列表。
@@ -273,13 +289,16 @@ type Project struct {
 // DefaultGlassTransparency 新装时玻璃的透明度：比较通透，列表从工具栏下面滑过时看得见后面的字（用户在设置里拖到别的值后按用户的）
 const DefaultGlassTransparency = 90
 
+// DefaultAIStreamEffect 新装时 AI 助手流式回答与思考过程的默认动效样式。
+const DefaultAIStreamEffect = "laser"
+
 // Defaults 默认设置。
 func Defaults() Settings {
 	forceDanger := true
 	return Settings{
 		Connect: Connect{TimeoutSec: 15, UploadStreams: 6, IdleMinutes: 15, StatusMinutes: 1},
 		Logs:    Logs{BuildLogDays: 30},
-		UI:      UI{Theme: "system", TaskKeep: 50, TaskKeepDays: 30, TaskMaxMB: 100, ConfirmClose: true, Notify: true, Glass: true, GlassTransparency: DefaultGlassTransparency, Particles: true, CheckUpdate: true},
+		UI:      UI{Theme: "system", TaskKeep: 50, TaskKeepDays: 30, TaskMaxMB: 100, ConfirmClose: true, Notify: true, Glass: true, GlassTransparency: DefaultGlassTransparency, Particles: true, CheckUpdate: true, AIStreamEffect: DefaultAIStreamEffect},
 		MCP:     MCP{ForceDesktopOnDanger: &forceDanger},
 	}
 }
@@ -344,6 +363,11 @@ func (s *Settings) normalize() {
 	case "light", "dark", "warm-paper", "warm-dusk", "dimmed-sage", "obsidian", "system":
 	default:
 		s.UI.Theme = "system"
+	}
+	switch s.UI.AIStreamEffect {
+	case "laser", "arc", "ink-float", "decode", "none":
+	default:
+		s.UI.AIStreamEffect = DefaultAIStreamEffect
 	}
 	if len(s.AI.Models) == 0 && (s.AI.Provider != "" || s.AI.BaseURL != "" || s.AI.Model != "") {
 		// 旧版本的单个模型
@@ -436,6 +460,17 @@ func (s *Settings) normalize() {
 		s.MCP.DownloadMaxMB = 1024
 	}
 	s.MCP.DownloadMaxMB = min(max(s.MCP.DownloadMaxMB, 50), 100*1024)
+	if len(s.MCP.DisabledToolGroups) > 0 {
+		var groups []string
+		for _, g := range s.MCP.DisabledToolGroups {
+			g = strings.ToLower(strings.TrimSpace(g))
+			if slices.Contains(OptionalMCPToolGroups, g) && !slices.Contains(groups, g) {
+				groups = append(groups, g)
+			}
+		}
+		sort.Strings(groups)
+		s.MCP.DisabledToolGroups = groups
+	}
 	chans := []NotifyChannel{} // 没有时也是空列表（不是 null）
 	ids := map[string]bool{}
 	for i, c := range s.Notify.Channels {

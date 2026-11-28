@@ -460,7 +460,7 @@
       {
        "name": "type",
        "label": "类型",
-       "doc": "java（jar）、binary（原生程序）、static（前端）、python、node（Node 服务端）、dotnet（.NET）；后三种上传整个目录，用 service.exec 启动",
+       "doc": "java（jar）、binary（原生程序）、static（前端）、python、node（Node 服务端）、dotnet（.NET）、docker（单容器镜像）、compose（Docker Compose 多服务）",
        "kind": "str",
        "type": "字符串",
        "values": [
@@ -469,7 +469,9 @@
         "static",
         "python",
         "node",
-        "dotnet"
+        "dotnet",
+        "docker",
+        "compose"
        ],
        "required": true
       },
@@ -547,10 +549,17 @@
       {
        "name": "artifact",
        "label": "构建产物",
-       "doc": "要上传的文件或目录",
+       "doc": "要上传的文件或目录（docker / compose 仅需附带配置文件时填写 artifact.files）",
        "kind": "obj",
        "type": "对象",
-       "required": true,
+       "required": [
+        "java",
+        "binary",
+        "static",
+        "python",
+        "node",
+        "dotnet"
+       ],
        "fields": [
         {
          "name": "path",
@@ -558,7 +567,22 @@
          "doc": "java / binary 是文件（文件名就是服务器上的文件名），static、python、node、dotnet 是目录；相对配置文件所在目录",
          "kind": "str",
          "type": "字符串",
-         "required": true
+         "required": [
+          "java",
+          "binary",
+          "static",
+          "python",
+          "node",
+          "dotnet"
+         ],
+         "appTypes": [
+          "java",
+          "binary",
+          "static",
+          "python",
+          "node",
+          "dotnet"
+         ]
         },
         {
          "name": "exclude",
@@ -580,6 +604,14 @@
          "doc": "上传前对产物的检查",
          "kind": "obj",
          "type": "对象",
+         "appTypes": [
+          "java",
+          "binary",
+          "static",
+          "python",
+          "node",
+          "dotnet"
+         ],
          "fields": [
           {
            "name": "springBoot",
@@ -645,12 +677,14 @@
         {
          "name": "files",
          "label": "附带文件",
-         "doc": "配置文件、证书目录等：和程序放在同一级目录（程序的工作目录），每次部署都上传，回滚时一起回滚；程序只能读",
+         "doc": "配置文件、证书目录等：放到版本目录（${running}/），每次部署都上传，回滚时一起回滚；docker / compose 可用 ${running}/... 挂载进容器",
          "kind": "objList",
          "type": "列表",
          "appTypes": [
           "java",
-          "binary"
+          "binary",
+          "docker",
+          "compose"
          ],
          "item": {
           "label": "附带文件",
@@ -670,7 +704,7 @@
            {
             "name": "to",
             "label": "放到服务器上叫什么",
-            "doc": "程序所在目录下的相对路径，如 config/application.yml",
+            "doc": "版本目录下的相对路径，如 config/application.yml",
             "kind": "str",
             "type": "字符串",
             "default": "本机的文件名"
@@ -695,6 +729,14 @@
          "doc": "部署时不用包里的、用服务器上运行中的版本里的：配置文件等。服务器上还没有时用包里的。部署窗口里也能勾选",
          "kind": "objList",
          "type": "列表",
+         "appTypes": [
+          "java",
+          "binary",
+          "static",
+          "python",
+          "node",
+          "dotnet"
+         ],
          "item": {
           "label": "保留",
           "doc": "相对版本目录（静态站点是站点目录）的路径，或 {path, shared}",
@@ -783,6 +825,8 @@
         "python",
         "node",
         "dotnet",
+        "docker",
+        "compose",
         "static"
        ],
        "fields": [
@@ -805,7 +849,7 @@
         {
          "name": "user",
          "label": "运行用户",
-         "doc": "不能是 root",
+         "doc": "不能是 root；docker / compose 默认无需填写，仅在开启独立 nginx 的 HTTPS / 不停机转发或未指定用户的 hooks 时需要",
          "kind": "str",
          "type": "字符串",
          "default": "服务器的 runAs"
@@ -914,7 +958,7 @@
         {
          "name": "env",
          "label": "环境变量",
-         "doc": "写进单元文件的 Environment=",
+         "doc": "写进单元文件的 Environment=（docker 透传给容器，compose 注入编排环境）",
          "kind": "map",
          "type": "映射",
          "appTypes": [
@@ -922,7 +966,9 @@
           "binary",
           "python",
           "node",
-          "dotnet"
+          "dotnet",
+          "docker",
+          "compose"
          ],
          "map": {
           "doc": "值（可以用 ${变量}）",
@@ -933,7 +979,7 @@
         {
          "name": "envFile",
          "label": "环境变量文件",
-         "doc": "服务器上的文件（EnvironmentFile=），- 开头表示文件不存在也不报错。密码等放这里",
+         "doc": "服务器上的文件（EnvironmentFile=；docker 传给 --env-file，不支持 - 前缀）。密码等推荐放 service.secrets",
          "kind": "list",
          "type": "列表",
          "appTypes": [
@@ -941,7 +987,8 @@
           "binary",
           "python",
           "node",
-          "dotnet"
+          "dotnet",
+          "docker"
          ],
          "single": true
         },
@@ -956,7 +1003,9 @@
           "binary",
           "python",
           "node",
-          "dotnet"
+          "dotnet",
+          "docker",
+          "compose"
          ],
          "item": {
           "label": "应用密钥",
@@ -1005,7 +1054,9 @@
           "binary",
           "python",
           "node",
-          "dotnet"
+          "dotnet",
+          "docker",
+          "compose"
          ]
         },
         {
@@ -1019,13 +1070,15 @@
           "binary",
           "python",
           "node",
-          "dotnet"
+          "dotnet",
+          "docker",
+          "compose"
          ]
         },
         {
          "name": "sharedDirs",
          "label": "数据目录",
-         "doc": "data 下要创建的目录（归运行用户，不随版本变化）；不写时不建 data",
+         "doc": "data 下要创建的目录（不随版本变化）；不写时不建 data",
          "kind": "list",
          "type": "列表",
          "appTypes": [
@@ -1033,7 +1086,9 @@
           "binary",
           "python",
           "node",
-          "dotnet"
+          "dotnet",
+          "docker",
+          "compose"
          ]
         },
         {
@@ -1047,7 +1102,9 @@
           "binary",
           "python",
           "node",
-          "dotnet"
+          "dotnet",
+          "docker",
+          "compose"
          ]
         },
         {
@@ -1061,7 +1118,9 @@
           "binary",
           "python",
           "node",
-          "dotnet"
+          "dotnet",
+          "docker",
+          "compose"
          ],
          "default": "sharedDirs 里的 logs（有的话）"
         },
@@ -1076,7 +1135,9 @@
           "binary",
           "python",
           "node",
-          "dotnet"
+          "dotnet",
+          "docker",
+          "compose"
          ],
          "fields": [
           {
@@ -1140,7 +1201,9 @@
           "binary",
           "python",
           "node",
-          "dotnet"
+          "dotnet",
+          "docker",
+          "compose"
          ],
          "fields": [
           {
@@ -1209,7 +1272,9 @@
           "binary",
           "python",
           "node",
-          "dotnet"
+          "dotnet",
+          "docker",
+          "compose"
          ],
          "default": "出错退出时等 5 秒重启，一直重启",
          "fields": [
@@ -1275,7 +1340,9 @@
           "binary",
           "python",
           "node",
-          "dotnet"
+          "dotnet",
+          "docker",
+          "compose"
          ],
          "default": "true"
         },
@@ -1290,7 +1357,9 @@
           "binary",
           "python",
           "node",
-          "dotnet"
+          "dotnet",
+          "docker",
+          "compose"
          ],
          "default": "不等，开机马上启动",
          "min": 1,
@@ -1307,13 +1376,15 @@
           "binary",
           "python",
           "node",
-          "dotnet"
+          "dotnet",
+          "docker",
+          "compose"
          ]
         },
         {
          "name": "zeroDowntime",
          "label": "不停机发布",
-         "doc": "两个端口轮流用，新版本在空着的端口启动、就绪后再停旧的（失败时旧版本一直没停过）。${port} 是这次用的端口，程序还会拿到环境变量 SERVER_PORT、PORT；切换时两个版本同时运行，内存要够两份",
+         "doc": "两个端口轮流用，新版本在空着的端口启动、就绪后再停旧的（失败时旧版本一直没停过）。${port} 是这次用的端口，程序还会拿到环境变量 SERVER_PORT、PORT；docker 应用请在 docker.ports 写 127.0.0.1:${port}:<容器端口>",
          "kind": "obj",
          "type": "对象",
          "appTypes": [
@@ -1321,7 +1392,8 @@
           "binary",
           "python",
           "node",
-          "dotnet"
+          "dotnet",
+          "docker"
          ],
          "fields": [
           {
@@ -1372,7 +1444,9 @@
           "binary",
           "python",
           "node",
-          "dotnet"
+          "dotnet",
+          "docker",
+          "compose"
          ],
          "fields": [
           {
@@ -1401,6 +1475,260 @@
        ]
       },
       {
+       "name": "docker",
+       "label": "Docker 容器",
+       "doc": "容器镜像来源与运行参数（build 与 image 至少填其一）",
+       "kind": "obj",
+       "type": "对象",
+       "appTypes": [
+        "docker"
+       ],
+       "required": [
+        "docker"
+       ],
+       "fields": [
+        {
+         "name": "build",
+         "label": "构建上下文目录",
+         "doc": "包含 Dockerfile 的本机目录（相对配置文件所在目录）",
+         "kind": "str",
+         "type": "字符串"
+        },
+        {
+         "name": "dockerfile",
+         "label": "Dockerfile",
+         "doc": "相对 build 目录（或绝对路径）",
+         "kind": "str",
+         "type": "字符串",
+         "default": "Dockerfile",
+         "needs": "build"
+        },
+        {
+         "name": "target",
+         "label": "构建阶段",
+         "doc": "多阶段 Dockerfile 的 --target",
+         "kind": "str",
+         "type": "字符串",
+         "needs": "build"
+        },
+        {
+         "name": "args",
+         "label": "构建参数",
+         "doc": "传给 docker build 的 --build-arg（不要放运行时密钥）",
+         "kind": "map",
+         "type": "映射",
+         "needs": "build",
+         "map": {
+          "doc": "值（可以用 ${变量}）",
+          "kind": "str",
+          "type": "字符串"
+         }
+        },
+        {
+         "name": "platform",
+         "label": "目标平台",
+         "doc": "如 linux/amd64、linux/arm64",
+         "kind": "str",
+         "type": "字符串",
+         "default": "按目标服务器架构自动选择"
+        },
+        {
+         "name": "image",
+         "label": "镜像名",
+         "doc": "现成镜像（如 nginx:1.27），或 build + transfer: registry 时要推送的目标仓库镜像名",
+         "kind": "str",
+         "type": "字符串"
+        },
+        {
+         "name": "transfer",
+         "label": "传输方式",
+         "doc": "save：本机按层增量直传服务器（无需仓库）；registry：由镜像仓库拉取（有 build 时先推送再拉取）",
+         "kind": "str",
+         "type": "字符串",
+         "values": [
+          "save",
+          "registry"
+         ],
+         "default": "有 build 时 save，仅 image 时 registry"
+        },
+        {
+         "name": "pull",
+         "label": "拉取策略",
+         "doc": "使用 registry 或本机拉取 image 时的策略",
+         "kind": "str",
+         "type": "字符串",
+         "values": [
+          "always",
+          "missing",
+          "never"
+         ],
+         "default": "always"
+        },
+        {
+         "name": "ports",
+         "label": "端口映射",
+         "doc": "docker run -p，如 127.0.0.1:8080:8080；省略地址（如 8080:8080）默认补 127.0.0.1 防止绕过防火墙；对外开放请显式写 0.0.0.0:8080:8080",
+         "kind": "list",
+         "type": "列表"
+        },
+        {
+         "name": "volumes",
+         "label": "数据卷挂载",
+         "doc": "docker run -v，支持 ${data}/...、${running}/...、绝对路径或命名卷，可带 :ro/:rw/:z/:Z",
+         "kind": "list",
+         "type": "列表"
+        },
+        {
+         "name": "network",
+         "label": "Docker 网络",
+         "doc": "docker run --network，如 bridge、host 或已有自定义网络（如 1panel-network）",
+         "kind": "str",
+         "type": "字符串"
+        },
+        {
+         "name": "extraHosts",
+         "label": "额外主机映射",
+         "doc": "docker run --add-host，如 host.docker.internal:host-gateway",
+         "kind": "list",
+         "type": "列表"
+        },
+        {
+         "name": "user",
+         "label": "容器内用户",
+         "doc": "docker run --user，如 1000:1000；不写按镜像默认 USER",
+         "kind": "str",
+         "type": "字符串"
+        },
+        {
+         "name": "entrypoint",
+         "label": "覆盖入口点",
+         "doc": "覆盖镜像 ENTRYPOINT（docker run --entrypoint）",
+         "kind": "list",
+         "type": "列表"
+        },
+        {
+         "name": "command",
+         "label": "覆盖启动命令",
+         "doc": "覆盖镜像 CMD，追加在镜像 ID 之后",
+         "kind": "list",
+         "type": "列表"
+        },
+        {
+         "name": "stopTimeout",
+         "label": "停止超时",
+         "doc": "docker stop -t 优雅等待时长，1s～10m",
+         "kind": "dur",
+         "type": "时长",
+         "default": "30s",
+         "min": 1,
+         "max": 600
+        },
+        {
+         "name": "logMaxSize",
+         "label": "容器日志上限",
+         "doc": "json-file 单文件上限（最多保留 3 份），如 20m、100m",
+         "kind": "str",
+         "type": "字符串",
+         "default": "20m"
+        },
+        {
+         "name": "run",
+         "label": "额外运行参数",
+         "doc": "透传给 docker run 的其他参数（如 --memory=1g、--cpus=1）；禁止 -d、--name、--rm、--restart、-it、--env-file",
+         "kind": "list",
+         "type": "列表"
+        }
+       ]
+      },
+      {
+       "name": "compose",
+       "label": "Docker Compose",
+       "doc": "多服务 Compose 栈编排与镜像传输设置",
+       "kind": "obj",
+       "type": "对象",
+       "appTypes": [
+        "compose"
+       ],
+       "required": [
+        "compose"
+       ],
+       "fields": [
+        {
+         "name": "file",
+         "label": "Compose 文件",
+         "doc": "compose.yaml 路径（相对配置文件所在目录），支持单个或多个覆盖文件",
+         "kind": "list",
+         "type": "列表",
+         "required": true,
+         "single": true
+        },
+        {
+         "name": "project",
+         "label": "Compose 项目名",
+         "doc": "docker compose -p 项目名（小写字母、数字、_ -）",
+         "kind": "str",
+         "type": "字符串",
+         "default": "跟随 service.unit 去掉 .service"
+        },
+        {
+         "name": "profiles",
+         "label": "启用 Profiles",
+         "doc": "传给 docker compose --profile",
+         "kind": "list",
+         "type": "列表"
+        },
+        {
+         "name": "transfer",
+         "label": "本地构建传输方式",
+         "doc": "compose 中含 build: 的服务镜像的传输方式",
+         "kind": "str",
+         "type": "字符串",
+         "values": [
+          "save",
+          "registry"
+         ],
+         "default": "save"
+        },
+        {
+         "name": "pull",
+         "label": "镜像拉取策略",
+         "doc": "纯 image: 服务在服务器上的拉取策略",
+         "kind": "str",
+         "type": "字符串",
+         "values": [
+          "always",
+          "missing",
+          "never"
+         ],
+         "default": "missing"
+        },
+        {
+         "name": "stopTimeout",
+         "label": "停止超时",
+         "doc": "docker compose down --timeout 优雅等待时长，1s～10m",
+         "kind": "dur",
+         "type": "时长",
+         "default": "30s",
+         "min": 1,
+         "max": 600
+        },
+        {
+         "name": "secretsServices",
+         "label": "注入密钥的服务",
+         "doc": "将 service.secrets 经 env_file 注入到哪些服务；不填 = 全部服务",
+         "kind": "list",
+         "type": "列表"
+        },
+        {
+         "name": "oneShotServices",
+         "label": "一次性服务",
+         "doc": "允许正常退出（退出码 0）的初始化/迁移服务名，就绪检查和告警不会把它们误判为停机",
+         "kind": "list",
+         "type": "列表"
+        }
+       ]
+      },
+      {
        "name": "https",
        "label": "后端 HTTPS",
        "doc": "通过 nginx 转发到运行中的后端。Ferry 自动申请并续期证书，也可以使用服务器上的证书",
@@ -1411,7 +1739,9 @@
         "binary",
         "python",
         "node",
-        "dotnet"
+        "dotnet",
+        "docker",
+        "compose"
        ],
        "fields": [
         {
@@ -1478,7 +1808,7 @@
         {
          "name": "upstream",
          "label": "后端地址",
-         "doc": "如 127.0.0.1:8080；留空时从健康检查推断，不停机发布时自动转发到当前槽位",
+         "doc": "如 127.0.0.1:8080；留空时从健康检查或 docker 唯一回环端口推断，不停机发布时自动转发到当前槽位",
          "kind": "str",
          "type": "字符串"
         },
@@ -1894,7 +2224,8 @@
         "binary",
         "python",
         "node",
-        "dotnet"
+        "dotnet",
+        "docker"
        ],
        "fields": [
         {

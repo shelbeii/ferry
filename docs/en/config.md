@@ -105,7 +105,7 @@ Use `ferry trust prod` to record a verified host key. `ferry keygen prod --local
 
 | Field | Purpose |
 | --- | --- |
-| `name`, `type` | Unique app name, case insensitive. Types are `java`, `binary`, `static`, `python`, `node`, and `dotnet`. |
+| `name`, `type` | Unique app name, case insensitive. Types are `java`, `binary`, `static`, `python`, `node`, `dotnet`, `docker`, and `compose`. |
 | `order` | Lower values deploy and start first. Ferry stops in reverse order. |
 | `build` | A name from `builds` or an inline build object. Omit for a prebuilt artifact. |
 | `artifact.path` | A file for Java or native binaries. Use a directory for static sites and Python, Node.js, or .NET apps. |
@@ -115,7 +115,7 @@ Use `ferry trust prod` to record a verified host key. `ferry keygen prod --local
 | `artifact.keep` | Carry files from the active version into the next. Use `{path: uploads, shared: true}` to keep one persistent copy in `data/` across deployments and rollbacks. |
 | `deps` | Runtime dependency options for Python and Node.js. `registry` selects a package source, `python` selects the interpreter for the virtual environment, and `off: true` skips dependency installation. |
 | `root`, `keepReleases`, `vars` | Override the deployment root, retention, or variables for one app. Changing an existing app's root leaves its old versions at the previous location. |
-| `service`, `static` | Systemd [service](#services) or [static site](#static-sites) settings. |
+| `service`, `static`, `docker`, `compose` | Systemd [service](#services), [static site](#static-sites), or [Docker / Docker Compose](#docker-and-compose) settings. |
 | `hooks` | Remote commands during [deployment](#deployment-hooks). |
 | `https`, `job` | [Backend HTTPS](#backend-https) or a [scheduled job](#scheduled-jobs). |
 
@@ -183,6 +183,38 @@ service:
 
 Ferry starts the new release on the unused port while the old one serves traffic. After the new release is healthy, Ferry switches the nginx entry point if `listen` is set, waits for `drain`, and stops the old release. Omit `listen` for apps reached through service discovery. `zeroDowntime.nginx` can select an nginx series. Applications receive `SERVER_PORT`, `PORT`, and can use `${port}` and `${slot}` when rendering settings. Size the server for two app instances during the switch.
 
+## Docker and Compose
+
+Ferry can deploy single-container apps (`type: docker`) and multi-container stacks (`type: compose`) under systemd management. Both keep Ferry's versioned release layout (`running/`, `versions/`, `data/`), health checks, rollback, secrets, journald logs, HTTPS reverse proxy, and audit trails. Containers do not require a non-root host `runAs` user unless native apps are also configured on the same target.
+
+### `type: docker`
+
+| Field | Default | Purpose |
+| --- | --- | --- |
+| `docker.build`, `dockerfile`, `target`, `args`, `platform` | | Build locally with `docker build` (cross-platform builds use `docker buildx build --load`). Omit to deploy an existing image. |
+| `docker.image` | | Prebuilt image to pull, or push target when `build` is combined with `transfer: registry`. |
+| `docker.transfer` | `save` with `build`, `registry` otherwise | `save` transfers only changed image layers over SSH with zero-disk streaming `docker load` (and skips upload when the server already has the image). `registry` pulls on the server (or pushes locally first when `build` is set). |
+| `docker.pull` | `always` | Image pull policy for `transfer: registry`: `always`, `missing`, or `never`. |
+| `docker.ports` | | Port mappings (`[ip:]hostPort:containerPort[/tcp\|udp]`). Omitting the host IP defaults to `127.0.0.1` so published ports do not accidentally bypass the host firewall. Use `${port}` for [zero-downtime](#zero-downtime) deployments. |
+| `docker.volumes` | | Volume mounts (`source:target[:ro\|rw\|z\|Z]`). Supports `${data}`, `${running}`, absolute host paths, and named volumes. |
+| `docker.network`, `extraHosts`, `user`, `entrypoint`, `command` | | Container networking, `--add-host`, container `--user`, and ENTRYPOINT/CMD overrides. |
+| `docker.stopTimeout`, `logMaxSize`, `run` | `30s`, `20m` | Graceful stop timeout, bounded `json-file` log size, and extra `docker run` flags (conflicting flags such as `-d`, `--name`, `--rm`, `--restart`, `-it`, `--env-file`, and `dev.ferry.*` labels are rejected). |
+
+`type: docker` supports `service.env`, `service.envFile`, `service.secrets`, `service.health`, `service.zeroDowntime`, `https`, `job`, `hooks`, and `artifact.files` (mounted via `${running}/...`). Ferry pins every deployed image with an internal anchor tag so retained releases can always be rolled back safely.
+
+### `type: compose`
+
+| Field | Default | Purpose |
+| --- | --- | --- |
+| `compose.file` | Required | One or more Compose YAML files relative to `ferry.yaml`. |
+| `compose.project` | Derived from `service.unit` | Explicit `docker compose -p` project name. |
+| `compose.profiles` | | Compose `--profile` list. |
+| `compose.transfer`, `pull`, `stopTimeout` | `save`, `missing`, `30s` | Transfer mode for services with `build:`, pull policy for pure `image:` services, and `docker compose down --timeout`. |
+| `compose.secretsServices` | All services | Restrict `service.secrets` injection to specific services. |
+| `compose.oneShotServices` | | Services allowed to exit with code `0` (such as DB migration containers) without failing readiness checks. |
+
+Relative bind mounts in Compose files must use `${data}/...` (or named volumes / absolute paths) for writable data; relative config files are allowed only when shipped via `artifact.files`.
+
 ## Static sites
 
 | Field | Purpose |
@@ -199,7 +231,7 @@ For HTTP certificate validation, point the domains at the server and make port 8
 
 ## Backend HTTPS
 
-Set `apps[].https.domains` on a long-running Java, native, Python, Node.js, or .NET application to configure an nginx entry point. Ferry activates it after the application is ready and follows the current slot during a zero-downtime deployment. TLS lives outside the app release.
+Set `apps[].https.domains` on a long-running Java, native, Python, Node.js, .NET, `docker`, or `compose` application to configure an nginx entry point. Ferry activates it after the application is ready and follows the current slot during a zero-downtime deployment. TLS lives outside the app release.
 
 | Field | Purpose |
 | --- | --- |
@@ -226,7 +258,7 @@ Override the policy for one run with `ferry deploy a,b,c --batch 2 --canary 1 --
 
 ## Scheduled jobs
 
-Add `job` to a Java, native, Python, Node.js, or .NET app that runs to completion. Ferry deploys a systemd oneshot unit with a timer. The unit and timer are saved with the release. Job success is determined by the exit status.
+Add `job` to a Java, native, Python, Node.js, .NET, or `docker` app that runs to completion. Ferry deploys a systemd oneshot unit with a timer. The unit and timer are saved with the release. Job success is determined by the exit status.
 
 | Field | Purpose |
 | --- | --- |

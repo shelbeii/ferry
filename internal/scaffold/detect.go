@@ -38,6 +38,13 @@ type Suggestion struct {
 	Exec       []string          `json:"exec,omitempty"`
 	ServiceEnv map[string]string `json:"serviceEnv,omitempty"`
 	Exclude    []string          `json:"exclude,omitempty"`
+	// docker / compose
+	HasDockerfile bool     `json:"hasDockerfile,omitempty"`
+	DockerBuild   string   `json:"dockerBuild,omitempty"`
+	Dockerfile    string   `json:"dockerfile,omitempty"`
+	DockerImage   string   `json:"dockerImage,omitempty"`
+	DockerPorts   []string `json:"dockerPorts,omitempty"`
+	ComposeFiles  []string `json:"composeFiles,omitempty"`
 	// AI 是 AI 识别新加或改过的（向导里提示用户核对），Reason 是它的判断依据
 	AI     bool   `json:"ai,omitempty"`
 	Reason string `json:"reason,omitempty"`
@@ -181,16 +188,52 @@ func Detect(dir string) (*Detected, error) {
 			if s, ok := detectGo(abs, rel); ok {
 				d.Apps = append(d.Apps, s)
 			}
+			continue
+		}
+		if exists(filepath.Join(full, "Dockerfile")) {
+			if s, ok := detectDocker(abs, rel); ok {
+				d.Apps = append(d.Apps, s)
+			}
+			continue
+		}
+		if rel != "." {
+			if s, ok := detectCompose(abs, rel); ok {
+				d.Apps = append(d.Apps, s)
+			}
+		}
+	}
+	// 根目录的 compose 文件只在未识别出其他原生应用时作为 Docker Compose 栈给出，避免干扰带本地开发 compose 的常规项目。
+	hasNative := false
+	for _, a := range d.Apps {
+		if a.Type != "docker" && a.Type != "compose" {
+			hasNative = true
+			break
+		}
+	}
+	if !hasNative {
+		if s, ok := detectCompose(abs, "."); ok {
+			d.Apps = []Suggestion{s}
 		}
 	}
 	for i := range d.Apps {
-		if a := &d.Apps[i]; a.Type != "static" {
+		a := &d.Apps[i]
+		if a.Type != "static" && a.Type != "compose" {
 			a.ConfigFiles = configCandidates(abs, a)
 		}
-		if a := &d.Apps[i]; a.Type == "static" || a.Type == "python" || a.Type == "node" {
-			a.ConfigFiles = nil // 上传的是整个目录：配置文件已经在里面
+		if a.Type == "static" || a.Type == "python" || a.Type == "node" || a.Type == "compose" {
+			a.ConfigFiles = nil // 上传的是整个目录或 compose 栈：配置文件已经在里面
 		}
-		if a := &d.Apps[i]; a.Type == "java" && a.Port == 0 {
+		if a.Type != "docker" && a.Type != "compose" {
+			dirCheck := filepath.Join(abs, filepath.FromSlash(a.Workdir))
+			if a.Module != "" {
+				dirCheck = filepath.Join(abs, filepath.FromSlash(join(a.Workdir, a.Module)))
+			}
+			if exists(filepath.Join(dirCheck, "Dockerfile")) {
+				a.HasDockerfile = true
+				a.Notes = append(a.Notes, "目录里有 Dockerfile：如果想改用容器部署，可将应用类型切到 docker 并设置 docker.build")
+			}
+		}
+		if a.Type == "java" && a.Port == 0 {
 			a.Notes = append(a.Notes, "配置文件里没找到 server.port（可能在 Nacos 等配置中心里，或者不是 Web 应用）：有端口就填上；不填则按「进程持续运行 10 秒」判断是否启动成功")
 		}
 	}
@@ -876,4 +919,81 @@ func isMainPkg(dir string) bool {
 		}
 	}
 	return false
+}
+
+// ---------------------------------------------------------------- Docker / Compose
+
+var reDockerExpose = regexp.MustCompile(`(?mi)^\s*EXPOSE\s+(.+)$`)
+
+func dockerfilePort(dir string) int {
+	text := readText(filepath.Join(dir, "Dockerfile"))
+	for _, m := range reDockerExpose.FindAllStringSubmatch(text, -1) {
+		for _, tok := range strings.Fields(m[1]) {
+			if strings.HasPrefix(tok, "#") {
+				break
+			}
+			p, protoName, hasProto := strings.Cut(tok, "/")
+			if hasProto && strings.EqualFold(protoName, "udp") {
+				continue
+			}
+			if n, err := strconv.Atoi(p); err == nil && n > 0 && n <= 65535 {
+				return n
+			}
+		}
+	}
+	return 0
+}
+
+func detectDocker(base, rel string) (Suggestion, bool) {
+	dir := filepath.Join(base, filepath.FromSlash(rel))
+	if !exists(filepath.Join(dir, "Dockerfile")) {
+		return Suggestion{}, false
+	}
+	name := filepath.Base(dir)
+	if rel == "." {
+		name = filepath.Base(base)
+	}
+	s := Suggestion{
+		Name:          appName(name),
+		Kind:          "Docker 容器",
+		Type:          "docker",
+		Workdir:       rel,
+		DockerBuild:   rel,
+		HasDockerfile: true,
+	}
+	if port := dockerfilePort(dir); port > 0 {
+		s.Port = port
+		s.DockerPorts = []string{fmt.Sprintf("127.0.0.1:%d:%d", port, port)}
+	}
+	if !exists(filepath.Join(dir, ".dockerignore")) {
+		s.Notes = append(s.Notes, "目录下没有 .dockerignore：建议添加以避免把 .git、依赖目录等打进构建上下文")
+	}
+	return s, true
+}
+
+var composeFileNames = []string{"compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml"}
+
+func detectCompose(base, rel string) (Suggestion, bool) {
+	dir := filepath.Join(base, filepath.FromSlash(rel))
+	var found string
+	for _, n := range composeFileNames {
+		if exists(filepath.Join(dir, n)) {
+			found = join(rel, n)
+			break
+		}
+	}
+	if found == "" {
+		return Suggestion{}, false
+	}
+	name := filepath.Base(dir)
+	if rel == "." {
+		name = filepath.Base(base)
+	}
+	return Suggestion{
+		Name:         appName(name),
+		Kind:         "Docker Compose 栈",
+		Type:         "compose",
+		Workdir:      rel,
+		ComposeFiles: []string{found},
+	}, true
 }

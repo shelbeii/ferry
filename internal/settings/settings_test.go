@@ -25,6 +25,9 @@ func TestLoadSaveDefaults(t *testing.T) {
 	if s.UI.GlassTransparency != DefaultGlassTransparency {
 		t.Fatalf("玻璃透明度默认 90：%d", s.UI.GlassTransparency)
 	}
+	if s.UI.AIStreamEffect != DefaultAIStreamEffect || s.UI.OnboardingDone {
+		t.Fatalf("AI 流式动效与首次引导默认值不对：%+v", s.UI)
+	}
 	if s.UI.TaskKeep != 50 || s.UI.TaskKeepDays != 30 || s.UI.TaskMaxMB != 100 || s.AI.KeepDays != 30 || s.AI.MaxMB != 200 {
 		t.Fatalf("保留设置的默认值：%+v %+v", s.UI, s.AI)
 	}
@@ -201,5 +204,42 @@ func TestMCPConfirmSettings(t *testing.T) {
 	}
 	if norm.MCP.ConfirmIn != "" || norm.MCP.ClientConfirmScope != "" || norm.MCP.ClientConfirmFallback != "" || !norm.MCP.DangerRequiresDesktop() {
 		t.Fatalf("非法值未规范化：%+v", norm.MCP)
+	}
+}
+
+func TestAIStreamEffectAndOnboarding(t *testing.T) {
+	t.Setenv("FERRY_HOME", t.TempDir())
+	appdir.Reset()
+	t.Cleanup(appdir.Reset)
+
+	s, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.UI.AIStreamEffect != "laser" || s.UI.OnboardingDone {
+		t.Fatalf("默认流式动效或首次引导状态不对：%+v", s.UI)
+	}
+
+	for _, eff := range []string{"laser", "arc", "ink-float", "decode", "none"} {
+		s.UI.AIStreamEffect = eff
+		s.UI.OnboardingDone = true
+		if err := Save(s); err != nil {
+			t.Fatal(err)
+		}
+		got, err := Load()
+		if err != nil || got.UI.AIStreamEffect != eff || !got.UI.OnboardingDone {
+			t.Fatalf("样式 %s 保存读取失败：%+v %v", eff, got.UI, err)
+		}
+	}
+
+	// 旧配置文件缺省字段或非法值时自动回落默认（激光蚀刻）
+	for _, raw := range []string{`{}`, `{"ui":{"aiStreamEffect":"unknown"}}`, `{"ui":{"aiStreamEffect":""}}`} {
+		if err := os.WriteFile(appdir.SettingsFile(), []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := Load()
+		if err != nil || got.UI.AIStreamEffect != DefaultAIStreamEffect {
+			t.Fatalf("%s 未回落默认：%q %v", raw, got.UI.AIStreamEffect, err)
+		}
 	}
 }

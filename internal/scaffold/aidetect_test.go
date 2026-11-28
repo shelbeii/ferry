@@ -169,3 +169,40 @@ func TestSensitive(t *testing.T) {
 		}
 	}
 }
+
+func TestAIGrepFiles(t *testing.T) {
+	dir := t.TempDir()
+	write := func(p string, b []byte) {
+		full := filepath.Join(dir, filepath.FromSlash(p))
+		os.MkdirAll(filepath.Dir(full), 0o755)
+		if err := os.WriteFile(full, b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("server/config.toml", []byte("port = 9090\npassword=leakedPass99\n"))
+	write("Dockerfile", []byte("FROM alpine\nEXPOSE 9090\n"))
+	write(".env", []byte("PORT=9090\nSECRET=topsecret\n"))
+	write("node_modules/pkg/index.js", []byte("const port = 9090;\n"))
+	write("bin/app", []byte{0x00, '9', '0', '9', '0'})
+
+	fs := &aiFS{root: dir}
+	out, err := fs.grep("9090", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "server/config.toml:1:") || !strings.Contains(out, "Dockerfile:2:") {
+		t.Fatalf("应命中 config.toml 与 Dockerfile：\n%s", out)
+	}
+	for _, skip := range []string{".env", "node_modules", "bin/app"} {
+		if strings.Contains(out, skip) {
+			t.Fatalf("不应搜到 %s：\n%s", skip, out)
+		}
+	}
+	onlyToml, err := fs.grep("password", "*.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(onlyToml, "leakedPass99") || !strings.Contains(onlyToml, "server/config.toml:2:") {
+		t.Fatalf("grep 结果应脱敏且按 glob 过滤：\n%s", onlyToml)
+	}
+}

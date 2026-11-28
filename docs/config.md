@@ -131,7 +131,7 @@ apps:
 | 字段 | 说明 |
 | --- | --- |
 | `name` | 应用名（不区分大小写，唯一） |
-| `type` | `java`（可执行 JAR）、`binary`（Linux 可执行文件）、`static`（静态目录）、`python`、`node`（Node 服务端）、`dotnet`（.NET）。后三种上传整个目录，见下文「Python、Node 服务端、.NET」 |
+| `type` | `java`（可执行 JAR）、`binary`（Linux 可执行文件）、`static`（静态目录）、`python`、`node`（Node 服务端）、`dotnet`（.NET）、`docker`（单容器应用）、`compose`（Docker Compose 栈）。见下文「Python、Node 服务端、.NET」与「Docker 与 Docker Compose」 |
 | `order` | 部署与启动顺序（小的先），相同按书写顺序；停止按逆序 |
 | `build` | `builds` 里的名字，或直接写 `{command, workdir, …}`；不写则不构建 |
 | `artifact.path` | 产物：java / binary 为文件（文件名即服务器上的文件名），static、python、node、dotnet 为目录 |
@@ -437,7 +437,7 @@ apps:
 
 ### 后端 HTTPS（https）
 
-Java、原生程序、Python、Node.js 和 .NET 的常驻服务都可以配置。Ferry 会在后端就绪后配置 nginx、申请证书，并每天检查是否需要续期。HTTPS 配置和证书独立于应用版本。使用不停机发布时，入口随当前槽位切换。
+Java、原生程序、Python、Node.js、.NET 以及 `docker` / `compose` 的常驻服务都可以配置。Ferry 会在后端就绪后配置 nginx、申请证书，并每天检查是否需要续期。HTTPS 配置和证书独立于应用版本。使用不停机发布时，入口随当前槽位切换。`type: docker` 未写 `https.upstream` 且只映射了一个回环端口时，会自动推断上游地址。
 
 ```yaml
 apps:
@@ -488,6 +488,78 @@ apps:
 - 以前的配置把日志写在 `data`（`shared`）下（`sharedDirs: [logs]`、`${shared}/logs/…`）：切换版本时把 `archiveLogs` 里的目录（以及 `data/logs`）移进离开的版本目录，之后同上。0.12.14 及以前压缩成的 `.tar.gz` 仍然能看、能搜。
 - 查看：`ferry logs <目标> <应用> --runs` 列出各次运行；`--release <版本> [--run <归档名>]` 看那次运行，加 `--file` 或 `--log <文件>` 看归档里的日志文件，不加则看 journald 在那次运行期间的输出。当前运行的 journald 也只显示从这次运行开始的部分。桌面版的「日志」窗口可以选择运行，「版本/回滚」里每个版本都有入口。
 - 应用把日志写在应用目录之外的（如 `-DJM.LOG.PATH=/home/...`）不会和版本放在一起。
+
+### Docker 与 Docker Compose（docker / compose）
+
+Ferry 支持以 systemd 前台托管容器的方式部署单容器应用（`type: docker`）和多容器编排栈（`type: compose`），保留与其他应用一致的版本目录（`running/`、`versions/`、`data/`）、健康检查、失败自动回滚、历史版本回滚、应用密钥、日志归档、后端 HTTPS 与审计记录。目标服务器上全为容器或静态应用时，不需要填写 `runAs`。
+
+**单容器应用（`type: docker`）**：
+
+```yaml
+apps:
+  - name: api
+    type: docker
+    docker:
+      build: .                            # 本机构建上下文（跨架构自动走 buildx --load）
+      # image: ghcr.io/org/api:v1.2.3     # 拉现成镜像，或与 build 配合 transfer: registry 推送
+      transfer: save                      # save（有 build 默认，增量层直传）| registry（仅 image 默认）
+      ports: ["127.0.0.1:8080:8080"]      # 未写监听 IP 时默认补 127.0.0.1，防止绕过防火墙
+      volumes:
+        - "${data}:/data"
+        - "${running}/config.yaml:/app/config.yaml:ro"
+      stopTimeout: 30s
+      logMaxSize: 20m
+    artifact:
+      files:
+        - config.yaml
+    service:
+      env:
+        APP_ENV: prod
+      secrets: [DB_PASSWORD]
+      health: {http: "http://127.0.0.1:8080/health"}
+```
+
+| 字段 | 默认 | 说明 |
+| --- | --- | --- |
+| `docker.build` | | 本机 `docker build` 上下文目录（相对 `ferry.yaml`）。跨架构构建（如 ARM 本机打 `linux/amd64` 镜像）自动调用 `docker buildx build --load` |
+| `docker.dockerfile` / `target` / `args` / `platform` | | 自定义 Dockerfile、多阶段目标、`--build-arg`（不要放运行时密钥）和目标平台（不写自动跟随服务器架构） |
+| `docker.image` | | 现成镜像引用，或 `build` + `transfer: registry` 的推送目标 |
+| `docker.transfer` | 有 `build` 为 `save`，仅 `image` 为 `registry` | `save` 按镜像层（diffID）增量直传，通过流式管道 `docker load` 零落盘加载，目标机已存在同镜像时走 0 字节快路径；`registry` 经镜像仓库推送 / 拉取 |
+| `docker.pull` | `always` | `transfer: registry` 时的拉取策略：`always` / `missing` / `never` |
+| `docker.ports` | | 端口映射 `[ip:]宿主机端口:容器端口[/tcp\|udp]`。未写 IP 时默认补 `127.0.0.1`；开启 `zeroDowntime` 时写 `127.0.0.1:${port}:容器端口` |
+| `docker.volumes` | | 挂载卷 `来源:容器路径[:ro\|rw\|z\|Z]`，支持 `${data}`、`${running}`、宿主机绝对路径和命名卷 |
+| `docker.network` / `extraHosts` / `user` | | 容器网络（`bridge` / `host` / 自定义网络）、`--add-host`、容器内运行用户 `--user` |
+| `docker.entrypoint` / `command` | | 覆盖镜像的 ENTRYPOINT / CMD |
+| `docker.stopTimeout` / `logMaxSize` | `30s` / `20m` | `docker stop -t` 优雅停机超时与 `json-file` 日志单文件大小上限（保留 3 份） |
+| `docker.run` | | 透传给 `docker run` 的额外参数（禁止 `-d`、`--name`、`--rm`、`--restart`、`-i/-t`、`--env-file` 及 `dev.ferry.*` 保留标签） |
+
+- 每次部署都会按版本打内部锚定标签（`ferry-release/<project>-<app>:<release>`）并记录镜像 ID，避免旧版本镜像被覆盖或误清理；裁剪旧版本时自动移除对应锚定标签。
+- 支持 `service.secrets`（通过 systemd `EnvironmentFile` 配合 `docker run -e KEY` 传递，单元文件、进程命令行与 `app-info` 均不泄露密钥明文）、`service.zeroDowntime`、`https`、`job` 与 `hooks`（钩子额外注入 `FERRY_IMAGE` 与 `FERRY_IMAGE_TAG`）。
+
+**多容器编排（`type: compose`）**：
+
+```yaml
+apps:
+  - name: stack
+    type: compose
+    compose:
+      file: [compose.yaml, compose.prod.yaml]
+      project: shop-stack                 # 可选，默认跟随 service.unit
+      profiles: [worker]
+      transfer: save                      # 含 build: 的子服务默认增量直传；也可设为 registry
+      pull: missing                       # 纯 image: 子服务的拉取策略：always | missing | never
+      secretsServices: [api, worker]      # 仅向指定子服务注入 service.secrets（不写 = 全部）
+      oneShotServices: [migrate]          # 允许以退出码 0 正常退出的初始化服务
+    service:
+      env:
+        TAG: v1
+      secrets: [DB_PASSWORD]
+      health: {http: "http://127.0.0.1:8080/health"}
+```
+
+- Compose 文件按原文打包进每个版本目录，保留 Compose 自身的 `${VAR}` 插值语义；`service.env` 写入 `.ferry-compose.env`（自动转义 `$`），`service.secrets` 写入独立 `.ferry-compose-runtime.env`（不经 Compose 插值、支持 `ferry secrets push` 独立轮换）。
+- 为避免回滚和跨版本切换时数据丢失，Compose 文件中的相对路径挂载禁止逃逸项目目录或直接挂载数据目录：持久数据请改用 `${data}/...`、命名卷或宿主机绝对路径；相对路径配置文件需通过 `artifact.files` 随版本分发。
+- Ferry 会自动生成 `.ferry-compose.yaml` 覆盖文件，为所有子服务加上 `dev.ferry.*` 托管标签与有界日志配置，并锁定本地构建服务的镜像 ID。就绪判断和监控告警会自动检查所有常驻子服务运行正常且未处于 `unhealthy` 状态。
 
 ### static
 
