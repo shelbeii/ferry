@@ -9,8 +9,10 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/captain/ferry/internal/ai"
 	"github.com/captain/ferry/internal/config"
 	"github.com/captain/ferry/internal/engine"
+	"github.com/captain/ferry/internal/proto"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -65,8 +67,7 @@ func (s *server) addFileTools(m *mcp.Server) {
 	change := func() *mcp.ToolAnnotations {
 		return &mcp.ToolAnnotations{DestructiveHint: ptr(true), OpenWorldHint: ptr(true)}
 	}
-	const how = "需要用户在 Ferry 设置里允许编程软件请求改动；每次都要用户确认（默认在 Ferry 桌面版弹窗，也可在设置里开启在编程软件中确认）；" +
-		"生产服务器、「新建连接」的服务器不允许。最多等 40 秒，没结束返回 id，再用 task_status 查。"
+	const how = changeHow
 
 	addTool(s, m, &mcp.Tool{Name: "files_list", Title: "列目录",
 		Description: "列出服务器上某个目录（默认登录用户的主目录）：名字、是不是目录、大小、权限、属主、修改时间；默认最多 500 项，" +
@@ -102,8 +103,17 @@ func (s *server) addFileTools(m *mcp.Server) {
 			if in.Path == "" {
 				return nil, errors.New("path 是空的")
 			}
+			if proto.IsAppSecretsPath(in.Path) {
+				return nil, errors.New("此文件是 Ferry 管理的应用密钥文件，不能通过 MCP 读取")
+			}
+			if reason := ai.SensitiveRemotePath(in.Path); reason != "" {
+				return nil, errors.New(reason)
+			}
 			return s.withEngineAny(ctx, in.Project, in.Target, func(e *engine.Engine, t string) (any, error) {
-				return e.PreviewFile(t, in.Path)
+				if err := e.CheckAIReadPath(t, in.Path); err != nil {
+					return nil, err
+				}
+				return e.PreviewFileReadOnly(t, in.Path)
 			})
 		}))
 
@@ -144,6 +154,12 @@ func (s *server) addFileTools(m *mcp.Server) {
 				if p == "" || !path.IsAbs(p) {
 					return nil, fmt.Errorf("要下载服务器上的绝对路径：%q", p)
 				}
+				if proto.IsAppSecretsPath(p) {
+					return nil, errors.New("此文件是 Ferry 管理的应用密钥文件，不能通过 MCP 下载")
+				}
+				if reason := ai.SensitiveRemotePath(p); reason != "" {
+					return nil, errors.New(reason)
+				}
 			}
 			stCfg, _ := loadSettingsCached()
 			maxBytes := int64(stCfg.MCP.DownloadMaxMB) << 20
@@ -156,6 +172,9 @@ func (s *server) addFileTools(m *mcp.Server) {
 			return s.withEngineAny(dlCtx, in.Project, in.Target, func(e *engine.Engine, t string) (any, error) {
 				var totalBytes int64
 				for _, p := range in.Paths {
+					if err := e.CheckAIReadPath(t, p); err != nil {
+						return nil, err
+					}
 					st, err := e.FileSize(t, p)
 					if err != nil {
 						return nil, err
@@ -203,7 +222,7 @@ func (s *server) addFileTools(m *mcp.Server) {
 		}))
 
 	addTool(s, m, &mcp.Tool{Name: "app_info", Title: "应用详情",
-		Description: "应用的实际情况：按什么运行环境（JDK 路径与版本）、运行的进程、systemd 服务的启动命令与用户、工作目录、部署目录与当前版本位置。",
+		Description: "应用的实际情况：按什么运行环境（JDK / Node / Python / .NET 路径与版本，或 Docker 容器 / Compose 栈详情：容器 ID、镜像 ID、架构、层复用、OOM 记录、挂载卷、端口映射与子服务状态）、已应用密钥名、运行的进程、systemd 服务的启动命令与用户、工作目录、部署目录与当前版本位置。",
 		Annotations: readOnly},
 		logged(s, "app_info", func(ctx context.Context, in appToolIn) (any, error) {
 			if in.App == "" {

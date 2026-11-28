@@ -23,7 +23,7 @@ type configSchemaIn struct {
 }
 
 type configGetIn struct {
-	Project string `json:"project,omitempty" jsonschema:"项目名或 ferry.yaml 的路径（list_projects 里的 name 或 config）；不填 = 当前目录的项目，或只有一个项目时用它"`
+	Project string `json:"project,omitempty" jsonschema:"项目名或 ferry.yaml 路径（省略 = 当前项目）"`
 	Path    string `json:"path,omitempty" jsonschema:"只看这一项，如 apps.api.service、targets.test（列表项写 name 或序号）；不填 = 整个文件"`
 	Scope   string `json:"scope,omitempty" jsonschema:"填 yaml（默认，ferry.yaml）或 local（这台电脑的本机设置）"`
 }
@@ -35,14 +35,14 @@ type editIn struct {
 }
 
 type configCheckIn struct {
-	Project string   `json:"project,omitempty" jsonschema:"项目名或 ferry.yaml 的路径；不填 = 当前目录的项目，或只有一个项目时用它"`
+	Project string   `json:"project,omitempty" jsonschema:"项目名或 ferry.yaml 路径（省略 = 当前项目）"`
 	Scope   string   `json:"scope,omitempty" jsonschema:"填 yaml（默认，ferry.yaml）或 local（本机设置）"`
 	Content string   `json:"content,omitempty" jsonschema:"要检查的 ferry.yaml 完整内容（自己改好文件内容、还没写入时用）；和 edits 都不填 = 检查现在的文件"`
 	Edits   []editIn `json:"edits,omitempty" jsonschema:"试改：按 config_edit 的写法给出修改，返回改后的差异和校验结果，不写入"`
 }
 
 type configEditIn struct {
-	Project string   `json:"project,omitempty" jsonschema:"项目名或 ferry.yaml 的路径；不填 = 当前目录的项目，或只有一个项目时用它"`
+	Project string   `json:"project,omitempty" jsonschema:"项目名或 ferry.yaml 路径（省略 = 当前项目）"`
 	Scope   string   `json:"scope,omitempty" jsonschema:"填 yaml（默认，改 ferry.yaml）或 local（改这台电脑的本机设置）"`
 	Edits   []editIn `json:"edits" jsonschema:"要做的修改（按顺序做，最多 50 处）"`
 	Reason  string   `json:"reason" jsonschema:"为什么要改（显示在 Ferry 的确认框里）"`
@@ -143,10 +143,8 @@ func (s *server) addConfigTools(m *mcp.Server) {
 			return out, nil
 		}))
 	addTool(s, m, &mcp.Tool{Name: "config_edit", Title: "改配置",
-		Description: "按路径增删改项目配置 ferry.yaml（scope 为 local 时改这台电脑的本机设置）：只改要改的那几行，注释、空行和写法保留；改完先校验，不通过不改、返回问题。" +
-			"通过了把差异交给用户确认（默认在 Ferry 桌面版弹窗，也可在设置里开启在编程软件中确认，改构建/钩子命令等高危项默认仍在桌面端确认），同意后写入（最多等 5 分钟确认；需要用户在 Ferry 设置里允许编程软件请求改动）。" +
-			"改之前先用 config_schema 查写法、config_get 看现在的；拿不准时先用 config_check 试改。改了的配置下次部署才生效。" +
-			"生产服务器（production）、aiChanges: false 的服务器的配置，以及 production、aiChanges、deployers 这几项只能用户在 Ferry 里改。",
+		Description: "按路径增删改项目配置 ferry.yaml（scope=local 改本机设置）：保留注释与格式，先校验再展示差异确认写入；下次部署生效。" +
+			"改前先用 config_schema / config_get 核对，拿不准先用 config_check 试改。生产/aiChanges: false 目标配置及 production、aiChanges、deployers 字段禁止修改。" + changeHow,
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(true), OpenWorldHint: ptr(false)}},
 		loggedReq(s, "config_edit", s.configEdit))
 }

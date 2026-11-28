@@ -20,11 +20,11 @@ import (
 
 type commandIn struct {
 	targetIn
-	Command string `json:"command" jsonschema:"要执行的只读命令，如 df -h、free -m、cat /etc/nginx/nginx.conf、ss -lntp、systemctl status xxx"`
+	Command string `json:"command" jsonschema:"要执行的固定只读诊断：df -h、free -h、uptime、uname -r、uname -m、docker system df 或 docker stats --no-stream"`
 }
 
 type buildLogIn struct {
-	Project string `json:"project,omitempty" jsonschema:"项目名或 ferry.yaml 的路径；不填 = 当前目录的项目，或只有一个项目时用它"`
+	Project string `json:"project,omitempty" jsonschema:"项目名或 ferry.yaml 路径（省略 = 当前项目）"`
 	File    string `json:"file,omitempty" jsonschema:"哪个日志（返回的 files 里的 name）；不填 = 最近一次"`
 	Lines   int    `json:"lines,omitempty" jsonschema:"最后多少行，默认 200，最多 2000"`
 }
@@ -69,31 +69,47 @@ type createTarget struct {
 }
 
 type createApp struct {
-	Name         string            `json:"name"`
-	Type         string            `json:"type" jsonschema:"java、binary、static、python、node（Node 服务端，不是前端）或 dotnet"`
-	Workdir      string            `json:"workdir,omitempty" jsonschema:"构建的目录（相对项目目录）"`
-	Command      string            `json:"command,omitempty" jsonschema:"构建命令；空 = 不构建"`
-	Env          map[string]string `json:"env,omitempty"`
-	Artifact     string            `json:"artifact,omitempty" jsonschema:"产物（相对项目目录）：jar、程序、前端的输出目录；python、node 是要上传的目录，dotnet 是发布的输出目录"`
-	Files        []createFile      `json:"files,omitempty" jsonschema:"java、binary：附带文件（程序要读的配置文件、证书目录等），部署时和程序放在同一级目录，随版本走"`
-	SharedBuild  bool              `json:"sharedBuild,omitempty"`
-	BuildGroup   string            `json:"buildGroup,omitempty"`
-	GroupCommand string            `json:"groupCommand,omitempty"`
-	Module       string            `json:"module,omitempty"`
-	Java         string            `json:"java,omitempty" jsonschema:"服务器上 java 的路径（可选）"`
-	RuntimeJava  int               `json:"runtimeJava,omitempty" jsonschema:"由 Ferry 提供的 JDK 大版本，如 17"`
-	JvmArgs      []string          `json:"jvmArgs,omitempty"`
-	Args         []string          `json:"args,omitempty"`
-	Port         int               `json:"port,omitempty" jsonschema:"监听端口（健康检查、静态站点用）"`
-	Health       string            `json:"health,omitempty" jsonschema:"tcp、http 或 none"`
-	HealthURL    string            `json:"healthUrl,omitempty"`
-	FileLogs     bool              `json:"fileLogs,omitempty"`
-	Proxy        map[string]string `json:"proxy,omitempty" jsonschema:"static：路径前缀 → 后端地址"`
-	NoSPA        bool              `json:"noSpa,omitempty"`
-	Exec         []string          `json:"exec,omitempty" jsonschema:"python、node、dotnet：启动命令，每项一个参数（相对上传的目录），如 [\"python\", \"-m\", \"uvicorn\", \"main:app\", \"--port\", \"8000\"]、[\"node\", \"server.js\"]、[\"./MyApp\"]"`
-	ServiceEnv   map[string]string `json:"serviceEnv,omitempty" jsonschema:"python、node、dotnet：服务运行时的环境变量（如 PORT、ASPNETCORE_URLS）"`
-	Exclude      []string          `json:"exclude,omitempty" jsonschema:"python、node：不上传的文件（.venv、node_modules、.git 等默认就不传）"`
-	Registry     string            `json:"registry,omitempty" jsonschema:"python、node：服务器上装依赖用的镜像源（pip 的 index-url 或 npm registry；国内服务器建议填）"`
+	Name                   string            `json:"name"`
+	Type                   string            `json:"type" jsonschema:"java、binary、static、python、node（Node 服务端，不是前端）、dotnet、docker 或 compose"`
+	Workdir                string            `json:"workdir,omitempty" jsonschema:"构建的目录（相对项目目录）"`
+	Command                string            `json:"command,omitempty" jsonschema:"构建命令；空 = 不构建"`
+	Env                    map[string]string `json:"env,omitempty"`
+	Artifact               string            `json:"artifact,omitempty" jsonschema:"产物（相对项目目录）：jar、程序、前端的输出目录；python、node 是要上传的目录，dotnet 是发布的输出目录；docker / compose 不填"`
+	Files                  []createFile      `json:"files,omitempty" jsonschema:"java、binary、docker、compose：附带文件（程序要读的配置文件、证书目录等），部署时放到版本目录里，随版本走"`
+	SharedBuild            bool              `json:"sharedBuild,omitempty"`
+	BuildGroup             string            `json:"buildGroup,omitempty"`
+	GroupCommand           string            `json:"groupCommand,omitempty"`
+	Module                 string            `json:"module,omitempty"`
+	Java                   string            `json:"java,omitempty" jsonschema:"服务器上 java 的路径（可选）"`
+	RuntimeJava            int               `json:"runtimeJava,omitempty" jsonschema:"由 Ferry 提供的 JDK 大版本，如 17"`
+	JvmArgs                []string          `json:"jvmArgs,omitempty"`
+	Args                   []string          `json:"args,omitempty"`
+	Port                   int               `json:"port,omitempty" jsonschema:"监听端口（健康检查、静态站点用）"`
+	Health                 string            `json:"health,omitempty" jsonschema:"tcp、http 或 none"`
+	HealthURL              string            `json:"healthUrl,omitempty"`
+	FileLogs               bool              `json:"fileLogs,omitempty"`
+	Proxy                  map[string]string `json:"proxy,omitempty" jsonschema:"static：路径前缀 → 后端地址"`
+	NoSPA                  bool              `json:"noSpa,omitempty"`
+	Exec                   []string          `json:"exec,omitempty" jsonschema:"python、node、dotnet：启动命令，每项一个参数（相对上传的目录），如 [\"python\", \"-m\", \"uvicorn\", \"main:app\", \"--port\", \"8000\"]、[\"node\", \"server.js\"]、[\"./MyApp\"]"`
+	ServiceEnv             map[string]string `json:"serviceEnv,omitempty" jsonschema:"python、node、dotnet、docker、compose：服务运行时的环境变量（如 PORT、ASPNETCORE_URLS）"`
+	Exclude                []string          `json:"exclude,omitempty" jsonschema:"python、node：不上传的文件（.venv、node_modules、.git 等默认就不传）"`
+	Registry               string            `json:"registry,omitempty" jsonschema:"python、node：服务器上装依赖用的镜像源（pip 的 index-url 或 npm registry；国内服务器建议填）"`
+	DockerBuild            string            `json:"dockerBuild,omitempty" jsonschema:"docker：本机 docker build 上下文目录（相对项目目录）"`
+	Dockerfile             string            `json:"dockerfile,omitempty" jsonschema:"docker：自定义 Dockerfile 路径（相对 dockerBuild）"`
+	DockerImage            string            `json:"dockerImage,omitempty" jsonschema:"docker：现成镜像名，或 build + transfer: registry 的推送目标"`
+	DockerTransfer         string            `json:"dockerTransfer,omitempty" jsonschema:"docker / compose：镜像传输方式（save 或 registry）"`
+	DockerPull             string            `json:"dockerPull,omitempty" jsonschema:"docker：镜像拉取策略（always、missing 或 never）"`
+	DockerPorts            []string          `json:"dockerPorts,omitempty" jsonschema:"docker：端口映射列表（如 [\"127.0.0.1:8080:8080\"]）"`
+	DockerVolumes          []string          `json:"dockerVolumes,omitempty" jsonschema:"docker：挂载卷列表（如 [\"${data}:/data\"]）"`
+	DockerNetwork          string            `json:"dockerNetwork,omitempty" jsonschema:"docker：容器网络（bridge / host / 自定义网络名）"`
+	DockerCommand          []string          `json:"dockerCommand,omitempty" jsonschema:"docker：覆盖容器启动命令参数（CMD）"`
+	DockerUser             string            `json:"dockerUser,omitempty" jsonschema:"docker：容器内运行用户（如 1000:1000）"`
+	ComposeFiles           []string          `json:"composeFiles,omitempty" jsonschema:"compose：compose 文件路径列表（相对项目目录，如 [\"compose.yaml\"]）"`
+	ComposeProject         string            `json:"composeProject,omitempty" jsonschema:"compose：docker compose -p 项目名（可选）"`
+	ComposePull            string            `json:"composePull,omitempty" jsonschema:"compose：纯 image 子服务拉取策略（always、missing 或 never）"`
+	ComposeProfiles        []string          `json:"composeProfiles,omitempty" jsonschema:"compose：启用的 --profile 列表"`
+	ComposeOneShotServices []string          `json:"composeOneShotServices,omitempty" jsonschema:"compose：允许正常退出（exit 0）的一次性初始化服务名列表（如 [\"migrate\"]）"`
+	ComposeSecretsServices []string          `json:"composeSecretsServices,omitempty" jsonschema:"compose：只向这些子服务注入应用密钥（不填 = 全部子服务）"`
 }
 
 type createFile struct {
@@ -164,7 +180,7 @@ func (s *server) addMoreTools(m *mcp.Server) {
 			return map[string]any{"file": pick.Name, "time": pick.Time, "files": files, "content": text}, nil
 		}))
 
-	const confirmHow = "和 deploy 一样：需要用户在 Ferry 设置里允许编程软件请求改动，每次都要用户确认（默认在 Ferry 桌面版弹窗，也可在设置里开启在编程软件中确认）；生产服务器不允许。最多等 40 秒，没结束用 task_status 查。"
+	const confirmHow = changeHow
 	addTool(s, m, &mcp.Tool{Name: "software_control", Title: "启停 Ferry 装的软件",
 		Description: "启动、停止或重启 Ferry 在服务器上装的软件（MySQL、Redis、Nacos 等；先用 server_software 看 instance）。" + confirmHow,
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(true), OpenWorldHint: ptr(true)}},
@@ -197,7 +213,7 @@ func (s *server) addMoreTools(m *mcp.Server) {
 		}))
 
 	addTool(s, m, &mcp.Tool{Name: "detect_project", Title: "识别项目",
-		Description: "识别一个目录里的后端 / 前端应用（Maven、Gradle、Go、Node 前端、Python 的 FastAPI / Flask / Django、Node 服务端的 NestJS / Next.js / Express、ASP.NET Core……），" +
+		Description: "识别一个目录里的后端 / 前端 / 容器应用（Maven、Gradle、Go、Node 前端、Python 的 FastAPI / Flask / Django、Node 服务端的 NestJS / Next.js / Express、ASP.NET Core、Dockerfile、Docker Compose……），" +
 			"给出建议的项目名、各应用的构建命令、产物、启动命令、端口。新建项目前先用它。只读，不改任何东西。",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}},
 		logged(s, "detect_project", func(ctx context.Context, in detectIn) (any, error) {
@@ -208,10 +224,8 @@ func (s *server) addMoreTools(m *mcp.Server) {
 		}))
 
 	addTool(s, m, &mcp.Tool{Name: "create_project", Title: "新建项目",
-		Description: "在 Ferry 里新建项目：按 spec 生成 ferry.yaml（已有文件不会覆盖），加进 Ferry 的项目列表。不连服务器、不部署。" +
-			"spec 照 detect_project 的结果填应用；服务器要用户提供地址、登录用户、部署目录、运行用户，不要自己编。" +
-			"每次都会展示要写入的 ferry.yaml 让用户确认（默认在 Ferry 桌面版弹窗，也可在设置里开启在编程软件中确认），用户同意后才创建。新服务器第一次连接前，用户还要在 Ferry 里核对主机公钥。" +
-			"最多等 40 秒，没结束用 task_status 查。",
+		Description: "在 Ferry 里新建项目：按 spec 生成 ferry.yaml（不覆盖已有文件）并加入项目列表，不连服务器、不部署。" +
+			"spec 照 detect_project 填应用，服务器信息由用户提供，不要编造。需展示 ferry.yaml 经用户确认后创建；新服务器首次连接前需核对主机公钥；超时返回 id 用 task_status 查。",
 		Annotations: &mcp.ToolAnnotations{OpenWorldHint: ptr(false)}},
 		loggedReq(s, "create_project", func(ctx context.Context, req *mcp.CallToolRequest, in createIn) (any, error) {
 			return s.create(ctx, req, in)
@@ -264,9 +278,27 @@ func createDetail(spec json.RawMessage) []string {
 		detail = append(detail, fmt.Sprintf("服务器 %s：%s@%s，部署目录 %s，运行用户 %s", t.Name, user, t.Host, orDash(t.Root), orDash(t.RunAs)))
 	}
 	for _, a := range sp.Apps {
-		line := fmt.Sprintf("应用 %s（%s）：构建 %s，产物 %s", a.Name, a.Type, orDash(a.Command), orDash(a.Artifact))
-		if len(a.Exec) > 0 {
-			line += "，启动 " + strings.Join(a.Exec, " ")
+		var line string
+		switch a.Type {
+		case "docker":
+			src := orDash(a.DockerImage)
+			if a.DockerBuild != "" {
+				src = "build " + a.DockerBuild
+				if a.DockerImage != "" {
+					src += " → " + a.DockerImage
+				}
+			}
+			line = fmt.Sprintf("应用 %s（docker）：镜像 %s", a.Name, src)
+			if len(a.DockerPorts) > 0 {
+				line += "，端口 " + strings.Join(a.DockerPorts, "、")
+			}
+		case "compose":
+			line = fmt.Sprintf("应用 %s（compose）：文件 %s", a.Name, orDash(strings.Join(a.ComposeFiles, "、")))
+		default:
+			line = fmt.Sprintf("应用 %s（%s）：构建 %s，产物 %s", a.Name, a.Type, orDash(a.Command), orDash(a.Artifact))
+			if len(a.Exec) > 0 {
+				line += "，启动 " + strings.Join(a.Exec, " ")
+			}
 		}
 		detail = append(detail, line)
 	}
@@ -325,9 +357,9 @@ func (s *server) addPrompts(m *mcp.Server) {
 			return text("排查应用故障", fmt.Sprintf(`用 Ferry 的工具排查 %s 上的应用 %s。现象：%s。
 步骤：
 1. list_projects 确认项目、服务器和应用名（没指定服务器时问我用哪台，生产服务器只看不改）。
-2. app_status 看是否在运行、端口、健康检查、当前版本。
-3. app_logs 看最近的日志；用 keyword 搜 ERROR、Exception、Caused by，找到第一处出错。需要时看 source=file 的日志文件。
-4. 用 run_command 运行固定诊断，端口和日志请使用相应的结构化工具。
+2. app_status 与 app_info 看是否在运行、端口、健康检查、当前版本；Docker / Compose 应用重点看容器状态、OOM 记录、挂载卷及 composeServices 各子服务状态。
+3. app_logs 看最近的日志（Compose 应用可按 service 只查异常子服务）；用 keyword 搜 ERROR、Exception、Caused by，找到第一处出错。需要时看 source=file 的日志文件。
+4. 用 run_command 运行固定诊断（如 df -h、free -h、docker system df、docker stats --no-stream），端口和日志请使用相应的结构化工具。
 5. 对照代码找原因，给出结论和依据（哪条日志、哪个命令的输出）和修改建议。不要自己部署或重启，要做的话先问我。`,
 				where(a), a["app"], orDash(a["symptom"]))), nil
 		})
@@ -351,7 +383,7 @@ func (s *server) addPrompts(m *mcp.Server) {
 1. list_projects 确认项目、目标是否为生产环境及本机缺失项（machine）。
 2. app_status 看应用当前状态与是否有别人正在部署（busy）。
 3. deploy_changes 看这次上线会包含的提交、systemd 单元变化与附带文件变化（注意 warn 字段）。
-4. preflight 检查磁盘空间、JDK / 运行环境、目录权限与端口占用。
+4. preflight 检查磁盘空间、JDK / 运行环境、Docker Engine 与 Compose v2、镜像存储空间、目录权限与端口占用（注意容器非回环端口绕过防火墙警告）。
 5. 汇总检查结论、风险点与建议部署参数，等我确认后再决定是否部署。`, where(a), orDash(a["app"]))), nil
 		})
 	m.AddPrompt(&mcp.Prompt{Name: "db_diagnose", Title: "排查数据库问题",

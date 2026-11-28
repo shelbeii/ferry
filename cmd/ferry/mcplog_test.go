@@ -10,7 +10,9 @@ import (
 	"time"
 
 	"github.com/captain/ferry/internal/appdir"
+	"github.com/captain/ferry/internal/dbx"
 	"github.com/captain/ferry/internal/mcpserver"
+	sqlite "github.com/ncruces/go-sqlite3/driver"
 )
 
 func TestMCPLog(t *testing.T) {
@@ -144,5 +146,50 @@ func TestMCPLogChannelAndDownloadsAndExecCLI(t *testing.T) {
 	b, _ := os.ReadFile(cfgPath)
 	if !strings.Contains(string(b), "10.0.0.99") {
 		t.Fatalf("mcp-exec config-edit 未落盘：%s", b)
+	}
+
+	// 4. mcp-exec 批量改数据库（2 个 SQLite 库一次执行）
+	mkDB := func(name string) (*dbx.Conn, string) {
+		f := filepath.Join(execDir, name+".sqlite")
+		db, err := sqlite.Open(filepath.ToSlash(f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec("CREATE TABLE items(id INT, value INT); INSERT INTO items VALUES (1, 1)"); err != nil {
+			db.Close()
+			t.Fatal(err)
+		}
+		db.Close()
+		cn, err := dbx.Save(dbx.Conn{Kind: dbx.SQLite, Name: name, File: f, AI: true, AIWrite: true}, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cn, f
+	}
+	cnA, fileA := mkDB("cli-a")
+	cnB, fileB := mkDB("cli-b")
+	batchDBReq, _ := json.Marshal(map[string]any{
+		"action": "db-exec",
+		"dbKind": "sqlite",
+		"stmts":  []string{"UPDATE items SET value = 123 WHERE id = 1"},
+		"dbTargets": []map[string]any{
+			{"db": cnA.ID, "dbName": cnA.Name, "dbKind": "sqlite", "dbCheck": cnA.ApprovalKey()},
+			{"db": cnB.ID, "dbName": cnB.Name, "dbKind": "sqlite", "dbCheck": cnB.ApprovalKey()},
+		},
+	})
+	if out, code = runCLI(t, map[string]string{"FERRY_MCP_REQ": string(batchDBReq)}, "mcp-exec", "--json"); code != 0 || !strings.Contains(out, `"succeeded":2`) {
+		t.Fatalf("mcp-exec 批量改库失败：%d %s", code, out)
+	}
+	for _, f := range []string{fileA, fileB} {
+		db, err := sqlite.Open(filepath.ToSlash(f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var v int
+		if err := db.QueryRow("SELECT value FROM items WHERE id = 1").Scan(&v); err != nil || v != 123 {
+			db.Close()
+			t.Fatalf("%s 应更新为 123，实际 %d (%v)", f, v, err)
+		}
+		db.Close()
 	}
 }

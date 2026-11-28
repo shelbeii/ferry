@@ -28,15 +28,20 @@ func TestTools(t *testing.T) {
 	}
 	byName := map[string]ToolInfo{}
 	for _, tl := range tools {
-		got = append(got, tl.Name)
+		if tl.Enabled {
+			got = append(got, tl.Name)
+		}
 		byName[tl.Name] = tl
 	}
 	if tools[0].Name != "list_projects" {
 		t.Errorf("第一个应该是 list_projects：%s", tools[0].Name)
 	}
+	if cc := byName["confirm_change"]; cc.Name == "" || cc.Enabled {
+		t.Errorf("默认未开启两段式确认时 confirm_change 应存在于目录但 Enabled=false：%+v", cc)
+	}
 	slices.Sort(got)
 	if !slices.Equal(got, want) {
-		t.Fatalf("工具：%v，应该是 %v", got, want)
+		t.Fatalf("当前可见工具：%v，应该是 %v", got, want)
 	}
 
 	if d := byName["deploy"]; !d.Change || !d.Server || d.Title == "" || d.Description == "" {

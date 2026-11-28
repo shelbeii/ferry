@@ -130,11 +130,11 @@ func mcpDownloadsCmd(c *cli, cio *cliIO, js *ui.JSON, st settings.Settings, fail
 	}
 }
 
-// mcpToolsCmd ferry mcp-tools：编程软件能用的 MCP 工具（桌面版「MCP 工具列表」用）。
+// mcpToolsCmd ferry mcp-tools：编程软件能用的 MCP 工具与分组信息（桌面版「MCP 工具列表」与「设置 → 命令行与 MCP」用）。
 func mcpToolsCmd(cio *cliIO, js *ui.JSON) int {
 	tools := mcpserver.Tools(Version)
 	if js != nil {
-		js.Result(true, map[string]any{"tools": tools}, nil)
+		js.Result(true, map[string]any{"tools": tools, "groups": mcpserver.ToolGroups(Version)}, nil)
 		return 0
 	}
 	for _, t := range tools {

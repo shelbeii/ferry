@@ -415,7 +415,21 @@ func executeConfigEdit(st settings.Settings, r approve.Request) (any, error) {
 	return engine.ConfigPlanResult(plan, true), nil
 }
 
+type batchDBItemResult struct {
+	DB       string            `json:"db"`
+	Name     string            `json:"name"`
+	Target   string            `json:"target,omitempty"`
+	Database string            `json:"database,omitempty"`
+	OK       bool              `json:"ok"`
+	Error    string            `json:"error,omitempty"`
+	Skipped  bool              `json:"skipped,omitempty"`
+	Result   *dbx.AIExecResult `json:"result,omitempty"`
+}
+
 func executeDB(ctx context.Context, st settings.Settings, r approve.Request, rep engine.Reporter, pool *engine.Pool, getenv func(string) string) (any, error) {
+	if len(r.DBTargets) > 0 {
+		return executeDBBatch(ctx, st, r, rep, pool, getenv)
+	}
 	cn, err := dbx.Get(r.DB)
 	if err != nil {
 		return nil, err
@@ -433,6 +447,10 @@ func executeDB(ctx context.Context, st settings.Settings, r approve.Request, rep
 	if err := dbx.CheckAIWriteStmts(cn.Kind, r.Database, r.Stmts); err != nil {
 		return nil, err
 	}
+	return execOneDB(ctx, st, cn, f, t, r.Database, r.Stmts, "", rep, pool, getenv)
+}
+
+func execOneDB(ctx context.Context, st settings.Settings, cn *dbx.Conn, f *config.File, t *config.Target, database string, stmts []string, prefix string, rep engine.Reporter, pool *engine.Pool, getenv func(string) string) (*dbx.AIExecResult, error) {
 	e := &engine.Engine{Rep: rep, Settings: st, AcceptNewHostKey: st.Connect.AcceptNewHostKey, Pool: pool, Ctx: ctx, Getenv: getenv}
 	cl, release, err := e.OpenAIDB(cn)
 	if err != nil {
@@ -445,8 +463,8 @@ func executeDB(ctx context.Context, st settings.Settings, r approve.Request, rep
 	} else if cn.Kind == dbx.MongoDB {
 		unit = "操作"
 	}
-	rep.Step("在 %s 执行 %d 条%s", cn.Name, len(r.Stmts), unit)
-	res, err := cl.AIExec(ctx, r.Database, r.Stmts)
+	rep.Step("%s在 %s 执行 %d 条%s", prefix, cn.Name, len(stmts), unit)
+	res, err := cl.AIExec(ctx, database, stmts)
 	if err == nil && !res.OK {
 		err = engine.AIExecError(res)
 	}
@@ -455,10 +473,10 @@ func executeDB(ctx context.Context, st settings.Settings, r approve.Request, rep
 	if cn.Kind == dbx.Redis {
 		kind = "redis-exec"
 	}
-	if r.Database != "" {
-		obj += " / " + r.Database
+	if database != "" {
+		obj += " / " + database
 	}
-	detail := strings.Join(r.Stmts, ";\n")
+	detail := strings.Join(stmts, ";\n")
 	if f != nil && t != nil {
 		ae := &engine.Engine{File: f, Rep: quiet{}, Settings: st, AcceptNewHostKey: st.Connect.AcceptNewHostKey, Pool: pool, Ctx: ctx, Getenv: getenv}
 		ae.Audit(t.Name, kind, obj, detail, err)
@@ -466,9 +484,134 @@ func executeDB(ctx context.Context, st settings.Settings, r approve.Request, rep
 		engine.AuditLocal(e.Actor(), kind, obj, detail, err)
 	}
 	if err != nil {
-		return nil, err
+		return res, err
 	}
 	return res, nil
+}
+
+func executeDBBatch(ctx context.Context, st settings.Settings, r approve.Request, rep engine.Reporter, pool *engine.Pool, getenv func(string) string) (any, error) {
+	if len(r.DBTargets) > maxBatchDBTargets {
+		return nil, fmt.Errorf("一次最多批量操作 %d 个数据库连接", maxBatchDBTargets)
+	}
+	onFail, err := normalizeDBOnFailure(r.OnFailure)
+	if err != nil {
+		return nil, err
+	}
+	// 执行前先把全部目标的权限、快照与语句校验一遍，任何一个被篡改则整批中止
+	resolved := make([]resolvedDBTarget, 0, len(r.DBTargets))
+	seen := map[string]bool{}
+	var commonKind string
+	for _, item := range r.DBTargets {
+		cn, err := dbx.Get(item.DB)
+		if err != nil {
+			return nil, err
+		}
+		if item.DBCheck != "" && cn.ApprovalKey() != item.DBCheck {
+			return nil, fmt.Errorf("数据库连接「%s」配置在确认之后被改过了，没有执行：请重新发起", cn.Name)
+		}
+		if item.DBKind != "" && item.DBKind != cn.Kind {
+			return nil, fmt.Errorf("数据库连接「%s」类型已改动，请重新发起", cn.Name)
+		}
+		if commonKind == "" {
+			commonKind = cn.Kind
+		} else if cn.Kind != commonKind {
+			return nil, fmt.Errorf("批量执行要求所有连接为同一种数据库类型，不能混用 %s 与 %s（%s）", kindName(commonKind), kindName(cn.Kind), cn.Name)
+		}
+		f, t, err := DBChangeAllowed(st, cn)
+		if err != nil {
+			return nil, err
+		}
+		db := strings.TrimSpace(item.Database)
+		if db == "" {
+			db = cn.Database
+		}
+		key := cn.ID + "\x00" + strings.ToLower(db)
+		if seen[key] {
+			return nil, fmt.Errorf("批量目标里有重复的数据库：「%s」/「%s」", cn.Name, db)
+		}
+		seen[key] = true
+		if err := dbx.CheckAIWriteStmts(cn.Kind, db, r.Stmts); err != nil {
+			return nil, err
+		}
+		resolved = append(resolved, resolvedDBTarget{cn: cn, database: db, f: f, t: t})
+	}
+
+	items := make([]batchDBItemResult, 0, len(resolved))
+	succeeded, failed, skipped := 0, 0, 0
+	var firstErr string
+	for i, rt := range resolved {
+		targetName := ""
+		if rt.t != nil {
+			targetName = rt.t.Name
+		}
+		if err := ctx.Err(); err != nil {
+			for _, rem := range resolved[i:] {
+				remTarget := ""
+				if rem.t != nil {
+					remTarget = rem.t.Name
+				}
+				items = append(items, batchDBItemResult{
+					DB: rem.cn.ID, Name: rem.cn.Name, Target: remTarget, Database: rem.database,
+					Skipped: true, Error: "已取消",
+				})
+				skipped++
+			}
+			if firstErr == "" {
+				firstErr = "已取消"
+			}
+			break
+		}
+		prefix := fmt.Sprintf("[%d/%d] ", i+1, len(resolved))
+		res, err := execOneDB(ctx, st, rt.cn, rt.f, rt.t, rt.database, r.Stmts, prefix, rep, pool, getenv)
+		entry := batchDBItemResult{
+			DB:       rt.cn.ID,
+			Name:     rt.cn.Name,
+			Target:   targetName,
+			Database: rt.database,
+			OK:       err == nil,
+			Result:   res,
+		}
+		if err != nil {
+			entry.Error = err.Error()
+			failed++
+			if firstErr == "" {
+				firstErr = fmt.Sprintf("%s：%s", rt.cn.Name, err.Error())
+			}
+			items = append(items, entry)
+			if onFail != "continue" {
+				for _, rem := range resolved[i+1:] {
+					remTarget := ""
+					if rem.t != nil {
+						remTarget = rem.t.Name
+					}
+					items = append(items, batchDBItemResult{
+						DB: rem.cn.ID, Name: rem.cn.Name, Target: remTarget, Database: rem.database,
+						Skipped: true, Error: fmt.Sprintf("前一个数据库（%s）执行失败，已按 stop 策略中止", rt.cn.Name),
+					})
+					skipped++
+				}
+				break
+			}
+			continue
+		}
+		succeeded++
+		items = append(items, entry)
+	}
+
+	out := map[string]any{
+		"ok":        failed == 0 && skipped == 0,
+		"batch":     true,
+		"total":     len(resolved),
+		"succeeded": succeeded,
+		"failed":    failed,
+		"skipped":   skipped,
+		"onFailure": onFail,
+		"results":   items,
+	}
+	if failed > 0 || skipped > 0 {
+		return out, fmt.Errorf("批量改数据库：%d/%d 成功，%d 失败，%d 跳过（%s）", succeeded, len(resolved), failed, skipped, firstErr)
+	}
+	return out, nil
 }
 
 // ---------------------------------------------------------------- directReporter

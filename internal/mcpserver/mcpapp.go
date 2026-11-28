@@ -241,6 +241,10 @@ func (s *server) startMCPAppConfirm(r approve.Request, prepareToken string, desk
 	if r.DBEstimate != "" {
 		modelSummary["dbEstimate"] = r.DBEstimate
 	}
+	if len(r.DBTargets) > 1 {
+		modelSummary["dbTargets"] = len(r.DBTargets)
+		modelSummary["onFailure"] = cmp.Or(r.OnFailure, "stop")
+	}
 
 	// 供 MCP App 卡片渲染的结构化数据（含 appToken 和脱敏后的完整预览）
 	cardData := map[string]any{
@@ -260,6 +264,8 @@ func (s *server) startMCPAppConfirm(r approve.Request, prepareToken string, desk
 		"database":      r.Database,
 		"dbEstimate":    r.DBEstimate,
 		"dbEstimateMax": r.DBEstimateMax,
+		"dbTargets":     r.DBTargets,
+		"onFailure":     r.OnFailure,
 		"config":        r.Config,
 		"danger":        r.Danger,
 		"detail":        r.Detail,

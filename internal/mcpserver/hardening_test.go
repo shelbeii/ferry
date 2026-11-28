@@ -812,3 +812,122 @@ func TestReadTimeoutAndAppCardExpiryDeletionAndPrecheckReuse(t *testing.T) {
 		t.Fatal("到期的 appCard 应已从 map 删除")
 	}
 }
+
+func TestToolGroupsFilteringDynamicInstructionsAndListChanged(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("FERRY_HOME", home)
+	appdir.Reset()
+	t.Cleanup(appdir.Reset)
+
+	oldWatch := settingsWatchInterval
+	settingsWatchInterval = 40 * time.Millisecond
+	t.Cleanup(func() { settingsWatchInterval = oldWatch })
+
+	// 1. 验证分组覆盖率：全部已注册工具之和等于 ToolGroups 汇总
+	allTools := Tools("test")
+	groups := ToolGroups("test")
+	groupSum := 0
+	for _, g := range groups {
+		groupSum += g.Count
+	}
+	if groupSum != len(allTools) {
+		t.Fatalf("ToolGroups 计数之和 %d 与工具总数 %d 不一致", groupSum, len(allTools))
+	}
+	for _, tl := range allTools {
+		if tl.Group == "" || tl.GroupLabel == "" {
+			t.Fatalf("工具 %s 缺少分组信息：%+v", tl.Name, tl)
+		}
+	}
+
+	// 2. 验证默认设置隐藏 confirm_change；开启两段式确认后自动出现
+	st := settings.Defaults()
+	st.MCP.HideChangesWhenReadOnly = true
+	st.MCP.DisabledToolGroups = []string{"database", "network", "invalid_group"}
+	if err := settings.Save(st); err != nil {
+		t.Fatal(err)
+	}
+	loadedSt, _ := settings.Load()
+	if len(loadedSt.MCP.DisabledToolGroups) != 2 || loadedSt.MCP.DisabledToolGroups[0] != "database" || loadedSt.MCP.DisabledToolGroups[1] != "network" {
+		t.Fatalf("DisabledToolGroups 规范化异常：%v", loadedSt.MCP.DisabledToolGroups)
+	}
+
+	srv, closeSrv := New(Options{Version: "test", Dir: t.TempDir()})
+	t.Cleanup(closeSrv)
+	ct, stTr := mcp.NewInMemoryTransports()
+	ctx := context.Background()
+	if _, err := srv.Connect(ctx, stTr, nil); err != nil {
+		t.Fatal(err)
+	}
+	listChangedCh := make(chan struct{}, 4)
+	c := mcp.NewClient(&mcp.Implementation{Name: "group-ide", Version: "1.0"}, &mcp.ClientOptions{
+		ToolListChangedHandler: func(context.Context, *mcp.ToolListChangedRequest) {
+			select {
+			case listChangedCh <- struct{}{}:
+			default:
+			}
+		},
+	})
+	cs, err := c.Connect(ctx, ct, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cs.Close() })
+
+	// 检查动态 Instructions 包含只读隐藏提示与已关闭模块提示（不让 AI 误认为 Ferry 缺少能力）
+	initRes := cs.InitializeResult()
+	if initRes == nil || !strings.Contains(initRes.Instructions, "当前为只读模式") || !strings.Contains(initRes.Instructions, "数据库与 Redis") || !strings.Contains(initRes.Instructions, "端口、防火墙与 SSH 会话") {
+		t.Fatalf("动态 instructions 应明确提示隐藏与关闭的模块：%v", initRes)
+	}
+
+	list1, err := cs.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasTool := func(lr *mcp.ListToolsResult, name string) bool {
+		for _, tl := range lr.Tools {
+			if tl.Name == name {
+				return true
+			}
+		}
+		return false
+	}
+	for _, hidden := range []string{"db_connections", "db_query", "redis_query", "server_ports", "ssh_sessions", "deploy", "app_control", "write_file", "confirm_change"} {
+		if hasTool(list1, hidden) {
+			t.Fatalf("工具 %s 在当前设置下应被隐藏", hidden)
+		}
+	}
+	for _, visible := range []string{"list_projects", "app_status", "app_logs", "files_list", "create_project", "config_get"} {
+		if !hasTool(list1, visible) {
+			t.Fatalf("工具 %s 在当前设置下应保持可见", visible)
+		}
+	}
+
+	// 直接调用已关闭模块的工具应返回明确可操作的错误提示
+	if txt, isErr := callText(t, cs, "db_connections", map[string]any{}); !isErr || !strings.Contains(txt, "数据库与 Redis") || !strings.Contains(txt, "MCP 工具范围") {
+		t.Fatalf("关闭模块后直接调用应报错并引导开启：%v %s", isErr, txt)
+	}
+
+	// 3. 修改设置（打开改动权限、两段式确认并恢复全部模块）：应自动推送 notifications/tools/list_changed
+	st.MCP.AllowChanges = true
+	st.MCP.ConfirmIn = "client"
+	st.MCP.ClientConfirmFallback = "two_step"
+	st.MCP.DisabledToolGroups = nil
+	if err := settings.Save(st); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-listChangedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("修改 settings.json 后未收到 notifications/tools/list_changed 推送")
+	}
+
+	list2, err := cs.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, restored := range []string{"db_connections", "server_ports", "deploy", "app_control", "write_file", "confirm_change"} {
+		if !hasTool(list2, restored) {
+			t.Fatalf("重新开启权限与模块后，工具 %s 应立即恢复可见", restored)
+		}
+	}
+}

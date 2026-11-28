@@ -84,7 +84,7 @@ func (s *server) addExtraTools(m *mcp.Server) {
 		}))
 
 	addTool(s, m, &mcp.Tool{Name: "preflight", Title: "部署前检查",
-		Description: "检查服务器能不能部署这些应用：磁盘空间、运行用户、Java 版本、端口占用、目录权限、systemd 等，列出问题和部署时会自动修正的权限。只检查，不改动服务器。部署失败、新服务器第一次部署前用它。",
+		Description: "检查服务器能不能部署这些应用：磁盘空间、运行用户、Java / 运行环境版本、Docker Engine 与 Compose v2 及镜像目录剩余空间、SELinux 卷标签与非回环端口绕过防火墙告警、端口占用、目录权限、systemd 等，列出问题和部署时会自动修正的权限。只检查，不改动服务器。部署失败、新服务器第一次部署前用它。",
 		Annotations: readOnly},
 		logged(s, "preflight", func(ctx context.Context, in preflightIn) (any, error) {
 			return s.withEngine(ctx, in.Project, in.Target, func(e *engine.Engine, t string) (any, error) {
@@ -133,7 +133,7 @@ func (s *server) addExtraTools(m *mcp.Server) {
 			})
 		}))
 
-	const how = "和 deploy 一样：需要用户在 Ferry 设置里允许编程软件请求改动，每次都要用户确认（默认在 Ferry 桌面版弹窗，也可在设置里开启在编程软件中确认，高危操作默认仍在桌面端确认）；生产服务器、「新建连接」的服务器不允许。最多等 40 秒，没结束用 task_status 查。"
+	const how = changeHow
 	addTool(s, m, &mcp.Tool{Name: "ssh_disconnect", Title: "断开 SSH 连接",
 		Description: "断开服务器上的 SSH 连接（先用 ssh_sessions 看 pid），里面正在运行的命令会被结束。对方可以重新连上：不想让他再连，要改密码或去掉他的公钥。" +
 			"Ferry 自己正在用的连接不能断开。" + how,

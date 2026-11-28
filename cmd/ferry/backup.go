@@ -28,7 +28,7 @@ func backupCmd(c *cli, e *engine.Engine, js *ui.JSON, con *ui.Console, fail func
 		}
 		return ""
 	}
-	o := engine.BackupOptions{Name: arg(2), File: arg(3), Force: c.has("force")}
+	o := engine.BackupOptions{Name: arg(2), File: arg(3), Force: c.has("force"), IncludeFiles: c.has("with-files")}
 	switch action {
 	case "status", "on", "off":
 		if len(c.pos) > 2 {

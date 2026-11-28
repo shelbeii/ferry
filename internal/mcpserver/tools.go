@@ -7,11 +7,14 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// ToolInfo 一个 MCP 工具（桌面版「MCP 工具列表」看的）：名称、作用、参数。
+// ToolInfo 一个 MCP 工具（桌面版「MCP 工具列表」看的）：名称、作用、参数、所属模块与当前可见状态。
 type ToolInfo struct {
 	Name        string `json:"name"`
 	Title       string `json:"title"`
 	Description string `json:"description"`
+	Group       string `json:"group"`
+	GroupLabel  string `json:"groupLabel"`
+	Enabled     bool   `json:"enabled"`
 	// Change 改动服务器或本机（新建项目），每次要用户在桌面版确认
 	Change bool `json:"change"`
 	// Server 要连服务器（否则只看本机的项目、构建日志、改动的进展）
@@ -38,15 +41,22 @@ func addTool[In, Out any](s *server, m *mcp.Server, t *mcp.Tool, h mcp.ToolHandl
 		t.Meta["ui/resourceUri"] = confirmAppURI
 	}
 	mcp.AddTool(m, t, h)
-	info := ToolInfo{Name: t.Name, Title: t.Title, Description: t.Description, Params: []ParamInfo{}}
+	grp := toolGroup(t.Name)
+	info := ToolInfo{Name: t.Name, Title: t.Title, Description: t.Description, Group: grp, GroupLabel: toolGroupLabel(grp), Params: []ParamInfo{}}
 	if a := t.Annotations; a != nil {
 		info.Change = !a.ReadOnlyHint
 		info.Server = a.OpenWorldHint != nil && *a.OpenWorldHint
 	}
+	st, _ := loadSettingsCached()
+	info.Enabled = toolVisible(st, t.Name, info.Change)
 	if in, err := jsonschema.For[In](nil); err == nil {
 		info.Params = params(in, "", 0, info.Params)
 	}
 	s.tools = append(s.tools, info)
+	if s.toolChange == nil {
+		s.toolChange = map[string]bool{}
+	}
+	s.toolChange[t.Name] = info.Change
 }
 
 // params 把对象的字段按顺序展开（最多四层）。

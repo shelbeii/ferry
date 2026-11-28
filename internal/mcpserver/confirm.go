@@ -267,6 +267,13 @@ func (s *server) sweepPendingLocked(now time.Time) {
 func targetSummary(r approve.Request) string {
 	switch {
 	case r.Action == "db-exec":
+		if len(r.DBTargets) > 1 {
+			parts := make([]string, 0, len(r.DBTargets))
+			for _, t := range r.DBTargets {
+				parts = append(parts, formatDBTargetSummary(t))
+			}
+			return fmt.Sprintf("批量 %d 个库：%s", len(r.DBTargets), strings.Join(parts, "、"))
+		}
 		db := r.Database
 		if r.DBKind == "redis" {
 			db = "db" + strings.TrimPrefix(strings.ToLower(orZero(r.Database)), "db")
@@ -307,6 +314,20 @@ func confirmForm(r approve.Request, desktopOnline bool) *mcp.ElicitParams {
 	}
 	if r.DBEstimate != "" {
 		fmt.Fprintf(&b, "预计影响行数（EXPLAIN 估算）：%s\n", r.DBEstimate)
+	}
+	if len(r.DBTargets) > 1 {
+		policy := "遇错即停"
+		if r.OnFailure == "continue" {
+			policy = "遇错继续其余库并汇总"
+		}
+		fmt.Fprintf(&b, "批量目标（共 %d 个，失败策略：%s）：\n", len(r.DBTargets), policy)
+		for i, t := range r.DBTargets {
+			line := fmt.Sprintf("  %d. %s", i+1, formatDBTargetSummary(t))
+			if t.Estimate != "" {
+				line += "（预计：" + t.Estimate + "）"
+			}
+			b.WriteString(line + "\n")
+		}
 	}
 	for _, d := range r.Detail {
 		b.WriteString(d + "\n")
@@ -669,6 +690,10 @@ func (s *server) startTwoStepConfirm(r approve.Request, prepareToken string, des
 	if r.DBEstimate != "" {
 		out["dbEstimate"] = r.DBEstimate
 	}
+	if len(r.DBTargets) > 1 {
+		out["dbTargets"] = r.DBTargets
+		out["onFailure"] = cmp.Or(r.OnFailure, "stop")
+	}
 	if r.Content != "" {
 		out["content"] = r.Content
 	}
@@ -743,9 +768,13 @@ func (s *server) confirmChange(ctx context.Context, req *mcp.CallToolRequest, in
 }
 
 func writeClientConfirmLog(r approve.Request, channel, answer, verdict string, took time.Duration) {
+	target := r.Target
+	if r.Action == "db-exec" && len(r.DBTargets) > 1 {
+		target = targetSummary(r)
+	}
 	args, _ := json.Marshal(map[string]any{
 		"project": r.Project,
-		"target":  r.Target,
+		"target":  target,
 		"action":  cmp.Or(actionNames[r.Action], r.Action),
 		"channel": channel,
 		"answer":  answer,
@@ -833,9 +862,13 @@ func (s *server) finishOp(o *op, r approve.Request, d approve.Decision, out *app
 	if ch == "" && !r.ClientConfirmed && err == nil {
 		ch = "desktop"
 	}
+	target := r.Target
+	if r.Action == "db-exec" && len(r.DBTargets) > 1 {
+		target = targetSummary(r)
+	}
 	args, _ := json.Marshal(map[string]any{
 		"project": r.Project,
-		"target":  r.Target,
+		"target":  target,
 		"apps":    r.Apps,
 		"name":    cmp.Or(r.Software, r.Backup),
 		"port":    r.Port,

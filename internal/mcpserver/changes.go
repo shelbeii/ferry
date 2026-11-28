@@ -144,17 +144,17 @@ func validPort(s string) bool {
 	return n <= 65535
 }
 
+// changeHow 改动工具通用的精简确认与超时提示（详细确认渠道规则已在顶层 instructions 统一说明）。
+const changeHow = "需开启改动权限并经用户确认；非生产目标；超时返回 id 用 task_status 查。"
+
 func (s *server) addChangeTools(m *mcp.Server) {
 	change := func() *mcp.ToolAnnotations {
 		return &mcp.ToolAnnotations{DestructiveHint: ptr(true), OpenWorldHint: ptr(true)}
 	}
-	const how = "需要用户在 Ferry 设置里允许编程软件请求改动；每次都要用户确认（默认在 Ferry 桌面版弹窗，也可在设置里开启在编程软件中确认）；生产服务器不允许。" +
-		"最多等 40 秒：结束了直接返回结果，没结束返回 id 和当前进展，再用 task_status 查。"
 	addTool(s, m, &mcp.Tool{Name: "deploy", Title: "部署",
 		Description: "把项目里的应用部署到某台服务器：先在本机构建（skipBuild 时跳过），上传，逐个切换到新版本并等健康检查通过；失败自动回滚该应用。" +
 			"一次部署到几台时用 targets 写全：构建一次、同时上传，再按切换方式切换（batch 一次几台、canary 先发几台后让用户确认、onFailure: rollback 有一台失败就把已切换的回滚，" +
-			"不填用 ferry.yaml 的 rollout，用 config_get 看 rollout）。" +
-			how + "构建失败时结果里有构建输出的最后几十行。",
+			"不填用 ferry.yaml 的 rollout，用 config_get 看 rollout）。构建失败时结果含构建输出末尾。" + changeHow,
 		Annotations: change()},
 		loggedReq(s, "deploy", func(ctx context.Context, req *mcp.CallToolRequest, in deployIn) (any, error) {
 			if len(in.Apps) == 0 {
@@ -180,7 +180,7 @@ func (s *server) addChangeTools(m *mcp.Server) {
 
 	addTool(s, m, &mcp.Tool{Name: "app_control", Title: "启动 / 停止 / 重启应用",
 		Description: "启动、停止或重启项目里的应用（等健康检查通过）。停止同时取消开机自启（服务器重启后不会自己起来），启动、重启后恢复。" +
-			"定时任务（写了 job 的）：停止 = 关掉定时器（到点不再运行），启动 = 打开定时器（不会马上运行；要马上运行用 run_job）。" + how,
+			"定时任务（写了 job 的）：停止 = 关掉定时器（到点不再运行），启动 = 打开定时器（不会马上运行；要马上运行用 run_job）。" + changeHow,
 		Annotations: change()},
 		loggedReq(s, "app_control", func(ctx context.Context, req *mcp.CallToolRequest, in controlIn) (any, error) {
 			if in.Action != "start" && in.Action != "stop" && in.Action != "restart" {
@@ -193,7 +193,7 @@ func (s *server) addChangeTools(m *mcp.Server) {
 		}))
 
 	addTool(s, m, &mcp.Tool{Name: "rollback", Title: "回滚",
-		Description: "把项目里的某个应用切回服务器上保留的旧版本（先用 app_releases 看有哪些版本）。" + how,
+		Description: "把项目里的某个应用切回服务器上保留的旧版本（先用 app_releases 看有哪些版本）。" + changeHow,
 		Annotations: change()},
 		loggedReq(s, "rollback", func(ctx context.Context, req *mcp.CallToolRequest, in rollbackIn) (any, error) {
 			if in.App == "" {
@@ -543,6 +543,18 @@ func preview(e *engine.Engine, target string, r approve.Request) []string {
 		if t, err := e.File.Target(target); err == nil {
 			if apps, err := e.File.Select(t, r.Apps); err == nil {
 				for _, a := range apps {
+					if a.Type == proto.TypeDocker && a.Docker != nil {
+						src := a.Docker.Image
+						if a.Docker.Build != "" {
+							src = "本机 docker build " + a.Docker.Build
+							if a.Docker.Image != "" {
+								src += " → " + a.Docker.Image
+							}
+						}
+						out = append(out, fmt.Sprintf("%s 容器镜像：%s（传输 %s）", a.Name, src, a.Docker.TransferOr()))
+					} else if a.Type == proto.TypeCompose && a.Compose != nil {
+						out = append(out, fmt.Sprintf("%s Compose 编排：%s（项目 %s）", a.Name, strings.Join(a.Compose.File, "、"), a.ComposeProjectName()))
+					}
 					s, err := engine.Spec(e.File, t, a)
 					if err != nil || s.Hooks == nil {
 						continue
@@ -852,6 +864,11 @@ func opTitle(r approve.Request) string {
 		unit := "语句"
 		if r.DBKind == "redis" {
 			unit = "命令"
+		} else if r.DBKind == "mongodb" {
+			unit = "操作"
+		}
+		if len(r.DBTargets) > 1 {
+			return fmt.Sprintf("批量%s %d 个库（%d 条%s）", actionNames[r.Action], len(r.DBTargets), len(r.Stmts), unit)
 		}
 		return fmt.Sprintf("%s %s（%d 条%s）", actionNames[r.Action], r.DBName, len(r.Stmts), unit)
 	case r.Action == "secret":

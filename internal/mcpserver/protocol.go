@@ -144,9 +144,7 @@ func parseTargetStatusURI(uri string) (project, target string, ok bool) {
 	return p, t, true
 }
 
-// uiMetaMiddleware 在「桌面端弹窗确认」模式下剥离 tools/list 返回里的 _meta.ui 元数据，
-// 避免支持 MCP Apps 的客户端在走桌面确认时仍渲染空白或通用 JSON 卡片。
-// 不改变对外注册的工具清单（工具数量与名称保持不变）。
+// uiMetaMiddleware 处理 initialize 动态指令、tools/list 按设置裁剪可见工具与剥离桌面模式 _meta.ui。
 func (s *server) uiMetaMiddleware(next mcp.MethodHandler) mcp.MethodHandler {
 	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 		if req != nil {
@@ -155,29 +153,46 @@ func (s *server) uiMetaMiddleware(next mcp.MethodHandler) mcp.MethodHandler {
 			}
 		}
 		res, err := next(ctx, method, req)
-		if err != nil || method != "tools/list" {
+		if err != nil {
 			return res, err
+		}
+		if method == "initialize" {
+			if ir, ok := res.(*mcp.InitializeResult); ok && ir != nil {
+				st, _ := loadSettingsCached()
+				cp := *ir
+				cp.Instructions = buildInstructions(st)
+				return &cp, nil
+			}
+			return res, nil
+		}
+		if method != "tools/list" {
+			return res, nil
 		}
 		lr, ok := res.(*mcp.ListToolsResult)
 		if !ok || lr == nil || len(lr.Tools) == 0 {
-			return res, err
+			return res, nil
 		}
 		st, _ := loadSettingsCached()
-		if st.MCP.ConfirmInClient() {
-			return res, err
-		}
-		cloned := make([]*mcp.Tool, len(lr.Tools))
+		stripUI := !st.MCP.ConfirmInClient()
+		filtered := make([]*mcp.Tool, 0, len(lr.Tools))
 		changed := false
-		for i, t := range lr.Tools {
-			if t == nil || t.Meta == nil {
-				cloned[i] = t
+		for _, t := range lr.Tools {
+			if t == nil {
+				continue
+			}
+			isChange := s.toolChange[t.Name]
+			if !toolVisible(st, t.Name, isChange) {
+				changed = true
+				continue
+			}
+			if !stripUI || t.Meta == nil || isAppOnlyToolName(t.Name) {
+				filtered = append(filtered, t)
 				continue
 			}
 			_, hasUI := t.Meta["ui"]
 			_, hasLegacy := t.Meta["ui/resourceUri"]
-			// 保留 app-only 工具（mcp_app_decide / mcp_app_status）的 visibility: ["app"]，只剥离改动工具的 resourceUri
-			if (!hasUI && !hasLegacy) || t.Name == "mcp_app_decide" || t.Name == "mcp_app_status" || t.Name == "mcp_app_cancel" {
-				cloned[i] = t
+			if !hasUI && !hasLegacy {
+				filtered = append(filtered, t)
 				continue
 			}
 			changed = true
@@ -194,13 +209,13 @@ func (s *server) uiMetaMiddleware(next mcp.MethodHandler) mcp.MethodHandler {
 			} else {
 				cp.Meta = meta
 			}
-			cloned[i] = &cp
+			filtered = append(filtered, &cp)
 		}
 		if !changed {
-			return res, err
+			return res, nil
 		}
 		out := *lr
-		out.Tools = cloned
+		out.Tools = filtered
 		return &out, nil
 	}
 }

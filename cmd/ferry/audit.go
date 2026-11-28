@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/csv"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -16,9 +17,12 @@ import (
 
 const auditUsage = "用法：ferry audit <目标> [--kind 类型] [--actor 人] [--since 24h|2026-11-01] [--limit 200] [--local]；ferry audit --local（这台电脑上做过的，所有服务器）"
 
-// auditQuery 命令行的筛选条件。--since 可以写时长（24h、7d）或日期。
+// auditQuery 命令行的筛选条件。--since / --until 可以写时长（24h、7d）或日期。
 func auditQuery(c *cli) (proto.AuditQuery, error) {
-	q := proto.AuditQuery{Kind: c.flags["kind"], Actor: c.flags["actor"]}
+	q := proto.AuditQuery{Kind: c.flags["kind"], Actor: c.flags["actor"], Query: c.flags["q"]}
+	if q.Query == "" {
+		q.Query = c.flags["query"]
+	}
 	if v := c.flags["limit"]; v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n <= 0 {
@@ -26,24 +30,57 @@ func auditQuery(c *cli) (proto.AuditQuery, error) {
 		}
 		q.Limit = n
 	}
-	if v := strings.TrimSpace(c.flags["since"]); v != "" {
+	if v := c.flags["offset"]; v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 {
+			return q, fmt.Errorf("--offset 要写非负整数：%s", v)
+		}
+		q.Offset = n
+	}
+	parseAuditTime := func(flag, v string) (time.Time, error) {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			return time.Time{}, nil
+		}
 		if strings.HasSuffix(v, "d") {
 			if n, err := strconv.Atoi(strings.TrimSuffix(v, "d")); err == nil && n > 0 {
-				q.Since = time.Now().Add(-time.Duration(n) * 24 * time.Hour)
-				return q, nil
+				return time.Now().Add(-time.Duration(n) * 24 * time.Hour), nil
 			}
 		}
 		if d, err := time.ParseDuration(v); err == nil && d > 0 {
-			q.Since = time.Now().Add(-d)
-			return q, nil
+			return time.Now().Add(-d), nil
 		}
 		t, err := parseLogTime(v)
 		if err != nil {
-			return q, fmt.Errorf("--since 写成 24h、7d 或 2026-11-01：%s", v)
+			return time.Time{}, fmt.Errorf("%s 写成 24h、7d 或 2026-11-01：%s", flag, v)
 		}
-		q.Since = t
+		return t, nil
+	}
+	var err error
+	if q.Since, err = parseAuditTime("--since", c.flags["since"]); err != nil {
+		return q, err
+	}
+	if q.Until, err = parseAuditTime("--until", c.flags["until"]); err != nil {
+		return q, err
 	}
 	return q, nil
+}
+
+// auditExportEnvCmd 直接把前端已加载并筛选好的审计记录写入 CSV，避免导出时再次连接服务器重拉。
+func auditExportEnvCmd(c *cli, cio *cliIO, js *ui.JSON, fail func(error) int) int {
+	out := c.flags["out"]
+	var list []proto.AuditEntry
+	if err := json.Unmarshal([]byte(cio.getenv("FERRY_AUDIT_CSV")), &list); err != nil {
+		return fail(fmt.Errorf("解析待导出审计记录失败：%v", err))
+	}
+	if err := writeAuditCSV(out, list); err != nil {
+		return fail(err)
+	}
+	if js != nil {
+		return ok0(js, map[string]any{"path": out, "count": len(list)})
+	}
+	fmt.Printf("已导出 %d 条到 %s\n", len(list), out)
+	return 0
 }
 
 // auditLocalCmd ferry audit --local：这台电脑上记的（不用读项目配置）。

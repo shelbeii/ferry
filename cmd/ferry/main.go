@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/captain/ferry/internal/agentbin"
@@ -23,6 +24,7 @@ import (
 	"github.com/captain/ferry/internal/appdir"
 	"github.com/captain/ferry/internal/build"
 	"github.com/captain/ferry/internal/config"
+	"github.com/captain/ferry/internal/configcache"
 	"github.com/captain/ferry/internal/engine"
 	"github.com/captain/ferry/internal/jdk"
 	"github.com/captain/ferry/internal/nginxrt"
@@ -198,7 +200,7 @@ var valueFlags = map[string]bool{"pid": true, "c": true, "config": true, "to": t
 	"version": true, "channel": true, "component": true, "name": true, "dir": true, "port": true, "console-port": true, "memory": true, "grep": true, "context": true, "line": true, "unit": true, "container": true, "host": true, "vhost": true,
 	"variant": true, "package": true, "user": true, "java-dir": true, "in": true, "set": true, "cols": true, "rows": true, "kill": true, "conv": true, "scope": true, "mode": true, "decide": true, "approval": true, "days": true, "max-mb": true, "keep": true, "target": true, "network": true, "model": true, "effort": true, "rewind": true, "out": true, "create-user": true, "note": true, "timeout": true, "allow": true, "id": true, "notify": true, "interval": true, "disk": true, "cert-days": true, "mem": true, "load": true, "ping": true, "keep-files": true, "query": true,
 	"batch": true, "canary": true, "observe": true, "on-failure": true, "kind": true, "actor": true, "project": true, "action": true, "snapshot": true, "app": true,
-	"conf": true, "owner": true, "method": true, "challenge-id": true}
+	"conf": true, "owner": true, "method": true, "challenge-id": true, "service": true}
 
 // repeatFlags 可以写几次的选项：值按行连起来
 var repeatFlags = map[string]bool{"conf": true}
@@ -290,6 +292,10 @@ func main() {
 	os.Exit(run(os.Args[1:], &cliIO{ctx: context.Background(), stdout: os.Stdout, stderr: os.Stderr, getenv: os.Getenv}))
 }
 
+var (
+	serveMigrateOnce sync.Once
+)
+
 func run(argv []string, cio *cliIO) int {
 	// 选项可以写在命令前后任意位置：第一个非选项参数是命令
 	c, err := parseArgs(argv)
@@ -331,9 +337,24 @@ func run(argv []string, cio *cliIO) int {
 		return pathCmd(c, cio)
 	}
 
-	// 旧版本的数据：用户目录（%APPDATA%\Ferry 等）里的搬到安装目录。要在读设置之前：设置（含项目列表）也在里面
-	migMsg, migFrom, migErr := appdir.MigrateUserDir()
-	st, stErr := settings.Load()
+	// 旧版本的数据：用户目录（%APPDATA%\Ferry 等）里的搬到安装目录。要在读设置之前：设置（含项目列表）也在里面。
+	// 常驻 serve 进程里只检查一次迁移，避免每个 RPC 重复扫磁盘；设置与配置走共享的 stat 防竞态缓存。
+	var migMsg, migFrom string
+	var migErr error
+	if serving {
+		serveMigrateOnce.Do(func() {
+			migMsg, migFrom, migErr = appdir.MigrateUserDir()
+		})
+	} else {
+		migMsg, migFrom, migErr = appdir.MigrateUserDir()
+	}
+	var st settings.Settings
+	var stErr error
+	if serving {
+		st, stErr = configcache.LoadSettings()
+	} else {
+		st, stErr = settings.Load()
+	}
 	var con *ui.Console
 	var js *ui.JSON
 	var rep engine.Reporter
@@ -362,10 +383,12 @@ func run(argv []string, cio *cliIO) int {
 			fixMovedKeys(rep, st, migFrom)
 		}
 	}
-	if msg, err := appdir.MigrateLegacy(); err != nil {
-		rep.Warn("迁移旧数据失败：%v", err)
-	} else if msg != "" {
-		rep.Info("%s", msg)
+	if !serving {
+		if msg, err := appdir.MigrateLegacy(); err != nil {
+			rep.Warn("迁移旧数据失败：%v", err)
+		} else if msg != "" {
+			rep.Info("%s", msg)
+		}
 	}
 	fail := func(err error) int {
 		if js != nil {
@@ -387,7 +410,9 @@ func run(argv []string, cio *cliIO) int {
 	case cmd == "ai-secret":
 		return aiSecretCmd(c, cio, js, fail)
 	case cmd == "datadir":
-		return datadirCmd(c, cio, js, con, fail)
+		rc := datadirCmd(c, cio, js, con, fail)
+		configcache.Invalidate()
+		return rc
 	case cmd == "secret" && (len(c.pos) > 0 && (c.pos[0] == "list" || c.pos[0] == "show" || c.pos[0] == "forget-session") || c.flags["account"] != ""):
 		return secretAccountCmd(c, cio, js, con, fail)
 	case cmd == "pool" && serving && c.flags["config"] == "":
@@ -444,6 +469,8 @@ func run(argv []string, cio *cliIO) int {
 		return mcpLogCmd(c, cio, js, st, fail)
 	case cmd == "mcp-downloads":
 		return mcpDownloadsCmd(c, cio, js, st, fail)
+	case cmd == "audit" && c.flags["out"] != "" && cio.getenv("FERRY_AUDIT_CSV") != "":
+		return auditExportEnvCmd(c, cio, js, fail)
 	case cmd == "audit" && len(c.pos) == 0 && c.has("local"):
 		return auditLocalCmd(c, js, fail)
 	case cmd == "mcp-tools":
@@ -470,6 +497,8 @@ func run(argv []string, cio *cliIO) int {
 		f, err = config.LoadContent([]byte(cio.getenv("FERRY_CONFIG_CONTENT")), path)
 	} else if cmd == "probe" && c.has("from-env") {
 		f, err = config.LoadProbeContent([]byte(cio.getenv("FERRY_CONFIG_CONTENT")), path)
+	} else if serving {
+		f, err = configcache.LoadConfig(path)
 	} else {
 		f, err = config.LoadWithLocal(path)
 	}
@@ -522,9 +551,12 @@ func run(argv []string, cio *cliIO) int {
 		}
 		return ok(map[string]any{"app": c.pos[1], "java": n})
 
-	case "pool": // ferry serve：各目标的连接状态
+	case "pool": // ferry serve：各目标的连接状态（传 --target 时仅对该目标量 RTT）
 		if !serving {
 			return fail(errors.New("pool 只在 ferry serve 里可用"))
+		}
+		if tg := strings.TrimSpace(c.flags["target"]); tg != "" {
+			return ok(cio.pool.StatusTargets(f, tg))
 		}
 		return ok(cio.pool.Status(f))
 
@@ -797,7 +829,7 @@ func run(argv []string, cio *cliIO) int {
 			return 0
 		}
 		if kw := c.flags["grep"]; kw != "" {
-			so := engine.SearchOptions{Release: c.flags["release"], Run: c.flags["run"], Keyword: kw, Case: c.has("case"), All: c.has("grep-all"),
+			so := engine.SearchOptions{Release: c.flags["release"], Run: c.flags["run"], Service: c.flags["service"], Keyword: kw, Case: c.has("case"), All: c.has("grep-all"),
 				Journal: !c.has("file") && c.flags["log"] == "" && !c.has("all-files"), Path: c.flags["log"], DiagLog: c.has("file") && c.flags["log"] == ""}
 			so.Context = 2 // 默认带前后两行
 			if v := c.flags["context"]; v != "" {
@@ -817,9 +849,12 @@ func run(argv []string, cio *cliIO) int {
 			return 0
 		}
 		o := engine.LogOptions{Lines: lines, Follow: c.has("follow"), File: c.has("file") || c.flags["log"] != "", Path: c.flags["log"],
-			Release: c.flags["release"], Run: c.flags["run"]}
+			Service: c.flags["service"], Release: c.flags["release"], Run: c.flags["run"]}
 		if v := c.flags["line"]; v != "" {
 			fmt.Sscanf(v, "%d", &o.Around)
+		}
+		if v := c.flags["offset"]; v != "" {
+			fmt.Sscanf(v, "%d", &o.AroundOffset)
 		}
 		if c.has("loaded-mark") { // 桌面版：最后几行都给完了、开始持续输出时告诉它（这一行不显示）
 			o.Loaded = func() { fmt.Fprintln(cio.stdout, logsLoadedMark) }
@@ -1289,6 +1324,17 @@ func printStatus(con *ui.Console, st []proto.AppStatus) {
 		if problem == "" && s.Serving != "" {
 			problem = s.Serving // 静态站点没接入 nginx 的原因
 		}
+		if len(s.ComposeServices) > 0 {
+			var parts []string
+			for _, cs := range s.ComposeServices {
+				p := cs.Service + "=" + cs.State
+				if cs.Health != "" {
+					p += "(" + cs.Health + ")"
+				}
+				parts = append(parts, p)
+			}
+			notes = append(notes, fmt.Sprintf("  %s Compose 服务：%s", s.Name, strings.Join(parts, "、")))
+		}
 		t.Rows = append(t.Rows, []string{s.Name, state, pid, ports, strings.Join(extra, " "), health, cur, commit, at, by, fmt.Sprint(s.Releases), problem})
 	}
 	t.Color = func(_, col int, s string) string {
@@ -1302,7 +1348,7 @@ func printStatus(con *ui.Console, st []proto.AppStatus) {
 	}
 	t.Write(os.Stdout)
 	if len(notes) > 0 {
-		fmt.Println("\n附加端口：")
+		fmt.Println("\n补充信息：")
 		for _, n := range notes {
 			fmt.Println(n)
 		}
@@ -1719,6 +1765,29 @@ func inspect(f *config.File) map[string]any {
 		if a.Type != "static" {
 			m["unit"] = a.Service.Unit
 		}
+		if a.Type == proto.TypeDocker && a.Docker != nil {
+			if a.Docker.Image != "" {
+				m["image"] = a.Docker.Image
+			}
+			if a.Docker.Build != "" {
+				m["dockerBuild"] = a.Docker.Build
+			}
+			m["container"] = a.ContainerName()
+			if m["artifact"] == "" {
+				if a.Docker.Image != "" {
+					m["artifact"] = a.Docker.Image
+				} else {
+					m["artifact"] = a.Docker.Build
+				}
+			}
+		}
+		if a.Type == proto.TypeCompose && a.Compose != nil {
+			m["composeFiles"] = []string(a.Compose.File)
+			m["composeProject"] = a.ComposeProjectName()
+			if m["artifact"] == "" && len(a.Compose.File) > 0 {
+				m["artifact"] = strings.Join(a.Compose.File, ", ")
+			}
+		}
 		if len(a.Service.Secrets) > 0 {
 			m["hasSecrets"] = true
 		}
@@ -1878,8 +1947,10 @@ func settingsCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.S
 			con.OK("已保存 %s", appdir.SettingsFile())
 		}
 	}
+	_, statErr := os.Stat(appdir.SettingsFile())
+	firstRun := errors.Is(statErr, os.ErrNotExist) && !st.UI.OnboardingDone
 	out := map[string]any{"settings": st, "dataDir": appdir.Current(), "file": appdir.SettingsFile(),
-		"keyDir": st.KeyDir(), "legacyDir": appdir.LegacyDir(), "secretsTransaction": 1}
+		"keyDir": st.KeyDir(), "legacyDir": appdir.LegacyDir(), "secretsTransaction": 1, "firstRun": firstRun}
 	if js != nil {
 		js.Result(true, out, nil)
 		return 0

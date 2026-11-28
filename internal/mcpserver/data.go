@@ -57,8 +57,8 @@ func (s *server) addDataTools(m *mcp.Server) {
 	readOnly := &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: ptr(true)}
 
 	addTool(s, m, &mcp.Tool{Name: "deploy_changes", Title: "部署会带上线的改动",
-		Description: "部署前看这次会带上线什么（不改动服务器）：线上运行的版本和本地代码之间的提交、改了的文件，" +
-			"生成的 systemd 单元和线上比变了的行，附带文件新增、改了、去掉的。线上有本地没有的提交（别人部署过更新的代码）时 warn 为 true，部署前先提醒用户。",
+		Description: "部署前看这次会带上线什么（不改动服务器）：线上运行的版本和本地代码之间的提交、改了的文件、运行环境/镜像交付方式（含 Docker / Compose），" +
+			"生成的 systemd 单元和线上比变了的行，附带文件新增、改了、去掉的，以及端口冲突。线上有本地没有的提交（别人部署过更新的代码）时 warn 为 true，部署前先提醒用户。",
 		Annotations: readOnly},
 		logged(s, "deploy_changes", func(ctx context.Context, in changesIn) (any, error) {
 			return s.withEngine(ctx, in.Project, in.Target, func(e *engine.Engine, t string) (any, error) {
@@ -102,7 +102,7 @@ func (s *server) addDataTools(m *mcp.Server) {
 			})
 		}))
 
-	const confirmHow = "和 deploy 一样：需要用户在 Ferry 设置里允许编程软件请求改动，每次都要用户确认（默认在 Ferry 桌面版弹窗，也可在设置里开启在编程软件中确认）；生产服务器不允许。最多等 40 秒，没结束用 task_status 查。"
+	const confirmHow = changeHow
 	addTool(s, m, &mcp.Tool{Name: "backup_run", Title: "现在备份",
 		Description: "在服务器上现在备份一次配置里的 backups（一项或全部；没打开数据备份也能用），备份文件留在服务器上，按 keep 只保留最近几份。" +
 			"改数据库、改数据目录之类的操作前先备份。" + confirmHow,
