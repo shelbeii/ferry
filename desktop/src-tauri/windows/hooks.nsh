@@ -17,26 +17,38 @@
   FileClose $6
 !macroend
 
-!macro NSIS_HOOK_PREINSTALL
-  Delete "$INSTDIR\ferry.exe.old-*"
+;  NSIS 的安装进度条按 Section 内当前执行的指令位置推进；如果把向后跳的等待循环直接展开在 Section 里，
+;  每轮 Goto 都会把进度条往回拉，看起来像前进后退来回跳。
+;  把安装前的等待与占用处理放进独立 Function，由 NSIS_HOOK_PREINSTALL 通过 Call 调用，
+;  NSIS 执行 Function 期间不会驱动进度条，既消除来回跳动，也能通过 DetailPrint 清楚显示当前阶段。
+Var FerryPreVer
+Var FerryPreBin
+Var FerryPreUpdate
+Var FerryPrePassive
+
+Function FerryPreInstall
   Push $R9
   Push $R8
   Push $9
   Push $8
   Push $7
   Push $6
+  ${If} ${FileExists} "$INSTDIR\ferry.exe.old-*"
+    DetailPrint "正在清理旧版残留文件..."
+    Delete "$INSTDIR\ferry.exe.old-*"
+  ${EndIf}
   System::Call "kernel32::GetTickCount()i.r9"
-  !insertmacro FERRY_LOG "[$9] 安装 ${VERSION} 到 $INSTDIR（UpdateMode=$UpdateMode PassiveMode=$PassiveMode）"
+  !insertmacro FERRY_LOG "[$9] 安装 $FerryPreVer 到 $INSTDIR（UpdateMode=$FerryPreUpdate PassiveMode=$FerryPrePassive）"
 
   ; 更新或被动模式下，先最多等 3 秒（15 × 200ms）让旧 Ferry 主程序和 ferry serve 优雅退出，避免一上来就改名或强杀
-  ${If} $UpdateMode = 1
-  ${OrIf} $PassiveMode = 1
+  ${If} $FerryPreUpdate = 1
+  ${OrIf} $FerryPrePassive = 1
     StrCpy $8 0
     ferry_wait_exit:
       StrCpy $R8 0
-      ${If} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+      ${If} ${FileExists} "$INSTDIR\$FerryPreBin.exe"
         ClearErrors
-        FileOpen $R9 "$INSTDIR\${MAINBINARYNAME}.exe" a
+        FileOpen $R9 "$INSTDIR\$FerryPreBin.exe" a
         ${If} ${Errors}
           StrCpy $R8 1
         ${Else}
@@ -56,6 +68,9 @@
         !insertmacro FERRY_LOG "旧进程已释放文件（等待 $8 轮）"
         Goto ferry_wait_done
       ${EndIf}
+      ${If} $8 == 0
+        DetailPrint "正在等待旧版 Ferry 退出..."
+      ${EndIf}
       IntOp $8 $8 + 1
       ${If} $8 < 15
         Sleep 200
@@ -67,9 +82,9 @@
 
   ; 记录主程序是否仍在运行（$R8 = 1 表示主程序文件仍被锁住）
   StrCpy $R8 0
-  ${If} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+  ${If} ${FileExists} "$INSTDIR\$FerryPreBin.exe"
     ClearErrors
-    FileOpen $R9 "$INSTDIR\${MAINBINARYNAME}.exe" a
+    FileOpen $R9 "$INSTDIR\$FerryPreBin.exe" a
     ${If} ${Errors}
       StrCpy $R8 1
     ${Else}
@@ -89,6 +104,7 @@
       Goto ferry_pre_done
     ${EndIf}
     ${If} $7 == ""
+      DetailPrint "检测到 ferry.exe 被外部程序占用，正在切换旧文件..."
       System::Call "kernel32::GetTickCount()i.r9"
       ClearErrors
       Rename "$INSTDIR\ferry.exe" "$INSTDIR\ferry.exe.old-$9"
@@ -96,7 +112,7 @@
         !insertmacro FERRY_LOG "ferry.exe 被占用，改名失败"
       ${Else}
         StrCpy $7 "$INSTDIR\ferry.exe.old-$9"
-        ${If} $UpdateMode = 1
+        ${If} $FerryPreUpdate = 1
         ${AndIf} $R8 == 0
           ; 更新模式且主程序已退出：后续不会弹出取消框，直接让安装包写入新版 ferry.exe，避免复制回旧版后又被外部进程锁住
           !insertmacro FERRY_LOG "ferry.exe 被外部进程占用，已改名为 $7（主程序已退出，直接写入新版）"
@@ -130,6 +146,14 @@
   Pop $9
   Pop $R8
   Pop $R9
+FunctionEnd
+
+!macro NSIS_HOOK_PREINSTALL
+  StrCpy $FerryPreVer "${VERSION}"
+  StrCpy $FerryPreBin "${MAINBINARYNAME}"
+  StrCpy $FerryPreUpdate "$UpdateMode"
+  StrCpy $FerryPrePassive "$PassiveMode"
+  Call FerryPreInstall
 !macroend
 
 ;  ferry 命令加入 PATH：第一次安装时问一次，回答记在 HKCU\Software\Ferry 的 PathChoice（yes / no）。
@@ -139,7 +163,10 @@
   Push $R8
   Push $R7
   Push $6
-  Delete "$INSTDIR\ferry.exe.old-*"
+  ${If} ${FileExists} "$INSTDIR\ferry.exe.old-*"
+    DetailPrint "正在清理旧版残留文件..."
+    Delete "$INSTDIR\ferry.exe.old-*"
+  ${EndIf}
   ReadRegStr $R7 HKCU "Software\Ferry" "PathChoice"
   ${If} $R7 == ""
   ${AndIfNot} ${Silent}
@@ -158,9 +185,11 @@
     ${EndIf}
   ${EndIf}
   ${If} $R7 == "yes"
+    DetailPrint "正在同步命令行 PATH 环境变量..."
     nsExec::Exec '"$INSTDIR\ferry.exe" path add'
     Pop $R8
   ${EndIf}
+  DetailPrint "Ferry ${VERSION} 安装完成"
   !insertmacro FERRY_LOG "安装 ${VERSION} 完成（PathChoice=$R7）"
   Pop $6
   Pop $R7

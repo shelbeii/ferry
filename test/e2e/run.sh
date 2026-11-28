@@ -612,7 +612,7 @@ t "ai-exec run_job：失败时交回原因" fail "退出码 1" -- env FERRY_AI_I
 dx a 'rm -f /tmp/jobfail'
 t "部署历史里有这几次运行" ok "run" -- JF history e2e-a tick
 # AI 助手、编程软件（用户同意后桌面版用 ai-exec 执行）现在运行
-t "ai-exec run_job：现在运行" ok '"ok": true' -- env FERRY_AI_INPUT='{"app":"tick"}' FERRY_HOME="$OUT/home" "$FERRY" -c "$OUT/job.yaml" ai-exec e2e-a run_job --scope mcp-e2e
+t "ai-exec run_job：现在运行" ok '"ok":true' -- env FERRY_AI_INPUT='{"app":"tick"}' FERRY_HOME="$OUT/home" "$FERRY" -c "$OUT/job.yaml" ai-exec e2e-a run_job --scope mcp-e2e
 t "ai-exec run_job：不是定时任务" fail "没有应用" -- env FERRY_AI_INPUT='{"app":"nope"}' FERRY_HOME="$OUT/home" "$FERRY" -c "$OUT/job.yaml" ai-exec e2e-a run_job --scope mcp-e2e
 t "停止：关掉定时器" ok "" -- JF stop e2e-a tick --yes
 t "定时器关了" ok "inactive" -- dx a 'systemctl is-active jb-tick-schedule.timer || true'
@@ -780,6 +780,7 @@ mt=$(F mcp-tools 2>&1)
 has "mcp-tools：deploy 有全量上传" "全量上传" "$mt"
 has "mcp-tools：deploy 有失败不自动回滚" "不自动回滚" "$mt"
 has "mcp-tools：deploy 有不改权限" "不自动修正权限" "$mt"
+t "mcp-tools --json 包含工具分组与可见状态" ok '"groups":' -- env FERRY_HOME="$OUT/home" "$FERRY" mcp-tools --json
 # 上传文件：确认框里写清来源和去向；同意后真的传上去
 printf 'upload-check\n' > "$OUT/upload-src.txt"
 up_json=$(printf '{"locals":["%s/upload-src.txt"],"dir":"/tmp"}' "$OUT")
@@ -846,6 +847,21 @@ t "ferry mcp-downloads status 查看已下载占用" ok '"count":1' -- env FERRY
 t "ferry mcp-downloads clean --all 清理全部下载" ok '"count":0' -- env FERRY_HOME="$OUT/home" "$FERRY" mcp-downloads clean --all --json
 t "ferry mcp-exec 统一执行器：重启 hk" ok '"ok":true' -- env FERRY_MCP_REQ='{"action":"restart","target":"e2e-a","apps":["hk"]}' FERRY_HOME="$OUT/home" "$FERRY" mcp-exec e2e-a -c "$E2E/ferry.yaml" --json
 t "MCP Apps 卡片下密码输入（ask_secret）仍强制需要 Ferry 桌面端" fail "Ferry 桌面版" -- env MCPCALL_APP=approve FERRY_HOME="$OUT/home" "$OUT/mcpcall$(go env GOEXE)" "$FERRY" "$E2E" ask_secret '{"target":"e2e-a","fields":[{"name":"e2e_pw","label":"测试密码"}],"purpose":"e2e"}'
+mkdir -p "$OUT/home/db"
+: > "$OUT/batch1.sqlite"
+: > "$OUT/batch2.sqlite"
+cat > "$OUT/home/db/connections.json" <<EOF
+{"connections":[
+  {"id":"e2e-b1","name":"e2e-batch-1","kind":"sqlite","file":"$OUT/batch1.sqlite","ai":true,"aiWrite":true},
+  {"id":"e2e-b2","name":"e2e-batch-2","kind":"sqlite","file":"$OUT/batch2.sqlite","ai":true,"aiWrite":true}
+]}
+EOF
+t "MCP Apps 卡片批量改数据库（2 个 SQLite 库一次确认）" ok '"state":"done"' -- env MCPCALL_APP=approve FERRY_HOME="$OUT/home" "$OUT/mcpcall$(go env GOEXE)" "$FERRY" "$E2E" db_execute '{"connections":["e2e-batch-1","e2e-batch-2"],"sql":"CREATE TABLE items(id INT, value INT); INSERT INTO items VALUES (1, 10)","reason":"e2e-batch-create"}'
+t "MCP 两段式确认批量改数据库（2 个库统一更新）" ok '"succeeded": 2' -- env MCPCALL_TWO_STEP=1 FERRY_HOME="$OUT/home" "$OUT/mcpcall$(go env GOEXE)" "$FERRY" "$E2E" db_execute '{"connections":["e2e-batch-1","e2e-batch-2"],"sql":"UPDATE items SET value = 88 WHERE id = 1","reason":"e2e-batch-update"}'
+t "MCP 批量改库后验证库 1 数据" ok '"88"' -- MC db_query '{"connection":"e2e-batch-1","sql":"SELECT value FROM items WHERE id = 1"}'
+t "MCP 批量改库后验证库 2 数据" ok '"88"' -- MC db_query '{"connection":"e2e-batch-2","sql":"SELECT value FROM items WHERE id = 1"}'
+t "MCP 批量改库高危 SQL 在离线模式下必须拦截" fail "高危" -- env MCPCALL_APP=approve FERRY_HOME="$OUT/home" "$OUT/mcpcall$(go env GOEXE)" "$FERRY" "$E2E" db_execute '{"connections":["e2e-batch-1","e2e-batch-2"],"sql":"UPDATE items SET value = 0","reason":"e2e-batch-danger"}'
+rm -f "$OUT/home/db/connections.json" "$OUT/batch1.sqlite" "$OUT/batch2.sqlite"
 if [[ -n "$mcp_settings_bak" ]]; then
   printf '%s\n' "$mcp_settings_bak" > "$OUT/home/settings.json"
 else
@@ -1298,9 +1314,10 @@ list=$(srun pool)  # 不能放进管道：管道里的子 shell 拿不到 coproc
 n=$(grep -o '127.0.0.1:2222' <<<"$list" | wc -l)
 has "部署后连接池里仍只有一条到 e2e-a 的连接" "=1=" "=$n="
 
-# 同一个 ferry serve 连接池里同时连着项目目标与独立连接时，who 能识别另一条属于本机 Ferry（跨 NAT 也能靠常驻 agent PID 命中）
+# 同参数独立连接与项目目标共享同一条底层 SSH 传输；不同连接参数（如固定主机公钥）则在同池各自维持连接，who 能把另一条识别为 ferry-pool
+fp_pool=$(F hostkey e2e-a --json | grep -o 'SHA256:[A-Za-z0-9+/=]*' | head -1)
 POOL_CONNS="$OUT/pool-connections.yaml"
-cat > "$POOL_CONNS" <<'EOF'
+cat > "$POOL_CONNS" <<EOF
 version: 1
 kind: connections
 targets:
@@ -1311,11 +1328,24 @@ targets:
     user: root
     auth: key
     identityFile: id_test
+  conn-e2e-a-pinned:
+    title: 独立连接A（固定公钥）
+    host: 127.0.0.1
+    port: 2222
+    user: root
+    auth: key
+    identityFile: id_test
+    hostKey: $fp_pool
 EOF
-pw=$(srun who conn-e2e-a -c "$POOL_CONNS")
-has "独立连接视角：当前连接标为 self" '"origin":"self","originLabel":"当前连接"' "$pw"
-has "独立连接视角：识别同池项目连接为 ferry-pool" '"origin":"ferry-pool","originLabel":"本机 Ferry（项目：e2e）"' "$pw"
-t "断开测试用的独立连接" ok '"disconnected":true' -- srun disconnect conn-e2e-a -c "$POOL_CONNS"
+pw_pinned=$(srun who conn-e2e-a-pinned -c "$POOL_CONNS")
+has "独立连接视角：当前连接标为 self" '"origin":"self","originLabel":"当前连接"' "$pw_pinned"
+has "独立连接视角：识别同池项目连接为 ferry-pool" '"origin":"ferry-pool","originLabel":"本机 Ferry（项目：e2e）"' "$pw_pinned"
+t "断开测试用的独立连接" ok '"disconnected":true' -- srun disconnect conn-e2e-a-pinned -c "$POOL_CONNS"
+n_before_share=$(accepted a)
+pw_shared=$(srun who conn-e2e-a -c "$POOL_CONNS")
+n_after_share=$(accepted a)
+has "同参数独立连接与项目复用同一条 SSH 连接（不新增登录）" "=0=" "=$((n_after_share - n_before_share))="
+has "共享连接视角：当前连接标为 self" '"origin":"self","originLabel":"当前连接"' "$pw_shared"
 
 step "常驻连接：断线重连、配置变化、手动断开、空闲断开"
 dx a "pkill -f '^sshd(-session)?: root' || true"
@@ -1688,7 +1718,7 @@ t "恢复后在运行" ok "UP" -- health a 18858
 F software remove e2e-a sentinel >/dev/null 2>&1
 t "ai-exec software_restore：恢复" ok "已恢复并启动" -- AIX software_restore '{"name":"sentinel"}'
 F software remove e2e-a sentinel >/dev/null 2>&1
-t "ai-exec software_install：用模板安装（进度照常显示）" ok '"name": "sentinel-ai"' -- AIX software_install '{"template":"sentinel","version":"1.8.10","name":"sentinel-ai","params":{"port":"18861"},"extra":{"server.servlet.session.timeout":"1800s","sentinel.dashboard.app.hideAppNoMachineMillis":60000}}'
+t "ai-exec software_install：用模板安装（进度照常显示）" ok '"name":"sentinel-ai"' -- AIX software_install '{"template":"sentinel","version":"1.8.10","name":"sentinel-ai","params":{"port":"18861"},"extra":{"server.servlet.session.timeout":"1800s","sentinel.dashboard.app.hideAppNoMachineMillis":60000}}'
 t "ai-exec software_install：附加配置（数字也行）作为启动参数" ok "found found" -- dx a "echo \$(grep -Fxq -- '--server.servlet.session.timeout=1800s' /tmp/fakejava-args-sentinel && echo found) \$(grep -Fxq -- '--sentinel.dashboard.app.hideAppNoMachineMillis=60000' /tmp/fakejava-args-sentinel && echo found)"
 t "ai-exec software_install：改由参数决定的项，装之前就交回模型" fail "由参数「端口」决定" -- AIX software_install '{"template":"sentinel","version":"1.8.10","name":"sentinel-ai2","params":{"port":"18862"},"extra":{"server.port":"1"}}'
 F software remove e2e-a sentinel-ai --purge >/dev/null 2>&1

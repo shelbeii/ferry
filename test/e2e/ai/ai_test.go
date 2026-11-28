@@ -12,6 +12,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/captain/ferry/internal/appdir"
+	"github.com/captain/ferry/internal/dbx"
+	sqlite "github.com/ncruces/go-sqlite3/driver"
 )
 
 type event struct {
@@ -21,10 +25,14 @@ type event struct {
 	Result       string `json:"result"`
 	AutoApproved bool   `json:"autoApproved"`
 	Approval     struct {
-		ID          string `json:"id"`
-		Destination string `json:"destination"`
-		Detail      string `json:"detail"`
-		AsRoot      bool   `json:"asRoot"`
+		ID           string   `json:"id"`
+		Destination  string   `json:"destination"`
+		Detail       string   `json:"detail"`
+		Danger       string   `json:"danger"`
+		AsRoot       bool     `json:"asRoot"`
+		BatchCount   int      `json:"batchCount"`
+		BatchTargets []string `json:"batchTargets"`
+		ExactKey     string   `json:"exactKey"`
 	} `json:"approval"`
 	Data struct {
 		Conv       string `json:"conv"`
@@ -301,6 +309,9 @@ func TestReviewedOperations(t *testing.T) {
 		listArgs := fmt.Sprintf(`{ "path": %q, "limit": 1 }`, dir)
 		queue("files_list", listArgs)
 		_, raw, err := run("secured", "查看指定目录")
+		expect(raw, err, true, "没有这个工具")
+		queue("files_list", listArgs)
+		_, raw, err = run("secured", "--share-data", "查看指定目录")
 		expect(raw, err, true, "以登录用户的身份操作")
 		expect(raw, err, true, "此目标已配置 sudo")
 		queue("files_list_sudo", listArgs)
@@ -356,4 +367,204 @@ func TestReviewedOperations(t *testing.T) {
 		expect(raw, err, false, "确认已失效")
 		fmt.Println("AI E2E: password-protected sudo directory listing, read-only approval, symlink, share opt-in and credential retry")
 	}
+}
+
+func TestBatchDBApprovalsE2E(t *testing.T) {
+	bin, cfg := os.Getenv("FERRY_E2E_AI_BIN"), os.Getenv("FERRY_E2E_AI_CONFIG")
+	if bin == "" || cfg == "" {
+		t.Skip("requires the SSH fixtures started by test/e2e/run.sh")
+	}
+	home := os.Getenv("FERRY_HOME")
+	if home == "" {
+		home = t.TempDir()
+		t.Setenv("FERRY_HOME", home)
+	}
+	appdir.Reset()
+	t.Cleanup(appdir.Reset)
+
+	dbDir := t.TempDir()
+	mkSQLite := func(name string) (*dbx.Conn, string) {
+		f := filepath.Join(dbDir, name+".sqlite")
+		db, err := sqlite.Open(filepath.ToSlash(f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec("CREATE TABLE items(id INT, value INT); INSERT INTO items VALUES (1, 1)"); err != nil {
+			db.Close()
+			t.Fatal(err)
+		}
+		db.Close()
+		cn, err := dbx.Save(dbx.Conn{Kind: dbx.SQLite, Name: name, File: f, AI: true, AIWrite: true}, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = dbx.Remove(cn.ID) })
+		return cn, f
+	}
+	readVal := func(file string) int {
+		db, err := sqlite.Open(filepath.ToSlash(file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		var v int
+		if err := db.QueryRow("SELECT value FROM items WHERE id = 1").Scan(&v); err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+
+	_, f1 := mkSQLite("e2e-db-1")
+	_, f2 := mkSQLite("e2e-db-2")
+
+	type toolCall struct{ id, name, args string }
+	var mu sync.Mutex
+	var queued [][]toolCall
+	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body json.RawMessage
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		var next []toolCall
+		if len(queued) > 0 {
+			next, queued = queued[0], queued[1:]
+		}
+		mu.Unlock()
+		msg := map[string]any{"role": "assistant", "content": "done"}
+		if len(next) > 0 {
+			tcs := make([]any, 0, len(next))
+			for _, tc := range next {
+				tcs = append(tcs, map[string]any{
+					"id": tc.id, "type": "function",
+					"function": map[string]string{"name": tc.name, "arguments": tc.args},
+				})
+			}
+			msg["tool_calls"] = tcs
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": msg}}})
+	}))
+	defer model.Close()
+
+	queueTurn := func(calls ...toolCall) {
+		mu.Lock()
+		defer mu.Unlock()
+		queued = append(queued, calls)
+	}
+	run := func(opts ...string) ([]event, string, error) {
+		args := append([]string{"-c", cfg, "ai", "e2e-a", "--json"}, opts...)
+		cmd := exec.Command(bin, args...)
+		cmd.Env = append(os.Environ(), "FERRY_HOME="+home, "FERRY_AI_PROVIDER=openai", "FERRY_AI_MODEL=ferry-e2e", "FERRY_AI_KEY=test-model-key", "FERRY_AI_BASE_URL="+model.URL)
+		raw, err := cmd.CombinedOutput()
+		var events []event
+		for _, line := range bytes.Split(raw, []byte("\n")) {
+			var ev event
+			if json.Unmarshal(line, &ev) == nil {
+				events = append(events, ev)
+			}
+		}
+		return events, string(raw), err
+	}
+	findConfirm := func(evs []event) (event, bool) {
+		for _, ev := range evs {
+			if ev.Type == "confirm" {
+				return ev, true
+			}
+		}
+		return event{}, false
+	}
+
+	// 1. 方案 1：单次批量 connections=["e2e-db-1","e2e-db-2"]，一次审批同时改 2 个库
+	queueTurn(toolCall{id: "b1", name: "db_execute", args: `{"connections":["e2e-db-1","e2e-db-2"],"sql":"UPDATE items SET value = 11 WHERE id = 1"}`})
+	evs, raw, err := run("--mode", "confirm", "批量改两个测试库")
+	if err != nil {
+		t.Fatalf("batch prepare: %v\n%s", err, raw)
+	}
+	last := evs[len(evs)-1]
+	if last.Data.ApprovalID == "" {
+		t.Fatalf("batch missing approvalId: %s", raw)
+	}
+	if _, raw, err = run("--mode", "confirm", "--conv", last.Data.Conv, "--approval", last.Data.ApprovalID, "--decide", "approve"); err != nil {
+		t.Fatalf("batch approve: %v\n%s", err, raw)
+	}
+	if readVal(f1) != 11 || readVal(f2) != 11 {
+		t.Fatalf("方案 1 应更新 2 个库为 11：%d %d", readVal(f1), readVal(f2))
+	}
+
+	// 2. 方案 2a：模型同轮发出 2 次相同 SQL 的单库调用，确认事件带 batchCount=2，approve-batch 一键放行
+	queueTurn(
+		toolCall{id: "m1", name: "db_execute", args: `{"connection":"e2e-db-1","sql":"UPDATE items SET value = 22 WHERE id = 1"}`},
+		toolCall{id: "m2", name: "db_execute", args: `{"connection":"e2e-db-2","sql":"UPDATE items SET value = 22 WHERE id = 1"}`},
+	)
+	evs, raw, err = run("--mode", "confirm", "依次改两个库")
+	if err != nil {
+		t.Fatalf("2a prepare: %v\n%s", err, raw)
+	}
+	cfm, ok := findConfirm(evs)
+	if !ok || cfm.Approval.BatchCount != 2 || len(cfm.Approval.BatchTargets) != 2 {
+		t.Fatalf("2a 应返回 batchCount=2：%+v\n%s", cfm, raw)
+	}
+	last = evs[len(evs)-1]
+	if _, raw, err = run("--mode", "confirm", "--conv", last.Data.Conv, "--approval", last.Data.ApprovalID, "--decide", "approve-batch"); err != nil {
+		t.Fatalf("2a approve-batch: %v\n%s", err, raw)
+	}
+	if readVal(f1) != 22 || readVal(f2) != 22 {
+		t.Fatalf("方案 2a 应更新 2 个库为 22：%d %d", readVal(f1), readVal(f2))
+	}
+
+	// 3. 方案 2b：非高危 SQL 选 always 后，下一轮相同 SQL 自动放行；高危 SQL 不得使用 always
+	queueTurn(toolCall{id: "e1", name: "db_execute", args: `{"connection":"e2e-db-1","sql":"UPDATE items SET value = 33 WHERE id = 1"}`})
+	evs, raw, err = run("--mode", "confirm", "改第一个库")
+	if err != nil {
+		t.Fatalf("2b prepare: %v\n%s", err, raw)
+	}
+	cfm, ok = findConfirm(evs)
+	if !ok || cfm.Approval.ExactKey == "" {
+		t.Fatalf("2b 非高危应带 exactKey：%+v\n%s", cfm, raw)
+	}
+	last = evs[len(evs)-1]
+	if _, raw, err = run("--mode", "confirm", "--conv", last.Data.Conv, "--approval", last.Data.ApprovalID, "--decide", "always"); err != nil {
+		t.Fatalf("2b always: %v\n%s", err, raw)
+	}
+	// 同一对话下一轮在同目标 e2e-db-1 上执行完全相同的 SQL：自动放行无需暂停
+	queueTurn(toolCall{id: "e2", name: "db_execute", args: `{"connection":"e2e-db-1","sql":"UPDATE items SET value = 33 WHERE id = 1"}`})
+	evs, raw, err = run("--mode", "confirm", "--conv", last.Data.Conv, "同库再执行一次")
+	if err != nil {
+		t.Fatalf("2b follow-up same target: %v\n%s", err, raw)
+	}
+	if _, paused := findConfirm(evs); paused {
+		t.Fatalf("2b 5 分钟内同目标相同 SQL 不应再次弹窗确认：\n%s", raw)
+	}
+	// 不同连接 e2e-db-2 上即使 SQL 相同也必须重新确认，防止跨库误放行
+	queueTurn(toolCall{id: "e3", name: "db_execute", args: `{"connection":"e2e-db-2","sql":"UPDATE items SET value = 33 WHERE id = 1"}`})
+	evs, raw, err = run("--mode", "confirm", "--conv", last.Data.Conv, "同样改第二个库")
+	if err != nil {
+		t.Fatalf("2b follow-up other target: %v\n%s", err, raw)
+	}
+	if _, paused := findConfirm(evs); !paused {
+		t.Fatalf("2b 不同连接的相同 SQL 必须重新确认：\n%s", raw)
+	}
+	last = evs[len(evs)-1]
+	if _, raw, err = run("--mode", "confirm", "--conv", last.Data.Conv, "--approval", last.Data.ApprovalID, "--decide", "approve"); err != nil {
+		t.Fatalf("2b approve second target: %v\n%s", err, raw)
+	}
+	if readVal(f1) != 33 || readVal(f2) != 33 {
+		t.Fatalf("方案 2b 应更新 2 个库为 33：%d %d", readVal(f1), readVal(f2))
+	}
+
+	// 高危 SQL（无 WHERE）不得带 exactKey，且拒绝 --decide always
+	queueTurn(toolCall{id: "d1", name: "db_execute", args: `{"connection":"e2e-db-1","sql":"UPDATE items SET value = 0"}`})
+	evs, raw, err = run("--mode", "confirm", "--conv", last.Data.Conv, "无条件更新")
+	if err != nil {
+		t.Fatalf("danger prepare: %v\n%s", err, raw)
+	}
+	cfm, ok = findConfirm(evs)
+	if !ok || cfm.Approval.Danger == "" || cfm.Approval.ExactKey != "" {
+		t.Fatalf("高危 SQL 不得带 exactKey：%+v\n%s", cfm, raw)
+	}
+	last = evs[len(evs)-1]
+	if _, raw, err = run("--mode", "confirm", "--conv", last.Data.Conv, "--approval", last.Data.ApprovalID, "--decide", "always"); err == nil {
+		t.Fatalf("高危 SQL 应拒绝 --decide always：\n%s", raw)
+	}
+
+	fmt.Println("AI Batch DB E2E: scheme 1 batch connections, scheme 2a approve-batch, scheme 2b 5m exact-SQL allow & high-risk redline")
 }

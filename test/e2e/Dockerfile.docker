@@ -1,0 +1,12 @@
+# Docker & Compose 端到端测试用的目标服务器：systemd + sshd + sudo + Docker Engine + Compose v2。
+# 运行：docker run -d --privileged --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw -v /var/lib/docker -p 127.0.0.1:2229:22 ferry-e2e:docker
+FROM ferry-e2e:ol9
+RUN dnf install -y dnf-plugins-core \
+ && dnf config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo \
+ && dnf install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin \
+ && dnf clean all \
+ && systemctl enable docker \
+ && mkdir -p /etc/docker \
+ && printf '{\n  "storage-driver": "overlay2"\n}\n' > /etc/docker/daemon.json
+STOPSIGNAL SIGRTMIN+3
+CMD ["/usr/sbin/init"]
