@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/captain/ferry/internal/agentbin"
-	"github.com/captain/ferry/internal/appdir"
 	"github.com/captain/ferry/internal/config"
 	"github.com/captain/ferry/internal/proto"
 	"github.com/captain/ferry/internal/remote"
@@ -33,8 +32,8 @@ type conn struct {
 	sudo         string
 	agent        string
 	arch         string
-	agentMu      sync.Mutex // 保护已经校验过的 agent 路径和架构
-	agentGate    chan struct{}
+	agentMu      sync.Mutex     // 保护已经校验过的 agent 路径、架构与进行中的 agentFlight
+	agentFlight  *agentFlight   // 正在准备 agent 的共享任务（常驻池下与单次读取解耦）
 	opts         remote.Options // 多路上传时用同样的参数（含已取得的密码）再建连接
 	label        string         // user@host:port
 	sudoMu       sync.Mutex
@@ -54,6 +53,188 @@ type conn struct {
 	cpuMu   sync.Mutex
 	cpuPrev []string
 	cpuAt   time.Time
+
+	// 缓存的 /etc/os-release 摘要：同一条 SSH 连接内复用，避免每轮 AI 对话重复 SSH 或偶发失败击穿 Prompt 缓存
+	osMu     sync.Mutex
+	osLoaded bool
+	osInfo   string
+
+	// 提权 SFTP 会话缓存：仅在显式 FileSudo 且非 readOnly 时复用，与普通登录 SFTP 物理隔离，空闲自动关闭
+	sudoSftpMu    sync.Mutex
+	sudoSftp      *remote.FileClient
+	sudoSftpClose func()
+	sudoSftpUsers int
+	sudoSftpTimer *time.Timer
+	sudoSftpIdle  time.Duration
+
+	// 按文件操作身份缓存主目录（登录用户 / sudo:root 各自独立），减少每次 ListDir 的 SFTP REALPATH(".")
+	homeMu    sync.Mutex
+	homeCache map[string]string
+}
+
+const defaultSudoSftpIdle = 2 * time.Minute
+
+// close 关闭连接及其上缓存的提权 SFTP、进行中的 agent 准备和常驻 agent。
+func (c *conn) close() {
+	if c == nil {
+		return
+	}
+	c.cancelAgentFlight()
+	c.closeSudoFiles()
+	c.srvMu.Lock()
+	srv := c.srv
+	c.srv = nil
+	c.srvMu.Unlock()
+	if srv != nil {
+		srv.close()
+	}
+	if c.c != nil {
+		c.c.Close()
+	}
+}
+
+func (c *conn) closeSudoFiles() {
+	c.sudoSftpMu.Lock()
+	if c.sudoSftpTimer != nil {
+		c.sudoSftpTimer.Stop()
+		c.sudoSftpTimer = nil
+	}
+	cl := c.sudoSftpClose
+	c.sudoSftp = nil
+	c.sudoSftpClose = nil
+	c.sudoSftpMu.Unlock()
+	if cl != nil {
+		cl()
+	}
+}
+
+func (c *conn) acquireSudoFiles(open func() (*remote.FileClient, func(), error)) (*remote.FileClient, func(failed bool), error) {
+	c.sudoSftpMu.Lock()
+	if c.sudoSftp != nil && (c.c == nil || c.c.Alive()) {
+		if c.sudoSftpTimer != nil {
+			c.sudoSftpTimer.Stop()
+			c.sudoSftpTimer = nil
+		}
+		f := c.sudoSftp
+		c.sudoSftpUsers++
+		c.sudoSftpMu.Unlock()
+		return f, c.releaseSudoFiles(f), nil
+	}
+	c.sudoSftpMu.Unlock()
+
+	f, closeFn, err := open()
+	if err != nil {
+		return nil, nil, err
+	}
+	c.sudoSftpMu.Lock()
+	if c.sudoSftp != nil && (c.c == nil || c.c.Alive()) {
+		// 并发下已有另一协程建好，复用已有会话并关闭刚建的多余副本
+		existing := c.sudoSftp
+		if c.sudoSftpTimer != nil {
+			c.sudoSftpTimer.Stop()
+			c.sudoSftpTimer = nil
+		}
+		c.sudoSftpUsers++
+		c.sudoSftpMu.Unlock()
+		if closeFn != nil {
+			closeFn()
+		}
+		return existing, c.releaseSudoFiles(existing), nil
+	}
+	oldClose := c.sudoSftpClose
+	c.sudoSftp, c.sudoSftpClose, c.sudoSftpUsers = f, closeFn, 1
+	c.sudoSftpMu.Unlock()
+	if oldClose != nil {
+		oldClose()
+	}
+	return f, c.releaseSudoFiles(f), nil
+}
+
+func (c *conn) releaseSudoFiles(f *remote.FileClient) func(failed bool) {
+	var once sync.Once
+	return func(failed bool) {
+		once.Do(func() {
+			var toClose func()
+			c.sudoSftpMu.Lock()
+			if c.sudoSftp == f {
+				c.sudoSftpUsers--
+				if failed || (c.c != nil && !c.c.Alive()) {
+					if c.sudoSftpTimer != nil {
+						c.sudoSftpTimer.Stop()
+						c.sudoSftpTimer = nil
+					}
+					toClose = c.sudoSftpClose
+					c.sudoSftp, c.sudoSftpClose = nil, nil
+				} else if c.sudoSftpUsers == 0 {
+					idle := c.sudoSftpIdle
+					if idle <= 0 {
+						idle = defaultSudoSftpIdle
+					}
+					c.sudoSftpTimer = time.AfterFunc(idle, func() {
+						var cl func()
+						c.sudoSftpMu.Lock()
+						if c.sudoSftp == f && c.sudoSftpUsers == 0 {
+							cl = c.sudoSftpClose
+							c.sudoSftp, c.sudoSftpClose, c.sudoSftpTimer = nil, nil, nil
+						}
+						c.sudoSftpMu.Unlock()
+						if cl != nil {
+							cl()
+						}
+					})
+				}
+			}
+			c.sudoSftpMu.Unlock()
+			if toClose != nil {
+				toClose()
+			}
+		})
+	}
+}
+
+func (c *conn) cachedHome(identity string, get func() (string, error)) (string, error) {
+	c.homeMu.Lock()
+	if h := c.homeCache[identity]; h != "" {
+		c.homeMu.Unlock()
+		return h, nil
+	}
+	c.homeMu.Unlock()
+	h, err := get()
+	if err != nil {
+		return "", err
+	}
+	if h != "" {
+		c.homeMu.Lock()
+		if c.homeCache == nil {
+			c.homeCache = map[string]string{}
+		}
+		c.homeCache[identity] = h
+		c.homeMu.Unlock()
+	}
+	return h, nil
+}
+
+func (c *conn) osRelease() string {
+	if c == nil || c.c == nil {
+		return ""
+	}
+	c.osMu.Lock()
+	if c.osLoaded {
+		v := c.osInfo
+		c.osMu.Unlock()
+		return v
+	}
+	c.osMu.Unlock()
+	out, _, err := c.c.Output("cat /etc/os-release 2>/dev/null | grep -E '^(PRETTY_NAME|ID|VERSION_ID)='")
+	if err != nil {
+		return ""
+	}
+	info := strings.Join(strings.Fields(strings.ReplaceAll(out, "\n", " ")), " ")
+	c.osMu.Lock()
+	c.osInfo = info
+	c.osLoaded = true
+	c.osMu.Unlock()
+	return info
 }
 
 func (c *conn) cpuSample() ([]string, time.Time) {
@@ -123,7 +304,7 @@ func (e *Engine) connectSSH(t *config.Target) (*session, error) {
 		e.Rep.Step("连接 %s（%s@%s:%d）", t.Name, t.User, t.Host, t.Port)
 		cn, err = e.dial(t)
 		if err == nil {
-			release = func() { cn.c.Close() }
+			release = func() { cn.close() }
 		}
 	}
 	if err != nil {
@@ -143,30 +324,7 @@ func (s *session) readAgent() {
 }
 
 func (s *session) prepareAgent() error {
-	if s.agent == "" {
-		if s.e.Background {
-			return ErrNotConnected
-		}
-		select {
-		case s.agentGate <- struct{}{}:
-			defer func() { <-s.agentGate }()
-		case <-s.e.ctx().Done():
-			return ErrCanceled
-		}
-		s.readAgent()
-		if s.agent == "" {
-			if err := s.e.ensureAgent(s); err != nil {
-				return err
-			}
-			s.agentMu.Lock()
-			s.conn.agent, s.conn.arch = s.agent, s.arch
-			s.agentMu.Unlock()
-		}
-	}
-	if s.t.Arch != "" && s.t.Arch != s.arch {
-		return fmt.Errorf("目标 %s 配置的 arch 是 %s，服务器实际是 %s", s.t.Name, s.t.Arch, s.arch)
-	}
-	return nil
+	return s.prepareAgentWithFlight()
 }
 
 // dial 新建 SSH 连接。
@@ -185,7 +343,7 @@ func (e *Engine) dial(t *config.Target) (*conn, error) {
 	if cred.missingKey != "" {
 		e.Rep.Warn("这台电脑上没有私钥 %s，用默认私钥或 ssh-agent 登录了；可以在本机设置里改成这台电脑上的私钥", cred.missingKey)
 	}
-	cn := &conn{c: c, sudo: sudo, opts: opts, label: fmt.Sprintf("%s@%s:%d", t.User, t.Host, t.Port), ferryDir: t.FerryDir, agentGate: make(chan struct{}, 1)}
+	cn := &conn{c: c, sudo: sudo, opts: opts, label: fmt.Sprintf("%s@%s:%d", t.User, t.Host, t.Port), ferryDir: t.FerryDir}
 	if cn.ferryDir == "" {
 		cn.ferryDir = AgentDir
 	}
@@ -223,7 +381,7 @@ func gzipAgent(arch string, data []byte) []byte {
 		return v.([]byte)
 	}
 	var buf bytes.Buffer
-	zw, _ := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+	zw, _ := gzip.NewWriterLevel(&buf, gzip.DefaultCompression)
 	zw.Write(data)
 	zw.Close()
 	gzipped.Store(arch, buf.Bytes())
@@ -231,10 +389,11 @@ func gzipAgent(arch string, data []byte) []byte {
 }
 
 // ensureAgent 确认服务器上有这个版本的 agent，没有就上传。agent 内容不随应用版本变化（只在 agent 代码改了时才重新上传），
-// 上传压缩后的文件（约为原来的 40%，经 VPN 等慢速网络时差别明显），在服务器上解压。
+// 上传压缩后的文件（约为原来的 36%，经 VPN 等慢速网络时差别明显），支持多路并行与断点续传，在服务器上解压并校验。
 func (e *Engine) ensureAgent(s *session) error {
 	// 一次往返：架构、有没有 gzip、ferry 组件目录及其上级是否归 root 且他人不可写（agent 以 root 运行，不能放在别人能替换的地方），
 	// 以及这个版本的 agent 在不在、能不能运行（在的话不用再单独问一次）
+	e.Rep.Step("检查服务器组件 %s", s.label)
 	paths := map[string]string{}
 	sums := map[string]string{}
 	sizes := map[string]int64{}
@@ -247,8 +406,12 @@ func (e *Engine) ensureAgent(s *session) error {
 	}
 	// 以前完整核对过这个 agent（同一台服务器、同一组件目录、同一个 sha 和大小）：
 	// 这次只核对属主、权限和大小，不再读十几 MB 算 sha256。
-	trustPath := agentTrustPath(s.t, s.ferryDir)
-	trust := readAgentTrust(trustPath)
+	var trustPath string
+	var trust agentTrust
+	if s.t != nil {
+		trustPath = agentTrustPath(s.t, s.ferryDir)
+		trust = readAgentTrust(trustPath)
+	}
 	trustFlag := 0
 	if trust.SHA != "" {
 		trustFlag = 1
@@ -273,6 +436,7 @@ func (e *Engine) ensureAgent(s *session) error {
 	var out string
 	var res remote.RunResult
 	var err error
+	checkStart := time.Now()
 	if s.passwordSudo() {
 		out, res, err = s.outputPriv(e.ctx(), "sh -c "+shQuote(check))
 	} else {
@@ -285,6 +449,9 @@ func (e *Engine) ensureAgent(s *session) error {
 	}
 	if err != nil || res.Code != 0 {
 		return fmt.Errorf("读取服务器架构失败：%v %s", err, res.Stderr)
+	}
+	if s.passwordSudo() && time.Since(checkStart) >= slowSudo+time.Second {
+		e.warnSlowSudoDuration(s.conn, time.Since(checkStart))
 	}
 	head, version, _ := strings.Cut(out, "@@agent\n")
 	for _, l := range strings.Split(head, "\n") {
@@ -319,7 +486,9 @@ func (e *Engine) ensureAgent(s *session) error {
 		version, took, _ := strings.Cut(version, "@@took ")
 		e.warnSlowSudo(s.conn, took)
 		if agentVersionOK(version, bin.SHA256) {
-			saveAgentTrust(trustPath, agentTrust{SHA: bin.SHA256, Arch: s.arch, Size: int64(len(bin.Data))})
+			if trustPath != "" {
+				saveAgentTrust(trustPath, agentTrust{SHA: bin.SHA256, Arch: s.arch, Size: int64(len(bin.Data))})
+			}
 			return nil
 		}
 	}
@@ -332,42 +501,36 @@ func (e *Engine) ensureAgent(s *session) error {
 	}
 	e.Rep.Info("首次连接这个版本：上传 ferry 的服务器端组件 agent（linux/%s，%s%s），之后不再重复上传", s.arch, humanBytes(int64(len(data))),
 		map[bool]string{true: "，已压缩", false: ""}[hasGzip])
-	tmpLocal, err := os.CreateTemp(appdir.TempDir(), "agent-*")
+	stageDir, remotePath, stageKey, err := e.uploadAgent(s, bin.SHA256, data, ext)
 	if err != nil {
+		if stageDir == "" && remotePath != "" {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			s.c.RunContext(ctx, "rm -f -- "+shQuote(remotePath), nil, nil)
+		}
 		return err
 	}
-	defer os.Remove(tmpLocal.Name())
-	if _, err := tmpLocal.Write(data); err != nil {
-		tmpLocal.Close()
-		return err
-	}
-	tmpLocal.Close()
-	tmpRemote := fmt.Sprintf("/tmp/ferry-agent-%s-%s", bin.SHA256[:12], filepath.Base(tmpLocal.Name()))
-	defer func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		s.c.RunContext(ctx, "rm -f -- "+shQuote(tmpRemote+ext), nil, nil)
-	}()
-	total := int64(len(data))
-	err = s.c.UploadContext(e.ctx(), tmpLocal.Name(), tmpRemote+ext, 0o700, func(done, _ int64) {
-		e.Rep.Progress("agent", done, total)
-	})
-	if err != nil {
-		return err
-	}
-	unpack := "cat -- " + shQuote(tmpRemote)
+	e.Rep.Step("正在校验并安装服务器端组件 agent…")
+	unpack := "cat -- " + shQuote(remotePath)
 	if hasGzip {
-		unpack = "gzip -dc -- " + shQuote(tmpRemote+ext)
+		unpack = "gzip -dc -- " + shQuote(remotePath)
 	}
+	cleanCmd := "rm -f -- " + shQuote(remotePath)
+	if stageDir != "" {
+		cleanCmd = "rm -rf -- " + shQuote(stageDir)
+	}
+	// 安装、清理暂存与运行 version 校验合并在同一次提权会话里，省去 2 次额外 SSH/sudo 往返。
 	script := fmt.Sprintf("set -e; install -d -m 755 -o root -g root %[1]s; "+
 		"tmp=$(mktemp %[1]s/.agent.XXXXXXXX); trap 'rm -f -- \"$tmp\"' EXIT; "+
 		"%[3]s > \"$tmp\"; actual=$(sha256sum < \"$tmp\"); "+
 		"if [ \"${actual%%%% *}\" != %[4]s ]; then echo 'agent SHA-256 mismatch' >&2; exit 1; fi; "+
 		"chmod 755 \"$tmp\"; mv -fT -- \"$tmp\" %[2]s; "+
+		"%[6]s || true; "+
 		"cd %[1]s; ls -t ferry-agent-???????????? 2>/dev/null | tail -n +4 | while IFS= read -r old; do "+
-		"if [ \"$old\" != %[5]s ]; then rm -f -- \"$old\"; fi; done || true",
-		shQuote(s.ferryDir), shQuote(s.agent), unpack, shQuote(bin.SHA256), shQuote(filepath.Base(s.agent)))
-	_, res, err = s.outputPriv(e.ctx(), "sh -c "+shQuote(script))
+		"if [ \"$old\" != %[5]s ]; then rm -f -- \"$old\"; fi; done || true; "+
+		"echo @@version; t0=$(date +%%s%%N); %[2]s version; t1=$(date +%%s%%N); echo; echo \"@@took $t0 $t1\"",
+		shQuote(s.ferryDir), shQuote(s.agent), unpack, shQuote(bin.SHA256), shQuote(filepath.Base(s.agent)), cleanCmd)
+	installOut, res, err := s.outputPriv(e.ctx(), "sh -c "+shQuote(script))
 	if err != nil || res.Code != 0 {
 		var policyErr *remote.SudoError
 		if err != nil && (s.passwordSudo() || errors.As(err, &policyErr)) {
@@ -375,10 +538,21 @@ func (e *Engine) ensureAgent(s *session) error {
 		}
 		return fmt.Errorf("安装 agent 失败：%v %s", err, strings.TrimSpace(res.Stderr))
 	}
-	if err := s.agentOK(bin.SHA256); err != nil {
-		return err
+	if stageKey != "" {
+		clearAgentStage(stageKey)
 	}
-	saveAgentTrust(trustPath, agentTrust{SHA: bin.SHA256, Arch: s.arch, Size: int64(len(bin.Data))})
+	ver, took, ok := parseInstalledAgentOutput(installOut)
+	if ok {
+		e.warnSlowSudo(s.conn, took)
+	}
+	if !ok || !agentVersionOK(ver, bin.SHA256) {
+		if err := s.agentOK(bin.SHA256); err != nil {
+			return err
+		}
+	}
+	if trustPath != "" {
+		saveAgentTrust(trustPath, agentTrust{SHA: bin.SHA256, Arch: s.arch, Size: int64(len(bin.Data))})
+	}
 	return nil
 }
 
@@ -428,9 +602,16 @@ func (e *Engine) warnSlowSudo(s *conn, took string) {
 		return
 	}
 	if d := time.Duration(t1 - t0); d >= slowSudo {
-		e.Rep.Warn("在 %s 上用 sudo 运行一次要 %.1f 秒，Ferry 的每次操作都要多等这么久。多半是服务器的主机名解析不了："+
-			"在服务器上执行 hostname 看主机名，把「127.0.0.1 主机名」加进 /etc/hosts 后再试", s.label, d.Seconds())
+		e.warnSlowSudoDuration(s, d)
 	}
+}
+
+func (e *Engine) warnSlowSudoDuration(s *conn, d time.Duration) {
+	if s.sudo == "" || d < slowSudo {
+		return
+	}
+	e.Rep.Warn("在 %s 上用 sudo 运行一次要 %.1f 秒，Ferry 的每次操作都要多等这么久。多半是服务器的主机名解析不了："+
+		"在服务器上执行 hostname 看主机名，把「127.0.0.1 主机名」加进 /etc/hosts 后再试", s.label, d.Seconds())
 }
 
 // call 调用 agent 命令：事件实时交给 Reporter，返回最后的结果。
@@ -468,7 +649,7 @@ func (s *session) call(cmd string, req *proto.Request) (*proto.Result, error) {
 		}
 	}
 	// 只读的查看交给常驻的 agent：少几次网络往返；用不了时照原来的办法单独运行
-	if proto.ServeCmds[cmd] {
+	if proto.ServeEligible(cmd, req) {
 		code, ok, err := s.callServe(cmd, req, onLine)
 		if ok {
 			if err != nil {

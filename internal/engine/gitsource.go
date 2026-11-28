@@ -41,6 +41,16 @@ func appGits(f *config.File, plans []*targetPlan) DeployGit {
 					dirs = append(dirs, s.Workdir)
 				}
 			}
+			if it.app.Docker != nil && strings.TrimSpace(it.app.Docker.Build) != "" {
+				if bd, err := localScope(f, p.t, it.app).Expand(it.app.Docker.Build); err == nil {
+					dirs = append(dirs, existingDir(f.LocalPath(bd)))
+				}
+			}
+			if it.app.Compose != nil && len(it.app.Compose.File) > 0 {
+				if cf, err := localScope(f, p.t, it.app).Expand(it.app.Compose.File[0]); err == nil {
+					dirs = append(dirs, existingDir(f.LocalPath(cf)))
+				}
+			}
 			dirs = append(dirs, existingDir(it.local))
 			var g gitinfo.Info
 			for _, d := range dirs {

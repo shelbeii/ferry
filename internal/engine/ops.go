@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"io"
 	"path"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -13,6 +15,8 @@ import (
 	"github.com/captain/ferry/internal/remote"
 	"golang.org/x/crypto/ssh"
 )
+
+var reComposeSvcName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 
 func (e *Engine) RenewHTTPS(target, app string) error {
 	return e.withSession(target, []string{app}, func(s *session, specs []proto.AppSpec) error {
@@ -261,11 +265,13 @@ func (e *Engine) HostKey(target string) (*config.Target, ssh.PublicKey, error) {
 
 // LogOptions 查看日志的选项。
 type LogOptions struct {
-	Lines  int
-	Follow bool   // 持续输出（只用于当前运行）
-	File   bool   // 看日志文件（Path，默认 diagLogs 的第一个）；否则看 journald
-	Path   string // 相对 shared；可以有通配符（看最近修改的那个）
-	Around int    // 看第 Around 行附近（搜索结果点进来）
+	Lines        int
+	Follow       bool   // 持续输出（只用于当前运行）
+	File         bool   // 看日志文件（Path，默认 diagLogs 的第一个）；否则看 journald
+	Path         string // 相对 shared；可以有通配符（看最近修改的那个）
+	Service      string // 仅 type: compose：按子服务名查看容器日志
+	Around       int    // 看第 Around 行附近（搜索结果点进来）
+	AroundOffset int64  // 按字节偏移直接定位（O(1) Seek，优先用于普通大日志文件）
 	// 以往的运行：Release 为版本，Run 为归档名（空 = 该版本最近一次）。都为空 = 当前运行
 	Release, Run string
 	// Loaded 最后几行都输出了、开始持续输出前调用（桌面版据此不再显示「读取中」）
@@ -284,11 +290,20 @@ func (e *Engine) Logs(target, app string, o LogOptions, out io.Writer, stop <-ch
 		if sp.NginxInstance != "" {
 			o.File = true
 		}
+		svc := strings.TrimSpace(o.Service)
+		if svc != "" {
+			if o.File {
+				return fmt.Errorf("指定 service 查看 Compose 子服务日志时不能同时指定日志文件")
+			}
+			if sp.Type != proto.TypeCompose || sp.Compose == nil {
+				return fmt.Errorf("%s 不是 Docker Compose 应用，不能指定 service", sp.Name)
+			}
+		}
 		if o.Lines <= 0 {
 			o.Lines = 200
 		}
 		req := &proto.Request{Apps: specs, LogRelease: o.Release, LogRun: o.Run, LogJournal: !o.File, LogFile: o.Path,
-			Lines: o.Lines, Around: o.Around, LogFollow: o.Follow}
+			LogService: svc, Lines: o.Lines, Around: o.Around, AroundOffset: o.AroundOffset, LogFollow: o.Follow}
 		want := o.Path // 要看的文件（可能有通配符）
 		if o.File && o.Path == "" {
 			if len(sp.DiagLogs) == 0 {
@@ -302,12 +317,14 @@ func (e *Engine) Logs(target, app string, o LogOptions, out io.Writer, stop <-ch
 		}
 		if t.Stream { // diagLogs 不在应用目录下、要持续看的文件有通配符或还不存在：直接 tail
 			fo := o
-			fo.Follow = o.Follow && t.Run.Current && o.Around == 0 && !isGz(t.Path)
+			fo.Follow = o.Follow && t.Run.Current && o.Around == 0 && o.AroundOffset == 0 && !isGz(t.Path)
 			return s.streamPriv(followCmd(fo, t.Path), out, fo.Follow, stop)
 		}
 		switch {
-		case o.Around > 0: // 看某一行附近：告诉从第几行开始（界面据此标行号）
+		case (o.Around > 0 || o.AroundOffset > 0) && t.Text.First > 0: // 已知起始行号：界面据此标行号与高亮
 			fmt.Fprintf(out, "==> %s 第 %d 行起\n", t.Text.File, t.Text.First)
+		case o.AroundOffset > 0 && t.Text.Highlight > 0: // 超大文件按字节偏移定位：传递相对高亮行序号
+			fmt.Fprintf(out, "==> %s 偏移 %d 高亮第 %d 行\n", t.Text.File, o.AroundOffset, t.Text.Highlight)
 		case o.File && strings.ContainsAny(want, "*?[") && t.Text.File != "":
 			fmt.Fprintf(out, "==> %s\n", t.Text.File) // 通配符匹配到的文件
 		}
@@ -340,7 +357,7 @@ func followCmd(o LogOptions, file string) string {
 		return cmd + " -- " + shQuote(file)
 	}
 	newest := "ls -1t -- " + shGlob(file) +
-		" 2>/dev/null | grep -vE '(^|/)\\.ferry-secrets\\.env(\\.tmp-[^/]*)?$' | head -n 1"
+		" 2>/dev/null | grep -vE '(^|/)(\\.ferry-secrets\\.env|\\.ferry-compose-runtime\\.env)(\\.tmp-[^/]*)?$' | head -n 1"
 	if !o.Follow {
 		return "sh -c " + shQuote(fmt.Sprintf(`f=$(%s); [ -n "$f" ] || { echo "没有匹配 %s 的日志文件" >&2; exit 1; }; echo "==> $f"; tail -n %d -- "$f"`, newest, file, o.Lines))
 	}
@@ -386,6 +403,7 @@ type SearchOptions struct {
 	Release, Run string // 哪次运行（都为空 = 当前运行）
 	Journal      bool   // 搜服务输出（journald）；否则搜日志文件
 	Path         string // 只搜这个文件（可以有通配符）；空 = 这次运行的全部日志文件
+	Service      string // 仅 type: compose：只搜这个子服务的容器日志
 	DiagLog      bool   // 搜 diagLogs 的第一个文件
 	Keyword      string
 	Case         bool // 区分大小写
@@ -405,6 +423,38 @@ func (e *Engine) SearchLogs(target, app string, o SearchOptions) (*proto.LogSear
 		if o.Limit <= 0 {
 			o.Limit = 300
 		}
+		if svc := strings.TrimSpace(o.Service); svc != "" {
+			if !o.Journal {
+				return fmt.Errorf("指定 service 搜索 Compose 子服务日志时不能同时指定 source=file")
+			}
+			if sp.Type != proto.TypeCompose || sp.Compose == nil || strings.TrimSpace(sp.Compose.Project) == "" {
+				return fmt.Errorf("%s 不是 Docker Compose 应用，不能指定 service", sp.Name)
+			}
+			if !reComposeSvcName.MatchString(svc) {
+				return fmt.Errorf("Compose 子服务名无效：%q", svc)
+			}
+			if len(sp.Compose.AllServices) > 0 && !slices.Contains(sp.Compose.AllServices, svc) {
+				return fmt.Errorf("Compose 应用 %s 中没有子服务 %q（可用：%s）", sp.Name, svc, strings.Join(sp.Compose.AllServices, "、"))
+			}
+			if o.Release != "" || o.Run != "" {
+				return fmt.Errorf("按子服务搜索容器日志仅支持当前运行版本；搜索历史运行日志请不指定 service")
+			}
+			var runs []proto.LogRun
+			_ = s.callData("logruns", &proto.Request{Apps: specs, LogJournal: true}, &runs)
+			cmd := composeSearchCmd(sp.Compose.Project, svc, runs, o)
+			var buf strings.Builder
+			if err := s.streamPriv("sh -c "+shQuote(cmd), &buf, false, e.ctx().Done()); err != nil {
+				return err
+			}
+			out = parseGrep(buf.String(), min(max(o.Context, 0), 10))
+			for i := range out.Matches {
+				out.Matches[i].File = svc
+			}
+			if len(out.Matches) > o.Limit {
+				out.Matches, out.Truncated = out.Matches[:o.Limit], true
+			}
+			return nil
+		}
 		if o.DiagLog && o.Path == "" {
 			if len(sp.DiagLogs) == 0 {
 				return fmt.Errorf("%s 没有配置 diagLogs，请指定日志文件", sp.Name)
@@ -419,9 +469,9 @@ func (e *Engine) SearchLogs(target, app string, o SearchOptions) (*proto.LogSear
 			return s.callData("loggrep", &proto.Request{Apps: specs, LogRelease: o.Release, LogRun: o.Run, LogFile: o.Path,
 				Grep: o.Keyword, GrepCase: o.Case, GrepContext: o.Context, GrepAll: o.All, Lines: o.Limit}, &out)
 		}
-		// 服务输出：这次运行期间的 journald，交给服务器上的 grep
+		// 服务输出：定向读取本次或指定运行的时间范围（LogJournal=true 避免全量扫描历史归档目录），交给服务器上的 grep，并透传取消信号。
 		var runs []proto.LogRun
-		if err := s.callData("logruns", &proto.Request{Apps: specs}, &runs); err != nil {
+		if err := s.callData("logruns", &proto.Request{Apps: specs, LogJournal: true, LogRelease: o.Release, LogRun: o.Run}, &runs); err != nil {
 			return err
 		}
 		var run *proto.LogRun
@@ -431,33 +481,63 @@ func (e *Engine) SearchLogs(target, app string, o SearchOptions) (*proto.LogSear
 				break
 			}
 		}
-		cmd := fmt.Sprintf("journalctl -u %s --no-pager -o short-iso", shQuote(sp.Unit))
-		if run != nil && !run.Start.IsZero() {
-			cmd += " --since " + journalTime(run.Start)
-		}
-		if run != nil && !run.End.IsZero() {
-			cmd += " --until " + journalTime(run.End)
-		}
-		flags := "-F"
-		if !o.Case {
-			flags += " -i"
-		}
-		ctx := min(max(o.Context, 0), 10)
-		if ctx > 0 {
-			flags += fmt.Sprintf(" -C %d", ctx)
-		}
-		cmd += fmt.Sprintf(" | grep %s -n -m %d -e %s; true", flags, o.Limit+1, shQuote(o.Keyword))
+		ctxLines := min(max(o.Context, 0), 10)
+		cmd := journalSearchCmd(sp.Unit, run, o)
 		var buf strings.Builder
-		if err := s.streamPriv("sh -c "+shQuote(cmd), &buf, false, nil); err != nil {
+		if err := s.streamPriv("sh -c "+shQuote(cmd), &buf, false, e.ctx().Done()); err != nil {
 			return err
 		}
-		out = parseGrep(buf.String(), ctx)
+		out = parseGrep(buf.String(), ctxLines)
 		if len(out.Matches) > o.Limit {
 			out.Matches, out.Truncated = out.Matches[:o.Limit], true
 		}
 		return nil
 	})
 	return &out, err
+}
+
+func composeSearchCmd(project, svc string, runs []proto.LogRun, o SearchOptions) string {
+	cmd := fmt.Sprintf("docker compose -p %s logs --no-color --timestamps", shQuote(project))
+	for _, r := range runs {
+		if r.Current && !r.Start.IsZero() {
+			cmd += " --since " + shQuote(r.Start.Truncate(time.Second).UTC().Format(time.RFC3339))
+			break
+		}
+	}
+	cmd += " -- " + shQuote(svc) + " 2>&1"
+	return appendGrepPipe(cmd, o)
+}
+
+func journalSearchCmd(unit string, run *proto.LogRun, o SearchOptions) string {
+	cmd := fmt.Sprintf("journalctl -u %s --no-pager -o short-iso", shQuote(unit))
+	hasSince := run != nil && !run.Start.IsZero()
+	if hasSince {
+		cmd += " --since " + journalTime(run.Start)
+	}
+	if run != nil && !run.End.IsZero() {
+		cmd += " --until " + journalTime(run.End)
+	}
+	// 无开始时间边界且未要求全量检索时，限制最近 20 万行（不与 --since 混用以兼容老版 systemd 219）
+	if !o.All && !hasSince {
+		cmd += " -n 200000"
+	}
+	return appendGrepPipe(cmd, o)
+}
+
+func appendGrepPipe(cmd string, o SearchOptions) string {
+	flags := "-F"
+	if !o.Case {
+		flags += " -i"
+	}
+	ctx := min(max(o.Context, 0), 10)
+	if ctx > 0 {
+		flags += fmt.Sprintf(" -C %d", ctx)
+	}
+	limit := o.Limit
+	if limit <= 0 {
+		limit = 300
+	}
+	return cmd + fmt.Sprintf(" | grep %s -n -m %d -e %s; true", flags, limit+1, shQuote(o.Keyword))
 }
 
 // parseGrep grep -n（-C）的输出：匹配行为「行号:内容」，上下文为「行号-内容」，各组之间是「--」。

@@ -211,3 +211,42 @@ func TestSessionCallUsesServer(t *testing.T) {
 		t.Fatalf("常驻的用不了时应单独运行：%v", d.execs)
 	}
 }
+
+// 混合命令按只读/写子动作路由：audit 读、backup status 走常驻 agent；audit 写、backup run 走一次性进程。
+func TestSessionCallMixedServeRouting(t *testing.T) {
+	d := newServeSSHD(t)
+	c := d.dial(t)
+	root := t.TempDir()
+	s := &session{conn: &conn{c: c, ferryDir: root}, agent: "/opt/ferry/ferry-agent-x",
+		e: &Engine{Rep: &recRep{}, File: &config.File{Project: "p"}}, t: &config.Target{Name: "t", Root: root}, release: func() {}}
+
+	// audit 只读查询 -> 常驻 serve
+	if r, err := s.call("audit", &proto.Request{FerryDir: root, AuditQuery: &proto.AuditQuery{Limit: 10}}); err != nil || r.RC != proto.CodeOK {
+		t.Fatalf("audit 只读查询应走常驻：%+v %v", r, err)
+	}
+	// backup status 只读查询 -> 常驻 serve
+	if r, err := s.call("backup", &proto.Request{Backup: &proto.BackupSpec{Action: "status", Project: "p", Target: "t"}}); err != nil || r.RC != proto.CodeOK {
+		t.Fatalf("backup status 应走常驻：%+v %v", r, err)
+	}
+	d.mu.Lock()
+	execs := append([]string(nil), d.execs...)
+	d.mu.Unlock()
+	if len(execs) != 1 || execs[0] != "/opt/ferry/ferry-agent-x serve" {
+		t.Fatalf("两次只读子动作应复用同一常驻 agent：%v", execs)
+	}
+
+	// audit 写入 -> 单独运行（假 sshd 上失败证明没走常驻）
+	if _, err := s.call("audit", &proto.Request{FerryDir: root, Audit: &proto.AuditEntry{Kind: "file-save"}}); err == nil {
+		t.Fatal("audit 写入不该交给常驻 agent")
+	}
+	// backup run -> 单独运行
+	if _, err := s.call("backup", &proto.Request{Backup: &proto.BackupSpec{Action: "run", Project: "p", Target: "t"}}); err == nil {
+		t.Fatal("backup run 不该交给常驻 agent")
+	}
+	d.mu.Lock()
+	got := append([]string(nil), d.execs...)
+	d.mu.Unlock()
+	if len(got) != 3 || got[1] != "/opt/ferry/ferry-agent-x audit" || got[2] != "/opt/ferry/ferry-agent-x backup" {
+		t.Fatalf("写子动作应单独执行：%v", got)
+	}
+}

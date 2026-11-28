@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -201,5 +203,101 @@ func TestAISecretTools(t *testing.T) {
 	}
 	if ap := run.Approve(context.Background(), json.RawMessage(`{"command":"df -h"}`)); ap != nil {
 		t.Fatal("内置诊断命令不用确认")
+	}
+}
+
+func TestAIDetailedToolsAndUploadHardening(t *testing.T) {
+	// 1. 文件与详细应用工具均受 ShareData 门控
+	for _, name := range []string{"files_list", "files_preview", "files_size", "files_access", "files_download", "app_info", "app_log_runs", "keep_scan"} {
+		if !aiDetailedTool(name) {
+			t.Errorf("%s 必须纳入 aiDetailedTool 门控", name)
+		}
+	}
+
+	// 2. 生产服务器与 aiChanges=false 不得注册 files_upload，生产服务器也不注册 deploy
+	e := &Engine{File: &config.File{Project: "demo", Apps: []*config.App{{Name: "api", Type: "binary"}}}}
+	hasTool := func(tg *config.Target, want string) bool {
+		for _, tool := range e.aiTools(nil, tg, AIConfirm, "c") {
+			if tool.Name == want {
+				return true
+			}
+		}
+		return false
+	}
+	prod := &config.Target{Name: "prod", User: "root", Production: true}
+	if hasTool(prod, "files_upload") || hasTool(prod, "deploy") {
+		t.Fatal("生产服务器不得注册 files_upload 或 deploy")
+	}
+	no := false
+	roTarget := &config.Target{Name: "ro", User: "root", AIChanges: &no}
+	if hasTool(roTarget, "files_upload") {
+		t.Fatal("aiChanges=false 服务器不得注册 files_upload")
+	}
+	// 无 backups 与无 job 时动态裁剪不相关工具
+	dev := &config.Target{Name: "dev", User: "deploy"}
+	for _, pruned := range []string{"backup_status", "backup_run", "backup_fetch", "run_job"} {
+		if hasTool(dev, pruned) {
+			t.Errorf("未配置备份和定时任务时应裁剪 %s", pruned)
+		}
+	}
+
+	// 3. files_upload 目录递归大小、敏感本地文件高危标注、非 root 无 FileSudo 时 AsRoot=false
+	dir := t.TempDir()
+	os.MkdirAll(filepath.Join(dir, "sub"), 0o755)
+	os.WriteFile(filepath.Join(dir, "a.txt"), []byte("12345"), 0o644)
+	os.WriteFile(filepath.Join(dir, "sub", "b.txt"), []byte("1234567890"), 0o644)
+	envFile := filepath.Join(dir, ".env")
+	os.WriteFile(envFile, []byte("SECRET=1"), 0o600)
+
+	var upload ai.Tool
+	for _, tool := range e.aiTools(nil, dev, AIConfirm, "c") {
+		if tool.Name == "files_upload" {
+			upload = tool
+			break
+		}
+	}
+	if upload.Name == "" {
+		t.Fatal("非生产服务器确认模式应有 files_upload")
+	}
+	inDir, _ := json.Marshal(map[string]any{"locals": []string{dir}, "dir": "/opt/app"})
+	apDir := upload.Approve(context.Background(), inDir)
+	if apDir == nil || apDir.AsRoot || !strings.Contains(apDir.Detail, "3 个文件") || !strings.Contains(apDir.Detail, "23 B") {
+		t.Fatalf("目录上传确认信息不准确：%+v", apDir)
+	}
+	inEnv, _ := json.Marshal(map[string]any{"locals": []string{envFile}, "dir": "/opt/app"})
+	apEnv := upload.Approve(context.Background(), inEnv)
+	if apEnv == nil || apEnv.Danger == "" {
+		t.Fatalf("上传本机 .env 文件应标注高危：%+v", apEnv)
+	}
+	e.FileSudo = true
+	apSudo := upload.Approve(context.Background(), inDir)
+	if apSudo == nil || !apSudo.AsRoot {
+		t.Fatalf("启用 FileSudo 时上传应标注 AsRoot：%+v", apSudo)
+	}
+}
+
+func TestAISystemPromptStructureAndConsistency(t *testing.T) {
+	e := &Engine{File: &config.File{Project: "shop", Apps: []*config.App{
+		{Name: "api", Type: "binary", Service: config.Service{Unit: "shop-api.service"}},
+	}}}
+	tg := &config.Target{Name: "dev", User: "root", Root: "/opt/shop", RunAs: "shop"}
+
+	ro := e.aiSystemPrompt(nil, tg, AIReadOnly, false)
+	if strings.Contains(ro, "tail -n 200") {
+		t.Fatalf("只读模式提示词不应诱导模型执行 tail -n 200：\n%s", ro)
+	}
+	secIdx := strings.Index(ro, "<security_boundary>")
+	modeIdx := strings.Index(ro, "<operating_mode>")
+	envIdx := strings.Index(ro, "<environment>")
+	if secIdx < 0 || modeIdx <= secIdx || envIdx <= modeIdx {
+		t.Fatalf("提示词结构顺序应为静态优先、环境放最后：sec=%d mode=%d env=%d", secIdx, modeIdx, envIdx)
+	}
+	if !strings.Contains(ro, "明细共享状态：已关闭") {
+		t.Fatal("shareData=false 时应明确告知明细共享已关闭")
+	}
+
+	cf := e.aiSystemPrompt(nil, tg, AIConfirm, true)
+	if !strings.Contains(cf, "明细共享状态：已开启") || !strings.Contains(cf, "只读排查可并行") {
+		t.Fatal("confirm + shareData=true 提示词缺少预期引导")
 	}
 }

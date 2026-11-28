@@ -5,12 +5,15 @@ package engine
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/captain/ferry/internal/ai"
 	"github.com/captain/ferry/internal/config"
@@ -462,7 +465,8 @@ func (e *Engine) aiDBTools(t *config.Target, change bool) []ai.Tool {
 			return toJSON(r), nil
 		},
 	}, {
-		Name: "db_query",
+		Name:            "db_query",
+		UntrustedOutput: true,
 		Description: "在数据库里执行一条只读查询，最多 15 秒，默认 100 行、最多 500 行（more 为 true 表示还有更多）。" +
 			AIMongoQueryDesc +
 			"不允许 SELECT … INTO、FOR UPDATE、SLEEP / pg_sleep、读写服务器文件、结束别人连接的函数、账号密码表。大表要加条件和 LIMIT。" +
@@ -496,8 +500,9 @@ func (e *Engine) aiDBTools(t *config.Target, change bool) []ai.Tool {
 	}}
 	if anyRedis(mine) {
 		tools = append(tools, ai.Tool{
-			Name:        "redis_query",
-			Description: AIRedisQueryDesc,
+			Name:            "redis_query",
+			UntrustedOutput: true,
+			Description:     AIRedisQueryDesc,
 			Schema: schema(map[string]any{
 				"connection": connArg,
 				"database":   str("库的编号（0、1……）；不填 = 连接的默认库"),
@@ -530,121 +535,394 @@ func (e *Engine) aiDBTools(t *config.Target, change bool) []ai.Tool {
 	if anyRedis(mine) {
 		tools = append(tools, ai.Tool{
 			Name:        "redis_execute",
-			Description: AIRedisExecDesc,
+			Description: AIRedisExecDesc + "需要对多个 Redis 连接或库执行同一批命令时，请一次传入 connections 数组，用户只需确认一次。",
 			Schema: schema(map[string]any{
-				"connection": connArg,
-				"database":   str("库的编号（0、1……）；不填 = 连接的默认库"),
-				"commands":   str("要执行的 Redis 命令，一行一条"),
-				"purpose":    str("为什么这样改（显示给用户看）"),
+				"connection":  connArg,
+				"connections": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "批量对多个 Redis 连接执行同一批命令（每项为连接 ID/名称，或「连接名/库编号」）；一次确认、按顺序执行"},
+				"database":    str("库的编号（0、1……）；不填 = 各连接各自的默认库"),
+				"commands":    str("要执行的 Redis 命令，一行一条"),
+				"onFailure":   str("批量执行时某库失败怎么办：stop（默认，遇错即停）或 continue（继续执行其余并汇总）"),
+				"purpose":     str("为什么这样改（显示给用户看）"),
 			}, "commands"),
 			Approve: func(ctx context.Context, in json.RawMessage) *ai.Approval {
-				cn, db, lines, err := e.parseDBExec(find, in, true)
+				targets, lines, onFail, err := e.parseDBExecTargets(find, in, true)
 				if err != nil {
 					return nil
 				}
-				detail := fmt.Sprintf("连接：%s（Redis），库：db%s\n%s\n\n%s", cn.Name, orDefault(db, "0"), strings.Join(dbx.AIRedisNotes(), "\n"), strings.Join(lines, "\n"))
-				return &ai.Approval{Kind: "数据库：" + cn.ID, Title: fmt.Sprintf("改 Redis %s：%d 条命令", cn.Name, len(lines)), Detail: detail,
-					Danger: dbx.AIRedisDanger(lines), Once: "改数据库的每条命令都要你看过", State: toJSON([2]string{cn.ApprovalKey(), db})}
+				danger := dbx.AIRedisDanger(lines)
+				batchFP := dbBatchFingerprint(dbx.Redis, lines)
+				exactFP := dbExactFingerprint(dbx.Redis, targets, lines)
+				var title, detail, kind string
+				if len(targets) == 1 {
+					cn, db := targets[0].cn, targets[0].database
+					kind = "数据库：" + cn.ID
+					title = fmt.Sprintf("改 Redis %s：%d 条命令", cn.Name, len(lines))
+					detail = fmt.Sprintf("连接：%s（Redis），库：db%s\n%s\n\n%s", cn.Name, orDefault(db, "0"), strings.Join(dbx.AIRedisNotes(), "\n"), strings.Join(lines, "\n"))
+				} else {
+					kind = "数据库：batch-redis"
+					title = fmt.Sprintf("批量改 %d 个 Redis：%d 条命令", len(targets), len(lines))
+					policy := "遇错即停"
+					if onFail == "continue" {
+						policy = "遇错继续其余连接并汇总"
+					}
+					var linesHead []string
+					linesHead = append(linesHead, fmt.Sprintf("目标（共 %d 个，失败策略：%s）：", len(targets), policy))
+					for i, tg := range targets {
+						linesHead = append(linesHead, fmt.Sprintf("  %d. %s · db%s", i+1, tg.cn.Name, orDefault(tg.database, "0")))
+					}
+					linesHead = append(linesHead, dbx.AIRedisNotes()...)
+					detail = strings.Join(linesHead, "\n") + "\n\n" + strings.Join(lines, "\n")
+				}
+				ap := &ai.Approval{
+					Kind:     kind,
+					Title:    title,
+					Detail:   detail,
+					Danger:   danger,
+					Once:     "改数据库的每条命令都要你看过",
+					State:    aiDBTargetsState(targets),
+					BatchKey: batchFP,
+				}
+				if danger == "" {
+					ap.ExactKey = exactFP
+					ap.ExactLabel = "执行，5 分钟内同目标相同 Redis 命令不再询问"
+				}
+				return ap
 			},
 			Run: func(ctx context.Context, in json.RawMessage) (string, error) {
-				cn, db, lines, err := e.parseDBExec(find, in, true)
+				targets, lines, onFail, err := e.parseDBExecTargets(find, in, true)
 				if err != nil {
 					return "", err
 				}
-				if ai.ApprovedState(ctx) != toJSON([2]string{cn.ApprovalKey(), db}) {
+				targets, err = refreshAIDBTargets(targets)
+				if err != nil {
+					return "", err
+				}
+				if ai.ApprovedState(ctx) != aiDBTargetsState(targets) {
 					return "", errors.New("数据库连接在确认期间发生变化，请重新确认")
 				}
-				r, err := e.AIDBExec(ctx, cn, db, lines)
-				if err != nil {
-					return "", err
-				}
-				if !r.OK {
-					return "", AIExecError(r)
-				}
-				return toJSON(r), nil
+				return e.runAIDBTargets(ctx, targets, lines, onFail)
 			},
 		})
 	}
 	return append(tools, ai.Tool{
 		Name: "db_execute",
 		Description: "在数据库里执行改动：插入、修改、删除数据，建表改表。" + AIMongoWriteDesc +
+			"需要对多个同类型连接或库执行同一批 SQL 时，请一次传入 connections 数组（如 [\"conn1\",\"conn2\"] 或 \"连接名/库名\"），用户只需确认一次、按顺序逐库执行，不要逐个循环调用。" +
 			"只能用 db_connections 里 write 为 true 的连接。每次都先把完整操作和数据库的回滚规则给用户确认。ClickHouse 每次一条，达梦的建表改表单独确认。" +
 			"一次最多 100 条；不要写 BEGIN、COMMIT（Ferry 管事务）；不能建库删库，不能动账号权限（GRANT、CREATE USER）、SET、CALL、LOAD DATA、COPY。" +
 			"改之前先用 db_schema、db_query 看清楚结构和要改的行；UPDATE、DELETE 要写 WHERE。",
 		Schema: schema(map[string]any{
-			"connection": connArg,
-			"database":   str("在哪个库里执行；不填 = 连接的默认库"),
-			"sql":        str("要执行的 SQL，多条用分号隔开；MongoDB 填 Extended JSON"),
-			"purpose":    str("为什么这样改（显示给用户看）"),
+			"connection":  connArg,
+			"connections": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "批量对多个同类型连接或库执行同一批 SQL（每项为连接 ID/名称，或「连接名/库名」）；一次确认、按顺序逐库执行"},
+			"database":    str("在哪个库里执行；不填 = 各连接各自的默认库"),
+			"sql":         str("要执行的 SQL，多条用分号隔开；MongoDB 填 Extended JSON"),
+			"onFailure":   str("批量执行时某库失败怎么办：stop（默认，遇错即停）或 continue（继续执行其余库并汇总）"),
+			"purpose":     str("为什么这样改（显示给用户看）"),
 		}, "sql"),
+		InputExamples: []map[string]any{
+			{"connection": "shop-db", "database": "shop", "sql": "UPDATE orders SET status='cancelled' WHERE id=1001;", "purpose": "取消异常测试订单"},
+			{"connections": []string{"db1/shop", "db2/shop"}, "sql": "ALTER TABLE users ADD COLUMN remark VARCHAR(255) DEFAULT '';", "onFailure": "stop", "purpose": "同步新增备注列"},
+		},
 		Approve: func(ctx context.Context, in json.RawMessage) *ai.Approval {
-			cn, db, stmts, err := e.parseDBExec(find, in, false)
+			targets, stmts, onFail, err := e.parseDBExecTargets(find, in, false)
 			if err != nil {
 				return nil // 执行时把原因告诉模型，不用打扰用户
 			}
-			notes := dbx.AIWriteNotes(cn.Kind, stmts)
-			if est := e.aiEstimate(ctx, cn, db, stmts); est != "" {
-				notes = append(notes, est)
+			dbKind := targets[0].cn.Kind
+			danger := dbx.AIWriteDanger(dbKind, stmts)
+			batchFP := dbBatchFingerprint(dbKind, stmts)
+			exactFP := dbExactFingerprint(dbKind, targets, stmts)
+			var title, detail, kind string
+			if len(targets) == 1 {
+				cn, db := targets[0].cn, targets[0].database
+				notes := dbx.AIWriteNotes(cn.Kind, stmts)
+				if est := e.aiEstimate(ctx, cn, db, stmts); est != "" {
+					notes = append(notes, est)
+				}
+				where := cn.Name
+				if cn.Kind == dbx.SQLite {
+					where += "（" + cn.File + "）"
+				}
+				kind = "数据库：" + cn.ID
+				title = fmt.Sprintf("改数据库 %s：%d 条语句", cn.Name, len(stmts))
+				detail = fmt.Sprintf("连接：%s，库：%s\n%s\n\n%s", where, orDefault(db, "（默认）"),
+					strings.Join(notes, "\n"), dbx.AIWriteText(cn.Kind, stmts))
+			} else {
+				kind = "数据库：batch-" + dbKind
+				title = fmt.Sprintf("批量改 %d 个数据库：%d 条语句", len(targets), len(stmts))
+				policy := "遇错即停"
+				if onFail == "continue" {
+					policy = "遇错继续其余库并汇总"
+				}
+				var head []string
+				head = append(head, fmt.Sprintf("目标（共 %d 个，失败策略：%s）：", len(targets), policy))
+				ests := estimateTargetsParallel(ctx, targets, 6, 5*time.Second, func(ectx context.Context, tg aiDBExecTarget) string {
+					return e.aiEstimate(ectx, tg.cn, tg.database, stmts)
+				})
+				for i, tg := range targets {
+					where := tg.cn.Name
+					if tg.cn.Kind == dbx.SQLite {
+						where += "（" + tg.cn.File + "）"
+					}
+					line := fmt.Sprintf("  %d. %s · 库 %s", i+1, where, orDefault(tg.database, "（默认）"))
+					if est := ests[i]; est != "" {
+						line += "（" + est + "）"
+					}
+					head = append(head, line)
+				}
+				head = append(head, dbx.AIWriteNotes(dbKind, stmts)...)
+				detail = strings.Join(head, "\n") + "\n\n" + dbx.AIWriteText(dbKind, stmts)
 			}
-			where := cn.Name
-			if cn.Kind == dbx.SQLite {
-				where += "（" + cn.File + "）"
+			ap := &ai.Approval{
+				Kind:     kind,
+				Title:    title,
+				Detail:   detail,
+				Danger:   danger,
+				Once:     "改数据库的每条 SQL 都要你看过",
+				State:    aiDBTargetsState(targets),
+				BatchKey: batchFP,
 			}
-			detail := fmt.Sprintf("连接：%s，库：%s\n%s\n\n%s", where, orDefault(db, "（默认）"),
-				strings.Join(notes, "\n"), dbx.AIWriteText(cn.Kind, stmts))
-			return &ai.Approval{Kind: "数据库：" + cn.ID, Title: fmt.Sprintf("改数据库 %s：%d 条语句", cn.Name, len(stmts)), Detail: detail,
-				Danger: dbx.AIWriteDanger(cn.Kind, stmts), Once: "改数据库的每条 SQL 都要你看过", State: toJSON([2]string{cn.ApprovalKey(), db})}
+			if danger == "" {
+				ap.ExactKey = exactFP
+				ap.ExactLabel = "执行，5 分钟内同目标相同 SQL 不再询问"
+			}
+			return ap
 		},
 		Run: func(ctx context.Context, in json.RawMessage) (string, error) {
-			cn, db, stmts, err := e.parseDBExec(find, in, false)
+			targets, stmts, onFail, err := e.parseDBExecTargets(find, in, false)
 			if err != nil {
 				return "", err
 			}
-			if ai.ApprovedState(ctx) != toJSON([2]string{cn.ApprovalKey(), db}) {
+			targets, err = refreshAIDBTargets(targets)
+			if err != nil {
+				return "", err
+			}
+			if ai.ApprovedState(ctx) != aiDBTargetsState(targets) {
 				return "", errors.New("数据库连接在确认期间发生变化，请重新确认")
 			}
-			r, err := e.AIDBExec(ctx, cn, db, stmts)
-			if err != nil {
-				return "", err
-			}
-			if !r.OK {
-				return "", AIExecError(r)
-			}
-			return toJSON(r), nil
+			return e.runAIDBTargets(ctx, targets, stmts, onFail)
 		},
 	})
 }
 
-// parseDBExec 解析、检查 db_execute（redis 为 true 时是 redis_execute）的参数。
-func (e *Engine) parseDBExec(find func(string) (*dbx.Conn, error), in json.RawMessage, redis bool) (*dbx.Conn, string, []string, error) {
+type aiDBExecTarget struct {
+	cn       *dbx.Conn
+	database string
+}
+
+func refreshAIDBTargets(targets []aiDBExecTarget) ([]aiDBExecTarget, error) {
+	fresh := make([]aiDBExecTarget, len(targets))
+	for i, tg := range targets {
+		cur, err := dbx.Get(tg.cn.ID)
+		if err != nil {
+			return nil, err
+		}
+		if err := AIDBWriteAllowed(cur); err != nil {
+			return nil, err
+		}
+		fresh[i] = aiDBExecTarget{cn: cur, database: tg.database}
+	}
+	return fresh, nil
+}
+
+func aiDBTargetsState(targets []aiDBExecTarget) string {
+	if len(targets) == 1 {
+		return toJSON([2]string{targets[0].cn.ApprovalKey(), targets[0].database})
+	}
+	pairs := make([][2]string, len(targets))
+	for i, t := range targets {
+		pairs[i] = [2]string{t.cn.ApprovalKey(), t.database}
+	}
+	return toJSON(pairs)
+}
+
+func dbBatchFingerprint(kind string, stmts []string) string {
+	norm := make([]string, len(stmts))
+	for i, s := range stmts {
+		norm[i] = strings.TrimSpace(s)
+	}
+	sum := sha256.Sum256([]byte(kind + "\x00" + strings.Join(norm, "\n")))
+	return fmt.Sprintf("db-batch:%s:%x", kind, sum[:16])
+}
+
+func dbExactFingerprint(kind string, targets []aiDBExecTarget, stmts []string) string {
+	norm := make([]string, len(stmts))
+	for i, s := range stmts {
+		norm[i] = strings.TrimSpace(s)
+	}
+	scope := make([]string, len(targets))
+	for i, tg := range targets {
+		scope[i] = tg.cn.ApprovalKey() + "\x01" + strings.ToLower(strings.TrimSpace(tg.database))
+	}
+	payload := kind + "\x00" + strings.Join(scope, "\x02") + "\x00" + strings.Join(norm, "\n")
+	sum := sha256.Sum256([]byte(payload))
+	return fmt.Sprintf("db-exact:%s:%x", kind, sum[:16])
+}
+
+// parseDBExecTargets 解析、检查 db_execute / redis_execute 的单库或批量多库参数。
+func (e *Engine) parseDBExecTargets(find func(string) (*dbx.Conn, error), in json.RawMessage, redis bool) ([]aiDBExecTarget, []string, string, error) {
 	var a struct {
-		Connection string `json:"connection"`
-		Database   string `json:"database"`
-		SQL        string `json:"sql"`
-		Commands   string `json:"commands"`
+		Connection  string   `json:"connection"`
+		Connections []string `json:"connections"`
+		Database    string   `json:"database"`
+		SQL         string   `json:"sql"`
+		Commands    string   `json:"commands"`
+		OnFailure   string   `json:"onFailure"`
 	}
 	if err := parseArgs(in, &a); err != nil {
-		return nil, "", nil, err
-	}
-	cn, err := find(a.Connection)
-	if err != nil {
-		return nil, "", nil, err
-	}
-	if err := AIDBKindFits(cn, redis); err != nil {
-		return nil, "", nil, err
+		return nil, nil, "", err
 	}
 	if redis {
 		a.SQL = a.Commands
 	}
-	if err := AIDBWriteAllowed(cn); err != nil {
-		return nil, "", nil, err
+	onFail := strings.ToLower(strings.TrimSpace(a.OnFailure))
+	switch onFail {
+	case "", "stop":
+		onFail = "stop"
+	case "continue":
+	default:
+		return nil, nil, "", fmt.Errorf("onFailure 只能是 stop 或 continue，收到：%q", a.OnFailure)
 	}
-	db := strings.TrimSpace(a.Database)
-	if db == "" {
-		db = cn.Database
+	var refs []string
+	if s := strings.TrimSpace(a.Connection); s != "" {
+		refs = append(refs, s)
 	}
-	stmts, err := dbx.CheckAIWrite(cn.Kind, db, a.SQL)
-	return cn, db, stmts, err
+	for _, s := range a.Connections {
+		if s = strings.TrimSpace(s); s != "" {
+			refs = append(refs, s)
+		}
+	}
+	if len(refs) == 0 {
+		refs = []string{""} // 只有一个可用连接时允许省略 connection
+	}
+	if len(refs) > 100 {
+		return nil, nil, "", fmt.Errorf("一次最多批量操作 100 个数据库（当前传了 %d 个）", len(refs))
+	}
+	targets := make([]aiDBExecTarget, 0, len(refs))
+	seen := map[string]bool{}
+	var commonKind string
+	var stmts []string
+	for _, ref := range refs {
+		cn, err := find(ref)
+		db := strings.TrimSpace(a.Database)
+		if err != nil {
+			if i := strings.LastIndex(ref, "/"); i > 0 && i < len(ref)-1 {
+				if cn2, err2 := find(strings.TrimSpace(ref[:i])); err2 == nil {
+					cn, err = cn2, nil
+					db = strings.TrimSpace(ref[i+1:])
+				}
+			}
+		}
+		if err != nil {
+			return nil, nil, "", err
+		}
+		if err := AIDBKindFits(cn, redis); err != nil {
+			return nil, nil, "", err
+		}
+		if err := AIDBWriteAllowed(cn); err != nil {
+			return nil, nil, "", err
+		}
+		if commonKind == "" {
+			commonKind = cn.Kind
+		} else if cn.Kind != commonKind {
+			return nil, nil, "", fmt.Errorf("批量执行要求所有连接为同一种数据库类型，不能混用 %s 与 %s（%s）", commonKind, cn.Kind, cn.Name)
+		}
+		if db == "" {
+			db = cn.Database
+		}
+		key := cn.ID + "\x00" + strings.ToLower(db)
+		if seen[key] {
+			return nil, nil, "", fmt.Errorf("批量目标里有重复的数据库：「%s」/「%s」", cn.Name, db)
+		}
+		seen[key] = true
+		checked, err := dbx.CheckAIWrite(cn.Kind, db, a.SQL)
+		if err != nil {
+			return nil, nil, "", err
+		}
+		if len(stmts) == 0 {
+			stmts = checked
+		}
+		targets = append(targets, aiDBExecTarget{cn: cn, database: db})
+	}
+	return targets, stmts, onFail, nil
+}
+
+func (e *Engine) runAIDBTargets(ctx context.Context, targets []aiDBExecTarget, stmts []string, onFail string) (string, error) {
+	if len(targets) == 1 {
+		r, err := e.AIDBExec(ctx, targets[0].cn, targets[0].database, stmts)
+		if err != nil {
+			return "", err
+		}
+		if !r.OK {
+			return "", AIExecError(r)
+		}
+		return toJSON(r), nil
+	}
+	type itemResult struct {
+		DB       string            `json:"db"`
+		Name     string            `json:"name"`
+		Database string            `json:"database,omitempty"`
+		OK       bool              `json:"ok"`
+		Error    string            `json:"error,omitempty"`
+		Skipped  bool              `json:"skipped,omitempty"`
+		Result   *dbx.AIExecResult `json:"result,omitempty"`
+	}
+	items := make([]itemResult, 0, len(targets))
+	succeeded, failed, skipped := 0, 0, 0
+	var firstErr string
+	for i, tg := range targets {
+		if ctx.Err() != nil {
+			for _, rem := range targets[i:] {
+				items = append(items, itemResult{DB: rem.cn.ID, Name: rem.cn.Name, Database: rem.database, Skipped: true, Error: "已取消"})
+				skipped++
+			}
+			if firstErr == "" {
+				firstErr = "已取消"
+			}
+			break
+		}
+		ai.Progress(ctx, fmt.Sprintf("[%d/%d] 正在执行：%s（%s）", i+1, len(targets), tg.cn.Name, orDefault(tg.database, "默认库")))
+		res, err := e.AIDBExec(ctx, tg.cn, tg.database, stmts)
+		if err == nil && !res.OK {
+			err = AIExecError(res)
+		}
+		entry := itemResult{DB: tg.cn.ID, Name: tg.cn.Name, Database: tg.database, OK: err == nil, Result: res}
+		if err != nil {
+			entry.Error = err.Error()
+			failed++
+			if firstErr == "" {
+				firstErr = fmt.Sprintf("%s：%s", tg.cn.Name, err.Error())
+			}
+			items = append(items, entry)
+			if onFail != "continue" {
+				for _, rem := range targets[i+1:] {
+					items = append(items, itemResult{
+						DB: rem.cn.ID, Name: rem.cn.Name, Database: rem.database,
+						Skipped: true, Error: fmt.Sprintf("前一个数据库（%s）执行失败，已按 stop 策略中止", tg.cn.Name),
+					})
+					skipped++
+				}
+				break
+			}
+			continue
+		}
+		succeeded++
+		items = append(items, entry)
+	}
+	out := toJSON(map[string]any{
+		"ok":        failed == 0 && skipped == 0,
+		"batch":     true,
+		"total":     len(targets),
+		"succeeded": succeeded,
+		"failed":    failed,
+		"skipped":   skipped,
+		"onFailure": onFail,
+		"results":   items,
+	})
+	if failed > 0 || skipped > 0 {
+		return out, fmt.Errorf("批量改数据库：%d/%d 成功，%d 失败，%d 跳过（%s）", succeeded, len(targets), failed, skipped, firstErr)
+	}
+	return out, nil
 }
 
 // AIDBKindFits 工具和连接的种类对得上：Redis 用 redis_execute，别的用 db_execute。
@@ -682,15 +960,24 @@ func anyRedis(cs []dbx.Conn) bool {
 	return false
 }
 
-// hasAIDB 有经这台服务器连、允许 AI 查询的数据库连接。
-func (e *Engine) hasAIDB(t *config.Target) bool {
-	cs, _ := dbx.List()
+// aiDBSummary 返回当前服务器上允许 AI 查询的数据库连接列表。
+func (e *Engine) aiDBSummary(t *config.Target) []dbx.Conn {
+	cs, err := dbx.List()
+	if err != nil {
+		return nil
+	}
+	var out []dbx.Conn
 	for i := range cs {
 		if cs[i].AI && AIDBOnTarget(&cs[i], e.File, t.Name) {
-			return true
+			out = append(out, cs[i])
 		}
 	}
-	return false
+	return out
+}
+
+// hasAIDB 有经这台服务器连、允许 AI 查询的数据库连接。
+func (e *Engine) hasAIDB(t *config.Target) bool {
+	return len(e.aiDBSummary(t)) > 0
 }
 
 // AIDBWriteAllowed 连接本身允不允许 AI 修改（服务器那边的规则另外查）。
@@ -722,6 +1009,36 @@ func (e *Engine) AIDBExec(ctx context.Context, cn *dbx.Conn, database string, st
 	}
 	defer release()
 	return cl.AIExec(ctx, database, stmts)
+}
+
+// estimateTargetsParallel 并发估算多个目标库的影响行数（限制并发度与共享总超时，避免多库串行拖慢确认框）。
+func estimateTargetsParallel(ctx context.Context, targets []aiDBExecTarget, maxConc int, budget time.Duration, fn func(context.Context, aiDBExecTarget) string) []string {
+	out := make([]string, len(targets))
+	if len(targets) == 0 {
+		return out
+	}
+	if maxConc <= 0 {
+		maxConc = 6
+	}
+	ectx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	sem := make(chan struct{}, maxConc)
+	var wg sync.WaitGroup
+	for i := range targets {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ectx.Done():
+				return
+			}
+			out[idx] = fn(ectx, targets[idx])
+		}(i)
+	}
+	wg.Wait()
+	return out
 }
 
 // aiEstimate 确认前估算 UPDATE、DELETE 会影响多少行（EXPLAIN，不执行）；估不了时为空。

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/captain/ferry/internal/ai"
 	"github.com/captain/ferry/internal/remote"
 )
 
@@ -70,55 +71,66 @@ func (s *session) canSudoFiles() bool {
 	return s.allowsSudo() && (s.t.Sudo || s.t.SudoAuth != "")
 }
 
-func (s *session) fileClient(asSudo bool) (*remote.FileClient, func(), error) {
+func (s *session) fileClient(asSudo bool) (*remote.FileClient, func(failed bool), error) {
 	return s.openFileClient(asSudo, false)
 }
 
-func (s *session) openFileClient(asSudo, readOnly bool) (*remote.FileClient, func(), error) {
+func (s *session) openFileClient(asSudo, readOnly bool) (*remote.FileClient, func(failed bool), error) {
 	s.fileIdentity = s.t.User
 	if !asSudo || s.t.User == "root" {
-		return s.c.Files(), func() {}, nil
+		return s.c.Files(), func(bool) {}, nil
 	}
 	if !s.canSudoFiles() {
 		return nil, nil, errors.New("此服务器的文件提权未启用，请在目标或连接中设置 sudo 认证")
 	}
 	s.fileIdentity = "sudo:root"
-	// Only invoke an OpenSSH server installed in a system directory. 'internal-sftp'
-	// is an sshd subsystem and cannot be started as an external executable.
-	ctx, cancel := context.WithTimeout(s.e.ctx(), 15*time.Second)
-	defer cancel()
-	var server string
-	if cached := s.sftpServer.Load(); cached != nil {
-		server = *cached
-	} else {
-		cmd := `for p in /usr/libexec/openssh/sftp-server /usr/lib/openssh/sftp-server /usr/lib/ssh/sftp-server; do if [ -x "$p" ]; then printf '%s\n' "$p"; exit 0; fi; done; exit 1`
-		res, err := s.c.RunContext(ctx, cmd, nil, func(line string) { server = line })
+	openRaw := func() (*remote.FileClient, func(), error) {
+		// Only invoke an OpenSSH server installed in a system directory. 'internal-sftp'
+		// is an sshd subsystem and cannot be started as an external executable.
+		ctx, cancel := context.WithTimeout(s.e.ctx(), 15*time.Second)
+		defer cancel()
+		var server string
+		if cached := s.sftpServer.Load(); cached != nil {
+			server = *cached
+		} else {
+			cmd := `for p in /usr/libexec/openssh/sftp-server /usr/lib/openssh/sftp-server /usr/lib/ssh/sftp-server; do if [ -x "$p" ]; then printf '%s\n' "$p"; exit 0; fi; done; exit 1`
+			res, err := s.c.RunContext(ctx, cmd, nil, func(line string) { server = line })
+			if err != nil {
+				return nil, nil, err
+			}
+			if res.Code != 0 || (server != "/usr/libexec/openssh/sftp-server" && server != "/usr/lib/openssh/sftp-server" && server != "/usr/lib/ssh/sftp-server") {
+				return nil, nil, errors.New("服务器未找到可执行的 OpenSSH sftp-server，无法打开提权文件会话")
+			}
+			s.sftpServer.Store(&server)
+		}
+		var pipe *remote.Pipe
+		var err error
+		if readOnly {
+			server += " -R"
+		}
+		if s.passwordSudo() {
+			pipe, err = s.c.StartSudoPipe(s.e.ctx(), "exec "+server, s.sudoPassword)
+		} else {
+			pipe, err = s.c.StartPipeContext(ctx, s.sudo+"-- "+server)
+		}
+		if err != nil {
+			return nil, nil, s.sudoError(err)
+		}
+		return remote.FilesOverPipe(s.e.ctx(), pipe)
+	}
+	if readOnly {
+		files, closeFiles, err := openRaw()
 		if err != nil {
 			return nil, nil, err
 		}
-		if res.Code != 0 || (server != "/usr/libexec/openssh/sftp-server" && server != "/usr/lib/openssh/sftp-server" && server != "/usr/lib/ssh/sftp-server") {
-			return nil, nil, errors.New("服务器未找到可执行的 OpenSSH sftp-server，无法打开提权文件会话")
-		}
-		s.sftpServer.Store(&server)
+		return files, func(bool) { closeFiles() }, nil
 	}
-	var pipe *remote.Pipe
-	var err error
-	if readOnly {
-		server += " -R"
-	}
-	if s.passwordSudo() {
-		pipe, err = s.c.StartSudoPipe(s.e.ctx(), "exec "+server, s.sudoPassword)
-	} else {
-		pipe, err = s.c.StartPipeContext(ctx, s.sudo+"-- "+server)
-	}
+	// 可写提权 SFTP 会话在当前 SSH 连接内按空闲 TTL 复用，并用 WithCommands 绑定本次请求的 s.runPriv 避免跨请求串扰。
+	base, release, err := s.conn.acquireSudoFiles(openRaw)
 	if err != nil {
-		return nil, nil, s.sudoError(err)
+		return nil, nil, err
 	}
-	files, closeFiles, err := remote.FilesOverPipe(s.e.ctx(), pipe)
-	if err == nil && !readOnly {
-		files.FileCommands(s.runPriv)
-	}
-	return files, closeFiles, err
+	return base.WithCommands(s.runPriv), release, nil
 }
 
 func (e *Engine) withClient(target string, fn func(f *remote.FileClient, s *session) error) error {
@@ -131,10 +143,12 @@ func (e *Engine) withClient(target string, fn func(f *remote.FileClient, s *sess
 		return err
 	}
 	defer s.close()
-	f, closeFiles, err := s.fileClient(e.FileSudo)
+	f, releaseFiles, err := s.fileClient(e.FileSudo)
 	if err == nil {
-		defer closeFiles()
-		err = fn(f, s)
+		var opErr error
+		defer func() { releaseFiles(opErr != nil && !isBenignFileErr(opErr)) }()
+		opErr = fn(f, s)
+		err = opErr
 	}
 	if err != nil && !s.c.Alive() {
 		s.broken.Store(true)
@@ -142,11 +156,21 @@ func (e *Engine) withClient(target string, fn func(f *remote.FileClient, s *sess
 	return s.explainFileError(err)
 }
 
+// isBenignFileErr 正常的业务/权限错误不代表底层提权 SFTP 管道损坏，可继续复用会话。
+func isBenignFileErr(err error) bool {
+	var perm remote.FilePermissionError
+	var changed *remote.FileChangedError
+	var exists *ExistsError
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) ||
+		errors.Is(err, remote.ErrCanceled) || errors.As(err, &perm) ||
+		errors.As(err, &changed) || errors.As(err, &exists)
+}
+
 // ListDir 列出目录；空路径使用登录用户的主目录，文件路径打开所在目录并返回定位项。
 func (e *Engine) ListDir(target, dir string) (*DirListing, error) {
 	var out DirListing
 	err := e.withClient(target, func(c *remote.FileClient, s *session) error {
-		home, err := c.Home()
+		home, err := s.conn.cachedHome(s.fileIdentity, c.Home)
 		if err != nil {
 			return err
 		}
@@ -166,12 +190,50 @@ func (e *Engine) ListDir(target, dir string) (*DirListing, error) {
 	return &out, err
 }
 
-// PreviewFile 只读查看文本文件，不在服务器上安装 agent。
+// CheckAIReadPath 检查 AI/MCP 读取或下载远程文件时的路径安全性，同时校验原始路径和符号链接展开后的真实路径。
+func (e *Engine) CheckAIReadPath(target, p string) error {
+	if reason := ai.SensitiveRemotePath(p); reason != "" {
+		return errors.New(reason)
+	}
+	var resolved string
+	err := e.withClient(target, func(c *remote.FileClient, _ *session) error {
+		r, err := c.ResolveTarget(p)
+		if err != nil {
+			return err
+		}
+		resolved = r
+		return nil
+	})
+	if err != nil {
+		// 文件不存在或权限不足留给后续 PreviewFile/Download 返回一致错误；仅当解析出真实路径时复核敏感规则。
+		if resolved == "" {
+			return nil
+		}
+		return err
+	}
+	if reason := ai.SensitiveRemotePath(resolved); reason != "" {
+		return fmt.Errorf("%s（路径指向 %s）", reason, resolved)
+	}
+	return nil
+}
+
+// PreviewFile 查看文本文件（带权限元数据探测，供桌面端判断是否可在线编辑），不在服务器上安装 agent。
 func (e *Engine) PreviewFile(target, p string) (*remote.FilePreview, error) {
 	var out *remote.FilePreview
 	err := e.withClient(target, func(c *remote.FileClient, _ *session) error {
 		var err error
 		out, err = c.PreviewEdit(e.ctx(), p)
+		return err
+	})
+	return out, err
+}
+
+// PreviewFileReadOnly 纯只读预览文本文件（跳过 /usr/bin/python3 元数据探测，降低 MCP/只读预览延迟）。
+func (e *Engine) PreviewFileReadOnly(target, p string) (*remote.FilePreview, error) {
+	var out *remote.FilePreview
+	err := e.withClient(target, func(c *remote.FileClient, _ *session) error {
+		var err error
+		out, err = c.PreviewFile(e.ctx(), p)
 		return err
 	})
 	return out, err
@@ -217,15 +279,16 @@ func (e *Engine) SaveFile(target, p string, edit remote.FileEdit, sudoIfNeeded b
 			out, err = elevated.CommitEdit(ctx, prepared)
 			return err
 		}
-		elevated, closeFiles, err := s.fileClient(true)
+		elevated, releaseFiles, err := s.fileClient(true)
 		if err != nil {
 			return err
 		}
-		defer closeFiles()
+		var saveErr error
+		defer func() { releaseFiles(saveErr != nil && !isBenignFileErr(saveErr)) }()
 		// SaveFile only returns a permission error before committing the replacement.
 		// Reuse the original edit so the elevated attempt also checks its revision.
-		out, err = elevated.SaveEdit(ctx, p, edit)
-		return err
+		out, saveErr = elevated.SaveEdit(ctx, p, edit)
+		return saveErr
 	})
 	return out, err
 }
@@ -280,12 +343,13 @@ func (e *Engine) MakeDirFor(target, p, owner string) error {
 			}
 			remotePath = strings.TrimRight(home, "/") + "/" + p
 		}
-		elevated, closeFiles, err := s.fileClient(true)
+		elevated, releaseFiles, err := s.fileClient(true)
 		if err != nil {
 			return err
 		}
-		defer closeFiles()
-		return elevated.Mkdir(remotePath)
+		mkErr := elevated.Mkdir(remotePath)
+		releaseFiles(mkErr != nil && !isBenignFileErr(mkErr))
+		return mkErr
 	})
 }
 
@@ -375,6 +439,28 @@ func (e *Engine) archiveProgress(name string) {
 	e.Rep.Progress(name, 0, 0)
 }
 
+// buildSudoRemoveScript 构造单次提权删除脚本：逐项校验存在性并用索引回传结果，
+// 既保持单次 SSH 往返删除深层目录的性能，又保留对不存在项/部分失败项的精确报错语义。
+func buildSudoRemoveScript(quoted []string) string {
+	return "i=0; rc=0; for p in " + strings.Join(quoted, " ") + `; do ` +
+		`if [ ! -e "$p" ] && [ ! -L "$p" ]; then printf 'FERRY_RM_MISS %d\n' "$i"; rc=1; ` +
+		`elif rm -rf -- "$p"; then printf 'FERRY_RM_OK %d\n' "$i"; ` +
+		`else printf 'FERRY_RM_FAIL %d\n' "$i"; rc=1; fi; ` +
+		`i=$((i+1)); done; exit $rc`
+}
+
+func parseSudoRemoveLine(line string) (kind string, idx int, ok bool) {
+	for _, prefix := range []string{"FERRY_RM_OK ", "FERRY_RM_MISS ", "FERRY_RM_FAIL "} {
+		if rest, found := strings.CutPrefix(strings.TrimSpace(line), prefix); found {
+			n, err := strconv.Atoi(strings.TrimSpace(rest))
+			if err == nil && n >= 0 {
+				return strings.TrimSpace(prefix), n, true
+			}
+		}
+	}
+	return "", 0, false
+}
+
 // RemoveFiles 删除文件或整个目录。
 func (e *Engine) RemoveFiles(target string, paths []string) error {
 	quoted := make([]string, 0, len(paths))
@@ -386,8 +472,55 @@ func (e *Engine) RemoveFiles(target string, paths []string) error {
 	}
 	return e.withChange(target, "file-remove", strings.Join(paths, "、"), "", func(s *session, c *remote.FileClient) error {
 		if e.FileSudo {
-			var failures []error
+			// 提权删除优先走单条提权脚本逐项校验 + rm -rf，避免数百文件目录经 SFTP 逐项删除耗时过久，
+			// 同时精确识别不存在或失败的条目；若 sudoers 仅授权 sftp-server 导致脚本未执行，则回退 SFTP。
 			var completed []string
+			var failures []error
+			var failedPaths []string
+			seen := 0
+			script := buildSudoRemoveScript(quoted)
+			res, runErr := s.runPriv(e.ctx(), "sh -c "+shQuote(script), nil, func(line string) {
+				kind, idx, ok := parseSudoRemoveLine(line)
+				if !ok || idx >= len(paths) {
+					return
+				}
+				seen++
+				switch kind {
+				case "FERRY_RM_OK":
+					completed = append(completed, paths[idx])
+				case "FERRY_RM_MISS":
+					failures = append(failures, fmt.Errorf("删除 %s 失败：%w", paths[idx], os.ErrNotExist))
+				case "FERRY_RM_FAIL":
+					failedPaths = append(failedPaths, paths[idx])
+				}
+			})
+			if runErr == nil && res.Code == 0 && seen == len(paths) && len(failures) == 0 && len(failedPaths) == 0 {
+				return nil
+			}
+			if seen > 0 {
+				// 脚本已执行：对 rm 失败的项再尝试经 SFTP 获取明确错误（或兜底带 stderr 报错）
+				for _, fp := range failedPaths {
+					if err := c.RemoveAll(fp); err != nil {
+						failures = append(failures, err)
+					} else {
+						completed = append(completed, fp)
+					}
+				}
+				if len(failures) == 0 && len(completed) < len(paths) {
+					if runErr != nil {
+						failures = append(failures, runErr)
+					} else if msg := strings.TrimSpace(res.Stderr); msg != "" {
+						failures = append(failures, errors.New(msg))
+					} else {
+						failures = append(failures, fmt.Errorf("删除失败（退出码 %d）", res.Code))
+					}
+				}
+				if len(failures) > 0 && len(completed) > 0 {
+					return fmt.Errorf("已删除 %s，其他项处理失败：%w", strings.Join(completed, "、"), errors.Join(failures...))
+				}
+				return errors.Join(failures...)
+			}
+			// sudoers 不允许执行 shell 命令时，完整回退到提权 SFTP 逐项删除
 			for _, p := range paths {
 				if err := e.ctx().Err(); err != nil {
 					failures = append(failures, err)

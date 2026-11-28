@@ -25,6 +25,14 @@ func backendHTTPSSpec(f *config.File, t *config.Target, a *config.App, sc *confi
 		if err != nil {
 			return fmt.Errorf("%s https.upstream：%w", a.Name, err)
 		}
+		if address == "" && s.Health.TCP == "" && s.Health.HTTP == "" && s.Docker != nil && len(s.Docker.Ports) == 1 {
+			if _, ip, hp, exposed, nerr := config.NormalizeDockerPort(s.Docker.Ports[0]); nerr == nil && !exposed {
+				if ip == "" {
+					ip = "127.0.0.1"
+				}
+				address = ip + ":" + hp
+			}
+		}
 		p.Upstream, err = config.HTTPSUpstream(address, s.Health.TCP, s.Health.HTTP)
 		if err != nil {
 			return fmt.Errorf("%s：%w", a.Name, err)

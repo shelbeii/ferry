@@ -3,6 +3,9 @@ package engine
 import (
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/captain/ferry/internal/proto"
 )
 
 func TestShGlob(t *testing.T) {
@@ -49,5 +52,29 @@ func TestParseGrep(t *testing.T) {
 	out = parseGrep("12:2026-10-19T10:00:00+0800 host app[1]: a-b: c\n", 0)
 	if len(out.Matches) != 1 || out.Matches[0].Text != "2026-10-19T10:00:00+0800 host app[1]: a-b: c" {
 		t.Errorf("%+v", out)
+	}
+}
+
+func TestJournalAndComposeSearchCmd(t *testing.T) {
+	// 无开始时间且未指定 All：默认加 -n 200000 限流（不与 --since 混用）
+	cmd := journalSearchCmd("demo-api.service", nil, SearchOptions{Keyword: "ERROR", Limit: 50, Context: 2})
+	if !strings.Contains(cmd, " -n 200000 ") || !strings.Contains(cmd, "grep -F -i -C 2 -n -m 51") {
+		t.Fatalf("无 since 默认检索命令不对：%s", cmd)
+	}
+	// 指定 All：不加 -n 限制
+	cmdAll := journalSearchCmd("demo-api.service", nil, SearchOptions{Keyword: "ERROR", All: true, Case: true, Limit: 10})
+	if strings.Contains(cmdAll, "-n 200000") || strings.Contains(cmdAll, " -i ") {
+		t.Fatalf("All/Case 检索命令不对：%s", cmdAll)
+	}
+	// 有 run.Start：带 --since 且不加 -n 200000（兼容老版 systemd 219）
+	ts := time.Date(2026, 11, 28, 1, 0, 0, 0, time.UTC)
+	cmdRun := journalSearchCmd("demo-api.service", &proto.LogRun{Start: ts}, SearchOptions{Keyword: "warn", Limit: 20})
+	if !strings.Contains(cmdRun, "--since ") || strings.Contains(cmdRun, "-n 200000") {
+		t.Fatalf("有 since 的检索命令不对：%s", cmdRun)
+	}
+	// Compose 子服务搜索命令
+	ccmd := composeSearchCmd("shop", "api", []proto.LogRun{{Current: true, Start: ts}}, SearchOptions{Keyword: "panic", Limit: 15})
+	if !strings.Contains(ccmd, "docker compose -p 'shop' logs") || !strings.Contains(ccmd, "--since '2026-11-28T01:00:00Z'") || !strings.Contains(ccmd, "-- 'api'") {
+		t.Fatalf("Compose 搜索命令不对：%s", ccmd)
 	}
 }

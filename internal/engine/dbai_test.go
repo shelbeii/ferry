@@ -1,13 +1,20 @@
 package engine
 
 import (
+	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/captain/ferry/internal/ai"
 	"github.com/captain/ferry/internal/appdir"
 	"github.com/captain/ferry/internal/config"
+	"github.com/captain/ferry/internal/dbx"
+	sqlite "github.com/ncruces/go-sqlite3/driver"
 )
 
 // Ferry 的 AI 助手只拿到经当前服务器连、允许 AI 查询的连接；没有时不给数据库工具，也不在提示里说。
@@ -85,5 +92,213 @@ func TestAIDBToolsOnTarget(t *testing.T) {
 	}
 	if c, err := AIDBFind("e"); err != nil || c.Name != "直接连" {
 		t.Fatalf("按 ID 找：%v", err)
+	}
+}
+
+func TestAIDBExecuteBatchAndSafety(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("FERRY_HOME", home)
+	appdir.Reset()
+	t.Cleanup(appdir.Reset)
+
+	mkSQLite := func(name string, withTable bool) (*dbx.Conn, string) {
+		f := filepath.Join(home, name+".sqlite")
+		db, err := sqlite.Open(filepath.ToSlash(f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if withTable {
+			if _, err := db.Exec("CREATE TABLE items(id INT, value INT); INSERT INTO items VALUES (1, 1)"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		db.Close()
+		cn, err := dbx.Save(dbx.Conn{Kind: dbx.SQLite, Name: name, File: f, AI: true, AIWrite: true}, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cn, f
+	}
+	readVal := func(file string) int {
+		db, err := sqlite.Open(filepath.ToSlash(file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		var v int
+		if err := db.QueryRow("SELECT value FROM items WHERE id = 1").Scan(&v); err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+
+	cn1, f1 := mkSQLite("库一", true)
+	cn2, f2 := mkSQLite("库二", true)
+	cnBad, _ := mkSQLite("缺表库", false)
+
+	e := &Engine{
+		File: &config.File{Path: filepath.Join(home, "ferry.yaml"), Project: "demo"},
+		Ctx:  t.Context(),
+	}
+	dev := &config.Target{Name: "dev", User: "root"}
+	prod := &config.Target{Name: "prod", User: "root", Production: true}
+
+	findExec := func(tools []ai.Tool) ai.Tool {
+		for _, tl := range tools {
+			if tl.Name == "db_execute" {
+				return tl
+			}
+		}
+		t.Fatal("未找到 db_execute 工具")
+		return ai.Tool{}
+	}
+
+	// 1. 非生产环境批量执行 2 个 SQLite 库：一次审批更新全部
+	execTool := findExec(e.aiDBTools(dev, true))
+	batchIn := json.RawMessage(`{"connections":["库一","库二"],"sql":"UPDATE items SET value = 42 WHERE id = 1"}`)
+	ap := execTool.Approve(t.Context(), batchIn)
+	if ap == nil {
+		t.Fatal("应生成批量确认预览")
+	}
+	if !strings.Contains(ap.Title, "2 个数据库") || !strings.Contains(ap.Detail, "库一") || !strings.Contains(ap.Detail, "库二") {
+		t.Fatalf("批量预览不完整：%+v", ap)
+	}
+	if ap.Danger != "" || ap.ExactKey == "" || ap.BatchKey == "" {
+		t.Fatalf("非高危非生产应支持 ExactKey/BatchKey：%+v", ap)
+	}
+	out, err := execTool.Run(ai.WithApprovedState(t.Context(), ap.State), batchIn)
+	if err != nil {
+		t.Fatalf("批量执行失败：%v", err)
+	}
+	if !strings.Contains(out, `"succeeded":2`) || readVal(f1) != 42 || readVal(f2) != 42 {
+		t.Fatalf("批量执行结果不对：out=%s v1=%d v2=%d", out, readVal(f1), readVal(f2))
+	}
+
+	// 2. 失败策略：stop（默认）遇错即停不改后续库；continue 继续执行后续库
+	stopIn := json.RawMessage(`{"connections":["库一","缺表库","库二"],"sql":"UPDATE items SET value = 77 WHERE id = 1"}`)
+	apStop := execTool.Approve(t.Context(), stopIn)
+	if apStop == nil {
+		t.Fatal("stop 预览为空")
+	}
+	outStop, errStop := execTool.Run(ai.WithApprovedState(t.Context(), apStop.State), stopIn)
+	if errStop == nil || !strings.Contains(outStop, `"skipped":true`) || !strings.Contains(outStop, `"skipped":1`) {
+		t.Fatalf("stop 模式应报错并跳过后续库：err=%v out=%s", errStop, outStop)
+	}
+	if readVal(f1) != 77 || readVal(f2) != 42 {
+		t.Fatalf("stop 模式不应修改缺表库之后的库二：v1=%d v2=%d", readVal(f1), readVal(f2))
+	}
+
+	contIn := json.RawMessage(`{"connections":["库一","缺表库","库二"],"onFailure":"continue","sql":"UPDATE items SET value = 88 WHERE id = 1"}`)
+	apCont := execTool.Approve(t.Context(), contIn)
+	if apCont == nil {
+		t.Fatal("continue 预览为空")
+	}
+	outCont, errCont := execTool.Run(ai.WithApprovedState(t.Context(), apCont.State), contIn)
+	if errCont == nil || !strings.Contains(outCont, `"succeeded":2`) || !strings.Contains(outCont, `"failed":1`) || !strings.Contains(outCont, `"skipped":0`) {
+		t.Fatalf("continue 模式应返回部分失败汇总：err=%v out=%s", errCont, outCont)
+	}
+	if readVal(f1) != 88 || readVal(f2) != 88 {
+		t.Fatalf("continue 模式应继续执行库二：v1=%d v2=%d", readVal(f1), readVal(f2))
+	}
+
+	// 3. TOCTOU 保护：审批后修改库二配置，执行时整批中止且不改库一
+	toctouIn := json.RawMessage(`{"connections":["库一","库二"],"sql":"UPDATE items SET value = 99 WHERE id = 1"}`)
+	apToctou := execTool.Approve(t.Context(), toctouIn)
+	if apToctou == nil {
+		t.Fatal("TOCTOU 预览为空")
+	}
+	cn2Mut := *cn2
+	cn2Mut.File = filepath.Join(home, "tampered.sqlite")
+	if _, err := dbx.Save(cn2Mut, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := execTool.Run(ai.WithApprovedState(t.Context(), apToctou.State), toctouIn); err == nil || !strings.Contains(err.Error(), "确认") {
+		t.Fatalf("TOCTOU 变更应拒绝执行：%v", err)
+	}
+	if readVal(f1) != 88 {
+		t.Fatalf("TOCTOU 中止前不应修改库一：v1=%d", readVal(f1))
+	}
+	// 恢复 cn2
+	if _, err := dbx.Save(*cn2, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	_ = cn1
+	_ = cnBad
+
+	// 4. 高危 SQL：绝不生成 ExactKey
+	dangerAp := execTool.Approve(t.Context(), json.RawMessage(`{"connections":["库一","库二"],"sql":"UPDATE items SET value = 1"}`))
+	if dangerAp == nil || dangerAp.Danger == "" || dangerAp.ExactKey != "" {
+		t.Fatalf("高危 SQL 不得生成 ExactKey：%+v", dangerAp)
+	}
+
+	// 5. 生产服务器：经 aiTools 包装后剥离 BatchKey 与 ExactKey，强制逐项确认
+	prodTools := e.aiTools(nil, prod, "confirm", "conv-prod")
+	prodExec := findExec(prodTools)
+	prodAp := prodExec.Approve(t.Context(), batchIn)
+	if prodAp == nil || prodAp.BatchKey != "" || prodAp.ExactKey != "" || prodAp.ExactLabel != "" {
+		t.Fatalf("生产环境不得开启 BatchKey 或 ExactKey：%+v", prodAp)
+	}
+
+	// 6. ExactKey 绑定连接与目标库：相同 SQL 在不同库上不得共享 5 分钟免确认指纹，但 BatchKey 仍可跨库归并
+	ap1 := execTool.Approve(t.Context(), json.RawMessage(`{"connection":"库一","sql":"UPDATE items SET value = 55 WHERE id = 1"}`))
+	ap2 := execTool.Approve(t.Context(), json.RawMessage(`{"connection":"库二","sql":"UPDATE items SET value = 55 WHERE id = 1"}`))
+	if ap1 == nil || ap2 == nil {
+		t.Fatal("单库预览为空")
+	}
+	if ap1.BatchKey != ap2.BatchKey {
+		t.Fatalf("同轮相同 SQL 应保留相同 BatchKey：%q vs %q", ap1.BatchKey, ap2.BatchKey)
+	}
+	if ap1.ExactKey == "" || ap2.ExactKey == "" || ap1.ExactKey == ap2.ExactKey {
+		t.Fatalf("不同连接的相同 SQL 必须拥有不同的 ExactKey：%q vs %q", ap1.ExactKey, ap2.ExactKey)
+	}
+}
+
+func TestEstimateTargetsParallelConcurrencyAndBudget(t *testing.T) {
+	targets := make([]aiDBExecTarget, 10)
+	for i := range targets {
+		targets[i] = aiDBExecTarget{database: "db"}
+	}
+	var cur, maxCur int32
+	var mu sync.Mutex
+	start := time.Now()
+	got := estimateTargetsParallel(t.Context(), targets, 6, 2*time.Second, func(ctx context.Context, tg aiDBExecTarget) string {
+		mu.Lock()
+		cur++
+		if cur > maxCur {
+			maxCur = cur
+		}
+		mu.Unlock()
+		time.Sleep(50 * time.Millisecond)
+		mu.Lock()
+		cur--
+		mu.Unlock()
+		return "ok"
+	})
+	elapsed := time.Since(start)
+	if len(got) != 10 || maxCur < 2 || maxCur > 6 {
+		t.Fatalf("并发估算异常：len=%d maxCur=%d elapsed=%v", len(got), maxCur, elapsed)
+	}
+	for i, s := range got {
+		if s != "ok" {
+			t.Fatalf("第 %d 项结果缺失：%q", i, s)
+		}
+	}
+	if elapsed > 400*time.Millisecond {
+		t.Fatalf("10 个 50ms 任务并发度 6 应远快于串行 500ms，实际 %v", elapsed)
+	}
+
+	// 验证共享预算超时会取消慢估算
+	got2 := estimateTargetsParallel(t.Context(), targets[:3], 6, 40*time.Millisecond, func(ctx context.Context, tg aiDBExecTarget) string {
+		select {
+		case <-ctx.Done():
+			return ""
+		case <-time.After(500 * time.Millisecond):
+			return "late"
+		}
+	})
+	for i, s := range got2 {
+		if s != "" {
+			t.Fatalf("超时后第 %d 项应放弃并返回空：%q", i, s)
+		}
 	}
 }

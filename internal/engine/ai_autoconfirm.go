@@ -10,13 +10,26 @@ import (
 
 const aiManualApprovalReason = "每项操作单独确认"
 
+func normalizeAutoConfirmMessage(s string) string {
+	s = strings.Join(strings.Fields(s), " ")
+	s = strings.TrimRight(s, "。.!！")
+	s = strings.TrimSpace(s)
+	for _, p := range []string{"请帮我", "麻烦帮我", "帮我", "麻烦", "请"} {
+		if rest, ok := strings.CutPrefix(s, p); ok {
+			s = strings.TrimSpace(rest)
+			break
+		}
+	}
+	return s
+}
+
 // Only the named app explicitly requested in the current message can be operated
 // automatically. Model output and historical messages cannot grant this approval.
 func (e *Engine) aiAutomaticApproval(t *config.Target, mode string, o AIOptions) func(ai.ToolCall, *ai.Approval) bool {
 	if mode != AIConfirm || !t.AllowAIChanges() || t.Production || t.Plain || o.Decide != "" || (!o.AutoConfirmWarning && !o.AutoConfirmDanger) {
 		return nil
 	}
-	message := strings.Join(strings.Fields(o.Message), " ")
+	message := normalizeAutoConfirmMessage(o.Message)
 	used := false
 	return func(call ai.ToolCall, approval *ai.Approval) bool {
 		if used || call.Name != "app_control" || approval.Once != aiManualApprovalReason || len(approval.Fields) != 0 {

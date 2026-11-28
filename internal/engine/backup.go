@@ -15,9 +15,10 @@ import (
 
 // BackupOptions run / list / restore / delete / download 时：哪一项、哪个文件。
 type BackupOptions struct {
-	Name  string
-	File  string
-	Force bool // restore：恢复前备份现在的数据失败了也照样恢复
+	Name         string
+	File         string
+	Force        bool // restore：恢复前备份现在的数据失败了也照样恢复
+	IncludeFiles bool // status：同时返回所有备份文件列表
 }
 
 // Backup 数据备份：status 查看、on 打开（之后服务器上按时备份）、off 关闭、run 现在备份、list 列出备份文件、
@@ -32,7 +33,7 @@ func (e *Engine) Backup(target, action string, o BackupOptions) (proto.BackupSta
 	if err != nil {
 		return out, err
 	}
-	spec := proto.BackupSpec{Action: action, Project: e.File.Project, Target: t.Name, Host: t.Host, Items: items, Name: o.Name, File: o.File, Force: o.Force}
+	spec := proto.BackupSpec{Action: action, Project: e.File.Project, Target: t.Name, Host: t.Host, Items: items, Name: o.Name, File: o.File, Force: o.Force, IncludeFiles: o.IncludeFiles}
 	err = e.withSession(target, []string{}, func(s *session, _ []proto.AppSpec) error {
 		if (action == "restore" || action == "delete") && !e.Yes {
 			prompt := fmt.Sprintf("删掉 %s 上的备份 %s？", t.Name, o.File)

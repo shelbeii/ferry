@@ -72,6 +72,14 @@ func unitDiff(old, now string, zd *proto.ZeroDowntime) []string {
 		s = strings.ReplaceAll(s, "/slots/b", "/slots/a")
 		re := regexp.MustCompile(`\b` + strconv.Itoa(zd.Slots[1].Port) + `\b`)
 		s = re.ReplaceAllString(s, strconv.Itoa(zd.Slots[0].Port))
+		s = strings.ReplaceAll(s, "dev.ferry.slot=b", "dev.ferry.slot=a")
+		if u0, u1 := zd.Slots[0].Unit, zd.Slots[1].Unit; u0 != "" && u1 != "" {
+			s = strings.ReplaceAll(s, "dev.ferry.unit="+u1, "dev.ferry.unit="+u0)
+			base := strings.TrimSuffix(u0, ".service")
+			if base != "" {
+				s = strings.ReplaceAll(s, base+"-b", base+"-a")
+			}
+		}
 		return strings.ReplaceAll(s, "（槽位 b）", "（槽位 a）")
 	}
 	// 有内容的行（按原来的顺序）和它们的集合
@@ -415,6 +423,23 @@ func (e *Engine) runtimeDesc(s proto.AppSpec, pc *proto.PortCheck, arch string) 
 				}
 			}
 		}
+	case proto.TypeDocker:
+		if s.Docker != nil {
+			mode := "增量层传输"
+			if s.Docker.Transfer == proto.DockerTransferRegistry {
+				mode = "仓库拉取（" + s.Docker.Pull + "）"
+			}
+			if s.Docker.Image != "" {
+				return fmt.Sprintf("Docker 容器（%s，%s）", s.Docker.Image, mode)
+			}
+			return "Docker 容器（本机构建，" + mode + "）"
+		}
+		return "Docker 容器"
+	case proto.TypeCompose:
+		if s.Compose != nil {
+			return "Docker Compose（项目 " + s.Compose.Project + "）"
+		}
+		return "Docker Compose"
 	}
 	return ""
 }

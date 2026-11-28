@@ -93,64 +93,71 @@ func (e *Engine) RemoteBackups(target, name string) (proto.BackupStatus, error) 
 func (e *Engine) aiJobTools(t *config.Target) []ai.Tool {
 	type jobArgs struct{ App string }
 	type fetchArgs struct{ Name, File string }
-	return []ai.Tool{{
-		Name: "run_job",
-		Description: "现在运行一次定时任务（配置里写了 job 的应用）：等它运行完，返回结果（成功、退出码、用了多久），输出实时显示。" +
-			"不影响定时器，到点照样运行。先用 app_status 看它上次运行的结果、是不是正在运行。",
-		Schema: schema(map[string]any{"app": str("定时任务的应用名")}, "app"),
-		Approve: func(ctx context.Context, in json.RawMessage) *ai.Approval {
-			var a jobArgs
-			if parseArgs(in, &a) != nil || e.CheckJob(t, a.App) != nil {
-				return nil
-			}
-			j := e.File.App(a.App).Job
-			d := "定时：" + strings.Join(j.Schedule, "、") + "\n最长运行 " + j.TimeoutOr().String() + "，这次运行不影响定时器"
-			return &ai.Approval{Kind: "现在运行定时任务", Title: "现在运行定时任务 " + a.App, Detail: d, AsRoot: true}
-		},
-		Run: func(ctx context.Context, in json.RawMessage) (string, error) {
-			var a jobArgs
-			if err := parseArgs(in, &a); err != nil {
-				return "", err
-			}
-			if err := e.CheckJob(t, a.App); err != nil {
-				return "", err
-			}
-			r, err := withProgress(e, ctx, func() (any, error) { return e.RunJob(t.Name, a.App) })
-			if err != nil {
-				return toJSON(r), fmt.Errorf("%v（用 app_logs 看它的输出）", err)
-			}
-			return toJSON(r), nil
-		},
-	}, {
-		Name: "backup_fetch",
-		Description: "把传到异地（S3 兼容存储）的一份备份取回服务器的备份目录（加密的自动解密），服务器上那份被清掉了、坏了时用。" +
-			"先用 backup_status 的 remote 列出异地的（local 为 true 的服务器上已经有了，不用取回）。取回后恢复要用户在 Ferry 的「数据备份」里做。",
-		Schema: schema(map[string]any{
-			"name": str("哪一项备份（backup_status 里 items 的 name）"),
-			"file": str("异地的备份文件名（remote 列出的 name）"),
-		}, "name", "file"),
-		Approve: func(ctx context.Context, in json.RawMessage) *ai.Approval {
-			var a fetchArgs
-			if parseArgs(in, &a) != nil || e.CheckFetch(t.Name, a.Name, a.File) != nil {
-				return nil
-			}
-			return &ai.Approval{Kind: "取回备份", Title: "把异地的备份 " + a.File + " 取回服务器", AsRoot: true}
-		},
-		Run: func(ctx context.Context, in json.RawMessage) (string, error) {
-			var a fetchArgs
-			if err := parseArgs(in, &a); err != nil {
-				return "", err
-			}
-			if err := e.CheckFetch(t.Name, a.Name, a.File); err != nil {
-				return "", err
-			}
-			r, err := withProgress(e, ctx, func() (any, error) {
-				return e.Backup(t.Name, "fetch", BackupOptions{Name: a.Name, File: a.File})
-			})
-			if err != nil {
-				return "", err
-			}
-			return toJSON(r), nil
-		},
-	}}
+	var tools []ai.Tool
+	if e.hasTargetJobs(t) {
+		tools = append(tools, ai.Tool{
+			Name: "run_job",
+			Description: "现在运行一次定时任务（配置里写了 job 的应用）：等它运行完，返回结果（成功、退出码、用了多久），输出实时显示。" +
+				"不影响定时器，到点照样运行。先用 app_status 看它上次运行的结果、是不是正在运行。",
+			Schema: schema(map[string]any{"app": str("定时任务的应用名")}, "app"),
+			Approve: func(ctx context.Context, in json.RawMessage) *ai.Approval {
+				var a jobArgs
+				if parseArgs(in, &a) != nil || e.CheckJob(t, a.App) != nil {
+					return nil
+				}
+				j := e.File.App(a.App).Job
+				d := "定时：" + strings.Join(j.Schedule, "、") + "\n最长运行 " + j.TimeoutOr().String() + "，这次运行不影响定时器"
+				return &ai.Approval{Kind: "现在运行定时任务", Title: "现在运行定时任务 " + a.App, Detail: d, AsRoot: true}
+			},
+			Run: func(ctx context.Context, in json.RawMessage) (string, error) {
+				var a jobArgs
+				if err := parseArgs(in, &a); err != nil {
+					return "", err
+				}
+				if err := e.CheckJob(t, a.App); err != nil {
+					return "", err
+				}
+				r, err := withProgress(e, ctx, func() (any, error) { return e.RunJob(t.Name, a.App) })
+				if err != nil {
+					return toJSON(r), fmt.Errorf("%v（用 app_logs 看它的输出）", err)
+				}
+				return toJSON(r), nil
+			},
+		})
+	}
+	if e.hasTargetRemoteBackups(t.Name) {
+		tools = append(tools, ai.Tool{
+			Name: "backup_fetch",
+			Description: "把传到异地（S3 兼容存储）的一份备份取回服务器的备份目录（加密的自动解密），服务器上那份被清掉了、坏了时用。" +
+				"先用 backup_status 的 remote 列出异地的（local 为 true 的服务器上已经有了，不用取回）。取回后恢复要用户在 Ferry 的「数据备份」里做。",
+			Schema: schema(map[string]any{
+				"name": str("哪一项备份（backup_status 里 items 的 name）"),
+				"file": str("异地的备份文件名（remote 列出的 name）"),
+			}, "name", "file"),
+			Approve: func(ctx context.Context, in json.RawMessage) *ai.Approval {
+				var a fetchArgs
+				if parseArgs(in, &a) != nil || e.CheckFetch(t.Name, a.Name, a.File) != nil {
+					return nil
+				}
+				return &ai.Approval{Kind: "取回备份", Title: "把异地的备份 " + a.File + " 取回服务器", AsRoot: true}
+			},
+			Run: func(ctx context.Context, in json.RawMessage) (string, error) {
+				var a fetchArgs
+				if err := parseArgs(in, &a); err != nil {
+					return "", err
+				}
+				if err := e.CheckFetch(t.Name, a.Name, a.File); err != nil {
+					return "", err
+				}
+				r, err := withProgress(e, ctx, func() (any, error) {
+					return e.Backup(t.Name, "fetch", BackupOptions{Name: a.Name, File: a.File})
+				})
+				if err != nil {
+					return "", err
+				}
+				return toJSON(r), nil
+			},
+		})
+	}
+	return tools
 }

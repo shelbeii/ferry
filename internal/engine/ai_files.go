@@ -17,6 +17,64 @@ import (
 	"github.com/captain/ferry/internal/remote"
 )
 
+func localPathStats(p string) (size int64, files int, isDir bool, err error) {
+	st, err := os.Stat(p)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	if !st.IsDir() {
+		return st.Size(), 1, false, nil
+	}
+	isDir = true
+	err = filepath.WalkDir(p, func(_ string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() || !d.Type().IsRegular() {
+			return nil
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return err
+		}
+		size += fi.Size()
+		files++
+		return nil
+	})
+	return size, files, isDir, err
+}
+
+func sensitiveLocalUpload(p string) string {
+	clean := filepath.Clean(strings.TrimSpace(p))
+	if clean == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(clean); err == nil {
+		clean = abs
+	}
+	if real, err := filepath.EvalSymlinks(clean); err == nil {
+		clean = real
+	}
+	slash := strings.ToLower(filepath.ToSlash(clean))
+	if reason := ai.SensitiveRemotePath(slash); reason != "" {
+		return "包含本机敏感凭据或私钥文件"
+	}
+	ferryDir := strings.ToLower(filepath.ToSlash(filepath.Clean(appdir.Dir())))
+	if ferryDir != "" && (slash == ferryDir || strings.HasPrefix(slash, ferryDir+"/")) {
+		return "包含 Ferry 本地数据目录（可能含凭据、配置或历史记录）"
+	}
+	for _, seg := range []string{"/.ssh", "/.aws", "/.kube", "/.gnupg"} {
+		if strings.HasSuffix(slash, seg) || strings.Contains(slash, seg+"/") {
+			return "包含本机敏感凭据目录（" + strings.TrimPrefix(seg, "/") + "）"
+		}
+	}
+	base := strings.ToLower(path.Base(slash))
+	if base == ".env" || (strings.HasPrefix(base, ".env.") && !strings.HasSuffix(base, ".example") && !strings.HasSuffix(base, ".sample") && !strings.HasSuffix(base, ".template")) {
+		return "包含环境变量文件（可能含密钥）"
+	}
+	return ""
+}
+
 const aiSudoList = "files_list_sudo"
 
 type aiSudoFilesKey struct{}
@@ -117,9 +175,10 @@ func (e *Engine) aiFileTools(t *config.Target, change bool) []ai.Tool {
 			return aiDirectoryResult(l.Path, l.Home, l.Entries, a.Limit), nil
 		},
 	}, {
-		Name:        "files_preview",
-		Description: "只读预览服务器上的文本文件（最多 1 MiB，超出时 truncated 为 true；二进制文件 unsupported 说明原因）。",
-		Schema:      schema(map[string]any{"path": str("文件的绝对路径")}, "path"),
+		Name:            "files_preview",
+		UntrustedOutput: true,
+		Description:     "只读预览服务器上的文本文件（最多 1 MiB，超出时 truncated 为 true；二进制文件 unsupported 说明原因）。",
+		Schema:          schema(map[string]any{"path": str("文件的绝对路径")}, "path"),
 		Run: func(ctx context.Context, in json.RawMessage) (string, error) {
 			var a struct {
 				Path string `json:"path"`
@@ -129,6 +188,9 @@ func (e *Engine) aiFileTools(t *config.Target, change bool) []ai.Tool {
 			}
 			if a.Path == "" {
 				return "", fmt.Errorf("要给出 path")
+			}
+			if err := e.CheckAIReadPath(t.Name, a.Path); err != nil {
+				return "", err
 			}
 			d, err := e.PreviewFile(t.Name, a.Path)
 			if err != nil {
@@ -184,6 +246,11 @@ func (e *Engine) aiFileTools(t *config.Target, change bool) []ai.Tool {
 			}
 			if len(a.Paths) == 0 {
 				return "", fmt.Errorf("要给出 paths")
+			}
+			for _, p := range a.Paths {
+				if err := e.CheckAIReadPath(t.Name, p); err != nil {
+					return "", err
+				}
 			}
 			dir := filepath.Join(appdir.Dir(), "downloads", time.Now().Format("20060102-150405"))
 			for i := 2; ; i++ { // 同一秒内下载两次：换个目录，不覆盖
@@ -282,7 +349,7 @@ func (e *Engine) aiFileTools(t *config.Target, change bool) []ai.Tool {
 			return toJSON(r), nil
 		},
 	}}
-	if change {
+	if change && !t.Production && t.AllowAIChanges() {
 		tools = append(tools, ai.Tool{
 			Name: "files_upload",
 			Description: "把用户这台电脑上的文件或目录上传到服务器上的目录（同名的默认不覆盖，overwrite 时才覆盖）。上传会记进审计；" +
@@ -293,6 +360,9 @@ func (e *Engine) aiFileTools(t *config.Target, change bool) []ai.Tool {
 				"overwrite": map[string]any{"type": "boolean", "description": "同名文件已存在时覆盖（默认不覆盖）"},
 			}, "locals", "dir"),
 			Approve: func(ctx context.Context, in json.RawMessage) *ai.Approval {
+				if t.Production || !t.AllowAIChanges() {
+					return nil
+				}
 				var a struct {
 					Locals    []string `json:"locals"`
 					Dir       string   `json:"dir"`
@@ -302,23 +372,42 @@ func (e *Engine) aiFileTools(t *config.Target, change bool) []ai.Tool {
 					return nil
 				}
 				var d []string
+				var dangers []string
 				total := int64(0)
+				totalFiles := 0
 				for _, p := range a.Locals {
-					st, err := os.Stat(p)
+					sz, cnt, isDir, err := localPathStats(p)
 					if err != nil {
 						return nil
 					}
-					d = append(d, fmt.Sprintf("%s（%s）", p, humanBytes(st.Size())))
-					total += st.Size()
+					if isDir {
+						d = append(d, fmt.Sprintf("%s（目录，%d 个文件，共 %s）", p, cnt, humanBytes(sz)))
+					} else {
+						d = append(d, fmt.Sprintf("%s（%s）", p, humanBytes(sz)))
+					}
+					if why := sensitiveLocalUpload(p); why != "" {
+						dangers = append(dangers, why)
+					}
+					total += sz
+					totalFiles += cnt
 				}
-				d = append(d, fmt.Sprintf("上传到服务器 %s 的 %s，共 %s", t.Name, a.Dir, humanBytes(total)))
+				d = append(d, fmt.Sprintf("上传到服务器 %s 的 %s，共 %d 个文件（%s）", t.Name, a.Dir, totalFiles, humanBytes(total)))
 				if a.Overwrite {
 					d = append(d, "同名文件/目录已存在时会覆盖")
+					dangers = append(dangers, "会覆盖服务器上的同名文件（确认框里显示了来源和去向）")
 				}
-				return &ai.Approval{Kind: "上传文件", Title: fmt.Sprintf("上传 %d 个文件到 %s", len(a.Locals), t.Name), Detail: strings.Join(d, "\n"), AsRoot: true,
-					Danger: map[bool]string{true: "会覆盖服务器上的同名文件（确认框里显示了来源和去向）", false: ""}[a.Overwrite]}
+				return &ai.Approval{
+					Kind:   "上传文件",
+					Title:  fmt.Sprintf("上传 %d 项到 %s", len(a.Locals), t.Name),
+					Detail: strings.Join(d, "\n"),
+					AsRoot: t.User == "root" || e.FileSudo,
+					Danger: strings.Join(dangers, "；"),
+				}
 			},
 			Run: func(ctx context.Context, in json.RawMessage) (string, error) {
+				if t.Production || !t.AllowAIChanges() {
+					return "", errors.New("生产服务器或不允许 AI 改动的服务器不能使用 files_upload")
+				}
 				var a struct {
 					Locals    []string `json:"locals"`
 					Dir       string   `json:"dir"`

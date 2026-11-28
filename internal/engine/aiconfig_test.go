@@ -78,7 +78,7 @@ func TestAIConfigTools(t *testing.T) {
 		t.Fatalf("确认：%v %q %q", ok, detail, danger)
 	}
 	out, err := ed.run(in)
-	if err != nil || !strings.Contains(out, `"written": true`) {
+	if err != nil || !strings.Contains(out, `"written":true`) {
 		t.Fatalf("%s %v", out, err)
 	}
 	b, _ := os.ReadFile(p)

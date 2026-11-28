@@ -28,6 +28,8 @@ type Pool struct {
 	idle    time.Duration
 	quit    chan struct{}
 	once    sync.Once
+	closed  bool
+	auditWG sync.WaitGroup
 }
 
 type poolEntry struct {
@@ -88,8 +90,9 @@ func (p *Pool) SetIdle(idle time.Duration) {
 	p.mu.Unlock()
 }
 
-// poolKey 决定两次连接能不能共用：服务器、用户、登录方式、私钥（含文件的修改时间，重新生成后不再复用旧连接）、主机公钥、sudo、
-// 是否只登录（「新建连接」的服务器不装 agent，不能给部署用）。
+// poolKey 决定两次连接能不能共用：服务器、用户、登录方式、私钥（含文件的修改时间，重新生成后不再复用旧连接）、
+// 主机公钥、sudo 认证方式与组件目录一致时共用同一条 SSH 传输（「连接」与「项目」也能复用，免重复握手）；
+// 提权隔离仍由每次请求的 target（Plain / Sudo / SudoAuth）严格控制，Plain 请求绝不会拿到已准备好的特权 agent。
 func poolKey(f *config.File, t *config.Target) string {
 	id := identity(f, t)
 	if id != "" {
@@ -100,13 +103,17 @@ func poolKey(f *config.File, t *config.Target) string {
 			id = fmt.Sprintf("%s@%d/%d", id, fi.ModTime().UnixNano(), fi.Size())
 		}
 	}
-	scope := fmt.Sprint(t.Plain, ":", t.Sudo)
-	if f.Kind == config.KindConnections {
-		// A connection and its software workspace use the same transport.
-		// Plain requests never receive the prepared privileged agent.
-		scope = config.KindConnections
+	sudoAuth := t.SudoAuth
+	if t.User == "root" {
+		sudoAuth = ""
+	} else if sudoAuth == "" {
+		sudoAuth = "nopasswd"
 	}
-	return strings.Join([]string{t.User, t.Host, fmt.Sprint(t.Port), t.Auth, id, t.HostKey, scope, t.SudoAuth, t.FerryDir}, "|")
+	ferryDir := strings.TrimRight(t.FerryDir, "/")
+	if ferryDir == "" {
+		ferryDir = AgentDir
+	}
+	return strings.Join([]string{t.User, t.Host, fmt.Sprint(t.Port), t.Auth, id, t.HostKey, sudoAuth, ferryDir}, "|")
 }
 
 func refOf(f *config.File, t *config.Target) poolRef {
@@ -252,7 +259,7 @@ func (p *Pool) releaser(ent *poolEntry, used bool) func() {
 			if used {
 				ent.lastUsed = time.Now()
 			}
-			if ent.users == 0 && (ent.stale || !ent.cn.c.Alive()) {
+			if ent.users == 0 && (ent.stale || ent.cn == nil || ent.cn.c == nil || !ent.cn.c.Alive()) {
 				p.remove(ent)
 			}
 		})
@@ -276,19 +283,41 @@ func (p *Pool) remove(ent *poolEntry) {
 		delete(p.entries, ent.key)
 	}
 	if ent.cn != nil {
-		go ent.cn.c.Close()
+		go ent.cn.close()
 	}
 }
 
 // invalidate 让连接失效：没人用就立即关闭，否则用完后关闭。调用时持有锁。
 func (p *Pool) invalidate(ent *poolEntry) {
 	ent.stale = true
+	if ent.cn != nil {
+		ent.cn.cancelAgentFlight()
+	}
 	if ent.dialing != nil {
 		return
 	}
 	if ent.users == 0 {
 		p.remove(ent)
 	}
+}
+
+// holdConn 为连接上的后台准备任务（如 agent 上传）保持引用，避免所有前端视图暂时切走时被空闲回收。
+func (p *Pool) holdConn(cn *conn) func() {
+	if p == nil || cn == nil {
+		return func() {}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return func() {}
+	}
+	for _, ent := range p.entries {
+		if ent.cn == cn {
+			ent.users++
+			return p.releaser(ent, true)
+		}
+	}
+	return func() {}
 }
 
 // InvalidateAll 全部连接失效（凭据、主机公钥、数据目录等变了）：下次用到时重新建立。
@@ -339,14 +368,57 @@ func (p *Pool) Disconnect(f *config.File, t *config.Target) bool {
 	return true
 }
 
-// Close 关闭全部连接并停止后台检查（ferry serve 退出时）。
+// goAudit 在常驻连接池下异步执行远端审计写入：占用该连接的一个引用直到审计落盘结束，
+// 避免请求返回后连接被立即关闭，并在 Pool.Close() 退出前等待收尾。
+func (p *Pool) goAudit(cn *conn, fn func()) bool {
+	if p == nil || cn == nil || fn == nil {
+		return false
+	}
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return false
+	}
+	var ent *poolEntry
+	for _, e := range p.entries {
+		if e.cn == cn {
+			ent = e
+			break
+		}
+	}
+	if ent == nil {
+		p.mu.Unlock()
+		return false
+	}
+	ent.users++
+	p.auditWG.Add(1)
+	release := p.releaser(ent, false)
+	p.mu.Unlock()
+	safe.Go("异步审计", func() {
+		defer p.auditWG.Done()
+		defer release()
+		fn()
+	})
+	return true
+}
+
+// Close 关闭全部连接并停止后台检查（ferry serve 退出时）；先短暂等待在途异步审计写完。
 func (p *Pool) Close() {
+	p.mu.Lock()
+	p.closed = true
+	p.mu.Unlock()
 	p.once.Do(func() { close(p.quit) })
+	done := make(chan struct{})
+	go func() { p.auditWG.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, ent := range p.entries {
 		if ent.cn != nil {
-			ent.cn.c.Close()
+			ent.cn.close()
 		}
 	}
 	p.entries = map[string]*poolEntry{}
@@ -387,6 +459,9 @@ type ConnStatus struct {
 	Since     time.Time `json:"since,omitzero"`
 	LastUsed  time.Time `json:"lastUsed,omitzero"`
 	InUse     int       `json:"inUse"`
+	// AgentReady 服务器端组件 agent 已核对/安装就绪；AgentBusy 正在检查或上传 agent
+	AgentReady bool `json:"agentReady,omitempty"`
+	AgentBusy  bool `json:"agentBusy,omitempty"`
 	// RTT 到服务器的往返时间（毫秒）；Slow 量的时候超过 LatencyTimeout 还没回来
 	RTT  float64 `json:"rtt,omitempty"`
 	Slow bool    `json:"slow,omitempty"`
@@ -400,6 +475,21 @@ const (
 
 // Status 配置文件里各目标的连接状态，已连接的顺便量一下到服务器的往返时间（同时量，不占着连接池）。
 func (p *Pool) Status(f *config.File) []ConnStatus {
+	return p.StatusTargets(f)
+}
+
+// StatusTargets 返回各目标的即时连接状态；若指定了 probeTargets，则仅对这些活跃目标发起 SSH RTT 测量，
+// 其余目标仍准确报告已连接/未连接状态，避免多目标项目每 10 秒轮询全量服务器延迟。
+func (p *Pool) StatusTargets(f *config.File, probeTargets ...string) []ConnStatus {
+	var wantProbe map[string]bool
+	if len(probeTargets) > 0 {
+		wantProbe = make(map[string]bool, len(probeTargets))
+		for _, n := range probeTargets {
+			if n = strings.TrimSpace(n); n != "" {
+				wantProbe[n] = true
+			}
+		}
+	}
 	p.mu.Lock()
 	out := []ConnStatus{}
 	var clients []*remote.Client
@@ -409,7 +499,10 @@ func (p *Pool) Status(f *config.File) []ConnStatus {
 		var c *remote.Client
 		if ent := p.entries[poolKey(f, t)]; ent != nil && ent.dialing == nil && !ent.stale && ent.cn.c.Alive() {
 			st.Connected, st.Label, st.Since, st.LastUsed, st.InUse = true, ent.cn.label, ent.created, ent.lastUsed, ent.users
-			c = ent.cn.c
+			st.AgentReady, st.AgentBusy = ent.cn.hasAgent(), ent.cn.agentPreparing()
+			if len(wantProbe) == 0 || wantProbe[name] {
+				c = ent.cn.c
+			}
 		}
 		out = append(out, st)
 		clients = append(clients, c)

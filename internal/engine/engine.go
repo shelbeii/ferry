@@ -169,6 +169,13 @@ type item struct {
 	filesSize int64
 	// site 静态站点各文件的 sha256（和服务器上的版本比，只传变化的）
 	site []proto.SiteFile
+	// dockerImage type: docker 本机准备好的镜像信息（build 或 transfer: save）
+	dockerImage *dockerImageArtifact
+	// composeImages / composeBundle type: compose 本机构建的服务镜像与 compose 文件包
+	composeImages     map[string]*dockerImageArtifact
+	composeBundle     string
+	composeBundleSHA  string
+	composeBundleSize int64
 }
 
 // targetPlan 一个目标上的部署。
@@ -280,6 +287,11 @@ func (e *Engine) deploy(targets []string, names []string, o DeployOptions) ([]*D
 	}
 	for _, w := range f.AppWarnings(deployed) {
 		e.Rep.Warn("%s", w)
+	}
+	if needsLocalDocker(plans) {
+		if err := artifact.CheckLocalDocker(e.ctx()); err != nil {
+			return nil, err
+		}
 	}
 
 	// 先连接、预检全部目标：任何一台有问题都不开始构建
@@ -398,9 +410,10 @@ func (e *Engine) deploy(targets []string, names []string, o DeployOptions) ([]*D
 	}
 	defer os.RemoveAll(tmp)
 	built := map[string]time.Time{}
+	builtDocker := map[string]*dockerImageArtifact{}
 	// 1. 依次构建、检查产物、打包（各目标的变量可能不同；同样的构建只执行一次）
 	for _, p := range plans {
-		if err := e.readyTarget(p, filepath.Join(tmp, p.t.Name), o, built); err != nil {
+		if err := e.readyTarget(p, filepath.Join(tmp, p.t.Name), o, built, builtDocker); err != nil {
 			return nil, fmt.Errorf("%s：%w", p.t.Name, err)
 		}
 	}
@@ -425,7 +438,7 @@ func (e *Engine) deploy(targets []string, names []string, o DeployOptions) ([]*D
 }
 
 // readyTarget 一个目标上：构建、检查产物、打包（还没连服务器做改动）。
-func (e *Engine) readyTarget(p *targetPlan, tmp string, o DeployOptions, built map[string]time.Time) error {
+func (e *Engine) readyTarget(p *targetPlan, tmp string, o DeployOptions, built map[string]time.Time, builtDocker map[string]*dockerImageArtifact) error {
 	t, s, items := p.t, p.s, p.items
 	if len(e.File.Targets) > 1 {
 		e.Rep.Step("目标 %s", t.Name)
@@ -437,6 +450,18 @@ func (e *Engine) readyTarget(p *targetPlan, tmp string, o DeployOptions, built m
 	}
 	e.Rep.Step("检查产物")
 	for _, it := range items {
+		if it.app.Type == proto.TypeDocker {
+			if err := e.prepareDockerItem(p, it, o, builtDocker); err != nil {
+				return err
+			}
+			continue
+		}
+		if it.app.Type == proto.TypeCompose {
+			if err := e.prepareComposeItem(p, it, o, tmp, builtDocker); err != nil {
+				return err
+			}
+			continue
+		}
 		info, err := artifact.Check(it.app, it.local, it.notBefore, s.arch)
 		if err != nil {
 			return err
@@ -460,6 +485,12 @@ func (e *Engine) readyTarget(p *targetPlan, tmp string, o DeployOptions, built m
 	}
 	var err error
 	for _, it := range items {
+		if proto.IsContainer(it.app.Type) {
+			if err := e.packFiles(it, tmp); err != nil {
+				return err
+			}
+			continue
+		}
 		it.file = it.local
 		if proto.DirService(it.app.Type) {
 			it.file = filepath.Join(tmp, it.app.Name+".tar.gz")
@@ -940,14 +971,35 @@ func (e *Engine) runBuilds(t *config.Target, apps []*config.App, items []*item, 
 // upload 准备上传目录并上传；delta 时 Java 应用只传服务器没有的依赖和其余字节。
 func (e *Engine) upload(s *session, items []*item, id string, gits DeployGit, tmp string, delta bool) (*proto.Request, int64, int64, error) {
 	specs := make([]proto.AppSpec, len(items))
-	hasJava, hasStatic := false, false
+	hasJava, hasStatic, hasDockerSave := false, false, false
+	var dockerImages []string
 	for i, it := range items {
 		specs[i] = it.spec
 		hasJava = hasJava || it.app.Type == proto.TypeJava
 		hasStatic = hasStatic || it.app.Type == proto.TypeStatic
+		if it.app.Type == proto.TypeDocker && it.spec.Docker != nil && it.spec.Docker.Transfer == proto.DockerTransferSave {
+			hasDockerSave = true
+			if it.dockerImage != nil && it.dockerImage.ID != "" {
+				dockerImages = append(dockerImages, it.dockerImage.ID)
+			}
+		}
+		if it.app.Type == proto.TypeCompose && it.spec.Compose != nil && it.spec.Compose.Transfer == proto.DockerTransferSave && len(it.composeImages) > 0 {
+			hasDockerSave = true
+			for _, svc := range sortedComposeServiceNames(it.composeImages) {
+				if img := it.composeImages[svc]; img != nil && img.ID != "" {
+					dockerImages = append(dockerImages, img.ID)
+				}
+			}
+		}
 	}
 	var prep proto.Prepared
-	if err := s.callData("prepare", &proto.Request{Apps: specs, Seed: delta && hasJava, Sites: delta && hasStatic}, &prep); err != nil {
+	if err := s.callData("prepare", &proto.Request{
+		Apps:         specs,
+		Seed:         delta && hasJava,
+		Sites:        delta && hasStatic,
+		DockerImages: dockerImages,
+		DockerLayers: delta && hasDockerSave,
+	}, &prep); err != nil {
 		return nil, 0, 0, err
 	}
 	uploaded := false
@@ -960,8 +1012,17 @@ func (e *Engine) upload(s *session, items []*item, id string, gits DeployGit, tm
 	for _, l := range prep.Libs {
 		have[l] = true
 	}
+	haveDockerImages := map[string]bool{}
+	for _, img := range prep.DockerHaveImages {
+		haveDockerImages[img] = true
+	}
+	haveDockerLayers := map[string]bool{}
+	for _, l := range prep.DockerLayers {
+		haveDockerLayers[l] = true
+	}
 	dtmp := filepath.Join(tmp, fmt.Sprintf("delta-%d", time.Now().UnixNano()))
 	libDir := filepath.Join(dtmp, "libs")
+	dockerLayerDir := filepath.Join(dtmp, "docker-layers")
 	if err := os.MkdirAll(libDir, 0o755); err != nil {
 		return nil, 0, 0, err
 	}
@@ -971,6 +1032,182 @@ func (e *Engine) upload(s *session, items []*item, id string, gits DeployGit, tm
 	for i, it := range items {
 		specs[i].Secrets = it.secrets
 		git := gits[it.app.Name] // 这个应用自己的代码的提交；不在 git 仓库里的为空
+		if it.app.Type == proto.TypeDocker {
+			var dr *proto.DockerRelease
+			source := it.spec.Docker.Image
+			if it.spec.Docker.Transfer == proto.DockerTransferSave {
+				img := it.dockerImage
+				source = img.Ref
+				if delta && haveDockerImages[img.ID] {
+					dr = &proto.DockerRelease{
+						ImageID:      img.ID,
+						LocalImageID: img.ID,
+						SourceImage:  img.Ref,
+						Transfer:     proto.DockerTransferSave,
+						Arch:         img.Arch,
+						ImageSize:    img.Size,
+						FastPath:     true,
+					}
+					total += img.Size
+					e.Rep.Info("%-12s 镜像 %s 服务器已存在，0 字节跳过上传", it.app.Name, shortDockerDigest(img.ID))
+				} else {
+					splitRes, err := artifact.ExportAndSplitDockerImage(e.ctx(), img.Ref, img.Arch, haveDockerLayers, dtmp, dockerLayerDir, it.app.Name, !delta)
+					if err != nil {
+						return nil, 0, 0, err
+					}
+					for _, diffID := range splitRes.NewLayerDiffIDs {
+						haveDockerLayers[diffID] = true
+					}
+					dr = &proto.DockerRelease{
+						ImageID:      splitRes.Plan.ImageID,
+						LocalImageID: img.ID,
+						SourceImage:  img.Ref,
+						Transfer:     proto.DockerTransferSave,
+						Arch:         splitRes.Plan.Arch,
+						Plan:         splitRes.PlanFile,
+						PlanSHA256:   splitRes.PlanSHA256,
+						Layers:       len(splitRes.Plan.Layers),
+						ReusedLayers: splitRes.ReusedLayers,
+						ReusedBytes:  splitRes.ReusedBytes,
+						UploadBytes:  splitRes.UploadBytes,
+						ImageSize:    img.Size,
+					}
+					files = append(files,
+						upFile{splitRes.PlanPath, splitRes.PlanFile},
+						upFile{splitRes.ConfigPath, splitRes.ConfigFile},
+					)
+					upBytes += splitRes.PlanSize + splitRes.Plan.ConfigSize
+					if img.Size > 0 {
+						total += img.Size
+					} else {
+						total += splitRes.UploadBytes + splitRes.ReusedBytes
+					}
+					if splitRes.ReusedLayers > 0 {
+						e.Rep.Info("%-12s 镜像增量：%d 层（复用 %d 层，省去 %s），本次上传 %s",
+							it.app.Name, len(splitRes.Plan.Layers), splitRes.ReusedLayers, humanBytes(splitRes.ReusedBytes), humanBytes(splitRes.UploadBytes))
+					} else {
+						e.Rep.Info("%-12s 镜像分层：%d 层，本次上传 %s",
+							it.app.Name, len(splitRes.Plan.Layers), humanBytes(splitRes.UploadBytes))
+					}
+				}
+			} else {
+				dr = &proto.DockerRelease{
+					SourceImage: it.spec.Docker.Image,
+					Transfer:    it.spec.Docker.Transfer,
+					Pull:        it.spec.Docker.Pull,
+					Arch:        s.arch,
+				}
+			}
+			rel := proto.ReleaseSpec{
+				App:    it.app.Name,
+				ID:     id,
+				Docker: dr,
+				Meta:   proto.ReleaseMeta{Commit: git.Commit, Branch: git.Branch, Dirty: git.Dirty, DeployedBy: e.actor(), Source: source},
+			}
+			if it.filesTar != "" {
+				rel.Files, rel.FilesSHA256, rel.FilesSize = it.app.Name+".files.tar.gz", it.filesSHA, it.filesSize
+				rel.Meta.Files = extraNames(it.files)
+				files = append(files, upFile{it.filesTar, rel.Files})
+				upBytes += it.filesSize
+				total += it.filesSize
+			}
+			req.Releases = append(req.Releases, rel)
+			continue
+		}
+		if it.app.Type == proto.TypeCompose {
+			cr := &proto.ComposeRelease{
+				Bundle:       it.app.Name + ".compose.tar.gz",
+				BundleSHA256: it.composeBundleSHA,
+				BundleSize:   it.composeBundleSize,
+			}
+			files = append(files, upFile{it.composeBundle, cr.Bundle})
+			upBytes += it.composeBundleSize
+			total += it.composeBundleSize
+			if len(it.composeImages) > 0 {
+				cr.Services = map[string]proto.DockerRelease{}
+				transfer := it.spec.Compose.Transfer
+				for _, svc := range sortedComposeServiceNames(it.composeImages) {
+					img := it.composeImages[svc]
+					if transfer == proto.DockerTransferSave {
+						if delta && haveDockerImages[img.ID] {
+							cr.Services[svc] = proto.DockerRelease{
+								ImageID:      img.ID,
+								LocalImageID: img.ID,
+								SourceImage:  img.Ref,
+								Transfer:     proto.DockerTransferSave,
+								Arch:         img.Arch,
+								ImageSize:    img.Size,
+								FastPath:     true,
+							}
+							total += img.Size
+							e.Rep.Info("%-12s 镜像 %s 服务器已存在，0 字节跳过上传", it.app.Name+"/"+svc, shortDockerDigest(img.ID))
+						} else {
+							splitRes, err := artifact.ExportAndSplitDockerImage(e.ctx(), img.Ref, img.Arch, haveDockerLayers, dtmp, dockerLayerDir, it.app.Name+"-"+svc, !delta)
+							if err != nil {
+								return nil, 0, 0, err
+							}
+							for _, diffID := range splitRes.NewLayerDiffIDs {
+								haveDockerLayers[diffID] = true
+							}
+							cr.Services[svc] = proto.DockerRelease{
+								ImageID:      splitRes.Plan.ImageID,
+								LocalImageID: img.ID,
+								SourceImage:  img.Ref,
+								Transfer:     proto.DockerTransferSave,
+								Arch:         splitRes.Plan.Arch,
+								Plan:         splitRes.PlanFile,
+								PlanSHA256:   splitRes.PlanSHA256,
+								Layers:       len(splitRes.Plan.Layers),
+								ReusedLayers: splitRes.ReusedLayers,
+								ReusedBytes:  splitRes.ReusedBytes,
+								UploadBytes:  splitRes.UploadBytes,
+								ImageSize:    img.Size,
+							}
+							files = append(files,
+								upFile{splitRes.PlanPath, splitRes.PlanFile},
+								upFile{splitRes.ConfigPath, splitRes.ConfigFile},
+							)
+							upBytes += splitRes.PlanSize + splitRes.Plan.ConfigSize
+							if img.Size > 0 {
+								total += img.Size
+							} else {
+								total += splitRes.UploadBytes + splitRes.ReusedBytes
+							}
+							if splitRes.ReusedLayers > 0 {
+								e.Rep.Info("%-12s 镜像增量：%d 层（复用 %d 层，省去 %s），本次上传 %s",
+									it.app.Name+"/"+svc, len(splitRes.Plan.Layers), splitRes.ReusedLayers, humanBytes(splitRes.ReusedBytes), humanBytes(splitRes.UploadBytes))
+							} else {
+								e.Rep.Info("%-12s 镜像分层：%d 层，本次上传 %s",
+									it.app.Name+"/"+svc, len(splitRes.Plan.Layers), humanBytes(splitRes.UploadBytes))
+							}
+						}
+					} else {
+						cr.Services[svc] = proto.DockerRelease{
+							SourceImage: img.Ref,
+							Transfer:    proto.DockerTransferRegistry,
+							Pull:        proto.DockerPullAlways,
+							Arch:        img.Arch,
+							ImageSize:   img.Size,
+						}
+					}
+				}
+			}
+			rel := proto.ReleaseSpec{
+				App:     it.app.Name,
+				ID:      id,
+				Compose: cr,
+				Meta:    proto.ReleaseMeta{Commit: git.Commit, Branch: git.Branch, Dirty: git.Dirty, DeployedBy: e.actor(), Source: strings.Join(it.spec.Compose.Files, ", ")},
+			}
+			if it.filesTar != "" {
+				rel.Files, rel.FilesSHA256, rel.FilesSize = it.app.Name+".files.tar.gz", it.filesSHA, it.filesSize
+				rel.Meta.Files = extraNames(it.files)
+				files = append(files, upFile{it.filesTar, rel.Files})
+				upBytes += it.filesSize
+				total += it.filesSize
+			}
+			req.Releases = append(req.Releases, rel)
+			continue
+		}
 		rel := proto.ReleaseSpec{App: it.app.Name, ID: id, SHA256: it.sha, Size: it.size, Archive: it.app.Type == proto.TypeStatic || proto.DirService(it.app.Type),
 			Meta: proto.ReleaseMeta{Commit: git.Commit, Branch: git.Branch, Dirty: git.Dirty, DeployedBy: e.actor(), Source: it.local}}
 		if it.notBefore.IsZero() {
@@ -1052,6 +1289,18 @@ func (e *Engine) upload(s *session, items []*item, id string, gits DeployGit, tm
 			}
 		}
 	}
+	dockerLayers, _ := os.ReadDir(dockerLayerDir)
+	if len(dockerLayers) > 0 {
+		if err := s.c.MkdirAll(remote.Join(prep.Stage, "docker-layers")); err != nil {
+			return nil, 0, 0, err
+		}
+		for _, l := range dockerLayers {
+			files = append(files, upFile{filepath.Join(dockerLayerDir, l.Name()), "docker-layers/" + l.Name()})
+			if fi, err := l.Info(); err == nil {
+				upBytes += fi.Size()
+			}
+		}
+	}
 	uploads := make([]remote.UploadItem, 0, len(files))
 	for _, uf := range files {
 		var size int64
@@ -1060,11 +1309,13 @@ func (e *Engine) upload(s *session, items []*item, id string, gits DeployGit, tm
 		}
 		uploads = append(uploads, remote.UploadItem{Local: uf.local, Remote: remote.Join(prep.Stage, uf.remote), Mode: 0o640, Size: size})
 	}
-	if err := e.uploadItems(s, uploads, upBytes, total); err != nil {
-		if !errors.Is(err, remote.ErrCanceled) {
-			s.broken.Store(true)
+	if len(uploads) > 0 {
+		if err := e.uploadItems(s, uploads, upBytes, total); err != nil {
+			if !errors.Is(err, remote.ErrCanceled) {
+				s.broken.Store(true)
+			}
+			return nil, 0, 0, err
 		}
-		return nil, 0, 0, err
 	}
 	uploaded = true
 	return req, upBytes, total, nil

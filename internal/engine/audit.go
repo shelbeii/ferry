@@ -51,12 +51,26 @@ func (s *session) auditEntry(kind, object, detail string, err error) proto.Audit
 }
 
 // audit 记一条：服务器上（有 agent 时写 audit.jsonl + syslog，只登录的「新建连接」只写 syslog）和这台电脑上。
-// 用单独的 15 秒超时（用户取消了操作也要记上）。
+// 本机始终同步落盘；在常驻连接池（ferry serve / MCP）下远端审计走后台异步协程（不阻塞前端主路径），
+// 并在 Pool.Close() 时等待收尾；一次性 CLI 模式仍同步写完以免进程提前退出。
 func (s *session) audit(e proto.AuditEntry) {
 	saveLocalAudit(e)
+	if s.e != nil && s.e.Pool != nil && s.conn != nil {
+		eng := *s.e
+		eng.Rep = quietReporter{}
+		sc := *s
+		sc.e = &eng
+		sc.release = func() {}
+		if s.e.Pool.goAudit(s.conn, func() { sc.writeRemoteAudit(e, false) }) {
+			return
+		}
+	}
+	s.writeRemoteAudit(e, true)
+}
+
+func (s *session) writeRemoteAudit(e proto.AuditEntry, warnUser bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	var err error
 	if s.agent != "" {
 		eng := *s.e
 		eng.Ctx = ctx
@@ -65,8 +79,7 @@ func (s *session) audit(e proto.AuditEntry) {
 		sc.e = &eng
 		remoteEntry := e
 		remoteEntry.Host = ""
-		err = sc.callData("audit", &proto.Request{Audit: &remoteEntry}, nil)
-		if err == nil {
+		if err := sc.callData("audit", &proto.Request{Audit: &remoteEntry}, nil); err == nil {
 			return
 		}
 	}
@@ -87,7 +100,7 @@ func (s *session) audit(e proto.AuditEntry) {
 	if logErr == nil && res.Code != 0 {
 		logErr = fmt.Errorf("logger 退出码 %d：%s", res.Code, strings.TrimSpace(res.Stderr))
 	}
-	if logErr != nil {
+	if logErr != nil && warnUser {
 		s.e.warnAuditOnce(logErr)
 	}
 }
@@ -129,10 +142,12 @@ func (e *Engine) withChange(target, kind, object, detail string, fn func(*sessio
 		return err
 	}
 	defer s.close()
-	f, closeFiles, err := s.fileClient(e.FileSudo)
+	f, releaseFiles, err := s.fileClient(e.FileSudo)
 	if err == nil {
-		defer closeFiles()
-		err = fn(s, f)
+		var opErr error
+		defer func() { releaseFiles(opErr != nil && !isBenignFileErr(opErr)) }()
+		opErr = fn(s, f)
+		err = opErr
 	}
 	if err != nil && !s.c.Alive() {
 		s.broken.Store(true)
@@ -142,7 +157,7 @@ func (e *Engine) withChange(target, kind, object, detail string, fn func(*sessio
 	if !errors.As(err, &exists) {
 		entry := s.auditEntry(kind, object, detail, err)
 		entry.Identity = s.fileIdentity
-		if err == nil && kind == "file-save" {
+		if err == nil && kind == "file-save" && e.Pool == nil {
 			e.Rep.Step("文件已写入，正在记录审计")
 		}
 		s.audit(entry)
@@ -266,6 +281,7 @@ func LocalAuditLog(q proto.AuditQuery, project, target string) ([]proto.AuditEnt
 	if limit > 2000 {
 		limit = 2000
 	}
+	offset := max(q.Offset, 0)
 	localAuditMu.Lock()
 	defer localAuditMu.Unlock()
 	f, err := os.Open(localAuditPath())
@@ -287,19 +303,27 @@ func LocalAuditLog(q proto.AuditQuery, project, target string) ([]proto.AuditEnt
 		if !q.Since.IsZero() && e.Time.Before(q.Since) {
 			continue
 		}
+		if !q.Until.IsZero() && e.Time.After(q.Until) {
+			continue
+		}
 		if !AuditMatch(e, q) || (project != "" && e.Project != project) || (target != "" && e.Target != target) {
 			continue
 		}
 		all = append(all, e)
 	}
 	out := []proto.AuditEntry{}
+	skipped := 0
 	for i := len(all) - 1; i >= 0 && len(out) < limit; i-- {
+		if skipped < offset {
+			skipped++
+			continue
+		}
 		out = append(out, all[i])
 	}
 	return out, sc.Err()
 }
 
-// AuditMatch 类型（以 - 结尾按前缀）、操作人（含这几个字）对得上。
+// AuditMatch 类型（以 - 结尾按前缀）、操作人（含这几个字）、关键词对得上。
 func AuditMatch(e proto.AuditEntry, q proto.AuditQuery) bool {
 	if k := q.Kind; k != "" {
 		if strings.HasSuffix(k, "-") {
@@ -310,7 +334,18 @@ func AuditMatch(e proto.AuditEntry, q proto.AuditQuery) bool {
 			return false
 		}
 	}
-	return q.Actor == "" || strings.Contains(strings.ToLower(e.Actor), strings.ToLower(q.Actor))
+	if q.Actor != "" && !strings.Contains(strings.ToLower(e.Actor), strings.ToLower(q.Actor)) {
+		return false
+	}
+	if kw := strings.ToLower(strings.TrimSpace(q.Query)); kw != "" {
+		if !strings.Contains(strings.ToLower(e.Object), kw) &&
+			!strings.Contains(strings.ToLower(e.Detail), kw) &&
+			!strings.Contains(strings.ToLower(e.Error), kw) &&
+			!strings.Contains(strings.ToLower(e.Actor), kw) {
+			return false
+		}
+	}
+	return true
 }
 
 func clipAudit(s string, n int) string {

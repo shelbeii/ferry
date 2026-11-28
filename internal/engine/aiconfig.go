@@ -454,6 +454,10 @@ func (e *Engine) aiConfigTools(t *config.Target, change bool) []ai.Tool {
 				"required": []string{"op", "path"},
 			}},
 		}, "edits"),
+		InputExamples: []map[string]any{
+			{"edits": []map[string]any{{"op": "set", "path": "apps.api.service.args", "value": []string{"--port", "8080"}}}},
+			{"scope": "local", "edits": []map[string]any{{"op": "set", "path": "vars.jdk", "value": "/opt/jdk-17"}}},
+		},
 		Approve: func(ctx context.Context, in json.RawMessage) *ai.Approval {
 			p, err := plan(in)
 			if err != nil || ConfigPlanProblem(p) != nil {

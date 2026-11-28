@@ -28,16 +28,24 @@ func zdSpec(f *config.File, t *config.Target, a *config.App, s *proto.AppSpec) e
 		for k, v := range a.Service.Env {
 			env[k] = v
 		}
-		for _, k := range []string{"SERVER_PORT", "PORT"} {
-			if _, ok := env[k]; !ok {
-				env[k] = strconv.Itoa(port)
+		if a.Type != proto.TypeDocker || (a.Docker != nil && strings.EqualFold(a.Docker.Network, "host")) {
+			for _, k := range []string{"SERVER_PORT", "PORT"} {
+				if _, ok := env[k]; !ok {
+					env[k] = strconv.Itoa(port)
+				}
 			}
 		}
 		ac.Service.Env = env
 		if ac.Service.Description == "" {
 			ac.Service.Description = f.Project + " " + a.Name + "（槽位 " + name + "）"
 		}
-		text, err := unitText(f, t, &ac, sc)
+		var text string
+		var err error
+		if a.Type == proto.TypeDocker {
+			text, err = dockerUnitText(f, t, &ac, sc, name)
+		} else {
+			text, err = unitText(f, t, &ac, sc)
+		}
 		if err != nil {
 			return err
 		}
@@ -80,7 +88,9 @@ func slotScope(f *config.File, t *config.Target, a *config.App, slot string, por
 	dir := path.Join(sc.Builtins["appDir"], "slots", slot)
 	sc.Builtins["running"], sc.Builtins["current"] = dir, dir
 	sc.Builtins["logs"] = path.Join(dir, "logs")
-	sc.Builtins["artifact"] = path.Join(dir, fileName)
+	if fileName != "" {
+		sc.Builtins["artifact"] = path.Join(dir, fileName)
+	}
 	sc.Builtins["slot"] = slot
 	sc.Layers[0] = map[string]string{"port": strconv.Itoa(port)} // remoteScope 放在最前面的是槽位 a 的端口
 	return sc

@@ -132,7 +132,8 @@ func (e *Engine) aiMoreTools(t *config.Target, change bool) []ai.Tool {
 			return toJSON(r), nil
 		},
 	}, {
-		Name: "software_logs",
+		Name:            "software_logs",
+		UntrustedOutput: true,
 		Description: "服务器上软件（MySQL、Redis、Nacos 等）的日志，取最后 lines 行。Ferry 装的用 name（server_software 里的实例名），" +
 			"file 为 true 时看软件自己的日志文件；不是 Ferry 装的，用 unit（systemd 服务）或 container（Docker 容器）。",
 		Schema: schema(map[string]any{
@@ -200,8 +201,9 @@ func (e *Engine) aiMoreTools(t *config.Target, change bool) []ai.Tool {
 			return toJSON(r), nil
 		},
 	}, {
-		Name:        "build_log",
-		Description: "这台电脑上最近的构建日志（部署前在本机构建的完整输出）。不给 file 时列出最近的日志文件；给了时看它最后 lines 行。",
+		Name:            "build_log",
+		UntrustedOutput: true,
+		Description:     "这台电脑上最近的构建日志（部署前在本机构建的完整输出）。不给 file 时列出最近的日志文件；给了时看它最后 lines 行。",
 		Schema: schema(map[string]any{
 			"file":  str("日志文件名（列表里的 name）"),
 			"lines": map[string]any{"type": "integer", "description": "最后多少行，默认 200，最多 2000"},
@@ -255,7 +257,7 @@ func (e *Engine) aiChangeTools(t *config.Target) []ai.Tool {
 		KeepPerms  bool
 		Keep       map[string][]*config.KeepItem
 	}
-	return []ai.Tool{{
+	tools := []ai.Tool{{
 		Name: "port_control",
 		Description: "用服务器的防火墙（firewalld / ufw）放行或关闭一个端口（先用 server_ports 看现状）。SSH 端口不能关；" +
 			"Docker 映射的端口不经过防火墙，关闭时在 DOCKER-USER 规则链里拦外部访问。",
@@ -377,81 +379,91 @@ func (e *Engine) aiChangeTools(t *config.Target) []ai.Tool {
 			}
 			return toJSON(r), nil
 		},
-	}, {
-		Name: "backup_run",
-		Description: "现在备份一次配置里的 backups（一项或全部；没打开数据备份也能用），备份文件留在服务器上，按 keep 只保留最近几份。" +
-			"改数据库、改数据目录之类的操作前先备份。",
-		Schema: schema(map[string]any{"name": str("备份哪一项（backup_status 里 items 的 name）；不填 = 全部")}),
-		Approve: func(ctx context.Context, in json.RawMessage) *ai.Approval {
-			var a backupArgs
-			if parseArgs(in, &a) != nil || e.checkBackup(t.Name, a.Name) != nil {
-				return nil
-			}
-			return &ai.Approval{Kind: "现在备份", Title: "现在备份 " + orDefault(a.Name, "全部"), AsRoot: true}
-		},
-		Run: func(ctx context.Context, in json.RawMessage) (string, error) {
-			var a backupArgs
-			if err := parseArgs(in, &a); err != nil {
-				return "", err
-			}
-			if err := e.checkBackup(t.Name, a.Name); err != nil {
-				return "", err
-			}
-			r, err := withProgress(e, ctx, func() (any, error) { return e.Backup(t.Name, "run", BackupOptions{Name: a.Name}) })
-			if err != nil {
-				return "", err
-			}
-			return toJSON(r), nil
-		},
-	}, {
-		Name: "deploy",
-		Description: "把项目里的应用部署到这台服务器：先在用户电脑上构建（skipBuild 时跳过），上传，逐个切换到新版本并等健康检查通过；失败自动回滚该应用。" +
-			"先用 deploy_changes 看会带上线什么。构建可能要几分钟，输出实时显示给用户；失败时用 build_log 看完整的构建输出。生产服务器不能用，要用户自己在 Ferry 里点「部署」。",
-		Schema: schema(map[string]any{
-			"apps":       strList("要部署的应用（必须写明）"),
-			"skipBuild":  map[string]any{"type": "boolean", "description": "跳过本机构建，直接用现有的产物（确认产物已经是最新的才用）"},
-			"full":       map[string]any{"type": "boolean", "description": "全量上传（不用增量；怀疑服务器上的文件不对时用）"},
-			"noRollback": map[string]any{"type": "boolean", "description": "失败时保留失败版本，不自动回滚（排查用）"},
-			"keepPerms":  map[string]any{"type": "boolean", "description": "不自动修正权限（默认会把运行用户访问不了的目录、不安全的部署目录改好）"},
-			"keep": map[string]any{"type": "object", "description": "这次保留服务器上的文件，代替 ferry.yaml 里的 artifact.keep，如 {\"api\":[{\"path\":\"config.js\"},{\"path\":\"uploads\",\"shared\":true}]}",
-				"additionalProperties": map[string]any{"type": "array", "items": map[string]any{"type": "object", "properties": map[string]any{"path": map[string]any{"type": "string"}, "shared": map[string]any{"type": "boolean"}}}}},
-		}, "apps"),
-		Approve: func(ctx context.Context, in json.RawMessage) *ai.Approval {
-			var a deployArgs
-			if parseArgs(in, &a) != nil || e.checkDeploy(t, a.Apps) != nil {
-				return nil
-			}
-			var d []string
-			if git, steps, err := e.DeployPreview(t.Name, a.Apps); err == nil {
-				d = append(d, git.Describe()...)
-				if a.SkipBuild {
-					d = append(d, "构建：跳过，用本机现有的产物")
-				} else {
-					for _, st := range steps {
-						d = append(d, fmt.Sprintf("构建 %s：%s", st.Name, st.Command))
+	}}
+	if e.hasTargetBackups(t.Name) {
+		tools = append(tools, ai.Tool{
+			Name: "backup_run",
+			Description: "现在备份一次配置里的 backups（一项或全部；没打开数据备份也能用），备份文件留在服务器上，按 keep 只保留最近几份。" +
+				"改数据库、改数据目录之类的操作前先备份。",
+			Schema: schema(map[string]any{"name": str("备份哪一项（backup_status 里 items 的 name）；不填 = 全部")}),
+			Approve: func(ctx context.Context, in json.RawMessage) *ai.Approval {
+				var a backupArgs
+				if parseArgs(in, &a) != nil || e.checkBackup(t.Name, a.Name) != nil {
+					return nil
+				}
+				return &ai.Approval{Kind: "现在备份", Title: "现在备份 " + orDefault(a.Name, "全部"), AsRoot: true}
+			},
+			Run: func(ctx context.Context, in json.RawMessage) (string, error) {
+				var a backupArgs
+				if err := parseArgs(in, &a); err != nil {
+					return "", err
+				}
+				if err := e.checkBackup(t.Name, a.Name); err != nil {
+					return "", err
+				}
+				r, err := withProgress(e, ctx, func() (any, error) { return e.Backup(t.Name, "run", BackupOptions{Name: a.Name}) })
+				if err != nil {
+					return "", err
+				}
+				return toJSON(r), nil
+			},
+		})
+	}
+	if !t.Production {
+		tools = append(tools, ai.Tool{
+			Name: "deploy",
+			Description: "把项目里的应用部署到这台服务器：先在用户电脑上构建（skipBuild 时跳过），上传，逐个切换到新版本并等健康检查通过；失败自动回滚该应用。" +
+				"先用 deploy_changes 看会带上线什么。构建可能要几分钟，输出实时显示给用户；失败时用 build_log 看完整的构建输出。生产服务器不能用，要用户自己在 Ferry 里点「部署」。",
+			Schema: schema(map[string]any{
+				"apps":       strList("要部署的应用（必须写明）"),
+				"skipBuild":  map[string]any{"type": "boolean", "description": "跳过本机构建，直接用现有的产物（确认产物已经是最新的才用）"},
+				"full":       map[string]any{"type": "boolean", "description": "全量上传（不用增量；怀疑服务器上的文件不对时用）"},
+				"noRollback": map[string]any{"type": "boolean", "description": "失败时保留失败版本，不自动回滚（排查用）"},
+				"keepPerms":  map[string]any{"type": "boolean", "description": "不自动修正权限（默认会把运行用户访问不了的目录、不安全的部署目录改好）"},
+				"keep": map[string]any{"type": "object", "description": "这次保留服务器上的文件，代替 ferry.yaml 里的 artifact.keep，如 {\"api\":[{\"path\":\"config.js\"},{\"path\":\"uploads\",\"shared\":true}]}",
+					"additionalProperties": map[string]any{"type": "array", "items": map[string]any{"type": "object", "properties": map[string]any{"path": map[string]any{"type": "string"}, "shared": map[string]any{"type": "boolean"}}}}},
+			}, "apps"),
+			InputExamples: []map[string]any{
+				{"apps": []string{"api"}, "skipBuild": false},
+			},
+			Approve: func(ctx context.Context, in json.RawMessage) *ai.Approval {
+				var a deployArgs
+				if parseArgs(in, &a) != nil || e.checkDeploy(t, a.Apps) != nil {
+					return nil
+				}
+				var d []string
+				if git, steps, err := e.DeployPreview(t.Name, a.Apps); err == nil {
+					d = append(d, git.Describe()...)
+					if a.SkipBuild {
+						d = append(d, "构建：跳过，用本机现有的产物")
+					} else {
+						for _, st := range steps {
+							d = append(d, fmt.Sprintf("构建 %s：%s", st.Name, st.Command))
+						}
 					}
 				}
-			}
-			d = append(d, DeployOptionNotes(DeployOptions{Full: a.Full, NoRollback: a.NoRollback, KeepPerms: a.KeepPerms, Keep: a.Keep})...)
-			return &ai.Approval{Kind: "部署", Title: "部署 " + strings.Join(a.Apps, "、"), Detail: strings.Join(d, "\n"), AsRoot: true}
-		},
-		Run: func(ctx context.Context, in json.RawMessage) (string, error) {
-			var a deployArgs
-			if err := parseArgs(in, &a); err != nil {
-				return "", err
-			}
-			if err := e.checkDeploy(t, a.Apps); err != nil {
-				return "", err
-			}
-			r, err := withProgress(e, ctx, func() (any, error) {
-				return e.Deploy([]string{t.Name}, a.Apps, DeployOptions{SkipBuild: a.SkipBuild, Full: a.Full, NoRollback: a.NoRollback, KeepPerms: a.KeepPerms, Keep: a.Keep})
-			})
-			if err != nil {
-				return toJSON(r), fmt.Errorf("%v（构建失败时用 build_log 看完整输出）", err)
-			}
-			return toJSON(r), nil
-		},
-	}}
+				d = append(d, DeployOptionNotes(DeployOptions{Full: a.Full, NoRollback: a.NoRollback, KeepPerms: a.KeepPerms, Keep: a.Keep})...)
+				return &ai.Approval{Kind: "部署", Title: "部署 " + strings.Join(a.Apps, "、"), Detail: strings.Join(d, "\n"), AsRoot: true}
+			},
+			Run: func(ctx context.Context, in json.RawMessage) (string, error) {
+				var a deployArgs
+				if err := parseArgs(in, &a); err != nil {
+					return "", err
+				}
+				if err := e.checkDeploy(t, a.Apps); err != nil {
+					return "", err
+				}
+				r, err := withProgress(e, ctx, func() (any, error) {
+					return e.Deploy([]string{t.Name}, a.Apps, DeployOptions{SkipBuild: a.SkipBuild, Full: a.Full, NoRollback: a.NoRollback, KeepPerms: a.KeepPerms, Keep: a.Keep})
+				})
+				if err != nil {
+					return toJSON(r), fmt.Errorf("%v（构建失败时用 build_log 看完整输出）", err)
+				}
+				return toJSON(r), nil
+			},
+		})
+	}
+	return tools
 }
 
 // TailFile 文件的最后 n 行（前面省略的说一声）。

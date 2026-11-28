@@ -70,14 +70,17 @@ func appUser(t *config.Target, a *config.App) string {
 
 // artifactFileName 版本目录里的文件名：产物路径的文件名（变量在本机展开之前，取字面值的 base）。
 func artifactFileName(a *config.App) string {
-	if a.Type == proto.TypeStatic {
+	if a.Type == proto.TypeStatic || proto.IsContainer(a.Type) {
 		return ""
 	}
 	return filepath.Base(filepath.FromSlash(a.Artifact.Path))
 }
 
-// LocalArtifact 产物的本机绝对路径。
+// LocalArtifact 产物的本机绝对路径（容器应用无本地产物文件，返回空）。
 func LocalArtifact(f *config.File, t *config.Target, a *config.App) (string, error) {
+	if proto.IsContainer(a.Type) {
+		return "", nil
+	}
 	p, err := localScope(f, t, a).Expand(a.Artifact.Path)
 	if err != nil {
 		return "", fmt.Errorf("%s artifact.path：%w", a.Name, err)
@@ -152,7 +155,8 @@ func KeepSpec(a *config.App, program string, items []*config.KeepItem) ([]proto.
 
 // hookEnvNames 钩子执行时 agent 给的环境变量：命令里写 ${FERRY_RELEASE} 也原样交给 shell，不当作 ferry.yaml 的变量
 var hookEnvNames = []string{"FERRY_PROJECT", "FERRY_TARGET", "FERRY_APP", "FERRY_PHASE", "FERRY_RELEASE", "FERRY_PREVIOUS",
-	"FERRY_VERSION_DIR", "FERRY_RUNNING_DIR", "FERRY_APP_DIR", "FERRY_DATA_DIR", "FERRY_ACTOR"}
+	"FERRY_VERSION_DIR", "FERRY_RUNNING_DIR", "FERRY_APP_DIR", "FERRY_DATA_DIR", "FERRY_ACTOR",
+	"FERRY_IMAGE", "FERRY_IMAGE_TAG"}
 
 // hookSpec 部署钩子：命令里的变量展开，默认以应用的运行用户执行；java / binary 的钩子拿到和服务一样的 env、envFile。
 func hookSpec(f *config.File, t *config.Target, a *config.App, s *proto.AppSpec) error {
@@ -236,7 +240,26 @@ func baseSpec(f *config.File, t *config.Target, a *config.App) (proto.AppSpec, e
 		return s, nil
 	}
 
-	if proto.DirService(a.Type) {
+	if proto.IsContainer(a.Type) {
+		for _, x := range a.Artifact.Files {
+			if err := proto.CheckContainerExtraFile(x.To); err != nil {
+				return s, wrap("artifact.files", err)
+			}
+		}
+		if a.Type == proto.TypeDocker {
+			ds, err := dockerSpecFromApp(a, sc)
+			if err != nil {
+				return s, err
+			}
+			s.Docker = ds
+		} else if a.Type == proto.TypeCompose {
+			cs, err := composeSpecFromApp(f, t, a, sc)
+			if err != nil {
+				return s, err
+			}
+			s.Compose = cs
+		}
+	} else if proto.DirService(a.Type) {
 		// 上传的是整个目录：${artifact} 就是运行中的版本目录
 		sc.Builtins["artifact"] = sc.Builtins["running"]
 		if !a.Deps.Off && (a.Type == proto.TypePython || a.Type == proto.TypeNode) {
@@ -329,8 +352,19 @@ func baseSpec(f *config.File, t *config.Target, a *config.App) (proto.AppSpec, e
 		}
 		s.DiagLogs = append(s.DiagLogs, v)
 	}
-	if s.UnitText, err = unitText(f, t, a, sc); err != nil {
-		return s, err
+	switch a.Type {
+	case proto.TypeDocker:
+		if s.UnitText, err = dockerUnitText(f, t, a, sc, ""); err != nil {
+			return s, err
+		}
+	case proto.TypeCompose:
+		if s.UnitText, err = composeUnitText(f, t, a, sc, s.Compose); err != nil {
+			return s, err
+		}
+	default:
+		if s.UnitText, err = unitText(f, t, a, sc); err != nil {
+			return s, err
+		}
 	}
 	// 目录里的启动程序（.NET 自带运行时发布的程序）：在 Windows 上构建的没有可执行权限，上传时标上
 	if proto.DirService(a.Type) && len(svc.Exec) > 0 {
