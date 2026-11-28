@@ -21,7 +21,8 @@ import (
 // Decided 用户对一个改动的决定（打开历史对话时显示「已同意」「没有执行」等）。
 type Decided struct {
 	Approval Approval `json:"approval"`
-	Decision string   `json:"decision"` // approve | always | allowed | reject | skipped
+	Decision string   `json:"decision"`         // approve | always | allowed | reject | skipped
+	Reason   string   `json:"reason,omitempty"` // 拒绝时用户附带的修改意见
 }
 
 // Summary 一个对话的概要（历史列表用）。
@@ -198,26 +199,45 @@ type Item struct {
 	Approval *Approval `json:"approval,omitempty"`
 	Waiting  bool      `json:"waiting,omitempty"`
 	Decision string    `json:"decision,omitempty"`
+	Reason   string    `json:"reason,omitempty"`
+	Usage    *Usage    `json:"usage,omitempty"`
+	Model    string    `json:"model,omitempty"`
 }
 
 // Items 把对话转成界面显示的条目：用户的话、模型的回答、每个工具调用和它的结果；等确认的操作排在最后。
 func (c *Conversation) Items() []Item {
 	var out []Item
 	idx := map[string]int{}
+	var turnUsage Usage
+	turnModel := ""
+	hasTurnUsage := false
 	for _, m := range c.Messages {
 		switch m.Role {
 		case "user":
+			turnUsage, turnModel, hasTurnUsage = Usage{}, "", false
 			out = append(out, Item{Kind: "user", Text: m.Text, Images: m.Images})
 		case "assistant":
+			if m.Usage != nil {
+				turnUsage.Add(m.Usage)
+				if m.Model != "" {
+					turnModel = m.Model
+				}
+				hasTurnUsage = true
+			}
 			if strings.TrimSpace(m.Text) != "" {
-				out = append(out, Item{Kind: "text", Text: m.Text})
+				it := Item{Kind: "text", Text: m.Text}
+				if len(m.Calls) == 0 && hasTurnUsage {
+					u := turnUsage
+					it.Usage, it.Model = &u, turnModel
+				}
+				out = append(out, it)
 			}
 			for _, call := range m.Calls {
 				call := call
 				it := Item{Kind: "tool", Call: &call, Done: true}
 				if d, ok := c.Decisions[call.ID]; ok {
 					ap := d.Approval
-					it.Approval, it.Decision = &ap, d.Decision
+					it.Approval, it.Decision, it.Reason = &ap, d.Decision, d.Reason
 				}
 				idx[call.ID] = len(out)
 				out = append(out, it)
@@ -292,6 +312,7 @@ func (c *Conversation) Rewind(n int) error {
 		if k == n {
 			c.Messages = c.Messages[:i]
 			c.Pending, c.Executing = nil, nil
+			c.Allowed, c.ExactAllowed = nil, nil
 			// 去掉的那些调用的决定也去掉（新的调用可能用同样的 ID）
 			keep := map[string]bool{}
 			for _, m := range c.Messages {
@@ -319,7 +340,7 @@ func (c *Conversation) Markdown() string {
 	for model, u := range c.UsageByModel() {
 		fmt.Fprintf(&b, "- 用量（%s）：输入 %d、缓存 %d、输出 %d tokens\n", model, u.Input, u.CacheRead+u.CacheWrite, u.Output)
 	}
-	decision := map[string]string{"approve": "已同意执行", "always": "已同意，本次对话同类不再询问", "allowed": "同类已允许，直接执行", AutoApproved: "已按设置自动确认",
+	decision := map[string]string{"approve": "已同意执行", ApproveBatch: "已合并同意本批相同操作", "always": "已同意，5 分钟内同目标相同操作不再询问", "allowed": "相同操作已允许，直接执行", AutoApproved: "已按设置自动确认",
 		"reject": "没有执行（拒绝了）", "skipped": "没有执行（接着说了别的）"}
 	for _, it := range c.Items() {
 		switch it.Kind {
@@ -341,6 +362,8 @@ func (c *Conversation) Markdown() string {
 				d := decision[it.Decision]
 				if it.Waiting {
 					d = "等确认"
+				} else if it.Decision == "reject" && it.Reason != "" {
+					d = "没有执行（拒绝并附意见：" + it.Reason + "）"
 				}
 				fmt.Fprintf(&b, "\n> %s：%s\n", it.Approval.Title, d)
 			}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // Quote 标识符加引号：MySQL 用反引号，PostgreSQL 用双引号。
@@ -183,21 +184,7 @@ func (cl *Client) tables(ctx context.Context, dbName string, detail bool) ([]Tab
 		rows, err = db.QueryContext(ctx, `SELECT '', TABLE_NAME, TABLE_TYPE, TABLE_ROWS, DATA_LENGTH + INDEX_LENGTH, IFNULL(TABLE_COMMENT, ''), IFNULL(ENGINE, '')`+extra+`
 			FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME`, dbName)
 	} else {
-		if detail {
-			extra = `, NULL,
-				CASE WHEN c.relkind IN ('r','p','m') THEN pg_table_size(c.oid) END,
-				CASE WHEN c.relkind IN ('r','p','m') THEN pg_indexes_size(c.oid) END,
-				'', '', '', pg_get_userbyid(c.relowner)`
-		}
-		rows, err = db.QueryContext(ctx, `SELECT n.nspname, c.relname, c.relkind::text,
-				CASE WHEN c.relkind IN ('r','p','m') THEN GREATEST(c.reltuples, 0)::bigint END,
-				CASE WHEN c.relkind IN ('r','p','m') THEN pg_total_relation_size(c.oid) END,
-				COALESCE(obj_description(c.oid, 'pg_class'), ''), ''`+extra+`
-			FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-			WHERE c.relkind IN ('r','p','v','m','f') AND n.nspname NOT IN ('pg_catalog', 'information_schema')
-				AND (NOT $1 OR n.nspname NOT IN ('sys_catalog', 'sys'))
-				AND n.nspname NOT LIKE 'pg\_toast%' AND n.nspname NOT LIKE 'pg\_temp%' AND NOT c.relispartition
-			ORDER BY n.nspname <> 'public', n.nspname, c.relname`, cl.Conn.Kind == Kingbase)
+		rows, err = db.QueryContext(ctx, pgTablesSQL(detail), cl.Conn.Kind == Kingbase)
 	}
 	if err != nil {
 		return nil, cl.explain(err)
@@ -230,12 +217,39 @@ func (cl *Client) tables(ctx context.Context, dbName string, detail bool) ([]Tab
 		}
 		t.Rows, t.Size = ptr(n), ptr(size)
 		t.AutoInc, t.DataLen, t.IndexLen = ptr(auto), ptr(dataLen), ptr(indexLen)
+		// PG detail 查询省略 pg_total_relation_size，改为 Go 侧汇总 pg_table_size + pg_indexes_size，省去 1/3 内核 stat 开销。
+		if detail && cl.Conn.Kind != MySQL && t.Size == nil && (t.DataLen != nil || t.IndexLen != nil) {
+			sum := dataLen.Int64 + indexLen.Int64
+			t.Size = &sum
+		}
 		if t.Type == "view" && cl.Conn.Kind == MySQL {
 			t.Comment = "" // MySQL 视图的注释固定是 VIEW
 		}
 		out = append(out, t)
 	}
 	return out, rows.Err()
+}
+
+// pgTablesSQL 构造 PostgreSQL / Kingbase 表列表查询语句；detail 模式省略冗余的 pg_total_relation_size。
+func pgTablesSQL(detail bool) string {
+	sizeExpr := "CASE WHEN c.relkind IN ('r','p','m') THEN pg_total_relation_size(c.oid) END"
+	extra := ", NULL, NULL, NULL, '', '', '', ''"
+	if detail {
+		sizeExpr = "NULL"
+		extra = `, NULL,
+				CASE WHEN c.relkind IN ('r','p','m') THEN pg_table_size(c.oid) END,
+				CASE WHEN c.relkind IN ('r','p','m') THEN pg_indexes_size(c.oid) END,
+				'', '', '', pg_get_userbyid(c.relowner)`
+	}
+	return `SELECT n.nspname, c.relname, c.relkind::text,
+				CASE WHEN c.relkind IN ('r','p','m') THEN GREATEST(c.reltuples, 0)::bigint END,
+				` + sizeExpr + `,
+				COALESCE(obj_description(c.oid, 'pg_class'), ''), ''` + extra + `
+			FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+			WHERE c.relkind IN ('r','p','v','m','f') AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+				AND (NOT $1 OR n.nspname NOT IN ('sys_catalog', 'sys'))
+				AND n.nspname NOT LIKE 'pg\_toast%' AND n.nspname NOT LIKE 'pg\_temp%' AND NOT c.relispartition
+			ORDER BY n.nspname <> 'public', n.nspname, c.relname`
 }
 
 // ColumnInfo 表结构里的一列。
@@ -385,111 +399,155 @@ func mysqlTable(ctx context.Context, db *sql.DB, dbName, table string, maria boo
 	if i := strings.Index(ti.Collation, "_"); i > 0 {
 		ti.Charset = ti.Collation[:i]
 	}
-	rows, err := db.QueryContext(ctx, `SELECT COLUMN_NAME, COLUMN_TYPE, DATA_TYPE, IS_NULLABLE, COLUMN_DEFAULT, IFNULL(EXTRA, ''), IFNULL(COLUMN_KEY, ''),
-			IFNULL(COLUMN_COMMENT, ''), IFNULL(COLLATION_NAME, '')
-		FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION`, dbName, table)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var c ColumnInfo
-		var dataType, nullable, key string
-		var def sql.NullString
-		if err := rows.Scan(&c.Name, &c.Type, &dataType, &nullable, &def, &c.Extra, &key, &c.Comment, &c.Collation); err != nil {
-			return nil, err
+
+	// 列、索引、建表语句互不依赖，复用连接池并发查询，显著降低隧道 RTT 叠加。
+	var (
+		cols       []ColumnInfo
+		indexes    []IndexInfo
+		primaryKey []string
+		ddl        string
+		foreign    []ForeignKey
+		errCols    error
+		errIdx     error
+		errDDL     error
+		wg         sync.WaitGroup
+	)
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		rows, err := db.QueryContext(ctx, `SELECT COLUMN_NAME, COLUMN_TYPE, DATA_TYPE, IS_NULLABLE, COLUMN_DEFAULT, IFNULL(EXTRA, ''), IFNULL(COLUMN_KEY, ''),
+				IFNULL(COLUMN_COMMENT, ''), IFNULL(COLLATION_NAME, '')
+			FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION`, dbName, table)
+		if err != nil {
+			errCols = err
+			return
 		}
-		c.Nullable = nullable == "YES"
-		extra := strings.ToLower(c.Extra)
-		if strings.Contains(extra, "auto_increment") {
-			c.Auto = true
-		}
-		if strings.Contains(extra, "generated") && !strings.Contains(extra, "default_generated") {
-			c.Generated = true
-		}
-		c.Default = mysqlDefault(def, dataType, extra, maria)
-		// Extra 里留下建列时还要带上的部分（on update …）
-		ex := []string{}
-		for _, p := range []string{"on update current_timestamp"} {
-			if i := strings.Index(extra, p); i >= 0 {
-				rest := c.Extra[i:]
-				if j := strings.Index(strings.ToLower(rest[len(p):]), " "); j >= 0 {
-					rest = rest[:len(p)+j]
+		defer rows.Close()
+		for rows.Next() {
+			var c ColumnInfo
+			var dataType, nullable, key string
+			var def sql.NullString
+			if err := rows.Scan(&c.Name, &c.Type, &dataType, &nullable, &def, &c.Extra, &key, &c.Comment, &c.Collation); err != nil {
+				errCols = err
+				return
+			}
+			c.Nullable = nullable == "YES"
+			extra := strings.ToLower(c.Extra)
+			if strings.Contains(extra, "auto_increment") {
+				c.Auto = true
+			}
+			if strings.Contains(extra, "generated") && !strings.Contains(extra, "default_generated") {
+				c.Generated = true
+			}
+			c.Default = mysqlDefault(def, dataType, extra, maria)
+			ex := []string{}
+			for _, p := range []string{"on update current_timestamp"} {
+				if i := strings.Index(extra, p); i >= 0 {
+					rest := c.Extra[i:]
+					if j := strings.Index(strings.ToLower(rest[len(p):]), " "); j >= 0 {
+						rest = rest[:len(p)+j]
+					}
+					ex = append(ex, rest)
 				}
-				ex = append(ex, rest)
+			}
+			c.Extra = strings.Join(ex, " ")
+			if c.Collation == ti.Collation {
+				c.Collation = ""
+			}
+			c.Key = key == "PRI"
+			cols = append(cols, c)
+		}
+		errCols = rows.Err()
+	}()
+	go func() {
+		defer wg.Done()
+		irows, err := db.QueryContext(ctx, `SELECT INDEX_NAME, NON_UNIQUE, IFNULL(COLUMN_NAME, ''), IFNULL(SUB_PART, 0), IFNULL(INDEX_TYPE, '')
+			FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY INDEX_NAME = 'PRIMARY' DESC, INDEX_NAME, SEQ_IN_INDEX`, dbName, table)
+		if err != nil {
+			errIdx = err
+			return
+		}
+		defer irows.Close()
+		byName := map[string]*IndexInfo{}
+		order := []string{}
+		for irows.Next() {
+			var name, col, method string
+			var nonUnique, sub int
+			if err := irows.Scan(&name, &nonUnique, &col, &sub, &method); err != nil {
+				errIdx = err
+				return
+			}
+			ix := byName[name]
+			if ix == nil {
+				ix = &IndexInfo{Name: name, Unique: nonUnique == 0, Primary: name == "PRIMARY", Method: method, Columns: []string{}}
+				byName[name] = ix
+				order = append(order, name)
+			}
+			if col == "" {
+				ix.Def = "（表达式）"
+			} else if sub > 0 {
+				ix.Columns = append(ix.Columns, fmt.Sprintf("%s(%d)", col, sub))
+			} else {
+				ix.Columns = append(ix.Columns, col)
+			}
+			if ix.Primary && col != "" {
+				primaryKey = append(primaryKey, col)
 			}
 		}
-		c.Extra = strings.Join(ex, " ")
-		if c.Collation == ti.Collation {
-			c.Collation = ""
+		if err := irows.Err(); err != nil {
+			errIdx = err
+			return
 		}
-		c.Key = key == "PRI"
-		ti.Columns = append(ti.Columns, c)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	rows.Close()
-
-	// 索引
-	irows, err := db.QueryContext(ctx, `SELECT INDEX_NAME, NON_UNIQUE, IFNULL(COLUMN_NAME, ''), IFNULL(SUB_PART, 0), IFNULL(INDEX_TYPE, '')
-		FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY INDEX_NAME = 'PRIMARY' DESC, INDEX_NAME, SEQ_IN_INDEX`, dbName, table)
-	if err != nil {
-		return nil, err
-	}
-	defer irows.Close()
-	byName := map[string]*IndexInfo{}
-	order := []string{}
-	for irows.Next() {
-		var name, col, method string
-		var nonUnique, sub int
-		if err := irows.Scan(&name, &nonUnique, &col, &sub, &method); err != nil {
-			return nil, err
+		for _, n := range order {
+			indexes = append(indexes, *byName[n])
 		}
-		ix := byName[name]
-		if ix == nil {
-			ix = &IndexInfo{Name: name, Unique: nonUnique == 0, Primary: name == "PRIMARY", Method: method, Columns: []string{}}
-			byName[name] = ix
-			order = append(order, name)
+	}()
+	go func() {
+		defer wg.Done()
+		var name, createSQL string
+		if ti.Type == "view" {
+			var a, b string
+			if err := db.QueryRowContext(ctx, "SHOW CREATE VIEW "+TableName(MySQL, dbName, "", table)).Scan(&name, &createSQL, &a, &b); err != nil {
+				errDDL = err
+				return
+			}
+		} else if err := db.QueryRowContext(ctx, "SHOW CREATE TABLE "+TableName(MySQL, dbName, "", table)).Scan(&name, &createSQL); err != nil {
+			var a, b string
+			if err2 := db.QueryRowContext(ctx, "SHOW CREATE VIEW "+TableName(MySQL, dbName, "", table)).Scan(&name, &createSQL, &a, &b); err2 != nil {
+				errDDL = err
+				return
+			}
 		}
-		if col == "" {
-			ix.Def = "（表达式）"
-		} else if sub > 0 {
-			ix.Columns = append(ix.Columns, fmt.Sprintf("%s(%d)", col, sub))
-		} else {
-			ix.Columns = append(ix.Columns, col)
+		ddl = createSQL
+		for _, line := range strings.Split(ddl, "\n") {
+			line = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(line), ","))
+			if strings.HasPrefix(line, "CONSTRAINT ") && strings.Contains(line, "FOREIGN KEY") {
+				rest := strings.TrimPrefix(line, "CONSTRAINT ")
+				if i := strings.Index(rest, " FOREIGN KEY"); i > 0 {
+					foreign = append(foreign, ForeignKey{Name: strings.Trim(rest[:i], "`"), Def: strings.TrimSpace(rest[i:])})
+				}
+			}
 		}
-		if ix.Primary && col != "" {
-			ti.PrimaryKey = append(ti.PrimaryKey, col)
+	}()
+	wg.Wait()
+	for _, e := range []error{errCols, errIdx, errDDL} {
+		if e != nil {
+			return nil, e
 		}
 	}
-	if err := irows.Err(); err != nil {
-		return nil, err
+	if cols != nil {
+		ti.Columns = cols
 	}
-	for _, n := range order {
-		ix := byName[n]
-		ti.Indexes = append(ti.Indexes, *ix)
+	if indexes != nil {
+		ti.Indexes = indexes
 	}
-
-	// 外键：从建表语句里取（information_schema 里拼起来很麻烦）
-	var name, ddl string
-	if err := db.QueryRowContext(ctx, "SHOW CREATE TABLE "+TableName(MySQL, dbName, "", table)).Scan(&name, &ddl); err != nil {
-		// 视图的 SHOW CREATE TABLE 有 4 列
-		var a, b string
-		if err2 := db.QueryRowContext(ctx, "SHOW CREATE VIEW "+TableName(MySQL, dbName, "", table)).Scan(&name, &ddl, &a, &b); err2 != nil {
-			return nil, err
-		}
+	if primaryKey != nil {
+		ti.PrimaryKey = primaryKey
+	}
+	if foreign != nil {
+		ti.Foreign = foreign
 	}
 	ti.DDL = ddl
-	for _, line := range strings.Split(ddl, "\n") {
-		line = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(line), ","))
-		if strings.HasPrefix(line, "CONSTRAINT ") && strings.Contains(line, "FOREIGN KEY") {
-			rest := strings.TrimPrefix(line, "CONSTRAINT ")
-			if i := strings.Index(rest, " FOREIGN KEY"); i > 0 {
-				ti.Foreign = append(ti.Foreign, ForeignKey{Name: strings.Trim(rest[:i], "`"), Def: strings.TrimSpace(rest[i:])})
-			}
-		}
-	}
 	return ti, nil
 }
 
@@ -543,89 +601,159 @@ func pgTable(ctx context.Context, db *sql.DB, schema, table string) (*TableInfo,
 	if kind == "v" || kind == "m" {
 		ti.Type = "view"
 	}
-	rows, err := db.QueryContext(ctx, `SELECT a.attname, format_type(a.atttypid, a.atttypmod), NOT a.attnotnull,
-			pg_get_expr(d.adbin, d.adrelid), col_description(a.attrelid, a.attnum),
-			a.attidentity::text, a.attgenerated::text, co.collname
-		FROM pg_attribute a
-		LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
-		LEFT JOIN pg_collation co ON co.oid = a.attcollation AND a.attcollation <> (SELECT typcollation FROM pg_type WHERE oid = a.atttypid)
-		WHERE a.attrelid = $1::regclass AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum`, reg)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var c ColumnInfo
-		var def, comment, ident, gen, collation sql.NullString
-		if err := rows.Scan(&c.Name, &c.Type, &c.Nullable, &def, &comment, &ident, &gen, &collation); err != nil {
-			return nil, err
-		}
-		c.Comment, c.Collation = comment.String, collation.String
-		if gen.String != "" {
-			c.Generated = true
-			if def.Valid { // 计算列的表达式（建表语句里要带上）
-				c.Extra = "GENERATED ALWAYS AS (" + def.String + ") STORED"
-			}
-		}
-		if ident.String != "" {
-			c.Auto = true
-			if ident.String == "a" {
-				c.Extra = "GENERATED ALWAYS AS IDENTITY"
-			}
-		}
-		if def.Valid && !c.Generated {
-			v := def.String
-			if strings.HasPrefix(v, "nextval(") { // serial
-				c.Auto = true
-			}
-			c.Default = &v
-		}
-		ti.Columns = append(ti.Columns, c)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	rows.Close()
 
-	irows, err := db.QueryContext(ctx, `SELECT i.relname, ix.indisunique, ix.indisprimary, am.amname, pg_get_indexdef(ix.indexrelid),
-			array_to_string(ARRAY(SELECT pg_get_indexdef(ix.indexrelid, k + 1, true) FROM generate_subscripts(ix.indkey, 1) k ORDER BY k), chr(31)),
-			ix.indexprs IS NOT NULL OR ix.indpred IS NOT NULL,
-			(SELECT conname FROM pg_constraint WHERE conindid = ix.indexrelid AND conrelid = ix.indrelid LIMIT 1)
-		FROM pg_index ix JOIN pg_class i ON i.oid = ix.indexrelid JOIN pg_am am ON am.oid = i.relam
-		WHERE ix.indrelid = $1::regclass ORDER BY ix.indisprimary DESC, i.relname`, reg)
-	if err != nil {
-		return nil, err
-	}
-	defer irows.Close()
-	for irows.Next() {
-		var ix IndexInfo
-		var def string
-		var cols, con sql.NullString
-		var expr bool
-		if err := irows.Scan(&ix.Name, &ix.Unique, &ix.Primary, &ix.Method, &def, &cols, &expr, &con); err != nil {
-			return nil, err
+	// 列、索引、约束（以及视图定义）并发查询，充分利用连接池降低 RTT。
+	var (
+		cols       []ColumnInfo
+		indexes    []IndexInfo
+		primaryKey []string
+		pkName     string
+		foreign    []ForeignKey
+		checks     []string
+		viewDef    string
+		errCols    error
+		errIdx     error
+		errCon     error
+		errView    error
+		wg         sync.WaitGroup
+	)
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		rows, err := db.QueryContext(ctx, `SELECT a.attname, format_type(a.atttypid, a.atttypmod), NOT a.attnotnull,
+				pg_get_expr(d.adbin, d.adrelid), col_description(a.attrelid, a.attnum),
+				a.attidentity::text, a.attgenerated::text, co.collname
+			FROM pg_attribute a
+			LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+			LEFT JOIN pg_collation co ON co.oid = a.attcollation AND a.attcollation <> (SELECT typcollation FROM pg_type WHERE oid = a.atttypid)
+			WHERE a.attrelid = $1::regclass AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum`, reg)
+		if err != nil {
+			errCols = err
+			return
 		}
-		ix.Columns = []string{}
-		for _, c := range strings.Split(cols.String, "\x1f") {
-			if c != "" {
-				ix.Columns = append(ix.Columns, strings.Trim(c, `"`))
+		defer rows.Close()
+		for rows.Next() {
+			var c ColumnInfo
+			var def, comment, ident, gen, collation sql.NullString
+			if err := rows.Scan(&c.Name, &c.Type, &c.Nullable, &def, &comment, &ident, &gen, &collation); err != nil {
+				errCols = err
+				return
+			}
+			c.Comment, c.Collation = comment.String, collation.String
+			if gen.String != "" {
+				c.Generated = true
+				if def.Valid {
+					c.Extra = "GENERATED ALWAYS AS (" + def.String + ") STORED"
+				}
+			}
+			if ident.String != "" {
+				c.Auto = true
+				if ident.String == "a" {
+					c.Extra = "GENERATED ALWAYS AS IDENTITY"
+				}
+			}
+			if def.Valid && !c.Generated {
+				v := def.String
+				if strings.HasPrefix(v, "nextval(") {
+					c.Auto = true
+				}
+				c.Default = &v
+			}
+			cols = append(cols, c)
+		}
+		errCols = rows.Err()
+	}()
+	go func() {
+		defer wg.Done()
+		irows, err := db.QueryContext(ctx, `SELECT i.relname, ix.indisunique, ix.indisprimary, am.amname, pg_get_indexdef(ix.indexrelid),
+				array_to_string(ARRAY(SELECT pg_get_indexdef(ix.indexrelid, k + 1, true) FROM generate_subscripts(ix.indkey, 1) k ORDER BY k), chr(31)),
+				ix.indexprs IS NOT NULL OR ix.indpred IS NOT NULL,
+				(SELECT conname FROM pg_constraint WHERE conindid = ix.indexrelid AND conrelid = ix.indrelid LIMIT 1)
+			FROM pg_index ix JOIN pg_class i ON i.oid = ix.indexrelid JOIN pg_am am ON am.oid = i.relam
+			WHERE ix.indrelid = $1::regclass ORDER BY ix.indisprimary DESC, i.relname`, reg)
+		if err != nil {
+			errIdx = err
+			return
+		}
+		defer irows.Close()
+		for irows.Next() {
+			var ix IndexInfo
+			var def string
+			var colsStr, con sql.NullString
+			var expr bool
+			if err := irows.Scan(&ix.Name, &ix.Unique, &ix.Primary, &ix.Method, &def, &colsStr, &expr, &con); err != nil {
+				errIdx = err
+				return
+			}
+			ix.Columns = []string{}
+			for _, c := range strings.Split(colsStr.String, "\x1f") {
+				if c != "" {
+					ix.Columns = append(ix.Columns, strings.Trim(c, `"`))
+				}
+			}
+			if expr {
+				ix.Def = def
+			}
+			if ix.Primary {
+				primaryKey = ix.Columns
+				pkName = con.String
+			} else if con.String != "" {
+				ix.Method += "（约束 " + con.String + "）"
+			}
+			indexes = append(indexes, ix)
+		}
+		errIdx = irows.Err()
+	}()
+	go func() {
+		defer wg.Done()
+		crows, err := db.QueryContext(ctx, `SELECT conname, contype::text, pg_get_constraintdef(oid, true) FROM pg_constraint
+			WHERE conrelid = $1::regclass ORDER BY contype, conname`, reg)
+		if err != nil {
+			errCon = err
+			return
+		}
+		defer crows.Close()
+		for crows.Next() {
+			var name, typ, def string
+			if err := crows.Scan(&name, &typ, &def); err != nil {
+				errCon = err
+				return
+			}
+			switch typ {
+			case "f":
+				foreign = append(foreign, ForeignKey{Name: name, Def: def})
+			case "c", "x":
+				checks = append(checks, "CONSTRAINT "+Quote(Postgres, name)+" "+def)
 			}
 		}
-		if expr {
-			ix.Def = def
-		}
-		if ix.Primary {
-			ti.PrimaryKey = ix.Columns
-			ti.PKName = con.String
-		} else if con.String != "" {
-			ix.Method += "（约束 " + con.String + "）"
-		}
-		ti.Indexes = append(ti.Indexes, ix)
+		errCon = crows.Err()
+	}()
+	if ti.Type == "view" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errView = db.QueryRowContext(ctx, `SELECT pg_get_viewdef($1::regclass, true)`, reg).Scan(&viewDef)
+		}()
 	}
-	if err := irows.Err(); err != nil {
-		return nil, err
+	wg.Wait()
+	for _, e := range []error{errCols, errIdx, errCon, errView} {
+		if e != nil {
+			return nil, e
+		}
 	}
-	irows.Close()
+	if cols != nil {
+		ti.Columns = cols
+	}
+	if indexes != nil {
+		ti.Indexes = indexes
+	}
+	if primaryKey != nil {
+		ti.PrimaryKey = primaryKey
+		ti.PKName = pkName
+	}
+	if foreign != nil {
+		ti.Foreign = foreign
+	}
 	for i := range ti.Columns {
 		for _, k := range ti.PrimaryKey {
 			if ti.Columns[i].Name == k {
@@ -633,41 +761,12 @@ func pgTable(ctx context.Context, db *sql.DB, schema, table string) (*TableInfo,
 			}
 		}
 	}
-
-	crows, err := db.QueryContext(ctx, `SELECT conname, contype::text, pg_get_constraintdef(oid, true) FROM pg_constraint
-		WHERE conrelid = $1::regclass ORDER BY contype, conname`, reg)
-	if err != nil {
-		return nil, err
-	}
-	defer crows.Close()
-	var checks []string
-	for crows.Next() {
-		var name, typ, def string
-		if err := crows.Scan(&name, &typ, &def); err != nil {
-			return nil, err
-		}
-		switch typ {
-		case "f":
-			ti.Foreign = append(ti.Foreign, ForeignKey{Name: name, Def: def})
-		case "c", "x":
-			checks = append(checks, "CONSTRAINT "+Quote(Postgres, name)+" "+def)
-		}
-	}
-	if err := crows.Err(); err != nil {
-		return nil, err
-	}
-	crows.Close()
-
 	if ti.Type == "view" {
-		var def string
-		if err := db.QueryRowContext(ctx, `SELECT pg_get_viewdef($1::regclass, true)`, reg).Scan(&def); err != nil {
-			return nil, err
-		}
 		word := "VIEW"
 		if kind == "m" {
 			word = "MATERIALIZED VIEW"
 		}
-		ti.DDL = "CREATE " + word + " " + reg + " AS\n" + def
+		ti.DDL = "CREATE " + word + " " + reg + " AS\n" + viewDef
 		return ti, nil
 	}
 	ti.checks = checks

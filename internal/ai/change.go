@@ -11,7 +11,7 @@ import (
 // 改动服务器的命令（第二步）：用户逐条确认后才执行。这里判断一条命令属于哪「类」改动（「本次对话同类不再询问」按它记），
 // 以及它危不危险（危险的不管怎么设置都要确认，并标红）。
 
-// stripPrefix 去掉 sudo、timeout N、环境变量赋值等前缀，返回真正的命令与参数，以及是否用了 sudo。
+// stripPrefix 去掉 sudo、timeout、env、nice、nohup、command 等前缀与环境变量赋值，返回真正的命令与参数，以及是否用了 sudo。
 func stripPrefix(w []string) ([]string, bool) {
 	sudo := false
 	for len(w) > 0 {
@@ -20,16 +20,82 @@ func stripPrefix(w []string) ([]string, bool) {
 			sudo = true
 			w = w[1:]
 			for len(w) > 0 && strings.HasPrefix(w[0], "-") {
-				if w[0] == "-u" && len(w) > 1 {
+				if w[0] == "--" {
+					w = w[1:]
+					break
+				}
+				if (w[0] == "-u" || w[0] == "-g" || w[0] == "-h" || w[0] == "-p" || w[0] == "-r" || w[0] == "-t" || w[0] == "-C") && len(w) > 1 {
 					w = w[1:]
 				}
 				w = w[1:]
 			}
 			continue
-		case w[0] == "timeout" && len(w) > 2:
-			w = w[2:]
+		case w[0] == "timeout":
+			w = w[1:]
+			for len(w) > 0 && strings.HasPrefix(w[0], "-") {
+				if w[0] == "--" {
+					w = w[1:]
+					break
+				}
+				if (w[0] == "-k" || w[0] == "-s") && len(w) > 1 {
+					w = w[1:]
+				}
+				w = w[1:]
+			}
+			if len(w) > 0 {
+				w = w[1:] // duration
+			}
 			continue
-		case w[0] == "env" || w[0] == "nohup" || w[0] == "nice":
+		case w[0] == "env":
+			w = w[1:]
+			for len(w) > 0 && strings.HasPrefix(w[0], "-") {
+				if w[0] == "--" {
+					w = w[1:]
+					break
+				}
+				if (w[0] == "-u" || w[0] == "-C" || w[0] == "-S") && len(w) > 1 {
+					w = w[1:]
+				}
+				w = w[1:]
+			}
+			continue
+		case w[0] == "nice":
+			w = w[1:]
+			for len(w) > 0 && strings.HasPrefix(w[0], "-") {
+				if w[0] == "--" {
+					w = w[1:]
+					break
+				}
+				if w[0] == "-n" && len(w) > 1 {
+					w = w[1:]
+				}
+				w = w[1:]
+			}
+			continue
+		case w[0] == "ionice" || w[0] == "stdbuf":
+			w = w[1:]
+			for len(w) > 0 && strings.HasPrefix(w[0], "-") {
+				if w[0] == "--" {
+					w = w[1:]
+					break
+				}
+				if (w[0] == "-c" || w[0] == "-n" || w[0] == "-p" || w[0] == "-i" || w[0] == "-o" || w[0] == "-e") && len(w) > 1 {
+					w = w[1:]
+				}
+				w = w[1:]
+			}
+			continue
+		case w[0] == "command":
+			w = w[1:]
+			for len(w) > 0 && strings.HasPrefix(w[0], "-") {
+				if w[0] == "--" {
+					w = w[1:]
+					break
+				}
+				w = w[1:]
+			}
+			continue
+		case w[0] == "nohup" || w[0] == "time":
 			w = w[1:]
 			continue
 		case strings.Contains(w[0], "=") && !strings.HasPrefix(w[0], "-") && !strings.HasPrefix(w[0], "/"):
@@ -123,10 +189,18 @@ func redirectTargets(cmd string) []string {
 	for i := 0; i < len(cmd); i++ {
 		c := cmd[i]
 		switch {
-		case quote != 0:
-			if c == quote {
+		case quote == '\'':
+			if c == '\'' {
 				quote = 0
 			}
+		case quote == '"':
+			if c == '\\' && i+1 < len(cmd) {
+				i++
+			} else if c == '"' {
+				quote = 0
+			}
+		case c == '\\' && i+1 < len(cmd):
+			i++
 		case c == '\'' || c == '"':
 			quote = c
 		case c == '>':
@@ -170,7 +244,11 @@ func WriteScope(file string) string {
 
 // SensitiveWrite 写这个文件要每次确认的原因：隐藏的配置文件（如 .bashrc）、SSH 登录、定时任务、系统服务等；没有时返回空。
 func SensitiveWrite(file string) string {
-	f := strings.TrimSpace(file)
+	raw := strings.TrimSpace(file)
+	if raw == "" {
+		return ""
+	}
+	f := path.Clean(strings.ReplaceAll(raw, "\\", "/"))
 	base := path.Base(f)
 	switch {
 	case strings.Contains(f, "/.ssh/") || strings.HasPrefix(f, ".ssh/") || base == "authorized_keys":
@@ -257,11 +335,20 @@ func AlwaysAsk(cmd string) string {
 var keyServices = []string{"sshd", "ssh", "mysql", "mysqld", "mariadb", "postgres", "redis", "mongod", "nacos", "nginx", "docker",
 	"network", "NetworkManager", "firewalld", "kafka", "zookeeper", "rabbitmq", "elasticsearch", "minio"}
 
-// 把输出交给 shell 或解释器执行（… | sh）
-var rePipeShell = regexp.MustCompile(`\|\s*(sudo\s+(-\S+\s+)*)?(sh|bash|zsh|dash|ksh|python[0-9.]*|perl|ruby|node|php)(\s|$)`)
+// 把输出交给 shell 或解释器执行（… | sh、… | /bin/bash、… | env python3）
+var rePipeShell = regexp.MustCompile(`\|\s*(sudo\s+(-\S+\s+)*)?(env\s+(-\S+\s+)*)?([^\s|;&]*/)?(sh|bash|zsh|dash|ksh|python[0-9.]*|perl|ruby|node|php)(\s|$)`)
 
-// 用代码删文件、执行命令的迹象（python -c、perl -e 等）
-var codeDanger = []string{"rmtree", "os.remove", "os.unlink", "unlink(", "rmdir", "shutil", "os.system", "subprocess", "exec(", "rm -", "drop table", "truncate"}
+// 用代码删文件、执行命令的迹象（python -c、node -e、php -r、perl -e 等）
+var codeDanger = []string{"rmtree", "os.remove", "os.unlink", "unlink(", "rmdir", "shutil", "os.system", "os.popen", "subprocess", "exec(",
+	"child_process", "execsync", "spawnsync", "rmsync", "unlinksync", "fs.rm", "shell_exec", "passthru", "proc_open", "fileutils.rm",
+	"pathlib", ".unlink(", "rm -", "drop table", "truncate"}
+
+func isShellCommandFlag(a string) bool {
+	if a == "-c" || a == "--command" {
+		return true
+	}
+	return strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsRune(a[1:], 'c')
+}
 
 // Danger 危险命令的原因（删除、格式化、关机重启、改防火墙、停关键服务、卸载、删数据、改登录或系统文件……）；不危险时返回空。
 // 也看包在 bash -c、xargs、find -exec、eval 里的命令。
@@ -288,7 +375,9 @@ func danger(cmd string, depth int) string {
 			return r
 		}
 	}
-	for _, seg := range splitCommands(strings.TrimSpace(cmd)) {
+	segs := splitCommands(strings.TrimSpace(cmd))
+	hasPipe := strings.Contains(cmd, "|")
+	for _, seg := range segs {
 		w, _ := stripPrefix(words(strings.TrimSpace(seg)))
 		for len(w) > 0 && shellLead[w[0]] {
 			w = w[1:]
@@ -300,11 +389,15 @@ func danger(cmd string, depth int) string {
 		switch {
 		case name == "sh" || name == "bash" || name == "zsh" || name == "dash" || name == "ksh":
 			for i, a := range args {
-				if a == "-c" && i+1 < len(args) {
+				if isShellCommandFlag(a) && i+1 < len(args) {
 					if r := danger(args[i+1], depth+1); r != "" {
 						return r
 					}
 				}
+			}
+		case name == "busybox":
+			if r := danger(strings.Join(args, " "), depth+1); r != "" {
+				return r
 			}
 		case name == "eval" || name == "setsid" || name == "watch":
 			if r := danger(strings.Join(args, " "), depth+1); r != "" {
@@ -351,6 +444,13 @@ func danger(cmd string, depth int) string {
 				}
 				if r := SensitiveWrite(a); r != "" {
 					return r
+				}
+			}
+		case hasPipe && (name == "mysql" || name == "mariadb" || name == "psql" || name == "redis-cli" || name == "mongo" || name == "mongosh"):
+			up := strings.ToUpper(cmd)
+			for _, k := range []string{"DROP ", "TRUNCATE", "DELETE ", "FLUSHALL", "FLUSHDB", "ALTER ", "UPDATE "} {
+				if strings.Contains(up, k) {
+					return "改动或删除数据库里的数据"
 				}
 			}
 		}

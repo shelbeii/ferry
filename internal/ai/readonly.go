@@ -22,13 +22,17 @@ func FixedDiagnostic(request string) (string, error) {
 		return "/usr/bin/uname -r", nil
 	case "uname -m":
 		return "/usr/bin/uname -m", nil
+	case "docker system df":
+		return "docker system df", nil
+	case "docker stats --no-stream":
+		return "docker stats --no-stream", nil
 	default:
-		return "", fmt.Errorf("自动诊断只支持 df -h、free -h、uptime、uname -r、uname -m；请优先使用 Ferry 的状态、日志和端口工具")
+		return "", fmt.Errorf("自动诊断只支持 df -h、free -h、uptime、uname -r、uname -m、docker system df、docker stats --no-stream；请优先使用 Ferry 的状态、日志和端口工具")
 	}
 }
 
 // FixedDiagnosticHelp is shared by the model and MCP tool descriptions.
-const FixedDiagnosticHelp = "自动诊断支持 df -h、free -h、uptime、uname -r、uname -m。"
+const FixedDiagnosticHelp = "自动诊断支持 df -h、free -h、uptime、uname -r、uname -m、docker system df、docker stats --no-stream。"
 
 // ReadOnly preserves the legacy command classifier for regression tests.
 // Automated execution uses FixedDiagnostic, which never executes a caller-supplied command.
@@ -65,14 +69,57 @@ func ReadOnly(cmd string) error {
 	return nil
 }
 
+// SensitiveRemotePath reports why a remote file path must not be read or downloaded
+// by AI/MCP tools. It cleans the path before matching; callers should also pass
+// the symlink-resolved canonical path when available.
+func SensitiveRemotePath(p string) string {
+	clean := path.Clean(strings.TrimSpace(strings.ReplaceAll(p, "\\", "/")))
+	if clean == "" || clean == "." {
+		return ""
+	}
+	if proto.IsAppSecretsPath(clean) {
+		return "此文件是 Ferry 管理的应用密钥文件，不能通过 AI 读取"
+	}
+	low := strings.ToLower(clean)
+	base := path.Base(low)
+	if base == "ferry-backup.env" || strings.HasPrefix(base, "ferry-backup.env.") {
+		return "此文件是 Ferry 管理的数据库备份密钥文件，不能通过 AI 读取"
+	}
+	if low == "/etc/shadow" || low == "/etc/gshadow" || low == "/etc/sudoers" || strings.HasPrefix(low, "/etc/sudoers.d/") {
+		return "不能读取系统密码或 sudoers 敏感文件"
+	}
+	if strings.HasPrefix(low, "/proc/") && (base == "environ" || strings.HasSuffix(low, "/environ")) {
+		return "不能读取进程环境变量文件（可能包含密钥）"
+	}
+	if !strings.HasSuffix(base, ".pub") {
+		if strings.Contains(low, "/.ssh/") || strings.HasPrefix(low, ".ssh/") ||
+			base == "authorized_keys" || base == "known_hosts" ||
+			strings.HasPrefix(base, "id_rsa") || strings.HasPrefix(base, "id_ed25519") ||
+			strings.HasPrefix(base, "id_ecdsa") || strings.HasPrefix(base, "id_dsa") ||
+			(strings.HasPrefix(low, "/etc/ssh/ssh_host_") && strings.HasSuffix(base, "_key")) {
+			return "不能读取 SSH 私钥或登录认证敏感文件"
+		}
+		switch path.Ext(base) {
+		case ".pem", ".key", ".p12", ".pfx", ".keystore", ".jks", ".ppk", ".kdbx":
+			return "不能读取私钥或证书密钥库文件"
+		}
+	}
+	switch base {
+	case ".bash_history", ".zsh_history", ".mysql_history", ".psql_history", ".rediscli_history",
+		".netrc", ".git-credentials", ".pgpass", ".my.cnf":
+		return "不能读取历史命令或明文凭据文件"
+	}
+	return ""
+}
+
 var sensitive = []string{"/etc/shadow", "/etc/gshadow", "/etc/sudoers", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
-	"/.ssh/", ".pem", ".key", ".p12", ".pfx", ".keystore", ".jks", "authorized_keys", "known_hosts", ".bash_history", ".mysql_history", proto.AppSecretsFile, "/environ"}
+	"/.ssh/", ".pem", ".key", ".p12", ".pfx", ".keystore", ".jks", "authorized_keys", "known_hosts", ".bash_history", ".mysql_history", proto.AppSecretsFile, proto.ComposeRuntimeEnvFile, "/environ"}
 
 // 敏感文件的样例路径：用来判断通配符、{a,b} 写法会不会展开成它们
 var sensitivePaths = []string{"/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/etc/ssh/ssh_host_rsa_key", "/etc/ssh/ssh_host_ecdsa_key",
 	"/etc/ssh/ssh_host_ed25519_key", "/root/.ssh/id_rsa", "/root/.ssh/id_ed25519", "/root/.ssh/id_ecdsa", "/root/.ssh/authorized_keys",
 	"/home/u/.ssh/id_rsa", "/home/u/.ssh/id_ed25519", "/root/.bash_history", "/home/u/.bash_history", "/root/.mysql_history",
-	"/opt/project/apps/api/running/" + proto.AppSecretsFile, "/proc/1/environ"}
+	"/opt/project/apps/api/running/" + proto.AppSecretsFile, "/opt/project/apps/api/running/" + proto.ComposeRuntimeEnvFile, "/proc/1/environ"}
 
 // patternHitsSensitive 命令里带通配符（* ? [ ]）或 {a,b} 的参数，展开后可能是敏感文件。
 func patternHitsSensitive(cmd string) bool {
@@ -102,6 +149,9 @@ func patternHitsSensitive(cmd string) bool {
 				switch {
 				case strings.Contains(dir, "/apps/") && (strings.Contains(dir, "/running") || strings.Contains(dir, "/versions/") || strings.Contains(dir, "/slots/")):
 					if ok, _ := path.Match(path.Base(p), proto.AppSecretsFile); ok {
+						return true
+					}
+					if ok, _ := path.Match(path.Base(p), proto.ComposeRuntimeEnvFile); ok {
 						return true
 					}
 				case strings.HasPrefix(dir, "/proc/"):

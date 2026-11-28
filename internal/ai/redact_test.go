@@ -60,3 +60,37 @@ func TestRedactKeepsSecretTokens(t *testing.T) {
 		t.Fatalf("Redact = %q", got)
 	}
 }
+
+func TestRedactHardening(t *testing.T) {
+	in := strings.Join([]string{
+		`mysql -uroot -p'S3cr3t!' -e 'show databases'`,
+		`mysql -uroot -p"My Pass 123"`,
+		`redis-cli --pass myredispass ping`,
+		`mysql://root:{{secret:db_pw}}@127.0.0.1:3306/shop`,
+		`mysql -uroot -p'{{secret:db_pw}}'`,
+		"token=" + "ghp_" + "1234567890abcdefghijklmnopqrstuvwxyzABCD",
+		"key=" + "AIza" + "SyDummyGoogleApiKey12345678901234567890",
+		"aws=" + "ASIA" + "IOSFODNN7EXAMPLE",
+		"slack=" + "xoxb" + "-1234567890-123456789012-abcdefghijklmnop",
+		"-----BEGIN PGP PRIVATE KEY BLOCK-----\nsecretpgpdata\n-----END PGP PRIVATE KEY BLOCK-----",
+	}, "\n")
+	out := Redact(in)
+	for _, leaked := range []string{
+		"S3cr3t!", "My Pass 123", "myredispass",
+		"1234567890abcdefghijklmnopqrstuvwxyzABCD",
+		"SyDummyGoogleApiKey12345678901234567890",
+		"IOSFODNN7EXAMPLE",
+		"1234567890-123456789012-abcdefghijklmnop",
+		"secretpgpdata",
+	} {
+		if strings.Contains(out, leaked) {
+			t.Errorf("未脱敏 %q：\n%s", leaked, out)
+		}
+	}
+	if !strings.Contains(out, "mysql://root:{{secret:db_pw}}@127.0.0.1:3306/shop") {
+		t.Errorf("URL 中的 secret 代号被误伤：\n%s", out)
+	}
+	if !strings.Contains(out, `mysql -uroot -p'{{secret:db_pw}}'`) {
+		t.Errorf("命令行引号中的 secret 代号被误伤：\n%s", out)
+	}
+}

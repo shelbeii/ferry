@@ -99,6 +99,14 @@ func TestAIWriteDanger(t *testing.T) {
 		{"UPDATE t SET a = (SELECT b FROM u WHERE u.id = 1)", "UPDATE 没写 WHERE"},
 		{"DELETE FROM t WHERE id IN (SELECT id FROM u WHERE x = 1)", ""},
 		{"UPDATE t SET nowhere = 1, a = 'WHERE'", "UPDATE 没写 WHERE"},
+		{"WITH c AS (DELETE FROM t RETURNING *) SELECT * FROM c", "DELETE 没写 WHERE"},
+		{"WITH c AS (SELECT 1) UPDATE t SET a = 1", "UPDATE 没写 WHERE"},
+		{"WITH c AS (DELETE FROM t WHERE id = 1 RETURNING *) SELECT * FROM c", ""},
+		{"DELETE FROM t WHERE 1 = 1", "恒为真"},
+		{"UPDATE t SET a = 1 WHERE true", "恒为真"},
+		{"DELETE FROM t WHERE 1=1 OR id = 2", "恒为真"},
+		{"DELETE FROM t WHERE id = 2 OR 1=1", "恒为真"},
+		{"DELETE FROM t WHERE 1=1 AND id = 2", ""},
 	}
 	for _, c := range cases {
 		got := AIWriteDanger(MySQL, Split(MySQL, c.sql))

@@ -19,6 +19,8 @@ func TestCheckAIQuery(t *testing.T) {
 		{Postgres, "app", "EXPLAIN ANALYZE SELECT count(*) FROM users"},
 		{Postgres, "app", "SELECT format('%s', name) FROM users"},
 		{Postgres, "app", "TABLE users"},
+		{MySQL, "shop", "SELECT * FROM logs WHERE msg LIKE '%insert into%'"},
+		{Postgres, "app", "SELECT 'into' AS word FROM users"},
 	}
 	for _, c := range ok {
 		if err := CheckAIQuery(c.kind, c.db, c.sql); err != nil {

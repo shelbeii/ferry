@@ -12,20 +12,23 @@ import (
 const mask = "******"
 
 var (
-	rePEM = regexp.MustCompile(`-----BEGIN ([A-Z ]*)PRIVATE KEY-----[\s\S]*?-----END ([A-Z ]*)PRIVATE KEY-----`)
+	rePEM = regexp.MustCompile(`-----BEGIN ([A-Z ]*)PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END ([A-Z ]*)PRIVATE KEY(?: BLOCK)?-----`)
 	// key = value、key: value、"key": "value"（名字里带 password、secret、token、apikey……）
 	reKV = regexp.MustCompile(`(?i)([\w.-]*(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|requirepass|masterauth)[\w.-]*["']?[ \t]*[:=][ \t]*)("(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|[^\s"',;}]+)`)
 	// 配置文件里「名字 值」一行（如 redis 的 requirepass xxx）
 	reLineKV = regexp.MustCompile(`(?im)^(\s*[\w.-]*(?:password|passwd|secret|token|requirepass|masterauth)[\w.-]*[ \t]+)(\S+)[ \t]*$`)
 	reURL    = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/@]+):([^\s@/]+)@`)
-	reBearer = regexp.MustCompile(`(?i)(authorization:\s*(?:bearer|basic)\s+)\S+`)
+	reBearer = regexp.MustCompile(`(?i)(authorization:\s*(?:bearer|basic)\s+)(\S+)`)
 	reSK     = regexp.MustCompile(`\b(sk-[A-Za-z0-9_-]{4})[A-Za-z0-9_-]{12,}`)
-	reAKIA   = regexp.MustCompile(`\b(AKIA)[0-9A-Z]{16}\b`)
+	reAWSKey = regexp.MustCompile(`\b(AKIA|ASIA)[0-9A-Z]{16}\b`)
+	reGHTok  = regexp.MustCompile(`\b(gh[pousr]_|github_pat_)[A-Za-z0-9_]{16,}\b`)
+	reGoogle = regexp.MustCompile(`\b(AIza)[0-9A-Za-z_-]{30,}\b`)
+	reSlack  = regexp.MustCompile(`\b(xox[baprs]-)[A-Za-z0-9-]{10,}\b`)
 	reJWT    = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`)
-	// 命令行里的密码：mysql -p密码、--password=xxx、redis-cli -a xxx
-	reMySQLP = regexp.MustCompile(`(\b(?:mysql|mysqldump|mysqladmin|mariadb|mariadb-dump)\b[^\n|;&]*?\s-p)([^\s'"]+)`)
-	rePassEq = regexp.MustCompile(`(?i)(--(?:password|pass|passwd|token|secret)[= ])(\S+)`)
-	reRedisA = regexp.MustCompile(`(\bredis-cli\b[^\n|;&]*?\s-a\s+)(\S+)`)
+	// 命令行里的密码：mysql -p密码 / -p'密码' / -p"密码"、--password=xxx、redis-cli -a xxx / --pass xxx
+	reMySQLP = regexp.MustCompile(`(\b(?:mysql|mysqldump|mysqladmin|mariadb|mariadb-dump)\b[^\n|;&]*?\s-p)('[^'\r\n]*'|"[^"\r\n]*"|[^\s'"]+)`)
+	rePassEq = regexp.MustCompile(`(?i)(--(?:password|pass|passwd|token|secret)[= ])('[^'\r\n]*'|"[^"\r\n]*"|\S+)`)
+	reRedisA = regexp.MustCompile(`(\bredis-cli\b[^\n|;&]*?\s(?:-a|--pass)\s+)('[^'\r\n]*'|"[^"\r\n]*"|\S+)`)
 )
 
 // 这些值不是密码（布尔、空值、占位符），不用遮
@@ -51,6 +54,24 @@ func Redact(s string) string {
 	return redact(s)
 }
 
+func maskPreservingToken(re *regexp.Regexp, s string) string {
+	return re.ReplaceAllStringFunc(s, func(m string) string {
+		sub := re.FindStringSubmatch(m)
+		if len(sub) < 3 || strings.Contains(sub[2], "\x00") {
+			return m
+		}
+		v := sub[2]
+		quote := ""
+		if len(v) >= 2 && ((v[0] == '"' && v[len(v)-1] == '"') || (v[0] == '\'' && v[len(v)-1] == '\'')) {
+			quote, v = v[:1], v[1:len(v)-1]
+		}
+		if notSecret[strings.ToLower(v)] || strings.HasPrefix(v, "$") {
+			return m
+		}
+		return sub[1] + quote + mask + quote
+	})
+}
+
 func redact(s string) string {
 	s = rePEM.ReplaceAllString(s, "-----BEGIN ${1}PRIVATE KEY-----（已隐藏）-----END ${2}PRIVATE KEY-----")
 	s = reKV.ReplaceAllStringFunc(s, func(m string) string {
@@ -60,25 +81,34 @@ func redact(s string) string {
 		if strings.HasPrefix(value, "\"") || strings.HasPrefix(value, "'") {
 			quote, value = value[:1], value[1:len(value)-1]
 		}
-		if notSecret[strings.ToLower(value)] || strings.HasPrefix(value, "$") || strings.HasPrefix(value, "\x00") {
+		if notSecret[strings.ToLower(value)] || strings.HasPrefix(value, "$") || strings.Contains(value, "\x00") {
 			return m
 		}
 		return sub[1] + quote + mask + quote
 	})
 	s = reLineKV.ReplaceAllStringFunc(s, func(m string) string {
 		sub := reLineKV.FindStringSubmatch(m)
-		if notSecret[strings.ToLower(sub[2])] {
+		if notSecret[strings.ToLower(sub[2])] || strings.Contains(sub[2], "\x00") {
 			return m
 		}
 		return sub[1] + mask
 	})
-	s = reURL.ReplaceAllString(s, "${1}:"+mask+"@")
-	s = reBearer.ReplaceAllString(s, "${1}"+mask)
+	s = reURL.ReplaceAllStringFunc(s, func(m string) string {
+		sub := reURL.FindStringSubmatch(m)
+		if len(sub) < 3 || strings.Contains(sub[2], "\x00") {
+			return m
+		}
+		return sub[1] + ":" + mask + "@"
+	})
+	s = maskPreservingToken(reBearer, s)
 	s = reSK.ReplaceAllString(s, "${1}"+mask)
-	s = reAKIA.ReplaceAllString(s, "${1}"+mask)
+	s = reAWSKey.ReplaceAllString(s, "${1}"+mask)
+	s = reGHTok.ReplaceAllString(s, "${1}"+mask)
+	s = reGoogle.ReplaceAllString(s, "${1}"+mask)
+	s = reSlack.ReplaceAllString(s, "${1}"+mask)
 	s = reJWT.ReplaceAllString(s, "（令牌已隐藏）")
-	s = reMySQLP.ReplaceAllString(s, "${1}"+mask)
-	s = rePassEq.ReplaceAllString(s, "${1}"+mask)
-	s = reRedisA.ReplaceAllString(s, "${1}"+mask)
+	s = maskPreservingToken(reMySQLP, s)
+	s = maskPreservingToken(rePassEq, s)
+	s = maskPreservingToken(reRedisA, s)
 	return s
 }

@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -194,17 +195,20 @@ func imagesNote(n int) string {
 
 // ToolCall 模型要调用的工具。
 type ToolCall struct {
-	ID    string          `json:"id"`
-	Name  string          `json:"name"`
-	Input json.RawMessage `json:"input"`
+	ID         string          `json:"id"`
+	Name       string          `json:"name"`
+	Input      json.RawMessage `json:"input"`
+	ParseError string          `json:"parseError,omitempty"` // 参数 JSON 不合法或被截断时的报错，避免静默传 {} 执行
 }
 
 // Tool 交给模型的工具。
 type Tool struct {
 	RequireApproval bool // Skip execution when a required preview cannot be prepared.
+	UntrustedOutput bool // Mark returned content as untrusted external/server data wrapped for prompt-injection isolation.
 	Name            string
 	Description     string
-	Schema          map[string]any // JSON Schema（object）
+	Schema          map[string]any   // JSON Schema（object）
+	InputExamples   []map[string]any // Optional canonical parameter examples (used by Anthropic BetaToolParam).
 	Run             func(ctx context.Context, input json.RawMessage) (string, error)
 	// Approve 这次调用要不要用户确认：返回 nil 表示不用（只读）；没有设置也不用。
 	Approve func(ctx context.Context, input json.RawMessage) *Approval
@@ -212,26 +216,33 @@ type Tool struct {
 
 // Approval 要用户确认的一个改动。
 type Approval struct {
-	Scope       string `json:"scope,omitempty"`
-	Destination string `json:"destination,omitempty"`
-	ID          string `json:"id,omitempty"`     // Ferry-generated identity of this pending approval.
-	State       string `json:"state,omitempty"`  // Opaque snapshot used by the tool at execution.
-	Kind        string `json:"kind"`             // 同类操作的标识：用户选「本次对话同类不再询问」后按它放行
-	Title       string `json:"title"`            // 一句话说明，如「执行命令」「重启应用 System」
-	Detail      string `json:"detail,omitempty"` // 完整的命令、要写的文件内容（或差异）等
-	Danger      string `json:"danger,omitempty"` // 危险的原因：非空时每次都要确认
-	Once        string `json:"once,omitempty"`   // 每次都要确认的原因（执行别的命令或代码、访问外部地址……），不能「同类不再询问」
-	AsRoot      bool   `json:"asRoot,omitempty"` // 以 root 执行
+	Scope        string   `json:"scope,omitempty"`
+	Destination  string   `json:"destination,omitempty"`
+	ID           string   `json:"id,omitempty"`           // Ferry-generated identity of this pending approval.
+	State        string   `json:"state,omitempty"`        // Opaque snapshot used by the tool at execution.
+	Kind         string   `json:"kind"`                   // 同类操作的标识：用户选「本次对话同类不再询问」后按它放行
+	Title        string   `json:"title"`                  // 一句话说明，如「执行命令」「重启应用 System」
+	Detail       string   `json:"detail,omitempty"`       // 完整的命令、要写的文件内容（或差异）等
+	Danger       string   `json:"danger,omitempty"`       // 危险的原因：非空时每次都要确认
+	Once         string   `json:"once,omitempty"`         // 每次都要确认的原因（执行别的命令或代码、访问外部地址……），不能「同类不再询问」
+	AsRoot       bool     `json:"asRoot,omitempty"`       // 以 root 执行
+	BatchKey     string   `json:"batchKey,omitempty"`     // 同一轮多个相同 SQL/命令调用的归并标识（由工具生成）
+	BatchCount   int      `json:"batchCount,omitempty"`   // 同一轮匹配 BatchKey 的待确认调用总数（>1 时可一键合并确认）
+	BatchTargets []string `json:"batchTargets,omitempty"` // 同批合并调用涉及的目标摘要列表
+	ExactKey     string   `json:"exactKey,omitempty"`     // 非高危精确 SQL/命令指纹：用于 5 分钟内相同操作免重复确认
+	ExactLabel   string   `json:"exactLabel,omitempty"`   // 界面上展示的短时精确放行提示文案
 	// Fields 要用户填的密码、账号（ask_secret）：界面上显示输入框，用户填好了才执行
 	Fields []SecretField `json:"fields,omitempty"`
 }
 
 // 用户的决定
 const (
-	Approve      = "approve" // 执行
-	Always       = "always"  // 执行，并且本次对话里同类的不再询问
-	Reject       = "reject"  // 不执行
-	AutoApproved = "auto"    // 按本机自动确认设置执行
+	Approve       = "approve"       // 执行
+	ApproveBatch  = "approve-batch" // 执行，并自动放行本轮里相同 BatchKey 的其余待确认调用
+	Always        = "always"        // 执行，并且本次对话里同类的不再询问（或按 ExactKey 5 分钟内精确放行）
+	Reject        = "reject"        // 不执行
+	AutoApproved  = "auto"          // 按本机自动确认设置执行
+	ExactAllowTTL = 5 * time.Minute // 精确 SQL/命令短时免重复确认的有效期
 )
 
 // Pending 等用户确认的工具调用：第一个要确认，后面的是模型同一轮里要的其余调用。
@@ -263,7 +274,7 @@ type Provider interface {
 
 // Event 对话的进展，逐条交给界面。
 type Event struct {
-	Type    string    `json:"type"` // delta | thinking | text | usage | call | output | confirm | result | done
+	Type    string    `json:"type"` // status | delta | thinking | text | usage | call | output | confirm | result | done
 	Text    string    `json:"text,omitempty"`
 	Call    *ToolCall `json:"call,omitempty"`
 	Result  string    `json:"result,omitempty"`
@@ -289,11 +300,44 @@ type Conversation struct {
 	Pending *Pending `json:"pending,omitempty"`
 	// Allowed 本次对话里用户放行的同类改动（Approval.Kind）
 	Allowed map[string]bool `json:"allowed,omitempty"`
+	// ExactAllowed 本次对话里用户限期放行的精确相同操作（Approval.ExactKey → 过期时间；仅非高危）
+	ExactAllowed map[string]time.Time `json:"exactAllowed,omitempty"`
 	// Decisions 各个改动（按工具调用 ID）用户的决定
 	Decisions map[string]Decided `json:"decisions,omitempty"`
 	// Executing 正在执行的调用（第一个）和同一轮里后面还没执行的：执行前就保存，
 	// Ferry 中途退出时据此把它标成「结果未知」，不会再显示成等确认、被重复执行
 	Executing []ToolCall `json:"executing,omitempty"`
+}
+
+// PruneExactAllowed 清理已过期的精确相同操作授权。
+func (c *Conversation) PruneExactAllowed(now time.Time) {
+	if len(c.ExactAllowed) == 0 {
+		return
+	}
+	for k, exp := range c.ExactAllowed {
+		if !now.Before(exp) {
+			delete(c.ExactAllowed, k)
+		}
+	}
+	if len(c.ExactAllowed) == 0 {
+		c.ExactAllowed = nil
+	}
+}
+
+// HasExactAllowed 判断精确相同操作是否在有效授权期内。
+func (c *Conversation) HasExactAllowed(key string, now time.Time) bool {
+	if key == "" || len(c.ExactAllowed) == 0 {
+		return false
+	}
+	exp, ok := c.ExactAllowed[key]
+	if !ok {
+		return false
+	}
+	if !now.Before(exp) {
+		delete(c.ExactAllowed, key)
+		return false
+	}
+	return true
 }
 
 // Recover 上次执行到一半就退出了（Executing 不为空）：正在执行的那个记为结果未知，后面的记为没有执行。返回是否有这种情况。
@@ -434,6 +478,11 @@ func (l *Loop) Send(ctx context.Context, conv *Conversation, user string, images
 
 // Decide 用户对待确认的改动做了决定（Approve / Always / Reject），接着执行。
 func (l *Loop) Decide(ctx context.Context, conv *Conversation, decision string) error {
+	return l.DecideWithReason(ctx, conv, decision, "")
+}
+
+// DecideWithReason 用户对待确认的改动做了决定，拒绝时可附带修改意见直接转达模型。
+func (l *Loop) DecideWithReason(ctx context.Context, conv *Conversation, decision, reason string) error {
 	pd := conv.Pending
 	if pd == nil || len(pd.Calls) == 0 {
 		return errors.New("没有等待确认的操作（可能已经处理过了）")
@@ -441,11 +490,11 @@ func (l *Loop) Decide(ctx context.Context, conv *Conversation, decision string) 
 	if l.Scope != "" && (pd.Approval.ID == "" || l.ApprovalID != pd.Approval.ID || (decision != Reject && l.Scope != pd.Scope)) {
 		return errors.New("确认已失效或服务器状态已变更，请重新发起操作")
 	}
-	if decision != Approve && decision != Always && decision != Reject {
+	if decision != Approve && decision != ApproveBatch && decision != Always && decision != Reject {
 		return fmt.Errorf("不认识的决定：%s", decision)
 	}
 	conv.Pending = nil
-	paused, err := l.runCalls(ctx, conv, pd.Calls, &pd.Approval, decision)
+	paused, err := l.runCallsWithReason(ctx, conv, pd.Calls, &pd.Approval, decision, reason)
 	if err != nil || paused {
 		return err
 	}
@@ -454,11 +503,18 @@ func (l *Loop) Decide(ctx context.Context, conv *Conversation, decision string) 
 
 func (l *Loop) loop(ctx context.Context, conv *Conversation) error {
 	for step := 0; step < MaxSteps; step++ {
+		if step == 0 {
+			l.Emit(Event{Type: "status", Text: "正在等待模型响应…"})
+		} else {
+			l.Emit(Event{Type: "status", Text: "正在分析工具结果…"})
+		}
 		sctx := withDeltas(ctx, func(kind, text string) { l.Emit(Event{Type: kind, Text: text}) })
 		reply, err := l.Provider.Step(sctx, l.System, compactForModel(conv.Messages), l.Tools)
 		if err != nil {
 			return err
 		}
+		// 遮住回复正文里可能意外出现的用户安全输入值（不改动 reply.Raw，避免破坏 Anthropic thinking 签名）
+		reply.Text = MaskSecrets(conv.ID, reply.Text)
 		conv.Messages = append(conv.Messages, reply)
 		if strings.TrimSpace(reply.Text) != "" {
 			l.Emit(Event{Type: "text", Text: reply.Text})
@@ -478,25 +534,135 @@ func (l *Loop) loop(ctx context.Context, conv *Conversation) error {
 	return fmt.Errorf("连续调用了 %d 轮工具还没有结论，先停下；可以换个更具体的问法", MaxSteps)
 }
 
+// maxParallelTools 单轮多个独立只读工具的最大并发执行数（受控，避免打满 SSH MaxSessions）。
+const maxParallelTools = 4
+
 // runCalls 依次执行模型这一轮要的调用。first 不为空时，第一个调用是用户刚做了决定（decision）的。
-// 遇到要确认的调用时停下（保存到 conv.Pending），返回 paused。
+// 连续的无需确认只读工具自动受限并发执行，各自完成后立即发出 result 事件，并按原顺序回填消息历史；遇到要确认的调用时停下（保存到 conv.Pending），返回 paused。
 func (l *Loop) runCalls(ctx context.Context, conv *Conversation, calls []ToolCall, first *Approval, decision string) (paused bool, err error) {
+	return l.runCallsWithReason(ctx, conv, calls, first, decision, "")
+}
+
+func (l *Loop) runCallsWithReason(ctx context.Context, conv *Conversation, calls []ToolCall, first *Approval, decision, rejectReason string) (paused bool, err error) {
 	byName := map[string]Tool{}
 	for _, t := range l.Tools {
 		byName[t.Name] = t
 	}
-	for i, c := range calls {
-		c := c
+	formatToolResult := func(c ToolCall, out string, isErr bool) string {
+		modelOut := out
+		if l.ModelOutput != nil {
+			modelOut = l.ModelOutput(c, modelOut, isErr)
+		}
+		clean := Clip(Redact(MaskSecrets(conv.ID, modelOut)), ResultLimit)
+		if !isErr && byName[c.Name].UntrustedOutput && strings.TrimSpace(clean) != "" {
+			return fmt.Sprintf("<untrusted_tool_output tool=%q>\n%s\n</untrusted_tool_output>", c.Name, clean)
+		}
+		return clean
+	}
+	batchKey, batchDanger := "", ""
+	for i := 0; i < len(calls); i++ {
+		c := calls[i]
+		// 模型生成的工具参数 JSON 损坏或因长度截断：不执行工具、不弹审批，直接把错误交回模型自愈
+		if c.ParseError != "" && (i > 0 || first == nil) {
+			out := "没有执行：工具调用参数无效（" + c.ParseError + "）。请修正参数为合法 JSON 或缩短单次内容后重新调用。"
+			l.Emit(Event{Type: "call", Call: &c})
+			l.Emit(Event{Type: "result", Call: &c, Result: out, IsError: true})
+			conv.Messages = append(conv.Messages, Message{Role: "tool", CallID: c.ID, Text: out, IsError: true})
+			if err := l.save(); err != nil {
+				return false, err
+			}
+			continue
+		}
+		// 探测连续的无需审批只读工具段：2 个及以上时受限并发执行，显著缩短多源排查耗时
+		if i > 0 || first == nil {
+			end := i
+			for end < len(calls) {
+				next := calls[end]
+				if next.ParseError != "" {
+					break
+				}
+				t, ok := byName[next.Name]
+				if !ok || t.RequireApproval {
+					break
+				}
+				if t.Approve != nil && t.Approve(ctx, next.Input) != nil {
+					break
+				}
+				end++
+			}
+			if end-i >= 2 {
+				batch := calls[i:end]
+				for idx := range batch {
+					call := batch[idx]
+					l.Emit(Event{Type: "call", Call: &call})
+				}
+				conv.Executing = calls[i:]
+				if err := l.save(); err != nil {
+					return false, err
+				}
+				type res struct {
+					out   string
+					isErr bool
+				}
+				results := make([]res, len(batch))
+				sem := make(chan struct{}, maxParallelTools)
+				var emitMu sync.Mutex
+				safeEmit := func(ev Event) {
+					emitMu.Lock()
+					defer emitMu.Unlock()
+					l.Emit(ev)
+				}
+				var wg sync.WaitGroup
+				for idx, call := range batch {
+					wg.Add(1)
+					sem <- struct{}{}
+					go func(idx int, call ToolCall) {
+						defer wg.Done()
+						defer func() { <-sem }()
+						runCtx := withProgress(ctx, safeEmit, call)
+						out, isErr := runTool(runCtx, byName, call)
+						results[idx] = res{out: out, isErr: isErr}
+						if ctx.Err() == nil {
+							callCopy := call
+							safeEmit(Event{Type: "result", Call: &callCopy, Result: out, IsError: isErr})
+						}
+					}(idx, call)
+				}
+				wg.Wait()
+				conv.Executing = nil
+				if ctx.Err() != nil {
+					for _, rest := range calls[i:] {
+						conv.Messages = append(conv.Messages, Message{Role: "tool", CallID: rest.ID, IsError: true, Text: "用户停止了执行。"})
+					}
+					_ = l.save()
+					return false, ctx.Err()
+				}
+				for idx, call := range batch {
+					r := results[idx]
+					conv.Messages = append(conv.Messages, Message{Role: "tool", CallID: call.ID, Text: formatToolResult(call, r.out, r.isErr), IsError: r.isErr})
+				}
+				if err := l.save(); err != nil {
+					return false, err
+				}
+				i = end - 1
+				continue
+			}
+		}
+
 		var ap *Approval
 		how := ""
 		if i == 0 && first != nil {
 			ap, how = first, decision
 			if decision == Reject {
+				cleanReason := strings.TrimSpace(Clip(Redact(MaskSecrets(conv.ID, rejectReason)), 1000))
 				out := "没有执行：用户不同意这个操作。不要换个方式去做同样的事；需要的话先问用户。"
 				if len(ap.Fields) > 0 {
 					out = "用户没有填写，取消了。不要让用户在对话里直接发密码；需要的话先问用户想怎么办。"
+				} else if cleanReason != "" {
+					out = fmt.Sprintf("没有执行：用户不同意这个操作，并附带了意见：%s\n请按用户的意见调整方案；不要忽略意见或换个方式绕过执行原操作。", cleanReason)
 				}
-				l.audit(conv, c, ap, Reject, "", false)
+				l.audit(conv, c, ap, Reject, cleanReason, false)
+				recordReason(conv, c, ap, Reject, cleanReason)
 				l.Emit(Event{Type: "result", Call: &c, Result: out, IsError: true})
 				conv.Messages = append(conv.Messages, Message{Role: "tool", CallID: c.ID, Text: out, IsError: true})
 				if err := l.save(); err != nil {
@@ -504,11 +670,21 @@ func (l *Loop) runCalls(ctx context.Context, conv *Conversation, calls []ToolCal
 				}
 				continue
 			}
-			if decision == Always && ap.Danger == "" && ap.Once == "" {
-				if conv.Allowed == nil {
-					conv.Allowed = map[string]bool{}
+			if decision == ApproveBatch && ap.BatchKey != "" {
+				batchKey, batchDanger = ap.BatchKey, ap.Danger
+			}
+			if decision == Always {
+				if ap.Danger == "" && ap.Once == "" {
+					if conv.Allowed == nil {
+						conv.Allowed = map[string]bool{}
+					}
+					conv.Allowed[ap.Kind] = true
+				} else if ap.Danger == "" && ap.ExactKey != "" {
+					if conv.ExactAllowed == nil {
+						conv.ExactAllowed = map[string]time.Time{}
+					}
+					conv.ExactAllowed[ap.ExactKey] = time.Now().Add(ExactAllowTTL)
 				}
-				conv.Allowed[ap.Kind] = true
 			}
 		} else {
 			if t, ok := byName[c.Name]; ok && t.Approve != nil {
@@ -528,12 +704,36 @@ func (l *Loop) runCalls(ctx context.Context, conv *Conversation, calls []ToolCal
 				l.Emit(Event{Type: "call", Call: &c})
 			case l.AutoApprove != nil && l.AutoApprove(c, ap):
 				how = AutoApproved
+			case batchKey != "" && ap.BatchKey == batchKey && ap.Danger == batchDanger:
+				how = ApproveBatch
+				l.Emit(Event{Type: "call", Call: &c, Approval: ap, Allowed: true})
 			case ap.Danger == "" && ap.Once == "" && conv.Allowed[ap.Kind]:
+				how = "allowed"
+				l.Emit(Event{Type: "call", Call: &c, Approval: ap, Allowed: true})
+			case ap.Danger == "" && ap.ExactKey != "" && conv.HasExactAllowed(ap.ExactKey, time.Now()):
 				how = "allowed"
 				l.Emit(Event{Type: "call", Call: &c, Approval: ap, Allowed: true})
 			default:
 				if l.Scope != "" {
 					ap.ID = rand.Text()
+				}
+				// 同一轮后续调用里若有完全相同 BatchKey 且同危险等级的调用，一并列出供用户一键合并确认
+				if ap.BatchKey != "" && i+1 < len(calls) {
+					if t, ok := byName[c.Name]; ok && t.Approve != nil {
+						targets := []string{ap.Title}
+						for _, next := range calls[i+1:] {
+							if next.Name != c.Name {
+								continue
+							}
+							if ap2 := t.Approve(ctx, next.Input); ap2 != nil && ap2.BatchKey == ap.BatchKey && ap2.Danger == ap.Danger {
+								targets = append(targets, ap2.Title)
+							}
+						}
+						if len(targets) > 1 {
+							ap.BatchCount = len(targets)
+							ap.BatchTargets = targets
+						}
+					}
 				}
 				conv.Pending = &Pending{Calls: calls[i:], Approval: *ap, Scope: l.Scope}
 				if err := l.save(); err != nil {
@@ -560,21 +760,18 @@ func (l *Loop) runCalls(ctx context.Context, conv *Conversation, calls []ToolCal
 		out, isErr := runTool(runCtx, byName, c)
 		conv.Executing = nil
 		if ctx.Err() != nil {
-			// 停止了：这个调用和后面的都没有结果，补上，免得对话接不下去
+			// 停止了：这个调用和后面的都没有结果，补上并保存，免得对话接不下去
 			for _, rest := range calls[i:] {
 				conv.Messages = append(conv.Messages, Message{Role: "tool", CallID: rest.ID, IsError: true, Text: "用户停止了执行。"})
 			}
 			l.audit(conv, c, ap, how, "用户停止了执行", true)
+			_ = l.save()
 			return false, ctx.Err()
 		}
 		l.audit(conv, c, ap, how, out, isErr)
 		l.Emit(Event{Type: "result", Call: &c, Result: out, IsError: isErr})
 		// 交给模型（也存进对话记录）的输出遮住密码、密钥和用户填过的值；界面上实时显示的是完整的
-		modelOut := out
-		if l.ModelOutput != nil {
-			modelOut = l.ModelOutput(c, modelOut, isErr)
-		}
-		conv.Messages = append(conv.Messages, Message{Role: "tool", CallID: c.ID, Text: Clip(Redact(MaskSecrets(conv.ID, modelOut)), ResultLimit), IsError: isErr})
+		conv.Messages = append(conv.Messages, Message{Role: "tool", CallID: c.ID, Text: formatToolResult(c, out, isErr), IsError: isErr})
 		if err := l.save(); err != nil {
 			return false, err
 		}
@@ -584,13 +781,17 @@ func (l *Loop) runCalls(ctx context.Context, conv *Conversation, calls []ToolCal
 
 // record 把用户对这个改动的决定记进对话。
 func record(conv *Conversation, c ToolCall, ap *Approval, decision string) {
+	recordReason(conv, c, ap, decision, "")
+}
+
+func recordReason(conv *Conversation, c ToolCall, ap *Approval, decision, reason string) {
 	if ap == nil {
 		return
 	}
 	if conv.Decisions == nil {
 		conv.Decisions = map[string]Decided{}
 	}
-	conv.Decisions[c.ID] = Decided{Approval: *ap, Decision: decision}
+	conv.Decisions[c.ID] = Decided{Approval: *ap, Decision: decision, Reason: reason}
 }
 
 func (l *Loop) audit(conv *Conversation, c ToolCall, ap *Approval, decision, result string, isErr bool) {
@@ -598,7 +799,7 @@ func (l *Loop) audit(conv *Conversation, c ToolCall, ap *Approval, decision, res
 	if ap == nil || l.Audit == nil {
 		return
 	}
-	l.Audit(AuditEntry{Time: time.Now(), Config: conv.Config, Target: conv.Target, Conv: conv.ID, Tool: c.Name, Input: Redact(string(c.Input)),
+	l.Audit(AuditEntry{Time: time.Now(), Config: conv.Config, Target: conv.Target, Conv: conv.ID, Tool: c.Name, Input: Redact(MaskSecrets(conv.ID, string(c.Input))),
 		Kind: ap.Kind, Danger: ap.Danger, Decision: decision, Result: Clip(Redact(MaskSecrets(conv.ID, result)), 2000), IsError: isErr})
 }
 

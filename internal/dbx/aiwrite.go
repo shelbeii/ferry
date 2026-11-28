@@ -193,6 +193,8 @@ var (
 	reDropAll          = regexp.MustCompile(`^(DROP\s+TABLE|TRUNCATE)\b`)
 	reDropAny          = regexp.MustCompile(`^DROP\b`)
 	reNoWhere          = regexp.MustCompile(`^(DELETE|UPDATE)\b`)
+	reTautologyWhere   = regexp.MustCompile(`\b(?:WHERE\s+(?:\(?\s*TRUE\s*\)?|\(?\s*1\s*=\s*1\s*\)?|\(?\s*0\s*=\s*0\s*\)?)\s*(?:$|;|OR\b|RETURNING\b|ORDER\b|LIMIT\b|\))|WHERE\b.*\bOR\s+(?:\(?\s*TRUE\s*\)?|\(?\s*1\s*=\s*1\s*\)?|\(?\s*0\s*=\s*0\s*\)?)\s*(?:$|;|OR\b|RETURNING\b|ORDER\b|LIMIT\b|\)))`)
+	reCTEDML           = regexp.MustCompile(`\b(DELETE\s+FROM|UPDATE)\b`)
 	reAlterDel         = regexp.MustCompile(`^ALTER\b.*\bDROP\b`)
 	reDDL              = regexp.MustCompile(`^(CREATE|ALTER|DROP|TRUNCATE|RENAME)\b`)
 	reRoutine          = regexp.MustCompile(`^CREATE\s+(OR\s+REPLACE\s+)?(DEFINER\s*=\s*\S+\s+)?(CONSTRAINT\s+)?(TRIGGER|FUNCTION|PROCEDURE|RULE|AGGREGATE)\b`)
@@ -260,6 +262,16 @@ func Dangers(kind string, stmts []string, ai bool) []string {
 			} else {
 				add("有 UPDATE 没写 WHERE，会改整张表的数据")
 			}
+		case reNoWhere.MatchString(f) && reTautologyWhere.MatchString(f):
+			if strings.HasPrefix(f, "DELETE") {
+				add("DELETE 的 WHERE 条件恒为真，会删掉整张表的数据")
+			} else {
+				add("UPDATE 的 WHERE 条件恒为真，会改整张表的数据")
+			}
+		case strings.HasPrefix(f, "WITH") && reCTEDML.MatchString(f):
+			if msg := cteDMLDanger(f); msg != "" {
+				add(msg)
+			}
 		case reAlterDel.MatchString(f):
 			add("会删掉列、索引或约束")
 		}
@@ -277,6 +289,44 @@ func Dangers(kind string, stmts []string, ai bool) []string {
 		}
 	}
 	return out
+}
+
+// cteDMLDanger 检查 WITH ... 语句中（含 CTE 内部与外层主语句）无 WHERE 或恒真 WHERE 的 DELETE / UPDATE。
+func cteDMLDanger(f string) string {
+	for _, loc := range reCTEDML.FindAllStringIndex(f, -1) {
+		sub := sliceBalancedClause(f[loc[0]:])
+		isDel := strings.HasPrefix(sub, "DELETE")
+		if !topWhere(sub) {
+			if isDel {
+				return "WITH 语句里的 DELETE 没写 WHERE，会删掉整张表的数据"
+			}
+			return "WITH 语句里的 UPDATE 没写 WHERE，会改整张表的数据"
+		}
+		if reTautologyWhere.MatchString(sub) {
+			if isDel {
+				return "WITH 语句里的 DELETE 条件恒为真，会删掉整张表的数据"
+			}
+			return "WITH 语句里的 UPDATE 条件恒为真，会改整张表的数据"
+		}
+	}
+	return ""
+}
+
+// sliceBalancedClause 从当前位置截取到括号闭合为止，用于提取 CTE 内部单条子语句。
+func sliceBalancedClause(s string) string {
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '(':
+			depth++
+		case ')':
+			if depth == 0 {
+				return s[:i]
+			}
+			depth--
+		}
+	}
+	return s
 }
 
 // topWhere 语句本身（不算括号里的子查询）有没有 WHERE。f 是 stmtFlat 后的文本（字符串的内容已经去掉）。

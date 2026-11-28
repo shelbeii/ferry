@@ -344,7 +344,19 @@ type RedisKeys struct {
 	Ms      int64      `json:"ms"`
 }
 
+// redisMajorVersion 从服务端版本串中解析主版本号（如 "7.2.4"、"Valkey 8.0.1" → 7 / 8）。
+func redisMajorVersion(ver string) int {
+	for _, field := range strings.Fields(ver) {
+		head, _, _ := strings.Cut(field, ".")
+		if n, err := strconv.Atoi(head); err == nil && n > 0 {
+			return n
+		}
+	}
+	return 0
+}
+
 // RedisKeys 用 SCAN 列键（不会像 KEYS 那样卡住 Redis）。一次大约 Count 个；没扫完时 Cursor 不是 "0"。
+// Redis 6.0+ 且按类型筛选时下推原生 SCAN ... TYPE，并把 DBSIZE 合并进首批 Pipeline 减少往返。
 func (cl *Client) RedisKeys(ctx context.Context, dbName string, o RedisScan) (*RedisKeys, error) {
 	start := time.Now()
 	r, err := cl.redisOf(ctx, dbName)
@@ -366,25 +378,78 @@ func (cl *Client) RedisKeys(ctx context.Context, dbName string, o RedisScan) (*R
 			return nil, errors.New("游标格式不对")
 		}
 	}
+	wantType := strings.ToLower(strings.TrimSpace(o.Type))
+	useScanType := wantType != "" && redisMajorVersion(cl.Version) >= 6
+
 	out := &RedisKeys{Keys: []RedisKey{}}
 	deadline := time.Now().Add(redisScanBudget)
+	gotTotal := false
 	for {
-		keys, next, err := r.Scan(ctx, cursor, pattern, int64(min(count, 1000))).Result()
+		batch := int64(min(count, 1000))
+		var keys []string
+		var next uint64
+		if !gotTotal {
+			pipe := r.Pipeline()
+			dbSizeCmd := pipe.DBSize(ctx)
+			var scanCmd *redis.ScanCmd
+			if useScanType {
+				scanCmd = pipe.ScanType(ctx, cursor, pattern, batch, wantType)
+			} else {
+				scanCmd = pipe.Scan(ctx, cursor, pattern, batch)
+			}
+			_, pipeErr := pipe.Exec(ctx)
+			if total, derr := dbSizeCmd.Result(); derr == nil {
+				out.Total = total
+				gotTotal = true
+			}
+			keys, next, err = scanCmd.Result()
+			if err != nil && useScanType {
+				var re redis.Error
+				if errors.As(err, &re) {
+					// 少数兼容代理不支持 SCAN TYPE，自动回退标准 SCAN + 客户端过滤
+					useScanType = false
+					keys, next, err = r.Scan(ctx, cursor, pattern, batch).Result()
+				}
+			}
+			if err == nil && pipeErr != nil {
+				var re redis.Error
+				if !errors.As(pipeErr, &re) {
+					err = pipeErr
+				}
+			}
+		} else if useScanType {
+			keys, next, err = r.ScanType(ctx, cursor, pattern, batch, wantType).Result()
+			if err != nil {
+				var re redis.Error
+				if errors.As(err, &re) {
+					useScanType = false
+					keys, next, err = r.Scan(ctx, cursor, pattern, batch).Result()
+				}
+			}
+		} else {
+			keys, next, err = r.Scan(ctx, cursor, pattern, batch).Result()
+		}
 		if err != nil {
 			return nil, cl.explain(err)
 		}
 		out.Scanned += len(keys)
 		if len(keys) > 0 {
-			types, err := redisTypes(ctx, r, keys)
-			if err != nil {
-				return nil, cl.explain(err)
-			}
-			for i, k := range keys {
-				t := types[i]
-				if t == "none" || (o.Type != "" && !strings.EqualFold(t, o.Type)) {
-					continue
+			if useScanType {
+				for _, k := range keys {
+					out.Keys = append(out.Keys, rkey(k, wantType))
 				}
-				out.Keys = append(out.Keys, rkey(k, t))
+			} else {
+				types, err := redisTypes(ctx, r, keys)
+				if err != nil {
+					return nil, cl.explain(err)
+				}
+				for i, k := range keys {
+					t := types[i]
+					if t == "none" || (wantType != "" && !strings.EqualFold(t, wantType)) {
+						continue
+					}
+					out.Keys = append(out.Keys, rkey(k, t))
+				}
 			}
 		}
 		cursor = next
@@ -394,7 +459,9 @@ func (cl *Client) RedisKeys(ctx context.Context, dbName string, o RedisScan) (*R
 	}
 	sort.Slice(out.Keys, func(i, j int) bool { return out.Keys[i].Name < out.Keys[j].Name })
 	out.Cursor = strconv.FormatUint(cursor, 10)
-	out.Total, _ = r.DBSize(ctx).Result()
+	if !gotTotal {
+		out.Total, _ = r.DBSize(ctx).Result()
+	}
 	out.Ms = time.Since(start).Milliseconds()
 	return out, nil
 }
@@ -467,7 +534,7 @@ type RedisValue struct {
 	Ms       int64       `json:"ms"`
 }
 
-// RedisGet 读一个键。
+// RedisGet 读一个键：通过 2 批 Pipeline（元数据批 + 长度与取值批）将原 6 次串行 RTT 压缩为 2 次 RTT。
 func (cl *Client) RedisGet(ctx context.Context, dbName string, g RedisGet) (*RedisValue, error) {
 	start := time.Now()
 	r, err := cl.redisOf(ctx, dbName)
@@ -485,7 +552,19 @@ func (cl *Client) RedisGet(ctx context.Context, dbName string, g RedisGet) (*Red
 	limit = min(limit, redisPageMax)
 	offset := max(g.Offset, 0)
 
-	typ, err := r.Type(ctx, key).Result()
+	// 第 1 批 Pipeline（1 RTT）：TYPE + PTTL + MEMORY USAGE (SAMPLES 5) + OBJECT ENCODING
+	metaPipe := r.Pipeline()
+	typeCmd := metaPipe.Type(ctx, key)
+	pttlCmd := metaPipe.PTTL(ctx, key)
+	memCmd := metaPipe.MemoryUsage(ctx, key, 5)
+	encCmd := metaPipe.ObjectEncoding(ctx, key)
+	if _, perr := metaPipe.Exec(ctx); perr != nil {
+		var re redis.Error
+		if !errors.As(perr, &re) {
+			return nil, cl.explain(perr)
+		}
+	}
+	typ, err := typeCmd.Result()
 	if err != nil {
 		return nil, cl.explain(err)
 	}
@@ -494,44 +573,72 @@ func (cl *Client) RedisGet(ctx context.Context, dbName string, g RedisGet) (*Red
 		v.Ms = time.Since(start).Milliseconds()
 		return v, nil
 	}
-	if d, err := r.PTTL(ctx, key).Result(); err == nil {
+	if d, err := pttlCmd.Result(); err == nil {
 		v.TTL = d.Milliseconds()
 		if d < 0 {
 			v.TTL = int64(d / time.Nanosecond) // go-redis 把 -1、-2 原样放在 Duration 里
 		}
 	}
-	if n, err := r.MemoryUsage(ctx, key).Result(); err == nil {
+	if n, err := memCmd.Result(); err == nil {
 		v.Memory = n
 	}
-	if s, err := r.ObjectEncoding(ctx, key).Result(); err == nil {
+	if s, err := encCmd.Result(); err == nil {
 		v.Encoding = s
 	}
 	fail := func(err error) (*RedisValue, error) { return nil, cl.explain(err) }
+	execPipe := func(pipe redis.Pipeliner) error {
+		if _, err := pipe.Exec(ctx); err != nil {
+			var re redis.Error
+			if !errors.As(err, &re) && !errors.Is(err, redis.Nil) {
+				return err
+			}
+		}
+		return nil
+	}
+	parseCursor := func(from string) (uint64, error) {
+		if from == "" {
+			return 0, nil
+		}
+		c, err := strconv.ParseUint(from, 10, 64)
+		if err != nil {
+			return 0, errors.New("游标格式不对")
+		}
+		return c, nil
+	}
+
+	// 第 2 批 Pipeline（1 RTT）：长度命令 + 内容读取命令并行打包
 	switch typ {
 	case "string":
-		n, err := r.StrLen(ctx, key).Result()
+		pipe := r.Pipeline()
+		lenCmd := pipe.StrLen(ctx, key)
+		valCmd := pipe.GetRange(ctx, key, 0, redisStringMax) // 多读一个字节：rval 据此知道被截断了
+		if err := execPipe(pipe); err != nil {
+			return fail(err)
+		}
+		n, err := lenCmd.Result()
 		if err != nil {
 			return fail(err)
 		}
-		v.Size = n
-		var s string
-		if n > redisStringMax {
-			s, err = r.GetRange(ctx, key, 0, redisStringMax).Result() // 多读一个字节：rval 据此知道被截断了
-		} else {
-			s, err = r.Get(ctx, key).Result()
-		}
+		s, err := valCmd.Result()
 		if err != nil && !errors.Is(err, redis.Nil) {
 			return fail(err)
 		}
+		v.Size = n
 		v.Value = rval(s, redisStringMax)
 		if n > redisStringMax {
 			v.Value.Size = int(n)
 		}
 	case "list":
-		if v.Size, err = r.LLen(ctx, key).Result(); err != nil {
+		pipe := r.Pipeline()
+		lenCmd := pipe.LLen(ctx, key)
+		rangeCmd := pipe.LRange(ctx, key, int64(offset), int64(offset+limit-1))
+		if err := execPipe(pipe); err != nil {
 			return fail(err)
 		}
-		vals, err := r.LRange(ctx, key, int64(offset), int64(offset+limit-1)).Result()
+		if v.Size, err = lenCmd.Result(); err != nil {
+			return fail(err)
+		}
+		vals, err := rangeCmd.Result()
 		if err != nil {
 			return fail(err)
 		}
@@ -541,20 +648,27 @@ func (cl *Client) RedisGet(ctx context.Context, dbName string, g RedisGet) (*Red
 		}
 		v.More = int64(offset+len(vals)) < v.Size
 	case "hash", "set":
-		if typ == "hash" {
-			v.Size, err = r.HLen(ctx, key).Result()
-		} else {
-			v.Size, err = r.SCard(ctx, key).Result()
-		}
+		startCur, err := parseCursor(g.Cursor)
 		if err != nil {
+			return nil, err
+		}
+		pipe := r.Pipeline()
+		var lenCmd *redis.IntCmd
+		var scanCmd *redis.ScanCmd
+		if typ == "hash" {
+			lenCmd = pipe.HLen(ctx, key)
+			scanCmd = pipe.HScan(ctx, key, startCur, g.Match, int64(limit))
+		} else {
+			lenCmd = pipe.SCard(ctx, key)
+			scanCmd = pipe.SScan(ctx, key, startCur, g.Match, int64(limit))
+		}
+		if err := execPipe(pipe); err != nil {
 			return fail(err)
 		}
-		cur, err := scanElems(ctx, g.Cursor, limit, func(c uint64) ([]string, uint64, error) {
-			if typ == "hash" {
-				return r.HScan(ctx, key, c, g.Match, int64(limit)).Result()
-			}
-			return r.SScan(ctx, key, c, g.Match, int64(limit)).Result()
-		}, func(xs []string) int {
+		if v.Size, err = lenCmd.Result(); err != nil {
+			return fail(err)
+		}
+		add := func(xs []string) int {
 			if typ == "hash" {
 				for i := 0; i+1 < len(xs); i += 2 {
 					v.Items = append(v.Items, RedisItem{F: rval(xs[i], redisItemMax), V: rval(xs[i+1], redisItemMax)})
@@ -565,39 +679,81 @@ func (cl *Client) RedisGet(ctx context.Context, dbName string, g RedisGet) (*Red
 				}
 			}
 			return len(v.Items)
-		})
+		}
+		firstElems, nextCur, err := scanCmd.Result()
 		if err != nil {
 			return fail(err)
 		}
-		v.Cursor = cur
-		v.More = cur != "0"
+		n := add(firstElems)
+		curStr := strconv.FormatUint(nextCur, 10)
+		if nextCur != 0 && n < limit {
+			curStr, err = scanElems(ctx, curStr, limit, func(c uint64) ([]string, uint64, error) {
+				if typ == "hash" {
+					return r.HScan(ctx, key, c, g.Match, int64(limit)).Result()
+				}
+				return r.SScan(ctx, key, c, g.Match, int64(limit)).Result()
+			}, add)
+			if err != nil {
+				return fail(err)
+			}
+		}
+		v.Cursor = curStr
+		v.More = curStr != "0"
 		sort.SliceStable(v.Items, func(i, j int) bool { return v.Items[i].F.T < v.Items[j].F.T })
 	case "zset":
-		if v.Size, err = r.ZCard(ctx, key).Result(); err != nil {
-			return fail(err)
-		}
 		if g.Match != "" {
-			cur, err := scanElems(ctx, g.Cursor, limit, func(c uint64) ([]string, uint64, error) {
-				return r.ZScan(ctx, key, c, g.Match, int64(limit)).Result()
-			}, func(xs []string) int {
+			startCur, err := parseCursor(g.Cursor)
+			if err != nil {
+				return nil, err
+			}
+			pipe := r.Pipeline()
+			lenCmd := pipe.ZCard(ctx, key)
+			scanCmd := pipe.ZScan(ctx, key, startCur, g.Match, int64(limit))
+			if err := execPipe(pipe); err != nil {
+				return fail(err)
+			}
+			if v.Size, err = lenCmd.Result(); err != nil {
+				return fail(err)
+			}
+			add := func(xs []string) int {
 				for i := 0; i+1 < len(xs); i += 2 {
 					v.Items = append(v.Items, RedisItem{F: rval(xs[i], redisItemMax), S: xs[i+1]})
 				}
 				return len(v.Items)
-			})
+			}
+			firstElems, nextCur, err := scanCmd.Result()
 			if err != nil {
 				return fail(err)
 			}
-			v.Cursor = cur
-			v.More = cur != "0"
+			n := add(firstElems)
+			curStr := strconv.FormatUint(nextCur, 10)
+			if nextCur != 0 && n < limit {
+				curStr, err = scanElems(ctx, curStr, limit, func(c uint64) ([]string, uint64, error) {
+					return r.ZScan(ctx, key, c, g.Match, int64(limit)).Result()
+				}, add)
+				if err != nil {
+					return fail(err)
+				}
+			}
+			v.Cursor = curStr
+			v.More = curStr != "0"
 			break
 		}
-		var zs []redis.Z
+		pipe := r.Pipeline()
+		lenCmd := pipe.ZCard(ctx, key)
+		var rangeCmd *redis.ZSliceCmd
 		if g.Desc {
-			zs, err = r.ZRevRangeWithScores(ctx, key, int64(offset), int64(offset+limit-1)).Result()
+			rangeCmd = pipe.ZRevRangeWithScores(ctx, key, int64(offset), int64(offset+limit-1))
 		} else {
-			zs, err = r.ZRangeWithScores(ctx, key, int64(offset), int64(offset+limit-1)).Result()
+			rangeCmd = pipe.ZRangeWithScores(ctx, key, int64(offset), int64(offset+limit-1))
 		}
+		if err := execPipe(pipe); err != nil {
+			return fail(err)
+		}
+		if v.Size, err = lenCmd.Result(); err != nil {
+			return fail(err)
+		}
+		zs, err := rangeCmd.Result()
 		if err != nil {
 			return fail(err)
 		}
@@ -608,14 +764,20 @@ func (cl *Client) RedisGet(ctx context.Context, dbName string, g RedisGet) (*Red
 		}
 		v.More = int64(offset+len(zs)) < v.Size
 	case "stream":
-		if v.Size, err = r.XLen(ctx, key).Result(); err != nil {
-			return fail(err)
-		}
 		end := "+"
 		if g.Cursor != "" {
 			end = g.Cursor
 		}
-		xs, err := r.XRevRangeN(ctx, key, end, "-", int64(limit+1)).Result()
+		pipe := r.Pipeline()
+		lenCmd := pipe.XLen(ctx, key)
+		revCmd := pipe.XRevRangeN(ctx, key, end, "-", int64(limit+1))
+		if err := execPipe(pipe); err != nil {
+			return fail(err)
+		}
+		if v.Size, err = lenCmd.Result(); err != nil {
+			return fail(err)
+		}
+		xs, err := revCmd.Result()
 		if err != nil {
 			return fail(err)
 		}

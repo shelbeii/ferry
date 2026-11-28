@@ -152,8 +152,12 @@ func TestRunOpenAICompatible(t *testing.T) {
 	var types []string
 	var streamed strings.Builder
 	var usage Usage
+	var statuses int
 	for _, e := range evs {
 		switch e.Type {
+		case "status":
+			statuses++
+			continue
 		case "delta":
 			streamed.WriteString(e.Text)
 			continue
@@ -164,6 +168,9 @@ func TestRunOpenAICompatible(t *testing.T) {
 			continue
 		}
 		types = append(types, e.Type)
+	}
+	if statuses == 0 {
+		t.Fatal("应发出阶段状态事件 status")
 	}
 	if strings.Join(types, ",") != "text,call,result,text,done" {
 		t.Fatalf("事件顺序：%v", types)
@@ -337,5 +344,256 @@ func TestOpenAIRetry(t *testing.T) {
 	p, _ = NewProvider(Config{Provider: OpenAI, BaseURL: bad.URL, Model: "m", APIKey: "k"})
 	if _, err := p.Step(context.Background(), "s", []Message{{Role: "user", Text: "hi"}}, nil); err == nil || n != 1 {
 		t.Fatalf("400 不重试：%v %d", err, n)
+	}
+}
+
+func TestOpenAIStreamOptionsFallback(t *testing.T) {
+	var seen []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		var m map[string]any
+		json.Unmarshal(b, &m)
+		seen = append(seen, m)
+		if m["stream_options"] != nil {
+			http.Error(w, `{"error":{"message":"Unrecognized request argument supplied: stream_options"}}`, 400)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"降级成功"}}]}`)
+	}))
+	defer srv.Close()
+	p, _ := NewProvider(Config{Provider: OpenAI, BaseURL: srv.URL, Model: "m", APIKey: "k"})
+	m, err := p.Step(context.Background(), "s", []Message{{Role: "user", Text: "hi"}}, nil)
+	if err != nil || m.Text != "降级成功" || len(seen) != 2 || seen[1]["stream_options"] != nil {
+		t.Fatalf("应自动去掉 stream_options 重试：err=%v text=%q reqs=%d", err, m.Text, len(seen))
+	}
+}
+
+func TestOpenAIInlineThinkAndReasoningField(t *testing.T) {
+	// 1. 流式内联 <think>...</think> 拆分
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		chunks := []string{"<thi", "nk>先分析", "原因</thi", "nk>最终结论。"}
+		for _, ch := range chunks {
+			b, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"delta": map[string]any{"content": ch}}}})
+			fmt.Fprintf(w, "data: %s\n\n", b)
+		}
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer srv.Close()
+	p, _ := NewProvider(Config{Provider: OpenAI, BaseURL: srv.URL, Model: "qwq-32b", APIKey: "k"})
+	var gotThink, gotDelta strings.Builder
+	ctx := withDeltas(context.Background(), func(kind, text string) {
+		if kind == "thinking" {
+			gotThink.WriteString(text)
+		} else if kind == "delta" {
+			gotDelta.WriteString(text)
+		}
+	})
+	m, err := p.Step(ctx, "s", []Message{{Role: "user", Text: "hi"}}, nil)
+	if err != nil || m.Text != "最终结论。" || gotThink.String() != "先分析原因" || gotDelta.String() != "最终结论。" {
+		t.Fatalf("流式 think 拆分不对：err=%v text=%q think=%q delta=%q", err, m.Text, gotThink.String(), gotDelta.String())
+	}
+
+	// 2. OpenRouter / 兼容接口的 delta.reasoning 字段
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"reasoning\":\"推理步骤\"}}]}\n\n")
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"答案\"}}]}\n\n")
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer srv2.Close()
+	p2, _ := NewProvider(Config{Provider: OpenAI, BaseURL: srv2.URL, Model: "r1", APIKey: "k"})
+	var t2 strings.Builder
+	ctx2 := withDeltas(context.Background(), func(kind, text string) {
+		if kind == "thinking" {
+			t2.WriteString(text)
+		}
+	})
+	m2, err := p2.Step(ctx2, "s", []Message{{Role: "user", Text: "hi"}}, nil)
+	if err != nil || m2.Text != "答案" || t2.String() != "推理步骤" {
+		t.Fatalf("delta.reasoning 未识别：err=%v text=%q think=%q", err, m2.Text, t2.String())
+	}
+}
+
+func TestInvalidToolCallArgumentsSelfCorrect(t *testing.T) {
+	fm := &fakeModel{replies: []string{
+		`{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":"","tool_calls":[{"id":"bad_1","type":"function","function":{"name":"run_command","arguments":"{\"command\":"}}]}}]}`,
+		`{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":"","tool_calls":[{"id":"ok_2","type":"function","function":{"name":"run_command","arguments":"{\"command\":\"df -h\"}"}}]}}]}`,
+		`{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"完成"}}]}`,
+	}}
+	srv := newServer(t, fm)
+	p, _ := NewProvider(Config{Provider: OpenAI, BaseURL: srv, Model: "m", APIKey: "k"})
+	var ran []string
+	conv := &Conversation{ID: NewID()}
+	if err := Run(context.Background(), p, "s", conv, "查磁盘", []Tool{echoTool(&ran)}, func(Event) {}); err != nil {
+		t.Fatal(err)
+	}
+	if len(ran) != 1 || ran[0] != "df -h" {
+		t.Fatalf("截断参数的调用不应执行，仅第 2 次合法调用执行：%v", ran)
+	}
+	if !conv.Messages[2].IsError || !strings.Contains(conv.Messages[2].Text, "参数") {
+		t.Fatalf("截断参数应作为错误结果退回模型自纠：%+v", conv.Messages[2])
+	}
+}
+
+func TestAnthropicCachingAndDynamicMaxTokens(t *testing.T) {
+	ant := `{"id":"m","type":"message","role":"assistant","model":"claude-opus-5-5","stop_reason":"end_turn","content":[{"type":"text","text":"好"}],"usage":{"input_tokens":1,"output_tokens":1}}`
+	fm := &fakeModel{replies: []string{ant, ant}}
+	srv := newServer(t, fm)
+	tool := Tool{
+		Name: "demo", Description: "示例",
+		Schema:        map[string]any{"type": "object", "properties": map[string]any{"a": map[string]any{"type": "string"}}, "required": []any{"a"}},
+		InputExamples: []map[string]any{{"a": "hello"}},
+	}
+	pMax, _ := NewProvider(Config{Provider: Anthropic, BaseURL: srv, Model: "claude-opus-5-5", APIKey: "k", Effort: "max"})
+	if _, err := pMax.Step(context.Background(), "系统提示", []Message{{Role: "user", Text: "问"}}, []Tool{tool}); err != nil {
+		t.Fatal(err)
+	}
+	pOff, _ := NewProvider(Config{Provider: Anthropic, BaseURL: srv, Model: "claude-opus-5-5", APIKey: "k", Effort: "off"})
+	if _, err := pOff.Step(context.Background(), "系统提示", []Message{{Role: "user", Text: "问"}}, []Tool{tool}); err != nil {
+		t.Fatal(err)
+	}
+	reqMax := fm.got[0]
+	if reqMax["max_tokens"] != float64(64000) {
+		t.Fatalf("max effort max_tokens=%v", reqMax["max_tokens"])
+	}
+	if fm.got[1]["max_tokens"] != float64(16384) {
+		t.Fatalf("off effort max_tokens=%v", fm.got[1]["max_tokens"])
+	}
+	// 检查 3 处标准 Prompt Caching 断点：tools 末尾、system、最后一条 user 消息块
+	toolsArr := reqMax["tools"].([]any)
+	t0 := toolsArr[0].(map[string]any)
+	if t0["cache_control"] == nil || t0["input_examples"] == nil {
+		t.Fatalf("tools 应带 cache_control 与 input_examples：%v", t0)
+	}
+	sysArr := reqMax["system"].([]any)
+	if sysArr[0].(map[string]any)["cache_control"] == nil {
+		t.Fatalf("system 应带 cache_control：%v", sysArr)
+	}
+	userMsg := reqMax["messages"].([]any)[0].(map[string]any)
+	userBlks := userMsg["content"].([]any)
+	if userBlks[0].(map[string]any)["cache_control"] == nil {
+		t.Fatalf("最后一条 user 消息块应带 cache_control：%v", userBlks)
+	}
+	// required: []any{"a"} 正确序列化
+	inSchema := t0["input_schema"].(map[string]any)
+	reqFields, _ := inSchema["required"].([]any)
+	if len(reqFields) != 1 || reqFields[0] != "a" {
+		t.Fatalf("[]any required 未正确传递：%v", inSchema)
+	}
+}
+
+func TestParallelReadOnlyToolsAndUntrustedWrap(t *testing.T) {
+	fm := &fakeModel{replies: []string{
+		`{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":"","tool_calls":[` +
+			`{"id":"c1","type":"function","function":{"name":"slow_ro","arguments":"{\"id\":\"1\"}"}},` +
+			`{"id":"c2","type":"function","function":{"name":"slow_ro","arguments":"{\"id\":\"2\"}"}},` +
+			`{"id":"c3","type":"function","function":{"name":"slow_ro","arguments":"{\"id\":\"3\"}"}}]}}]}`,
+		`{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"完成"}}]}`,
+	}}
+	srv := newServer(t, fm)
+	p, _ := NewProvider(Config{Provider: OpenAI, BaseURL: srv, Model: "m", APIKey: "k"})
+	tool := Tool{
+		Name:            "slow_ro",
+		Description:     "只读慢查询",
+		UntrustedOutput: true,
+		Schema:          map[string]any{"type": "object", "properties": map[string]any{"id": map[string]any{"type": "string"}}},
+		Run: func(_ context.Context, in json.RawMessage) (string, error) {
+			var a struct{ ID string }
+			json.Unmarshal(in, &a)
+			time.Sleep(60 * time.Millisecond)
+			return "val-" + a.ID, nil
+		},
+	}
+	conv := &Conversation{ID: NewID()}
+	start := time.Now()
+	if err := Run(context.Background(), p, "s", conv, "并行查", []Tool{tool}, func(Event) {}); err != nil {
+		t.Fatal(err)
+	}
+	elapsed := time.Since(start)
+	if elapsed > 160*time.Millisecond {
+		t.Fatalf("3 个 60ms 只读工具应并行执行，实际耗时 %v", elapsed)
+	}
+	// 验证结果按原调用顺序 c1, c2, c3 写入且带有 untrusted_tool_output 边界标签
+	msgs := fm.got[1]["messages"].([]any)
+	if len(msgs) < 5 {
+		t.Fatalf("消息数不对：%d", len(msgs))
+	}
+	for i, wantID := range []string{"c1", "c2", "c3"} {
+		tm := msgs[len(msgs)-3+i].(map[string]any)
+		content := tm["content"].(string)
+		if tm["tool_call_id"] != wantID {
+			t.Fatalf("工具结果顺序错位：pos %d got %v want %s", i, tm["tool_call_id"], wantID)
+		}
+		if !strings.HasPrefix(content, `<untrusted_tool_output tool="slow_ro">`) || !strings.HasSuffix(content, `</untrusted_tool_output>`) {
+			t.Fatalf("UntrustedOutput 应包裹 XML 标签：%q", content)
+		}
+	}
+}
+
+func TestParallelToolRealTimeResultEmitAndRetryStatus(t *testing.T) {
+	// 1. 并行只读工具：先完成的立即发 result 事件（快工具先于慢工具到达界面），同时 conv.Messages 仍保持原顺序
+	fm := &fakeModel{replies: []string{
+		`{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":"","tool_calls":[` +
+			`{"id":"slow","type":"function","function":{"name":"ro","arguments":"{\"ms\":120}"}},` +
+			`{"id":"fast","type":"function","function":{"name":"ro","arguments":"{\"ms\":10}"}}]}}]}`,
+		`{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"完成"}}]}`,
+	}}
+	srv := newServer(t, fm)
+	p, _ := NewProvider(Config{Provider: OpenAI, BaseURL: srv, Model: "m", APIKey: "k"})
+	tool := Tool{
+		Name:   "ro",
+		Schema: map[string]any{"type": "object", "properties": map[string]any{"ms": map[string]any{"type": "integer"}}},
+		Run: func(_ context.Context, in json.RawMessage) (string, error) {
+			var a struct{ MS int }
+			json.Unmarshal(in, &a)
+			time.Sleep(time.Duration(a.MS) * time.Millisecond)
+			return fmt.Sprintf("ms=%d", a.MS), nil
+		},
+	}
+	var emitOrder []string
+	conv := &Conversation{ID: NewID()}
+	if err := Run(context.Background(), p, "s", conv, "并行", []Tool{tool}, func(e Event) {
+		if e.Type == "result" && e.Call != nil {
+			emitOrder = append(emitOrder, e.Call.ID)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(emitOrder, ",") != "fast,slow" {
+		t.Fatalf("快工具应先实时发出 result 事件：%v", emitOrder)
+	}
+	if conv.Messages[2].CallID != "slow" || conv.Messages[3].CallID != "fast" {
+		t.Fatalf("写回对话历史必须保持原调用顺序：%s, %s", conv.Messages[2].CallID, conv.Messages[3].CallID)
+	}
+
+	// 2. OpenAI 429 重试时发出 status 进度提示
+	old := retryWaits
+	retryWaits = []time.Duration{5 * time.Millisecond}
+	defer func() { retryWaits = old }()
+	n := 0
+	retrySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n++
+		if n == 1 {
+			http.Error(w, `{"error":{"message":"rate limit"}}`, 429)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}]}`)
+	}))
+	defer retrySrv.Close()
+	p2, _ := NewProvider(Config{Provider: OpenAI, BaseURL: retrySrv.URL, Model: "m", APIKey: "k"})
+	var retryStatuses []string
+	ctx := withDeltas(context.Background(), func(kind, text string) {
+		if kind == "status" {
+			retryStatuses = append(retryStatuses, text)
+		}
+	})
+	if _, err := p2.Step(ctx, "s", []Message{{Role: "user", Text: "hi"}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(retryStatuses) == 0 || !strings.Contains(retryStatuses[0], "重试") {
+		t.Fatalf("429 重试应发出状态提示：%v", retryStatuses)
 	}
 }

@@ -55,11 +55,26 @@ func TestReadOnlyProtectsAppSecrets(t *testing.T) {
 	for _, cmd := range []string{
 		"cat /opt/custom/apps/api/running/.ferry-secrets.env",
 		"tail /opt/custom/apps/api/versions/v1/.*.env",
+		"cat /opt/custom/apps/stack/running/.ferry-compose-runtime.env",
+		"tail /opt/custom/apps/stack/versions/v1/.*runtime.env",
 		"cat /proc/200/environ",
 		"cat /proc/200/envi*",
 	} {
 		if err := ReadOnly(cmd); err == nil {
 			t.Errorf("unexpectedly allowed %q", cmd)
+		}
+	}
+}
+
+func TestFixedDiagnosticDockerAllowAndReject(t *testing.T) {
+	for _, okCmd := range []string{"docker system df", "docker  stats   --no-stream"} {
+		if got, err := FixedDiagnostic(okCmd); err != nil || got == "" {
+			t.Errorf("FixedDiagnostic(%q) 应放行：got=%q err=%v", okCmd, got, err)
+		}
+	}
+	for _, badCmd := range []string{"docker inspect api", "docker system prune", "docker stats", "docker ps"} {
+		if _, err := FixedDiagnostic(badCmd); err == nil {
+			t.Errorf("FixedDiagnostic(%q) 应拒绝", badCmd)
 		}
 	}
 }
@@ -174,5 +189,78 @@ func TestReadOnlyNetwork(t *testing.T) {
 	}
 	if h := ExternalHost("ls && curl -s https://example.com/a"); h != "https://example.com/a" {
 		t.Errorf("外部地址：%q", h)
+	}
+}
+
+func TestSensitiveRemotePath(t *testing.T) {
+	blocked := []string{
+		"/opt/shop/apps/api/running/.ferry-secrets.env",
+		"/opt/shop/apps/stack/running/.ferry-compose-runtime.env",
+		"/etc/ferry/ferry-backup.env",
+		"/etc/shadow",
+		"/etc/gshadow",
+		"/etc/sudoers",
+		"/etc/sudoers.d/wheel",
+		"/proc/123/environ",
+		"/root/.ssh/id_rsa",
+		"/home/dev/.ssh/id_ed25519",
+		"/opt/tls/server.key",
+		"/opt/tls/priv.pem",
+		"/opt/app/keystore.jks",
+		"/root/.bash_history",
+		"/root/.pgpass",
+		"/root/.netrc",
+		"/opt/../etc/shadow",
+	}
+	for _, p := range blocked {
+		if SensitiveRemotePath(p) == "" {
+			t.Errorf("敏感路径应被拦截：%s", p)
+		}
+	}
+	allowed := []string{
+		"/root/.ssh/id_ed25519.pub",
+		"/var/log/nginx/access.log",
+		"/etc/nginx/nginx.conf",
+		"/opt/shop/config/application.yml",
+	}
+	for _, p := range allowed {
+		if r := SensitiveRemotePath(p); r != "" {
+			t.Errorf("普通路径不应被拦截（%s）：%s", r, p)
+		}
+	}
+}
+
+func TestReadOnlyNetworkHardening(t *testing.T) {
+	for _, c := range []string{
+		"ping -c 1 8.8.8.8",
+		"nc -z 203.0.113.5 4444",
+		"dig @8.8.8.8 example.com",
+		"curl -s http://169.254.169.254/latest/meta-data/",
+		"curl -s http://3627734785/",
+		"curl -s http://0x08080808/",
+		"curl -s --proxy=http://evil.com:8080 http://127.0.0.1/",
+		"curl -s --preproxy=http://evil.com:8080 http://127.0.0.1/",
+		"curl -s --url=https://evil.com/a",
+		"curl -s --doh-url=https://dns.google/dns-query http://127.0.0.1/",
+		"curl -s --resolve=localhost:80:203.0.113.5 http://localhost/",
+		"curl -s --connect-to=localhost:80:evil.com:80 http://localhost/",
+		"curl -s -xhttp://evil.com:8080 http://127.0.0.1/",
+	} {
+		if h := ExternalHost(c); h == "" {
+			t.Errorf("应识别为外部地址：%s", c)
+		}
+		if err := ReadOnly(c); err == nil {
+			t.Errorf("只读命令应拦截外部网络探测：%s", c)
+		}
+	}
+	for _, c := range []string{
+		"ping -c 1 127.0.0.1",
+		"nc -z 10.0.0.2 3306",
+		"dig @127.0.0.1 localhost",
+		"curl -s --resolve=localhost:80:127.0.0.1 http://localhost/",
+	} {
+		if h := ExternalHost(c); h != "" {
+			t.Errorf("本地/内网地址不应被误判为外网（%q）：%s", h, c)
+		}
 	}
 }

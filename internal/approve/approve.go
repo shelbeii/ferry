@@ -38,7 +38,23 @@ import (
 // DefaultFile 桌面版写端口和令牌、ferry mcp 读的文件（数据目录的 mcp/approver.json）。
 func DefaultFile() string { return filepath.Join(appdir.SubDir("mcp"), "approver.json") }
 
-// Request 一个待确认的改动。桌面版只按 Action、Config、Target、Targets、Apps、SkipBuild、Batch、Canary、ObserveSec、OnFailure、To、Software、Port、Pids、Allow、RestartDocker、Backup、Spec、Tool、Input、Fields 执行；其余是给人看的。
+// DBTarget 批量改数据库（db-exec）里的单个目标数据库连接及其预检快照。
+type DBTarget struct {
+	DB          string `json:"db"`
+	DBName      string `json:"dbName,omitempty"`
+	DBKind      string `json:"dbKind,omitempty"`
+	DBCheck     string `json:"dbCheck,omitempty"`
+	Database    string `json:"database,omitempty"`
+	Project     string `json:"project,omitempty"`
+	Config      string `json:"config,omitempty"`
+	Target      string `json:"target,omitempty"`
+	Host        string `json:"host,omitempty"`
+	Where       string `json:"where,omitempty"`
+	Estimate    string `json:"estimate,omitempty"`
+	EstimateMax int64  `json:"estimateMax,omitempty"`
+}
+
+// Request 一个待确认的改动。桌面版只按 Action、Config、Target、Targets、Apps、SkipBuild、Batch、Canary、ObserveSec、OnFailure、To、Software、Port、Pids、Allow、RestartDocker、Backup、Spec、Tool、Input、Fields、DB、DBTargets、Database、Stmts 执行；其余是给人看的。
 type Request struct {
 	ID        string    `json:"id"`
 	Time      time.Time `json:"time"`
@@ -85,14 +101,16 @@ type Request struct {
 	Fields  []ai.SecretField `json:"fields,omitempty"`
 	Danger  string           `json:"danger,omitempty"` // 危险的原因（桌面版算的）
 	// db-exec：在数据库连接 DB（ID；DBName 是它的名称）的库 Database 里执行 Stmts（经服务器连时 Config、Target 是那台服务器）
-	DB            string   `json:"db,omitempty"`
-	DBName        string   `json:"dbName,omitempty"`
-	DBKind        string   `json:"dbKind,omitempty"`        // Redis 的 Stmts 为命令，MongoDB 为 Extended JSON，其余为 SQL
-	DBCheck       string   `json:"dbCheck,omitempty"`       // 确认框展示的连接配置摘要
-	DBEstimate    string   `json:"dbEstimate,omitempty"`    // EXPLAIN 估算的影响行数摘要（MySQL / PostgreSQL）
-	DBEstimateMax int64    `json:"dbEstimateMax,omitempty"` // EXPLAIN 估算的最大影响行数（>= 1000 时确认框标红）
-	Database      string   `json:"database,omitempty"`
-	Stmts         []string `json:"stmts,omitempty"`
+	// 批量改多个同类型数据库时填充 DBTargets（len > 0），OnFailure 控制遇错策略（stop 默认 / continue）。
+	DB            string     `json:"db,omitempty"`
+	DBName        string     `json:"dbName,omitempty"`
+	DBKind        string     `json:"dbKind,omitempty"`        // Redis 的 Stmts 为命令，MongoDB 为 Extended JSON，其余为 SQL
+	DBCheck       string     `json:"dbCheck,omitempty"`       // 确认框展示的连接配置摘要
+	DBEstimate    string     `json:"dbEstimate,omitempty"`    // EXPLAIN 估算的影响行数摘要（MySQL / PostgreSQL）
+	DBEstimateMax int64      `json:"dbEstimateMax,omitempty"` // EXPLAIN 估算的最大影响行数（>= 1000 时确认框标红）
+	DBTargets     []DBTarget `json:"dbTargets,omitempty"`     // 批量改数据库时的目标列表（每项带独立 DBCheck 快照）
+	Database      string     `json:"database,omitempty"`
+	Stmts         []string   `json:"stmts,omitempty"`
 	// ClientConfirmed 用户已经在编程软件里确认了（只由桌面端 Hub 验完 prepareToken 后置位）：桌面版不再弹窗，直接静默执行
 	ClientConfirmed bool     `json:"clientConfirmed,omitempty"`
 	ConfirmChannel  string   `json:"confirmChannel,omitempty"` // desktop | mcp-app | elicitation | two-step

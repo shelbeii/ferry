@@ -39,7 +39,6 @@ var aiBanned = []struct {
 	re  *regexp.Regexp
 	why string
 }{
-	{regexp.MustCompile(`\bINTO\b`), "不能用 SELECT … INTO（会写文件、变量或建表）"},
 	{regexp.MustCompile(`\bFOR\s+(UPDATE|SHARE|NO\s+KEY\s+UPDATE|KEY\s+SHARE)\b|\bLOCK\s+IN\s+SHARE\s+MODE\b`), "不能加锁（FOR UPDATE、FOR SHARE）"},
 	{regexp.MustCompile(`\b(SLEEP|BENCHMARK|GET_LOCK|RELEASE_LOCK|RELEASE_ALL_LOCKS|IS_FREE_LOCK|LOAD_FILE|` +
 		`PG_SLEEP\w*|PG_TERMINATE_BACKEND|PG_CANCEL_BACKEND|PG_READ_FILE|PG_READ_BINARY_FILE|PG_LS_\w+|PG_STAT_FILE|PG_FILE_\w+|` +
@@ -48,6 +47,9 @@ var aiBanned = []struct {
 		`QUERY_TO_XML\w*|CURSOR_TO_XML\w*|TABLE_TO_XML\w*|SCHEMA_TO_XML\w*|DATABASE_TO_XML\w*|NEXTVAL|SETVAL)\s*\(`), "用到了不允许的函数"},
 	{regexp.MustCompile(`\bMYSQL\s*\.\s*(USER|GLOBAL_PRIV)\b|\bPG_(AUTHID|SHADOW|USER_MAPPINGS?)\b|\bSHOW\s+CREATE\s+USER\b`), "不能查账号密码表"},
 }
+
+// reSelectInto 在去除字符串字面量和注释的语句上检查 SELECT ... INTO，避免误伤包含英文单词 into 的字符串筛选条件。
+var reSelectInto = regexp.MustCompile(`\bINTO\b`)
 
 // reUnicodeEscape PostgreSQL 的 U&"…" 能把函数名写成转义（U&"pg\005fsleep"），绕过上面的匹配：在原文上查。
 var reUnicodeEscape = regexp.MustCompile(`(?i)\bU&\s*['"]`)
@@ -133,6 +135,9 @@ func aiQueryStatement(kind, dbName, src string) (string, error) {
 	}
 	if !postgresProtocol(kind) && FirstWord(kind, s) == "EXPLAIN" && strings.Contains(flat, "ANALYZE") {
 		return "", errors.New("不能用 EXPLAIN ANALYZE（会执行语句）")
+	}
+	if reSelectInto.MatchString(stmtFlat(kind, s)) {
+		return "", errors.New("不能用 SELECT … INTO（会写文件、变量或建表）：INTO")
 	}
 	for _, b := range aiBanned {
 		if m := b.re.FindString(flat); m != "" {

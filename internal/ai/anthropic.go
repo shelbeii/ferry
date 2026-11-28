@@ -38,10 +38,39 @@ func supportsFallback(model string) bool {
 	return false
 }
 
+func anthropicMaxTokens(effort string) int64 {
+	switch effort {
+	case "off", "low":
+		return 16384
+	case "high":
+		return 32768
+	case "xhigh", "max":
+		return 64000
+	default:
+		return 24576
+	}
+}
+
+func schemaRequired(v any) []string {
+	switch r := v.(type) {
+	case []string:
+		return r
+	case []any:
+		out := make([]string, 0, len(r))
+		for _, item := range r {
+			if s, ok := item.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
 func (p *anthropicProvider) Step(ctx context.Context, system string, msgs []Message, tools []Tool) (Message, error) {
 	params := anthropic.BetaMessageNewParams{
 		Model:     anthropic.Model(p.model),
-		MaxTokens: 16000,
+		MaxTokens: anthropicMaxTokens(p.effort),
 		System:    []anthropic.BetaTextBlockParam{{Text: system, CacheControl: anthropic.NewBetaCacheControlEphemeralParam()}},
 		Messages:  anthropicMessages(msgs, p.model, p.images),
 	}
@@ -53,16 +82,17 @@ func (p *anthropicProvider) Step(ctx context.Context, system string, msgs []Mess
 	default:
 		params.OutputConfig.Effort = anthropic.BetaOutputConfigEffort(p.effort)
 	}
-	for _, t := range tools {
+	for i, t := range tools {
 		props, _ := t.Schema["properties"]
-		var req []string
-		if r, ok := t.Schema["required"].([]string); ok {
-			req = r
-		}
 		tp := anthropic.BetaToolParam{
-			Name:        t.Name,
-			Description: param.NewOpt(t.Description),
-			InputSchema: anthropic.BetaToolInputSchemaParam{Properties: props, Required: req},
+			Name:          t.Name,
+			Description:   param.NewOpt(t.Description),
+			InputSchema:   anthropic.BetaToolInputSchemaParam{Properties: props, Required: schemaRequired(t.Schema["required"])},
+			InputExamples: t.InputExamples,
+		}
+		// 在最后一个工具定义上放置缓存断点，配合 System 和末尾消息断点实现 3 级 Prompt Caching
+		if i == len(tools)-1 {
+			tp.CacheControl = anthropic.NewBetaCacheControlEphemeralParam()
 		}
 		params.Tools = append(params.Tools, anthropic.BetaToolUnionParam{OfTool: &tp})
 	}
@@ -104,7 +134,15 @@ func (p *anthropicProvider) Step(ctx context.Context, system string, msgs []Mess
 		case anthropic.BetaTextBlock:
 			texts = append(texts, v.Text)
 		case anthropic.BetaToolUseBlock:
-			out.Calls = append(out.Calls, ToolCall{ID: v.ID, Name: v.Name, Input: json.RawMessage(v.JSON.Input.Raw())})
+			raw := strings.TrimSpace(v.JSON.Input.Raw())
+			tc := ToolCall{ID: v.ID, Name: v.Name, Input: json.RawMessage(raw)}
+			if raw == "" {
+				tc.Input = json.RawMessage("{}")
+			} else if !json.Valid(tc.Input) {
+				tc.Input = json.RawMessage("{}")
+				tc.ParseError = "参数 JSON 不完整：" + Clip(raw, 200)
+			}
+			out.Calls = append(out.Calls, tc)
 		}
 	}
 	out.Text = strings.Join(texts, "\n")
@@ -115,6 +153,11 @@ func (p *anthropicProvider) Step(ctx context.Context, system string, msgs []Mess
 	case anthropic.BetaStopReasonMaxTokens:
 		if len(out.Calls) == 0 {
 			out.Text += "\n（回答太长被截断了）"
+		} else {
+			last := &out.Calls[len(out.Calls)-1]
+			if last.ParseError == "" {
+				last.ParseError = "模型输出达到单次最大长度限制，工具参数可能被截断"
+			}
 		}
 	}
 	return out, nil
@@ -179,6 +222,22 @@ func anthropicMessages(msgs []Message, model string, images bool) []anthropic.Be
 		}
 	}
 	flush()
+	// 在最后一条 user 消息的最后一个块上挂缓存断点，让多步工具循环持续命中历史前缀缓存
+	for i := len(out) - 1; i >= 0; i-- {
+		if out[i].Role == anthropic.BetaMessageParamRoleUser && len(out[i].Content) > 0 {
+			last := &out[i].Content[len(out[i].Content)-1]
+			cc := anthropic.NewBetaCacheControlEphemeralParam()
+			switch {
+			case last.OfText != nil:
+				last.OfText.CacheControl = cc
+			case last.OfToolResult != nil:
+				last.OfToolResult.CacheControl = cc
+			case last.OfImage != nil:
+				last.OfImage.CacheControl = cc
+			}
+			break
+		}
+	}
 	return out
 }
 
