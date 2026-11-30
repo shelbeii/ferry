@@ -23,21 +23,46 @@ import (
 //	ferry probe <目标> -c <临时配置> --create-user <用户名> → 在服务器上创建运行用户
 
 type probeTarget struct {
-	Name         string `json:"name"`
-	Host         string `json:"host"`
-	Port         int    `json:"port"`
-	User         string `json:"user"`
-	Auth         string `json:"auth"`
-	SudoAuth     string `json:"sudoAuth"`
-	IdentityFile string `json:"identityFile"`
+	Name              string `json:"name"`
+	Host              string `json:"host"`
+	Port              int    `json:"port"`
+	User              string `json:"user"`
+	Auth              string `json:"auth"`
+	SudoAuth          string `json:"sudoAuth"`
+	IdentityFile      string `json:"identityFile"`
+	LocalIdentityFile string `json:"localIdentityFile,omitempty"`
 	// Connection 从已有的连接填入：沿用它固定的主机公钥，私钥的相对路径按连接文件所在目录换算
 	Connection string `json:"connection"`
 }
 
-func probePath() string { return appdir.Path("new-project-probe.yaml") }
+func probePath(session string) string {
+	s := sanitizeProbeSession(session)
+	if s == "" {
+		return appdir.Path("new-project-probe.yaml")
+	}
+	return filepath.Join(appdir.SubDir("temp"), "probe-"+s+".yaml")
+}
+
+func sanitizeProbeSession(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+			b.WriteRune(r)
+			if b.Len() >= 48 {
+				break
+			}
+		}
+	}
+	return strings.Trim(b.String(), ".")
+}
 
 func probePrepareCmd(cio *cliIO, js *ui.JSON, fail func(error) int) int {
 	var in struct {
+		Session    string        `json:"session"`
 		ProjectDir string        `json:"projectDir"`
 		Targets    []probeTarget `json:"targets"`
 	}
@@ -70,7 +95,11 @@ func probePrepareCmd(cio *cliIO, js *ui.JSON, fail func(error) int) int {
 				t.HostKey = c.HostKey
 			}
 		}
-		if id := strings.TrimSpace(pt.IdentityFile); id != "" && t.Auth != "password" {
+		id := strings.TrimSpace(pt.IdentityFile)
+		if id == "" {
+			id = strings.TrimSpace(pt.LocalIdentityFile)
+		}
+		if id != "" && t.Auth != "password" {
 			if !filepath.IsAbs(id) && !strings.HasPrefix(id, "~") && base != "" {
 				id = filepath.Join(base, id)
 			}
@@ -83,14 +112,15 @@ func probePrepareCmd(cio *cliIO, js *ui.JSON, fail func(error) int) int {
 	if err != nil {
 		return fail(err)
 	}
+	dst := probePath(in.Session)
 	data = append([]byte("# Ferry 新建项目时「测试连接」用的临时配置，可以删除。\n"), data...)
-	if _, err := config.LoadContent(data, probePath()); err != nil {
+	if _, err := config.LoadContent(data, dst); err != nil {
 		return fail(err)
 	}
-	if err := appdir.WriteFileAtomic(probePath(), data, 0o600); err != nil {
+	if err := appdir.WriteFileAtomic(dst, data, 0o600); err != nil {
 		return fail(err)
 	}
-	return ok0(js, map[string]any{"path": filepath.ToSlash(probePath()), "targets": out})
+	return ok0(js, map[string]any{"path": filepath.ToSlash(dst), "targets": out})
 }
 
 func probeCmd(c *cli, cio *cliIO, js *ui.JSON, e *engine.Engine, fail func(error) int) int {

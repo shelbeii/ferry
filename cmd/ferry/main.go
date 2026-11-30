@@ -25,6 +25,7 @@ import (
 	"github.com/captain/ferry/internal/build"
 	"github.com/captain/ferry/internal/config"
 	"github.com/captain/ferry/internal/configcache"
+	"github.com/captain/ferry/internal/dbx"
 	"github.com/captain/ferry/internal/engine"
 	"github.com/captain/ferry/internal/jdk"
 	"github.com/captain/ferry/internal/nginxrt"
@@ -98,9 +99,9 @@ const usage = `ferry —— 后端 / 前端部署工具
   deploy   <目标>[,<目标>…] [应用…]  构建、上传、逐个切换；失败自动回滚该应用并停止后续应用和目标
   secrets  <目标> [list | set <应用> <变量> | unset <应用> <变量> | push [应用…]]
   secrets  <目标> keygen | team [status | init | add <公钥> | remove <公钥>]
-           [--batch N] [--canary N] [--observe 2m] [--on-failure stop|rollback]
-                                部署到多台时：每次 N 台同时切换；先切换 N 台、（观察一会儿后）确认再部署其余的；
-                                有一台失败时停下，或把这次已经切换的回滚到部署前的版本（默认用 ferry.yaml 的 rollout）
+           [--parallel] [--batch N|all] [--canary N] [--observe 2m] [--on-failure stop|rollback|continue]
+                                部署到多台时：--parallel 或 --batch all 全部同时切换，--batch N 每次 N 台；
+                                --canary 先切换 N 台确认后再部署其余的；--on-failure 选停下、回滚已切换的，或忽略失败继续其余（默认用 ferry.yaml 的 rollout）
   status   <目标> [应用…]        查看状态
   start | stop | restart <目标> [应用…]   stop 同时取消开机自启，start、restart 后恢复
   app-info <目标> <应用>         查看实际运行环境、进程、服务配置与部署位置
@@ -200,7 +201,7 @@ var valueFlags = map[string]bool{"pid": true, "c": true, "config": true, "to": t
 	"version": true, "channel": true, "component": true, "name": true, "dir": true, "port": true, "console-port": true, "memory": true, "grep": true, "context": true, "line": true, "unit": true, "container": true, "host": true, "vhost": true,
 	"variant": true, "package": true, "user": true, "java-dir": true, "in": true, "set": true, "cols": true, "rows": true, "kill": true, "conv": true, "scope": true, "mode": true, "decide": true, "approval": true, "days": true, "max-mb": true, "keep": true, "target": true, "network": true, "model": true, "effort": true, "rewind": true, "out": true, "create-user": true, "note": true, "timeout": true, "allow": true, "id": true, "notify": true, "interval": true, "disk": true, "cert-days": true, "mem": true, "load": true, "ping": true, "keep-files": true, "query": true,
 	"batch": true, "canary": true, "observe": true, "on-failure": true, "kind": true, "actor": true, "project": true, "action": true, "snapshot": true, "app": true,
-	"conf": true, "owner": true, "method": true, "challenge-id": true, "service": true}
+	"conf": true, "owner": true, "method": true, "challenge-id": true, "service": true, "spec": true}
 
 // repeatFlags 可以写几次的选项：值按行连起来
 var repeatFlags = map[string]bool{"conf": true}
@@ -215,11 +216,12 @@ var boolFlags = map[string]bool{
 	"sudo-if-needed":       true,
 	"verify":               true,
 	"allow-public-perms":   true,
+	"template":             true,
 	"y":                    true, "yes": true, "v": true, "verbose": true, "json": true, "skip-build": true, "full": true,
 	"no-rollback": true, "accept-new-host-key": true, "units": true, "h": true, "help": true, "f": true, "follow": true, "file": true, "write": true, "move": true, "from-env": true, "runs": true, "dry-run": true, "check": true, "keep-perms": true,
 	"public": true, "purge": true, "overwrite": true, "lower-case-tables": true, "main-log": true, "latest": true, "case": true, "all-files": true, "grep-all": true, "all": true, "keep-choice": true, "interrupt": true, "changes": true, "restart-docker": true,
 	"local": true, "fix-parents": true, "allow-changes": true, "major": true, "password": true, "default-key": true, "loaded-mark": true, "background": true, "sign": true, "force": true,
-	"ai": true, "restart": true, "tls": true, "page": true, "facets": true, "all-targets": true, "no-restart": true, "enable": true, "block": true,
+	"ai": true, "restart": true, "tls": true, "page": true, "facets": true, "all-targets": true, "no-restart": true, "enable": true, "block": true, "parallel": true,
 }
 
 func parseArgs(argv []string) (*cli, error) {
@@ -328,7 +330,7 @@ func run(argv []string, cio *cliIO) int {
 		return 0
 	case "init":
 		if !serving {
-			return cmdInit()
+			return cmdInit(c)
 		}
 	case "serve", "mcp":
 		fmt.Fprintf(cio.stderr, "ferry: %s 必须是第一个参数\n", cmd)
@@ -1812,17 +1814,114 @@ func inspect(f *config.File) map[string]any {
 	return out
 }
 
-func cmdInit() int {
-	if _, err := os.Stat(config.DefaultFileName); err == nil {
-		fmt.Fprintln(os.Stderr, "ferry: 当前目录已有 "+config.DefaultFileName)
-		return 1
+func cmdInit(c *cli) int {
+	outPath := config.DefaultFileName
+	if p := c.flags["config"]; p != "" {
+		outPath = p
 	}
-	if err := os.WriteFile(config.DefaultFileName, []byte(initTemplate), 0o644); err != nil {
+	content := initTemplate
+	detectedCount := 0
+	if !c.has("template") {
+		if d, err := scaffold.Detect("."); err == nil && len(d.Apps) > 0 {
+			spec := scaffold.Spec{
+				ProjectDir: d.Dir,
+				Project:    d.Project,
+				Targets: []scaffold.TargetSpec{{
+					Name: "prod", Host: "10.0.0.10", User: "root",
+					Root: "/opt/" + d.Project, RunAs: initRunAs(d.Project),
+				}},
+			}
+			webPort := 8081
+			for _, a := range d.Apps {
+				app := scaffold.AppSpec{
+					Name: a.Name, Type: a.Type, Workdir: a.Workdir, Command: a.Command, Env: a.Env,
+					Artifact: a.Artifact, SharedBuild: a.BuildGroup != "", BuildGroup: a.BuildGroup,
+					GroupCommand: a.GroupCommand, Module: a.Module, Port: a.Port, Proxy: a.Proxy,
+					Exec: a.Exec, ServiceEnv: a.ServiceEnv, Exclude: a.Exclude,
+					DockerBuild: a.DockerBuild, Dockerfile: a.Dockerfile, DockerImage: a.DockerImage,
+					DockerPorts: a.DockerPorts, ComposeFiles: a.ComposeFiles,
+				}
+				switch a.Type {
+				case "java":
+					if a.Java > 8 {
+						app.RuntimeJava = a.Java
+					} else {
+						app.RuntimeJava = 17
+					}
+					app.JvmArgs = []string{"-Xms256m", "-Xmx512m"}
+					app.FileLogs = true
+				case "static":
+					app.Port = webPort
+					webPort++
+				}
+				if a.Type != "static" && app.Port > 0 {
+					app.Health = "tcp"
+				} else {
+					app.Health = "none"
+				}
+				spec.Apps = append(spec.Apps, app)
+			}
+			if absOut, err := filepath.Abs(outPath); err == nil {
+				if generated, err := scaffold.Generate(spec, absOut); err == nil {
+					if _, verr := config.LoadContent([]byte(generated), absOut); verr == nil {
+						content = generated
+						detectedCount = len(d.Apps)
+					}
+				}
+			}
+		}
+	}
+	f, err := os.OpenFile(outPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			fmt.Fprintln(os.Stderr, "ferry: 当前目录已有 "+outPath)
+			return 1
+		}
 		fmt.Fprintln(os.Stderr, "ferry:", err)
 		return 1
 	}
-	fmt.Println("已生成 " + config.DefaultFileName + "，按注释修改后运行 ferry validate、ferry plan <目标>")
+	if _, err := f.WriteString(content); err != nil {
+		f.Close()
+		os.Remove(outPath)
+		fmt.Fprintln(os.Stderr, "ferry:", err)
+		return 1
+	}
+	if err := f.Close(); err != nil {
+		fmt.Fprintln(os.Stderr, "ferry:", err)
+		return 1
+	}
+	if detectedCount > 0 {
+		fmt.Printf("已按当前目录自动识别出的 %d 个应用生成 %s，填好服务器地址后运行 ferry validate、ferry plan prod\n", detectedCount, outPath)
+	} else {
+		fmt.Println("已生成 " + outPath + "，按注释修改后运行 ferry validate、ferry plan <目标>")
+	}
 	return 0
+}
+
+func initRunAs(project string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(project) {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '_', r == '-':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('-')
+		}
+	}
+	s := strings.Trim(b.String(), "-")
+	if s == "" || s == "root" {
+		return "app"
+	}
+	if s[0] >= '0' && s[0] <= '9' {
+		s = "app-" + s
+	}
+	if len(s) > 32 {
+		s = strings.TrimRight(s[:32], "-")
+	}
+	if s == "" || s == "root" {
+		return "app"
+	}
+	return s
 }
 
 // secretCmd ferry secret set|delete|status <目标> | --passphrase <私钥>
@@ -2202,7 +2301,7 @@ func fixMovedKeys(rep engine.Reporter, st settings.Settings, from string) {
 	}
 }
 
-// createCmd ferry create -c <路径> [--dry-run]：按向导填写的内容生成 ferry.yaml，先校验再写入，不覆盖已有文件。
+// createCmd ferry create -c <路径> [--dry-run|--check] [--spec <文件|->]：按向导填写的内容生成 ferry.yaml，先做静态与渲染校验再写入，不覆盖已有文件。
 func createCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, fail func(error) int) int {
 	path := c.flags["config"]
 	if path == "" {
@@ -2214,18 +2313,40 @@ func createCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, fail func(error
 	if c.has("check") { // 向导第一步：只看这个位置是不是已经有文件
 		return ok0(js, map[string]any{"path": filepath.ToSlash(path), "exists": fileExists(path)})
 	}
+	rawSpec := []byte(cio.getenv("FERRY_CREATE_VALUE"))
+	if sf := strings.TrimSpace(c.flags["spec"]); sf != "" {
+		var err error
+		if sf == "-" {
+			rawSpec, err = io.ReadAll(os.Stdin)
+		} else {
+			rawSpec, err = os.ReadFile(sf)
+		}
+		if err != nil {
+			return fail(fmt.Errorf("读取 --spec 失败：%w", err))
+		}
+	}
 	var spec scaffold.Spec
-	if err := json.Unmarshal([]byte(cio.getenv("FERRY_CREATE_VALUE")), &spec); err != nil {
-		return fail(fmt.Errorf("用环境变量 FERRY_CREATE_VALUE 提供向导的 JSON：%w", err))
+	if err := json.Unmarshal(rawSpec, &spec); err != nil {
+		return fail(fmt.Errorf("用环境变量 FERRY_CREATE_VALUE 或 --spec 提供向导的 JSON：%w", err))
 	}
 	content, err := scaffold.Generate(spec, path)
 	if err != nil {
 		return fail(err)
 	}
-	_, verr := config.LoadContent([]byte(content), path)
-	out := map[string]any{"path": filepath.ToSlash(path), "content": content, "exists": fileExists(path)}
+	cfgFile, verr := config.LoadContent([]byte(content), path)
+	var problems []string
 	if verr != nil {
-		out["problems"] = strings.Split(verr.Error(), "\n")
+		problems = append(problems, strings.Split(verr.Error(), "\n")...)
+	} else if rerr := engine.ValidateSpecs(cfgFile); rerr != nil {
+		verr = rerr
+		problems = append(problems, strings.Split(rerr.Error(), "\n")...)
+	}
+	out := map[string]any{"path": filepath.ToSlash(path), "content": content, "exists": fileExists(path)}
+	if len(problems) > 0 {
+		out["problems"] = problems
+	}
+	if cfgFile != nil && len(cfgFile.Warnings) > 0 {
+		out["warnings"] = cfgFile.WarningLines()
 	}
 	if c.has("dry-run") {
 		return ok0(js, out)
@@ -2251,10 +2372,42 @@ func createCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, fail func(error
 	if err := f.Close(); err != nil {
 		return fail(err)
 	}
+	// 来自本机连接数据目录的私钥：自动保存到本机设置（local.json），保持共享 ferry.yaml 干净可提交 Git
+	if err := writeCreateLocal(cfgFile, spec); err != nil {
+		out["localWarning"] = "项目已创建，但写入本机私钥设置失败：" + err.Error()
+	}
 	if con != nil {
 		con.OK("已生成 %s", path)
 	}
 	return ok0(js, out)
+}
+
+func writeCreateLocal(f *config.File, spec scaffold.Spec) error {
+	if f == nil {
+		return nil
+	}
+	local := &config.Local{Targets: map[string]*config.LocalTarget{}}
+	for _, t := range spec.Targets {
+		if t.Auth == "password" {
+			continue
+		}
+		id := strings.TrimSpace(t.LocalIdentityFile)
+		if id == "" || strings.TrimSpace(t.IdentityFile) != "" {
+			continue
+		}
+		absKey, err := filepath.Abs(f.LocalPath(id))
+		if err != nil {
+			return err
+		}
+		local.Targets[t.Name] = &config.LocalTarget{Auth: "key", IdentityFile: absKey}
+	}
+	if len(local.Targets) == 0 {
+		return nil
+	}
+	if err := config.CheckLocal(f, local); err != nil {
+		return err
+	}
+	return config.WriteLocal(f, local)
 }
 
 func fileExists(p string) bool { _, err := os.Stat(p); return err == nil }
@@ -2300,6 +2453,7 @@ func secretAccountCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, fail fun
 		if cio.pool != nil {
 			cio.pool.InvalidateCredential(c.flags["account"])
 		}
+		dbx.Default.CloseByCredential(c.flags["account"])
 		if rest, ok := strings.CutPrefix(c.flags["account"], secret.KindAIInput+":"); ok {
 			// AI 助手里填的：内存里的也忘掉（ai-input:<对话>:<名字>）
 			if conv, name, ok := strings.Cut(rest, ":"); ok {

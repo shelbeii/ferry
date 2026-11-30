@@ -3,20 +3,28 @@ package main
 import (
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/captain/ferry/internal/engine"
 )
 
-// rolloutFlags deploy 的 --batch、--canary、--observe、--on-failure（没给的用 ferry.yaml 的 rollout）。
+// rolloutFlags deploy 的 --parallel、--batch、--canary、--observe、--on-failure（没给的用 ferry.yaml 的 rollout）。
 func rolloutFlags(flags map[string]string) (engine.RolloutOptions, error) {
 	var o engine.RolloutOptions
-	if v := flags["batch"]; v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil || n < 1 {
-			return o, fmt.Errorf("--batch 写一次切换几台（≥1）：%q", v)
+	if flags["parallel"] == "true" {
+		o.Parallel = true
+	}
+	if v := strings.TrimSpace(flags["batch"]); v != "" {
+		if strings.EqualFold(v, "all") {
+			o.Parallel = true
+		} else {
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 1 {
+				return o, fmt.Errorf("--batch 写一次切换几台（≥1 或 all）：%q", v)
+			}
+			o.Batch = n
 		}
-		o.Batch = n
 	}
 	if v := flags["canary"]; v != "" {
 		n, err := strconv.Atoi(v)
