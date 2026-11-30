@@ -1,13 +1,24 @@
 package remote
 
 import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/pkg/sftp"
+	"golang.org/x/crypto/ssh"
 )
 
 // 连接断了、卡住了可以重新连接后接着传；没权限、磁盘满不行
@@ -50,4 +61,478 @@ func TestChunkSizeFor(t *testing.T) {
 	if got := chunkSizeFor(32 << 20); got != chunkSize {
 		t.Fatalf("32MB 文件应使用 4MB 切片，实际 %d", got)
 	}
+}
+
+func TestSliceTasksProgressiveTail(t *testing.T) {
+	size := int64(121 << 20)
+	tasks := sliceTasks([]UploadItem{{Size: size}}, nil)
+	if len(tasks) == 0 {
+		t.Fatal("切片不应为空")
+	}
+	// 前段应为 4 MB，尾段应缩小为 512 KB 减少慢连接拖尾
+	if tasks[0].length != chunkSize {
+		t.Fatalf("首片应为 4MB，实际 %d", tasks[0].length)
+	}
+	if tasks[len(tasks)-1].length != tailChunkSize {
+		t.Fatalf("尾片应缩小为 512KB，实际 %d", tasks[len(tasks)-1].length)
+	}
+	var cursor int64
+	for _, tk := range tasks {
+		if tk.offset != cursor || tk.length <= 0 {
+			t.Fatalf("切片不连续：offset=%d want=%d len=%d", tk.offset, cursor, tk.length)
+		}
+		cursor += tk.length
+	}
+	if cursor != size {
+		t.Fatalf("总覆盖长度 %d != %d", cursor, size)
+	}
+	// 断点续传：跳过已完成切片，其余切片 offset/length 完全一致
+	st := &UploadState{}
+	st.init()
+	st.mark(0, tasks[0].offset, tasks[0].length)
+	st.mark(0, tasks[len(tasks)-1].offset, tasks[len(tasks)-1].length)
+	rest := sliceTasks([]UploadItem{{Size: size}}, st)
+	if len(rest) != len(tasks)-2 {
+		t.Fatalf("应跳过 2 片，实际剩余 %d / %d", len(rest), len(tasks))
+	}
+}
+
+func TestConnInFlightSlots(t *testing.T) {
+	if s := connInFlightSlots(1, 0); s != writeAhead {
+		t.Fatalf("单连接应使用完整 writeAhead=%d，实际 %d", writeAhead, s)
+	}
+	if s := connInFlightSlots(12, 0); s < minConnInFlight || s*12*writeSize > 5<<20 {
+		t.Fatalf("12 路总在途预算应受控，单路槽位=%d（总计 %d B）", s, s*12*writeSize)
+	}
+	old := writeAhead
+	writeAhead = 1
+	defer func() { writeAhead = old }()
+	if s := connInFlightSlots(4, 0); s != 1 {
+		t.Fatalf("writeAhead=1 时槽位应为 1，实际 %d", s)
+	}
+}
+
+// testSFTPServer 本机真实 SSH + SFTP 测试服务器，可选模拟单向网络延迟与共享上行带宽上限。
+type testSFTPServer struct {
+	addr *net.TCPAddr
+	key  ssh.PublicKey
+	dir  string
+}
+
+// tokenBucket 简单的共享带宽限速器，模拟多条 TCP 连接共享 VPN 出口带宽。
+type tokenBucket struct {
+	mu     sync.Mutex
+	rate   float64 // bytes/sec
+	tokens float64
+	burst  float64
+	last   time.Time
+}
+
+func newTokenBucket(bytesPerSec float64) *tokenBucket {
+	burst := max(bytesPerSec*0.15, float64(64<<10))
+	return &tokenBucket{rate: bytesPerSec, tokens: burst, burst: burst, last: time.Now()}
+}
+
+func (tb *tokenBucket) take(n int) {
+	for {
+		tb.mu.Lock()
+		now := time.Now()
+		tb.tokens = min(tb.burst, tb.tokens+now.Sub(tb.last).Seconds()*tb.rate)
+		tb.last = now
+		if tb.tokens >= float64(n) {
+			tb.tokens -= float64(n)
+			tb.mu.Unlock()
+			return
+		}
+		need := (float64(n) - tb.tokens) / tb.rate
+		tb.mu.Unlock()
+		time.Sleep(max(time.Millisecond, time.Duration(need*float64(time.Second))))
+	}
+}
+
+func startTestSFTPServer(t *testing.T, oneWayDelay time.Duration, sharedBW float64) *testSFTPServer {
+	t.Helper()
+	dir := t.TempDir()
+	_, priv, _ := ed25519.GenerateKey(rand.Reader)
+	signer, _ := ssh.NewSignerFromKey(priv)
+	cfg := &ssh.ServerConfig{
+		PasswordCallback: func(ssh.ConnMetadata, []byte) (*ssh.Permissions, error) { return nil, nil },
+	}
+	cfg.AddHostKey(signer)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+
+	var tb *tokenBucket
+	if sharedBW > 0 {
+		tb = newTokenBucket(sharedBW)
+	}
+
+	serveConn := func(raw net.Conn) {
+		defer raw.Close()
+		var nc net.Conn = raw
+		if oneWayDelay > 0 || tb != nil {
+			a, b := net.Pipe()
+			go relayPipe(b, raw, oneWayDelay, tb)
+			go relayPipe(raw, b, oneWayDelay, nil)
+			nc = a
+			defer a.Close()
+		}
+		sc, chans, reqs, err := ssh.NewServerConn(nc, cfg)
+		if err != nil {
+			return
+		}
+		defer sc.Close()
+		go ssh.DiscardRequests(reqs)
+		for newCh := range chans {
+			if newCh.ChannelType() != "session" {
+				newCh.Reject(ssh.UnknownChannelType, "")
+				continue
+			}
+			ch, chReqs, err := newCh.Accept()
+			if err != nil {
+				continue
+			}
+			go func(ch ssh.Channel, reqs <-chan *ssh.Request) {
+				defer ch.Close()
+				for req := range reqs {
+					if req.Type == "subsystem" && len(req.Payload) >= 4 && string(req.Payload[4:]) == "sftp" {
+						req.Reply(true, nil)
+						srv, err := sftp.NewServer(ch, sftp.WithServerWorkingDirectory(dir))
+						if err != nil {
+							return
+						}
+						_ = srv.Serve()
+						srv.Close()
+						return
+					}
+					req.Reply(false, nil)
+				}
+			}(ch, chReqs)
+		}
+	}
+
+	go func() {
+		for {
+			nc, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go serveConn(nc)
+		}
+	}()
+
+	return &testSFTPServer{addr: ln.Addr().(*net.TCPAddr), key: signer.PublicKey(), dir: dir}
+}
+
+func relayPipe(dst, src net.Conn, delay time.Duration, tb *tokenBucket) {
+	defer dst.Close()
+	if delay <= 0 && tb == nil {
+		_, _ = io.Copy(dst, src)
+		return
+	}
+	type pkt struct {
+		at time.Time
+		b  []byte
+	}
+	q := make(chan pkt, 4096)
+	go func() {
+		defer dst.Close()
+		for p := range q {
+			if d := time.Until(p.at); d > 0 {
+				time.Sleep(d)
+			}
+			if _, err := dst.Write(p.b); err != nil {
+				return
+			}
+		}
+	}()
+	buf := make([]byte, 32<<10)
+	for {
+		n, err := src.Read(buf)
+		if n > 0 {
+			if tb != nil {
+				tb.take(n)
+			}
+			q <- pkt{at: time.Now().Add(delay), b: append([]byte(nil), buf[:n]...)}
+		}
+		if err != nil {
+			close(q)
+			return
+		}
+	}
+}
+
+func (s *testSFTPServer) dial(ctx context.Context) (*Client, error) {
+	return DialContext(ctx, Options{
+		Host:     "127.0.0.1",
+		Port:     s.addr.Port,
+		User:     "root",
+		Auth:     "password",
+		Password: func() (string, error) { return "p", nil },
+		HostKey:  ssh.FingerprintSHA256(s.key),
+		Timeout:  5 * time.Second,
+	})
+}
+
+func writeRandomFile(t *testing.T, dir, name string, size int64) (string, string) {
+	t.Helper()
+	p := filepath.Join(dir, name)
+	data := make([]byte, size)
+	if _, err := rand.Read(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(data)
+	return p, hex.EncodeToString(sum[:])
+}
+
+func fileSHA256(t *testing.T, p string) string {
+	t.Helper()
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func TestUploadParallelWithOptionsZeroWaitAndIntegrity(t *testing.T) {
+	srv := startTestSFTPServer(t, 0, 0)
+	primary, err := srv.dial(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer primary.Close()
+
+	local, wantSHA := writeRandomFile(t, t.TempDir(), "app.jar", 6<<20+12345)
+
+	var (
+		progBeforeExtra atomic.Bool
+		extraJoined     atomic.Bool
+		extraHealthy    atomic.Int32
+		dialCalls       atomic.Int32
+	)
+	err = UploadParallelWithOptions(context.Background(), primary, UploadOptions{
+		MaxStreams: 3,
+		DialExtra: func(ctx context.Context) (*Client, error) {
+			dialCalls.Add(1)
+			select {
+			case <-time.After(60 * time.Millisecond):
+			case <-ctx.Done():
+				return nil, ErrCanceled
+			}
+			return srv.dial(ctx)
+		},
+		OnStreamAdded: func(int) { extraJoined.Store(true) },
+		OnExtraDone: func(c *Client, healthy bool) {
+			if healthy {
+				extraHealthy.Add(1)
+			}
+			c.Close()
+		},
+	}, []UploadItem{{Local: local, Remote: "app.jar", Mode: 0o640, Size: 6<<20 + 12345}}, nil, func(done int64, _ string) {
+		if done > 0 && !extraJoined.Load() {
+			progBeforeExtra.Store(true)
+		}
+	})
+	if err != nil {
+		t.Fatalf("UploadParallelWithOptions 失败：%v", err)
+	}
+	if !progBeforeExtra.Load() {
+		t.Fatal("主连接应在额外连接握手完成前 0 等待就开始上传")
+	}
+	if gotSHA := fileSHA256(t, filepath.Join(srv.dir, "app.jar")); gotSHA != wantSHA {
+		t.Fatalf("SHA256 不一致：got=%s want=%s", gotSHA, wantSHA)
+	}
+	if dialCalls.Load() > 0 && extraJoined.Load() && extraHealthy.Load() == 0 {
+		t.Fatal("已加入的额外连接结束后应标为健康")
+	}
+}
+
+func TestUploadParallelExtraConnDropRequeues(t *testing.T) {
+	srv := startTestSFTPServer(t, 5*time.Millisecond, 0)
+	primary, err := srv.dial(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer primary.Close()
+	extra, err := srv.dial(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const size = 6 << 20
+	local, wantSHA := writeRandomFile(t, t.TempDir(), "requeue.bin", size)
+
+	var (
+		dropped        atomic.Bool
+		reportedHealth atomic.Bool
+	)
+	reportedHealth.Store(true)
+	err = UploadParallelWithOptions(context.Background(), primary, UploadOptions{
+		Extra:      []*Client{extra},
+		MaxStreams: 2,
+		OnExtraDone: func(c *Client, healthy bool) {
+			reportedHealth.Store(healthy)
+			c.Close()
+		},
+	}, []UploadItem{{Local: local, Remote: "requeue.bin", Mode: 0o644, Size: size}}, nil, func(done int64, _ string) {
+		if done >= 1<<20 && dropped.CompareAndSwap(false, true) {
+			extra.Close()
+		}
+	})
+	if err != nil {
+		t.Fatalf("额外连接中途断开不应导致整次上传失败，应无缝重放切片完成：%v", err)
+	}
+	if !dropped.Load() {
+		t.Fatal("未触发额外连接断开")
+	}
+	if reportedHealth.Load() {
+		t.Fatal("已断开的额外连接不应报告为 healthy=true")
+	}
+	if gotSHA := fileSHA256(t, filepath.Join(srv.dir, "requeue.bin")); gotSHA != wantSHA {
+		t.Fatalf("SHA256 不一致：got=%s want=%s", gotSHA, wantSHA)
+	}
+}
+
+func TestUploadParallelPrimaryDropResumes(t *testing.T) {
+	srv := startTestSFTPServer(t, 5*time.Millisecond, 0)
+	primary, err := srv.dial(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const size = 5 << 20
+	local, wantSHA := writeRandomFile(t, t.TempDir(), "resume.bin", size)
+	st := &UploadState{}
+
+	var dropped atomic.Bool
+	err = UploadParallelWithOptions(context.Background(), primary, UploadOptions{MaxStreams: 1},
+		[]UploadItem{{Local: local, Remote: "resume.bin", Mode: 0o644, Size: size}}, st, func(done int64, _ string) {
+			if done >= 2<<20 && dropped.CompareAndSwap(false, true) {
+				primary.Close()
+			}
+		})
+	if err == nil || !ConnLost(err) {
+		t.Fatalf("主连接断开应返回 ConnLost，实际：%v", err)
+	}
+	if st.Done() == 0 || st.Done() >= size {
+		t.Fatalf("应已保留部分完成切片的断点，实际 done=%d / %d", st.Done(), size)
+	}
+
+	// 重连后用同一个 UploadState 续传剩余切片
+	primary2, err := srv.dial(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer primary2.Close()
+	if err := UploadParallelWithOptions(context.Background(), primary2, UploadOptions{MaxStreams: 1},
+		[]UploadItem{{Local: local, Remote: "resume.bin", Mode: 0o644, Size: size}}, st, nil); err != nil {
+		t.Fatalf("续传失败：%v", err)
+	}
+	if gotSHA := fileSHA256(t, filepath.Join(srv.dir, "resume.bin")); gotSHA != wantSHA {
+		t.Fatalf("续传后 SHA256 不一致：got=%s want=%s", gotSHA, wantSHA)
+	}
+}
+
+func TestDialContextCancelAbortsHandshake(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			nc, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer nc.Close() // 接受连接后保持静默
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err = DialContext(ctx, Options{
+		Host:     "127.0.0.1",
+		Port:     ln.Addr().(*net.TCPAddr).Port,
+		User:     "root",
+		Auth:     "password",
+		Password: func() (string, error) { return "p", nil },
+		HostKey:  "SHA256:x",
+		Timeout:  5 * time.Second,
+	})
+	if !errors.Is(err, ErrCanceled) {
+		t.Fatalf("ctx 取消应返回 ErrCanceled，实际：%v", err)
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("DialContext 取消响应太慢：%v", d)
+	}
+}
+
+func TestUploadParallelAdaptiveRampStopsOnSaturatedLink(t *testing.T) {
+	// 模拟 90 ms RTT（单向 45 ms）+ 共享上行 4 MB/s 的 VPN 链路
+	oldRamp, oldRemain, oldSize := dialRampWindow, dialMinRemainTime, dialMinRemainSize
+	dialRampWindow = 300 * time.Millisecond
+	dialMinRemainTime = 500 * time.Millisecond
+	dialMinRemainSize = 1 << 20
+	t.Cleanup(func() {
+		dialRampWindow, dialMinRemainTime, dialMinRemainSize = oldRamp, oldRemain, oldSize
+	})
+
+	srv := startTestSFTPServer(t, 45*time.Millisecond, 4<<20)
+	primary, err := srv.dial(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer primary.Close()
+
+	const size = 10 << 20
+	local, wantSHA := writeRandomFile(t, t.TempDir(), "vpn.jar", size)
+
+	var (
+		dialed   atomic.Int32
+		maxAct   atomic.Int32
+		prevDone atomic.Int64
+	)
+	start := time.Now()
+	err = UploadParallelWithOptions(context.Background(), primary, UploadOptions{
+		MaxStreams: 12,
+		DialExtra: func(ctx context.Context) (*Client, error) {
+			dialed.Add(1)
+			return srv.dial(ctx)
+		},
+		OnStreamAdded: func(cur int) {
+			for {
+				old := maxAct.Load()
+				if int32(cur) <= old || maxAct.CompareAndSwap(old, int32(cur)) {
+					break
+				}
+			}
+		},
+		OnExtraDone: func(c *Client, _ bool) { c.Close() },
+	}, []UploadItem{{Local: local, Remote: "vpn.jar", Mode: 0o644, Size: size}}, nil, func(done int64, _ string) {
+		if done < prevDone.Load() {
+			t.Errorf("正常上传时进度不应回退：%d < %d", done, prevDone.Load())
+		}
+		prevDone.Store(done)
+	})
+	dur := time.Since(start)
+	if err != nil {
+		t.Fatalf("高延迟限速上传失败：%v", err)
+	}
+	if gotSHA := fileSHA256(t, filepath.Join(srv.dir, "vpn.jar")); gotSHA != wantSHA {
+		t.Fatalf("SHA256 不一致")
+	}
+	// 在共享 4 MB/s 限速链路上，自适应扩路不应无脑建满全部 11 条额外连接
+	if dialed.Load() >= 11 {
+		t.Fatalf("共享带宽饱和时应提前止步，不应盲目建满 11 条额外连接（实际 dialed=%d, maxActive=%d）", dialed.Load(), maxAct.Load())
+	}
+	mbps := float64(size) / (1 << 20) / dur.Seconds()
+	t.Logf("90ms RTT + 4 MB/s 共享限速：10 MB 耗时 %v（均速 %.2f MB/s，额外建连 %d 条，最高 %d 路）",
+		dur.Round(time.Millisecond), mbps, dialed.Load(), maxAct.Load())
 }

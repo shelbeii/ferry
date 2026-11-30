@@ -322,12 +322,14 @@ func (c *FileClient) UploadTree(ctx context.Context, locals []string, dir string
 			return
 		}
 		mode := os.FileMode(0o644)
-		if st, err := s.Stat(it.remote); err == nil {
-			mode = st.Mode().Perm() // 覆盖时保留原来的权限
+		if overwrite {
+			if st, err := s.Stat(it.remote); err == nil {
+				mode = st.Mode().Perm() // 覆盖时保留原来的权限
+			}
 		}
 		name := strings.TrimPrefix(strings.TrimPrefix(it.remote, dir), "/")
 		var sent int64
-		err := uploadFile(tr.ctx, s, it.local, it.remote, mode, overwrite, func(d, _ int64) {
+		err := uploadFile(tr.ctx, s, it.local, it.remote, mode, overwrite, false, func(d, _ int64) {
 			tr.add(name, d-sent)
 			sent = d
 		})

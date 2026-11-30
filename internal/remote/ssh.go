@@ -104,6 +104,17 @@ func KnownHostsFile() string { return appdir.KnownHosts() }
 
 // Dial 建立连接。
 func Dial(o Options) (*Client, error) {
+	return DialContext(context.Background(), o)
+}
+
+// DialContext 建立连接；ctx 取消时立即中止 TCP 连接或 SSH 握手。
+func DialContext(ctx context.Context, o Options) (*Client, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return nil, ErrCanceled
+	}
 	if o.Port == 0 {
 		o.Port = 22
 	}
@@ -138,8 +149,11 @@ func Dial(o Options) (*Client, error) {
 		return nil
 	}
 	cfg := &ssh.ClientConfig{User: o.User, Auth: auth, HostKeyCallback: verified, HostKeyAlgorithms: algos, Timeout: o.Timeout}
-	c, err := dialSSH(addr, cfg, hd)
+	c, err := dialSSHContext(ctx, addr, cfg, hd)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ErrCanceled
+		}
 		var uh *UnknownHostError
 		if errors.As(err, &uh) {
 			return nil, uh
@@ -223,10 +237,17 @@ func (h *handshakeDeadline) done() {
 
 // dialSSH 同 ssh.Dial，但握手和登录限时（见 handshakeTimeout）。
 func dialSSH(addr string, cfg *ssh.ClientConfig, hd *handshakeDeadline) (*ssh.Client, error) {
-	nc, err := net.DialTimeout("tcp", addr, cfg.Timeout)
+	return dialSSHContext(context.Background(), addr, cfg, hd)
+}
+
+func dialSSHContext(ctx context.Context, addr string, cfg *ssh.ClientConfig, hd *handshakeDeadline) (*ssh.Client, error) {
+	d := net.Dialer{Timeout: cfg.Timeout}
+	nc, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, err
 	}
+	stop := context.AfterFunc(ctx, func() { nc.Close() })
+	defer stop()
 	hd.start(nc)
 	sc, chans, reqs, err := ssh.NewClientConn(nc, addr, cfg)
 	if err != nil {
@@ -897,6 +918,11 @@ func (l *limitedBuffer) Write(p []byte) (int, error) {
 
 // ---------------------------------------------------------------- SFTP
 
+// sftpPacketSize SFTP 单包数据上限：32,768 - 128 = 32,640 字节。
+// 留出 SFTP WRITE 头部开销，确保每个 SFTP 包完整装进单条 32 KB SSH 通道包（channelMaxPacket），
+// 消除 pkg/sftp 默认 32,768 字节每次触发多发一个 ~25 字节残包的双倍加密/分包开销。
+const sftpPacketSize = 32*1024 - 128
+
 func (c *Client) Files() *FileClient {
 	f := &FileClient{sftpClient: c.sftpClient}
 	if c.ssh != nil {
@@ -909,7 +935,7 @@ func (c *Client) Files() *FileClient {
 func FilesOverPipe(ctx context.Context, p *Pipe) (*FileClient, func(), error) {
 	openCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	stopOpen := context.AfterFunc(openCtx, func() { p.Close() })
-	s, err := sftp.NewClientPipe(p.Out, p.In, sftp.UseConcurrentWrites(true), sftp.MaxConcurrentRequestsPerFile(64))
+	s, err := sftp.NewClientPipe(p.Out, p.In, sftp.UseConcurrentWrites(true), sftp.MaxConcurrentRequestsPerFile(64), sftp.MaxPacket(sftpPacketSize))
 	stopOpen()
 	openErr := openCtx.Err()
 	cancel()
@@ -963,7 +989,7 @@ func (c *Client) sftpClient() (*sftp.Client, error) {
 	}
 	var s *sftp.Client
 	err := c.onSessionConn(func(conn *ssh.Client) (err error) {
-		s, err = sftp.NewClient(conn, sftp.UseConcurrentWrites(true), sftp.MaxConcurrentRequestsPerFile(64))
+		s, err = sftp.NewClient(conn, sftp.UseConcurrentWrites(true), sftp.MaxConcurrentRequestsPerFile(64), sftp.MaxPacket(sftpPacketSize))
 		return err
 	})
 	if err != nil {
@@ -987,10 +1013,19 @@ func (c *Client) UploadContext(ctx context.Context, local, remotePath string, mo
 	if err != nil {
 		return err
 	}
-	return uploadFile(ctx, s, local, remotePath, mode, true, progress)
+	return uploadFile(ctx, s, local, remotePath, mode, true, false, progress)
 }
 
-func uploadFile(ctx context.Context, s *sftp.Client, local, remotePath string, mode os.FileMode, overwrite bool, progress Progress) error {
+// UploadStageContext 上传到已具备 0700 权限的私有暂存目录：省去写入前冗余的 Chmod(0600) 往返。
+func (c *Client) UploadStageContext(ctx context.Context, local, remotePath string, mode os.FileMode, progress Progress) error {
+	s, err := c.sftpClient()
+	if err != nil {
+		return err
+	}
+	return uploadFile(ctx, s, local, remotePath, mode, true, true, progress)
+}
+
+func uploadFile(ctx context.Context, s *sftp.Client, local, remotePath string, mode os.FileMode, overwrite, privateDir bool, progress Progress) error {
 	src, err := os.Open(local)
 	if err != nil {
 		return err
@@ -1007,8 +1042,10 @@ func uploadFile(ctx context.Context, s *sftp.Client, local, remotePath string, m
 	}
 	defer s.Remove(tmp)
 	defer dst.Close()
-	if err := dst.Chmod(0o600); err != nil {
-		return err
+	if !privateDir {
+		if err := dst.Chmod(0o600); err != nil {
+			return err
+		}
 	}
 	r := &countingReader{ctx: ctx, r: src, size: st.Size(), progress: progress}
 	if _, err := dst.ReadFrom(r); err != nil {
@@ -1017,8 +1054,10 @@ func uploadFile(ctx context.Context, s *sftp.Client, local, remotePath string, m
 		}
 		return fmt.Errorf("上传 %s：%w", filepath.Base(local), err)
 	}
-	if err := dst.Chmod(mode); err != nil {
-		return err
+	if privateDir || mode.Perm() != 0o600 {
+		if err := dst.Chmod(mode); err != nil {
+			return err
+		}
 	}
 	if err := dst.Close(); err != nil {
 		return err

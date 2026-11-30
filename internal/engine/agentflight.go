@@ -434,7 +434,7 @@ type agentStage struct {
 const (
 	agentStageTTL   = 30 * time.Minute
 	agentStageLimit = 64
-	agentMaxStreams = 3
+	agentMaxStreams = 4
 )
 
 var (
@@ -562,32 +562,51 @@ func (e *Engine) uploadAgent(s *session, sha string, data []byte, ext string) (s
 		if e.ctx().Err() != nil {
 			return st.stageDir, st.remotePath, stageKey, ErrCanceled
 		}
-		var extra []*remote.Client
-		if streams > 1 && attempt == 0 {
-			opts := s.opts
-			opts.OnNewHostKey = nil
-			if opts.Timeout == 0 || opts.Timeout > 8*time.Second {
-				opts.Timeout = 8 * time.Second
-			}
-			for i := 1; i < streams; i++ {
-				if e.ctx().Err() != nil {
-					break
-				}
-				ec, derr := remote.Dial(opts)
-				if derr != nil {
-					break
-				}
-				extra = append(extra, ec)
-			}
-		}
 		if prev := st.state.Done(); prev > 0 && prev < total {
 			e.Rep.Info("继续上传服务器端组件 agent（已传 %s / %s）", humanBytes(prev), humanBytes(total))
 			e.Rep.Progress("agent", prev, total)
 		}
 
+		useStreams := streams
+		if attempt > 0 {
+			useStreams = 1
+		}
+		var cached []*remote.Client
+		if useStreams > 1 && s.conn != nil {
+			cached = s.conn.takeUploadExtras(useStreams - 1)
+		}
+		opts := s.opts
+		opts.OnNewHostKey = nil
+		if opts.Timeout == 0 || opts.Timeout > 8*time.Second {
+			opts.Timeout = 8 * time.Second
+		}
+		uopts := remote.UploadOptions{
+			Extra:      cached,
+			MaxStreams: useStreams,
+			OnExtraDone: func(c *remote.Client, healthy bool) {
+				if s.conn != nil {
+					s.conn.releaseUploadExtra(c, healthy && e.Pool != nil)
+				} else if c != nil {
+					c.Close()
+				}
+			},
+		}
+		if useStreams > 1 && opts.Host != "" {
+			uopts.DialExtra = func(dctx context.Context) (*remote.Client, error) {
+				ec, derr := remote.DialContext(dctx, opts)
+				if derr != nil {
+					return nil, derr
+				}
+				if s.conn != nil {
+					s.conn.trackUploadExtra(ec)
+				}
+				return ec, nil
+			}
+		}
+
 		var progMu sync.Mutex
 		var lastEmit time.Time
-		uerr := remote.UploadParallel(e.ctx(), s.c, extra, []remote.UploadItem{{
+		uerr := remote.UploadParallelWithOptions(e.ctx(), s.c, uopts, []remote.UploadItem{{
 			Local:  tmpLocal.Name(),
 			Remote: st.remotePath,
 			Mode:   0o700,
@@ -601,9 +620,6 @@ func (e *Engine) uploadAgent(s *session, sha string, data []byte, ext string) (s
 			lastEmit = time.Now()
 			e.Rep.Progress("agent", done, total)
 		})
-		for _, ec := range extra {
-			ec.Close()
-		}
 		if uerr == nil {
 			e.Rep.Progress("agent", total, total)
 			return st.stageDir, st.remotePath, stageKey, nil

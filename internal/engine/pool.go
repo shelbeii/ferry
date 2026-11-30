@@ -602,6 +602,10 @@ func (p *Pool) snapshotForServer(hostFingerprint, remoteIP string, remotePort in
 			}
 			return refs[i].Target < refs[j].Target
 		})
+		extraPorts := ent.cn.c.ExtraLocalPorts()
+		if up := ent.cn.uploadExtraLocalPorts(); len(up) > 0 {
+			extraPorts = append(append([]int(nil), extraPorts...), up...)
+		}
 		out = append(out, poolConnSnap{
 			Conn:            ent.cn,
 			Label:           ent.cn.label,
@@ -609,7 +613,7 @@ func (p *Pool) snapshotForServer(hostFingerprint, remoteIP string, remotePort in
 			RemoteIP:        rip,
 			RemotePort:      rport,
 			PrimaryPort:     ent.cn.c.LocalPort(),
-			ExtraPorts:      ent.cn.c.ExtraLocalPorts(),
+			ExtraPorts:      extraPorts,
 			RemoteAgentPID:  ent.cn.remoteAgentPID(),
 			Refs:            refs,
 			InUse:           ent.users,

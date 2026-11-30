@@ -2,7 +2,6 @@ package engine
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,6 +14,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/klauspost/compress/gzip"
+	"github.com/klauspost/compress/zstd"
 
 	"github.com/captain/ferry/internal/agentbin"
 	"github.com/captain/ferry/internal/config"
@@ -70,16 +72,28 @@ type conn struct {
 	// 按文件操作身份缓存主目录（登录用户 / sudo:root 各自独立），减少每次 ListDir 的 SFTP REALPATH(".")
 	homeMu    sync.Mutex
 	homeCache map[string]string
+
+	// 额外上传连接短时复用池：常驻连接池（桌面版）下连续部署免重复 SSH 握手，空闲 60 秒自动关闭
+	uploadPoolMu    sync.Mutex
+	uploadPool      []*remote.Client
+	uploadPoolTimer *time.Timer
+	uploadPoolIdle  time.Duration
+	uploadActive    map[*remote.Client]struct{}
 }
 
-const defaultSudoSftpIdle = 2 * time.Minute
+const (
+	defaultSudoSftpIdle   = 2 * time.Minute
+	defaultUploadPoolIdle = 60 * time.Second
+	maxCachedUploadExtras = 6
+)
 
-// close 关闭连接及其上缓存的提权 SFTP、进行中的 agent 准备和常驻 agent。
+// close 关闭连接及其上缓存的提权 SFTP、进行中的 agent 准备、额外上传连接和常驻 agent。
 func (c *conn) close() {
 	if c == nil {
 		return
 	}
 	c.cancelAgentFlight()
+	c.closeUploadPool()
 	c.closeSudoFiles()
 	c.srvMu.Lock()
 	srv := c.srv
@@ -91,6 +105,145 @@ func (c *conn) close() {
 	if c.c != nil {
 		c.c.Close()
 	}
+}
+
+func (c *conn) uploadPoolIdleDuration() time.Duration {
+	if c.uploadPoolIdle > 0 {
+		return c.uploadPoolIdle
+	}
+	return defaultUploadPoolIdle
+}
+
+// takeUploadExtras 从短时缓存取出最多 n 条仍存活的额外上传连接，立刻投入传输（0 握手等待）。
+func (c *conn) takeUploadExtras(n int) []*remote.Client {
+	if c == nil || n <= 0 {
+		return nil
+	}
+	c.uploadPoolMu.Lock()
+	defer c.uploadPoolMu.Unlock()
+	if c.uploadPoolTimer != nil {
+		c.uploadPoolTimer.Stop()
+		c.uploadPoolTimer = nil
+	}
+	var out []*remote.Client
+	var remain []*remote.Client
+	for _, cl := range c.uploadPool {
+		if cl == nil || !cl.Alive() {
+			if cl != nil {
+				go cl.Close()
+			}
+			continue
+		}
+		if len(out) < n {
+			out = append(out, cl)
+		} else {
+			remain = append(remain, cl)
+		}
+	}
+	c.uploadPool = remain
+	if len(out) > 0 {
+		if c.uploadActive == nil {
+			c.uploadActive = map[*remote.Client]struct{}{}
+		}
+		for _, cl := range out {
+			c.uploadActive[cl] = struct{}{}
+		}
+	}
+	if len(c.uploadPool) > 0 {
+		c.armUploadPoolTimerLocked()
+	}
+	return out
+}
+
+// trackUploadExtra 登记后台新建立的活跃上传连接（供 ferry who 识别为 ferry-pool）。
+func (c *conn) trackUploadExtra(cl *remote.Client) {
+	if c == nil || cl == nil {
+		return
+	}
+	c.uploadPoolMu.Lock()
+	if c.uploadActive == nil {
+		c.uploadActive = map[*remote.Client]struct{}{}
+	}
+	c.uploadActive[cl] = struct{}{}
+	c.uploadPoolMu.Unlock()
+}
+
+// releaseUploadExtra 上传结束后归还额外连接：keep 为 true 且健康时短时保活，否则立即关闭。
+func (c *conn) releaseUploadExtra(cl *remote.Client, keep bool) {
+	if cl == nil {
+		return
+	}
+	if c == nil {
+		cl.Close()
+		return
+	}
+	c.uploadPoolMu.Lock()
+	delete(c.uploadActive, cl)
+	if !keep || !cl.Alive() || (c.c != nil && !c.c.Alive()) || len(c.uploadPool) >= maxCachedUploadExtras {
+		c.uploadPoolMu.Unlock()
+		cl.Close()
+		return
+	}
+	c.uploadPool = append(c.uploadPool, cl)
+	c.armUploadPoolTimerLocked()
+	c.uploadPoolMu.Unlock()
+}
+
+func (c *conn) armUploadPoolTimerLocked() {
+	if c.uploadPoolTimer != nil {
+		c.uploadPoolTimer.Stop()
+	}
+	d := c.uploadPoolIdleDuration()
+	c.uploadPoolTimer = time.AfterFunc(d, func() {
+		c.closeUploadPool()
+	})
+}
+
+func (c *conn) closeUploadPool() {
+	if c == nil {
+		return
+	}
+	c.uploadPoolMu.Lock()
+	if c.uploadPoolTimer != nil {
+		c.uploadPoolTimer.Stop()
+		c.uploadPoolTimer = nil
+	}
+	cached := c.uploadPool
+	c.uploadPool = nil
+	c.uploadPoolMu.Unlock()
+	for _, cl := range cached {
+		if cl != nil {
+			cl.Close()
+		}
+	}
+}
+
+// uploadExtraLocalPorts 返回正在参与或短时保活的额外上传连接的本机源端口（供 ferry who 归类）。
+func (c *conn) uploadExtraLocalPorts() []int {
+	if c == nil {
+		return nil
+	}
+	c.uploadPoolMu.Lock()
+	defer c.uploadPoolMu.Unlock()
+	if len(c.uploadPool) == 0 && len(c.uploadActive) == 0 {
+		return nil
+	}
+	ports := make([]int, 0, len(c.uploadPool)+len(c.uploadActive))
+	for _, cl := range c.uploadPool {
+		if cl != nil && cl.Alive() {
+			if p := cl.LocalPort(); p > 0 {
+				ports = append(ports, p)
+			}
+		}
+	}
+	for cl := range c.uploadActive {
+		if cl != nil && cl.Alive() {
+			if p := cl.LocalPort(); p > 0 {
+				ports = append(ports, p)
+			}
+		}
+	}
+	return ports
 }
 
 func (c *conn) closeSudoFiles() {
@@ -373,25 +526,51 @@ func (s *session) reconnect() error {
 	return nil
 }
 
-// gzipped 各架构 agent 压缩后的内容（同一个进程里只压缩一次）。
-var gzipped sync.Map
+// compressedAgent 各架构 agent 压缩后的内容（按 arch|sha|alg 缓存，同一进程里只压缩一次）。
+var compressedAgent sync.Map
 
-func gzipAgent(arch string, data []byte) []byte {
-	if v, ok := gzipped.Load(arch); ok {
-		return v.([]byte)
+func compressAgent(arch, sha, alg string, data []byte) (out []byte, ext, label string) {
+	switch alg {
+	case "zstd":
+		key := arch + "|" + sha + "|zstd"
+		if v, ok := compressedAgent.Load(key); ok {
+			return v.([]byte), ".zst", "，已压缩（zstd）"
+		}
+		enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedBestCompression))
+		if err == nil {
+			b := enc.EncodeAll(data, make([]byte, 0, len(data)/3))
+			enc.Close()
+			if len(b) > 0 && len(b) < len(data) {
+				compressedAgent.Store(key, b)
+				return b, ".zst", "，已压缩（zstd）"
+			}
+		}
+		return data, "", ""
+	case "gzip":
+		key := arch + "|" + sha + "|gzip"
+		if v, ok := compressedAgent.Load(key); ok {
+			return v.([]byte), ".gz", "，已压缩"
+		}
+		var buf bytes.Buffer
+		zw, err := gzip.NewWriterLevel(&buf, gzip.DefaultCompression)
+		if err == nil {
+			_, _ = zw.Write(data)
+			if zw.Close() == nil && buf.Len() > 0 && buf.Len() < len(data) {
+				b := buf.Bytes()
+				compressedAgent.Store(key, b)
+				return b, ".gz", "，已压缩"
+			}
+		}
+		return data, "", ""
+	default:
+		return data, "", ""
 	}
-	var buf bytes.Buffer
-	zw, _ := gzip.NewWriterLevel(&buf, gzip.DefaultCompression)
-	zw.Write(data)
-	zw.Close()
-	gzipped.Store(arch, buf.Bytes())
-	return buf.Bytes()
 }
 
 // ensureAgent 确认服务器上有这个版本的 agent，没有就上传。agent 内容不随应用版本变化（只在 agent 代码改了时才重新上传），
-// 上传压缩后的文件（约为原来的 36%，经 VPN 等慢速网络时差别明显），支持多路并行与断点续传，在服务器上解压并校验。
+// 优先使用 zstd 压缩（无 zstd 时退回 gzip，压缩后约为原来的 28%～36%），支持 0 等待多路并行与断点续传，在服务器上解压并校验。
 func (e *Engine) ensureAgent(s *session) error {
-	// 一次往返：架构、有没有 gzip、ferry 组件目录及其上级是否归 root 且他人不可写（agent 以 root 运行，不能放在别人能替换的地方），
+	// 一次往返：架构、有没有 zstd/gzip、ferry 组件目录及其上级是否归 root 且他人不可写（agent 以 root 运行，不能放在别人能替换的地方），
 	// 以及这个版本的 agent 在不在、能不能运行（在的话不用再单独问一次）
 	e.Rep.Step("检查服务器组件 %s", s.label)
 	paths := map[string]string{}
@@ -420,7 +599,7 @@ func (e *Engine) ensureAgent(s *session) error {
 	if s.passwordSudo() {
 		prefix = ""
 	}
-	check := fmt.Sprintf(`uname -m; command -v gzip >/dev/null 2>&1 && echo has-gzip || echo no-gzip; `+
+	check := fmt.Sprintf(`uname -m; command -v zstd >/dev/null 2>&1 && echo has-zstd || { command -v gzip >/dev/null 2>&1 && echo has-gzip || echo no-compress; }; `+
 		`unsafe=0; d=%[1]s; while [ -n "$d" ] && [ "$d" != / ]; do if [ -e "$d" ] || [ -L "$d" ]; then u=$(stat -c %%u "$d"); m=$(stat -c %%a "$d"); `+
 		`if [ "$u" != 0 ] || [ $((0$m & 022)) -ne 0 ]; then echo "unsafe $d $u $m"; unsafe=1; fi; fi; d=$(dirname "$d"); done; `+
 		`case "$(uname -m)" in x86_64|amd64) arch=amd64; a=%[2]s; want=%[3]s; size=%[4]d;; aarch64|arm64) arch=arm64; a=%[5]s; want=%[6]s; size=%[7]d;; *) arch=;; esac; `+
@@ -472,7 +651,15 @@ func (e *Engine) ensureAgent(s *session) error {
 	default:
 		return fmt.Errorf("不支持的服务器架构 %s", m)
 	}
-	hasGzip := len(lines) > 1 && lines[1] == "has-gzip"
+	alg := ""
+	if len(lines) > 1 {
+		switch lines[1] {
+		case "has-zstd":
+			alg = "zstd"
+		case "has-gzip":
+			alg = "gzip"
+		}
+	}
 	bin, err := agentbin.Get(s.arch)
 	if err != nil {
 		return err
@@ -495,12 +682,8 @@ func (e *Engine) ensureAgent(s *session) error {
 	if e.DisableAgentInstall {
 		return errors.New("服务器组件需要由用户在 Ferry 中安装或更新，AI 工具不会自动安装")
 	}
-	data, ext := bin.Data, ""
-	if hasGzip {
-		data, ext = gzipAgent(s.arch, bin.Data), ".gz"
-	}
-	e.Rep.Info("首次连接这个版本：上传 ferry 的服务器端组件 agent（linux/%s，%s%s），之后不再重复上传", s.arch, humanBytes(int64(len(data))),
-		map[bool]string{true: "，已压缩", false: ""}[hasGzip])
+	data, ext, compLabel := compressAgent(s.arch, bin.SHA256, alg, bin.Data)
+	e.Rep.Info("首次连接这个版本：上传 ferry 的服务器端组件 agent（linux/%s，%s%s），之后不再重复上传", s.arch, humanBytes(int64(len(data))), compLabel)
 	stageDir, remotePath, stageKey, err := e.uploadAgent(s, bin.SHA256, data, ext)
 	if err != nil {
 		if stageDir == "" && remotePath != "" {
@@ -512,7 +695,10 @@ func (e *Engine) ensureAgent(s *session) error {
 	}
 	e.Rep.Step("正在校验并安装服务器端组件 agent…")
 	unpack := "cat -- " + shQuote(remotePath)
-	if hasGzip {
+	switch ext {
+	case ".zst":
+		unpack = "zstd -dc -- " + shQuote(remotePath)
+	case ".gz":
 		unpack = "gzip -dc -- " + shQuote(remotePath)
 	}
 	cleanCmd := "rm -f -- " + shQuote(remotePath)
