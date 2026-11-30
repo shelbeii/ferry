@@ -205,7 +205,7 @@ func (cl *Client) Rows(ctx context.Context, dbName, schema, table string, o Brow
 	if o.Offset > 0 {
 		page += fmt.Sprintf(" OFFSET %d", o.Offset)
 	}
-	r, err := cl.readQuery(ctx, dbName, q+page, args, o.Limit)
+	r, err := cl.readQuery(ctx, dbName, q+page, args, o.Limit, strings.TrimSpace(o.Where) != "")
 	if err != nil {
 		return nil, err
 	}
@@ -229,31 +229,44 @@ func (cl *Client) Count(ctx context.Context, dbName, schema, table string, o Bro
 	if err != nil {
 		return 0, err
 	}
-	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		return 0, cl.explain(err)
-	}
-	defer tx.Rollback()
 	var n int64
-	if err := tx.QueryRowContext(ctx, q, args...).Scan(&n); err != nil {
+	if strings.TrimSpace(o.Where) != "" {
+		// 有用户手写 WHERE 时仍放进只读事务，避免表达式副作用改数据
+		tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			return 0, cl.explain(err)
+		}
+		defer tx.Rollback()
+		if err := tx.QueryRowContext(ctx, q, args...).Scan(&n); err != nil {
+			return 0, cl.explain(err)
+		}
+		return n, nil
+	}
+	if err := db.QueryRowContext(ctx, q, args...).Scan(&n); err != nil {
 		return 0, cl.explain(err)
 	}
 	return n, nil
 }
 
-// readQuery 在只读事务里执行一条查询（表数据、筛选：用户写的条件不应该能改数据）。
-func (cl *Client) readQuery(ctx context.Context, dbName, q string, args []any, max int) (*Result, error) {
+// readQuery 执行一条表数据查询。只有带手写 WHERE 时才包只读事务（防止手写条件含写副作用），
+// 纯浏览/翻页/排序/结构化筛选直接执行单条 SELECT，避免每次多出 BEGIN + ROLLBACK 两次往返。
+func (cl *Client) readQuery(ctx context.Context, dbName, q string, args []any, max int, useReadOnlyTx bool) (*Result, error) {
 	db, err := cl.DB(ctx, dbName)
 	if err != nil {
 		return nil, err
 	}
 	start := time.Now()
-	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		return nil, cl.explain(err)
+	var rows *sql.Rows
+	if useReadOnlyTx {
+		tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			return nil, cl.explain(err)
+		}
+		defer tx.Rollback()
+		rows, err = tx.QueryContext(ctx, q, args...)
+	} else {
+		rows, err = db.QueryContext(ctx, q, args...)
 	}
-	defer tx.Rollback()
-	rows, err := tx.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, cl.explain(err)
 	}

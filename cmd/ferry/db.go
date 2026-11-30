@@ -5,21 +5,38 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/captain/ferry/internal/config"
 	"github.com/captain/ferry/internal/dbx"
 	"github.com/captain/ferry/internal/engine"
 	"github.com/captain/ferry/internal/proto"
+	"github.com/captain/ferry/internal/safe"
 	"github.com/captain/ferry/internal/secret"
 	"github.com/captain/ferry/internal/settings"
 	"github.com/captain/ferry/internal/ui"
 )
+
+var bgAuditWG sync.WaitGroup
+
+func waitBgAudit(timeout time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		bgAuditWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(timeout):
+	}
+}
 
 // 「数据库」：保存的数据库连接，浏览、查询、改数据、建表改表、导出（桌面版左下角）。
 //
@@ -183,6 +200,12 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 		return "", false, nil
 	}
 	open := func(cn *dbx.Conn, fresh bool) (*dbx.Client, func(), error) {
+		// 热路径：已打开且配置未变的连接直接复用，避免每次翻页/刷新都串行查系统凭据库或读配置。
+		if !fresh && cn != nil && cn.ID != "" {
+			if cl, release, ok := dbx.Default.OpenCached(cn, cio.getenv(dbx.PasswordEnv(cn.ID))); ok {
+				return cl, release, nil
+			}
+		}
 		pw, have, err := password(cn, fresh)
 		if err != nil {
 			return nil, nil, err
@@ -643,6 +666,35 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 			obj += " / " + db
 		}
 		if cn.Via != nil {
+			// 常驻 serve 模式下走 SSH 写远程审计放到后台执行，避免保存改动 / 执行写语句时卡住界面刷新。
+			if cio.served {
+				via := *cn.Via
+				settingsCopy := st
+				pool := cio.pool
+				getenv := cio.getenv
+				bgAuditWG.Add(1)
+				safe.Go("记录数据库审计", func() {
+					defer bgAuditWG.Done()
+					bgCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+					defer cancel()
+					if f, ferr := config.LoadWithLocal(via.Config); ferr == nil {
+						e := &engine.Engine{
+							File:             f,
+							Rep:              ui.NewConsoleTo(io.Discard, false),
+							Settings:         settingsCopy,
+							AcceptNewHostKey: settingsCopy.Connect.AcceptNewHostKey,
+							Pool:             pool,
+							Ctx:              bgCtx,
+							Getenv:           getenv,
+						}
+						e.Audit(via.Target, kind, obj, detail, err)
+						return
+					}
+					e := &engine.Engine{Settings: settingsCopy, Getenv: getenv}
+					engine.AuditLocal(e.Actor(), kind, obj, detail, err)
+				})
+				return
+			}
 			if e, eerr := newEngine(cn.Via); eerr == nil {
 				e.Audit(cn.Via.Target, kind, obj, detail, err)
 				return
@@ -735,7 +787,7 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 		if err := needTable(); err != nil {
 			return fail(err)
 		}
-		ti, err := cl.TableInfo(ctx, db, req.Schema, req.Table)
+		ti, err := cl.TableInfoCached(ctx, db, req.Schema, req.Table, 30*time.Second)
 		if err != nil {
 			return fail(err)
 		}

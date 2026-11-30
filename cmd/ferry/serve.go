@@ -44,6 +44,7 @@ func serve(in io.Reader, out io.Writer) int {
 	safe.Go("清理临时文件", func() { appdir.CleanTemp(24 * time.Hour) })
 	pool := engine.NewPool(st.IdleTimeout())
 	defer pool.Close()
+	defer waitBgAudit(3 * time.Second)
 	dbx.Default.Keep() // 「数据库」的连接在请求之间留着，空闲 10 分钟后关
 	defer dbx.Default.Close("")
 	defer engine.CloseForwards(0) // 「打开网页」经 SSH 转发开的本机端口

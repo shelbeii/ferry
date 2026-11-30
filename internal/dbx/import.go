@@ -113,6 +113,7 @@ func (cl *Client) ImportSQL(ctx context.Context, dbName string, o ImportSQLOptio
 		return nil, cl.explain(err)
 	}
 	defer conn.Close()
+	defer cl.invalidateTableInfo(dbName)
 	id := cl.connID(ctx, conn)
 	start := time.Now()
 	res := &ImportResult{}
@@ -145,7 +146,7 @@ func (cl *Client) ImportSQL(ctx context.Context, dbName string, o ImportSQLOptio
 				s, n = batchSQLInserts(kind, stmts[i:], batchBytes)
 			}
 			res.Stmts += int64(n)
-			r := cl.runOne(ctx, conn, dbName, id, s, 1)
+			r, _ := cl.runOne(ctx, conn, dbName, id, s, 1)
 			if r.Error != "" {
 				res.Failed += int64(n)
 				if len(res.Errors) < 20 {

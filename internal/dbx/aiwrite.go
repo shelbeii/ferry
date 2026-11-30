@@ -433,6 +433,7 @@ func (cl *Client) AIExec(ctx context.Context, dbName string, stmts []string) (*A
 	if err != nil {
 		return nil, err
 	}
+	defer cl.invalidateTableInfo(dbName)
 	ctx, cancel := context.WithTimeout(ctx, AIWriteTimeout)
 	defer cancel()
 	if kind == ClickHouse || kind == Dameng && reDDL.MatchString(stmtFlat(kind, stmts[0])) {

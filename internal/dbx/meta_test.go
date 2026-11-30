@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestPGTablesDetailOmitsRedundantTotalSize(t *testing.T) {
@@ -146,7 +147,7 @@ func TestPGTableParallelMetadataAndTablesDetailSum(t *testing.T) {
 				{"public", "orders", "r", int64(12000), nil, "订单", "", nil, int64(40960), int64(16384), "", "", "", "postgres"},
 			}, nil
 		case strings.Contains(q, "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1"):
-			return []string{"k", "c"}, [][]driver.Value{{"r", "订单表"}}, nil
+			return []string{"k", "c", "vd"}, [][]driver.Value{{"r", "订单表", ""}}, nil
 		case strings.Contains(q, "FROM pg_attribute"):
 			return []string{"n", "t", "nul", "def", "cm", "id", "gen", "col"}, [][]driver.Value{
 				{"id", "bigint", false, "nextval('orders_id_seq'::regclass)", "主键", "", "", nil},
@@ -185,5 +186,125 @@ func TestPGTableParallelMetadataAndTablesDetailSum(t *testing.T) {
 	}
 	if len(ti.PrimaryKey) != 1 || ti.PrimaryKey[0] != "id" || !strings.Contains(ti.DDL, "CHECK (amount >= 0)") {
 		t.Fatalf("PG DDL/主键异常：pk=%v ddl=%s", ti.PrimaryKey, ti.DDL)
+	}
+}
+
+func TestMySQLTableSingleWaveAllFourQueriesAndView(t *testing.T) {
+	// 4 路并发栅栏：只有 4 条元数据查询同时发出（而不是先串行 TABLES 再并发 3 条），栅栏才会放行。
+	var arrived atomic.Int32
+	allArrived := make(chan struct{})
+	waitBarrier := func() error {
+		if arrived.Add(1) == 4 {
+			close(allArrived)
+		}
+		select {
+		case <-allArrived:
+			return nil
+		case <-time.After(2 * time.Second):
+			return errors.New("mysqlTable 未在单轮内 4 路并发")
+		}
+	}
+
+	var queries atomic.Int32
+	db := openMetaMockDB(t, func(q string) ([]string, [][]driver.Value, error) {
+		queries.Add(1)
+		if err := waitBarrier(); err != nil {
+			return nil, nil, err
+		}
+		switch {
+		case strings.Contains(q, "information_schema.TABLES"):
+			return []string{"t", "c", "e", "col"}, [][]driver.Value{{"VIEW", "VIEW", "", "utf8mb4_general_ci"}}, nil
+		case strings.Contains(q, "information_schema.COLUMNS"):
+			return []string{"n", "ct", "dt", "nul", "def", "ex", "k", "cm", "col"}, [][]driver.Value{
+				{"id", "bigint", "bigint", "NO", nil, "", "", "", "utf8mb4_general_ci"},
+			}, nil
+		case strings.Contains(q, "information_schema.STATISTICS"):
+			return []string{"in", "nu", "cn", "sp", "it"}, nil, nil
+		case strings.Contains(q, "SHOW CREATE TABLE"):
+			// MySQL 视图在 SHOW CREATE TABLE 时直接返回 4 列，无需再发 SHOW CREATE VIEW
+			return []string{"View", "Create View", "character_set_client", "collation_connection"}, [][]driver.Value{
+				{"v_users", "CREATE VIEW `v_users` AS select 1", "utf8mb4", "utf8mb4_general_ci"},
+			}, nil
+		default:
+			return nil, nil, errors.New("unexpected query: " + q)
+		}
+	})
+
+	ti, err := mysqlTable(context.Background(), db, "app", "v_users", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if queries.Load() != 4 || ti.Type != "view" || !strings.Contains(ti.DDL, "CREATE VIEW") || ti.Comment != "" {
+		t.Fatalf("MySQL 视图单轮查询结果异常：queries=%d ti=%+v", queries.Load(), ti)
+	}
+	if ti.Columns[0].Collation != "" {
+		t.Fatalf("与表默认排序规则相同的列应清空 Collation：%q", ti.Columns[0].Collation)
+	}
+
+	// 表不存在时返回友好的中文错误
+	dbMissing := openMetaMockDB(t, func(q string) ([]string, [][]driver.Value, error) {
+		if strings.Contains(q, "information_schema.TABLES") {
+			return []string{"t", "c", "e", "col"}, nil, nil
+		}
+		return nil, nil, errors.New("Table 'app.missing' doesn't exist")
+	})
+	if _, err := mysqlTable(context.Background(), dbMissing, "app", "missing", false); err == nil || !strings.Contains(err.Error(), "库 app 里没有表 missing") {
+		t.Fatalf("表不存在错误不符合预期：%v", err)
+	}
+}
+
+func TestPGTableSingleWaveViewAndMissing(t *testing.T) {
+	var arrived atomic.Int32
+	allArrived := make(chan struct{})
+	waitBarrier := func() error {
+		if arrived.Add(1) == 4 {
+			close(allArrived)
+		}
+		select {
+		case <-allArrived:
+			return nil
+		case <-time.After(2 * time.Second):
+			return errors.New("pgTable 未在单轮内 4 路并发")
+		}
+	}
+
+	var queries atomic.Int32
+	db := openMetaMockDB(t, func(q string) ([]string, [][]driver.Value, error) {
+		queries.Add(1)
+		if err := waitBarrier(); err != nil {
+			return nil, nil, err
+		}
+		switch {
+		case strings.Contains(q, "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1"):
+			return []string{"k", "c", "vd"}, [][]driver.Value{{"v", "视图说明", "SELECT 1 AS id;"}}, nil
+		case strings.Contains(q, "FROM pg_attribute"):
+			return []string{"n", "t", "nul", "def", "cm", "id", "gen", "col"}, [][]driver.Value{
+				{"id", "integer", true, nil, "", "", "", nil},
+			}, nil
+		case strings.Contains(q, "FROM pg_index"):
+			return []string{"n", "u", "p", "m", "d", "cols", "ex", "con"}, nil, nil
+		case strings.Contains(q, "FROM pg_constraint"):
+			return []string{"n", "t", "d"}, nil, nil
+		default:
+			return nil, nil, errors.New("unexpected pg query: " + q)
+		}
+	})
+
+	ti, err := pgTable(context.Background(), db, "public", "v_orders")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if queries.Load() != 4 || ti.Type != "view" || !strings.Contains(ti.DDL, "CREATE VIEW") || !strings.Contains(ti.DDL, "SELECT 1 AS id;") {
+		t.Fatalf("PG 视图单轮查询结果异常：queries=%d ti=%+v", queries.Load(), ti)
+	}
+
+	dbMissing := openMetaMockDB(t, func(q string) ([]string, [][]driver.Value, error) {
+		if strings.Contains(q, "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1") {
+			return []string{"k", "c", "vd"}, nil, nil
+		}
+		return nil, nil, errors.New(`relation "public.missing" does not exist`)
+	})
+	if _, err := pgTable(context.Background(), dbMissing, "public", "missing"); err == nil || !strings.Contains(err.Error(), "模式 public 里没有表 missing") {
+		t.Fatalf("PG 表不存在错误不符合预期：%v", err)
 	}
 }

@@ -23,6 +23,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo"
 
 	"github.com/captain/ferry/internal/safe"
+	"github.com/captain/ferry/internal/secret"
 )
 
 // Tunnel 经服务器转发（engine.Tunnel）。
@@ -45,6 +46,7 @@ const dialTimeout = 15 * time.Second
 type Client struct {
 	Conn     Conn
 	key      string
+	connKey  string // 不含密码的连接配置摘要（用于已打开连接的快速复用校验）
 	password string
 	tn       Tunnel
 	addr     string // 实际连的地址（容器时是查到的容器 IP）
@@ -53,6 +55,7 @@ type Client struct {
 	mu       sync.Mutex
 	dbs      map[string]*sql.DB
 	sessions map[string]*session
+	tiCache  map[string]cachedTableInfo
 	users    int
 	lastUsed time.Time
 	closed   bool
@@ -70,6 +73,14 @@ type Client struct {
 	mongo             *mongo.Client
 	mongoTransactions bool
 }
+
+type cachedTableInfo struct {
+	info *TableInfo
+	at   time.Time
+}
+
+// sessionPingInterval 查询窗口会话刚使用过不久时跳过前置 Ping（省 1 次 RTT），超时后再先 Ping 探活。
+var sessionPingInterval = 30 * time.Second
 
 type session struct {
 	db       string
@@ -140,6 +151,29 @@ func clientKey(c *Conn, password string) string {
 // ApprovalKey 绑定确认框所展示的连接配置和实际执行，避免确认期间连接被改到另一台库。
 func (c *Conn) ApprovalKey() string { return clientKey(c, "") }
 
+// OpenCached 若连接已打开且配置未变（且没有通过环境变量传入不同的新密码），直接复用，避免每次请求重复查系统凭据库或读配置。
+func (m *Manager) OpenCached(c *Conn, envPassword string) (*Client, func(), bool) {
+	if c == nil || c.ID == "" {
+		return nil, nil, false
+	}
+	ck := c.ApprovalKey()
+	m.mu.Lock()
+	if !m.keep {
+		m.mu.Unlock()
+		return nil, nil, false
+	}
+	cl := m.clients[c.ID]
+	if cl == nil || cl.connKey != ck || (cl.tn != nil && !cl.tn.Alive()) || (envPassword != "" && cl.password != envPassword) {
+		m.mu.Unlock()
+		return nil, nil, false
+	}
+	cl.mu.Lock()
+	cl.users++
+	cl.mu.Unlock()
+	m.mu.Unlock()
+	return cl, m.releaser(cl), true
+}
+
 // Open 取得打开着的连接（复用或新建）；用完调用 release。
 func (m *Manager) Open(ctx context.Context, c *Conn, password string, open OpenTunnel) (*Client, func(), error) {
 	key := clientKey(c, password)
@@ -202,7 +236,7 @@ func (m *Manager) Open(ctx context.Context, c *Conn, password string, open OpenT
 
 // connect 新建连接：经服务器时先打开通道，再连一次数据库（密码不对、连不上时现在就报错）。
 func connect(ctx context.Context, c *Conn, key, password string, open OpenTunnel) (*Client, error) {
-	cl := &Client{Conn: *c, key: key, password: password, dbs: map[string]*sql.DB{}, sessions: map[string]*session{}, users: 1, lastUsed: time.Now()}
+	cl := &Client{Conn: *c, key: key, connKey: c.ApprovalKey(), password: password, dbs: map[string]*sql.DB{}, sessions: map[string]*session{}, users: 1, lastUsed: time.Now()}
 	if c.Kind != SQLite {
 		cl.addr = c.Addr()
 	}
@@ -291,6 +325,28 @@ func (m *Manager) Close(id string) {
 	defer m.mu.Unlock()
 	for k, c := range m.clients {
 		if id == "" || k == id || strings.HasPrefix(k, id+"#") {
+			delete(m.clients, k)
+			c.close()
+		}
+	}
+}
+
+// CloseByCredential 系统凭据被删除或变更时，关闭受影响的缓存数据库连接。
+func (m *Manager) CloseByCredential(account string) {
+	if rest, ok := strings.CutPrefix(account, secret.KindDB+":"); ok {
+		id, _, _ := strings.Cut(rest, ":")
+		if id != "" {
+			m.Close(id)
+		}
+		return
+	}
+	if !strings.HasPrefix(account, secret.KindSoftware+":") {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for k, c := range m.clients {
+		if c.Conn.Software != "" {
 			delete(m.clients, k)
 			c.close()
 		}
@@ -480,9 +536,8 @@ func (cl *Client) pool(name string, role poolRole) (*sql.DB, error) {
 		}
 		// 明文密码只在 SSH 通道里、一定加密时允许
 		cfg.AllowCleartextPasswords = cl.tn != nil || cl.tlsMode() == TLSRequire || cl.tlsMode() == TLSVerify
-		if err := cfg.Apply(mysql.Charset("utf8mb4", "")); err != nil {
-			return nil, err
-		}
+		// go-sql-driver/mysql 默认在握手包里协商 utf8mb4_general_ci（defaultCollationID = 45），
+		// 不必再调用 mysql.Charset 额外发一次 SET NAMES utf8mb4 往返。
 		cfg.DialFunc = func(ctx context.Context, _, _ string) (net.Conn, error) { return cl.dial(ctx) }
 		cn, err := mysql.NewConnector(cfg)
 		if err != nil {
@@ -549,8 +604,10 @@ func (cl *Client) pool(name string, role poolRole) (*sql.DB, error) {
 		db.SetMaxIdleConns(1)
 		db.SetConnMaxIdleTime(time.Minute)
 	default:
-		db.SetMaxOpenConns(4)
-		db.SetMaxIdleConns(2)
+		// 打开表时 rows（1 条）+ TableInfo（最多 4 条并发查询）瞬时需要 5 条连接；
+		// 空闲上限与最大连接数对齐，避免每次并发查完元数据后立刻销毁连接、下次刷新重新握手建连。
+		db.SetMaxOpenConns(5)
+		db.SetMaxIdleConns(5)
 		db.SetConnMaxIdleTime(5 * time.Minute)
 	}
 	cl.dbs[key] = db
@@ -579,18 +636,85 @@ func (cl *Client) databaseName(name string) string {
 	return ""
 }
 
+func (cl *Client) tableInfoKey(dbName, schema, table string) string {
+	dbName = cl.databaseName(dbName)
+	if cl.Conn.Kind != MySQL && cl.Conn.Kind != ClickHouse && schema == "" {
+		switch cl.Conn.Kind {
+		case SQLServer:
+			schema = "dbo"
+		case SQLite:
+			schema = "main"
+		case Dameng:
+			schema = ""
+		default:
+			schema = "public"
+		}
+	}
+	return dbName + "\x00" + schema + "\x00" + table
+}
+
+func (cl *Client) cachedTableInfo(dbName, schema, table string, ttl time.Duration) (*TableInfo, bool) {
+	if ttl <= 0 {
+		return nil, false
+	}
+	key := cl.tableInfoKey(dbName, schema, table)
+	cl.mu.Lock()
+	defer cl.mu.Unlock()
+	entry, ok := cl.tiCache[key]
+	if !ok || time.Since(entry.at) > ttl {
+		return nil, false
+	}
+	return entry.info, true
+}
+
+func (cl *Client) cacheTableInfo(dbName, schema, table string, ti *TableInfo) {
+	if ti == nil {
+		return
+	}
+	key := cl.tableInfoKey(dbName, schema, table)
+	cl.mu.Lock()
+	if cl.tiCache == nil {
+		cl.tiCache = map[string]cachedTableInfo{}
+	}
+	cl.tiCache[key] = cachedTableInfo{info: ti, at: time.Now()}
+	cl.mu.Unlock()
+}
+
+func (cl *Client) invalidateTableInfo(dbName string) {
+	cl.mu.Lock()
+	defer cl.mu.Unlock()
+	if len(cl.tiCache) == 0 {
+		return
+	}
+	if dbName == "" {
+		clear(cl.tiCache)
+		return
+	}
+	prefix := cl.databaseName(dbName) + "\x00"
+	for k := range cl.tiCache {
+		if strings.HasPrefix(k, prefix) {
+			delete(cl.tiCache, k)
+		}
+	}
+}
+
 // Session 查询窗口的会话（同一个窗口里的语句用同一条连接：USE、SET、事务都保留）。sid 为空时临时取一条。
 func (cl *Client) Session(ctx context.Context, sid, dbName string) (*sql.Conn, func(), error) {
+	conn, release, _, err := cl.acquireSession(ctx, sid, dbName)
+	return conn, release, err
+}
+
+func (cl *Client) acquireSession(ctx context.Context, sid, dbName string) (*sql.Conn, func(), bool, error) {
 	if sid == "" {
 		db, err := cl.DB(ctx, dbName)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, false, err
 		}
 		c, err := db.Conn(ctx)
 		if err != nil {
-			return nil, nil, cl.explain(err)
+			return nil, nil, false, cl.explain(err)
 		}
-		return c, func() { c.Close() }, nil
+		return c, func() { c.Close() }, false, nil
 	}
 	cl.mu.Lock()
 	s := cl.sessions[sid]
@@ -599,17 +723,25 @@ func (cl *Client) Session(ctx context.Context, sid, dbName string) (*sql.Conn, f
 		delete(cl.sessions, sid)
 		s = nil
 	}
+	if s != nil && sessionPingInterval > 0 && time.Since(s.lastUsed) < sessionPingInterval {
+		s.lastUsed = time.Now()
+		conn := s.conn
+		cl.mu.Unlock()
+		return conn, func() {}, true, nil
+	}
 	cl.mu.Unlock()
 	if s != nil {
 		if err := s.conn.PingContext(ctx); err == nil {
 			cl.mu.Lock()
 			s.lastUsed = time.Now()
 			cl.mu.Unlock()
-			return s.conn, func() {}, nil
+			return s.conn, func() {}, false, nil
 		}
 		cl.mu.Lock()
 		s.conn.Close()
-		delete(cl.sessions, sid)
+		if cl.sessions[sid] == s {
+			delete(cl.sessions, sid)
+		}
 		cl.mu.Unlock()
 	}
 	cl.mu.Lock()
@@ -621,32 +753,40 @@ func (cl *Client) Session(ctx context.Context, sid, dbName string) (*sql.Conn, f
 	}
 	cl.mu.Unlock()
 	if open >= maxSessionsPerDB {
-		return nil, nil, fmt.Errorf("这个库已经有 %d 个查询窗口连着，关掉不用的查询窗口再试", open)
+		return nil, nil, false, fmt.Errorf("这个库已经有 %d 个查询窗口连着，关掉不用的查询窗口再试", open)
 	}
 	db, err := cl.pool(dbName, roleSession)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 	// 等连接时可以取消（连接建好以后就和这次请求无关了，一直留给这个窗口）
 	c, err := db.Conn(ctx)
 	if err != nil {
 		if ctx.Err() != nil {
-			return nil, nil, ctx.Err()
+			return nil, nil, false, ctx.Err()
 		}
-		return nil, nil, cl.explain(err)
+		return nil, nil, false, cl.explain(err)
 	}
 	id := cl.connID(ctx, c)
 	cl.mu.Lock()
 	if old := cl.sessions[sid]; old != nil && old.db == dbName { // 同一个窗口同时来了两个请求：留先建好的
 		cl.mu.Unlock()
 		c.Close()
-		return old.conn, func() {}, nil
+		return old.conn, func() {}, false, nil
 	} else if old != nil {
 		old.conn.Close()
 	}
 	cl.sessions[sid] = &session{db: dbName, conn: c, id: id, lastUsed: time.Now()}
 	cl.mu.Unlock()
-	return c, func() {}, nil
+	return c, func() {}, false, nil
+}
+
+func (cl *Client) touchSession(sid string) {
+	cl.mu.Lock()
+	if s := cl.sessions[sid]; s != nil {
+		s.lastUsed = time.Now()
+	}
+	cl.mu.Unlock()
 }
 
 // sessionID 查询窗口会话的连接编号。

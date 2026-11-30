@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Quote 标识符加引号：MySQL 用反引号，PostgreSQL 用双引号。
@@ -305,37 +306,43 @@ type TableInfo struct {
 	checks []string
 }
 
-// TableInfo 读表结构。
+// TableInfo 读表结构（总是从数据库实时读取，并刷新连接上的短时缓存供保存改动等后续操作复用）。
 func (cl *Client) TableInfo(ctx context.Context, dbName, schema, table string) (*TableInfo, error) {
 	db, err := cl.DB(ctx, dbName)
 	if err != nil {
 		return nil, err
 	}
+	var ti *TableInfo
 	switch cl.Conn.Kind {
 	case SQLServer:
-		ti, err := sqlServerTable(ctx, db, schema, table)
-		return ti, cl.explain(err)
+		ti, err = sqlServerTable(ctx, db, schema, table)
 	case SQLite:
-		ti, err := sqliteTable(ctx, db, table)
-		return ti, cl.explain(err)
+		ti, err = sqliteTable(ctx, db, table)
 	case ClickHouse:
-		ti, err := clickHouseTable(ctx, db, cl.databaseName(dbName), table)
-		return ti, cl.explain(err)
+		ti, err = clickHouseTable(ctx, db, cl.databaseName(dbName), table)
 	case Dameng:
-		ti, err := damengTable(ctx, db, schema, table)
-		return ti, cl.explain(err)
-	}
-	var ti *TableInfo
-	if cl.Conn.Kind == MySQL {
+		ti, err = damengTable(ctx, db, schema, table)
+	case MySQL:
 		ti, err = mysqlTable(ctx, db, dbName, table, cl.isMariaDB())
-	} else {
+	default:
 		ti, err = pgTable(ctx, db, schema, table)
 	}
 	if err != nil {
 		return nil, cl.explain(err)
 	}
-	ti.Key = rowKey(ti)
+	if cl.Conn.Kind == MySQL || postgresProtocol(cl.Conn.Kind) {
+		ti.Key = rowKey(ti)
+	}
+	cl.cacheTableInfo(dbName, schema, table, ti)
 	return ti, nil
+}
+
+// TableInfoCached 优先复用连接上在 ttl 内刚读过的表结构（如表格编辑「预览 → 保存」连续两次 apply），过期或失效时回源读取。
+func (cl *Client) TableInfoCached(ctx context.Context, dbName, schema, table string, ttl time.Duration) (*TableInfo, error) {
+	if ti, ok := cl.cachedTableInfo(dbName, schema, table, ttl); ok {
+		return ti, nil
+	}
+	return cl.TableInfo(ctx, dbName, schema, table)
 }
 
 func (cl *Client) isMariaDB() bool { return strings.Contains(strings.ToLower(cl.Version), "mariadb") }
@@ -381,38 +388,61 @@ func baseType(t string) string {
 	return t
 }
 
+func mysqlShowCreate(ctx context.Context, db *sql.DB, q string) (string, error) {
+	rows, err := db.QueryContext(ctx, q)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	cols, err := rows.Columns()
+	if err != nil {
+		return "", err
+	}
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return "", err
+		}
+		return "", sql.ErrNoRows
+	}
+	vals := make([]sql.NullString, len(cols))
+	ptrs := make([]any, len(cols))
+	for i := range vals {
+		ptrs[i] = &vals[i]
+	}
+	if err := rows.Scan(ptrs...); err != nil {
+		return "", err
+	}
+	if len(vals) < 2 {
+		return "", fmt.Errorf("SHOW CREATE 返回列数不足：%d", len(vals))
+	}
+	return vals[1].String, rows.Err()
+}
+
 func mysqlTable(ctx context.Context, db *sql.DB, dbName, table string, maria bool) (*TableInfo, error) {
 	ti := &TableInfo{Name: table, Type: "table", Columns: []ColumnInfo{}, Indexes: []IndexInfo{}, Foreign: []ForeignKey{}, PrimaryKey: []string{}}
-	var typ string
-	err := db.QueryRowContext(ctx, `SELECT TABLE_TYPE, IFNULL(TABLE_COMMENT, ''), IFNULL(ENGINE, ''), IFNULL(TABLE_COLLATION, '')
-		FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?`, dbName, table).Scan(&typ, &ti.Comment, &ti.Engine, &ti.Collation)
-	if err == sql.ErrNoRows {
-		return nil, fmt.Errorf("库 %s 里没有表 %s", dbName, table)
-	}
-	if err != nil {
-		return nil, err
-	}
-	if strings.Contains(typ, "VIEW") {
-		ti.Type = "view"
-		ti.Comment = ""
-	}
-	if i := strings.Index(ti.Collation, "_"); i > 0 {
-		ti.Charset = ti.Collation[:i]
-	}
-
-	// 列、索引、建表语句互不依赖，复用连接池并发查询，显著降低隧道 RTT 叠加。
+	// 表信息、列、索引、建表语句全部一次并发发出，避免先查 TABLES 再查其余三项产生两轮串行 RTT。
 	var (
+		typ        string
+		comment    string
+		engine     string
+		collation  string
 		cols       []ColumnInfo
 		indexes    []IndexInfo
 		primaryKey []string
 		ddl        string
 		foreign    []ForeignKey
+		errMeta    error
 		errCols    error
 		errIdx     error
 		errDDL     error
 		wg         sync.WaitGroup
 	)
-	wg.Add(3)
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		errMeta = db.QueryRowContext(ctx, `SELECT TABLE_TYPE, IFNULL(TABLE_COMMENT, ''), IFNULL(ENGINE, ''), IFNULL(TABLE_COLLATION, '')
+			FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?`, dbName, table).Scan(&typ, &comment, &engine, &collation)
+	}()
 	go func() {
 		defer wg.Done()
 		rows, err := db.QueryContext(ctx, `SELECT COLUMN_NAME, COLUMN_TYPE, DATA_TYPE, IS_NULLABLE, COLUMN_DEFAULT, IFNULL(EXTRA, ''), IFNULL(COLUMN_KEY, ''),
@@ -451,9 +481,6 @@ func mysqlTable(ctx context.Context, db *sql.DB, dbName, table string, maria boo
 				}
 			}
 			c.Extra = strings.Join(ex, " ")
-			if c.Collation == ti.Collation {
-				c.Collation = ""
-			}
 			c.Key = key == "PRI"
 			cols = append(cols, c)
 		}
@@ -504,21 +531,40 @@ func mysqlTable(ctx context.Context, db *sql.DB, dbName, table string, maria boo
 	}()
 	go func() {
 		defer wg.Done()
-		var name, createSQL string
-		if ti.Type == "view" {
-			var a, b string
-			if err := db.QueryRowContext(ctx, "SHOW CREATE VIEW "+TableName(MySQL, dbName, "", table)).Scan(&name, &createSQL, &a, &b); err != nil {
-				errDDL = err
-				return
-			}
-		} else if err := db.QueryRowContext(ctx, "SHOW CREATE TABLE "+TableName(MySQL, dbName, "", table)).Scan(&name, &createSQL); err != nil {
-			var a, b string
-			if err2 := db.QueryRowContext(ctx, "SHOW CREATE VIEW "+TableName(MySQL, dbName, "", table)).Scan(&name, &createSQL, &a, &b); err2 != nil {
-				errDDL = err
-				return
-			}
+		// SHOW CREATE TABLE 在 MySQL / MariaDB 上对表（2 列）和视图（4 列）都能直接返回，一次往返即可。
+		ddl, errDDL = mysqlShowCreate(ctx, db, "SHOW CREATE TABLE "+TableName(MySQL, dbName, "", table))
+	}()
+	wg.Wait()
+	if errMeta == sql.ErrNoRows {
+		return nil, fmt.Errorf("库 %s 里没有表 %s", dbName, table)
+	}
+	if errMeta != nil {
+		return nil, errMeta
+	}
+	ti.Comment, ti.Engine, ti.Collation = comment, engine, collation
+	if strings.Contains(typ, "VIEW") {
+		ti.Type = "view"
+		ti.Comment = ""
+	}
+	if i := strings.Index(ti.Collation, "_"); i > 0 {
+		ti.Charset = ti.Collation[:i]
+	}
+	if ti.Type == "view" && errDDL != nil {
+		if viewDDL, err2 := mysqlShowCreate(ctx, db, "SHOW CREATE VIEW "+TableName(MySQL, dbName, "", table)); err2 == nil {
+			ddl, errDDL = viewDDL, nil
 		}
-		ddl = createSQL
+	}
+	for _, e := range []error{errCols, errIdx, errDDL} {
+		if e != nil {
+			return nil, e
+		}
+	}
+	for i := range cols {
+		if cols[i].Collation == ti.Collation {
+			cols[i].Collation = ""
+		}
+	}
+	if ti.Type == "table" {
 		for _, line := range strings.Split(ddl, "\n") {
 			line = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(line), ","))
 			if strings.HasPrefix(line, "CONSTRAINT ") && strings.Contains(line, "FOREIGN KEY") {
@@ -527,12 +573,6 @@ func mysqlTable(ctx context.Context, db *sql.DB, dbName, table string, maria boo
 					foreign = append(foreign, ForeignKey{Name: strings.Trim(rest[:i], "`"), Def: strings.TrimSpace(rest[i:])})
 				}
 			}
-		}
-	}()
-	wg.Wait()
-	for _, e := range []error{errCols, errIdx, errDDL} {
-		if e != nil {
-			return nil, e
 		}
 	}
 	if cols != nil {
@@ -587,37 +627,30 @@ func pgTable(ctx context.Context, db *sql.DB, schema, table string) (*TableInfo,
 	}
 	ti := &TableInfo{Schema: schema, Name: table, Type: "table", Columns: []ColumnInfo{}, Indexes: []IndexInfo{}, Foreign: []ForeignKey{}, PrimaryKey: []string{}}
 	reg := TableName(Postgres, "", schema, table)
-	var kind string
-	var comment sql.NullString
-	err := db.QueryRowContext(ctx, `SELECT c.relkind::text, obj_description(c.oid, 'pg_class')
-		FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2`, schema, table).Scan(&kind, &comment)
-	if err == sql.ErrNoRows {
-		return nil, fmt.Errorf("模式 %s 里没有表 %s", schema, table)
-	}
-	if err != nil {
-		return nil, err
-	}
-	ti.Comment = comment.String
-	if kind == "v" || kind == "m" {
-		ti.Type = "view"
-	}
-
-	// 列、索引、约束（以及视图定义）并发查询，充分利用连接池降低 RTT。
+	// 表信息（含视图定义）、列、索引、约束全部一次并发查询，避免两轮串行 RTT。
 	var (
+		kind       string
+		comment    sql.NullString
+		viewDef    sql.NullString
 		cols       []ColumnInfo
 		indexes    []IndexInfo
 		primaryKey []string
 		pkName     string
 		foreign    []ForeignKey
 		checks     []string
-		viewDef    string
+		errMeta    error
 		errCols    error
 		errIdx     error
 		errCon     error
-		errView    error
 		wg         sync.WaitGroup
 	)
-	wg.Add(3)
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		errMeta = db.QueryRowContext(ctx, `SELECT c.relkind::text, obj_description(c.oid, 'pg_class'),
+				CASE WHEN c.relkind IN ('v', 'm') THEN pg_get_viewdef(c.oid, true) ELSE '' END
+			FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2`, schema, table).Scan(&kind, &comment, &viewDef)
+	}()
 	go func() {
 		defer wg.Done()
 		rows, err := db.QueryContext(ctx, `SELECT a.attname, format_type(a.atttypid, a.atttypmod), NOT a.attnotnull,
@@ -728,18 +761,21 @@ func pgTable(ctx context.Context, db *sql.DB, schema, table string) (*TableInfo,
 		}
 		errCon = crows.Err()
 	}()
-	if ti.Type == "view" {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			errView = db.QueryRowContext(ctx, `SELECT pg_get_viewdef($1::regclass, true)`, reg).Scan(&viewDef)
-		}()
-	}
 	wg.Wait()
-	for _, e := range []error{errCols, errIdx, errCon, errView} {
+	if errMeta == sql.ErrNoRows {
+		return nil, fmt.Errorf("模式 %s 里没有表 %s", schema, table)
+	}
+	if errMeta != nil {
+		return nil, errMeta
+	}
+	for _, e := range []error{errCols, errIdx, errCon} {
 		if e != nil {
 			return nil, e
 		}
+	}
+	ti.Comment = comment.String
+	if kind == "v" || kind == "m" {
+		ti.Type = "view"
 	}
 	if cols != nil {
 		ti.Columns = cols
@@ -766,7 +802,7 @@ func pgTable(ctx context.Context, db *sql.DB, schema, table string) (*TableInfo,
 		if kind == "m" {
 			word = "MATERIALIZED VIEW"
 		}
-		ti.DDL = "CREATE " + word + " " + reg + " AS\n" + viewDef
+		ti.DDL = "CREATE " + word + " " + reg + " AS\n" + viewDef.String
 		return ti, nil
 	}
 	ti.checks = checks

@@ -3,13 +3,18 @@ package dbx
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"regexp"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/go-sql-driver/mysql"
 )
 
 // Split 把一段 SQL 按分号拆成语句：跳过引号、注释里的分号，PostgreSQL 的 $$ 函数体；
@@ -330,7 +335,7 @@ func (cl *Client) Query(ctx context.Context, dbName, src string, o QueryOptions)
 	if o.Max <= 0 {
 		o.Max = 1000
 	}
-	conn, release, err := cl.Session(ctx, o.Session, dbName)
+	conn, release, skippedPing, err := cl.acquireSession(ctx, o.Session, dbName)
 	if err != nil {
 		return nil, err
 	}
@@ -340,8 +345,25 @@ func (cl *Client) Query(ctx context.Context, dbName, src string, o QueryOptions)
 		id = cl.connID(ctx, conn)
 	}
 	out := []Result{}
-	for _, s := range stmts {
-		r := cl.runOne(ctx, conn, dbName, id, s, o.Max)
+	hasWrite := false
+	for i, s := range stmts {
+		if !IsReadOnly(kind, s) {
+			hasWrite = true
+		}
+		r, rawErr := cl.runOne(ctx, conn, dbName, id, s, o.Max)
+		// 跳过前置 Ping 后如果首句因长连接已断开而失败：清掉失效会话；
+		// 若驱动保证未发出数据（ErrBadConn）或语句本身只读，自动重建会话重试一次。
+		if i == 0 && skippedPing && o.Session != "" && rawErr != nil && ctx.Err() == nil && isConnError(rawErr) {
+			cl.DropSession(o.Session)
+			if errors.Is(rawErr, driver.ErrBadConn) || IsReadOnly(kind, s) {
+				if conn2, release2, _, err2 := cl.acquireSession(ctx, o.Session, dbName); err2 == nil {
+					release()
+					conn, release, skippedPing = conn2, release2, false
+					id = cl.sessionID(o.Session)
+					r, rawErr = cl.runOne(ctx, conn, dbName, id, s, o.Max)
+				}
+			}
+		}
 		out = append(out, r)
 		if ctx.Err() != nil {
 			// 取消时驱动会关掉这条连接：会话作废，下次重建
@@ -354,7 +376,30 @@ func (cl *Client) Query(ctx context.Context, dbName, src string, o QueryOptions)
 			break
 		}
 	}
+	if hasWrite {
+		cl.invalidateTableInfo(dbName)
+	}
+	if o.Session != "" && ctx.Err() == nil {
+		cl.touchSession(o.Session)
+	}
 	return out, nil
+}
+
+func isConnError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, driver.ErrBadConn) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, net.ErrClosed) || errors.Is(err, mysql.ErrInvalidConn) {
+		return true
+	}
+	s := strings.ToLower(err.Error())
+	for _, sub := range []string{"bad connection", "invalid connection", "broken pipe", "connection reset", "closed network connection", "unexpected eof", "server has gone away", "conn closed"} {
+		if strings.Contains(s, sub) {
+			return true
+		}
+	}
+	return false
 }
 
 func firstLine(s string) string {
@@ -370,7 +415,7 @@ func firstLine(s string) string {
 
 // runOne 执行一条语句。id 是这条连接在数据库里的编号：点了停止时让数据库停下这条语句；
 // 查询读够 max 行时也让数据库停下（不然驱动会把剩下的结果全部读完再丢掉，表大时要传很久）。
-func (cl *Client) runOne(ctx context.Context, conn *sql.Conn, dbName, id, stmt string, max int) Result {
+func (cl *Client) runOne(ctx context.Context, conn *sql.Conn, dbName, id, stmt string, max int) (Result, error) {
 	kind := cl.Conn.Kind
 	start := time.Now()
 	if id != "" {
@@ -378,12 +423,13 @@ func (cl *Client) runOne(ctx context.Context, conn *sql.Conn, dbName, id, stmt s
 		defer stop()
 	}
 	r := Result{SQL: stmt}
-	fail := func(err error) Result {
+	fail := func(err error) (Result, error) {
+		raw := err
 		err = cl.explain(err)
 		r.Error = err.Error()
 		r.Code = ErrorCode(err)
 		r.Ms = time.Since(start).Milliseconds()
-		return r
+		return r, raw
 	}
 	type querier interface {
 		QueryContext(context.Context, string, ...any) (*sql.Rows, error)
@@ -449,7 +495,7 @@ func (cl *Client) runOne(ctx context.Context, conn *sql.Conn, dbName, id, stmt s
 		}
 	}
 	r.Ms = time.Since(start).Milliseconds()
-	return r
+	return r, nil
 }
 
 // Exec 依次执行几条语句（结构设计、删表等确认过的改动），出错就停。
@@ -462,10 +508,11 @@ func (cl *Client) Exec(ctx context.Context, dbName string, stmts []string) ([]Re
 		return nil, err
 	}
 	defer release()
+	defer cl.invalidateTableInfo(dbName)
 	id := cl.connID(ctx, conn)
 	out := []Result{}
 	for _, s := range stmts {
-		r := cl.runOne(ctx, conn, dbName, id, s, 100)
+		r, _ := cl.runOne(ctx, conn, dbName, id, s, 100)
 		out = append(out, r)
 		if r.Error != "" || ctx.Err() != nil {
 			break

@@ -6,6 +6,7 @@ import { Refresh, Plus, Delete, Check, RefreshLeft, Download, EditPen, CopyDocum
 import DbGrid from './DbGrid.vue'
 import DbFilterBar from './DbFilterBar.vue'
 import { dbCall, dbRun, getCachedTableRows, confirmSql, exportTo, exportLabels, type DbConn, type DbResult, type DbTableInfo, type DbChange, type DbCell, type DbFilter, type DbSort, type ExportKind } from '../../db'
+import { createTableViewLoader, fallbackFilterColumns } from '../../dbTableLoad'
 import { HOVER_DELAY } from '../../ui'
 
 const props = defineProps<{ conn: DbConn; db: string; schema?: string; table: string; view?: boolean }>()
@@ -13,9 +14,12 @@ const emit = defineEmits<{ design: []; query: [sql: string] }>()
 
 const tab = ref<'data' | 'structure' | 'ddl'>('data')
 const info = shallowRef<DbTableInfo | null>(null)
+const infoLoading = ref(false)
+const infoError = ref('')
 const result = shallowRef<DbResult | null>(null)
 const loading = ref(false)
 const error = ref('')
+const filterColumns = computed(() => fallbackFilterColumns(info.value, result.value))
 // 生效的筛选、排序（筛选面板里点了「应用」的）
 const filters = ref<DbFilter[]>([])
 const sorts = ref<DbSort[]>([])
@@ -69,15 +73,8 @@ const estimatedRows = computed(() =>
     : undefined,
 )
 
-let loadSeq = 0
-let activeRows: { cancel: () => void } | null = null
 let countSeq = 0
 let activeCount: { cancel: () => void } | null = null
-
-function cancelRows() {
-  activeRows?.cancel()
-  activeRows = null
-}
 
 function cancelCount() {
   countSeq++
@@ -86,37 +83,33 @@ function cancelCount() {
   counting.value = false
 }
 
-async function loadInfo() {
-  info.value = await dbCall<DbTableInfo>(props.conn, 'table', props.db, { schema: props.schema, table: props.table })
-}
-
-async function load(keepCount = true) {
-  const seq = ++loadSeq
-  cancelRows()
-  if (!keepCount) {
-    cancelCount()
-    total.value = null
-  }
-  loading.value = true
-  error.value = ''
-  const rowsReq = dbRun<DbResult>(props.conn, 'rows', props.db, { schema: props.schema, table: props.table, ...browse(), offset: offset.value, limit: pageSize.value })
-  activeRows = rowsReq
-  try {
-    // 首次打开表时并行加载表结构与首屏数据，避免串行叠加隧道 RTT
-    const infoPromise = !info.value ? loadInfo() : Promise.resolve()
-    const [r] = await Promise.all([rowsReq.done, infoPromise])
-    if (seq !== loadSeq) return
+const loader = createTableViewLoader({
+  fetchRows: () => dbRun<DbResult>(props.conn, 'rows', props.db, { schema: props.schema, table: props.table, ...browse(), offset: offset.value, limit: pageSize.value }),
+  fetchInfo: () => dbRun<DbTableInfo>(props.conn, 'table', props.db, { schema: props.schema, table: props.table }),
+  getInfo: () => info.value,
+  onRows: (r) => {
     result.value = r
     resetChanges()
     grid.value?.clearSelection()
     if (!r.more && offset.value === 0) total.value = r.rows?.length ?? 0
-  } catch (e) {
-    if (seq !== loadSeq) return
-    error.value = (e as Error).message
-  } finally {
-    if (activeRows === rowsReq) activeRows = null
-    if (seq === loadSeq) loading.value = false
+  },
+  onRowsError: (msg) => { error.value = msg },
+  onRowsLoading: (v) => { loading.value = v },
+  onInfo: (ti) => { info.value = ti },
+  onInfoError: (msg) => { infoError.value = msg },
+  onInfoLoading: (v) => { infoLoading.value = v },
+})
+
+async function loadInfo(force = false) {
+  await loader.loadInfo(force)
+}
+
+async function load(keepCount = true, refreshInfo = false) {
+  if (!keepCount) {
+    cancelCount()
+    total.value = null
   }
+  await loader.loadRows({ refreshInfo })
 }
 
 async function count() {
@@ -139,15 +132,17 @@ async function count() {
 }
 
 onBeforeUnmount(() => {
-  loadSeq++
-  cancelRows()
+  loader.dispose()
   cancelCount()
 })
 
 async function reload() {
   if (!(await confirmDiscard())) return
-  info.value = null
+  // 「数据」页点刷新只刷行数据，保留已缓存的表结构（列集合变化时后台会自动同步结构）
   await load(false)
+}
+async function reloadStructure() {
+  await loadInfo(true)
 }
 async function applyFilter(f: DbFilter[], s: DbSort[], w: string) {
   if (!(await confirmDiscard())) return
@@ -271,13 +266,19 @@ async function copyDDL() {
 async function openStructure(t: 'structure' | 'ddl') {
   tab.value = t
   if (!info.value) {
-    try { await loadInfo() } catch (e) { error.value = (e as Error).message }
+    await loadInfo()
   }
 }
 
 onMounted(() => load(false))
 
-defineExpose({ hasChanges: () => changeCount.value > 0, reload: () => { info.value = null; return load(false) } })
+defineExpose({
+  hasChanges: () => changeCount.value > 0,
+  reload: () => {
+    info.value = null
+    return load(false, true)
+  },
+})
 </script>
 
 <template>
@@ -289,10 +290,11 @@ defineExpose({ hasChanges: () => changeCount.value > 0, reload: () => { info.val
         <el-radio-button value="ddl" @click="openStructure('ddl')">{{ view ? '视图定义' : '建表语句' }}</el-radio-button>
       </el-radio-group>
       <template v-if="tab === 'data'">
-        <DbFilterBar v-model:panel="panel" :columns="info?.columns ?? []" :filters="filters" :sorts="sorts" :where="where" @apply="applyFilter">
+        <DbFilterBar v-model:panel="panel" :columns="filterColumns" :filters="filters" :sorts="sorts" :where="where" @apply="applyFilter">
           <el-button size="small" :icon="Refresh" :loading="loading" @click="reload">刷新</el-button>
         </DbFilterBar>
       </template>
+      <el-button v-else size="small" :icon="Refresh" :loading="infoLoading" @click="reloadStructure">刷新</el-button>
       <span class="grow" />
       <el-button v-if="!view" size="small" :icon="EditPen" :disabled="conn.readOnly" @click="emit('design')">设计表</el-button>
       <el-dropdown trigger="click" @command="exportTable">
@@ -361,8 +363,8 @@ defineExpose({ hasChanges: () => changeCount.value > 0, reload: () => { info.val
       </div>
     </template>
 
-    <div v-else-if="tab === 'structure'" class="structure">
-      <el-alert v-if="error && !info" type="error" :closable="false" :title="error" />
+    <div v-else-if="tab === 'structure'" v-loading="infoLoading && !info" class="structure">
+      <el-alert v-if="infoError && !info" type="error" :closable="false" :title="infoError" />
       <template v-if="info">
         <div v-if="info.comment" class="comment">说明：{{ info.comment }}</div>
         <h4>列（{{ info.columns.length }}）</h4>
@@ -403,9 +405,12 @@ defineExpose({ hasChanges: () => changeCount.value > 0, reload: () => { info.val
       </template>
     </div>
 
-    <div v-else class="ddl">
-      <div class="ddl-bar"><el-button size="small" :icon="CopyDocument" @click="copyDDL">复制</el-button></div>
-      <pre>{{ info?.ddl }}</pre>
+    <div v-else v-loading="infoLoading && !info" class="ddl">
+      <el-alert v-if="infoError && !info" type="error" :closable="false" :title="infoError" class="err" />
+      <template v-if="info">
+        <div class="ddl-bar"><el-button size="small" :icon="CopyDocument" @click="copyDDL">复制</el-button></div>
+        <pre>{{ info.ddl }}</pre>
+      </template>
     </div>
   </div>
 </template>
@@ -475,6 +480,7 @@ defineExpose({ hasChanges: () => changeCount.value > 0, reload: () => { info.val
   flex: 1;
   overflow: auto;
   padding: 8px 14px 20px;
+  position: relative;
 }
 .structure h4 {
   margin: 14px 0 6px;
