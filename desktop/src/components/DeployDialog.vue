@@ -24,19 +24,59 @@ const targets = ref<string[]>(props.initialTargets?.length ? [...props.initialTa
 const skipBuild = ref(appSettings.value?.deploy.skipBuild ?? false)
 const full = ref(appSettings.value?.deploy.full ?? false)
 const noRollback = ref(false)
-// 部署到多台时怎么切换：初值来自 ferry.yaml 的 rollout
+// 部署到多台时怎么切换：项目 ferry.yaml 的 rollout 优先，其次「设置 → 部署」里的默认值
 const ro = props.info.rollout
-const batch = ref(Math.max(1, ro?.batch || 1))
+const defaultDeploy = appSettings.value?.deploy
+const initialMode = (): 'serial' | 'parallel' | 'batch' => {
+  if (ro?.batch && ro.batch > 1) {
+    const refCount = targets.value.length > 1 ? targets.value.length : props.info.targets.length
+    return ro.batch >= refCount ? 'parallel' : 'batch'
+  }
+  if (!ro?.batch && defaultDeploy?.parallel) return 'parallel'
+  return 'serial'
+}
+const deployMode = ref<'serial' | 'parallel' | 'batch'>(initialMode())
+const batch = ref(Math.max(2, ro?.batch && ro.batch > 1 ? ro.batch : 2))
 const canary = ref((ro?.canary ?? 0) > 0)
 const observeMin = ref(Math.round((ro?.observeSec ?? 0) / 60))
-const onFailure = ref<'stop' | 'rollback'>(ro?.onFailure === 'rollback' ? 'rollback' : 'stop')
+const initialOnFailure = (): 'stop' | 'rollback' | 'continue' => {
+  const v = ro?.onFailure || defaultDeploy?.onFailure
+  if (v === 'rollback' || v === 'continue') return v
+  return 'stop'
+}
+const onFailure = ref<'stop' | 'rollback' | 'continue'>(initialOnFailure())
+const modeSummary = computed(() => {
+  const n = targets.value.length
+  if (n <= 1) return ''
+  const head = deployMode.value === 'parallel'
+    ? (canary.value ? `先发 1 台，其余并行` : `全部 ${n} 台并行`)
+    : deployMode.value === 'batch'
+      ? `每批 ${Math.min(batch.value, n)} 台并行${canary.value ? '，先发 1 台' : ''}`
+      : `逐台串行${canary.value ? '，先发 1 台' : ''}`
+  return head
+})
 const rolloutText = computed(() => {
   const n = targets.value.length
   const parts: string[] = []
   if (canary.value) parts.push(`先部署 ${targets.value[0]}${observeMin.value ? `，观察 ${observeMin.value} 分钟` : ''}，问你之后再部署其余的`)
-  parts.push(batch.value > 1 ? `每次 ${Math.min(batch.value, n)} 台同时切换` : '一台一台切换')
-  parts.push(onFailure.value === 'rollback' ? '有一台失败就停下，并把这次已经部署好的几台回滚到部署前的版本' : '有一台失败就停下，已经部署好的保持新版本')
+  if (deployMode.value === 'parallel') {
+    parts.push(canary.value ? '其余服务器全部同时切换' : `全部 ${n} 台并行预检、上传并同时切换`)
+  } else if (deployMode.value === 'batch') {
+    parts.push(`每次 ${Math.min(batch.value, n)} 台同时切换`)
+  } else {
+    parts.push('一台一台顺序切换')
+  }
+  if (onFailure.value === 'rollback') parts.push('有一台失败就停下，并把这次已经部署好的几台回滚到部署前的版本')
+  else if (onFailure.value === 'continue') parts.push('有一台失败时忽略失败，继续部署其余服务器（最后统一汇总）')
+  else parts.push('有一台失败就停下，已经部署好的保持新版本')
   return parts.join('；')
+})
+const appOrderHint = computed(() => {
+  const single = noRollback.value ? '单台内按配置顺序逐个部署；某个应用失败后保留失败版本，不自动回滚并停止该台后续应用。' : '单台内按配置顺序逐个部署；某个应用失败会自动回滚它并停止该台后续应用。'
+  if (targets.value.length <= 1) return single
+  if (onFailure.value === 'continue') return `${single}多台服务器之间忽略单台失败，继续部署其余服务器。`
+  if (onFailure.value === 'rollback') return `${single}多台服务器中有一台失败会停止后续批次，并回滚本次已部署的服务器。`
+  return `${single}多台服务器中有一台失败会停止后续批次。`
 })
 // 选了生产服务器：输入服务器名才能开始（多台时用逗号连起来）
 const prodTargets = computed(() => props.info.targets.filter((t) => t.production && targets.value.includes(t.name)).map((t) => t.name))
@@ -218,7 +258,8 @@ async function start() {
   if (full.value) args.push('--full')
   if (noRollback.value) args.push('--no-rollback')
   if (targets.value.length > 1) {
-    args.push('--batch', String(batch.value), '--canary', canary.value ? '1' : '0', '--on-failure', onFailure.value)
+    const batchArg = deployMode.value === 'parallel' ? 'all' : deployMode.value === 'batch' ? String(batch.value) : '1'
+    args.push('--batch', batchArg, '--canary', canary.value ? '1' : '0', '--on-failure', onFailure.value)
     if (canary.value) args.push('--observe', `${observeMin.value * 60}s`)
   }
   const edited = editedApps.value
@@ -246,7 +287,7 @@ async function start() {
     <div class="deploy-summary">
       <div><span>目标服务器</span><strong>{{ targets.length }} <small>台</small></strong></div>
       <div><span>本次应用</span><strong>{{ appList.length }} <small>个</small></strong></div>
-      <div><span>执行顺序</span><b>预检 → 构建 → 上传 → 切换</b><b v-if="targets.length > 1" class="muted">{{ batch > 1 ? `每次 ${Math.min(batch, targets.length)} 台同时切换` : '一台一台切换' }}{{ canary ? '，先部署一台' : '' }}</b></div>
+      <div><span>执行顺序</span><b>预检 → 构建 → 上传 → 切换</b><b v-if="targets.length > 1" class="muted">{{ modeSummary }}</b></div>
     </div>
     <el-form label-width="84px" class="review-form">
       <el-form-item label="目标">
@@ -277,7 +318,41 @@ async function start() {
             </template>
           </div>
           <div v-if="conflicts.length" class="invalid small">请调整目标选择：所选应用必须在每台目标的允许列表中。</div>
-          <div class="muted small">{{ noRollback ? '某个应用失败后保留失败版本，不自动回滚；后续应用和目标停止部署。' : '按配置顺序逐个部署；某个应用失败会自动回滚它，并且不再部署后面的应用和目标。' }}</div>
+          <div class="muted small">{{ appOrderHint }}</div>
+        </div>
+      </el-form-item>
+      <el-form-item v-if="targets.length > 1" label="部署方式">
+        <div class="rollout">
+          <div class="rollout-row">
+            <el-radio-group v-model="deployMode" size="small" aria-label="多台服务器部署方式">
+              <el-radio-button value="serial">逐台串行</el-radio-button>
+              <el-radio-button value="parallel">全部并行</el-radio-button>
+              <el-radio-button value="batch">分批并行</el-radio-button>
+            </el-radio-group>
+            <template v-if="deployMode === 'batch'">
+              <span class="small">每次</span>
+              <el-input-number v-model="batch" :min="2" :max="Math.max(2, targets.length)" size="small" controls-position="right" class="num" aria-label="每次同时切换几台" />
+              <span class="small">台</span>
+            </template>
+          </div>
+          <div class="rollout-row">
+            <span class="small">有一台失败时</span>
+            <el-radio-group v-model="onFailure" size="small" aria-label="失败策略">
+              <el-radio-button value="stop">停下</el-radio-button>
+              <el-radio-button value="rollback">回滚已部署的</el-radio-button>
+              <el-radio-button value="continue">忽略失败，继续其余</el-radio-button>
+            </el-radio-group>
+          </div>
+          <div class="rollout-row">
+            <el-checkbox v-model="canary">先部署一台（{{ targets[0] }}），确认没问题再部署其余的</el-checkbox>
+          </div>
+          <div v-if="canary" class="rollout-row indent">
+            <span class="small">上线后观察</span>
+            <el-input-number v-model="observeMin" :min="0" :max="60" size="small" controls-position="right" class="num" aria-label="观察几分钟" />
+            <span class="small">分钟</span>
+            <span class="muted small">这期间应用一直要在运行、健康检查要通过；0 = 不观察，上线后马上问你</span>
+          </div>
+          <div class="muted small">{{ rolloutText }}</div>
         </div>
       </el-form-item>
       <el-form-item label="服务器上">
@@ -387,31 +462,6 @@ async function start() {
             </template>
           </div>
         </section>
-      </el-form-item>
-      <el-form-item v-if="targets.length > 1" label="部署方式">
-        <div class="rollout">
-          <div class="rollout-row">
-            <el-checkbox v-model="canary">先部署一台（{{ targets[0] }}），确认没问题再部署其余的</el-checkbox>
-          </div>
-          <div v-if="canary" class="rollout-row indent">
-            <span class="small">上线后观察</span>
-            <el-input-number v-model="observeMin" :min="0" :max="60" size="small" controls-position="right" class="num" aria-label="观察几分钟" />
-            <span class="small">分钟</span>
-            <span class="muted small">这期间应用一直要在运行、健康检查要通过；0 = 不观察，上线后马上问你</span>
-          </div>
-          <div class="rollout-row">
-            <span class="small">每次同时切换</span>
-            <el-input-number v-model="batch" :min="1" :max="Math.max(1, targets.length)" size="small" controls-position="right" class="num" aria-label="每次同时切换几台" />
-            <span class="small">台</span>
-            <span class="rollout-gap" />
-            <span class="small">有一台失败时</span>
-            <el-radio-group v-model="onFailure" size="small">
-              <el-radio-button value="stop">停下</el-radio-button>
-              <el-radio-button value="rollback">回滚已部署的</el-radio-button>
-            </el-radio-group>
-          </div>
-          <div class="muted small">{{ rolloutText }}</div>
-        </div>
       </el-form-item>
       <el-form-item label="构建">
         <div>

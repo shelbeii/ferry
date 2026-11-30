@@ -1051,6 +1051,20 @@ async function pickKeyDir() {
         <div class="col">
           <GlassToggle v-model="form.deploy.skipBuild">默认跳过构建</GlassToggle>
           <GlassToggle v-model="form.deploy.full">默认全量上传（不使用增量）</GlassToggle>
+          <GlassToggle :model-value="!!form.deploy.parallel" @update:model-value="(v: boolean) => form && (form.deploy.parallel = v)">部署到多台服务器时默认全部并行</GlassToggle>
+          <div class="deploy-failure-row">
+            <span class="small">多台部署有一台失败时默认</span>
+            <el-radio-group
+              :model-value="form.deploy.onFailure || 'stop'"
+              size="small"
+              @update:model-value="(v: string | number | boolean | undefined) => form && (form.deploy.onFailure = v === 'rollback' || v === 'continue' ? v : 'stop')"
+            >
+              <el-radio-button value="stop">停下</el-radio-button>
+              <el-radio-button value="rollback">回滚已部署的</el-radio-button>
+              <el-radio-button value="continue">忽略失败，继续其余</el-radio-button>
+            </el-radio-group>
+          </div>
+          <div class="muted small">仅在项目 ferry.yaml 未配置 rollout 时作为部署对话框的默认值</div>
           <GlassToggle :model-value="!form.deploy.keepPerms" @update:model-value="(v: boolean) => form && (form.deploy.keepPerms = !v)">部署时自动修正权限</GlassToggle>
           <GlassToggle :model-value="!!form.deploy.allowPublicPerms" @update:model-value="(v: boolean) => form && (form.deploy.allowPublicPerms = v)">ACL 不可用时允许给其他用户补读或进入权限</GlassToggle>
           <div class="muted small">运行用户访问不了要用的目录、文件时，部署前自动补上权限，并在任务里列出改了什么</div>
@@ -1066,7 +1080,7 @@ async function pickKeyDir() {
       <!-- 通知 -->
       <el-tab-pane label="通知" name="notify" lazy>
         <p class="muted small">
-          部署、回滚结束后把结果发到群里：项目、服务器、应用、版本、提交、操作人，失败时附上原因。命令行、桌面版、编程软件经 MCP 的部署都会发。
+          部署、回滚结束后把结果发到群里：项目、服务器、应用、版本、提交、操作人，失败时附上原因。一次部署到多台服务器时，每个匹配的通知渠道会自动合并为一条汇总消息。命令行、桌面版、编程软件经 MCP 的部署都会发。
           构建失败、上传失败（服务器没有改动）、取消的不发。
         </p>
         <NotifyChannels v-if="form" ref="notifyChannels" :notify="form.notify" />
@@ -1721,6 +1735,13 @@ h4.sub {
   flex-direction: column;
   gap: 6px;
   width: 100%;
+}
+.deploy-failure-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin: 4px 0;
 }
 .ui-foot-links {
   display: flex;

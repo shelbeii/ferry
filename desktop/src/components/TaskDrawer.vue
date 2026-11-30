@@ -194,6 +194,29 @@ function speedText(p: NonNullable<Task['progress']>): string {
   return `${bytes(p.speed)}/s${eta ? ' · ' + eta : ''}`
 }
 
+const targetPhaseLabel: Record<string, string> = {
+  pending: '等待中',
+  connecting: '连接中',
+  preflight: '预检中',
+  runtime: '装环境',
+  uploading: '上传中',
+  switching: '切换中',
+  ok: '已完成',
+  failed: '失败',
+  reverted: '已回滚',
+  skipped: '未部署',
+}
+function targetPhaseText(phase: string): string {
+  return targetPhaseLabel[phase] ?? phase
+}
+function targetPhaseClass(phase: string): string {
+  if (phase === 'ok') return 'ok'
+  if (phase === 'failed') return 'bad'
+  if (phase === 'reverted' || phase === 'skipped') return 'warn'
+  if (phase === 'pending') return 'idle'
+  return 'active'
+}
+
 // 部署结果：每个目标一张表
 const reports = computed<DeployReport[]>(() => {
   const d = selected.value?.data
@@ -352,6 +375,21 @@ async function clearFinished() {
           <div v-if="idle >= 20" class="idle">
             已 {{ idle }} 秒没有新输出——仍在进行（例如等待服务启动、服务器处理大文件）。如果长时间没有变化，可以取消后查看日志。
           </div>
+        </div>
+        <div v-if="(selected.targetStates?.length ?? 0) > 1" class="target-states" aria-label="各服务器进度">
+          <el-tooltip
+            v-for="ts in selected.targetStates"
+            :key="ts.target"
+            :show-after="HOVER_DELAY"
+            :content="ts.msg || targetPhaseText(ts.phase)"
+            placement="top"
+          >
+            <span class="target-chip" :class="targetPhaseClass(ts.phase)">
+              <i class="dot" />
+              <b class="mono">{{ ts.target }}</b>
+              <span>{{ targetPhaseText(ts.phase) }}</span>
+            </span>
+          </el-tooltip>
         </div>
         <div v-if="recentStages.length" class="task-stages" aria-label="最近执行阶段"><div v-for="(stage, i) in recentStages" :key="i" :class="{ current: i === recentStages.length - 1 && selected.status === 'running' }"><span>{{ String(i + 1).padStart(2, '0') }}</span><b>{{ stage.msg }}</b></div></div>
         <div class="output-heading"><span>执行输出</span><el-button size="small" text :type="followOutput ? 'primary' : 'warning'" @click="followLatest">{{ followOutput ? '跟随最新输出' : '已暂停滚动 · 回到最新' }}</el-button></div>
@@ -666,5 +704,70 @@ async function clearFinished() {
 }
 .result {
   margin-top: 4px;
+}
+.target-states {
+  flex-shrink: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 8px;
+  border: 1px solid var(--ferry-stroke);
+  border-radius: 8px;
+  background: var(--el-fill-color-lighter);
+}
+.target-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  line-height: 1.5;
+  border: 1px solid var(--el-border-color-light);
+  background: var(--el-bg-color);
+  color: var(--el-text-color-regular);
+}
+.target-chip .dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--el-text-color-placeholder);
+}
+.target-chip.active {
+  border-color: var(--el-color-primary-light-5);
+  color: var(--el-color-primary);
+}
+.target-chip.active .dot {
+  background: var(--el-color-primary);
+  animation: chip-pulse 1.2s ease-in-out infinite alternate;
+}
+.target-chip.ok {
+  border-color: var(--el-color-success-light-5);
+  color: var(--el-color-success);
+}
+.target-chip.ok .dot {
+  background: var(--el-color-success);
+}
+.target-chip.bad {
+  border-color: var(--el-color-danger-light-5);
+  color: var(--el-color-danger);
+}
+.target-chip.bad .dot {
+  background: var(--el-color-danger);
+}
+.target-chip.warn {
+  border-color: var(--el-color-warning-light-5);
+  color: var(--el-color-warning);
+}
+.target-chip.warn .dot {
+  background: var(--el-color-warning);
+}
+.target-chip.idle {
+  color: var(--el-text-color-secondary);
+}
+@keyframes chip-pulse {
+  from { opacity: .35; }
+  to { opacity: 1; }
 }
 </style>

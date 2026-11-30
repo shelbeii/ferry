@@ -5,13 +5,14 @@ import type { ThemeSetting } from './theme'
 import type { AiStreamEffect } from './aiStreamEffect'
 
 export interface FerryLine {
-  kind: 'step' | 'info' | 'warn' | 'error' | 'event' | 'progress' | 'confirm-required' | 'result' | string
+  kind: 'step' | 'info' | 'warn' | 'error' | 'event' | 'progress' | 'target-state' | 'confirm-required' | 'result' | string
   time?: string
   msg?: string
   level?: string
   code?: string
   app?: string
   target?: string
+  phase?: string
   label?: string
   done?: number
   total?: number
@@ -493,7 +494,7 @@ export interface Inspect {
   /** 这台电脑上缺的东西 */
   problems?: MachineProblem[]
   /** 部署到多台时怎么切换（ferry.yaml 的 rollout） */
-  rollout?: { batch?: number; canary?: number; observeSec?: number; onFailure?: '' | 'stop' | 'rollback' }
+  rollout?: { batch?: number; canary?: number; observeSec?: number; onFailure?: '' | 'stop' | 'rollback' | 'continue' }
 }
 
 export interface ReleaseMeta {
@@ -1446,7 +1447,7 @@ export interface AppSettings {
   connect: { timeoutSec: number; acceptNewHostKey: boolean; keyDir: string; uploadStreams: number; idleMinutes: number; statusMinutes: number }
   build: { env: Record<string, string> | null; path: string[] | null; verbose: boolean }
   logs: { buildLogDays: number }
-  deploy: { skipBuild: boolean; full: boolean; keepPerms: boolean; allowPublicPerms?: boolean }
+  deploy: { skipBuild: boolean; full: boolean; keepPerms: boolean; allowPublicPerms?: boolean; parallel?: boolean; onFailure?: '' | 'stop' | 'rollback' | 'continue' }
   runtime: { source: string; cacheDir: string; nginxSource: string; githubMirror: string; mysqlSource: string }
   ui: {
     theme: ThemeSetting

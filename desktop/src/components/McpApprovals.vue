@@ -11,7 +11,7 @@ import { ElMessage, ElNotification } from 'element-plus'
 import { getCurrentWindow, UserAttentionType } from '@tauri-apps/api/window'
 import { call, ferry, type FerryLine, type Running } from '../ferry'
 import { isTauri } from '../platform'
-import { addProject, noteConfigWritten, notifyUser, startTask, type Task } from '../state'
+import { addProject, currentPath, noteConfigWritten, notifyUser, startTask, type Task } from '../state'
 import {
   canAutoApproveSameSql,
   dbTargetKey,
@@ -526,7 +526,7 @@ async function createProject(r: McpRequest) {
   const outcome: { ok: boolean; error?: string; data?: unknown } = { ok: false }
   try {
     const res = await call<{ path: string; project?: string; note?: string }>(mcpExecArgs(r), mcpExecEnv(r))
-    await addProject({ path: r.config, name: r.project })
+    await addProject({ path: r.config, name: r.project }, { select: !currentPath.value })
     outcome.ok = true
     outcome.data = { path: res.path, project: r.project, note: res.note || '已加进 Ferry 的项目列表；新服务器第一次连接前要在 Ferry 里核对主机公钥' }
     ElMessage.success(`已新建项目 ${r.project}（${clientOf(r)} 请求）`)

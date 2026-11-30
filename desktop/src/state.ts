@@ -197,11 +197,11 @@ async function saveProjects() {
   })
 }
 
-export async function addProject(p: Project) {
+export async function addProject(p: Project, options: { select?: boolean } = {}) {
   const i = projects.value.findIndex((x) => x.path === p.path)
   if (i >= 0) projects.value[i] = p
   else projects.value.push(p)
-  currentPath.value = p.path
+  if (options.select !== false) currentPath.value = p.path
   await saveProjects()
 }
 
@@ -281,6 +281,12 @@ const notifyAfterMs = 10_000
 
 // ---------------------------------------------------------------- 任务
 
+export interface TaskTargetState {
+  target: string
+  phase: 'pending' | 'connecting' | 'preflight' | 'runtime' | 'uploading' | 'switching' | 'ok' | 'failed' | 'reverted' | 'skipped' | string
+  msg?: string
+}
+
 export interface Task {
   id: number
   /** 任务记录的 ID（数据目录 tasks/<hid>.json，重启后还在） */
@@ -289,6 +295,8 @@ export interface Task {
   /** interrupted：上次桌面版关闭时还没结束，结果未知 */
   status: 'running' | 'ok' | 'failed' | 'interrupted'
   lines: FerryLine[]
+  /** 多台服务器部署时每台的实时阶段状态 */
+  targetStates?: TaskTargetState[]
   /** 一共收到过几行输出（超过上限时较早的行会删掉，用它判断有没有新输出） */
   received?: number
   progress?: { label: string; done: number; total: number; speed?: number; eta?: number }
@@ -374,6 +382,18 @@ export function startTask(title: string, args: string[], onDone?: (t: Task) => v
         task.progress = { label: l.label ?? '', done: l.done, total: l.total, speed, eta }
         const label = l.label ?? ''
         if (label.startsWith('已执行 ')) task.step = { text: label, at: task.step?.at ?? t }
+        return
+      }
+      if (l.kind === 'target-state' && l.target) {
+        const list = (task.targetStates ??= [])
+        const phase = l.phase ?? ''
+        const existing = list.find((x) => x.target === l.target)
+        if (existing) {
+          existing.phase = phase
+          existing.msg = l.msg
+        } else {
+          list.push({ target: l.target, phase, msg: l.msg })
+        }
         return
       }
       if (l.kind === 'result') return
