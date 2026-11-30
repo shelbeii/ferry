@@ -118,3 +118,42 @@ func TestProbeExistingSystemNginxWithoutInstalledInstances(t *testing.T) {
 		t.Fatalf("系统安装的 nginx 不能因没有 Ferry JSON 记录而被漏掉：%+v", p)
 	}
 }
+
+func TestParseProbeRuntimes(t *testing.T) {
+	tg := &config.Target{Name: "prod", Host: "10.0.0.5", Port: 22, User: "root"}
+	req := ProbeRequest{Root: "/opt/app", NeedDocker: true, NeedCompose: true, NeedPython: true, NeedNode: true, NodePM: "pnpm"}
+	p := parseProbe(tg, req, []string{
+		"priv root", "arch x86_64", "systemd yes",
+		"docker ok", "compose 2.29.1",
+		"python Python 3.12.3", "pyvenv no",
+		"node v20.17.0", "nodepm no",
+	})
+	if p.Docker != "ok" || p.Compose != "2.29.1" || p.Python != "Python 3.12.3" || p.Node != "v20.17.0" {
+		t.Fatalf("运行时字段解析异常：%+v", p)
+	}
+	var all []string
+	for _, c := range p.Checks {
+		all = append(all, c.Level+" "+c.Text)
+	}
+	text := strings.Join(all, "\n")
+	for _, want := range []string{
+		"ok Docker 运行正常（Compose v2 2.29.1）",
+		"warn 服务器上缺少 python3-venv",
+		"warn 服务器上未找到 pnpm",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("缺少 %q：\n%s", want, text)
+		}
+	}
+
+	p2 := parseProbe(tg, ProbeRequest{NeedDocker: true, NeedCompose: true}, []string{"priv root", "systemd yes", "docker none"})
+	foundErr := false
+	for _, c := range p2.Checks {
+		if c.Level == "error" && strings.Contains(c.Text, "未安装 Docker") {
+			foundErr = true
+		}
+	}
+	if !foundErr {
+		t.Fatalf("未装 Docker 应报 error：%+v", p2.Checks)
+	}
+}

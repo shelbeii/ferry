@@ -10,11 +10,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/captain/ferry/internal/ai"
@@ -133,18 +136,34 @@ func aiDetectPrompt(fs *aiFS, base *Detected, hint string) string {
 		b.WriteString("没有识别出应用。\n")
 	} else {
 		type brief struct {
-			Name     string   `json:"name"`
-			Type     string   `json:"type"`
-			Kind     string   `json:"kind"`
-			Workdir  string   `json:"workdir"`
-			Command  string   `json:"command"`
-			Artifact string   `json:"artifact"`
-			Port     int      `json:"port,omitempty"`
-			Exec     []string `json:"exec,omitempty"`
+			Name         string            `json:"name"`
+			Type         string            `json:"type"`
+			Kind         string            `json:"kind"`
+			Workdir      string            `json:"workdir"`
+			Command      string            `json:"command"`
+			Env          map[string]string `json:"env,omitempty"`
+			Artifact     string            `json:"artifact"`
+			Port         int               `json:"port,omitempty"`
+			Java         int               `json:"java,omitempty"`
+			Proxy        map[string]string `json:"proxy,omitempty"`
+			Exec         []string          `json:"exec,omitempty"`
+			ServiceEnv   map[string]string `json:"serviceEnv,omitempty"`
+			Exclude      []string          `json:"exclude,omitempty"`
+			DockerBuild  string            `json:"dockerBuild,omitempty"`
+			Dockerfile   string            `json:"dockerfile,omitempty"`
+			DockerImage  string            `json:"dockerImage,omitempty"`
+			DockerPorts  []string          `json:"dockerPorts,omitempty"`
+			ComposeFiles []string          `json:"composeFiles,omitempty"`
 		}
 		var bs []brief
 		for _, a := range base.Apps {
-			bs = append(bs, brief{a.Name, a.Type, a.Kind, a.Workdir, a.Command, a.Artifact, a.Port, a.Exec})
+			bs = append(bs, brief{
+				Name: a.Name, Type: a.Type, Kind: a.Kind, Workdir: a.Workdir, Command: a.Command,
+				Env: a.Env, Artifact: a.Artifact, Port: a.Port, Java: a.Java, Proxy: a.Proxy,
+				Exec: a.Exec, ServiceEnv: a.ServiceEnv, Exclude: a.Exclude,
+				DockerBuild: a.DockerBuild, Dockerfile: a.Dockerfile, DockerImage: a.DockerImage,
+				DockerPorts: a.DockerPorts, ComposeFiles: a.ComposeFiles,
+			})
 		}
 		j, _ := json.MarshalIndent(bs, "", "  ")
 		b.WriteString("\n")
@@ -160,38 +179,39 @@ func aiDetectPrompt(fs *aiFS, base *Detected, hint string) string {
 
 // ---------------------------------------------------------------- 只读工具
 
-// aiFS 只能看项目目录里的东西。
+// aiFS 只能看项目目录里的东西（并发工具调用安全）。
 type aiFS struct {
 	root string
-	read int // 已经读了多少字节
+	mu   sync.Mutex
+	read int // 已经读了（或已预占的）字节数
 }
 
-// resolve 相对项目目录的路径 → 绝对路径；不能跑到项目目录外面（含符号链接）。
-func (f *aiFS) resolve(rel string) (string, error) {
+// resolve 相对项目目录的路径 → (项目内路径, EvalSymlinks 后的真实路径)；不能跑到项目目录外面（含符号链接）。
+func (f *aiFS) resolve(rel string) (string, string, error) {
 	rel = strings.TrimSpace(strings.ReplaceAll(rel, "\\", "/"))
 	if rel == "" {
 		rel = "."
 	}
 	if path.IsAbs(rel) || filepath.IsAbs(rel) || filepath.VolumeName(rel) != "" {
-		return "", errors.New("只能用相对项目目录的路径")
+		return "", "", errors.New("只能用相对项目目录的路径")
 	}
 	clean := path.Clean(rel)
 	if clean == ".." || strings.HasPrefix(clean, "../") {
-		return "", errors.New("只能看项目目录里的东西")
+		return "", "", errors.New("只能看项目目录里的东西")
 	}
 	full := filepath.Join(f.root, filepath.FromSlash(clean))
 	real, err := filepath.EvalSymlinks(full)
 	if err != nil {
-		return "", fmt.Errorf("没有 %s", clean)
+		return "", "", fmt.Errorf("没有 %s", clean)
 	}
 	rootReal, err := filepath.EvalSymlinks(f.root)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if r, err := filepath.Rel(rootReal, real); err != nil || r == ".." || strings.HasPrefix(r, ".."+string(filepath.Separator)) {
-		return "", errors.New("只能看项目目录里的东西（这是指向外面的链接）")
+		return "", "", errors.New("只能看项目目录里的东西（这是指向外面的链接）")
 	}
-	return full, nil
+	return full, real, nil
 }
 
 // sensitive 不给模型看的文件：环境变量文件、私钥、证书、凭据。
@@ -216,7 +236,7 @@ func sensitive(name string) bool {
 
 // list 目录里的东西：目录带 /，文件带大小；node_modules 这类目录只列名字不展开。
 func (f *aiFS) list(rel string, depth int) (string, error) {
-	full, err := f.resolve(rel)
+	full, _, err := f.resolve(rel)
 	if err != nil {
 		return "", err
 	}
@@ -336,9 +356,12 @@ func (f *aiFS) readFile(rel string, offset int64) (string, error) {
 	if sensitive(path.Base(strings.ReplaceAll(rel, "\\", "/"))) {
 		return "", errors.New("这个文件可能有密码、密钥，不能读")
 	}
-	full, err := f.resolve(rel)
+	full, real, err := f.resolve(rel)
 	if err != nil {
 		return "", err
+	}
+	if sensitive(filepath.Base(real)) {
+		return "", errors.New("这个文件可能有密码、密钥，不能读")
 	}
 	fi, err := os.Stat(full)
 	if err != nil {
@@ -347,10 +370,23 @@ func (f *aiFS) readFile(rel string, offset int64) (string, error) {
 	if fi.IsDir() {
 		return "", fmt.Errorf("%s 是目录，用 list_dir", rel)
 	}
+	f.mu.Lock()
 	left := aiReadTotal - f.read
 	if left <= 0 {
+		f.mu.Unlock()
 		return "", errors.New("读文件的总量用完了：根据已经看到的内容交回结果，拿不准的写进 notes")
 	}
+	n := min(aiReadMax, left)
+	f.read += n
+	f.mu.Unlock()
+	used := 0
+	defer func() {
+		if refund := n - used; refund > 0 {
+			f.mu.Lock()
+			f.read -= refund
+			f.mu.Unlock()
+		}
+	}()
 	fh, err := os.Open(full)
 	if err != nil {
 		return "", err
@@ -361,7 +397,6 @@ func (f *aiFS) readFile(rel string, offset int64) (string, error) {
 			return "", err
 		}
 	}
-	n := min(aiReadMax, left)
 	buf := make([]byte, n)
 	got, err := io.ReadFull(fh, buf)
 	if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
@@ -375,7 +410,7 @@ func (f *aiFS) readFile(rel string, offset int64) (string, error) {
 	for len(buf) > 0 && !utf8.Valid(buf) && int64(got) == int64(n) {
 		buf = buf[:len(buf)-1]
 	}
-	f.read += len(buf)
+	used = len(buf)
 	end := offset + int64(len(buf))
 	text := string(buf)
 	if end < fi.Size() {
@@ -582,6 +617,7 @@ type aiSubmit struct {
 var appTypes = map[string]bool{"java": true, "binary": true, "static": true, "python": true, "node": true, "dotnet": true, "docker": true, "compose": true}
 
 func submitTool(root string, out **aiSubmit) ai.Tool {
+	var mu sync.Mutex
 	str := map[string]any{"type": "string"}
 	strList := map[string]any{"type": "array", "items": str}
 	strMap := map[string]any{"type": "object", "additionalProperties": str}
@@ -607,7 +643,9 @@ func submitTool(root string, out **aiSubmit) ai.Tool {
 			if probs := checkAIApps(root, s.Apps); len(probs) > 0 {
 				return "", errors.New("有问题，改好后重新调用 submit_apps：\n- " + strings.Join(probs, "\n- "))
 			}
+			mu.Lock()
 			*out = &s
+			mu.Unlock()
 			return fmt.Sprintf("收到了 %d 个应用。不用再调用工具，用一两句话总结就行。", len(s.Apps)), nil
 		},
 	}
@@ -691,11 +729,10 @@ func checkAIApps(root string, apps []aiApp) []string {
 	return probs
 }
 
-// mergeAIApps 模型交回的应用 → 向导用的格式。和规则识别的结果一样的保持原样（带着规则算出的共用构建等），
+// mergeAIApps 模型交回的应用 → 向导用的格式。和规则识别的结果完全一致的保持原样（带着规则算出的共用构建等），
 // 改过的、新加的标上 AI 和判断依据。
 func mergeAIApps(root string, rules []Suggestion, apps []aiApp) []Suggestion {
 	out := []Suggestion{}
-	used := map[string]bool{}
 	for _, a := range apps {
 		var composeFiles []string
 		for _, cf := range a.ComposeFiles {
@@ -713,7 +750,6 @@ func mergeAIApps(root string, rules []Suggestion, apps []aiApp) []Suggestion {
 		}
 		if same := sameRule(rules, s); same != nil {
 			out = append(out, *same)
-			used[same.Name] = true
 			continue
 		}
 		s.AI = true
@@ -735,7 +771,7 @@ func mergeAIApps(root string, rules []Suggestion, apps []aiApp) []Suggestion {
 				}
 			}
 		}
-		if s.Type == "java" || s.Type == "binary" {
+		if s.Type == "java" || s.Type == "binary" || s.Type == "docker" {
 			s.ConfigFiles = configCandidates(root, &s)
 		}
 		out = append(out, s)
@@ -752,13 +788,16 @@ func mergeAIApps(root string, rules []Suggestion, apps []aiApp) []Suggestion {
 	return out
 }
 
-// sameRule 规则识别里和 s 一样的应用（类型、目录、构建命令、产物都一样）。
+// sameRule 规则识别里和 s 完全一致的应用（所有关键配置都一样，AI 没有改动）。
 func sameRule(rules []Suggestion, s Suggestion) *Suggestion {
 	for i, r := range rules {
 		if r.Type == s.Type && r.Workdir == s.Workdir && r.Command == s.Command && r.Artifact == s.Artifact &&
-			r.DockerBuild == s.DockerBuild && r.DockerImage == s.DockerImage &&
-			strings.Join(r.ComposeFiles, ",") == strings.Join(s.ComposeFiles, ",") &&
-			(s.Port == 0 || s.Port == r.Port) && strings.EqualFold(r.Name, s.Name) {
+			r.Port == s.Port && r.Java == s.Java &&
+			r.DockerBuild == s.DockerBuild && r.Dockerfile == s.Dockerfile && r.DockerImage == s.DockerImage &&
+			slices.Equal(r.DockerPorts, s.DockerPorts) && slices.Equal(r.ComposeFiles, s.ComposeFiles) &&
+			slices.Equal(r.Exec, s.Exec) && slices.Equal(r.Exclude, s.Exclude) &&
+			maps.Equal(r.Env, s.Env) && maps.Equal(r.ServiceEnv, s.ServiceEnv) && maps.Equal(r.Proxy, s.Proxy) &&
+			strings.EqualFold(r.Name, s.Name) {
 			return &rules[i]
 		}
 	}

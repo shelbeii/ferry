@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"errors"
 	"fmt"
 	"path"
 	"path/filepath"
@@ -100,6 +101,29 @@ func LocalFiles(f *config.File, t *config.Target, a *config.App) ([]artifact.Ext
 		out = append(out, artifact.ExtraFile{Local: f.LocalPath(p), To: x.To, Exec: x.Exec})
 	}
 	return out, nil
+}
+
+// ValidateSpecs 校验配置里每个（目标, 应用）组合能否完成变量展开与单元渲染（新建项目与 MCP 创建共用）。
+func ValidateSpecs(f *config.File) error {
+	var errs []error
+	for _, tn := range f.TargetNames() {
+		t := f.Targets[tn]
+		if t == nil {
+			continue
+		}
+		if !t.Plain && t.User != "root" && (!t.Sudo || t.SudoAuth == "disabled") {
+			errs = append(errs, fmt.Errorf("targets.%s：登录用户 %s 不是 root，部署需要设置 sudo: true（并选择服务器支持的 sudo 认证方式）", t.Name, t.User))
+		}
+		for _, a := range f.Ordered() {
+			if a == nil || !t.Allows(a.Name) {
+				continue
+			}
+			if _, err := Spec(f, t, a); err != nil {
+				errs = append(errs, fmt.Errorf("目标 %s / 应用 %s：%w", t.Name, a.Name, err))
+			}
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // Spec 把配置渲染成发给 agent 的 AppSpec（单元文件在这里生成）。

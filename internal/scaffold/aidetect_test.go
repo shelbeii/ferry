@@ -206,3 +206,44 @@ func TestAIGrepFiles(t *testing.T) {
 		t.Fatalf("grep 结果应脱敏且按 glob 过滤：\n%s", onlyToml)
 	}
 }
+
+func TestAIFSParallelReadRaceAndBudget(t *testing.T) {
+	dir := t.TempDir()
+	chunk := strings.Repeat("a", 20<<10)
+	for i := range 30 {
+		p := filepath.Join(dir, "f"+string(rune('a'+i%26))+string(rune('0'+i/26))+".txt")
+		if err := os.WriteFile(p, []byte(chunk), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fs := &aiFS{root: dir}
+	var wg sync.WaitGroup
+	for i := range 30 {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			name := "f" + string(rune('a'+i%26)) + string(rune('0'+i/26)) + ".txt"
+			_, _ = fs.readFile(name, 0)
+		}(i)
+	}
+	wg.Wait()
+	if fs.read > aiReadTotal {
+		t.Fatalf("并发读取超出总额度：%d > %d", fs.read, aiReadTotal)
+	}
+}
+
+func TestMergeAIAppsPreservesFixes(t *testing.T) {
+	rules := []Suggestion{{
+		Name: "api", Type: "python", Workdir: ".", Artifact: ".", Port: 8000,
+		Exec: []string{"${running}/.venv/bin/uvicorn", "main:app"},
+	}}
+	// AI 修正了 exec 并把误判的端口清零：不能被 sameRule 丢弃
+	got := mergeAIApps(t.TempDir(), rules, []aiApp{{
+		Name: "api", Type: "python", Workdir: ".", Artifact: ".", Port: 0,
+		Exec:   []string{"${running}/.venv/bin/gunicorn", "wsgi:app"},
+		Reason: "实际是后台 worker 且用 gunicorn",
+	}})
+	if len(got) != 1 || !got[0].AI || got[0].Port != 0 || got[0].Exec[0] != "${running}/.venv/bin/gunicorn" {
+		t.Fatalf("AI 的修正不应被 sameRule 覆盖：%+v", got)
+	}
+}

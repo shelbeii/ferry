@@ -250,3 +250,138 @@ func TestDetectMore(t *testing.T) {
 		t.Errorf("第二层的 Maven 工程：%+v", job)
 	}
 }
+
+func TestDetectAdaptabilityFixes(t *testing.T) {
+	t.Run("auxiliary package.json does not hide go.mod and multi cmd", func(t *testing.T) {
+		dir := t.TempDir()
+		write(t, dir, "package.json", `{"name":"repo-tools","devDependencies":{"husky":"9"}}`)
+		write(t, dir, "go.mod", "module example.com/myrepo\n")
+		write(t, dir, "cmd/api/main.go", "package main\nfunc main(){}\n")
+		write(t, dir, "cmd/worker/main.go", "package main\nfunc main(){}\n")
+		d, err := Detect(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(d.Apps) != 2 || d.Apps[0].Name != "api" || d.Apps[1].Name != "worker" {
+			t.Fatalf("应识别出 cmd 下全部两个 Go 程序：%+v", d.Apps)
+		}
+	})
+
+	t.Run("unbuilt ts express backend stays node instead of static", func(t *testing.T) {
+		dir := t.TempDir()
+		write(t, dir, "package.json", `{"name":"api","scripts":{"build":"tsc","start":"NODE_ENV=production node dist/server.js"},"dependencies":{"express":"4"}}`)
+		d, err := Detect(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(d.Apps) != 1 || d.Apps[0].Type != "node" || d.Apps[0].Exec[1] != "${running}/dist/server.js" {
+			t.Fatalf("应识别为 Node 服务端而非 static：%+v", d.Apps)
+		}
+
+		dir2 := t.TempDir()
+		write(t, dir2, "package.json", `{"name":"hono-api","scripts":{"build":"tsc"},"dependencies":{"hono":"4"}}`)
+		write(t, dir2, "tsconfig.json", `{}`)
+		d2, err := Detect(dir2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(d2.Apps) != 1 || d2.Apps[0].Type != "node" || d2.Apps[0].Exec[1] != "${running}/dist/index.js" {
+			t.Fatalf("未构建的 TS Node 后端不应退化为 static：%+v", d2.Apps)
+		}
+	})
+
+	t.Run("workspace root ignored and depth 3 scanned", func(t *testing.T) {
+		dir := t.TempDir()
+		write(t, dir, "package.json", `{"name":"mono","workspaces":["services/*"],"scripts":{"build":"turbo run build"}}`)
+		write(t, dir, "services/core/web/package.json", `{"name":"portal","scripts":{"build":"vite build"},"devDependencies":{"vite":"5"}}`)
+		d, err := Detect(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(d.Apps) != 1 || d.Apps[0].Name != "portal" || d.Apps[0].Workdir != "services/core/web" {
+			t.Fatalf("应忽略根 workspace 并识别第 3 层应用：%+v", d.Apps)
+		}
+	})
+
+	t.Run("maven per-module props and multi-doc spring yaml", func(t *testing.T) {
+		dir := t.TempDir()
+		write(t, dir, "pom.xml", `<project><artifactId>root</artifactId><version>1.0</version><packaging>pom</packaging>
+<properties><app.tag>parent</app.tag></properties><modules><module>mod-a</module><module>mod-b</module></modules></project>`)
+		write(t, dir, "mod-a/pom.xml", `<project><parent><version>1.0</version></parent><artifactId>mod-a</artifactId>
+<properties><app.tag>alpha</app.tag></properties><build><finalName>a-${app.tag}</finalName><plugins><plugin><artifactId>spring-boot-maven-plugin</artifactId></plugin></plugins></build></project>`)
+		write(t, dir, "mod-b/pom.xml", `<project><parent><version>1.0</version></parent><artifactId>mod-b</artifactId>
+<build><finalName>b-${app.tag}</finalName><plugins><plugin><artifactId>spring-boot-maven-plugin</artifactId></plugin></plugins></build></project>`)
+		write(t, dir, "mod-b/src/main/resources/application.yml", "server:\n  port: 8080\n---\nspring:\n  config:\n    activate:\n      on-profile: prod\nserver:\n  port: 9095\n")
+		d, err := Detect(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := map[string]Suggestion{}
+		for _, a := range d.Apps {
+			got[a.Name] = a
+		}
+		if got["a"].Artifact != "mod-a/target/a-alpha.jar" || got["b"].Artifact != "mod-b/target/b-parent.jar" {
+			t.Fatalf("子模块属性隔离失败：%+v", d.Apps)
+		}
+		if got["b"].Port != 9095 {
+			t.Fatalf("多文档 YAML 应优先取 prod 端口 9095：%+v", got["b"])
+		}
+	})
+}
+
+func TestGenerateYAMLSafetyAndNewFields(t *testing.T) {
+	dir := t.TempDir()
+	spec := Spec{
+		ProjectDir: dir,
+		Project:    "shop",
+		Targets: []TargetSpec{
+			{
+				Name:              "null",
+				Host:              "10.0.0.5",
+				User:              "root",
+				Root:              "/opt/shop",
+				RunAs:             "shop",
+				LocalIdentityFile: "/home/me/.ferry/keys/id_ed25519",
+				Vars:              map[string]string{"siteDir_web": "/www/wwwroot/web"},
+			},
+		},
+		Apps: []AppSpec{
+			{
+				Name:       "api",
+				Type:       "binary",
+				Artifact:   "build/api",
+				Health:     "http",
+				HealthURL:  "http://127.0.0.1:8080/health?check=db,redis",
+				ServiceEnv: map[string]string{"APP_MODE": "prod"},
+			},
+			{
+				Name:          "web",
+				Type:          "static",
+				Artifact:      "dist",
+				SiteDir:       "${siteDir_web}",
+				SiteHealthURL: "http://127.0.0.1:8081/?a=1,2",
+			},
+		},
+	}
+	cfgPath := filepath.Join(dir, "ferry.yaml")
+	text, err := Generate(spec, cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(text, "/home/me/.ferry") {
+		t.Fatalf("本机私钥不应写入共享 ferry.yaml：\n%s", text)
+	}
+	f, err := config.LoadContent([]byte(text), cfgPath)
+	if err != nil {
+		t.Fatalf("生成的配置应能正常解析校验：%v\n%s", err, text)
+	}
+	if f.Targets["null"] == nil || f.Targets["null"].Vars["siteDir_web"] != "/www/wwwroot/web" {
+		t.Fatalf("null 目标名或 vars 解析异常：%+v\n%s", f.Targets, text)
+	}
+	if api := f.App("api"); api.Service.Health.HTTP != "http://127.0.0.1:8080/health?check=db,redis" || api.Service.Env["APP_MODE"] != "prod" {
+		t.Fatalf("api 解析异常：%+v\n%s", api, text)
+	}
+	if web := f.App("web"); web.Static.SiteDir != "${siteDir_web}" || web.Static.Health.HTTP != "http://127.0.0.1:8081/?a=1,2" {
+		t.Fatalf("web siteDir 解析异常：%+v\n%s", web.Static, text)
+	}
+}

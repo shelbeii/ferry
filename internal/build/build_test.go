@@ -123,3 +123,37 @@ apps:
 		t.Fatalf("磁盘根目录应报错：%v", err)
 	}
 }
+
+func TestNormalizeWrapperCommand(t *testing.T) {
+	dir := t.TempDir()
+	for _, f := range []string{"mvnw", "mvnw.cmd", "gradlew", "gradlew.bat"} {
+		if err := os.WriteFile(filepath.Join(dir, f), []byte("echo ok\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cases := []struct {
+		name, cmd, shell, goos, want string
+	}{
+		{"posix bare mvnw", "mvnw clean package -DskipTests", "", "linux", "./mvnw clean package -DskipTests"},
+		{"posix win cmd syntax", `.\mvnw.cmd -pl api -am package`, "", "darwin", "./mvnw -pl api -am package"},
+		{"posix env prefix", "JAVA_HOME=/jdk mvnw package", "", "linux", "JAVA_HOME=/jdk ./mvnw package"},
+		{"posix chained gradlew", "echo start && gradlew bootJar -x test", "", "linux", "echo start && ./gradlew bootJar -x test"},
+		{"posix arg untouched", `echo "mvnw" && echo mvnw`, "", "linux", `echo "mvnw" && echo mvnw`},
+		{"windows bare mvnw", "mvnw clean package", "", "windows", "mvnw.cmd clean package"},
+		{"windows posix syntax", "./gradlew :api:bootJar -x test", "", "windows", "gradlew.bat :api:bootJar -x test"},
+		{"windows bash explicit", "mvnw clean package", "bash", "windows", "./mvnw clean package"},
+		{"windows pwsh", "./mvnw clean package", "pwsh", "windows", `.\mvnw.cmd clean package`},
+		{"no wrapper keeps original", "mvn clean package", "", "linux", "mvn clean package"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := normalizeWrapperCommand(tc.cmd, dir, tc.shell, tc.goos); got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+	emptyDir := t.TempDir()
+	if got := normalizeWrapperCommand("mvnw clean", emptyDir, "", "linux"); got != "mvnw clean" {
+		t.Fatalf("目录里没有 wrapper 时不应改写：%q", got)
+	}
+}

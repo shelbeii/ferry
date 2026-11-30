@@ -173,9 +173,10 @@ func (r *Runner) Run(s *Step) (time.Time, error) {
 		return start, err
 	}
 	defer logFile.Close()
-	fmt.Fprintf(logFile, "# %s\n# 目录：%s\n# 命令：%s\n\n", start.Format(time.RFC3339), s.Workdir, s.Command)
+	effectiveCmd := normalizeWrapperCommand(s.Command, s.Workdir, s.Shell, runtime.GOOS)
+	fmt.Fprintf(logFile, "# %s\n# 目录：%s\n# 命令：%s\n\n", start.Format(time.RFC3339), s.Workdir, effectiveCmd)
 
-	cmd := shellCommand(s.Shell, s.Command)
+	cmd := shellCommand(s.Shell, effectiveCmd)
 	cmd.Dir = s.Workdir
 	cmd.Env = append(append(os.Environ(), r.Env...), s.Env...)
 	if len(r.OmitEnv) > 0 || len(r.OmitEnvPrefixes) > 0 {

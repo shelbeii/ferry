@@ -119,7 +119,7 @@ func detectPython(base, rel string) (Suggestion, bool) {
 var (
 	reListen     = regexp.MustCompile(`\.listen\(\s*(?:process\.env\.PORT\s*(?:\|\||\?\?)\s*)?(\d{2,5})`)
 	reNextExport = regexp.MustCompile(`output\s*:\s*['"]export['"]`)
-	reNodeStart  = regexp.MustCompile(`^node\s+(\S+\.(?:js|mjs|cjs))`)
+	reNodeStart  = regexp.MustCompile(`(?:^|\s)node\s+(?:--?[A-Za-z0-9._=-]+\s+)*(\S+\.(?:js|mjs|cjs))`)
 )
 
 // nodeServer package.json 是 Node 服务端（不是前端）时给出建议。
@@ -162,15 +162,21 @@ func nodeServer(dir, rel, name, install, run string, scripts map[string]string, 
 			entry = m[1]
 		}
 		if entry == "" {
-			for _, f := range []string{"server.js", "app.js", "index.js", "dist/index.js", "dist/main.js"} {
+			for _, f := range []string{"server.js", "app.js", "index.js", "dist/index.js", "dist/main.js", "dist/server.js"} {
 				if exists(filepath.Join(dir, filepath.FromSlash(f))) {
 					entry = f
 					break
 				}
 			}
 		}
+		guessed := false
 		if entry == "" {
-			return Suggestion{}, false
+			if scripts["build"] != "" || exists(filepath.Join(dir, "tsconfig.json")) {
+				entry = "dist/index.js"
+			} else {
+				entry = "index.js"
+			}
+			guessed = true
 		}
 		entry = strings.TrimPrefix(filepath.ToSlash(entry), "./")
 		port(entry, "src/index.ts", "src/server.ts", "src/app.ts", "src/main.ts")
@@ -183,11 +189,21 @@ func nodeServer(dir, rel, name, install, run string, scripts map[string]string, 
 		}
 		s.Kind, s.Command = "Node（"+kind+"）", build
 		s.Exec = []string{"node", "${running}/" + entry}
+		if guessed {
+			s.Notes = append(s.Notes, "未找到已构建的入口文件，请确认启动命令中的入口路径（当前按 "+entry+" 填写）")
+		}
 	default:
 		return Suggestion{}, false
 	}
 	s.ServiceEnv["PORT"] = strconv.Itoa(s.Port)
-	s.Notes = append(s.Notes, "依赖在服务器上装（npm ci，要有 Node.js；国内服务器可以在 deps.registry 填 https://registry.npmmirror.com）")
+	pm := "npm ci"
+	switch {
+	case exists(filepath.Join(dir, "pnpm-lock.yaml")):
+		pm = "pnpm install --frozen-lockfile --prod"
+	case exists(filepath.Join(dir, "yarn.lock")):
+		pm = "yarn install --frozen-lockfile --production"
+	}
+	s.Notes = append(s.Notes, "依赖在服务器上装（"+pm+"，要有 Node.js；国内服务器可以在 deps.registry 填 https://registry.npmmirror.com）")
 	return s, true
 }
 

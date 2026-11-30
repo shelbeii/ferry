@@ -22,31 +22,33 @@ type Spec struct {
 
 // TargetSpec 一台服务器。
 type TargetSpec struct {
-	Name          string `json:"name"`
-	Host          string `json:"host"`
-	Port          int    `json:"port"`
-	User          string `json:"user"`
-	Sudo          bool   `json:"sudo"`
-	SudoAuth      string `json:"sudoAuth"`
-	Auth          string `json:"auth"` // key / password
-	IdentityFile  string `json:"identityFile"`
-	Root          string `json:"root"`     // 部署目录，空 = /opt/<project>
-	FerryDir      string `json:"ferryDir"` // ferry 组件目录（agent、JDK），空 = 默认
-	RunAs         string `json:"runAs"`    // 服务的运行用户
-	Arch          string `json:"arch"`
-	HostKey       string `json:"hostKey"` // 固定的主机公钥指纹（从已有连接填入时沿用）
-	NginxInstance string `json:"nginxInstance"`
+	Name              string            `json:"name"`
+	Host              string            `json:"host"`
+	Port              int               `json:"port"`
+	User              string            `json:"user"`
+	Sudo              bool              `json:"sudo"`
+	SudoAuth          string            `json:"sudoAuth"`
+	Auth              string            `json:"auth"` // key / password
+	IdentityFile      string            `json:"identityFile"`
+	LocalIdentityFile string            `json:"localIdentityFile,omitempty"` // 仅写入本机设置（local.json），不写入共享 ferry.yaml
+	Root              string            `json:"root"`                        // 部署目录，空 = /opt/<project>
+	FerryDir          string            `json:"ferryDir"`                    // ferry 组件目录（agent、JDK），空 = 默认
+	RunAs             string            `json:"runAs"`                       // 服务的运行用户
+	Arch              string            `json:"arch"`
+	HostKey           string            `json:"hostKey"` // 固定的主机公钥指纹（从已有连接填入时沿用）
+	NginxInstance     string            `json:"nginxInstance"`
+	Vars              map[string]string `json:"vars,omitempty"` // 该目标自己的变量（如不同服务器各自的站点目录、JDK 路径等）
 }
 
 // AppSpec 一个应用。
 type AppSpec struct {
 	Name     string            `json:"name"`
-	Type     string            `json:"type"` // java / binary / static / python / node / dotnet
+	Type     string            `json:"type"` // java / binary / static / python / node / dotnet / docker / compose
 	Workdir  string            `json:"workdir"`
 	Command  string            `json:"command"` // 空 = 不构建
 	Env      map[string]string `json:"env"`
 	Artifact string            `json:"artifact"`
-	// Files 附带文件（配置文件等）：和程序放在同一级目录，随版本走（java / binary）
+	// Files 附带文件（配置文件等）：和程序放在同一级目录，随版本走（java / binary / docker / compose）
 	Files []FileSpec `json:"files"`
 	Root  string     `json:"root"` // 应用自己的部署目录（可选）
 	// 同一个 Maven 工程的模块共用一条构建
@@ -64,9 +66,11 @@ type AppSpec struct {
 	Health      string   `json:"health"` // tcp / http / none
 	HealthURL   string   `json:"healthUrl"`
 	FileLogs    bool     `json:"fileLogs"` // Spring Boot 日志写到 ${logs}（运行中版本目录里的 logs/，和程序放在一起）
-	// static：Port > 0 时由 Ferry 提供的 nginx 运行（Proxy、SPA 只在这时有用），否则用 Link、Reload
+	// static：SiteDir 接管已有站点；Port > 0 由 Ferry 独立 nginx 或已安装 nginxInstance 运行；否则用 Link、Reload
 	Link          string            `json:"link"`
 	Reload        string            `json:"reload"`
+	SiteDir       string            `json:"siteDir,omitempty"`
+	SiteHealthURL string            `json:"siteHealthUrl,omitempty"`
 	Proxy         map[string]string `json:"proxy"` // 路径前缀 → 后端地址
 	NoSPA         bool              `json:"noSpa"` // 不是前端路由（找不到的路径返回 404）
 	NginxInstance string            `json:"nginxInstance"`
@@ -164,7 +168,7 @@ func Generate(s Spec, configPath string) (string, error) {
 	w(0, "")
 	w(0, "targets:")
 	for _, t := range s.Targets {
-		w(1, "%s:", t.Name)
+		w(1, "%s:", qKey(t.Name))
 		w(2, "host: %s", q(t.Host))
 		if t.Port != 0 && t.Port != 22 {
 			w(2, "port: %d", t.Port)
@@ -184,14 +188,32 @@ func Generate(s Spec, configPath string) (string, error) {
 			w(2, "auth: password      # 密码不写在这里：第一次连接时输入，可以保存到系统凭据库")
 		} else if t.IdentityFile != "" {
 			w(2, "identityFile: %s", q(t.IdentityFile))
+		} else if t.LocalIdentityFile != "" {
+			w(2, "# identityFile 已保存到本机设置（不写入共享 ferry.yaml）")
 		}
 		root := t.Root
 		if root == "" {
 			root = "/opt/" + s.Project
 		}
 		w(2, "root: %s   # 部署目录：各应用的版本、运行中的版本、日志都在这里", q(root))
+		vars := map[string]string{}
+		for k, v := range t.Vars {
+			if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
+				vars[strings.TrimSpace(k)] = v
+			}
+		}
 		if t.NginxInstance != "" {
-			w(2, "vars: {nginxInstance: %s}", q(t.NginxInstance))
+			vars["nginxInstance"] = t.NginxInstance
+		}
+		if len(vars) == 1 {
+			for k, v := range vars {
+				w(2, "vars: {%s: %s}", qKey(k), qf(v))
+			}
+		} else if len(vars) > 1 {
+			w(2, "vars:")
+			for _, k := range sortedKeys(vars) {
+				w(3, "%s: %s", qKey(k), q(vars[k]))
+			}
 		}
 		if t.RunAs != "" {
 			w(2, "runAs: %s   # 服务的运行用户（不能是 root；服务器上没有时部署会自动创建）", q(t.RunAs))
@@ -211,14 +233,14 @@ func Generate(s Spec, configPath string) (string, error) {
 	w(0, "apps:")
 	for i, a := range s.Apps {
 		w(1, "- name: %s", q(a.Name))
-		w(2, "type: %s", a.Type)
+		w(2, "type: %s", q(a.Type))
 		w(2, "order: %d", (i+1)*10)
 		isContainer := a.Type == "docker" || a.Type == "compose"
 		if !isContainer {
 			switch {
 			case a.SharedBuild && groups[a.BuildGroup] != "":
 				w(2, "build: %s", groups[a.BuildGroup])
-				w(2, "vars: {module: %s}", q(a.Module))
+				w(2, "vars: {module: %s}", qf(a.Module))
 			case strings.TrimSpace(a.Command) != "":
 				w(2, "build:")
 				w(3, "command: %s", q(a.Command))
@@ -228,7 +250,7 @@ func Generate(s Spec, configPath string) (string, error) {
 				if len(a.Env) > 0 {
 					w(3, "env:")
 					for _, k := range sortedKeys(a.Env) {
-						w(4, "%s: %s", k, q(a.Env[k]))
+						w(4, "%s: %s", qKey(k), q(a.Env[k]))
 					}
 				}
 			}
@@ -347,10 +369,18 @@ func Generate(s Spec, configPath string) (string, error) {
 		}
 		if a.Type != "static" && len(a.HTTPSDomains) > 0 {
 			w(2, "https:")
-			w(3, "domains: [%s]", strings.Join(quoteAll(a.HTTPSDomains), ", "))
+			w(3, "domains: [%s]", strings.Join(quoteAllFlow(a.HTTPSDomains), ", "))
 			if a.Port > 0 && a.Health != "http" {
 				w(3, "upstream: 127.0.0.1:%d", a.Port)
 			}
+		}
+		if a.Type == "static" && strings.TrimSpace(a.SiteDir) != "" {
+			w(2, "static:")
+			w(3, "siteDir: %s   # 已有站点的网站目录：部署只替换目录内文件，不改动 nginx 配置", q(strings.TrimSpace(a.SiteDir)))
+			if u := strings.TrimSpace(a.SiteHealthURL); u != "" {
+				w(3, "health: {http: %s}", qf(u))
+			}
+			continue
 		}
 		if a.Type == "static" && a.Port > 0 {
 			w(2, "static:")
@@ -359,7 +389,7 @@ func Generate(s Spec, configPath string) (string, error) {
 				w(3, "nginxInstance: %s   # 在软件中预先安装的 nginx 实例", q(a.NginxInstance))
 			}
 			if len(a.Domains) > 0 {
-				w(3, "domains: [%s]", strings.Join(quoteAll(a.Domains), ", "))
+				w(3, "domains: [%s]", strings.Join(quoteAllFlow(a.Domains), ", "))
 			}
 			if a.NoSPA {
 				w(3, "spa: false   # 找不到的路径返回 404（不是前端路由）")
@@ -394,7 +424,7 @@ func Generate(s Spec, configPath string) (string, error) {
 			continue
 		}
 		if (a.Type == "python" || a.Type == "node") && strings.TrimSpace(a.Registry) != "" {
-			w(2, "deps: {registry: %s}   # 服务器上装依赖用的镜像源", q(strings.TrimSpace(a.Registry)))
+			w(2, "deps: {registry: %s}   # 服务器上装依赖用的镜像源", qf(strings.TrimSpace(a.Registry)))
 		}
 		if isContainer {
 			hasSvc := a.Unit != "" || len(a.ServiceEnv) > 0 || a.Health == "http" || (a.Health == "tcp" && a.Port > 0)
@@ -406,15 +436,15 @@ func Generate(s Spec, configPath string) (string, error) {
 				if len(a.ServiceEnv) > 0 {
 					w(3, "env:")
 					for _, k := range sortedKeys(a.ServiceEnv) {
-						w(4, "%s: %s", k, q(a.ServiceEnv[k]))
+						w(4, "%s: %s", qKey(k), q(a.ServiceEnv[k]))
 					}
 				}
 				switch a.Health {
 				case "http":
-					w(3, "health: {http: %s, timeout: 180s}", q(a.HealthURL))
+					w(3, "health: {http: %s, timeout: 180s}", qf(a.HealthURL))
 				case "tcp":
 					if a.Port > 0 {
-						w(3, "health: {tcp: %s, timeout: 180s}", q(strconv.Itoa(a.Port)))
+						w(3, "health: {tcp: %s, timeout: 180s}", qf(strconv.Itoa(a.Port)))
 					}
 				}
 			}
@@ -426,11 +456,11 @@ func Generate(s Spec, configPath string) (string, error) {
 		}
 		if dirApp {
 			list(&b, 3, "exec", a.Exec)
-			if len(a.ServiceEnv) > 0 {
-				w(3, "env:")
-				for _, k := range sortedKeys(a.ServiceEnv) {
-					w(4, "%s: %s", k, q(a.ServiceEnv[k]))
-				}
+		}
+		if len(a.ServiceEnv) > 0 {
+			w(3, "env:")
+			for _, k := range sortedKeys(a.ServiceEnv) {
+				w(4, "%s: %s", qKey(k), q(a.ServiceEnv[k]))
 			}
 		}
 		jvm := append([]string{}, a.JvmArgs...)
@@ -455,10 +485,10 @@ func Generate(s Spec, configPath string) (string, error) {
 		}
 		switch a.Health {
 		case "http":
-			w(3, "health: {http: %s, timeout: 180s}", q(a.HealthURL))
+			w(3, "health: {http: %s, timeout: 180s}", qf(a.HealthURL))
 		case "tcp":
 			if a.Port > 0 {
-				w(3, "health: {tcp: %s, timeout: 180s}", q(strconv.Itoa(a.Port)))
+				w(3, "health: {tcp: %s, timeout: 180s}", qf(strconv.Itoa(a.Port)))
 			}
 		}
 	}
@@ -482,15 +512,15 @@ func list(b *strings.Builder, indent int, key string, items []string) {
 	}
 }
 
-// q YAML 标量：需要时加引号。
-func quoteAll(values []string) []string {
+func quoteAllFlow(values []string) []string {
 	out := make([]string, len(values))
 	for i, v := range values {
-		out[i] = q(v)
+		out[i] = qf(v)
 	}
 	return out
 }
 
+// q YAML 块模式标量：需要时加引号。
 func q(s string) string {
 	out, err := yaml.Marshal(s)
 	if err != nil {
@@ -501,6 +531,30 @@ func q(s string) string {
 		return strconv.Quote(s)
 	}
 	return v
+}
+
+// qf YAML 流式集合（{...} / [...]）中的标量：防止逗号、括号、注释符等破坏流式语法。
+func qf(s string) string {
+	v := q(s)
+	if len(v) >= 2 && ((v[0] == '"' && v[len(v)-1] == '"') || (v[0] == '\'' && v[len(v)-1] == '\'')) {
+		return v
+	}
+	if v == "" || strings.ContainsAny(v, ",[]{}:# \t\r\n") {
+		return strconv.Quote(s)
+	}
+	return v
+}
+
+// qKey YAML 映射键：避免 null/true/false/纯数字或含特殊字符的键被 YAML 解析为非字符串或语法错误。
+func qKey(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "null", "~", "true", "false", "yes", "no", "on", "off":
+		return strconv.Quote(s)
+	}
+	if _, err := strconv.ParseFloat(s, 64); err == nil {
+		return strconv.Quote(s)
+	}
+	return qf(s)
 }
 
 func sortedKeys(m map[string]string) []string {

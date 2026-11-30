@@ -20,10 +20,15 @@ import (
 
 // ProbeRequest 要检查的内容（来自向导）。
 type ProbeRequest struct {
-	Root     string      `json:"root"`     // 部署目录
-	RunAs    string      `json:"runAs"`    // 运行用户（空 = 不需要）
-	FerryDir string      `json:"ferryDir"` // ferry 组件目录
-	Ports    []ProbePort `json:"ports"`    // 各应用要用的端口
+	Root        string      `json:"root"`     // 部署目录
+	RunAs       string      `json:"runAs"`    // 运行用户（空 = 不需要）
+	FerryDir    string      `json:"ferryDir"` // ferry 组件目录
+	Ports       []ProbePort `json:"ports"`    // 各应用要用的端口
+	NeedDocker  bool        `json:"needDocker,omitempty"`
+	NeedCompose bool        `json:"needCompose,omitempty"`
+	NeedPython  bool        `json:"needPython,omitempty"`
+	NeedNode    bool        `json:"needNode,omitempty"`
+	NodePM      string      `json:"nodePM,omitempty"` // npm / pnpm / yarn / bun
 }
 
 // ProbePort 一个应用要用的端口。
@@ -44,6 +49,10 @@ type ProbeResult struct {
 	Nginx          string                   `json:"nginx"` // 服务器上已有的 nginx；空 = 没有
 	NginxInstances []proto.SoftwareInstance `json:"nginxInstances"`
 	Sites          []proto.NginxSite        `json:"sites,omitempty"` // 已有 nginx / OpenResty 里的站点
+	Docker         string                   `json:"docker,omitempty"`
+	Compose        string                   `json:"compose,omitempty"`
+	Python         string                   `json:"python,omitempty"`
+	Node           string                   `json:"node,omitempty"`
 	RunAsOK        bool                     `json:"runAsOK"`
 	Checks         []ProbeCheck             `json:"checks"`
 }
@@ -67,6 +76,40 @@ func probeScript(r ProbeRequest) string {
 	if r.FerryDir == "" {
 		r.FerryDir = config.DefaultFerryDir
 	}
+	var extra strings.Builder
+	if r.NeedDocker || r.NeedCompose {
+		extra.WriteString(`if command -v docker >/dev/null 2>&1; then
+  if docker info >/dev/null 2>&1; then echo "docker ok"; else echo "docker stopped"; fi
+  if cv=$(docker compose version --short 2>/dev/null); then echo "compose $cv"; fi
+else
+  echo "docker none"
+fi
+`)
+	}
+	if r.NeedPython {
+		extra.WriteString(`if command -v python3 >/dev/null 2>&1; then
+  echo "python $(python3 --version 2>&1 | head -n 1)"
+  if python3 -m venv --help >/dev/null 2>&1; then echo "pyvenv yes"; else echo "pyvenv no"; fi
+else
+  echo "python none"
+fi
+`)
+	}
+	if r.NeedNode {
+		pm := r.NodePM
+		switch pm {
+		case "pnpm", "yarn", "bun":
+		default:
+			pm = "npm"
+		}
+		fmt.Fprintf(&extra, `if command -v node >/dev/null 2>&1; then
+  echo "node $(node -v 2>&1 | head -n 1)"
+else
+  echo "node none"
+fi
+if command -v %s >/dev/null 2>&1; then echo "nodepm yes"; else echo "nodepm no"; fi
+`, pm)
+	}
 	return fmt.Sprintf(`echo "arch $(uname -m)"
 echo "kernel $(uname -r)"
 if [ -r /etc/os-release ]; then . /etc/os-release; echo "os ${PRETTY_NAME:-$NAME}"; fi
@@ -85,7 +128,7 @@ done
 n=$(command -v nginx 2>/dev/null) && echo "nginx $n"
 for f in %[3]s/software/*.json; do [ -r "$f" ] || continue; printf 'software-instance\t'; tr -d '\n' < "$f"; printf '\n'; done
 d=%[3]s; while [ -n "$d" ] && [ "$d" != / ]; do if [ -e "$d" ]; then o=$(stat -c %%u "$d"); m=$(stat -c %%a "$d"); if [ "$o" != 0 ] || [ $((0$m & 022)) -ne 0 ]; then echo "unsafe $d"; fi; fi; d=$(dirname "$d"); done
-`, shQuote(r.RunAs), shQuote(r.Root), shQuote(r.FerryDir))
+%s`, shQuote(r.RunAs), shQuote(r.Root), shQuote(r.FerryDir), extra.String())
 }
 
 // privWrap 在登录用户下判断权限：root 直接执行；能免密 sudo 就用 sudo 执行（看得到所有进程）；否则以登录用户执行。
@@ -229,6 +272,7 @@ func listenProcess(s string) string {
 func parseProbe(t *config.Target, r ProbeRequest, lines []string) *ProbeResult {
 	p := &ProbeResult{FreeMB: -1, Priv: "none"}
 	var systemd, rootExists, userKnown bool
+	var dockerState, pythonState, pyVenv, nodeState, nodePMState string
 	var unsafe []string
 	listen := map[int]string{} // 端口 → 占用的进程（看不到时为空）
 	seenJava := map[string]bool{}
@@ -287,6 +331,27 @@ func parseProbe(t *config.Target, r ProbeRequest, lines []string) *ProbeResult {
 			}
 		case "nginx":
 			p.Nginx = val
+		case "docker":
+			dockerState = strings.TrimSpace(val)
+			if dockerState == "ok" || dockerState == "stopped" {
+				p.Docker = dockerState
+			}
+		case "compose":
+			p.Compose = strings.TrimSpace(val)
+		case "python":
+			pythonState = strings.TrimSpace(val)
+			if pythonState != "none" {
+				p.Python = pythonState
+			}
+		case "pyvenv":
+			pyVenv = strings.TrimSpace(val)
+		case "node":
+			nodeState = strings.TrimSpace(val)
+			if nodeState != "none" {
+				p.Node = nodeState
+			}
+		case "nodepm":
+			nodePMState = strings.TrimSpace(val)
 		case "unsafe":
 			unsafe = append(unsafe, val)
 		}
@@ -371,6 +436,51 @@ func parseProbe(t *config.Target, r ProbeRequest, lines []string) *ProbeResult {
 
 	for _, d := range unsafe {
 		add("error", "", "Ferry 组件目录的上级 %s 不归 root 或别的用户可写：agent 以 root 运行，不能放在这里，请换一个 Ferry 组件目录", d)
+	}
+	if r.NeedDocker || r.NeedCompose {
+		switch dockerState {
+		case "ok":
+			if p.Compose != "" {
+				add("ok", "", "Docker 运行正常（Compose v2 %s）", p.Compose)
+			} else if r.NeedCompose {
+				add("ok", "", "Docker 运行正常")
+				add("error", "", "未检测到 Docker Compose v2（docker compose）：部署 Compose 栈需要安装 docker-compose-plugin")
+			} else {
+				add("ok", "", "Docker 运行正常")
+			}
+		case "stopped":
+			add("error", "", "服务器上已安装 Docker，但服务未启动（或当前权限无法访问 dockerd）：请先启动 docker 服务")
+		case "none":
+			add("error", "", "服务器上未安装 Docker：部署容器应用前请先安装 Docker Engine")
+		}
+	}
+	if r.NeedPython {
+		switch {
+		case pythonState == "none":
+			add("warn", "", "服务器上未找到 python3：部署 Python 应用并自动安装依赖需要 python3")
+		case p.Python != "":
+			add("ok", "", "已安装 %s", p.Python)
+			if pyVenv == "no" {
+				add("warn", "", "服务器上缺少 python3-venv 模块：部署时创建虚拟环境可能失败，请安装 python3-venv")
+			}
+		}
+	}
+	if r.NeedNode {
+		pm := r.NodePM
+		switch pm {
+		case "pnpm", "yarn", "bun":
+		default:
+			pm = "npm"
+		}
+		switch {
+		case nodeState == "none":
+			add("warn", "", "服务器上未找到 node：部署 Node 服务端应用需要 Node.js")
+		case p.Node != "":
+			add("ok", "", "已安装 Node.js %s", p.Node)
+		}
+		if nodePMState == "no" {
+			add("warn", "", "服务器上未找到 %s：部署时在服务器上安装依赖需要它", pm)
+		}
 	}
 	return p
 }

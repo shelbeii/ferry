@@ -122,24 +122,35 @@ func Detect(dir string) (*Detected, error) {
 			break
 		}
 	}
-	// 根目录和第一层子目录；第一层里不是工程的目录（如 services/、web/）再往下找一层
+	// 根目录和最多三层子目录；非工程的分类目录（如 services/、services/core/、web/）继续往下找
 	dirs := []string{"."}
-	ents, _ := os.ReadDir(abs)
-	for _, e := range ents {
-		if !e.IsDir() || skipDir(e.Name()) {
-			continue
+	const maxScanDirs = 200
+	var scanDirs func(rel string, depth int)
+	scanDirs = func(rel string, depth int) {
+		if depth > 3 || len(dirs) >= maxScanDirs {
+			return
 		}
-		dirs = append(dirs, e.Name())
-		if hasProject(filepath.Join(abs, e.Name())) {
-			continue
+		full := abs
+		if rel != "." {
+			full = filepath.Join(abs, filepath.FromSlash(rel))
 		}
-		sub, _ := os.ReadDir(filepath.Join(abs, e.Name()))
-		for _, s := range sub {
-			if s.IsDir() && !skipDir(s.Name()) {
-				dirs = append(dirs, e.Name()+"/"+s.Name())
+		ents, _ := os.ReadDir(full)
+		for _, e := range ents {
+			if len(dirs) >= maxScanDirs {
+				return
 			}
+			if !e.IsDir() || skipDir(e.Name()) {
+				continue
+			}
+			subRel := join(rel, e.Name())
+			dirs = append(dirs, subRel)
+			if hasProject(filepath.Join(abs, filepath.FromSlash(subRel))) {
+				continue
+			}
+			scanDirs(subRel, depth+1)
 		}
 	}
+	scanDirs(".", 1)
 	mavenRoots := map[string]bool{}
 	gradleRoots := map[string]bool{} // Gradle 多模块工程：模块已作为应用识别
 	inside := func(roots map[string]bool, rel string) bool {
@@ -152,51 +163,56 @@ func Detect(dir string) (*Detected, error) {
 	}
 	for _, rel := range dirs {
 		full := filepath.Join(abs, filepath.FromSlash(rel))
+		matched := false
 		// Maven：子目录属于上层 Maven 工程（已作为模块识别）时跳过
 		if exists(filepath.Join(full, "pom.xml")) && !inside(mavenRoots, rel) {
-			mavenRoots[rel] = true
-			d.Apps = append(d.Apps, detectMaven(abs, rel)...)
-			continue
+			if apps := detectMaven(abs, rel); len(apps) > 0 {
+				mavenRoots[rel] = true
+				d.Apps = append(d.Apps, apps...)
+				matched = true
+			}
 		}
 		if (exists(filepath.Join(full, "build.gradle")) || exists(filepath.Join(full, "build.gradle.kts"))) && !inside(gradleRoots, rel) {
 			apps, multi := detectGradle(abs, rel)
 			if multi {
 				gradleRoots[rel] = true
 			}
-			d.Apps = append(d.Apps, apps...)
-			continue
+			if len(apps) > 0 {
+				d.Apps = append(d.Apps, apps...)
+				matched = true
+			}
 		}
 		if csprojIn(full) != "" {
 			if s, ok := detectDotnet(abs, rel); ok {
 				d.Apps = append(d.Apps, s)
+				matched = true
 			}
-			continue
 		}
 		if isPythonProject(full) {
 			if s, ok := detectPython(abs, rel); ok {
 				d.Apps = append(d.Apps, s)
-				continue
+				matched = true
 			}
 		}
 		if exists(filepath.Join(full, "package.json")) {
 			if s, ok := detectNode(abs, rel); ok {
 				d.Apps = append(d.Apps, s)
+				matched = true
 			}
-			continue
 		}
 		if exists(filepath.Join(full, "go.mod")) {
-			if s, ok := detectGo(abs, rel); ok {
-				d.Apps = append(d.Apps, s)
+			if apps := detectGo(abs, rel); len(apps) > 0 {
+				d.Apps = append(d.Apps, apps...)
+				matched = true
 			}
-			continue
 		}
-		if exists(filepath.Join(full, "Dockerfile")) {
+		if !matched && exists(filepath.Join(full, "Dockerfile")) {
 			if s, ok := detectDocker(abs, rel); ok {
 				d.Apps = append(d.Apps, s)
+				matched = true
 			}
-			continue
 		}
-		if rel != "." {
+		if !matched && rel != "." {
 			if s, ok := detectCompose(abs, rel); ok {
 				d.Apps = append(d.Apps, s)
 			}
@@ -353,29 +369,31 @@ func detectMaven(base, rel string) []Suggestion {
 	if err != nil {
 		return nil
 	}
-	props := map[string]string{}
-	addProps := func(p *pom) {
-		for _, e := range p.Properties.Entries {
-			if _, ok := props[e.XMLName.Local]; !ok {
-				props[e.XMLName.Local] = strings.TrimSpace(e.Value)
-			}
+	mergeProps := func(parent map[string]string, p *pom) map[string]string {
+		next := make(map[string]string, len(parent)+len(p.Properties.Entries))
+		for k, v := range parent {
+			next[k] = v
 		}
+		for _, e := range p.Properties.Entries {
+			next[e.XMLName.Local] = strings.TrimSpace(e.Value)
+		}
+		return next
 	}
-	addProps(root)
+	rootProps := mergeProps(nil, root)
 	tool := "mvn"
 	if exists(filepath.Join(base, rel, "mvnw")) || exists(filepath.Join(base, rel, "mvnw.cmd")) {
 		tool = "mvnw"
 	}
 	var out []Suggestion
-	var walk func(modRel string, p *pom, depth int)
-	walk = func(modRel string, p *pom, depth int) {
-		addProps(p)
+	var walk func(modRel string, p *pom, inherited map[string]string, depth int)
+	walk = func(modRel string, p *pom, inherited map[string]string, depth int) {
+		props := mergeProps(inherited, p)
 		if len(p.Modules) > 0 && depth < 4 {
 			for _, m := range p.Modules {
 				m = strings.TrimSpace(m)
 				child, err := readPom(filepath.Join(base, rel, filepath.FromSlash(modRel), filepath.FromSlash(m), "pom.xml"))
 				if err == nil {
-					walk(path.Join(modRel, m), child, depth+1)
+					walk(path.Join(modRel, m), child, props, depth+1)
 				}
 			}
 			return
@@ -388,19 +406,26 @@ func detectMaven(base, rel string) []Suggestion {
 			version = p.Parent.Version
 		}
 		resolve := func(s string) string {
-			return reProp.ReplaceAllStringFunc(s, func(m string) string {
-				k := m[2 : len(m)-1]
-				switch k {
-				case "project.artifactId", "artifactId", "pom.artifactId":
-					return p.ArtifactID
-				case "project.version", "version", "pom.version":
-					return version
+			for range 3 {
+				next := reProp.ReplaceAllStringFunc(s, func(m string) string {
+					k := m[2 : len(m)-1]
+					switch k {
+					case "project.artifactId", "artifactId", "pom.artifactId":
+						return p.ArtifactID
+					case "project.version", "version", "pom.version":
+						return version
+					}
+					if v, ok := props[k]; ok {
+						return v
+					}
+					return m
+				})
+				if next == s {
+					break
 				}
-				if v, ok := props[k]; ok {
-					return v
-				}
-				return m
-			})
+				s = next
+			}
+			return s
 		}
 		version = resolve(version)
 		name := p.Build.FinalName
@@ -421,6 +446,10 @@ func detectMaven(base, rel string) []Suggestion {
 			s.Command = tool + " -pl " + modRel + " -am clean package -DskipTests"
 			s.GroupCommand = tool + " -pl ${each:module} -am clean package -DskipTests"
 		}
+		if j := requiredJava(root, props); j > 0 {
+			s.Java = j
+			s.Notes = append(s.Notes, javaNote(j))
+		}
 		if strings.Contains(name, version) && version != "" {
 			s.Notes = append(s.Notes, "jar 名里带版本号 "+version+"：升级版本后要同步修改产物路径（或在 pom 里设置 finalName）")
 		}
@@ -429,14 +458,8 @@ func detectMaven(base, rel string) []Suggestion {
 		}
 		out = append(out, s)
 	}
-	walk("", root, 0)
+	walk("", root, rootProps, 0)
 	shortenNames(out)
-	if j := requiredJava(root, props); j > 0 {
-		for i := range out {
-			out[i].Java = j
-			out[i].Notes = append(out[i].Notes, javaNote(j))
-		}
-	}
 	return out
 }
 
@@ -518,6 +541,9 @@ var (
 	reYmlPort  = regexp.MustCompile(`(?m)^server:\s*\n(?:[ \t]+.*\n)*?[ \t]+port:\s*["']?(?:\$\{[^:}]+:)?(\d+)`)
 	// spring.profiles.active（yml 的嵌套写法或 properties）；${PROFILE:dev} 取默认值
 	reActiveProfile = regexp.MustCompile(`(?m)(?:^\s*spring\.profiles\.active\s*[=:]|^[ \t]+profiles:\s*\n[ \t]+active:)\s*["']?(?:\$\{[^:}]+:)?([A-Za-z0-9_-]+)`)
+	// Spring Boot 2.4+ 多文档 YAML：spring.config.activate.on-profile 或旧版 spring.profiles
+	reDocSep     = regexp.MustCompile(`(?m)^---\s*$`)
+	reDocProfile = regexp.MustCompile(`(?m)(?:^\s*(?:spring\.config\.activate\.on-profile|spring\.profiles)\s*:|^[ \t]+on-profile\s*:)[ \t]*["']?([A-Za-z0-9_,|& \t!-]+)`)
 )
 
 func readText(p string) string {
@@ -528,23 +554,43 @@ func readText(p string) string {
 	return strings.ReplaceAll(string(b), "\r\n", "\n")
 }
 
+func extractPort(text string, isProps bool) int {
+	pats := []*regexp.Regexp{rePropPort} // yml 里也可以写 server.port: 8080
+	if !isProps {
+		pats = append(pats, reYmlPort)
+	}
+	for _, re := range pats {
+		if m := re.FindStringSubmatch(text); m != nil {
+			if v, err := strconv.Atoi(m[1]); err == nil && v > 0 {
+				return v
+			}
+		}
+	}
+	return 0
+}
+
+func docMatchesProfile(doc, profile string) bool {
+	m := reDocProfile.FindStringSubmatch(doc)
+	if m == nil {
+		return false
+	}
+	for _, tok := range strings.FieldsFunc(m[1], func(r rune) bool { return r == ',' || r == '|' || r == ' ' || r == '\t' }) {
+		if strings.Trim(tok, "\"'") == profile {
+			return true
+		}
+	}
+	return false
+}
+
 // springPort 服务器上运行时的端口：application-prod.* 优先，其次 spring.profiles.active 指定的 profile，
-// 最后 application.* / bootstrap.*。返回端口和取自哪个文件。
+// 也支持 Spring Boot 2.4+ 单文件多文档（--- + on-profile），最后 application.* / bootstrap.*。返回端口和取自哪个文件。
 func springPort(moduleDir string) (int, string) {
 	res := filepath.Join(moduleDir, "src", "main", "resources")
 	portIn := func(names ...string) (int, string) {
 		for _, n := range names {
 			text := readText(filepath.Join(res, n))
-			pats := []*regexp.Regexp{rePropPort} // yml 里也可以写 server.port: 8080
-			if !strings.HasSuffix(n, ".properties") {
-				pats = append(pats, reYmlPort)
-			}
-			for _, re := range pats {
-				if m := re.FindStringSubmatch(text); m != nil {
-					if v, err := strconv.Atoi(m[1]); err == nil {
-						return v, n
-					}
-				}
+			if p := extractPort(text, strings.HasSuffix(n, ".properties")); p > 0 {
+				return p, n
 			}
 		}
 		return 0, ""
@@ -562,6 +608,30 @@ func springPort(moduleDir string) (int, string) {
 	for _, pf := range profiles {
 		if p, n := portIn("application-"+pf+".yml", "application-"+pf+".yaml", "application-"+pf+".properties"); p > 0 {
 			return p, n
+		}
+	}
+	// 单文件多文档 YAML（---）：优先取匹配 prod / active profile 的文档，其余仅取无 profile 限定的默认文档
+	for _, n := range []string{"application.yml", "application.yaml", "bootstrap.yml", "bootstrap.yaml"} {
+		text := readText(filepath.Join(res, n))
+		if !strings.Contains(text, "---") {
+			continue
+		}
+		docs := reDocSep.Split(text, -1)
+		for _, pf := range profiles {
+			for _, doc := range docs {
+				if docMatchesProfile(doc, pf) {
+					if p := extractPort(doc, false); p > 0 {
+						return p, n + "（profile: " + pf + "）"
+					}
+				}
+			}
+		}
+		for _, doc := range docs {
+			if reDocProfile.FindStringSubmatch(doc) == nil {
+				if p := extractPort(doc, false); p > 0 {
+					return p, n
+				}
+			}
 		}
 	}
 	return portIn(base...)
@@ -713,6 +783,7 @@ func detectNode(base, rel string) (Suggestion, bool) {
 	var pkg struct {
 		Name            string            `json:"name"`
 		Main            string            `json:"main"`
+		Workspaces      any               `json:"workspaces"`
 		Scripts         map[string]string `json:"scripts"`
 		Dependencies    map[string]string `json:"dependencies"`
 		DevDependencies map[string]string `json:"devDependencies"`
@@ -734,6 +805,8 @@ func detectNode(base, rel string) (Suggestion, bool) {
 		install, run = "pnpm install --frozen-lockfile", "pnpm run build"
 	case exists(filepath.Join(dir, "yarn.lock")):
 		install, run = "yarn install --frozen-lockfile", "yarn build"
+	case exists(filepath.Join(dir, "bun.lock")) || exists(filepath.Join(dir, "bun.lockb")):
+		install, run = "bun install --frozen-lockfile", "bun run build"
 	case !exists(filepath.Join(dir, "package-lock.json")):
 		install = "npm install"
 	}
@@ -747,6 +820,12 @@ func detectNode(base, rel string) (Suggestion, bool) {
 	}
 	if s, ok := nodeServer(dir, rel, srvName, install, run, pkg.Scripts, pkg.Main, has); ok {
 		return s, true
+	}
+	// Monorepo 根 workspace 的 package.json 不是可单独部署的前端站点
+	isWorkspaceRoot := pkg.Workspaces != nil || exists(filepath.Join(dir, "pnpm-workspace.yaml"))
+	hasFrontendDep := has("vue") || has("react") || has("@angular/core") || has("svelte") || has("vite") || has("react-scripts") || has("next") || has("nuxt") || has("astro")
+	if isWorkspaceRoot && !hasFrontendDep {
+		return Suggestion{}, false
 	}
 	if pkg.Scripts["build"] == "" {
 		return Suggestion{}, false
@@ -868,42 +947,49 @@ func frontendKind(has func(string) bool) string {
 
 // ---------------------------------------------------------------- Go
 
-func detectGo(base, rel string) (Suggestion, bool) {
+func detectGo(base, rel string) []Suggestion {
 	dir := filepath.Join(base, rel)
 	b, err := os.ReadFile(filepath.Join(dir, "go.mod"))
 	if err != nil {
-		return Suggestion{}, false
+		return nil
 	}
 	m := regexp.MustCompile(`(?m)^module\s+(\S+)`).FindSubmatch(b)
 	if m == nil {
-		return Suggestion{}, false
+		return nil
 	}
-	// 找 main 包：根目录或 cmd/<名字>
-	pkg, name := "", path.Base(string(m[1]))
+	type entry struct {
+		pkg, name string
+	}
+	var entries []entry
 	if isMainPkg(dir) {
-		pkg = "."
-	} else if ents, err := os.ReadDir(filepath.Join(dir, "cmd")); err == nil {
+		entries = append(entries, entry{pkg: ".", name: path.Base(string(m[1]))})
+	}
+	if ents, err := os.ReadDir(filepath.Join(dir, "cmd")); err == nil {
 		var cands []string
 		for _, e := range ents {
-			if e.IsDir() && isMainPkg(filepath.Join(dir, "cmd", e.Name())) {
+			if e.IsDir() && !skipDir(e.Name()) && isMainPkg(filepath.Join(dir, "cmd", e.Name())) {
 				cands = append(cands, e.Name())
 			}
 		}
 		sort.Strings(cands)
-		if len(cands) > 0 {
-			pkg, name = "./cmd/"+cands[0], cands[0]
+		for _, c := range cands {
+			entries = append(entries, entry{pkg: "./cmd/" + c, name: c})
 		}
 	}
-	if pkg == "" {
-		return Suggestion{}, false
+	if len(entries) == 0 {
+		return nil
 	}
-	name = appName(name)
-	return Suggestion{
-		Name: name, Kind: "Go 程序", Type: "binary", Workdir: rel,
-		Command: "go build -o build/" + name + " " + pkg, Artifact: join(rel, "build/"+name),
-		Env:   map[string]string{"GOOS": "linux", "GOARCH": "amd64", "CGO_ENABLED": "0"},
-		Notes: []string{"按 linux/amd64 交叉编译；服务器是 arm64 时把构建环境的 GOARCH 改成 arm64"},
-	}, true
+	out := make([]Suggestion, 0, len(entries))
+	for _, e := range entries {
+		name := appName(e.name)
+		out = append(out, Suggestion{
+			Name: name, Kind: "Go 程序", Type: "binary", Workdir: rel,
+			Command: "go build -o build/" + name + " " + e.pkg, Artifact: join(rel, "build/"+name),
+			Env:   map[string]string{"GOOS": "linux", "GOARCH": "amd64", "CGO_ENABLED": "0"},
+			Notes: []string{"按 linux/amd64 交叉编译；服务器是 arm64 时把构建环境的 GOARCH 改成 arm64"},
+		})
+	}
+	return out
 }
 
 func isMainPkg(dir string) bool {
