@@ -6,6 +6,11 @@ import {
   formatCountdown,
   formatDbTargetLine,
   formatOutcomeMessage,
+  isTerminalState,
+  shouldIgnoreToolResult,
+  shouldStartCompact,
+  snapshotSignature,
+  terminalBadge,
   type ConfirmCardData,
 } from './confirm'
 
@@ -90,5 +95,45 @@ describe('MCP App 确认卡片辅助逻辑', () => {
     expect(
       formatDbTargetLine({ db: 'r1', dbName: '缓存1', dbKind: 'redis', database: '3', target: 'srv-r' }),
     ).toBe('缓存1 / db3（srv-r）')
+  })
+
+  it('区分终态与紧凑折叠策略，并对重复下发的同卡片 tool-result 保持幂等', () => {
+    expect(isTerminalState('done')).toBe(true)
+    expect(isTerminalState('rejected')).toBe(true)
+    expect(isTerminalState('expired')).toBe(true)
+    expect(isTerminalState('error')).toBe(true)
+    expect(isTerminalState('waiting')).toBe(false)
+    expect(isTerminalState('running')).toBe(false)
+
+    expect(shouldStartCompact('done')).toBe(true)
+    expect(shouldStartCompact('rejected')).toBe(true)
+    expect(shouldStartCompact('expired')).toBe(true)
+    expect(shouldStartCompact('error')).toBe(false)
+
+    expect(terminalBadge({ state: 'done' })).toEqual({ text: '已完成', tone: 'success' })
+    expect(terminalBadge({ state: 'rejected' })).toEqual({ text: '已拒绝', tone: 'muted' })
+    expect(terminalBadge({ state: 'expired' })).toEqual({ text: '已过期', tone: 'muted' })
+    expect(terminalBadge({ state: 'error' })).toEqual({ text: '执行失败', tone: 'danger' })
+
+    const card: ConfirmCardData = {
+      kind: 'ferry-confirm-card',
+      approvalId: 'same-id',
+      appToken: 'tok',
+      opId: 'op-1',
+      title: '放行端口',
+      action: 'port-open',
+      actionLabel: '放行端口',
+      desktopOnline: true,
+      expiresAt: '2026-11-30T12:00:00Z',
+    }
+    expect(shouldIgnoreToolResult(card, { kind: 'ferry-confirm-card', approvalId: 'same-id' })).toBe(true)
+    expect(shouldIgnoreToolResult(card, { kind: 'ferry-confirm-card', approvalId: 'other-id' })).toBe(false)
+    expect(shouldIgnoreToolResult(null, { kind: 'ferry-confirm-card', approvalId: 'same-id' })).toBe(false)
+
+    const s1 = snapshotSignature({ state: 'running', elapsed: '5s', progress: ['step1'] })
+    const s2 = snapshotSignature({ state: 'running', elapsed: '5s', progress: ['step1'] })
+    const s3 = snapshotSignature({ state: 'running', elapsed: '6s', progress: ['step1', 'step2'] })
+    expect(s1).toBe(s2)
+    expect(s1).not.toBe(s3)
   })
 })

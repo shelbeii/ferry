@@ -28,6 +28,9 @@ const css = `
   color-scheme: light dark;
 }
 * { box-sizing: border-box; }
+html, body {
+  overflow-x: hidden;
+}
 body {
   margin: 0;
   padding: 8px;
@@ -45,6 +48,35 @@ body {
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+.card.compact {
+  padding: 8px 12px;
+  gap: 0;
+}
+.compact-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.compact-title {
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+.compact-sub {
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  flex: 1;
+}
+.compact-toggle {
+  margin-left: auto;
+  flex-shrink: 0;
 }
 .head {
   display: flex;
@@ -85,6 +117,11 @@ body {
   background: var(--color-background-success, rgba(16,185,129,0.14));
   color: var(--color-text-success, #059669);
   border-color: var(--color-border-success, rgba(16,185,129,0.35));
+}
+.badge.muted {
+  background: var(--color-background-tertiary, rgba(128,128,128,0.12));
+  color: var(--color-text-secondary, #6b7280);
+  border-color: var(--color-border-secondary, rgba(128,128,128,0.28));
 }
 .pill {
   margin-left: auto;
@@ -189,9 +226,13 @@ body {
   gap: 10px;
   padding-top: 4px;
 }
-.countdown { font-size: 12px; }
+.countdown {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
 .fail-text { color: var(--color-text-danger, #dc2626); }
-.actions { display: flex; gap: 8px; }
+.actions { display: flex; gap: 8px; flex-shrink: 0; }
 .btn {
   appearance: none;
   border: 1px solid var(--color-border-primary, rgba(128,128,128,0.3));
@@ -233,6 +274,10 @@ body {
 .status.fail {
   border-color: var(--color-border-danger, rgba(239,68,68,0.45));
   background: var(--color-background-danger, rgba(239,68,68,0.09));
+}
+.status.neutral {
+  border-color: var(--color-border-secondary, rgba(128,128,128,0.32));
+  background: var(--color-background-tertiary, rgba(128,128,128,0.08));
 }
 .btn.sm { padding: 3px 9px; font-size: 11.5px; font-weight: 500; }
 .status-head-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }

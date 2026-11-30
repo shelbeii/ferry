@@ -3,16 +3,22 @@ package mcpserver
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	_ "embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/captain/ferry/internal/ai"
+	"github.com/captain/ferry/internal/appdir"
 	"github.com/captain/ferry/internal/approve"
 	"github.com/captain/ferry/internal/safe"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -179,11 +185,12 @@ func (s *server) startMCPAppConfirm(r approve.Request, prepareToken string, desk
 	exp := now.Add(confirmTTL)
 
 	o := &op{
-		req:       r,
-		started:   now,
-		state:     "waiting",
-		waitState: "等用户在确认卡片里操作",
-		done:      make(chan struct{}),
+		req:          r,
+		started:      now,
+		state:        "waiting",
+		waitState:    "等用户在确认卡片里操作",
+		cardStateKey: cardStateKey(approvalID, appToken),
+		done:         make(chan struct{}),
 	}
 	card := &pendingAppCard{
 		req:           r,
@@ -207,6 +214,16 @@ func (s *server) startMCPAppConfirm(r approve.Request, prepareToken string, desk
 			delete(s.appCards, approvalID)
 		}
 		s.mu.Unlock()
+		o.mu.Lock()
+		o.cardRejectMsg = card.rejectMsg
+		o.mu.Unlock()
+		savePersistedCardState(o.cardStateKey, persistedCardState{
+			State:     "expired",
+			ID:        r.ID,
+			Title:     opTitle(r),
+			Message:   card.rejectMsg,
+			UpdatedAt: time.Now(),
+		})
 		if desktopOnline {
 			approve.Cancel(context.Background(), approverFile(), prepareToken, r.Session)
 		}
@@ -329,9 +346,9 @@ func (s *server) mcpAppDecide(ctx context.Context, req *mcp.CallToolRequest, in 
 	if card.timer != nil {
 		card.timer.Stop()
 	}
-	// 已处理后延长 10 分钟供卡片轮询任务进度，到期后自动释放
-	card.expiresAt = now.Add(10 * time.Minute)
-	card.timer = time.AfterFunc(10*time.Minute, func() {
+	// 已处理后延长保留时间（与 opRetainTTL 一致）供卡片重挂载/轮询查询真实状态，到期后仍可从持久化摘要回查
+	card.expiresAt = now.Add(opRetainTTL)
+	card.timer = time.AfterFunc(opRetainTTL, func() {
 		s.mu.Lock()
 		if cur, ok := s.appCards[approvalID]; ok && cur == card {
 			delete(s.appCards, approvalID)
@@ -358,6 +375,9 @@ func (s *server) mcpAppDecide(ctx context.Context, req *mcp.CallToolRequest, in 
 	s.mu.Unlock()
 
 	if in.Decision == "reject" {
+		o.mu.Lock()
+		o.cardRejectMsg = card.rejectMsg
+		o.mu.Unlock()
 		logAnswer := fmt.Sprintf("卡片拒绝，%.1f 秒", took.Seconds())
 		rejectNote := "用户在确认卡片中拒绝了"
 		if rejectReason != "" {
@@ -402,6 +422,13 @@ func (s *server) mcpAppDecide(ctx context.Context, req *mcp.CallToolRequest, in 
 	o.state = "running"
 	o.decision = &approve.Decision{Approve: true, Note: ev.Note}
 	o.mu.Unlock()
+	savePersistedCardState(o.cardStateKey, persistedCardState{
+		State:     "running",
+		ID:        r.ID,
+		Title:     opTitle(r),
+		Approval:  ev.Note,
+		UpdatedAt: time.Now(),
+	})
 
 	if desktopOnline {
 		s.runCommitOnOp(o, prepToken, r, ev, true)
@@ -419,21 +446,83 @@ func (s *server) mcpAppDecide(ctx context.Context, req *mcp.CallToolRequest, in 
 }
 
 func (s *server) mcpAppStatus(in appStatusIn) (any, error) {
-	card, err := s.lookupAppCard(in.ApprovalID, in.AppToken)
-	if err != nil {
-		return nil, err
+	approvalID := strings.TrimSpace(in.ApprovalID)
+	if approvalID == "" || strings.TrimSpace(in.AppToken) == "" {
+		return nil, errors.New("确认卡片参数不完整")
 	}
-	if card.op != nil {
-		snap := opSnapshot(card.op)
-		if card.rejected && snap["message"] == nil {
-			snap["message"] = card.rejectMsg
+	now := time.Now()
+	s.mu.Lock()
+	card, ok := s.appCards[approvalID]
+	if ok {
+		if subtle.ConstantTimeCompare([]byte(in.AppToken), []byte(card.appToken)) != 1 {
+			s.mu.Unlock()
+			return nil, errors.New("确认卡片令牌无效")
+		}
+		if !card.decided && !now.Before(card.expiresAt) {
+			card.decided = true
+			card.rejected = true
+			card.rejectMsg = "超过 5 分钟没有操作，已自动过期"
+			delete(s.appCards, approvalID)
+			if card.timer != nil {
+				card.timer.Stop()
+			}
+			s.mu.Unlock()
+			key := cardStateKey(approvalID, in.AppToken)
+			savePersistedCardState(key, persistedCardState{
+				State:     "expired",
+				ID:        card.req.ID,
+				Title:     opTitle(card.req),
+				Message:   card.rejectMsg,
+				UpdatedAt: now,
+			})
+			return map[string]any{
+				"state":   "expired",
+				"id":      card.req.ID,
+				"title":   opTitle(card.req),
+				"message": card.rejectMsg,
+			}, nil
+		}
+		s.mu.Unlock()
+		if card.op != nil {
+			snap := opSnapshot(card.op)
+			if card.rejected && snap["message"] == nil {
+				snap["message"] = card.rejectMsg
+			}
+			return snap, nil
+		}
+		return map[string]any{
+			"state": "waiting",
+			"id":    card.req.ID,
+			"title": opTitle(card.req),
+		}, nil
+	}
+	s.mu.Unlock()
+
+	// 内存中已淘汰或 ferry mcp 重启过：从持久化卡片状态摘要恢复终态，避免宿主重挂载 iframe 时重新露出可点击表单
+	if saved, found := loadPersistedCardState(cardStateKey(approvalID, in.AppToken)); found {
+		snap := map[string]any{
+			"state":     saved.State,
+			"id":        saved.ID,
+			"title":     saved.Title,
+			"persisted": true,
+		}
+		if saved.Message != "" {
+			snap["message"] = saved.Message
+		}
+		if saved.Error != "" {
+			snap["error"] = saved.Error
+		}
+		if saved.Approval != "" {
+			snap["approval"] = saved.Approval
+		}
+		if saved.Result != "" {
+			snap["result"] = saved.Result
 		}
 		return snap, nil
 	}
 	return map[string]any{
-		"state": "waiting",
-		"id":    card.req.ID,
-		"title": opTitle(card.req),
+		"state":   "expired",
+		"message": "确认卡片已失效或服务已重启，未执行任何改动",
 	}, nil
 }
 
@@ -508,4 +597,143 @@ func opSnapshot(o *op) map[string]any {
 		snap["result"] = data
 	}
 	return snap
+}
+
+// ---------------------------------------------------------------- MCP App 卡片状态持久化（防宿主重挂载 iframe 恢复成未点击表单）
+
+const maxPersistedCardStates = 200
+
+type persistedCardState struct {
+	State     string    `json:"state"` // running | done | rejected | error | expired
+	ID        string    `json:"id,omitempty"`
+	Title     string    `json:"title,omitempty"`
+	Message   string    `json:"message,omitempty"`
+	Error     string    `json:"error,omitempty"`
+	Approval  string    `json:"approval,omitempty"`
+	Result    string    `json:"result,omitempty"`
+	UpdatedAt time.Time `json:"updatedAt"`
+}
+
+var cardStateMu sync.Mutex
+
+func cardStateKey(approvalID, appToken string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(approvalID) + ":" + strings.TrimSpace(appToken)))
+	return hex.EncodeToString(sum[:])
+}
+
+func cardStatesFile() string {
+	return appdir.Path("mcp", "card-states.json")
+}
+
+func loadPersistedCardState(key string) (persistedCardState, bool) {
+	if key == "" {
+		return persistedCardState{}, false
+	}
+	cardStateMu.Lock()
+	defer cardStateMu.Unlock()
+	b, err := os.ReadFile(cardStatesFile())
+	if err != nil {
+		return persistedCardState{}, false
+	}
+	var m map[string]persistedCardState
+	if json.Unmarshal(b, &m) != nil {
+		return persistedCardState{}, false
+	}
+	st, ok := m[key]
+	return st, ok
+}
+
+func savePersistedCardState(key string, st persistedCardState) {
+	if key == "" {
+		return
+	}
+	if st.UpdatedAt.IsZero() {
+		st.UpdatedAt = time.Now()
+	}
+	st.Title = ai.Redact(st.Title)
+	st.Message = ai.Clip(ai.Redact(st.Message), 512)
+	st.Error = ai.Clip(ai.Redact(st.Error), 1024)
+	st.Approval = ai.Clip(ai.Redact(st.Approval), 256)
+	st.Result = ai.Clip(ai.Redact(st.Result), 2048)
+
+	cardStateMu.Lock()
+	defer cardStateMu.Unlock()
+	p := cardStatesFile()
+	m := map[string]persistedCardState{}
+	if b, err := os.ReadFile(p); err == nil {
+		_ = json.Unmarshal(b, &m)
+	}
+	// 已明确标记为 expired 的超时卡片不再被随后 finishOp 的 rejected 覆盖
+	if prev, ok := m[key]; ok && prev.State == "expired" && st.State == "rejected" {
+		return
+	}
+	m[key] = st
+	if len(m) > maxPersistedCardStates {
+		type entry struct {
+			k  string
+			at time.Time
+		}
+		list := make([]entry, 0, len(m))
+		for k, v := range m {
+			list = append(list, entry{k: k, at: v.UpdatedAt})
+		}
+		slices.SortFunc(list, func(a, b entry) int {
+			if a.at.Before(b.at) {
+				return -1
+			}
+			if a.at.After(b.at) {
+				return 1
+			}
+			return 0
+		})
+		for _, e := range list[:len(list)-maxPersistedCardStates] {
+			delete(m, e.k)
+		}
+	}
+	data, err := json.Marshal(m)
+	if err != nil {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(p), 0o700)
+	_ = appdir.WriteFileAtomic(p, data, 0o600)
+}
+
+func persistOpCardState(o *op) {
+	if o == nil {
+		return
+	}
+	o.mu.Lock()
+	key := o.cardStateKey
+	rejectMsg := o.cardRejectMsg
+	o.mu.Unlock()
+	if key == "" {
+		return
+	}
+	snap := opSnapshot(o)
+	st := persistedCardState{
+		State:     fmt.Sprint(snap["state"]),
+		ID:        fmt.Sprint(snap["id"]),
+		Title:     fmt.Sprint(snap["title"]),
+		UpdatedAt: time.Now(),
+	}
+	if v, ok := snap["message"].(string); ok {
+		st.Message = v
+	}
+	if st.State == "rejected" && rejectMsg != "" {
+		st.Message = rejectMsg
+	}
+	if v, ok := snap["error"].(string); ok {
+		st.Error = v
+	}
+	if v, ok := snap["approval"].(string); ok {
+		st.Approval = v
+	}
+	if v, ok := snap["result"]; ok && v != nil {
+		if s, ok := v.(string); ok {
+			st.Result = s
+		} else if b, err := json.Marshal(v); err == nil {
+			st.Result = string(b)
+		}
+	}
+	savePersistedCardState(key, st)
 }

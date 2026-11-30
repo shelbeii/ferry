@@ -817,3 +817,84 @@ func TestMCPAppActiveWaitAndAutoResumeFlag(t *testing.T) {
 		t.Fatalf("模型通过 task_status 拿到终态结果后 modelListening 应为 true：%#v", st3.StructuredContent)
 	}
 }
+
+func TestMCPAppStatusPersistsAcrossRestartAndReportsExpired(t *testing.T) {
+	_, file := setupConfirmEnv(t)
+	st, _ := settings.Load()
+	st.MCP.ConfirmIn = "client"
+	settings.Save(st)
+
+	hub := approve.NewHub(file)
+	AttachApprovalHandlers(hub)
+	reqs := make(chan approve.Request, 4)
+	unsub, err := hub.Subscribe(func(kind string, v any) {
+		if kind == "request" {
+			reqs <- v.(approve.Request)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unsub()
+
+	ctx := context.Background()
+	dir := t.TempDir()
+	cs1 := connectMCPApp(t, dir)
+	r1, err := cs1.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "app_control",
+		Arguments: map[string]any{"target": "test", "action": "restart", "apps": []string{"api"}, "reason": "验证持久化状态"},
+	})
+	if err != nil || r1.IsError {
+		t.Fatalf("app_control 失败：%v %+v", err, r1)
+	}
+	sc := r1.StructuredContent.(map[string]any)
+	approvalID := sc["approvalId"].(string)
+	appToken := sc["appToken"].(string)
+
+	// 1. 活卡片传错误 appToken 必须拒绝
+	if bad, err := cs1.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "mcp_app_status",
+		Arguments: map[string]any{"approvalId": approvalID, "appToken": "wrong-token"},
+	}); err != nil || !bad.IsError {
+		t.Fatalf("错误 appToken 查询状态应被拒绝：%v %+v", err, bad)
+	}
+
+	// 2. 同意并完成
+	go func() {
+		r := <-reqs
+		hub.Decide(r.ID, approve.Decision{Approve: true, Note: r.ConfirmNote})
+		hub.Done(r.ID, approve.Outcome{OK: true, Data: json.RawMessage(`{"ok":true}`)})
+	}()
+	if dec, err := cs1.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "mcp_app_decide",
+		Arguments: map[string]any{"approvalId": approvalID, "appToken": appToken, "decision": "approve"},
+	}); err != nil || dec.IsError {
+		t.Fatalf("mcp_app_decide 失败：%v %+v", err, dec)
+	}
+
+	// 3. 模拟 ferry mcp 重启（新建全新 server 实例，内存 s.appCards 为空），宿主重挂载旧卡片调用 mcp_app_status 仍能恢复 done 终态
+	cs2 := connectMCPApp(t, dir)
+	stAfterRestart, err := cs2.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "mcp_app_status",
+		Arguments: map[string]any{"approvalId": approvalID, "appToken": appToken},
+	})
+	if err != nil || stAfterRestart.IsError {
+		t.Fatalf("重启后 mcp_app_status 失败：%v %+v", err, stAfterRestart)
+	}
+	stMap := stAfterRestart.StructuredContent.(map[string]any)
+	if stMap["state"] != "done" || stMap["persisted"] != true {
+		t.Fatalf("重启后应从持久化摘要恢复 done 终态：%#v", stMap)
+	}
+
+	// 4. 未知/已过期卡片返回结构化 expired（而非报错导致界面误显示「执行失败」）
+	expRes, err := cs2.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "mcp_app_status",
+		Arguments: map[string]any{"approvalId": "nonexistent", "appToken": "tok"},
+	})
+	if err != nil || expRes.IsError {
+		t.Fatalf("未知卡片查询状态应返回 expired 快照：%v %+v", err, expRes)
+	}
+	if expRes.StructuredContent.(map[string]any)["state"] != "expired" {
+		t.Fatalf("期望 state=expired：%#v", expRes.StructuredContent)
+	}
+}

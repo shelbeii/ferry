@@ -53,17 +53,72 @@ export function formatDbTargetLine(t: ConfirmDBTarget): string {
 }
 
 export interface OpSnapshot {
-  state: 'waiting' | 'running' | 'done' | 'rejected' | 'error'
+  state: 'waiting' | 'running' | 'done' | 'rejected' | 'error' | 'expired'
   id?: string
   title?: string
   elapsed?: string
   modelListening?: boolean
+  persisted?: boolean
   progress?: string[]
   approval?: string
   result?: unknown
   log?: string[]
   error?: string
   message?: string
+}
+
+export function isTerminalState(state?: string): boolean {
+  return state === 'done' || state === 'rejected' || state === 'error' || state === 'expired'
+}
+
+/** 终态默认折叠为单行摘要条，避免已处理卡片长期占用对话区；执行失败保持展开便于查看原因。 */
+export function shouldStartCompact(state?: string): boolean {
+  return state === 'done' || state === 'rejected' || state === 'expired'
+}
+
+export function terminalBadge(snap: OpSnapshot): { text: string; tone: 'success' | 'danger' | 'muted' } {
+  switch (snap.state) {
+    case 'done':
+      return { text: '已完成', tone: 'success' }
+    case 'rejected':
+      return { text: '已拒绝', tone: 'muted' }
+    case 'expired':
+      return { text: '已过期', tone: 'muted' }
+    default:
+      return { text: '执行失败', tone: 'danger' }
+  }
+}
+
+export function snapshotSignature(snap: OpSnapshot | null): string {
+  if (!snap) return ''
+  const resultText =
+    snap.result === undefined
+      ? ''
+      : typeof snap.result === 'string'
+        ? snap.result
+        : JSON.stringify(snap.result)
+  return JSON.stringify([
+    snap.state,
+    snap.elapsed ?? '',
+    snap.message ?? '',
+    snap.error ?? '',
+    snap.progress?.slice(-12) ?? [],
+    snap.log?.slice(-20) ?? [],
+    resultText,
+  ])
+}
+
+/** 同一张卡片重复收到宿主重放的 ontoolresult 时跳过重置，避免覆盖当前交互与已同步状态。 */
+export function shouldIgnoreToolResult(
+  currentCard: ConfirmCardData | null,
+  nextData: Record<string, unknown> | null,
+): boolean {
+  return (
+    !!currentCard &&
+    !!nextData &&
+    nextData.kind === 'ferry-confirm-card' &&
+    nextData.approvalId === currentCard.approvalId
+  )
 }
 
 export function formatOutcomeMessage(card: ConfirmCardData, snap: OpSnapshot): string {
@@ -196,6 +251,15 @@ function applyContext(ctx?: McpUiHostContext) {
   if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables)
 }
 
+interface RunningDomRefs {
+  titleEl: HTMLElement
+  stopBtn: HTMLButtonElement
+  msgEl: HTMLElement
+  errEl: HTMLElement
+  logEl: HTMLPreElement
+  resultEl: HTMLPreElement
+}
+
 function mount() {
   const root = document.getElementById('app')
   if (!root) return
@@ -204,25 +268,42 @@ function mount() {
 
   let card: ConfirmCardData | null = null
   let snapshot: OpSnapshot | null = null
+  let syncing = false
   let busy = false
   let cancelling = false
   let notified = false
   let showRejectReason = false
   let rejectReason = ''
+  let detailsExpanded = false
   const expandedBlocks = new Set<string>()
+
+  let syncSeq = 0
+  let lastRenderedSig = ''
   let countdownTimer: number | undefined
   let pollTimer: number | undefined
   let notifyTimer: number | undefined
 
-  function clearTimers() {
+  // 局部更新引用：倒计时与运行中轮询只更新文字节点，不整树 replaceChildren，彻底消除 1Hz/1.5Hz 闪烁
+  let countdownEl: HTMLElement | null = null
+  let runningRefs: RunningDomRefs | null = null
+
+  function clearCountdown() {
     if (countdownTimer !== undefined) {
       window.clearInterval(countdownTimer)
       countdownTimer = undefined
     }
+  }
+
+  function clearPoll() {
     if (pollTimer !== undefined) {
       window.clearInterval(pollTimer)
       pollTimer = undefined
     }
+  }
+
+  function clearTimers() {
+    clearCountdown()
+    clearPoll()
     if (notifyTimer !== undefined) {
       window.clearTimeout(notifyTimer)
       notifyTimer = undefined
@@ -230,11 +311,27 @@ function mount() {
   }
 
   function renderLoading(msg: string) {
+    countdownEl = null
+    runningRefs = null
     root!.replaceChildren(
-      el('div', { class: 'card' }, [
-        el('div', { class: 'head' }, [
+      el('div', { class: 'card compact' }, [
+        el('div', { class: 'compact-row' }, [
           el('span', { class: 'badge primary' }, ['Ferry']),
-          el('span', { class: 'title' }, [msg]),
+          el('span', { class: 'compact-title' }, [msg]),
+        ]),
+      ]),
+    )
+  }
+
+  function renderSyncingCard(c: ConfirmCardData) {
+    countdownEl = null
+    runningRefs = null
+    const tone = actionTone(c.action, c.danger)
+    root!.replaceChildren(
+      el('div', { class: 'card compact' }, [
+        el('div', { class: 'compact-row' }, [
+          el('span', { class: `badge ${tone}` }, [c.title]),
+          el('span', { class: 'compact-sub muted' }, ['正在同步状态…']),
         ]),
       ]),
     )
@@ -242,6 +339,8 @@ function mount() {
 
   function renderGenericResult(data: Record<string, unknown>, isError?: boolean) {
     clearTimers()
+    countdownEl = null
+    runningRefs = null
     const body =
       data.kind === 'text' && typeof data.text === 'string'
         ? data.text
@@ -260,7 +359,19 @@ function mount() {
     )
   }
 
+  async function fetchServerStatus(currentCard: ConfirmCardData): Promise<OpSnapshot | null> {
+    const res = await app.callServerTool({
+      name: 'mcp_app_status',
+      arguments: { approvalId: currentCard.approvalId, appToken: currentCard.appToken },
+    })
+    if (res?.isError) return null
+    const data = extractStructuredData(res) as OpSnapshot | null
+    if (!data || typeof data.state !== 'string') return null
+    return data
+  }
+
   async function sendOutcomeToModel(currentCard: ConfirmCardData, snap: OpSnapshot) {
+    if (snap.state === 'expired') return
     const text = formatOutcomeMessage(currentCard, snap)
     try {
       const caps = app.getHostCapabilities()
@@ -278,7 +389,7 @@ function mount() {
   }
 
   function scheduleNotifyModel(currentCard: ConfirmCardData, snap: OpSnapshot) {
-    if (notified) return
+    if (notified || snap.state === 'expired') return
     notified = true
     // 模型正在通过 task_status 实时等待或已拿到终态结果时，不再重复发消息打断当前轮次
     if (snap.modelListening) return
@@ -287,11 +398,7 @@ function mount() {
       notifyTimer = undefined
       void (async () => {
         try {
-          const check = await app.callServerTool({
-            name: 'mcp_app_status',
-            arguments: { approvalId: currentCard.approvalId, appToken: currentCard.appToken },
-          })
-          const latest = extractStructuredData(check) as OpSnapshot | null
+          const latest = await fetchServerStatus(currentCard)
           if (latest?.modelListening) return
         } catch {
           // 查询失败时继续尝试唤醒模型
@@ -301,23 +408,93 @@ function mount() {
     }, 1500)
   }
 
-  async function pollStatus() {
-    if (!card) return
-    const currentCard = card
+  function startCountdown(currentCard: ConfirmCardData) {
+    clearCountdown()
+    countdownTimer = window.setInterval(() => {
+      if (card !== currentCard || snapshot || syncing) {
+        clearCountdown()
+        return
+      }
+      const c = formatCountdown(currentCard.expiresAt)
+      if (c.expired) {
+        clearCountdown()
+        notified = true
+        snapshot = { state: 'expired', message: '超过 5 分钟没有操作，已自动过期' }
+        detailsExpanded = false
+        renderCard()
+        return
+      }
+      if (countdownEl) {
+        countdownEl.textContent = c.text
+      }
+    }, 1000)
+  }
+
+  function updateRunningDomInPlace(snap: OpSnapshot): boolean {
+    if (!runningRefs) return false
+    const { titleEl, stopBtn, msgEl, errEl, logEl, resultEl } = runningRefs
+    titleEl.textContent = `正在执行…${snap.elapsed ? `（${snap.elapsed}）` : ''}`
+    stopBtn.disabled = cancelling
+    stopBtn.textContent = cancelling ? '正在停止…' : '停止执行'
+
+    msgEl.textContent = snap.message ?? ''
+    msgEl.style.display = snap.message ? '' : 'none'
+
+    errEl.textContent = snap.error ?? ''
+    errEl.style.display = snap.error ? '' : 'none'
+
+    const logText =
+      snap.progress && snap.progress.length > 0
+        ? snap.progress.slice(-12).join('\n')
+        : snap.log && snap.log.length > 0
+          ? snap.log.slice(-20).join('\n')
+          : ''
+    if (logText) {
+      const nearBottom = logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 24
+      logEl.textContent = logText
+      logEl.style.display = ''
+      if (nearBottom) logEl.scrollTop = logEl.scrollHeight
+    } else {
+      logEl.style.display = 'none'
+    }
+
+    if (snap.result !== undefined) {
+      resultEl.textContent = typeof snap.result === 'string' ? snap.result : JSON.stringify(snap.result, null, 2)
+      resultEl.style.display = ''
+    } else {
+      resultEl.style.display = 'none'
+    }
+    return true
+  }
+
+  function startPolling(currentCard: ConfirmCardData) {
+    clearPoll()
+    pollTimer = window.setInterval(() => void pollStatus(currentCard), 1500)
+  }
+
+  async function pollStatus(currentCard: ConfirmCardData) {
+    if (card !== currentCard) {
+      clearPoll()
+      return
+    }
     try {
-      const res = await app.callServerTool({
-        name: 'mcp_app_status',
-        arguments: { approvalId: currentCard.approvalId, appToken: currentCard.appToken },
-      })
-      const data = extractStructuredData(res) as OpSnapshot | null
-      if (!data) return
-      snapshot = data
-      renderCard()
-      if (data.state === 'done' || data.state === 'error' || data.state === 'rejected') {
-        if (pollTimer !== undefined) {
-          window.clearInterval(pollTimer)
-          pollTimer = undefined
-        }
+      const data = await fetchServerStatus(currentCard)
+      if (!data || card !== currentCard) return
+      const nextSig = snapshotSignature(data)
+      if (data.state === 'running') {
+        if (nextSig === lastRenderedSig) return
+        snapshot = data
+        lastRenderedSig = nextSig
+        if (!updateRunningDomInPlace(data)) renderCard()
+        return
+      }
+      if (isTerminalState(data.state)) {
+        clearPoll()
+        clearCountdown()
+        snapshot = data
+        lastRenderedSig = nextSig
+        detailsExpanded = !shouldStartCompact(data.state)
+        renderCard()
         scheduleNotifyModel(currentCard, data)
       }
     } catch {
@@ -325,8 +502,75 @@ function mount() {
     }
   }
 
+  function applyAuthoritativeSnapshot(currentCard: ConfirmCardData, data: OpSnapshot, fromHydration: boolean) {
+    if (card !== currentCard) return
+    syncing = false
+    if (data.state === 'waiting') {
+      if (formatCountdown(currentCard.expiresAt).expired) {
+        notified = true
+        snapshot = { state: 'expired', message: '确认卡片已过期，未执行任何改动' }
+        detailsExpanded = false
+        renderCard()
+        return
+      }
+      snapshot = null
+      lastRenderedSig = ''
+      renderCard()
+      startCountdown(currentCard)
+      return
+    }
+
+    clearCountdown()
+    snapshot = data
+    lastRenderedSig = snapshotSignature(data)
+
+    if (data.state === 'running') {
+      detailsExpanded = true
+      renderCard()
+      startPolling(currentCard)
+      return
+    }
+
+    clearPoll()
+    if (fromHydration) {
+      // 宿主重挂载旧卡片恢复终态时，不重复向模型发送唤醒消息
+      notified = true
+    }
+    detailsExpanded = !shouldStartCompact(data.state)
+    renderCard()
+    if (!fromHydration) {
+      scheduleNotifyModel(currentCard, data)
+    }
+  }
+
+  async function hydrateFromServer(currentCard: ConfirmCardData, seq: number) {
+    try {
+      await connectPromise
+      const latest = await fetchServerStatus(currentCard)
+      if (seq !== syncSeq || card !== currentCard) return
+      if (latest) {
+        applyAuthoritativeSnapshot(currentCard, latest, true)
+        return
+      }
+    } catch {
+      if (seq !== syncSeq || card !== currentCard) return
+    }
+    // 服务端暂不可达时，按本地过期时间降级展示（未过期才显示交互按钮）
+    syncing = false
+    if (formatCountdown(currentCard.expiresAt).expired) {
+      notified = true
+      snapshot = { state: 'expired', message: '确认卡片已过期，未执行任何改动' }
+      detailsExpanded = false
+      renderCard()
+      return
+    }
+    snapshot = null
+    renderCard()
+    startCountdown(currentCard)
+  }
+
   async function decide(decision: 'approve' | 'reject') {
-    if (!card || busy) return
+    if (!card || busy || syncing) return
     const currentCard = card
     busy = true
     renderCard()
@@ -343,25 +587,42 @@ function mount() {
         name: 'mcp_app_decide',
         arguments: args,
       })
+      if (card !== currentCard) return
+
+      if (res?.isError) {
+        // 卡片可能已在其他视图或重挂载前被处理过：立即回查服务端真实状态，避免误报「执行失败：已经处理过了」
+        const latest = await fetchServerStatus(currentCard).catch(() => null)
+        if (card !== currentCard) return
+        if (latest && latest.state !== 'waiting') {
+          busy = false
+          applyAuthoritativeSnapshot(currentCard, latest, true)
+          return
+        }
+      }
+
       const data = extractStructuredData(res) as OpSnapshot | null
-      snapshot = data ?? {
-        state: decision === 'reject' ? 'rejected' : 'error',
-        error: '未收到服务端响应',
-      }
-      if (countdownTimer !== undefined) {
-        window.clearInterval(countdownTimer)
-        countdownTimer = undefined
-      }
-      if (snapshot.state === 'running') {
-        pollTimer = window.setInterval(() => void pollStatus(), 1500)
-      } else {
-        scheduleNotifyModel(currentCard, snapshot)
-      }
-    } catch (e) {
-      snapshot = { state: 'error', error: e instanceof Error ? e.message : String(e) }
-    } finally {
+      const resolved: OpSnapshot = data && typeof data.state === 'string'
+        ? data
+        : {
+            state: decision === 'reject' ? 'rejected' : 'error',
+            error: '未收到服务端响应',
+          }
       busy = false
-      renderCard()
+      applyAuthoritativeSnapshot(currentCard, resolved, false)
+    } catch (e) {
+      if (card !== currentCard) return
+      const latest = await fetchServerStatus(currentCard).catch(() => null)
+      if (card !== currentCard) return
+      busy = false
+      if (latest && latest.state !== 'waiting') {
+        applyAuthoritativeSnapshot(currentCard, latest, true)
+        return
+      }
+      applyAuthoritativeSnapshot(
+        currentCard,
+        { state: 'error', error: e instanceof Error ? e.message : String(e) },
+        false,
+      )
     }
   }
 
@@ -369,40 +630,106 @@ function mount() {
     if (!card || cancelling) return
     const currentCard = card
     cancelling = true
-    renderCard()
+    if (runningRefs) {
+      runningRefs.stopBtn.disabled = true
+      runningRefs.stopBtn.textContent = '正在停止…'
+    } else {
+      renderCard()
+    }
     try {
       const res = await app.callServerTool({
         name: 'mcp_app_cancel',
         arguments: { approvalId: currentCard.approvalId, appToken: currentCard.appToken },
       })
       const data = extractStructuredData(res) as OpSnapshot | null
-      if (data) snapshot = data
+      if (data && card === currentCard) {
+        snapshot = data
+        lastRenderedSig = snapshotSignature(data)
+      }
     } catch (e) {
-      if (snapshot) {
+      if (snapshot && card === currentCard) {
         snapshot = { ...snapshot, message: e instanceof Error ? e.message : String(e) }
       }
     } finally {
       cancelling = false
-      renderCard()
+      if (card === currentCard) {
+        if (snapshot && isTerminalState(snapshot.state)) {
+          clearPoll()
+          detailsExpanded = !shouldStartCompact(snapshot.state)
+          renderCard()
+        } else if (snapshot && !updateRunningDomInPlace(snapshot)) {
+          renderCard()
+        }
+      }
     }
+  }
+
+  function renderCompactTerminal(currentCard: ConfirmCardData, snap: OpSnapshot) {
+    countdownEl = null
+    runningRefs = null
+    const badge = terminalBadge(snap)
+    const note =
+      snap.state === 'rejected'
+        ? snap.message || ''
+        : snap.state === 'error'
+          ? snap.error || snap.message || ''
+          : ''
+    const rowChildren: HTMLElement[] = [
+      el('span', { class: `badge ${badge.tone}` }, [badge.text]),
+      el('span', { class: 'compact-title' }, [currentCard.title]),
+    ]
+    if (note) {
+      rowChildren.push(el('span', { class: 'compact-sub muted' }, [note]))
+    }
+    const expandBtn = el('button', { type: 'button', class: 'link-btn compact-toggle' }, ['展开详情'])
+    expandBtn.addEventListener('click', () => {
+      detailsExpanded = true
+      renderCard()
+    })
+    rowChildren.push(expandBtn)
+    root!.replaceChildren(el('div', { class: 'card compact' }, [el('div', { class: 'compact-row' }, rowChildren)]))
   }
 
   function renderCard() {
     if (!card) return
-    const tone = actionTone(card.action, card.danger)
-    const countdown = formatCountdown(card.expiresAt)
+    if (syncing) {
+      renderSyncingCard(card)
+      return
+    }
+    if (snapshot && isTerminalState(snapshot.state) && !detailsExpanded) {
+      renderCompactTerminal(card, snapshot)
+      return
+    }
+
+    countdownEl = null
+    runningRefs = null
+
+    const currentCard = card
+    const tone = actionTone(currentCard.action, currentCard.danger)
+    const countdown = formatCountdown(currentCard.expiresAt)
 
     const headChildren: HTMLElement[] = [
-      el('span', { class: `badge ${tone}` }, [card.title]),
+      el('span', { class: `badge ${tone}` }, [currentCard.title]),
     ]
-    if (card.danger) {
-      headChildren.push(el('span', { class: 'badge danger solid' }, [`危险：${card.danger}`]))
+    if (currentCard.danger) {
+      headChildren.push(el('span', { class: 'badge danger solid' }, [`危险：${currentCard.danger}`]))
     }
-    headChildren.push(
-      el('span', { class: 'pill muted' }, [
-        card.desktopOnline ? 'Ferry 桌面端后台执行' : '桌面端未打开 · 直接执行',
-      ]),
-    )
+    if (snapshot && isTerminalState(snapshot.state)) {
+      const tb = terminalBadge(snapshot)
+      headChildren.push(el('span', { class: `badge ${tb.tone}` }, [tb.text]))
+      const collapseBtn = el('button', { type: 'button', class: 'link-btn compact-toggle' }, ['收起'])
+      collapseBtn.addEventListener('click', () => {
+        detailsExpanded = false
+        renderCard()
+      })
+      headChildren.push(collapseBtn)
+    } else {
+      headChildren.push(
+        el('span', { class: 'pill muted' }, [
+          currentCard.desktopOnline ? 'Ferry 桌面端后台执行' : '桌面端未打开 · 直接执行',
+        ]),
+      )
+    }
 
     const rows: HTMLElement[] = []
     const addRow = (label: string, value: string, cls = '') => {
@@ -414,27 +741,27 @@ function mount() {
         ]),
       )
     }
-    if (card.project) addRow('项目', card.project)
-    if (card.dbTargets && card.dbTargets.length > 1) {
-      addRow('批量目标', `共 ${card.dbTargets.length} 个数据库`)
-      addRow('遇错策略', card.onFailure === 'continue' ? '出错后继续执行其余库并汇总' : '任一库出错立即停止')
-    } else if (card.targetSummary) {
-      addRow('目标', card.targetSummary, 'mono')
+    if (currentCard.project) addRow('项目', currentCard.project)
+    if (currentCard.dbTargets && currentCard.dbTargets.length > 1) {
+      addRow('批量目标', `共 ${currentCard.dbTargets.length} 个数据库`)
+      addRow('遇错策略', currentCard.onFailure === 'continue' ? '出错后继续执行其余库并汇总' : '任一库出错立即停止')
+    } else if (currentCard.targetSummary) {
+      addRow('目标', currentCard.targetSummary, 'mono')
     }
-    if (card.dbEstimate && !(card.dbTargets && card.dbTargets.length > 1)) {
-      const big = (card.dbEstimateMax ?? 0) >= 1000
-      addRow('影响行数', `${card.dbEstimate}（EXPLAIN 估算）`, big ? 'danger' : 'warn')
+    if (currentCard.dbEstimate && !(currentCard.dbTargets && currentCard.dbTargets.length > 1)) {
+      const big = (currentCard.dbEstimateMax ?? 0) >= 1000
+      addRow('影响行数', `${currentCard.dbEstimate}（EXPLAIN 估算）`, big ? 'danger' : 'warn')
     }
-    addRow('理由', card.reason || '（未说明）', card.reason ? 'reason' : 'muted')
+    addRow('理由', currentCard.reason || '（未说明）', currentCard.reason ? 'reason' : 'muted')
 
     const bodyNodes: HTMLElement[] = [
       el('div', { class: 'head' }, headChildren),
       el('div', { class: 'meta' }, rows),
     ]
 
-    if (card.dbTargets && card.dbTargets.length > 1) {
+    if (currentCard.dbTargets && currentCard.dbTargets.length > 1) {
       const list = el('div', { class: 'db-targets-list' })
-      for (const t of card.dbTargets) {
+      for (const t of currentCard.dbTargets) {
         const rowChildren: (Node | string)[] = [
           el('span', { class: 'mono' }, [formatDbTargetLine(t)]),
         ]
@@ -448,17 +775,17 @@ function mount() {
       }
       bodyNodes.push(
         el('div', { class: 'code-wrap' }, [
-          el('div', { class: 'code-title' }, [`将依次执行以下 ${card.dbTargets.length} 个数据库：`]),
+          el('div', { class: 'code-title' }, [`将依次执行以下 ${currentCard.dbTargets.length} 个数据库：`]),
           list,
         ]),
       )
     }
 
-    if (card.detail && card.detail.length > 0) {
-      const hasMultiline = card.detail.some((d) => d.includes('\n'))
+    if (currentCard.detail && currentCard.detail.length > 0) {
+      const hasMultiline = currentCard.detail.some((d) => d.includes('\n'))
       if (hasMultiline) {
-        const header = card.detail[0]
-        const rest = card.detail.slice(1).join('\n')
+        const header = currentCard.detail[0]
+        const rest = currentCard.detail.slice(1).join('\n')
         const key = 'detail'
         bodyNodes.push(
           renderCodeBlock(header, rest || header, expandedBlocks.has(key), () => {
@@ -469,15 +796,15 @@ function mount() {
         )
       } else {
         const ul = el('ul', { class: 'detail-list' })
-        for (const d of card.detail) ul.append(el('li', {}, [d]))
+        for (const d of currentCard.detail) ul.append(el('li', {}, [d]))
         bodyNodes.push(ul)
       }
     }
 
-    if (card.content) {
+    if (currentCard.content) {
       const key = 'content'
       bodyNodes.push(
-        renderCodeBlock('将写入的 ferry.yaml（已有文件不会覆盖）：', card.content, expandedBlocks.has(key), () => {
+        renderCodeBlock('将写入的 ferry.yaml（已有文件不会覆盖）：', currentCard.content, expandedBlocks.has(key), () => {
           if (expandedBlocks.has(key)) expandedBlocks.delete(key)
           else expandedBlocks.add(key)
           renderCard()
@@ -491,7 +818,9 @@ function mount() {
           ? 'status ok'
           : snapshot.state === 'running' || snapshot.state === 'waiting'
             ? 'status running'
-            : 'status fail'
+            : snapshot.state === 'rejected' || snapshot.state === 'expired'
+              ? 'status neutral'
+              : 'status fail'
       const statusTitle =
         snapshot.state === 'done'
           ? '执行完成'
@@ -499,27 +828,49 @@ function mount() {
             ? `正在执行…${snapshot.elapsed ? `（${snapshot.elapsed}）` : ''}`
             : snapshot.state === 'rejected'
               ? '已拒绝'
-              : '执行失败'
-      const statusHeadRow = el('div', { class: 'status-head-row' }, [
-        el('div', { class: 'status-head' }, [statusTitle]),
-      ])
+              : snapshot.state === 'expired'
+                ? '已过期'
+                : '执行失败'
+      const titleEl = el('div', { class: 'status-head' }, [statusTitle])
+      const statusHeadRow = el('div', { class: 'status-head-row' }, [titleEl])
+      let stopBtn: HTMLButtonElement | null = null
       if (snapshot.state === 'running') {
-        const stopBtn = el('button', { type: 'button', class: 'btn danger sm' }, [cancelling ? '正在停止…' : '停止执行'])
+        stopBtn = el('button', { type: 'button', class: 'btn danger sm' }, [cancelling ? '正在停止…' : '停止执行'])
         stopBtn.disabled = cancelling
         stopBtn.addEventListener('click', () => void cancelRunning())
         statusHeadRow.append(stopBtn)
       }
       const statusBox = el('div', { class: statusCls }, [statusHeadRow])
-      if (snapshot.message) statusBox.append(el('div', { class: 'status-msg' }, [snapshot.message]))
-      if (snapshot.error) statusBox.append(el('div', { class: 'status-msg' }, [snapshot.error]))
-      if (snapshot.progress && snapshot.progress.length > 0) {
-        statusBox.append(el('pre', { class: 'code-pre compact' }, [snapshot.progress.slice(-12).join('\n')]))
-      } else if (snapshot.log && snapshot.log.length > 0) {
-        statusBox.append(el('pre', { class: 'code-pre compact' }, [snapshot.log.slice(-20).join('\n')]))
-      }
-      if (snapshot.result !== undefined) {
-        const txt = typeof snapshot.result === 'string' ? snapshot.result : JSON.stringify(snapshot.result, null, 2)
-        statusBox.append(el('pre', { class: 'code-pre compact' }, [txt]))
+      const msgEl = el('div', { class: 'status-msg' }, [snapshot.message ?? ''])
+      if (!snapshot.message) msgEl.style.display = 'none'
+      statusBox.append(msgEl)
+
+      const errEl = el('div', { class: 'status-msg fail-text' }, [snapshot.error ?? ''])
+      if (!snapshot.error) errEl.style.display = 'none'
+      statusBox.append(errEl)
+
+      const logText =
+        snapshot.progress && snapshot.progress.length > 0
+          ? snapshot.progress.slice(-12).join('\n')
+          : snapshot.log && snapshot.log.length > 0
+            ? snapshot.log.slice(-20).join('\n')
+            : ''
+      const logEl = el('pre', { class: 'code-pre compact' }, [logText])
+      if (!logText) logEl.style.display = 'none'
+      statusBox.append(logEl)
+
+      const resultText =
+        snapshot.result !== undefined
+          ? typeof snapshot.result === 'string'
+            ? snapshot.result
+            : JSON.stringify(snapshot.result, null, 2)
+          : ''
+      const resultEl = el('pre', { class: 'code-pre compact' }, [resultText])
+      if (!resultText) resultEl.style.display = 'none'
+      statusBox.append(resultEl)
+
+      if (snapshot.state === 'running' && stopBtn) {
+        runningRefs = { titleEl, stopBtn, msgEl, errEl, logEl, resultEl }
       }
       bodyNodes.push(statusBox)
     } else {
@@ -561,9 +912,12 @@ function mount() {
       rejectBtn.addEventListener('click', () => void decide('reject'))
       approveBtn.addEventListener('click', () => void decide('approve'))
 
+      const cdEl = el('span', { class: `countdown ${countdown.expired ? 'fail-text' : 'muted'}` }, [countdown.text])
+      countdownEl = cdEl
+
       bodyNodes.push(
         el('div', { class: 'foot' }, [
-          el('span', { class: `countdown ${countdown.expired ? 'fail-text' : 'muted'}` }, [countdown.text]),
+          cdEl,
           el('div', { class: 'actions' }, [reasonToggle, rejectBtn, approveBtn]),
         ]),
       )
@@ -575,35 +929,46 @@ function mount() {
   app.onhostcontextchanged = (ctx) => applyContext(ctx)
 
   app.ontoolinput = () => {
+    // 已有卡片时不因宿主重复派发 tool-input 而闪回加载态
+    if (card) return
     renderLoading('正在预检操作并生成确认预览…')
   }
 
   app.ontoolcancelled = () => {
     clearTimers()
     if (!snapshot) {
+      notified = true
       snapshot = { state: 'rejected', message: '操作已取消' }
+      detailsExpanded = false
       renderCard()
     }
   }
 
   app.ontoolresult = (result) => {
-    clearTimers()
     const data = extractStructuredData(result)
+    if (shouldIgnoreToolResult(card, data)) return
+    clearTimers()
     if (data && data.kind === 'ferry-confirm-card') {
-      card = data as unknown as ConfirmCardData
+      const nextCard = data as unknown as ConfirmCardData
+      const seq = ++syncSeq
+      card = nextCard
       snapshot = null
+      syncing = true
       busy = false
       cancelling = false
       notified = false
       showRejectReason = false
       rejectReason = ''
+      detailsExpanded = false
+      lastRenderedSig = ''
       expandedBlocks.clear()
-      renderCard()
-      countdownTimer = window.setInterval(() => {
-        if (!snapshot && !showRejectReason) renderCard()
-      }, 1000)
+      renderSyncingCard(nextCard)
+      void hydrateFromServer(nextCard, seq)
       return
     }
+    card = null
+    snapshot = null
+    syncing = false
     if (data) {
       renderGenericResult(data, result.isError)
     } else {
@@ -611,9 +976,12 @@ function mount() {
     }
   }
 
-  void app.connect().then(() => {
-    applyContext(app.getHostContext())
-  })
+  const connectPromise = app
+    .connect()
+    .then(() => {
+      applyContext(app.getHostContext())
+    })
+    .catch(() => undefined)
 }
 
 if (typeof document !== 'undefined') {

@@ -150,7 +150,7 @@ func TestDeployTargets(t *testing.T) {
 	expectErr(map[string]any{"targets": []string{"test", "test2"}, "apps": apps, "reason": "x"}, "test2 上没有应用 api")
 	expectErr(map[string]any{"targets": []string{"test", "test"}, "apps": apps, "reason": "x"}, "写了两次")
 	expectErr(map[string]any{"target": "test3", "targets": []string{"test", "test3"}, "apps": apps, "reason": "x"}, "就不用 target")
-	expectErr(map[string]any{"targets": []string{"test", "test3"}, "apps": apps, "onFailure": "retry", "reason": "x"}, "stop 或 rollback")
+	expectErr(map[string]any{"targets": []string{"test", "test3"}, "apps": apps, "onFailure": "retry", "reason": "x"}, "stop、rollback 或 continue")
 	expectErr(map[string]any{"targets": []string{"test", "nope"}, "apps": apps, "reason": "x"}, "nope")
 
 	hub := approve.NewHub(file)

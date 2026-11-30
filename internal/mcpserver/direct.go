@@ -360,34 +360,44 @@ func executeCreate(r approve.Request, registerProject bool) (any, error) {
 	_, werr := f.WriteString(content)
 	cerr := f.Close()
 	if werr != nil {
+		_ = os.Remove(r.Config)
 		return nil, werr
 	}
 	if cerr != nil {
 		return nil, cerr
 	}
+	note := "已生成配置文件并加进 Ferry 的项目列表；新服务器第一次连接前要在 Ferry 里核对主机公钥"
 	if registerProject {
 		// 加入 Ferry 项目列表（跨进程加锁，防止与桌面端并发改设置丢数据），下次打开桌面版即可看到
-		if unlock, lerr := flock.Lock(filepath.Join(appdir.Dir(), "settings.lock"), 3*time.Second, nil); lerr == nil {
+		unlock, lerr := flock.Lock(filepath.Join(appdir.Dir(), "settings.lock"), 3*time.Second, nil)
+		if lerr != nil {
+			note = "已生成配置文件，但写入 Ferry 项目列表时未能获取设置锁（" + lerr.Error() + "），请在 Ferry 里手动添加该文件"
+		} else {
 			defer unlock()
-		}
-		if st, err := settings.Load(); err == nil {
-			exists := false
-			for _, p := range st.Desktop.Projects {
-				if samePath(p.Path, r.Config) {
-					exists = true
-					break
+			st, err := settings.Load()
+			if err != nil {
+				note = "已生成配置文件，但读取 Ferry 设置失败（" + err.Error() + "），请在 Ferry 里手动添加该文件"
+			} else {
+				exists := false
+				for _, p := range st.Desktop.Projects {
+					if samePath(p.Path, r.Config) {
+						exists = true
+						break
+					}
 				}
-			}
-			if !exists {
-				st.Desktop.Projects = append(st.Desktop.Projects, settings.Project{Path: r.Config, Name: r.Project})
-				_ = settings.Save(st)
+				if !exists {
+					st.Desktop.Projects = append(st.Desktop.Projects, settings.Project{Path: r.Config, Name: r.Project})
+					if err := settings.Save(st); err != nil {
+						note = "已生成配置文件，但写入 Ferry 项目列表失败（" + err.Error() + "），请在 Ferry 里手动添加该文件"
+					}
+				}
 			}
 		}
 	}
 	return map[string]any{
 		"path":    filepath.ToSlash(r.Config),
 		"project": r.Project,
-		"note":    "已生成配置文件并加进 Ferry 的项目列表；新服务器第一次连接前要在 Ferry 里核对主机公钥",
+		"note":    note,
 	}, nil
 }
 

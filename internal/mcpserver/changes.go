@@ -47,7 +47,7 @@ type deployIn struct {
 	Batch      int      `json:"batch,omitempty" jsonschema:"部署到几台时：一次同时切换几台；不填 = 用 ferry.yaml 的 rollout（默认 1）"`
 	Canary     *int     `json:"canary,omitempty" jsonschema:"部署到几台时：先切换几台，成功后 Ferry 弹窗问用户要不要继续部署其余的；0 = 不暂停；不填 = 用 ferry.yaml 的 rollout"`
 	ObserveSec int      `json:"observeSec,omitempty" jsonschema:"先切换的那几台观察几秒（这期间应用一直要正常）再问用户；最多 3600"`
-	OnFailure  string   `json:"onFailure,omitempty" jsonschema:"部署到几台时有一台失败：stop 停下（后面的不部署）或 rollback（再把这次已经切换的回滚到部署前的版本）；不填 = 用 ferry.yaml 的 rollout"`
+	OnFailure  string   `json:"onFailure,omitempty" jsonschema:"部署到几台时有一台失败：stop 停下（后面的不部署）、rollback（把这次已经切换的回滚到部署前的版本）或 continue（忽略失败，继续部署其余服务器）；不填 = 用 ferry.yaml 的 rollout"`
 }
 
 // rolloutOpts 请求里的切换方式。
@@ -153,7 +153,7 @@ func (s *server) addChangeTools(m *mcp.Server) {
 	}
 	addTool(s, m, &mcp.Tool{Name: "deploy", Title: "部署",
 		Description: "把项目里的应用部署到某台服务器：先在本机构建（skipBuild 时跳过），上传，逐个切换到新版本并等健康检查通过；失败自动回滚该应用。" +
-			"一次部署到几台时用 targets 写全：构建一次、同时上传，再按切换方式切换（batch 一次几台、canary 先发几台后让用户确认、onFailure: rollback 有一台失败就把已切换的回滚，" +
+			"一次部署到几台时用 targets 写全：构建一次、同时上传，再按切换方式切换（batch 一次几台、canary 先发几台后让用户确认、onFailure: stop|rollback|continue 失败时停下/回滚已切换的/忽略失败继续其余，" +
 			"不填用 ferry.yaml 的 rollout，用 config_get 看 rollout）。构建失败时结果含构建输出末尾。" + changeHow,
 		Annotations: change()},
 		loggedReq(s, "deploy", func(ctx context.Context, req *mcp.CallToolRequest, in deployIn) (any, error) {
@@ -255,6 +255,9 @@ func (s *server) cancelOp(ctx context.Context, id string) (any, error) {
 			c.decided = true
 			c.rejected = true
 			c.rejectMsg = "任务已取消，未执行任何改动"
+			o.mu.Lock()
+			o.cardRejectMsg = c.rejectMsg
+			o.mu.Unlock()
 			if c.timer != nil {
 				c.timer.Stop()
 			}
@@ -743,6 +746,8 @@ type op struct {
 	notifiers      map[int]func(string) // 并发等待的 task_status 各自注册进度回调，互不覆盖
 	nextNotify     int
 	cancelFn       func() // 停止正在执行的任务（本地取消或向桌面端发取消）
+	cardStateKey   string // MCP App 卡片状态持久化键（sha256(approvalId + ":" + appToken)）
+	cardRejectMsg  string // MCP App 卡片拒绝/取消时的展示文案
 	doneOnce       sync.Once
 	done           chan struct{}
 }

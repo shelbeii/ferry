@@ -56,16 +56,21 @@ type createSpec struct {
 }
 
 type createTarget struct {
-	Name         string `json:"name" jsonschema:"目标名，如 test、prod"`
-	Host         string `json:"host" jsonschema:"服务器地址"`
-	Port         int    `json:"port,omitempty" jsonschema:"SSH 端口，默认 22"`
-	User         string `json:"user,omitempty" jsonschema:"登录用户，默认 root"`
-	Sudo         bool   `json:"sudo,omitempty" jsonschema:"登录用户不是 root 时用 sudo"`
-	Auth         string `json:"auth,omitempty" jsonschema:"key（默认，私钥或 ssh-agent）或 password"`
-	IdentityFile string `json:"identityFile,omitempty" jsonschema:"私钥文件"`
-	Root         string `json:"root,omitempty" jsonschema:"部署目录，默认 /opt/<项目名>"`
-	RunAs        string `json:"runAs,omitempty" jsonschema:"服务的运行用户"`
-	Arch         string `json:"arch,omitempty" jsonschema:"amd64 或 arm64，默认连接时识别"`
+	Name          string            `json:"name" jsonschema:"目标名，如 test、prod"`
+	Host          string            `json:"host" jsonschema:"服务器地址"`
+	Port          int               `json:"port,omitempty" jsonschema:"SSH 端口，默认 22"`
+	User          string            `json:"user,omitempty" jsonschema:"登录用户，默认 root"`
+	Sudo          bool              `json:"sudo,omitempty" jsonschema:"登录用户不是 root 时用 sudo（部署必需）"`
+	SudoAuth      string            `json:"sudoAuth,omitempty" jsonschema:"nopasswd（默认免密）或 password（sudo 密码存系统凭据库）"`
+	Auth          string            `json:"auth,omitempty" jsonschema:"key（默认，私钥或 ssh-agent）或 password"`
+	IdentityFile  string            `json:"identityFile,omitempty" jsonschema:"私钥文件（相对配置目录或 ~ 开头，勿填本机私密数据目录绝对路径）"`
+	Root          string            `json:"root,omitempty" jsonschema:"部署目录，默认 /opt/<项目名>"`
+	FerryDir      string            `json:"ferryDir,omitempty" jsonschema:"ferry 组件目录（agent、JDK），默认 /usr/local/lib/ferry"`
+	RunAs         string            `json:"runAs,omitempty" jsonschema:"服务的运行用户（非 root）"`
+	Arch          string            `json:"arch,omitempty" jsonschema:"amd64 或 arm64，默认连接时识别"`
+	HostKey       string            `json:"hostKey,omitempty" jsonschema:"固定的主机公钥指纹 SHA256:...（可选）"`
+	NginxInstance string            `json:"nginxInstance,omitempty" jsonschema:"目标上用于托管静态站点的 nginx 实例名（如 system 或独立实例名）"`
+	Vars          map[string]string `json:"vars,omitempty" jsonschema:"目标级变量（如多机各自不同的 siteDir、JDK 路径等）"`
 }
 
 type createApp struct {
@@ -76,10 +81,12 @@ type createApp struct {
 	Env                    map[string]string `json:"env,omitempty"`
 	Artifact               string            `json:"artifact,omitempty" jsonschema:"产物（相对项目目录）：jar、程序、前端的输出目录；python、node 是要上传的目录，dotnet 是发布的输出目录；docker / compose 不填"`
 	Files                  []createFile      `json:"files,omitempty" jsonschema:"java、binary、docker、compose：附带文件（程序要读的配置文件、证书目录等），部署时放到版本目录里，随版本走"`
+	Root                   string            `json:"root,omitempty" jsonschema:"应用单独的部署根目录（可选，默认跟随目标 root）"`
 	SharedBuild            bool              `json:"sharedBuild,omitempty"`
 	BuildGroup             string            `json:"buildGroup,omitempty"`
 	GroupCommand           string            `json:"groupCommand,omitempty"`
 	Module                 string            `json:"module,omitempty"`
+	Unit                   string            `json:"unit,omitempty" jsonschema:"自定义 systemd 单元名（可选）"`
 	Java                   string            `json:"java,omitempty" jsonschema:"服务器上 java 的路径（可选）"`
 	RuntimeJava            int               `json:"runtimeJava,omitempty" jsonschema:"由 Ferry 提供的 JDK 大版本，如 17"`
 	JvmArgs                []string          `json:"jvmArgs,omitempty"`
@@ -88,10 +95,17 @@ type createApp struct {
 	Health                 string            `json:"health,omitempty" jsonschema:"tcp、http 或 none"`
 	HealthURL              string            `json:"healthUrl,omitempty"`
 	FileLogs               bool              `json:"fileLogs,omitempty"`
+	Link                   string            `json:"link,omitempty" jsonschema:"static（手工接入已有 nginx）：维护指向 running 的符号链接路径"`
+	Reload                 string            `json:"reload,omitempty" jsonschema:"static（手工接入已有 nginx）：切换后执行的重载命令"`
+	SiteDir                string            `json:"siteDir,omitempty" jsonschema:"static（接管已有站点）：服务器上已有 nginx/OpenResty 站点的网站目录（绝对路径或 ${变量}）"`
+	SiteHealthURL          string            `json:"siteHealthUrl,omitempty" jsonschema:"static（接管已有站点）：可选的首页 HTTP 健康检查地址"`
+	NginxInstance          string            `json:"nginxInstance,omitempty" jsonschema:"static（共用 nginx 实例）：实例名或 ${nginxInstance}"`
+	Domains                []string          `json:"domains,omitempty" jsonschema:"static：站点域名列表（同端口多站点时填写）"`
+	HTTPSDomains           []string          `json:"httpsDomains,omitempty" jsonschema:"后端/容器应用：启用 HTTPS 自动反代的域名列表"`
 	Proxy                  map[string]string `json:"proxy,omitempty" jsonschema:"static：路径前缀 → 后端地址"`
 	NoSPA                  bool              `json:"noSpa,omitempty"`
-	Exec                   []string          `json:"exec,omitempty" jsonschema:"python、node、dotnet：启动命令，每项一个参数（相对上传的目录），如 [\"python\", \"-m\", \"uvicorn\", \"main:app\", \"--port\", \"8000\"]、[\"node\", \"server.js\"]、[\"./MyApp\"]"`
-	ServiceEnv             map[string]string `json:"serviceEnv,omitempty" jsonschema:"python、node、dotnet、docker、compose：服务运行时的环境变量（如 PORT、ASPNETCORE_URLS）"`
+	Exec                   []string          `json:"exec,omitempty" jsonschema:"python、node、dotnet：启动命令，每项一个参数；第一项须为绝对路径（可用 ${running} 表示服务器上运行中的版本目录）或 PATH 中的命令（如 node、dotnet），如 [\"${running}/.venv/bin/uvicorn\", \"main:app\", \"--host\", \"127.0.0.1\", \"--port\", \"8000\"]、[\"node\", \"${running}/dist/main.js\"]、[\"${running}/MyApp\"]"`
+	ServiceEnv             map[string]string `json:"serviceEnv,omitempty" jsonschema:"服务运行时的环境变量（如 PORT、ASPNETCORE_URLS、SPRING_PROFILES_ACTIVE）"`
 	Exclude                []string          `json:"exclude,omitempty" jsonschema:"python、node：不上传的文件（.venv、node_modules、.git 等默认就不传）"`
 	Registry               string            `json:"registry,omitempty" jsonschema:"python、node：服务器上装依赖用的镜像源（pip 的 index-url 或 npm registry；国内服务器建议填）"`
 	DockerBuild            string            `json:"dockerBuild,omitempty" jsonschema:"docker：本机 docker build 上下文目录（相对项目目录）"`
@@ -237,7 +251,7 @@ func tailFile(path string, n int) (string, error) { return engine.TailFile(path,
 
 // ---------------------------------------------------------------- 新建项目
 
-// generateProject 按向导的内容生成 ferry.yaml，校验通过才行；目标位置已有文件时报错（不会覆盖）。
+// generateProject 按向导的内容生成 ferry.yaml，静态与渲染校验都通过才行；目标位置已有文件时报错（不会覆盖）。
 func generateProject(spec json.RawMessage, path string) (string, error) {
 	var sp scaffold.Spec
 	if err := json.Unmarshal(spec, &sp); err != nil {
@@ -246,7 +260,14 @@ func generateProject(spec json.RawMessage, path string) (string, error) {
 	if !filepath.IsAbs(path) {
 		return "", errors.New("ferry.yaml 要用完整路径")
 	}
-	if fileExists(path) {
+	ext := strings.ToLower(filepath.Ext(path))
+	if ext != ".yaml" && ext != ".yml" {
+		return "", fmt.Errorf("配置文件路径 %s 必须以 .yaml 或 .yml 结尾", path)
+	}
+	if fi, err := os.Stat(path); err == nil {
+		if fi.IsDir() {
+			return "", fmt.Errorf("%s 是一个目录，请指定具体配置文件名（如 ferry.yaml）", path)
+		}
 		return "", fmt.Errorf("%s 已经有了，不会覆盖：可以在 Ferry 里直接添加它", path)
 	}
 	if fi, err := os.Stat(sp.ProjectDir); err != nil || !fi.IsDir() {
@@ -256,7 +277,11 @@ func generateProject(spec json.RawMessage, path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if _, err := config.LoadContent([]byte(content), path); err != nil {
+	f, err := config.LoadContent([]byte(content), path)
+	if err != nil {
+		return "", fmt.Errorf("生成的配置有问题：%v", err)
+	}
+	if err := engine.ValidateSpecs(f); err != nil {
 		return "", fmt.Errorf("生成的配置有问题：%v", err)
 	}
 	return content, nil
@@ -314,12 +339,15 @@ func (s *server) create(ctx context.Context, req *mcp.CallToolRequest, in create
 	if err := json.Unmarshal(b, &sp); err != nil {
 		return nil, err
 	}
+	sp.ProjectDir = strings.TrimSpace(sp.ProjectDir)
 	if abs, err := filepath.Abs(sp.ProjectDir); err == nil && sp.ProjectDir != "" {
 		sp.ProjectDir = abs
 	}
-	path := in.Config
+	path := strings.TrimSpace(in.Config)
 	if path == "" {
 		path = filepath.Join(sp.ProjectDir, config.DefaultFileName)
+	} else if !filepath.IsAbs(path) && sp.ProjectDir != "" {
+		path = filepath.Join(sp.ProjectDir, path)
 	}
 	if abs, err := filepath.Abs(path); err == nil {
 		path = abs

@@ -28,8 +28,8 @@ const confirmTTL = approve.Timeout
 // minAnswer Elicitation 回答至少隔这么久才算人看过、点过；更快的是客户端未展示确认框就自动返回的。
 var minAnswer = 1500 * time.Millisecond
 
-// elicitHeartbeat 旧版 MCP 协议同步调用 ss.Elicit 时发送进度心跳的间隔，防止客户端工具调用超时（常见 60s）。
-var elicitHeartbeat = 15 * time.Second
+// elicitHeartbeat 旧版 MCP 协议同步调用 ss.Elicit 时发送进度心跳的间隔（低于常见的 60s 超时，同时避免高频进度通知引起客户端表单重绘闪烁）。
+var elicitHeartbeat = 45 * time.Second
 
 const (
 	answerYes      = "yes"      // 用户明确同意
@@ -357,6 +357,14 @@ func confirmForm(r approve.Request, desktopOnline bool) *mcp.ElicitParams {
 	}
 }
 
+func supportsElicitMode(req *mcp.CallToolRequest) bool {
+	if req == nil || req.Session == nil {
+		return false
+	}
+	p := req.Session.InitializeParams()
+	return p != nil && p.ProtocolVersion >= "2025-11-25"
+}
+
 // judgeAnswer 判定编程软件返回的 Elicitation 回答：
 //   - 耗时小于 minAnswer：一律视作客户端未真正给用户展示确认框，返回 answerFallback（不直接同意也不直接拒绝）；
 //   - 耗时达标且 action=accept 且 approve==true：answerYes；
@@ -502,8 +510,12 @@ func (s *server) startElicitationConfirm(ctx context.Context, req *mcp.CallToolR
 	}
 
 	// 旧版 MCP 协议：直接调用 ss.Elicit，等待期间定期发进度通知保活，出错自动回退而不是直接中断
+	form := confirmForm(r, desktopOnline)
+	if !supportsElicitMode(req) {
+		form.Mode = ""
+	}
 	start := time.Now()
-	res, err := s.elicitWithHeartbeat(ctx, req, confirmForm(r, desktopOnline))
+	res, err := s.elicitWithHeartbeat(ctx, req, form)
 	took := time.Since(start)
 	if err != nil {
 		writeClientConfirmLog(r, "elicitation", fmt.Sprintf("表单确认出错：%v", err), answerFallback, took)
@@ -908,6 +920,7 @@ func (s *server) finishOp(o *op, r approve.Request, d approve.Decision, out *app
 		o.decision = &d
 	}
 	o.mu.Unlock()
+	persistOpCardState(o)
 	if !alreadyDone {
 		o.closeDone()
 	}

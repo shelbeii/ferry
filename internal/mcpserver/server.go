@@ -105,6 +105,13 @@ func New(o Options) (*mcp.Server, func()) {
 			if s.watchStop != nil {
 				close(s.watchStop)
 			}
+			s.mu.Lock()
+			for _, card := range s.appCards {
+				if card.timer != nil {
+					card.timer.Stop()
+				}
+			}
+			s.mu.Unlock()
 			approve.Bye(approverFile(), s.session)
 			s.pool.Close()
 		})

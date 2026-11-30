@@ -126,6 +126,37 @@ func TestMoreTools(t *testing.T) {
 		t.Fatalf("Prepare：%v %q", err, r.Content)
 	}
 
+	// 新建项目校验增强：相对 config 路径、非 yaml 后缀、渲染期无效 exec、非 root 缺 sudo、扩展字段
+	expectErr("create_project", map[string]any{"spec": spec, "config": "deploy/readme.txt", "reason": "x"}, "必须以 .yaml 或 .yml 结尾")
+	badExecSpec := map[string]any{"projectDir": app, "project": "hello2",
+		"targets": []map[string]any{{"name": "test", "host": "10.0.0.5", "user": "root", "root": "/opt/hello2", "runAs": "hello2"}},
+		"apps":    []map[string]any{{"name": "api", "type": "dotnet", "artifact": "build/publish", "exec": []string{"./MyApp"}, "health": "none"}}}
+	expectErr("create_project", map[string]any{"spec": badExecSpec, "config": "deploy/bad-exec.yaml", "reason": "x"}, "绝对路径")
+	noSudoSpec := map[string]any{"projectDir": app, "project": "hello3",
+		"targets": []map[string]any{{"name": "test", "host": "10.0.0.5", "user": "deploy", "root": "/opt/hello3", "runAs": "hello3"}},
+		"apps":    []map[string]any{{"name": "api", "type": "binary", "artifact": "hello", "health": "none"}}}
+	expectErr("create_project", map[string]any{"spec": noSudoSpec, "config": "deploy/no-sudo.yaml", "reason": "x"}, "sudo: true")
+
+	richSpec := map[string]any{"projectDir": app, "project": "hello4",
+		"targets": []map[string]any{{"name": "prod", "host": "10.0.0.5", "user": "deploy", "sudo": true, "sudoAuth": "password", "root": "/opt/hello4", "runAs": "hello4", "nginxInstance": "edge"}},
+		"apps": []map[string]any{
+			{"name": "api", "type": "binary", "artifact": "hello", "port": 8080, "health": "tcp", "httpsDomains": []string{"api.example.com"}},
+			{"name": "web", "type": "static", "artifact": "dist", "port": 80, "nginxInstance": "${nginxInstance}", "domains": []string{"web.example.com"}},
+		}}
+	go func() {
+		r := <-reqs
+		wantCfg := filepath.Join(app, "deploy", "ferry.yaml")
+		if r.Config != wantCfg || !strings.Contains(r.Content, "sudoAuth: password") || !strings.Contains(r.Content, "nginxInstance: edge") || !strings.Contains(r.Content, "api.example.com") {
+			t.Errorf("扩展字段或相对 config 路径不对：%s\n%s", r.Config, r.Content)
+		}
+		hub.Decide(r.ID, approve.Decision{Approve: true})
+		time.Sleep(50 * time.Millisecond)
+		hub.Done(r.ID, approve.Outcome{OK: true, Data: json.RawMessage(`{"path":"x"}`)})
+	}()
+	if text, isErr := callText(t, cs, "create_project", map[string]any{"spec": richSpec, "config": "deploy/ferry.yaml", "reason": "测试相对路径和扩展字段"}); isErr {
+		t.Fatalf("rich create_project 应成功：%s", text)
+	}
+
 	// 提示
 	ps, err := cs.ListPrompts(context.Background(), nil)
 	if err != nil || len(ps.Prompts) != 5 {
