@@ -1,15 +1,554 @@
 package engine
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/captain/ferry/internal/artifact"
+	"github.com/captain/ferry/internal/jdk"
+	"github.com/captain/ferry/internal/nginxrt"
 	"github.com/captain/ferry/internal/proto"
+	"github.com/captain/ferry/internal/remote"
 	"github.com/captain/ferry/internal/safe"
 )
+
+// maxDeployPrepParallel 连接、预检、拉取版本、修正权限、安装运行环境等前置准备阶段的并发上限，
+// 避免同时向大量服务器发起 SSH 握手触发网关/sshd MaxStartups 限流。
+const maxDeployPrepParallel = 8
+
+// multiUploadStreamCap 多台服务器同时上传时，本机共享出口带宽的总并发流上限。
+const multiUploadStreamCap = 12
+
+// uploadStreamBudget 多台服务器并行上传时，给每台分配的上传流数（单台不限制，多台自适应避免连接风暴）。
+func uploadStreamBudget(configured, targets int) int {
+	if targets <= 1 || configured <= 1 {
+		return configured
+	}
+	cap := max(multiUploadStreamCap, configured)
+	per := cap / targets
+	if per < 2 {
+		per = 2
+	}
+	return min(configured, per)
+}
+
+// targetStateEmitter 可选接口：向桌面版（ui.JSON）输出每台服务器的实时阶段，终端 Console 不实现此接口。
+type targetStateEmitter interface {
+	Emit(kind string, fields map[string]any)
+}
+
+func unwrapTargetStateEmitter(rep Reporter) targetStateEmitter {
+	for rep != nil {
+		if em, ok := rep.(targetStateEmitter); ok {
+			return em
+		}
+		switch r := rep.(type) {
+		case *targetReporter:
+			rep = r.Reporter
+		case *interactiveSafeReporter:
+			rep = r.Reporter
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
+func (e *Engine) emitTargetState(target, phase, msg string) {
+	if e == nil || target == "" {
+		return
+	}
+	if em := unwrapTargetStateEmitter(e.Rep); em != nil {
+		f := map[string]any{"target": target, "phase": phase}
+		if msg != "" {
+			f["msg"] = msg
+		}
+		em.Emit("target-state", f)
+	}
+}
+
+// shouldAbortContinue 判断某个错误即使在 onFailure: continue 下也必须立即中止部署：
+// 用户取消，以及需要交互/弹窗处理的凭据、主机公钥、私钥缺失或 Java 版本不匹配等结构化错误。
+func shouldAbortContinue(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrCanceled) || errors.Is(err, remote.ErrCanceled) || errors.Is(err, context.Canceled) {
+		return true
+	}
+	var uh *remote.UnknownHostError
+	var detail interface{ JSONDetail() map[string]any }
+	return errors.As(err, &uh) || errors.As(err, &detail)
+}
+
+// interactiveSafeReporter 串行化并发准备阶段可能出现的终端交互提问（Confirm / Secret）。
+type interactiveSafeReporter struct {
+	Reporter
+	mu *sync.Mutex
+}
+
+func (r *interactiveSafeReporter) Confirm(prompt string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.Reporter.Confirm(prompt)
+}
+
+func (r *interactiveSafeReporter) Secret(prompt string) (string, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.Reporter.Secret(prompt)
+}
+
+// runTargetsLimited 对 0..n-1 并行执行 fn，并发度不超过 limit（limit <= 1 时顺序执行）。
+func runTargetsLimited(n, limit int, fn func(i int)) {
+	if n <= 1 || limit <= 1 {
+		for i := range n {
+			fn(i)
+		}
+		return
+	}
+	sem := make(chan struct{}, min(n, limit))
+	var wg sync.WaitGroup
+	for i := range n {
+		sem <- struct{}{}
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			fn(idx)
+		}(i)
+	}
+	wg.Wait()
+}
+
+// connectAndPreflightAll 并行连接并预检全部目标服务器（单台保持原样无前缀输出）。
+// 在 onFailure: continue 下，单台非交互类连接/预检失败会标记到 p.failed 并继续其余目标。
+func (e *Engine) connectAndPreflightAll(plans []*targetPlan, mode string, cont bool) error {
+	if len(plans) == 1 {
+		p := plans[0]
+		s, err := e.connect(p.t)
+		if err != nil {
+			return err
+		}
+		p.s = s
+		pf, err := e.preflight(s, p.items, mode)
+		if err != nil {
+			return err
+		}
+		p.pf = pf
+		e.planRuntimes(p)
+		e.planNginx(p)
+		return nil
+	}
+
+	e.Rep.Step("同时连接并预检 %d 台服务器", len(plans))
+	var interactMu sync.Mutex
+	baseRep := &interactiveSafeReporter{Reporter: e.Rep, mu: &interactMu}
+	prog := &mergedProgress{rep: e.Rep, done: make([]int64, len(plans)), total: make([]int64, len(plans))}
+	errs := make([]error, len(plans))
+
+	runTargetsLimited(len(plans), maxDeployPrepParallel, func(i int) {
+		p := plans[i]
+		defer safe.Recover("连接预检 "+p.t.Name, &errs[i])
+		ec := *e
+		ec.Rep = &targetReporter{Reporter: baseRep, target: p.t.Name, prog: prog, i: i}
+		ec.emitTargetState(p.t.Name, "connecting", "连接服务器")
+		s, err := ec.connect(p.t)
+		if err != nil {
+			errs[i] = err
+			return
+		}
+		p.s = s
+		ec.emitTargetState(p.t.Name, "preflight", "环境预检")
+		pf, err := ec.preflight(s, p.items, mode)
+		if err != nil {
+			errs[i] = err
+			return
+		}
+		p.pf = pf
+	})
+	prog.finish()
+
+	var firstErr error
+	healthy := 0
+	for i, p := range plans {
+		if err := errs[i]; err != nil {
+			if shouldAbortContinue(err) || !cont {
+				return err
+			}
+			if p.s != nil {
+				p.s.close()
+				p.s = nil
+			}
+			p.failed = err
+			if firstErr == nil {
+				firstErr = fmt.Errorf("%s：%w", p.t.Name, err)
+			}
+			e.emitTargetState(p.t.Name, "failed", err.Error())
+			e.Rep.Error("%s 连接或预检失败（%v），按配置忽略失败，继续其余服务器", p.t.Name, err)
+			continue
+		}
+		healthy++
+		e.planRuntimes(p)
+		e.planNginx(p)
+	}
+	if healthy == 0 && firstErr != nil {
+		return firstErr
+	}
+	return nil
+}
+
+// fetchReleasesAll 并行读取各健康目标的线上版本信息，再按目标顺序展示改动对比。
+func (e *Engine) fetchReleasesAll(plans []*targetPlan, git DeployGit) {
+	if len(plans) == 0 {
+		return
+	}
+	results := make([][]proto.AppReleases, len(plans))
+	okFlags := make([]bool, len(plans))
+	runTargetsLimited(len(plans), maxDeployPrepParallel, func(i int) {
+		p := plans[i]
+		if p.failed != nil || p.s == nil {
+			return
+		}
+		var err error
+		defer safe.Recover("读取版本 "+p.t.Name, &err)
+		specs := make([]proto.AppSpec, 0, len(p.items))
+		for _, it := range p.items {
+			specs = append(specs, it.spec)
+		}
+		var rels []proto.AppReleases
+		if err = p.s.callData("releases", &proto.Request{Apps: specs, Detail: true}, &rels); err == nil {
+			results[i] = rels
+			okFlags[i] = true
+		}
+	})
+	for i, p := range plans {
+		if !okFlags[i] {
+			continue
+		}
+		rels := results[i]
+		p.before = map[string]string{}
+		for _, r := range rels {
+			for _, x := range r.Releases {
+				if x.Current {
+					p.before[r.App] = x.ID
+				}
+			}
+			if p.before[r.App] == "" && r.Legacy {
+				p.before[r.App] = "legacy" // 接管前的（agent 的 LegacyID）
+			}
+		}
+		if len(plans) > 1 {
+			e.Rep.Step("%s 要上线的改动", p.t.Name)
+		} else {
+			e.Rep.Step("要上线的改动")
+		}
+		local := map[string]localApp{}
+		for _, it := range p.items {
+			la := localApp{unit: it.spec.UnitText, zd: it.spec.ZD}
+			if len(it.files) > 0 {
+				la.files = artifact.FileSums(it.files)
+			}
+			local[it.app.Name] = la
+		}
+		e.ReportChanges(p.t.Name, changesFrom(git, rels, local))
+	}
+}
+
+// fixPermsAll 并行修正各目标可自动修复的权限问题。
+func (e *Engine) fixPermsAll(plans []*targetPlan, cont bool) error {
+	var todo []*targetPlan
+	for _, p := range plans {
+		if p.failed == nil && p.s != nil && p.pf != nil && len(p.pf.Fixable) > 0 {
+			todo = append(todo, p)
+		}
+	}
+	if len(todo) == 0 {
+		return nil
+	}
+	if len(todo) == 1 {
+		p := todo[0]
+		e.Rep.Step("自动修正 %s 上的问题（权限、运行用户）", p.t.Name)
+		pf, err := e.preflight(p.s, p.items, agentFixApply)
+		if err != nil {
+			if cont && !shouldAbortContinue(err) && countHealthy(plans) > 1 {
+				p.failed = err
+				p.s.close()
+				p.s = nil
+				e.emitTargetState(p.t.Name, "failed", err.Error())
+				e.Rep.Error("%s 自动修正权限失败（%v），按配置忽略失败，继续其余服务器", p.t.Name, err)
+				return nil
+			}
+			return err
+		}
+		p.pf = pf
+		return nil
+	}
+
+	e.Rep.Step("同时自动修正 %d 台服务器上的权限问题", len(todo))
+	errs := make([]error, len(todo))
+	prog := &mergedProgress{rep: e.Rep, done: make([]int64, len(todo)), total: make([]int64, len(todo))}
+	runTargetsLimited(len(todo), maxDeployPrepParallel, func(i int) {
+		p := todo[i]
+		defer safe.Recover("修正权限 "+p.t.Name, &errs[i])
+		ec := *e
+		ec.Rep = &targetReporter{Reporter: e.Rep, target: p.t.Name, prog: prog, i: i}
+		pf, err := ec.preflight(p.s, p.items, agentFixApply)
+		if err != nil {
+			errs[i] = err
+			return
+		}
+		p.pf = pf
+	})
+	prog.finish()
+
+	var firstErr error
+	for i, p := range todo {
+		if err := errs[i]; err != nil {
+			if shouldAbortContinue(err) || !cont {
+				return err
+			}
+			p.failed = err
+			if p.s != nil {
+				p.s.close()
+				p.s = nil
+			}
+			if firstErr == nil {
+				firstErr = fmt.Errorf("%s：%w", p.t.Name, err)
+			}
+			e.emitTargetState(p.t.Name, "failed", err.Error())
+			e.Rep.Error("%s 自动修正权限失败（%v），按配置忽略失败，继续其余服务器", p.t.Name, err)
+		}
+	}
+	if countHealthy(plans) == 0 && firstErr != nil {
+		return firstErr
+	}
+	return nil
+}
+
+// installRuntimesAll 为各健康目标安装缺失的 JDK 与 Nginx：
+// 先在本机去重下载一次（避免多台并发下载同一包冲突），再并行上传安装到各目标服务器。
+func (e *Engine) installRuntimesAll(plans []*targetPlan, cont bool) error {
+	var todo []*targetPlan
+	for _, p := range plans {
+		if p.failed == nil && p.s != nil && (len(p.needPins) > 0 || len(p.needRuntimes) > 0 || len(p.needNginx) > 0) {
+			todo = append(todo, p)
+		}
+	}
+	if len(todo) == 0 {
+		return nil
+	}
+	if len(todo) == 1 {
+		p := todo[0]
+		e.emitTargetState(p.t.Name, "runtime", "安装运行环境")
+		if err := e.installRuntimes(p); err != nil {
+			return fmt.Errorf("%s：%w", p.t.Name, err)
+		}
+		if err := e.installNginx(p); err != nil {
+			return fmt.Errorf("%s：%w", p.t.Name, err)
+		}
+		return nil
+	}
+
+	// 1. 先本机去重下载全部缺失的 JDK 与 Nginx 包
+	seenJDK := map[string]bool{}
+	seenNginx := map[string]bool{}
+	for _, p := range todo {
+		arch := jdk.ArchOf(p.s.arch)
+		for _, pn := range p.needPins {
+			if pn.have != "" {
+				continue
+			}
+			k := fmt.Sprintf("pin|%s|%s", pn.version, arch)
+			if seenJDK[k] {
+				continue
+			}
+			seenJDK[k] = true
+			if _, err := e.jdkPackage(p.s, pn.java, pn.version); err != nil {
+				return fmt.Errorf("%s：%w", p.t.Name, err)
+			}
+		}
+		for _, n := range p.needRuntimes {
+			k := fmt.Sprintf("java|%d|%s", n, arch)
+			if seenJDK[k] {
+				continue
+			}
+			seenJDK[k] = true
+			if _, err := e.jdkPackage(p.s, n, ""); err != nil {
+				return fmt.Errorf("%s：%w", p.t.Name, err)
+			}
+		}
+		ngxArch := nginxrt.ArchOf(p.s.arch)
+		for _, l := range p.needNginx {
+			series := strings.TrimPrefix(strings.TrimPrefix(l, "nginx"), "-")
+			k := series + "|" + ngxArch
+			if seenNginx[k] {
+				continue
+			}
+			seenNginx[k] = true
+			if _, err := e.nginxPackage(series, ngxArch); err != nil {
+				// 非必需 HTTPS nginx 允许失败并继续，在各自 installNginx 中按原策略降级处理
+				e.Rep.Warn("下载 nginx %s 失败：%v", orStable(series), err)
+			}
+		}
+	}
+
+	// 2. 并行上传安装到各目标
+	e.Rep.Step("同时为 %d 台服务器安装运行环境", len(todo))
+	errs := make([]error, len(todo))
+	prog := &mergedProgress{rep: e.Rep, done: make([]int64, len(todo)), total: make([]int64, len(todo))}
+	runTargetsLimited(len(todo), maxDeployPrepParallel, func(i int) {
+		p := todo[i]
+		defer safe.Recover("安装运行环境 "+p.t.Name, &errs[i])
+		ec := *e
+		ec.Rep = &targetReporter{Reporter: e.Rep, target: p.t.Name, prog: prog, i: i}
+		ec.uploadStreamLimit = uploadStreamBudget(e.uploadStreams(p.t), len(todo))
+		ec.emitTargetState(p.t.Name, "runtime", "安装运行环境")
+		if err := ec.installRuntimes(p); err != nil {
+			errs[i] = err
+			return
+		}
+		if err := ec.installNginx(p); err != nil {
+			errs[i] = err
+			return
+		}
+	})
+	prog.finish()
+
+	var firstErr error
+	for i, p := range todo {
+		if err := errs[i]; err != nil {
+			if shouldAbortContinue(err) || !cont {
+				return fmt.Errorf("%s：%w", p.t.Name, err)
+			}
+			p.failed = err
+			if p.s != nil {
+				p.s.close()
+				p.s = nil
+			}
+			if firstErr == nil {
+				firstErr = fmt.Errorf("%s：%w", p.t.Name, err)
+			}
+			e.emitTargetState(p.t.Name, "failed", err.Error())
+			e.Rep.Error("%s 安装运行环境失败（%v），按配置忽略失败，继续其余服务器", p.t.Name, err)
+		}
+	}
+	if countHealthy(plans) == 0 && firstErr != nil {
+		return firstErr
+	}
+	return nil
+}
+
+func countHealthy(plans []*targetPlan) int {
+	n := 0
+	for _, p := range plans {
+		if p.failed == nil && p.s != nil {
+			n++
+		}
+	}
+	return n
+}
+
+func healthyPlans(plans []*targetPlan) []*targetPlan {
+	var out []*targetPlan
+	for _, p := range plans {
+		if p.failed == nil && p.s != nil {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// packCache 多台服务器部署同一份本地目录或附带文件时，避免重复打包与重复算 SHA256。
+type packCache struct {
+	dirPacks   map[string]packedDir
+	extraPacks map[string]packedExtra
+}
+
+type packedDir struct {
+	file string
+	sha  string
+	size int64
+	site []proto.SiteFile
+}
+
+type packedExtra struct {
+	tar   string
+	sha   string
+	size  int64
+	count int
+}
+
+func newPackCache() *packCache {
+	return &packCache{
+		dirPacks:   map[string]packedDir{},
+		extraPacks: map[string]packedExtra{},
+	}
+}
+
+func dirPackKey(kind, local string, excludes, execs []string) string {
+	return kind + "|" + local + "|" + strings.Join(excludes, ",") + "|" + strings.Join(execs, ",")
+}
+
+func extraPackKey(files []artifact.ExtraFile) string {
+	var b strings.Builder
+	for _, f := range files {
+		fmt.Fprintf(&b, "%s->%s:%v;", f.Local, f.To, f.Exec)
+	}
+	return b.String()
+}
+
+// dockerSaveCache 多台服务器同时上传同一 Docker/Compose 镜像时，本机 docker save 只执行一次，
+// 其余服务器并发读取该只读 tar 按各自缺失的层做增量拆分。
+type dockerSaveCache struct {
+	dir string
+	mu  sync.Mutex
+	m   map[string]*dockerSaveEntry
+}
+
+type dockerSaveEntry struct {
+	done chan struct{}
+	path string
+	err  error
+}
+
+func newDockerSaveCache(dir string) *dockerSaveCache {
+	return &dockerSaveCache{dir: dir, m: map[string]*dockerSaveEntry{}}
+}
+
+func (c *dockerSaveCache) get(ctx context.Context, imageRef, targetArch string) (string, error) {
+	key := imageRef + "|" + artifact.DockerArch(targetArch)
+	c.mu.Lock()
+	ent, ok := c.m[key]
+	if !ok {
+		ent = &dockerSaveEntry{done: make(chan struct{})}
+		c.m[key] = ent
+		c.mu.Unlock()
+		sum := sha256.Sum256([]byte(key))
+		tarPath := filepath.Join(c.dir, "docker-save-"+hex.EncodeToString(sum[:8])+".tar")
+		ent.err = artifact.SaveDockerImageTar(ctx, imageRef, targetArch, tarPath)
+		if ent.err == nil {
+			ent.path = tarPath
+		}
+		close(ent.done)
+		return ent.path, ent.err
+	}
+	c.mu.Unlock()
+	select {
+	case <-ent.done:
+		return ent.path, ent.err
+	case <-ctx.Done():
+		return "", ErrCanceled
+	}
+}
 
 // uploaded 一个目标上传的结果：交给 agent 部署的请求、实际上传 / 全量字节、是否增量。
 type uploaded struct {
@@ -21,18 +560,26 @@ type uploaded struct {
 }
 
 // uploadAll 同时上传到各目标（每台用自己的连接）：网络慢、服务器多时省下的时间最多。
-// 只有一台时照常输出；多台时各台的输出前面带上服务器名，进度合成一个（各台加起来）。
+// 只有一台时照常输出；多台时各台的输出前面带上服务器名，进度合成一个（各台加起来），并自适应分配每台上传流数避免连接风暴。
 func (e *Engine) uploadAll(plans []*targetPlan, id string, git DeployGit, tmp string, delta bool) []uploaded {
 	out := make([]uploaded, len(plans))
 	started := time.Now()
+	if len(plans) == 0 {
+		return out
+	}
 	if len(plans) == 1 {
 		p := plans[0]
+		e.emitTargetState(p.t.Name, "uploading", "上传产物")
 		req, up, total, err := e.upload(p.s, p.items, id, git, filepath.Join(tmp, p.t.Name), delta)
 		out[0] = uploaded{req: req, up: up, total: total, delta: delta, started: started, err: err}
+		if err != nil {
+			e.emitTargetState(p.t.Name, "failed", err.Error())
+		}
 		return out
 	}
 	e.Rep.Step("同时上传到 %d 台服务器", len(plans))
 	prog := &mergedProgress{rep: e.Rep, done: make([]int64, len(plans)), total: make([]int64, len(plans))}
+	dockerCache := newDockerSaveCache(tmp)
 	var wg sync.WaitGroup
 	for i, p := range plans {
 		wg.Add(1)
@@ -41,8 +588,14 @@ func (e *Engine) uploadAll(plans []*targetPlan, id string, git DeployGit, tmp st
 			defer safe.Recover("上传到 "+p.t.Name, &out[i].err)
 			ec := *e
 			ec.Rep = &targetReporter{Reporter: e.Rep, target: p.t.Name, prog: prog, i: i}
+			ec.uploadStreamLimit = uploadStreamBudget(e.uploadStreams(p.t), len(plans))
+			ec.dockerSave = dockerCache
+			ec.emitTargetState(p.t.Name, "uploading", "上传产物")
 			req, up, total, err := ec.upload(p.s, p.items, id, git, filepath.Join(tmp, p.t.Name), delta)
 			out[i] = uploaded{req: req, up: up, total: total, delta: delta, started: started, err: err}
+			if err != nil {
+				ec.emitTargetState(p.t.Name, "failed", err.Error())
+			}
 		}()
 	}
 	wg.Wait()
@@ -53,13 +606,13 @@ func (e *Engine) uploadAll(plans []*targetPlan, id string, git DeployGit, tmp st
 // dropStages 不切换的目标：删掉已经上传的文件（删不掉也没关系，服务器 12 小时后自己清理）。
 func (e *Engine) dropStages(plans []*targetPlan, ups []uploaded) {
 	for i, u := range ups {
-		if u.req != nil && u.req.Stage != "" {
+		if u.req != nil && u.req.Stage != "" && plans[i].s != nil {
 			plans[i].s.discardStage(u.req.Stage)
 		}
 	}
 }
 
-// targetReporter 同时上传时某一台的输出：前面带服务器名，进度交给 mergedProgress 合成一个。
+// targetReporter 同时上传或切换时某一台的输出：前面带服务器名，进度交给 mergedProgress 合成一个。
 type targetReporter struct {
 	Reporter
 	target string

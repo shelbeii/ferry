@@ -22,6 +22,10 @@ func TestRolloutConfig(t *testing.T) {
 	if r := f.Rollout; r == nil || r.Batch != 2 || r.Canary != 1 || r.Observe.Std() != 2*time.Minute || r.OnFailure != OnFailureRollback {
 		t.Fatalf("%+v", f.Rollout)
 	}
+	f2, err := load("rollout:\n  batch: 3\n  onFailure: continue\n")
+	if err != nil || f2.Rollout == nil || f2.Rollout.OnFailure != OnFailureContinue {
+		t.Fatalf("continue 应有效：%+v %v", f2, err)
+	}
 	for what, c := range map[string]string{
 		"batch 太多":          "rollout: {batch: 51}\n",
 		"canary 是负数":        "rollout: {canary: -1}\n",

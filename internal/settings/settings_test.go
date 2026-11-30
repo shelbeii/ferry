@@ -243,3 +243,32 @@ func TestAIStreamEffectAndOnboarding(t *testing.T) {
 		}
 	}
 }
+
+func TestDeployParallelAndOnFailureSettings(t *testing.T) {
+	t.Setenv("FERRY_HOME", t.TempDir())
+	appdir.Reset()
+	t.Cleanup(appdir.Reset)
+
+	s, err := Load()
+	if err != nil || s.Deploy.Parallel || s.Deploy.OnFailure != "" {
+		t.Fatalf("默认部署设置不对：%+v %v", s.Deploy, err)
+	}
+	for _, v := range []string{"stop", "rollback", "continue"} {
+		s.Deploy.Parallel = true
+		s.Deploy.OnFailure = v
+		if err := Save(s); err != nil {
+			t.Fatal(err)
+		}
+		got, err := Load()
+		if err != nil || !got.Deploy.Parallel || got.Deploy.OnFailure != v {
+			t.Fatalf("保存读取 %s 失败：%+v %v", v, got.Deploy, err)
+		}
+	}
+	if err := os.WriteFile(appdir.SettingsFile(), []byte(`{"deploy":{"parallel":true,"onFailure":"bogus"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load()
+	if err != nil || !got.Deploy.Parallel || got.Deploy.OnFailure != "" {
+		t.Fatalf("非法 onFailure 应回落空值：%+v %v", got.Deploy, err)
+	}
+}

@@ -19,10 +19,11 @@ import (
 
 // RolloutOptions 这次部署的切换方式；没给的项用 ferry.yaml 的 rollout。
 type RolloutOptions struct {
+	Parallel  bool           // 全部目标同时切换（等同于 batch = 目标数）
 	Batch     int            // 一次切换几台；0 = 用配置
 	Canary    *int           // 先切换几台；nil = 用配置
 	Observe   *time.Duration // 先切换的观察多久；nil = 用配置
-	OnFailure string         // stop | rollback；空 = 用配置
+	OnFailure string         // stop | rollback | continue；空 = 用配置
 }
 
 // Asker 能在部署中途问用户、等回答的输出（桌面版：弹窗；回答经 ferry serve 的 input 交回）。
@@ -34,25 +35,52 @@ type Asker interface {
 // rolloutPlan 合并后的切换方式。
 type rolloutPlan struct {
 	batch, canary int
+	parallel      bool
 	observe       time.Duration
-	rollback      bool
+	onFailure     string // stop | rollback | continue
 }
 
-// RolloutOf 这次的切换方式：选项优先，其次 ferry.yaml 的 rollout，都没有 = 一台一台、不暂停、失败就停。
+func (r rolloutPlan) rollback() bool { return r.onFailure == config.OnFailureRollback }
+func (r rolloutPlan) cont() bool     { return r.onFailure == config.OnFailureContinue }
+
+func (r rolloutPlan) effectiveBatch(n int) int {
+	if r.parallel && n > 1 {
+		return n
+	}
+	if r.batch < 1 {
+		return 1
+	}
+	return r.batch
+}
+
+// RolloutOf 这次的切换方式：选项优先，其次 ferry.yaml 的 rollout，再其次设置（deploy.parallel / deploy.onFailure），都没有 = 一台一台、不暂停、失败就停。
 func (e *Engine) rolloutOf(o RolloutOptions) rolloutPlan {
-	r := rolloutPlan{batch: 1}
+	r := rolloutPlan{batch: 1, onFailure: config.OnFailureStop}
+	if e.Settings.Deploy.Parallel {
+		r.parallel = true
+	}
+	if e.Settings.Deploy.OnFailure != "" {
+		r.onFailure = e.Settings.Deploy.OnFailure
+	}
 	if c := e.File.Rollout; c != nil {
 		if c.Batch > 0 {
 			r.batch = c.Batch
+			r.parallel = false
 		}
 		r.canary = c.Canary
 		if c.Observe != nil {
 			r.observe = c.Observe.Std()
 		}
-		r.rollback = c.OnFailure == config.OnFailureRollback
+		if c.OnFailure != "" {
+			r.onFailure = c.OnFailure
+		}
+	}
+	if o.Parallel {
+		r.parallel = true
 	}
 	if o.Batch > 0 {
 		r.batch = o.Batch
+		r.parallel = false
 	}
 	if o.Canary != nil {
 		r.canary = *o.Canary
@@ -61,7 +89,7 @@ func (e *Engine) rolloutOf(o RolloutOptions) rolloutPlan {
 		r.observe = *o.Observe
 	}
 	if o.OnFailure != "" {
-		r.rollback = o.OnFailure == config.OnFailureRollback
+		r.onFailure = o.OnFailure
 	}
 	if r.canary <= 0 {
 		r.canary, r.observe = 0, 0
@@ -87,8 +115,8 @@ func CheckRollout(o RolloutOptions) error {
 		return fmt.Errorf("先切换几台：写 0～%d", config.RolloutMaxBatch)
 	case o.Observe != nil && (*o.Observe < 0 || *o.Observe > config.RolloutMaxObserve):
 		return errors.New("观察多久：写 0～1h，如 2m")
-	case o.OnFailure != "" && o.OnFailure != config.OnFailureStop && o.OnFailure != config.OnFailureRollback:
-		return fmt.Errorf("失败时：写 stop 或 rollback（当前 %q）", o.OnFailure)
+	case o.OnFailure != "" && o.OnFailure != config.OnFailureStop && o.OnFailure != config.OnFailureRollback && o.OnFailure != config.OnFailureContinue:
+		return fmt.Errorf("失败时：写 stop、rollback 或 continue（当前 %q）", o.OnFailure)
 	}
 	return nil
 }
@@ -96,18 +124,28 @@ func CheckRollout(o RolloutOptions) error {
 // describe 给人看的切换方式（n 台）；和默认（一台一台、失败就停）一样时为空。
 func (r rolloutPlan) describe(n int) string {
 	var parts []string
-	if r.canary > 0 && r.canary < n {
+	hasCanary := r.canary > 0 && r.canary < n
+	if hasCanary {
 		s := fmt.Sprintf("先切换 %d 台", r.canary)
 		if r.observe > 0 {
 			s += "，观察 " + humanDuration(r.observe)
 		}
 		parts = append(parts, s+"，确认后再部署其余的")
 	}
-	if r.batch > 1 {
-		parts = append(parts, fmt.Sprintf("每次 %d 台同时切换", r.batch))
+	b := r.effectiveBatch(n)
+	switch {
+	case n > 1 && r.parallel && hasCanary:
+		parts = append(parts, "其余全部同时切换")
+	case n > 1 && (r.parallel || (!hasCanary && b >= n)):
+		parts = append(parts, fmt.Sprintf("全部 %d 台同时切换", n))
+	case b > 1:
+		parts = append(parts, fmt.Sprintf("每次 %d 台同时切换", b))
 	}
-	if r.rollback {
+	switch r.onFailure {
+	case config.OnFailureRollback:
 		parts = append(parts, "有一台失败时把这次已经切换的回滚到部署前的版本")
+	case config.OnFailureContinue:
+		parts = append(parts, "有一台失败时忽略失败，继续部署其余服务器")
 	}
 	return strings.Join(parts, "；")
 }
@@ -156,9 +194,12 @@ var errCanaryStopped = errors.New("先发的已上线，没有继续部署其余
 func (e *Engine) switchAll(plans []*targetPlan, ups []uploaded, id string, git DeployGit, tmp string, o DeployOptions) ([]*DeployReport, error) {
 	rp := e.rolloutOf(o.Rollout)
 	n := len(plans)
+	if n == 0 {
+		return nil, nil
+	}
 	batches := [][]int{{0}}
 	if n > 1 {
-		batches = splitBatches(n, rp.canary, rp.batch)
+		batches = splitBatches(n, rp.canary, rp.effectiveBatch(n))
 		if d := rp.describe(n); d != "" {
 			e.Rep.Info("切换方式：%s", d)
 		}
@@ -175,32 +216,63 @@ func (e *Engine) switchAll(plans []*targetPlan, ups []uploaded, id string, git D
 		return out
 	}
 	var tried []int // 已经切换过（成功或失败）的
+	var allFailed []string
+	var firstAllErr error
 	for bi, b := range batches {
 		e.switchBatch(plans, ups, b, id, git, tmp, o, reports, errs)
 		tried = append(tried, b...)
 		var failed []string
 		var first error
+		canceled := false
 		for _, i := range b {
 			if errs[i] != nil {
+				if errors.Is(errs[i], ErrCanceled) {
+					canceled = true
+				}
 				failed = append(failed, plans[i].t.Name)
 				if first == nil {
 					first = fmt.Errorf("%s：%w", plans[i].t.Name, errs[i])
 				}
-				if reports[i] != nil {
-					reports[i].Error = errs[i].Error()
+				if reports[i] == nil {
+					reports[i] = &DeployReport{Target: plans[i].t.Name, Release: id}
 				}
+				reports[i].Error = errs[i].Error()
 			}
 		}
 		var stop error
 		head := strings.Join(failed, "、") + " 失败"
 		switch {
 		case first != nil:
+			if rp.cont() && !canceled {
+				allFailed = append(allFailed, failed...)
+				if firstAllErr == nil {
+					firstAllErr = first
+				}
+				if left := rest(plans, batches[bi+1:]); len(left) > 0 {
+					e.Rep.Warn("%s，按配置忽略失败，继续部署其余服务器：%s", head, strings.Join(left, "、"))
+				}
+				continue
+			}
 			stop = first
 			if len(failed) > 1 {
 				stop = fmt.Errorf("%s（%v）", head, first)
 			}
 		case bi == 0 && rp.canary > 0 && len(batches) > 1:
 			if err := e.canaryGate(plans, b, rest(plans, batches[1:]), rp); err != nil {
+				if rp.cont() && !errors.Is(err, errCanaryStopped) && !errors.Is(err, ErrCanceled) {
+					allFailed = append(allFailed, plans[b[0]].t.Name)
+					if firstAllErr == nil {
+						firstAllErr = err
+					}
+					if reports[b[0]] != nil && reports[b[0]].Error == "" {
+						reports[b[0]].Error = err.Error()
+					}
+					e.emitTargetState(plans[b[0]].t.Name, "failed", err.Error())
+					if left := rest(plans, batches[bi+1:]); len(left) > 0 {
+						e.Rep.Warn("%v，按配置忽略失败，继续部署其余服务器：%s", err, strings.Join(left, "、"))
+					}
+					continue
+				}
 				stop, head = err, "先发的之后停下了"
 			}
 		}
@@ -211,14 +283,21 @@ func (e *Engine) switchAll(plans []*targetPlan, ups []uploaded, id string, git D
 			e.Rep.Error("%s，未部署：%s", head, strings.Join(left, "、"))
 			for _, nb := range batches[bi+1:] {
 				for _, i := range nb {
+					e.emitTargetState(plans[i].t.Name, "skipped", "前面失败已停止")
 					e.dropStages(plans[i:i+1], ups[i:i+1])
 				}
 			}
 		}
-		if rp.rollback && n > 1 {
+		if rp.rollback() && n > 1 {
 			e.revertSwitched(plans, tried, reports)
 		}
 		return collect(), stop
+	}
+	if len(allFailed) > 0 {
+		if len(allFailed) == 1 {
+			return collect(), firstAllErr
+		}
+		return collect(), fmt.Errorf("%s 失败（%v）", strings.Join(allFailed, "、"), firstAllErr)
 	}
 	return collect(), nil
 }
@@ -238,7 +317,13 @@ func rest(plans []*targetPlan, batches [][]int) []string {
 func (e *Engine) switchBatch(plans []*targetPlan, ups []uploaded, b []int, id string, git DeployGit, tmp string, o DeployOptions, reports []*DeployReport, errs []error) {
 	if len(b) == 1 {
 		i := b[0]
+		e.emitTargetState(plans[i].t.Name, "switching", "切换上线")
 		reports[i], errs[i] = switchOne(e, plans[i], ups[i], id, git, filepath.Join(tmp, plans[i].t.Name), o)
+		if errs[i] != nil {
+			e.emitTargetState(plans[i].t.Name, "failed", errs[i].Error())
+		} else {
+			e.emitTargetState(plans[i].t.Name, "ok", "部署成功")
+		}
 		return
 	}
 	names := make([]string, len(b))
@@ -256,7 +341,13 @@ func (e *Engine) switchBatch(plans []*targetPlan, ups []uploaded, b []int, id st
 			ec := *e
 			ec.Rep = &targetReporter{Reporter: e.Rep, target: plans[i].t.Name, prog: prog, i: k}
 			defer plans[i].s.useEngine(&ec)()
+			ec.emitTargetState(plans[i].t.Name, "switching", "切换上线")
 			reports[i], errs[i] = switchOne(&ec, plans[i], ups[i], id, git, filepath.Join(tmp, plans[i].t.Name), o)
+			if errs[i] != nil {
+				ec.emitTargetState(plans[i].t.Name, "failed", errs[i].Error())
+			} else {
+				ec.emitTargetState(plans[i].t.Name, "ok", "部署成功")
+			}
 		}()
 	}
 	wg.Wait()
@@ -380,6 +471,9 @@ func (e *Engine) revertSwitched(plans []*targetPlan, tried []int, reports []*Dep
 				defer plans[i].s.useEngine(&ec)()
 			}
 			bad := revertOne(e, plans[i], reports[i], rep)
+			if reports[i] != nil && reports[i].Reverted {
+				e.emitTargetState(plans[i].t.Name, "reverted", "已回滚到部署前版本")
+			}
 			mu.Lock()
 			manual = append(manual, bad...)
 			mu.Unlock()

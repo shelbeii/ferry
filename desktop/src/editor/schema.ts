@@ -465,7 +465,7 @@ export const schema: SchemaNode = obj('ferry.yaml', 'ferry.yaml', {
     batch: num('一次切换几台', '同一批同时切换，一批做完再做下一批；1～50', { default: '1', min: 1, max: 50, unit: '台' }),
     canary: num('先切换几台', '先切换的成功后暂停，确认了再部署其余的；0 = 不暂停', { default: '0', min: 0, max: 50, unit: '台' }),
     observe: dur('先切换的观察多久', '这期间应用一直要在运行、健康检查一直要通过才继续；要同时写 canary；最长 1h', { default: '不观察' }),
-    onFailure: pick('有一台失败时', 'stop：停下，后面的不部署；rollback：再把这次已经切换的回滚到部署前的版本，让各台保持同一个版本', ['stop', 'rollback'], { default: 'stop' }),
+    onFailure: pick('有一台失败时', 'stop：停下，后面的不部署；rollback：把这次已经切换的回滚到部署前的版本；continue：忽略失败，继续部署其余服务器', ['stop', 'rollback', 'continue'], { default: 'stop' }),
   }),
 })
 

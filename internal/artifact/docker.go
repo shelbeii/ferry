@@ -333,24 +333,18 @@ type DockerSplitResult struct {
 	NewLayerDiffIDs []string
 }
 
-// ExportAndSplitDockerImage 从本机 dockerd 导出镜像 tar 并按 diffID 增量拆分，仅提取服务器没有的层。
-func ExportAndSplitDockerImage(ctx context.Context, imageRef, targetArch string, haveDiffIDs map[string]bool, outDir, layerDir, prefix string, full bool) (*DockerSplitResult, error) {
-	if err := os.MkdirAll(outDir, 0o755); err != nil {
-		return nil, err
+// SaveDockerImageTar 从本机 dockerd 导出镜像到指定 tar 文件（兼容多架构 --platform 回退）。
+func SaveDockerImageTar(ctx context.Context, imageRef, targetArch, outTar string) error {
+	if err := os.MkdirAll(filepath.Dir(outTar), 0o755); err != nil {
+		return err
 	}
-	if err := os.MkdirAll(layerDir, 0o755); err != nil {
-		return nil, err
-	}
-	tmpTar := filepath.Join(outDir, prefix+".export.tar")
-	defer os.Remove(tmpTar)
-
 	// Docker 28+ containerd 存储下，多架构索引镜像需传 --platform 仅导出目标架构；旧版 CLI 不支持该参数时自动回退。
 	runSave := func(withPlatform bool) error {
 		args := []string{"save"}
 		if withPlatform && targetArch != "" {
 			args = append(args, "--platform", "linux/"+DockerArch(targetArch))
 		}
-		args = append(args, "-o", tmpTar, imageRef)
+		args = append(args, "-o", outTar, imageRef)
 		cmd := exec.CommandContext(ctx, "docker", args...)
 		var errBuf bytes.Buffer
 		cmd.Stderr = &errBuf
@@ -366,11 +360,28 @@ func ExportAndSplitDockerImage(ctx context.Context, imageRef, targetArch string,
 	if err := runSave(targetArch != ""); err != nil {
 		if targetArch != "" && strings.Contains(strings.ToLower(err.Error()), "unknown flag") {
 			if err2 := runSave(false); err2 != nil {
-				return nil, fmt.Errorf("docker save %s 失败：%s", imageRef, err2.Error())
+				return fmt.Errorf("docker save %s 失败：%s", imageRef, err2.Error())
 			}
 		} else {
-			return nil, fmt.Errorf("docker save %s 失败：%s", imageRef, err.Error())
+			return fmt.Errorf("docker save %s 失败：%s", imageRef, err.Error())
 		}
+	}
+	return nil
+}
+
+// ExportAndSplitDockerImage 从本机 dockerd 导出镜像 tar 并按 diffID 增量拆分，仅提取服务器没有的层。
+func ExportAndSplitDockerImage(ctx context.Context, imageRef, targetArch string, haveDiffIDs map[string]bool, outDir, layerDir, prefix string, full bool) (*DockerSplitResult, error) {
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(layerDir, 0o755); err != nil {
+		return nil, err
+	}
+	tmpTar := filepath.Join(outDir, prefix+".export.tar")
+	defer os.Remove(tmpTar)
+
+	if err := SaveDockerImageTar(ctx, imageRef, targetArch, tmpTar); err != nil {
+		return nil, err
 	}
 	res, err := SplitDockerImageTar(tmpTar, imageRef, targetArch, haveDiffIDs, outDir, layerDir, prefix, full)
 	if err != nil {

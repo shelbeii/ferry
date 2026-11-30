@@ -168,3 +168,50 @@ func TestCutBytes(t *testing.T) {
 		t.Fatalf("%q", c)
 	}
 }
+
+func TestMultiTargetMarkdown(t *testing.T) {
+	allOK := Event{
+		Action: "deploy", OK: true, Project: "gztunnel", Target: "s1 等 3 台", Production: true,
+		Release: "20261130-170000-abcd", Commit: "abc1234", Branch: "main", Actor: "ops", ElapsedSec: 42,
+		Apps: []App{{Name: "api", Result: "OK"}, {Name: "web", Result: "OK"}},
+		Targets: []TargetSummary{
+			{Target: "s1", OK: true, Production: true},
+			{Target: "s2", OK: true},
+			{Target: "s3", OK: true},
+		},
+	}
+	md := allOK.Markdown()
+	for _, want := range []string{"### ✅ gztunnel 部署成功 · 3 台服务器（含生产）", "- 应用：api、web", "- 服务器：s1、s2、s3（共 3 台，全部成功）", "总用时 42 秒"} {
+		if !strings.Contains(md, want) {
+			t.Errorf("全部成功汇总缺 %q：\n%s", want, md)
+		}
+	}
+
+	partial := Event{
+		Action: "deploy", OK: false, Project: "gztunnel", Target: "s1 等 4 台",
+		Release: "20261130-170000-abcd", Actor: "ops", ElapsedSec: 75,
+		Apps: []App{{Name: "api", Result: "OK"}},
+		Targets: []TargetSummary{
+			{Target: "s1", OK: true},
+			{Target: "s2", OK: false, Apps: []App{{Name: "api", Result: "ROLLED_BACK", Msg: "健康检查超时"}}, Error: "api 没有就绪"},
+			{Target: "s3", OK: false, Reverted: true},
+			{Target: "s4", OK: false, Skipped: true},
+		},
+	}
+	pmd := partial.Markdown()
+	for _, want := range []string{
+		"### ❌ gztunnel 部署失败 · 4 台服务器（成功 1 / 失败 1 / 已回滚 1 / 未部署 1）",
+		"❌ s2：api：失败，已回滚到原来的版本（健康检查超时）",
+		"↩️ s3：已回滚到部署前的版本",
+		"⏭️ 未部署（1 台）：s4",
+		"✅ 成功（1 台）：s1",
+	} {
+		if !strings.Contains(pmd, want) {
+			t.Errorf("部分失败汇总缺 %q：\n%s", want, pmd)
+		}
+	}
+	// 失败明细应排在成功列表之前，避免 4KB 截断丢失错误原因
+	if strings.Index(pmd, "❌ s2") > strings.Index(pmd, "✅ 成功") {
+		t.Errorf("失败明细应优先展示：\n%s", pmd)
+	}
+}

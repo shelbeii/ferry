@@ -10,7 +10,7 @@ type Rollout struct {
 	Canary int `yaml:"canary"`
 	// Observe 先切换的那几台上线后观察多久（这期间健康检查一直要通过才继续），默认不观察
 	Observe *Duration `yaml:"observe"`
-	// OnFailure 有一台失败时：stop 停下，后面的不部署（默认）；rollback 再把这次已经切换的回滚到部署前的版本
+	// OnFailure 有一台失败时：stop 停下，后面的不部署（默认）；rollback 再把这次已经切换的回滚到部署前的版本；continue 忽略失败，继续部署其余服务器
 	OnFailure string `yaml:"onFailure"`
 }
 
@@ -18,6 +18,7 @@ type Rollout struct {
 const (
 	OnFailureStop     = "stop"
 	OnFailureRollback = "rollback"
+	OnFailureContinue = "continue"
 )
 
 // RolloutMaxBatch 一批最多几台。
@@ -43,8 +44,8 @@ func checkRollout(r *Rollout, bad func(string, ...any)) {
 		bad("rollout.observe：观察的是先切换的那几台，要同时写 canary（如 canary: 1）")
 	}
 	switch r.OnFailure {
-	case "", OnFailureStop, OnFailureRollback:
+	case "", OnFailureStop, OnFailureRollback, OnFailureContinue:
 	default:
-		bad("rollout.onFailure：写 stop（停下，默认）或 rollback（把这次已经切换的回滚）（当前 %q）", r.OnFailure)
+		bad("rollout.onFailure：写 stop（停下，默认）、rollback（把这次已经切换的回滚）或 continue（忽略失败，继续部署其余服务器）（当前 %q）", r.OnFailure)
 	}
 }

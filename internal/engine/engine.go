@@ -64,7 +64,9 @@ type Engine struct {
 	Background bool
 	FileSudo   bool // 本次文件操作显式选择了提权
 
-	projectDir string
+	projectDir        string
+	uploadStreamLimit int
+	dockerSave        *dockerSaveCache
 }
 
 func (e *Engine) ctx() context.Context {
@@ -193,13 +195,16 @@ type targetPlan struct {
 	needNginx []string
 	// before 部署前各应用在运行的版本（读不到、第一次部署时没有）：多台部署失败时回滚到它
 	before map[string]string
+	// failed onFailure: continue 下在切换前（连接/预检/装运行环境/上传）失败的原因
+	failed error
 }
 
-// Deploy 部署到一个或多个目标。先连接并预检全部目标、确认一次；然后逐个目标：
-// 构建（与前面目标完全相同的构建不重复执行）→ 检查产物 → 上传 → 切换。某个目标失败后不再部署后面的目标。
+// Deploy 部署到一个或多个目标。先并行连接并预检全部目标、确认一次；然后构建（与前面目标完全相同的构建不重复执行）→
+// 打包（相同产物去重）→ 同时上传 → 按 rollout 方式切换。
 func (e *Engine) Deploy(targets []string, names []string, o DeployOptions) ([]*DeployReport, error) {
+	started := time.Now()
 	reports, err := e.deploy(targets, names, o)
-	e.notifyDeploy(reports, err)
+	e.notifyDeploy(targets, reports, time.Since(started), err)
 	return reports, err
 }
 
@@ -208,6 +213,9 @@ func (e *Engine) deploy(targets []string, names []string, o DeployOptions) ([]*D
 	if len(targets) == 0 {
 		return nil, errors.New("没有指定目标")
 	}
+	// 预先初始化项目数据目录，避免多台服务器并发切换写 history.jsonl 时竞争迁移。
+	_ = e.ProjectDir()
+	rp := e.rolloutOf(o.Rollout)
 	var plans []*targetPlan
 	seen := map[string]bool{}
 	for _, tn := range targets {
@@ -261,6 +269,11 @@ func (e *Engine) deploy(targets []string, names []string, o DeployOptions) ([]*D
 		}
 		plans = append(plans, p)
 	}
+	if len(plans) > 1 {
+		for _, p := range plans {
+			e.emitTargetState(p.t.Name, "pending", "等待中")
+		}
+	}
 	git := appGits(f, plans)
 	repos, _ := git.Repos()
 	for _, r := range repos {
@@ -294,7 +307,7 @@ func (e *Engine) deploy(targets []string, names []string, o DeployOptions) ([]*D
 		}
 	}
 
-	// 先连接、预检全部目标：任何一台有问题都不开始构建
+	// 先连接、预检全部目标：多台时并行执行；非 continue 模式下任何一台有问题都不开始构建
 	defer func() {
 		for _, p := range plans {
 			if p.s != nil {
@@ -302,65 +315,25 @@ func (e *Engine) deploy(targets []string, names []string, o DeployOptions) ([]*D
 			}
 		}
 	}()
-	for _, p := range plans {
-		s, err := e.connect(p.t)
-		if err != nil {
-			return nil, err
-		}
-		p.s = s
-		mode := ""
-		if !o.KeepPerms && !e.Settings.Deploy.KeepPerms {
-			mode = agentFixPlan
-		}
-		pf, err := e.preflight(s, p.items, mode)
-		if err != nil {
-			return nil, err
-		}
-		p.pf = pf
-		e.planRuntimes(p)
-		e.planNginx(p)
+	mode := ""
+	if !o.KeepPerms && !e.Settings.Deploy.KeepPerms {
+		mode = agentFixPlan
+	}
+	if err := e.connectAndPreflightAll(plans, mode, rp.cont()); err != nil {
+		return nil, err
 	}
 
-	// 要上线的改动：和线上运行的版本比（读不到不影响部署）
-	for _, p := range plans {
-		specs := make([]proto.AppSpec, 0, len(p.items))
-		for _, it := range p.items {
-			specs = append(specs, it.spec)
-		}
-		var rels []proto.AppReleases
-		if err := p.s.callData("releases", &proto.Request{Apps: specs, Detail: true}, &rels); err == nil {
-			p.before = map[string]string{}
-			for _, r := range rels {
-				for _, x := range r.Releases {
-					if x.Current {
-						p.before[r.App] = x.ID
-					}
-				}
-				if p.before[r.App] == "" && r.Legacy {
-					p.before[r.App] = "legacy" // 接管前的（agent 的 LegacyID）
-				}
-			}
-			if len(plans) > 1 {
-				e.Rep.Step("%s 要上线的改动", p.t.Name)
-			} else {
-				e.Rep.Step("要上线的改动")
-			}
-			local := map[string]localApp{}
-			for _, it := range p.items {
-				la := localApp{unit: it.spec.UnitText, zd: it.spec.ZD}
-				if len(it.files) > 0 {
-					la.files = artifact.FileSums(it.files)
-				}
-				local[it.app.Name] = la
-			}
-			e.ReportChanges(p.t.Name, changesFrom(git, rels, local))
-		}
-	}
+	// 要上线的改动：并行读取各目标线上版本并按顺序展示（读不到不影响部署）
+	e.fetchReleasesAll(plans, git)
 
 	id := releaseID()
 	confirm := false
 	var tnames, prod []string
-	for _, p := range plans {
+	active := healthyPlans(plans)
+	if len(active) == 0 {
+		return nil, errors.New("没有可部署的目标服务器")
+	}
+	for _, p := range active {
 		if err := e.checkDeployer(p.t, "部署"); err != nil {
 			return nil, err
 		}
@@ -372,7 +345,7 @@ func (e *Engine) deploy(targets []string, names []string, o DeployOptions) ([]*D
 	}
 	if (confirm || len(prod) > 0) && !e.Yes {
 		var list []string
-		for _, a := range plans[0].apps {
+		for _, a := range active[0].apps {
 			list = append(list, a.Name)
 		}
 		q := fmt.Sprintf("部署 %s 到 %s（版本 %s，提交 %s）？", strings.Join(list, ", "), strings.Join(tnames, "、"), id, git.Short())
@@ -381,27 +354,14 @@ func (e *Engine) deploy(targets []string, names []string, o DeployOptions) ([]*D
 		}
 	}
 
-	// 确认之后、构建之前：真正修正权限并重新检查
-	for _, p := range plans {
-		if len(p.pf.Fixable) == 0 {
-			continue
-		}
-		e.Rep.Step("自动修正 %s 上的问题（权限、运行用户）", p.t.Name)
-		pf, err := e.preflight(p.s, p.items, agentFixApply)
-		if err != nil {
-			return nil, err
-		}
-		p.pf = pf
+	// 确认之后、构建之前：并行修正权限并重新检查
+	if err := e.fixPermsAll(plans, rp.cont()); err != nil {
+		return nil, err
 	}
 
-	// 服务器上还没有的运行环境：本机没有就下载，再上传安装
-	for _, p := range plans {
-		if err := e.installRuntimes(p); err != nil {
-			return nil, fmt.Errorf("%s：%w", p.t.Name, err)
-		}
-		if err := e.installNginx(p); err != nil {
-			return nil, fmt.Errorf("%s：%w", p.t.Name, err)
-		}
+	// 服务器上还没有的运行环境：先本机去重下载，再并行上传安装
+	if err := e.installRuntimesAll(plans, rp.cont()); err != nil {
+		return nil, err
 	}
 
 	tmp, err := os.MkdirTemp(appdir.TempDir(), "deploy-*")
@@ -411,34 +371,81 @@ func (e *Engine) deploy(targets []string, names []string, o DeployOptions) ([]*D
 	defer os.RemoveAll(tmp)
 	built := map[string]time.Time{}
 	builtDocker := map[string]*dockerImageArtifact{}
-	// 1. 依次构建、检查产物、打包（各目标的变量可能不同；同样的构建只执行一次）
-	for _, p := range plans {
-		if err := e.readyTarget(p, filepath.Join(tmp, p.t.Name), o, built, builtDocker); err != nil {
+	packs := newPackCache()
+	// 1. 依次构建、检查产物、打包（各目标的变量可能不同；同样的构建与打包只执行一次）
+	for _, p := range healthyPlans(plans) {
+		if err := e.readyTarget(p, filepath.Join(tmp, p.t.Name), o, built, builtDocker, packs); err != nil {
 			return nil, fmt.Errorf("%s：%w", p.t.Name, err)
 		}
 	}
-	// 2. 同时上传到各目标；有一台没传成功就都不切换
-	ups := e.uploadAll(plans, id, git, tmp, !o.Full)
-	var failed []string
+	// 2. 同时上传到各健康目标；默认（stop/rollback）有一台没传成功就都不切换；continue 模式下跳过失败台继续切换其余台
+	uploadTargets := healthyPlans(plans)
+	ups := e.uploadAll(uploadTargets, id, git, tmp, !o.Full)
+	var failedUpload []*targetPlan
+	var switchPlans []*targetPlan
+	var switchUps []uploaded
 	for i, u := range ups {
 		if u.err != nil {
-			failed = append(failed, plans[i].t.Name)
+			failedUpload = append(failedUpload, uploadTargets[i])
+			uploadTargets[i].failed = u.err
+		} else {
+			switchPlans = append(switchPlans, uploadTargets[i])
+			switchUps = append(switchUps, u)
 		}
 	}
-	if len(failed) > 0 {
-		e.dropStages(plans, ups)
-		for i, u := range ups {
-			if u.err != nil {
-				return nil, fmt.Errorf("%s 应用产物上传失败，停止切换各服务器的应用版本：%w", plans[i].t.Name, u.err)
+	if len(failedUpload) > 0 {
+		if !rp.cont() || len(switchPlans) == 0 {
+			e.dropStages(uploadTargets, ups)
+			for i, u := range ups {
+				if u.err != nil {
+					return nil, fmt.Errorf("%s 应用产物上传失败，停止切换各服务器的应用版本：%w", uploadTargets[i].t.Name, u.err)
+				}
+			}
+		}
+		var names []string
+		for _, p := range failedUpload {
+			names = append(names, p.t.Name)
+		}
+		e.Rep.Warn("%s 应用产物上传失败，按配置忽略失败，继续切换其余 %d 台服务器", strings.Join(names, "、"), len(switchPlans))
+	}
+	// 3. 切换：按 rollout 策略（串行 / 全部并行 / 分批 / 灰度）切换
+	switched, switchErr := e.switchAll(switchPlans, switchUps, id, git, tmp, o)
+	if len(switched) == 0 {
+		return switched, switchErr
+	}
+	// 将切换前因 onFailure: continue 跳过的失败目标按原始目标顺序合入最终报告与错误摘要。
+	byName := make(map[string]*DeployReport, len(switched))
+	for _, r := range switched {
+		byName[r.Target] = r
+	}
+	var merged []*DeployReport
+	var preFailed []string
+	var firstPreErr error
+	for _, p := range plans {
+		if r := byName[p.t.Name]; r != nil {
+			merged = append(merged, r)
+		} else if p.failed != nil {
+			merged = append(merged, &DeployReport{Target: p.t.Name, Release: id, Error: p.failed.Error()})
+			preFailed = append(preFailed, p.t.Name)
+			if firstPreErr == nil {
+				firstPreErr = fmt.Errorf("%s：%w", p.t.Name, p.failed)
 			}
 		}
 	}
-	// 3. 切换：默认一台一台、一台失败就停（后面的不切换，已上传的文件删掉）；rollout 可以分批、先发几台、失败时回滚
-	return e.switchAll(plans, ups, id, git, tmp, o)
+	if len(preFailed) == 0 {
+		return merged, switchErr
+	}
+	if switchErr == nil {
+		if len(preFailed) == 1 {
+			return merged, firstPreErr
+		}
+		return merged, fmt.Errorf("%s 失败（%v）", strings.Join(preFailed, "、"), firstPreErr)
+	}
+	return merged, fmt.Errorf("%s 失败；%v", strings.Join(preFailed, "、"), switchErr)
 }
 
 // readyTarget 一个目标上：构建、检查产物、打包（还没连服务器做改动）。
-func (e *Engine) readyTarget(p *targetPlan, tmp string, o DeployOptions, built map[string]time.Time, builtDocker map[string]*dockerImageArtifact) error {
+func (e *Engine) readyTarget(p *targetPlan, tmp string, o DeployOptions, built map[string]time.Time, builtDocker map[string]*dockerImageArtifact, packs *packCache) error {
 	t, s, items := p.t, p.s, p.items
 	if len(e.File.Targets) > 1 {
 		e.Rep.Step("目标 %s", t.Name)
@@ -486,23 +493,54 @@ func (e *Engine) readyTarget(p *targetPlan, tmp string, o DeployOptions, built m
 	var err error
 	for _, it := range items {
 		if proto.IsContainer(it.app.Type) {
-			if err := e.packFiles(it, tmp); err != nil {
+			if err := e.packFiles(it, tmp, packs); err != nil {
 				return err
 			}
 			continue
 		}
 		it.file = it.local
 		if proto.DirService(it.app.Type) {
+			excludes := artifact.Excludes(it.app)
+			key := dirPackKey(it.app.Type, it.local, excludes, it.spec.Executables)
+			if packs != nil {
+				if cached, ok := packs.dirPacks[key]; ok {
+					it.file, it.sha, it.size = cached.file, cached.sha, cached.size
+					if err := e.packFiles(it, tmp, packs); err != nil {
+						return err
+					}
+					continue
+				}
+			}
 			it.file = filepath.Join(tmp, it.app.Name+".tar.gz")
 			exec := map[string]bool{}
 			for _, x := range it.spec.Executables {
 				exec[x] = true
 			}
-			if err := artifact.PackDirExclude(it.local, it.file, artifact.Excludes(it.app), exec); err != nil {
+			if err := artifact.PackDirExclude(it.local, it.file, excludes, exec); err != nil {
 				return fmt.Errorf("%s 打包失败：%w", it.app.Name, err)
 			}
+			if it.sha, it.size, err = zipx.FileSHA256(it.file); err != nil {
+				return err
+			}
+			if packs != nil {
+				packs.dirPacks[key] = packedDir{file: it.file, sha: it.sha, size: it.size}
+			}
+			if err := e.packFiles(it, tmp, packs); err != nil {
+				return err
+			}
+			continue
 		}
 		if it.app.Type == proto.TypeStatic {
+			key := dirPackKey(it.app.Type, it.local, nil, nil)
+			if packs != nil {
+				if cached, ok := packs.dirPacks[key]; ok {
+					it.file, it.sha, it.size, it.site = cached.file, cached.sha, cached.size, cached.site
+					if err := e.packFiles(it, tmp, packs); err != nil {
+						return err
+					}
+					continue
+				}
+			}
 			it.file = filepath.Join(tmp, it.app.Name+".tar.gz")
 			if err := artifact.PackDir(it.local, it.file); err != nil {
 				return fmt.Errorf("%s 打包失败：%w", it.app.Name, err)
@@ -510,11 +548,21 @@ func (e *Engine) readyTarget(p *targetPlan, tmp string, o DeployOptions, built m
 			if it.site, err = artifact.SiteManifest(it.local); err != nil {
 				return fmt.Errorf("%s 读取站点文件失败：%w", it.app.Name, err)
 			}
+			if it.sha, it.size, err = zipx.FileSHA256(it.file); err != nil {
+				return err
+			}
+			if packs != nil {
+				packs.dirPacks[key] = packedDir{file: it.file, sha: it.sha, size: it.size, site: it.site}
+			}
+			if err := e.packFiles(it, tmp, packs); err != nil {
+				return err
+			}
+			continue
 		}
 		if it.sha, it.size, err = zipx.FileSHA256(it.file); err != nil {
 			return err
 		}
-		if err := e.packFiles(it, tmp); err != nil {
+		if err := e.packFiles(it, tmp, packs); err != nil {
 			return err
 		}
 	}
@@ -577,10 +625,18 @@ func (e *Engine) switchTarget(p *targetPlan, u uploaded, id string, git DeployGi
 	}
 }
 
-// packFiles 把应用的附带文件打成 tar.gz（放进版本目录、和程序放在一起）。
-func (e *Engine) packFiles(it *item, tmp string) error {
+// packFiles 把应用的附带文件打成 tar.gz（放进版本目录、和程序放在一起）；多目标完全相同时复用缓存包。
+func (e *Engine) packFiles(it *item, tmp string, packs *packCache) error {
 	if len(it.files) == 0 {
 		return nil
+	}
+	key := extraPackKey(it.files)
+	if packs != nil {
+		if cached, ok := packs.extraPacks[key]; ok {
+			it.filesTar, it.filesSHA, it.filesSize = cached.tar, cached.sha, cached.size
+			e.Rep.Info("%-12s 附带文件 %s（%d 个文件，%s）", it.app.Name, strings.Join(extraNames(it.files), "、"), cached.count, humanBytes(cached.size))
+			return nil
+		}
 	}
 	it.filesTar = filepath.Join(tmp, it.app.Name+".files.tar.gz")
 	n, size, err := artifact.PackFiles(it.files, it.filesTar)
@@ -589,6 +645,9 @@ func (e *Engine) packFiles(it *item, tmp string) error {
 	}
 	if it.filesSHA, it.filesSize, err = zipx.FileSHA256(it.filesTar); err != nil {
 		return err
+	}
+	if packs != nil {
+		packs.extraPacks[key] = packedExtra{tar: it.filesTar, sha: it.filesSHA, size: it.filesSize, count: n}
 	}
 	e.Rep.Info("%-12s 附带文件 %s（%d 个文件，%s）", it.app.Name, strings.Join(extraNames(it.files), "、"), n, humanBytes(size))
 	return nil
@@ -822,24 +881,34 @@ func (e *Engine) installNginx(p *targetPlan) error {
 	return nil
 }
 
+func (e *Engine) nginxPackage(series, arch string) (*nginxrt.Meta, error) {
+	dir := e.Settings.NginxDir()
+	m := nginxrt.Find(dir, series, arch)
+	if m != nil {
+		return m, nil
+	}
+	src := e.Settings.Runtime.NginxSource
+	if src == "" {
+		src = nginxrt.DefaultSource
+	}
+	e.Rep.Step("下载 nginx %s（linux/%s，%s）", orStable(series), arch, src)
+	var err error
+	m, err = nginxrt.Download(e.ctx(), src, series, arch, dir, func(done, total int64) { e.Rep.Progress("nginx", done, total) })
+	if err != nil {
+		return nil, fmt.Errorf("下载 nginx 失败：%w（可以在设置 → 运行环境里换下载源，或手动导入下载好的 nginx）", err)
+	}
+	e.Rep.Info("已下载 nginx %s（%s），存放在 %s", m.Version, humanBytes(m.Size), dir)
+	return m, nil
+}
+
 func (e *Engine) installNginxLink(p *targetPlan, l string) error {
 	s := p.s
 	series := strings.TrimPrefix(strings.TrimPrefix(l, "nginx"), "-")
 	arch := nginxrt.ArchOf(s.arch)
 	dir := e.Settings.NginxDir()
-	m := nginxrt.Find(dir, series, arch)
-	if m == nil {
-		src := e.Settings.Runtime.NginxSource
-		if src == "" {
-			src = nginxrt.DefaultSource
-		}
-		e.Rep.Step("下载 nginx %s（linux/%s，%s）", orStable(series), arch, src)
-		var err error
-		m, err = nginxrt.Download(e.ctx(), src, series, arch, dir, func(done, total int64) { e.Rep.Progress("nginx", done, total) })
-		if err != nil {
-			return fmt.Errorf("下载 nginx 失败：%w（可以在设置 → 运行环境里换下载源，或手动导入下载好的 nginx）", err)
-		}
-		e.Rep.Info("已下载 nginx %s（%s），存放在 %s", m.Version, humanBytes(m.Size), dir)
+	m, err := e.nginxPackage(series, arch)
+	if err != nil {
+		return err
 	}
 	e.Rep.Step("上传 nginx %s 到 %s 的 %s/runtimes", m.Version, p.t.Name, p.t.Root)
 	var prep proto.Prepared
@@ -1051,7 +1120,7 @@ func (e *Engine) upload(s *session, items []*item, id string, gits DeployGit, tm
 					total += img.Size
 					e.Rep.Info("%-12s 镜像 %s 服务器已存在，0 字节跳过上传", it.app.Name, shortDockerDigest(img.ID))
 				} else {
-					splitRes, err := artifact.ExportAndSplitDockerImage(e.ctx(), img.Ref, img.Arch, haveDockerLayers, dtmp, dockerLayerDir, it.app.Name, !delta)
+					splitRes, err := e.exportAndSplitDocker(img.Ref, img.Arch, haveDockerLayers, dtmp, dockerLayerDir, it.app.Name, !delta)
 					if err != nil {
 						return nil, 0, 0, err
 					}
@@ -1142,7 +1211,7 @@ func (e *Engine) upload(s *session, items []*item, id string, gits DeployGit, tm
 							total += img.Size
 							e.Rep.Info("%-12s 镜像 %s 服务器已存在，0 字节跳过上传", it.app.Name+"/"+svc, shortDockerDigest(img.ID))
 						} else {
-							splitRes, err := artifact.ExportAndSplitDockerImage(e.ctx(), img.Ref, img.Arch, haveDockerLayers, dtmp, dockerLayerDir, it.app.Name+"-"+svc, !delta)
+							splitRes, err := e.exportAndSplitDocker(img.Ref, img.Arch, haveDockerLayers, dtmp, dockerLayerDir, it.app.Name+"-"+svc, !delta)
 							if err != nil {
 								return nil, 0, 0, err
 							}
@@ -1372,18 +1441,33 @@ func (e *Engine) siteDelta(it *item, rel *proto.ReleaseSpec, remote []proto.Site
 	return manifest, &p, nil
 }
 
+// exportAndSplitDocker 导出并增量拆分 Docker 镜像：多目标并行上传时共享同一次 docker save 归档。
+func (e *Engine) exportAndSplitDocker(imageRef, targetArch string, haveDiffIDs map[string]bool, outDir, layerDir, prefix string, full bool) (*artifact.DockerSplitResult, error) {
+	if e.dockerSave != nil {
+		tarPath, err := e.dockerSave.get(e.ctx(), imageRef, targetArch)
+		if err != nil {
+			return nil, err
+		}
+		return artifact.SplitDockerImageTar(tarPath, imageRef, targetArch, haveDiffIDs, outDir, layerDir, prefix, full)
+	}
+	return artifact.ExportAndSplitDockerImage(e.ctx(), imageRef, targetArch, haveDiffIDs, outDir, layerDir, prefix, full)
+}
+
 // parallelMin 小于这个大小时不开额外连接（建连接的开销比省下的时间多）。
 const parallelMin = 8 << 20
 
-// uploadStreams 目标的上传并行连接数：目标配置优先，其次设置。
+// uploadStreams 目标的上传并行连接数：目标配置优先，其次设置；多台并行上传时受 uploadStreamLimit 约束。
 func (e *Engine) uploadStreams(t *config.Target) int {
+	n := 1
 	if t.UploadStreams > 0 {
-		return t.UploadStreams
+		n = t.UploadStreams
+	} else if e.Settings.Connect.UploadStreams > 0 {
+		n = e.Settings.Connect.UploadStreams
 	}
-	if e.Settings.Connect.UploadStreams > 0 {
-		return e.Settings.Connect.UploadStreams
+	if e.uploadStreamLimit > 0 && e.uploadStreamLimit < n {
+		return e.uploadStreamLimit
 	}
-	return 1
+	return n
 }
 
 // uploadRetries 上传时连接断了、卡住了，最多重新连接几次（每次接着传剩下的）。
@@ -1507,7 +1591,7 @@ func eachUntilErr(n, limit int, fn func(i int) error) error {
 	return first
 }
 
-// uploadOnce 上传一次：大文件用 UploadParallel（记在 state 里，可以接着传），小文件一个个传。
+// uploadOnce 上传一次：大文件用 UploadParallelWithOptions（主连接 0 等待开传 + 后台异步分波加路 + 短时复用），小文件同连接并行传。
 func (e *Engine) uploadOnce(s *session, items []remote.UploadItem, upBytes, total int64, streams int, state *remote.UploadState, first bool) error {
 	if upBytes < parallelMin {
 		if first {
@@ -1520,7 +1604,7 @@ func (e *Engine) uploadOnce(s *session, items []remote.UploadItem, upBytes, tota
 		return eachUntilErr(len(items), smallUploadParallel, func(i int) error {
 			it := items[i]
 			label := path.Base(it.Remote)
-			return s.c.UploadContext(e.ctx(), it.Local, it.Remote, it.Mode, func(d, _ int64) {
+			return s.c.UploadStageContext(e.ctx(), it.Local, it.Remote, it.Mode, func(d, _ int64) {
 				mu.Lock()
 				defer mu.Unlock()
 				sum += d - per[i]
@@ -1529,36 +1613,52 @@ func (e *Engine) uploadOnce(s *session, items []remote.UploadItem, upBytes, tota
 			})
 		})
 	}
-	// 逐条建立额外连接（同时握手太多会被 sshd 的 MaxStartups 随机拒绝）；建不起来就用已有的
-	var extra []*remote.Client
-	opts := s.opts
-	opts.OnNewHostKey = nil // 主连接已经记录过主机公钥
-	for i := 1; i < streams; i++ {
-		if e.ctx().Err() != nil {
-			break
-		}
-		c, err := remote.Dial(opts)
-		if err != nil {
-			e.Rep.Warn("第 %d 路连接建立失败（%v），用 %d 路上传", i+1, err, i)
-			break
-		}
-		extra = append(extra, c)
-	}
-	defer func() {
-		for _, c := range extra {
-			c.Close()
-		}
-	}()
 	if first {
-		if len(extra) > 0 {
-			e.Rep.Step("上传 %d 个文件，共 %s（全量 %s，%d 路并行）", len(items), humanBytes(upBytes), humanBytes(total), len(extra)+1)
+		if streams > 1 {
+			e.Rep.Step("上传 %d 个文件，共 %s（全量 %s，%d 路并行）", len(items), humanBytes(upBytes), humanBytes(total), streams)
 		} else {
 			e.Rep.Step("上传 %d 个文件，共 %s（全量 %s）", len(items), humanBytes(upBytes), humanBytes(total))
 		}
 	}
+	var cached []*remote.Client
+	if streams > 1 && s.conn != nil {
+		cached = s.conn.takeUploadExtras(streams - 1)
+	}
+	opts := s.opts
+	opts.OnNewHostKey = nil // 主连接已经记录过主机公钥
+	uopts := remote.UploadOptions{
+		Extra:      cached,
+		MaxStreams: streams,
+		OnExtraDone: func(c *remote.Client, healthy bool) {
+			if s.conn != nil {
+				s.conn.releaseUploadExtra(c, healthy && e.Pool != nil)
+			} else if c != nil {
+				c.Close()
+			}
+		},
+	}
+	if streams > 1 && opts.Host != "" {
+		uopts.DialExtra = func(dctx context.Context) (*remote.Client, error) {
+			c, err := remote.DialContext(dctx, opts)
+			if err != nil {
+				return nil, err
+			}
+			if s.conn != nil {
+				s.conn.trackUploadExtra(c)
+			}
+			return c, nil
+		}
+		uopts.OnDialWarn = func(err error, active int) {
+			e.Rep.Warn("额外上传连接建立失败（%v），用 %d 路继续上传", err, active)
+		}
+	}
+	if e.uploadStreamLimit > 0 {
+		// 多目标并行上传时进一步收紧单目标在途窗口，避免多目标叠加打爆出口队列
+		uopts.TotalInFlight = 2 << 20
+	}
 	var mu sync.Mutex
 	var last time.Time
-	return remote.UploadParallel(e.ctx(), s.c, extra, items, state, func(done int64, label string) {
+	return remote.UploadParallelWithOptions(e.ctx(), s.c, uopts, items, state, func(done int64, label string) {
 		mu.Lock()
 		defer mu.Unlock()
 		if time.Since(last) < 150*time.Millisecond && done < upBytes {
@@ -1580,9 +1680,13 @@ func removeNewLibs(dir string, keep map[string]bool) {
 	}
 }
 
+var localHistoryMu sync.Mutex
+
 // localHistory 本机部署历史：<项目目录>/history.jsonl
 func (e *Engine) localHistory(r *DeployReport) {
 	dir := e.ProjectDir()
+	localHistoryMu.Lock()
+	defer localHistoryMu.Unlock()
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return
 	}

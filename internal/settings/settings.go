@@ -233,6 +233,10 @@ type Deploy struct {
 	// KeepPerms 部署时不自动修正权限（默认修正：运行用户访问不了的目录 / 文件、不安全的部署目录）
 	KeepPerms        bool `json:"keepPerms"`
 	AllowPublicPerms bool `json:"allowPublicPerms,omitempty"`
+	// Parallel 部署到多台服务器时默认全部并行（项目 ferry.yaml 未配置 rollout.batch 时生效）
+	Parallel bool `json:"parallel,omitempty"`
+	// OnFailure 部署到多台服务器时默认的失败处理（stop | rollback | continue；空 = stop；项目 ferry.yaml 未配置 rollout.onFailure 时生效）
+	OnFailure string `json:"onFailure,omitempty"`
 }
 
 // Runtime Ferry 提供的运行环境（JDK）。
@@ -344,6 +348,11 @@ func (s *Settings) normalize() {
 		s.Connect.StatusMinutes = StatusOff
 	case s.Connect.StatusMinutes > 60:
 		s.Connect.StatusMinutes = 60
+	}
+	switch s.Deploy.OnFailure {
+	case "", "stop", "rollback", "continue":
+	default:
+		s.Deploy.OnFailure = ""
 	}
 	if s.UI.TaskKeep <= 0 {
 		s.UI.TaskKeep = 50

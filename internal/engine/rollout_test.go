@@ -12,6 +12,7 @@ import (
 
 	"github.com/captain/ferry/internal/config"
 	"github.com/captain/ferry/internal/proto"
+	"github.com/captain/ferry/internal/settings"
 )
 
 func TestSplitBatches(t *testing.T) {
@@ -37,11 +38,11 @@ func TestRolloutOf(t *testing.T) {
 	obs := config.Duration(2 * time.Minute)
 	e := &Engine{File: &config.File{Rollout: &config.Rollout{Batch: 3, Canary: 1, Observe: &obs, OnFailure: "rollback"}}}
 	r := e.rolloutOf(RolloutOptions{})
-	if r != (rolloutPlan{batch: 3, canary: 1, observe: 2 * time.Minute, rollback: true}) {
+	if r != (rolloutPlan{batch: 3, canary: 1, observe: 2 * time.Minute, onFailure: config.OnFailureRollback}) {
 		t.Errorf("用配置：%+v", r)
 	}
 	zero := 0
-	if r := e.rolloutOf(RolloutOptions{Batch: 1, Canary: &zero, OnFailure: "stop"}); r != (rolloutPlan{batch: 1}) {
+	if r := e.rolloutOf(RolloutOptions{Batch: 1, Canary: &zero, OnFailure: "stop"}); r != (rolloutPlan{batch: 1, onFailure: config.OnFailureStop}) {
 		t.Errorf("命令行覆盖配置（不先发时也不观察）：%+v", r)
 	}
 	if d := r.describe(4); d != "先切换 1 台，观察 2 分钟，确认后再部署其余的；每次 3 台同时切换；有一台失败时把这次已经切换的回滚到部署前的版本" {
@@ -50,8 +51,30 @@ func TestRolloutOf(t *testing.T) {
 	if d := (&Engine{File: &config.File{}}).rolloutOf(RolloutOptions{}).describe(3); d != "" {
 		t.Errorf("默认不用说明：%q", d)
 	}
+	pr := (&Engine{File: &config.File{}}).rolloutOf(RolloutOptions{Parallel: true, OnFailure: config.OnFailureContinue})
+	if pr.effectiveBatch(7) != 7 || !pr.cont() {
+		t.Fatalf("并行+continue 配置解析异常：%+v", pr)
+	}
+	if d := pr.describe(7); d != "全部 7 台同时切换；有一台失败时忽略失败，继续部署其余服务器" {
+		t.Errorf("并行+continue 说明：%s", d)
+	}
+	// 设置里的默认值在项目 rollout 与命令行都没指定时生效；ferry.yaml 与命令行可覆盖之
+	es := &Engine{
+		File:     &config.File{},
+		Settings: settings.Settings{Deploy: settings.Deploy{Parallel: true, OnFailure: config.OnFailureContinue}},
+	}
+	if sr := es.rolloutOf(RolloutOptions{}); !sr.parallel || sr.onFailure != config.OnFailureContinue {
+		t.Errorf("设置默认未生效：%+v", sr)
+	}
+	if sr := es.rolloutOf(RolloutOptions{Batch: 1, OnFailure: config.OnFailureStop}); sr.parallel || sr.batch != 1 || sr.onFailure != config.OnFailureStop {
+		t.Errorf("命令行应覆盖设置默认：%+v", sr)
+	}
+	es.File.Rollout = &config.Rollout{Batch: 2, OnFailure: config.OnFailureRollback}
+	if sr := es.rolloutOf(RolloutOptions{}); sr.parallel || sr.batch != 2 || sr.onFailure != config.OnFailureRollback {
+		t.Errorf("项目 ferry.yaml 应覆盖设置默认：%+v", sr)
+	}
 	bad := -1
-	if CheckRollout(RolloutOptions{Canary: &bad}) == nil || CheckRollout(RolloutOptions{OnFailure: "retry"}) == nil || CheckRollout(RolloutOptions{Batch: 2}) != nil {
+	if CheckRollout(RolloutOptions{Canary: &bad}) == nil || CheckRollout(RolloutOptions{OnFailure: "retry"}) == nil || CheckRollout(RolloutOptions{Batch: 2}) != nil || CheckRollout(RolloutOptions{OnFailure: config.OnFailureContinue}) != nil {
 		t.Error("参数检查")
 	}
 }
@@ -253,6 +276,50 @@ func TestSwitchAll(t *testing.T) {
 	rs, err = run(f, &config.Rollout{OnFailure: "rollback", Canary: 1}, &logRep{}, true, "a")
 	if err == nil || err.Error() != "a：api 没有就绪" || len(f.reverted) != 0 {
 		t.Fatalf("单台：%v %v", err, f.reverted)
+	}
+
+	// 全部并行（Parallel: true）：4 台同时切换
+	f = &fakeFleet{}
+	f.install(t)
+	plans := fleet("a", "b", "c", "d")
+	ePar := &Engine{File: &config.File{}, Rep: &logRep{}, Yes: true}
+	rs, err = ePar.switchAll(plans, make([]uploaded, len(plans)), "r1", DeployGit{}, t.TempDir(), DeployOptions{Rollout: RolloutOptions{Parallel: true}})
+	if err != nil || len(rs) != 4 || f.maxRunning != 4 {
+		t.Fatalf("全部并行：%v %d 台，最多同时 %d", err, len(rs), f.maxRunning)
+	}
+
+	// 忽略失败继续其余（onFailure: continue）：第 2 台失败后继续部署第 3、4 台，不回滚第 1 台
+	f = &fakeFleet{fail: map[string]bool{"b": true, "d": true}}
+	rep = &logRep{}
+	rs, err = run(f, &config.Rollout{Batch: 1, OnFailure: config.OnFailureContinue}, rep, true, "a", "b", "c", "d")
+	if err == nil || !strings.Contains(err.Error(), "b、d 失败") || results(rs) != "a=OK b=ROLLED_BACK c=OK d=ROLLED_BACK" || len(f.reverted) != 0 {
+		t.Fatalf("continue 模式异常：%v %s reverted=%v", err, results(rs), f.reverted)
+	}
+	if !strings.Contains(rep.text(), "按配置忽略失败，继续部署其余服务器") {
+		t.Errorf("应记录继续部署提示：\n%s", rep.text())
+	}
+
+	// continue 模式下用户手动选择金丝雀不继续（errCanaryStopped），仍必须停止
+	f = &fakeFleet{}
+	ar = askRep{&logRep{answer: &no}}
+	rs, err = run(f, &config.Rollout{Canary: 1, OnFailure: config.OnFailureContinue}, ar, true, "a", "b", "c")
+	if !errors.Is(err, errCanaryStopped) || len(f.switched) != 1 || len(f.reverted) != 0 {
+		t.Fatalf("continue 下用户取消金丝雀应立即停下：%v switched=%v reverted=%v", err, f.switched, f.reverted)
+	}
+}
+
+func TestUploadStreamBudget(t *testing.T) {
+	if got := uploadStreamBudget(6, 1); got != 6 {
+		t.Fatalf("单台不应限制：%d", got)
+	}
+	if got := uploadStreamBudget(1, 7); got != 1 {
+		t.Fatalf("显式 1 路应保持 1：%d", got)
+	}
+	if got := uploadStreamBudget(6, 2); got != 6 {
+		t.Fatalf("2 台各 6 路（总 12）：%d", got)
+	}
+	if got := uploadStreamBudget(6, 7); got != 2 {
+		t.Fatalf("7 台应自动降至每台 2 路（避免 42 路风暴）：%d", got)
 	}
 }
 

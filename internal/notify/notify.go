@@ -23,23 +23,38 @@ import (
 
 // Event 一次部署或回滚的结果。自定义接口收到的就是它（外加 title、markdown）。
 type Event struct {
-	Action     string    `json:"action"` // deploy | rollback | test | alert（服务器告警）| recovered（告警的问题恢复了）
-	OK         bool      `json:"ok"`
-	Project    string    `json:"project"`
-	Target     string    `json:"target"`
-	Host       string    `json:"host,omitempty"`
-	Production bool      `json:"production,omitempty"`
-	Release    string    `json:"release,omitempty"` // 部署的版本；回滚时为回到的版本（读不到时为空）
-	Commit     string    `json:"commit,omitempty"`
-	Branch     string    `json:"branch,omitempty"`
-	Dirty      bool      `json:"dirty,omitempty"` // 有没提交的修改
-	Actor      string    `json:"actor"`
-	Apps       []App     `json:"apps"`
-	Error      string    `json:"error,omitempty"`
-	ElapsedSec int       `json:"elapsedSec,omitempty"`
-	Time       time.Time `json:"time"`
+	Action     string `json:"action"` // deploy | rollback | test | alert（服务器告警）| recovered（告警的问题恢复了）
+	OK         bool   `json:"ok"`
+	Project    string `json:"project"`
+	Target     string `json:"target"`
+	Host       string `json:"host,omitempty"`
+	Production bool   `json:"production,omitempty"`
+	Release    string `json:"release,omitempty"` // 部署的版本；回滚时为回到的版本（读不到时为空）
+	Commit     string `json:"commit,omitempty"`
+	Branch     string `json:"branch,omitempty"`
+	Dirty      bool   `json:"dirty,omitempty"` // 有没提交的修改
+	Actor      string `json:"actor"`
+	Apps       []App  `json:"apps"`
+	// Targets 一次部署到多台服务器时各台的汇总明细（单台部署为空）。
+	Targets    []TargetSummary `json:"targets,omitempty"`
+	Error      string          `json:"error,omitempty"`
+	ElapsedSec int             `json:"elapsedSec,omitempty"`
+	Time       time.Time       `json:"time"`
 	// Lines 服务器告警：发现的问题（或恢复了的问题），每条一句
 	Lines []string `json:"lines,omitempty"`
+}
+
+// TargetSummary 多台服务器一次部署中单台的汇总结果。
+type TargetSummary struct {
+	Target     string `json:"target"`
+	Host       string `json:"host,omitempty"`
+	Production bool   `json:"production,omitempty"`
+	OK         bool   `json:"ok"`
+	Reverted   bool   `json:"reverted,omitempty"`
+	Skipped    bool   `json:"skipped,omitempty"`
+	Apps       []App  `json:"apps,omitempty"`
+	Error      string `json:"error,omitempty"`
+	ElapsedSec int    `json:"elapsedSec,omitempty"`
 }
 
 // App 一个应用的结果。Result：OK | ROLLED_BACK | FAILED | ROLLBACK_FAILED | SKIPPED | REVERTED
@@ -62,7 +77,7 @@ var resultText = map[string]string{
 	"REVERTED":        "部署成功后又回滚到部署前的版本（别的服务器失败了）",
 }
 
-// Title 一行标题：✅ shop 部署成功 · prod
+// Title 一行标题：✅ shop 部署成功 · prod 或 ✅ shop 部署成功 · 7 台服务器
 func (ev Event) Title() string {
 	what := map[string]string{"deploy": "部署", "rollback": "回滚", "test": "测试消息"}[ev.Action]
 	if ev.Action == "test" {
@@ -82,11 +97,86 @@ func (ev Event) Title() string {
 	if !ev.OK {
 		mark, res = "❌", "失败"
 	}
+	if len(ev.Targets) > 1 {
+		okN, failN, revN, skipN, hasProd := ev.targetStats()
+		prod := ""
+		if hasProd || ev.Production {
+			prod = "（含生产）"
+		}
+		if ev.OK {
+			return fmt.Sprintf("%s %s %s%s · %d 台服务器%s", mark, ev.Project, what, res, len(ev.Targets), prod)
+		}
+		var parts []string
+		if okN > 0 {
+			parts = append(parts, fmt.Sprintf("成功 %d", okN))
+		}
+		if failN > 0 {
+			parts = append(parts, fmt.Sprintf("失败 %d", failN))
+		}
+		if revN > 0 {
+			parts = append(parts, fmt.Sprintf("已回滚 %d", revN))
+		}
+		if skipN > 0 {
+			parts = append(parts, fmt.Sprintf("未部署 %d", skipN))
+		}
+		detail := ""
+		if len(parts) > 0 {
+			detail = "（" + strings.Join(parts, " / ") + "）"
+		}
+		return fmt.Sprintf("%s %s %s%s · %d 台服务器%s%s", mark, ev.Project, what, res, len(ev.Targets), detail, prod)
+	}
 	prod := ""
 	if ev.Production {
 		prod = "（生产）"
 	}
 	return fmt.Sprintf("%s %s %s%s · %s%s", mark, ev.Project, what, res, ev.Target, prod)
+}
+
+func (ev Event) targetStats() (okN, failN, revN, skipN int, hasProd bool) {
+	for _, t := range ev.Targets {
+		if t.Production {
+			hasProd = true
+		}
+		switch {
+		case t.Skipped:
+			skipN++
+		case t.Reverted:
+			revN++
+		case t.OK:
+			okN++
+		default:
+			failN++
+		}
+	}
+	return
+}
+
+func formatTargetList(names []string, limit int) string {
+	if len(names) <= limit || limit <= 0 {
+		return strings.Join(names, "、")
+	}
+	return strings.Join(names[:limit], "、") + fmt.Sprintf(" 等 %d 台", len(names))
+}
+
+func targetFailSummary(t TargetSummary) string {
+	var bad []string
+	for _, a := range t.Apps {
+		if a.Result == "OK" || a.Result == "SKIPPED" {
+			continue
+		}
+		s := a.Name + "：" + orRaw(resultText[a.Result], a.Result)
+		if a.Msg != "" {
+			s += "（" + cut(oneLine(a.Msg), 120) + "）"
+		}
+		bad = append(bad, s)
+	}
+	if len(bad) > 0 {
+		return strings.Join(bad, "；")
+	}
+	if t.Error != "" {
+		return cut(oneLine(t.Error), 200)
+	}
+	return "部署失败"
 }
 
 // lines 正文各行（不含标题）。
@@ -102,6 +192,80 @@ func (ev Event) lines() []string {
 		return append(out, "时间："+ev.Time.Local().Format("2006-01-02 15:04"))
 	}
 	var out []string
+	if len(ev.Targets) > 1 {
+		var appNames []string
+		seenApp := map[string]bool{}
+		for _, a := range ev.Apps {
+			if !seenApp[a.Name] {
+				seenApp[a.Name] = true
+				appNames = append(appNames, a.Name)
+			}
+		}
+		if len(appNames) > 0 {
+			out = append(out, "应用："+strings.Join(appNames, "、"))
+		}
+		var okNames, skipNames []string
+		if ev.OK {
+			for _, t := range ev.Targets {
+				okNames = append(okNames, t.Target)
+			}
+			out = append(out, fmt.Sprintf("服务器：%s（共 %d 台，全部成功）", formatTargetList(okNames, 10), len(ev.Targets)))
+		} else {
+			// 失败与回滚优先排在最前，避免字数截断（企业微信 4KB 上限）把异常原因截掉
+			for _, t := range ev.Targets {
+				if !t.OK && !t.Reverted && !t.Skipped {
+					out = append(out, fmt.Sprintf("❌ %s：%s", t.Target, targetFailSummary(t)))
+				}
+			}
+			for _, t := range ev.Targets {
+				if t.Reverted {
+					out = append(out, fmt.Sprintf("↩️ %s：已回滚到部署前的版本（受其他服务器失败影响）", t.Target))
+				}
+			}
+			for _, t := range ev.Targets {
+				if t.Skipped {
+					skipNames = append(skipNames, t.Target)
+				} else if t.OK {
+					okNames = append(okNames, t.Target)
+				}
+			}
+			if len(skipNames) > 0 {
+				out = append(out, fmt.Sprintf("⏭️ 未部署（%d 台）：%s", len(skipNames), formatTargetList(skipNames, 10)))
+			}
+			if len(okNames) > 0 {
+				out = append(out, fmt.Sprintf("✅ 成功（%d 台）：%s", len(okNames), formatTargetList(okNames, 10)))
+			}
+		}
+		if ev.Release != "" {
+			out = append(out, "版本："+ev.Release)
+		}
+		commit := func(label, c, branch string, dirty bool) string {
+			l := label + "：" + c
+			if branch != "" {
+				l += " · " + branch
+			}
+			if dirty {
+				l += "（有没提交的修改）"
+			}
+			return l
+		}
+		if ev.Commit != "" {
+			out = append(out, commit("提交", ev.Commit, ev.Branch, ev.Dirty))
+		} else {
+			for _, a := range ev.Apps {
+				if a.Commit != "" {
+					out = append(out, commit(a.Name+" 的提交", a.Commit, a.Branch, a.Dirty))
+				}
+			}
+		}
+		who := "操作人：" + ev.Actor
+		if ev.ElapsedSec > 0 {
+			who += " · 总用时 " + humanSec(ev.ElapsedSec)
+		}
+		out = append(out, who)
+		return out
+	}
+
 	var names []string
 	allOK := true
 	for _, a := range ev.Apps {
@@ -176,6 +340,32 @@ type Target struct {
 	Sign    string
 }
 
+// MatchTarget 判断渠道 ch 的范围（scope）与生产筛选（productionOnly）是否匹配指定项目/目标。
+func MatchTarget(ch settings.NotifyChannel, project, target string, production bool) bool {
+	if ch.Off {
+		return false
+	}
+	if ch.ProductionOnly && !production {
+		return false
+	}
+	if len(ch.Scope) > 0 && !slices.Contains(ch.Scope, project) && !slices.Contains(ch.Scope, project+"/"+target) {
+		return false
+	}
+	return true
+}
+
+// MatchOutcome 判断渠道 ch 的成功/失败条件（on）是否匹配 ok。
+func MatchOutcome(ch settings.NotifyChannel, ok bool) bool {
+	if ch.Off {
+		return false
+	}
+	want := "failure"
+	if ok {
+		want = "success"
+	}
+	return len(ch.On) == 0 || slices.Contains(ch.On, want)
+}
+
 // Match 这条通知要不要发给 ch。
 func Match(ch settings.NotifyChannel, ev Event) bool {
 	if ch.Off {
@@ -184,23 +374,18 @@ func Match(ch settings.NotifyChannel, ev Event) bool {
 	if ev.Action == "test" {
 		return true
 	}
-	want := "failure"
-	if ev.OK {
-		want = "success"
-	}
-	if ev.Action == "alert" || ev.Action == "recovered" {
-		want = "" // 服务器告警：开了监控、选了这个通知就发
-	}
-	if want != "" && len(ch.On) > 0 && !slices.Contains(ch.On, want) {
+	if ev.Action != "alert" && ev.Action != "recovered" && !MatchOutcome(ch, ev.OK) {
 		return false
 	}
-	if ch.ProductionOnly && !ev.Production {
+	if len(ev.Targets) > 0 {
+		for _, t := range ev.Targets {
+			if MatchTarget(ch, ev.Project, t.Target, t.Production) {
+				return true
+			}
+		}
 		return false
 	}
-	if len(ch.Scope) > 0 && !slices.Contains(ch.Scope, ev.Project) && !slices.Contains(ch.Scope, ev.Project+"/"+ev.Target) {
-		return false
-	}
-	return true
+	return MatchTarget(ch, ev.Project, ev.Target, ev.Production)
 }
 
 // EnvTargets 环境变量里的通知（CI 里用，不用设置、凭据库）：

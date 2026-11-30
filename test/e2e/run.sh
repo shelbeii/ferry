@@ -673,9 +673,42 @@ roserve() {
 out=$(roserve)
 printf '\n### 先发一台、桌面版问用户（回答不）\n%s\n' "$out" >> "$LOG"
 has "桌面版：先发的上线后问用户" '\"kind\":\"ask\"' "$out"
+has "桌面版：实时推送各服务器阶段状态" '\"kind\":\"target-state\"' "$out"
 has "回答不：其余的不部署，先发的回滚" "没有继续部署其余的" "$out"
 t "e2e-a 回滚到 v1" ok "UP v1" -- health a 18095
 t "e2e-b 没动（v1）" ok "UP v1" -- health b 18095
+# --parallel + 多台部署通知合并为每渠道 1 条汇总消息
+RONLOG=$OUT/ro-notify.log
+: > "$RONLOG"
+"$OUT/recv$(go env GOEXE)" 127.0.0.1:18797 "$RONLOG" &
+RONRECV=$!
+for i in $(seq 1 40); do curl -s -o /dev/null -X POST http://127.0.0.1:18797/ready && break; sleep 0.25; done
+: > "$RONLOG"
+rcnt() { echo "=$( (grep -c "^$1 " "$RONLOG" || true) | tr -d ' \r')="; }
+cp "$OUT/demo-v2" "$OUT/ro"
+export FERRY_NOTIFY="dingtalk:http://127.0.0.1:18797/dt webhook:http://127.0.0.1:18797/hook"
+t "--parallel：两台并行部署且每渠道合并 1 条汇总通知" ok "部署完成" -- RO deploy e2e-a,e2e-b web --skip-build --parallel
+unset FERRY_NOTIFY
+t "并行输出：全部同时切换" ok "同时切换 e2e-a、e2e-b" -- grep -A100 '### --parallel：两台并行部署且每渠道合并 1 条汇总通知' "$LOG"
+t "两台都切到 v2" ok "UP v2 UP v2" -- bothv
+t "钉钉只收到 1 条汇总消息（不是 2 条）" ok "=1=" -- rcnt /dt
+t "Webhook 只收到 1 条汇总消息" ok "=1=" -- rcnt /hook
+t "钉钉汇总写明共 2 台全部成功" ok "共 2 台，全部成功" -- grep '^/dt ' "$RONLOG"
+t "Webhook 汇总包含 targets 明细" ok '"targets":[' -- grep '^/hook ' "$RONLOG"
+# --on-failure continue：e2e-a 失败时忽略失败，继续部署 e2e-b，且钉钉合并为 1 条部分失败汇总
+: > "$RONLOG"
+cp "$OUT/demo-v1" "$OUT/ro"
+dx a 'touch /tmp/ro-fail'
+export FERRY_NOTIFY="dingtalk:http://127.0.0.1:18797/dt"
+t "--on-failure continue：e2e-a 失败但继续部署 e2e-b" fail "e2e-a" -- RO deploy e2e-a,e2e-b web --skip-build --on-failure continue
+unset FERRY_NOTIFY
+t "e2e-a 保持 v2（失败回滚）" ok "UP v2" -- health a 18095
+t "e2e-b 继续部署成功切到 v1" ok "UP v1" -- health b 18095
+t "部分失败时钉钉也只发 1 条汇总" ok "=1=" -- rcnt /dt
+t "钉钉部分失败汇总写明成功 1 / 失败 1" ok "成功 1 / 失败 1" -- grep '^/dt ' "$RONLOG"
+dx a 'rm -f /tmp/ro-fail'
+kill "$RONRECV" 2>/dev/null
+wait "$RONRECV" 2>/dev/null || true
 RO stop e2e-a web --yes >/dev/null 2>&1; RO stop e2e-b web --yes >/dev/null 2>&1
 
 step "数据备份（ferry backup）：可以打开、关闭；定时、部署前备份，恢复、下载"
