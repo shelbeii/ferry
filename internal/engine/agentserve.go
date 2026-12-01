@@ -186,6 +186,9 @@ func (a *agentServer) close() { a.pipe.Close() }
 // call 发一个请求，等它做完；onLine 收到这个请求的每一行输出（和单独运行时一样）。
 // 返回 errServeDown 时请求可能没做、也可能做了一半，调用方改为单独运行（只读的查看，重做没有影响）。
 func (a *agentServer) call(ctx context.Context, cmd string, req *proto.Request, onLine func(string)) (int, error) {
+	if ctx.Err() != nil {
+		return 0, remote.ErrCanceled
+	}
 	id := strconv.FormatInt(a.seq.Add(1), 10)
 	c := &serveCall{onLine: onLine, end: make(chan int, 1)}
 	b, err := json.Marshal(proto.ServeRequest{ID: id, Cmd: cmd, Req: req})
