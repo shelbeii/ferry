@@ -6,6 +6,7 @@ describe('文件权限的中文说明', () => {
     const p = filePermissions({ mode: '-rw-r--r--', dir: false })
     expect(p.octal).toBe('644')
     expect(p.summary).toEqual([{ role: '所有者', text: '读写' }, { role: '同组及其他人', text: '只读' }])
+    expect(p.compact).toBe('读写 / 只读')
   })
   it('文件夹的 x 表示进入，文件的 x 表示执行', () => {
     expect(filePermissions({ mode: 'drwxr-xr-x', dir: true }).roles[1].text).toBe('读取、进入')

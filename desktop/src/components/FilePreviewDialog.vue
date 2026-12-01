@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { CopyDocument, Download, EditPen, Finished, Refresh, Search } from '@element-plus/icons-vue'
 import { Compartment, EditorState } from '@codemirror/state'
@@ -7,12 +7,27 @@ import { EditorView, drawSelection, highlightSpecialChars, keymap, lineNumbers }
 import { defaultKeymap, history, historyKeymap } from '@codemirror/commands'
 import { highlightSelectionMatches, openSearchPanel, search, searchKeymap } from '@codemirror/search'
 import { bytes, ferry, FerryError, isSecretKind, type FilePreview, type Running } from '../ferry'
+import { fileHighlightExtensions } from '../fileHighlight'
 import { secretRequest, trustRequest, trustedTick } from '../state'
 import { readCall, ReadCanceled, useReadRequests } from '../readRequests'
 
-const props = defineProps<{ config: string; target: string; path: string; readArgs?: string[]; saveArgs?: string[]; downloadable?: boolean; asSudo?: boolean }>()
+export interface PreviewTransfer {
+  what: string
+  file: string
+  done: number
+  total: number
+  kill: () => Promise<void>
+}
+
+const props = withDefaults(
+  defineProps<{ config: string; target: string; path: string; readArgs?: string[]; saveArgs?: string[]; downloadable?: boolean; asSudo?: boolean; transfer?: PreviewTransfer }>(),
+  { downloadable: true },
+)
 const readAsSudo = ref(false)
 const elevated = computed(() => props.asSudo || readAsSudo.value)
+const tailMode = ref(false)
+const canTail = computed(() => !props.readArgs)
+const transferPercent = computed(() => (props.transfer && props.transfer.total > 0 ? Math.min(100, Math.round((props.transfer.done / props.transfer.total) * 100)) : 0))
 const fileArgs = (args: string[]) => [...args, '-c', props.config, ...(elevated.value ? ['--as-sudo'] : [])]
 const emit = defineEmits<{ close: []; download: [asSudo: boolean]; saved: [] }>()
 const visible = ref(true)
@@ -36,6 +51,9 @@ const normalize = (text: string) => text.replace(/\r\n?/g, '\n')
 const dirty = computed(() => editing.value && draft.value !== normalize(data.value?.content ?? ''))
 const wrapping = new Compartment()
 const editMode = new Compartment()
+const highlightMode = new Compartment()
+const isDark = () => typeof document !== 'undefined' && document.documentElement.classList.contains('dark')
+let themeObserver: MutationObserver | undefined
 let editor: EditorView | undefined
 const reads = useReadRequests()
 let writing: Running<FilePreview> | undefined
@@ -69,7 +87,8 @@ async function load() {
   error.value = ''
   canReadAsSudo.value = false
   try {
-    const result = await reads.run('preview', (s) => readCall<FilePreview>(fileArgs(props.readArgs ?? ['files', 'preview', props.target, props.path]), s))
+    const baseArgs = props.readArgs ?? ['files', 'preview', props.target, props.path, ...(tailMode.value ? ['--tail'] : [])]
+    const result = await reads.run('preview', (s) => readCall<FilePreview>(fileArgs(baseArgs), s))
     if (at !== seq) return
     if (!result) throw new Error('文件读取失败')
     data.value = result
@@ -108,10 +127,11 @@ async function load() {
         search({ top: true }),
         EditorState.phrases.of({ Find: '查找', Replace: '替换为', replace: '替换', 'replace all': '全部替换', next: '下一个', previous: '上一个', all: '全选匹配', 'match case': '区分大小写', regexp: '正则', 'by word': '全词', close: '关闭查找', 'current match': '当前匹配', 'on line': '所在行' }),
         wrapping.of(wrap.value ? EditorView.lineWrapping : []),
+        highlightMode.of(fileHighlightExtensions(props.path, isDark())),
         EditorView.theme({
           '&': { height: '100%', color: 'var(--el-text-color-primary)', backgroundColor: 'var(--el-bg-color)' },
           '&.cm-focused': { outline: 'none' },
-          '.cm-scroller': { overflow: 'auto', fontFamily: "'Cascadia Mono', Consolas, monospace", fontSize: '13px', lineHeight: '1.65' },
+          '.cm-scroller': { overflow: 'auto', fontFamily: "'SF Mono', Menlo, Monaco, 'Cascadia Mono', Consolas, monospace", fontSize: '13px', lineHeight: '1.65' },
           '.cm-content': { padding: '10px 0' },
           '.cm-gutters': { backgroundColor: 'var(--el-fill-color-light)', color: 'var(--el-text-color-secondary)', borderRight: '1px solid var(--el-border-color-lighter)' },
           '.cm-panels': { backgroundColor: 'var(--el-fill-color-light)', color: 'var(--el-text-color-primary)' },
@@ -125,6 +145,15 @@ async function load() {
       ],
     }),
   })
+  if (data.value?.tail && editor.state.doc.length > 0) {
+    editor.dispatch({ effects: EditorView.scrollIntoView(editor.state.doc.length) })
+  }
+}
+
+function toggleTail() {
+  if (!canTail.value || loading.value || saving.value) return
+  tailMode.value = !tailMode.value
+  void load()
 }
 
 function retryWithSudo() {
@@ -235,19 +264,43 @@ async function copy() {
   }
 }
 
+async function copyPath() {
+  try {
+    await navigator.clipboard.writeText(props.path)
+    ElMessage.success('已复制完整路径')
+  } catch {
+    ElMessage.error('复制失败，请手动选择路径复制')
+  }
+}
+
 watch(wrap, (value) => editor?.dispatch({ effects: wrapping.reconfigure(value ? EditorView.lineWrapping : []) }))
 watch([editing, saving], () => editor?.dispatch({ effects: editMode.reconfigure(editExtensions()) }), { flush: 'sync' })
 watch(() => [props.config, props.target, props.path, props.asSudo], () => {
   readAsSudo.value = false
+  tailMode.value = false
   void load()
 }, { immediate: true })
 watch(trustedTick, () => { if (waitTrust) load() })
-onBeforeUnmount(() => { disposed = true; cancel() })
+onMounted(() => {
+  if (typeof MutationObserver === 'undefined') return
+  themeObserver = new MutationObserver(() => {
+    editor?.dispatch({ effects: highlightMode.reconfigure(fileHighlightExtensions(props.path, isDark())) })
+  })
+  themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] })
+})
+onBeforeUnmount(() => {
+  disposed = true
+  themeObserver?.disconnect()
+  cancel()
+})
 </script>
 
 <template>
   <el-dialog v-model="visible" :title="`${editing ? '编辑内容' : '查看内容'} · ${name}${dirty ? ' *' : ''}`" width="min(1040px, 94vw)" top="5vh" append-to-body class="file-preview-dialog" :before-close="beforeClose" :close-on-click-modal="false" :close-on-press-escape="false" @opened="editor?.requestMeasure()" @close="cancel" @closed="emit('close')">
-    <div class="preview-path mono" :title="path">{{ path }}</div>
+    <div class="preview-path-row">
+      <div class="preview-path mono" :title="path">{{ path }}</div>
+      <el-button size="small" text :icon="CopyDocument" title="复制完整路径" @click="copyPath">复制路径</el-button>
+    </div>
     <el-tag v-if="elevated" type="warning" size="small">此文件以 sudo 操作</el-tag>
     <div class="preview-toolbar">
       <el-button size="small" :icon="EditPen" :disabled="!canEdit || saving" @click="toggleEdit">{{ editing ? '取消编辑' : '编辑' }}</el-button>
@@ -257,28 +310,40 @@ onBeforeUnmount(() => { disposed = true; cancel() })
       <el-button size="small" :icon="CopyDocument" :disabled="!canRead" @click="copy">复制内容</el-button>
       <el-checkbox v-model="wrap" :disabled="!canRead">自动换行</el-checkbox>
       <span class="preview-spacer" />
+      <el-button v-if="canTail && data?.truncated && !data.unsupported" size="small" :disabled="loading || saving" @click="toggleTail">{{ data.tail ? '查看开头' : '查看末尾' }}</el-button>
       <el-button size="small" :icon="Refresh" :loading="loading" :disabled="saving" @click="refresh">刷新</el-button>
-      <el-button v-if="downloadable !== false" size="small" :icon="Download" :disabled="saving" title="下载服务器上已保存的文件" @click="emit('download', !!elevated)">下载</el-button>
+      <el-button v-if="downloadable" size="small" :icon="Download" :disabled="saving || !!transfer" title="下载服务器上已保存的文件" @click="emit('download', !!elevated)">下载</el-button>
     </div>
-    <el-alert v-if="data?.truncated && !data.unsupported" type="warning" :closable="false" show-icon :title="`文件较大，仅预览前 ${bytes(data.limit)}，无法在此编辑；请下载后编辑并上传。`" class="preview-notice" />
+    <el-alert v-if="data?.truncated && !data.unsupported" type="warning" :closable="false" show-icon :title="data.tail ? `文件较大，当前预览末尾 ${bytes(data.limit)}，无法在此编辑；请下载后编辑并上传。` : `文件较大，当前预览前 ${bytes(data.limit)}，无法在此编辑；请下载后编辑并上传。`" class="preview-notice">
+      <el-button v-if="canTail" link type="primary" :disabled="loading || saving" @click="toggleTail">{{ data.tail ? '切换到开头' : '切换到末尾' }}</el-button>
+    </el-alert>
     <el-alert v-if="saveError" type="error" :closable="false" show-icon :title="saveError" class="preview-notice">
       <el-button link type="primary" :disabled="saving" @click="refresh">重新读取</el-button>
     </el-alert>
     <el-alert v-if="data?.readOnly" :title="data.readOnly" type="info" :closable="false" class="preview-notice" />
     <div v-loading="loading" class="preview-body" element-loading-text="正在读取文件…">
       <div v-if="error" class="preview-message" role="alert"><el-alert :title="error" type="error" :closable="false" show-icon /><el-button v-if="canReadAsSudo" type="primary" @click="retryWithSudo">以 sudo 查看</el-button><el-button v-else @click="load">重试</el-button></div>
-      <div v-else-if="data?.unsupported" class="preview-message"><el-empty description="暂不支持预览此文件"><p class="muted">{{ data.unsupported }}</p><el-button v-if="downloadable !== false" :icon="Download" @click="emit('download', !!elevated)">下载文件</el-button></el-empty></div>
+      <div v-else-if="data?.unsupported" class="preview-message"><el-empty description="暂不支持预览此文件"><p class="muted">{{ data.unsupported }}</p><el-button v-if="downloadable" :icon="Download" :disabled="!!transfer" @click="emit('download', !!elevated)">下载文件</el-button></el-empty></div>
       <div v-else-if="canRead" ref="host" class="preview-editor" />
     </div>
+    <div v-if="transfer" class="preview-xfer">
+      <div class="preview-xfer-head">
+        <span>{{ transfer.what }}</span>
+        <el-button link size="small" @click="transfer.kill()">取消下载</el-button>
+      </div>
+      <el-progress :percentage="transferPercent" :stroke-width="6" />
+      <div class="muted small mono">{{ transfer.file }} {{ transfer.total ? `${bytes(transfer.done)} / ${bytes(transfer.total)}` : '' }}</div>
+    </div>
     <template #footer>
-      <div class="preview-footer"><span class="muted"><span :class="{ 'preview-dirty': dirty && !auditing }">{{ saving ? (auditing ? '文件已写入，正在记录审计…' : '正在保存…') : dirty ? '未保存' : saved ? '已保存' : editing ? '编辑中' : '只读' }}</span><span v-if="data"> · {{ bytes(data.size) }}<span v-if="data.encoding"> · {{ data.encoding }}</span><span v-if="saved && data.identity"> · {{ data.identity }}</span><span v-if="canRead && !draft"> · 空文件</span></span></span><el-button :disabled="saving" @click="close">关闭</el-button></div>
+      <div class="preview-footer"><span class="muted"><span :class="{ 'preview-dirty': dirty && !auditing }">{{ saving ? (auditing ? '文件已写入，正在记录审计…' : '正在保存…') : dirty ? '未保存' : saved ? '已保存' : editing ? '编辑中' : '只读' }}</span><span v-if="data"> · {{ bytes(data.size) }}<span v-if="data.encoding"> · {{ data.encoding }}</span><span v-if="data.truncated"> · {{ data.tail ? '末尾预览' : '开头预览' }}</span><span v-if="saved && data.identity"> · {{ data.identity }}</span><span v-if="canRead && !draft"> · 空文件</span></span></span><el-button :disabled="saving" @click="close">关闭</el-button></div>
     </template>
   </el-dialog>
   <el-dialog v-model="comparing" title="对比改动" width="min(1180px, 94vw)" append-to-body top="5vh"><div class="compare"><section><strong>服务器原内容</strong><pre>{{ normalize(data?.content ?? '') }}</pre></section><section><strong>当前编辑内容</strong><pre>{{ draft }}</pre></section></div></el-dialog>
 </template>
 
 <style scoped>
-.preview-path { overflow-wrap: anywhere; max-height: 56px; overflow-y: auto; color: var(--el-text-color-secondary); }
+.preview-path-row { display: flex; align-items: flex-start; gap: 8px; }
+.preview-path { flex: 1; min-width: 0; overflow-wrap: anywhere; max-height: 56px; overflow-y: auto; color: var(--el-text-color-secondary); }
 .preview-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
 .preview-toolbar .el-button + .el-button { margin-left: 0; }
 .preview-toolbar .el-checkbox { height: 24px; margin: 0 8px; }
@@ -289,6 +354,8 @@ onBeforeUnmount(() => { disposed = true; cancel() })
 .preview-message { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; box-sizing: border-box; padding: 24px; overflow-y: auto; }
 .preview-message p { max-width: 540px; line-height: 1.7; }
 .preview-message :deep(.el-alert__title) { overflow-wrap: anywhere; }
+.preview-xfer { margin-top: 10px; padding: 8px 10px; border: 1px solid var(--el-border-color-lighter); border-radius: 6px; background: var(--el-fill-color-lighter); }
+.preview-xfer-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13px; margin-bottom: 4px; }
 .preview-footer { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 12px; font-size: 12px; }
 .preview-footer > span { flex-basis: 100%; text-align: center; }
 .preview-dirty { color: var(--el-color-warning); }

@@ -2,15 +2,17 @@
 // 权限详情：文件列表里鼠标停在「权限」格上时，在列表共用的悬停提示里显示（列表行里只显示 filePermissions 的 summary）。
 import type { FilePermissionInfo } from '../filePermissions'
 
-defineProps<{ permissions: FilePermissionInfo; mode: string; dir: boolean; uid?: number; gid?: number }>()
+defineProps<{ permissions: FilePermissionInfo; mode: string; dir: boolean; uid?: number; gid?: number; owner?: string; group?: string; linkTarget?: string; brokenLink?: boolean }>()
 </script>
 
 <template>
   <div class="permission-details">
     <div class="permission-heading"><strong>权限详情</strong><span v-if="permissions.octal" class="mono">{{ permissions.octal }}</span></div>
     <div v-for="item in permissions.roles" :key="item.role" class="permission-detail-row"><span>{{ item.role }}</span><strong>{{ item.text }}</strong></div>
-    <div v-if="uid !== undefined" class="permission-detail-row"><span>属主（UID）</span><strong>{{ uid === 0 ? 'root (0)' : uid }}</strong></div>
-    <div v-if="gid !== undefined" class="permission-detail-row"><span>属组（GID）</span><strong>{{ gid }}</strong></div>
+    <div v-if="uid !== undefined" class="permission-detail-row"><span>属主（UID）</span><strong>{{ owner ? `${owner} (${uid})` : uid === 0 ? 'root (0)' : uid }}</strong></div>
+    <div v-if="gid !== undefined" class="permission-detail-row"><span>属组（GID）</span><strong>{{ group ? `${group} (${gid})` : gid === 0 ? 'root (0)' : gid }}</strong></div>
+    <div v-if="linkTarget" class="permission-detail-row"><span>链接目标</span><strong class="mono">{{ linkTarget }}</strong></div>
+    <p v-if="brokenLink" class="permission-note">此符号链接指向的目标不存在（断链）。</p>
     <p v-if="dir && permissions.roles.length" class="permission-note">读取：列出名称；写入：创建、删除或改名（还需有“进入”权限）；进入：访问文件夹内的条目。</p>
     <p v-if="permissions.note" class="permission-note">{{ permissions.note }}</p>
     <p v-for="text in permissions.special" :key="text" class="permission-note">{{ text }}</p>

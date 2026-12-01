@@ -267,9 +267,13 @@ export interface FileEntry {
   mode: string
   dir: boolean
   link?: boolean
+  linkTarget?: string
+  brokenLink?: boolean
   mtime: string
   uid?: number
   gid?: number
+  owner?: string
+  group?: string
 }
 
 export interface DirListing {
@@ -297,6 +301,7 @@ export interface FilePreview {
   content: string
   encoding: string
   truncated: boolean
+  tail?: boolean
   limit: number
   unsupported?: string
   revision?: string

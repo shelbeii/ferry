@@ -325,9 +325,9 @@ export async function pickSaveFile(title: string, defaultName: string, name: str
   return picked ? String(picked) : null
 }
 
-export async function pickDir(title: string): Promise<string | null> {
-  if (!isTauri) return promptPath(title)
-  const picked = await open({ title, directory: true, multiple: false })
+export async function pickDir(title: string, defaultPath?: string): Promise<string | null> {
+  if (!isTauri) return promptPath(title, defaultPath || '')
+  const picked = await open({ title, directory: true, multiple: false, defaultPath: defaultPath || undefined })
   return picked ? String(picked) : null
 }
 
@@ -368,7 +368,7 @@ export async function appInfo(): Promise<{ name: string; version: string; tauri:
   return { name: await app.getName(), version: await app.getVersion(), tauri: await app.getTauriVersion() }
 }
 
-/** 复制密码：Windows 上不进剪贴板历史（Win+V）、不同步到云剪贴板，30 秒后还在剪贴板里就清掉；其他系统普通复制。
+/** 复制密码：Windows 与 macOS 上均标记不进剪贴板历史、不同步到云/通用剪贴板，30 秒后还在剪贴板里就清掉；其他系统普通复制。
  *  返回 true = 用了不进历史、会自动清的复制 */
 export async function copySecret(text: string): Promise<boolean> {
   if (isTauri) {

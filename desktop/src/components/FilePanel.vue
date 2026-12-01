@@ -1,15 +1,17 @@
 <script setup lang="ts">
 // 文件管理先用登录用户列目录，权限不足时可用目标配置的 sudo 重试。
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, useId, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, useId, watch } from 'vue'
 import { ElMessage, ElMessageBox, ElNotification, type DropdownInstance } from 'element-plus'
-import { ArrowRight, Back, Box, Delete, Document, Download, EditPen, Folder, FolderAdd, HomeFilled, Link, Refresh, Upload, View } from '@element-plus/icons-vue'
+import { ArrowLeft, ArrowRight, Box, CopyDocument, Delete, Document, DocumentAdd, Download, EditPen, Folder, FolderAdd, Hide, HomeFilled, Link, Lock, Refresh, Right, Top, Upload, View } from '@element-plus/icons-vue'
 import { bytes, call, ferry, FerryError, isSecretKind, type DirListing, type ErrorDetail, type FileAccess, type FileEntry } from '../ferry'
 import { readCall, ReadCanceled, useReadRequests } from '../readRequests'
 import { validRemoteName } from '../fileNames'
 import { filePermissions, type FilePermissionInfo } from '../filePermissions'
+import { formatFileOwner, sortFileEntries, type FileSortDir, type FileSortKey } from '../fileSort'
 import { useFileSizes } from '../fileSizes'
 import { useHoverTip } from '../hoverTip'
 import { useVirtualRows } from '../virtualRows'
+import FileChmodDialog from './FileChmodDialog.vue'
 import FilePermissionDetails from './FilePermissionDetails.vue'
 import FilePreviewDialog from './FilePreviewDialog.vue'
 import FileSizeCell from './FileSizeCell.vue'
@@ -17,11 +19,10 @@ import { onFileDrop, pickDir, pickMany, reveal } from '../platform'
 import { secretRequest, trustRequest, trustedTick } from '../state'
 import { glass } from '../glass/runtime'
 
+const RemoteDirectoryPicker = defineAsyncComponent(() => import('./RemoteDirectoryPicker.vue'))
+
 const props = withDefaults(defineProps<{ config: string; target: string; initialPath?: string; initialFocus?: string; directoryOnly?: boolean; active?: boolean }>(), { active: true })
 const emit = defineEmits<{ directoryChange: [path: string] }>()
-
-// 名称排序：每次比较都 localeCompare(…, 'zh-CN') 要现建排序规则，上千个文件要几十毫秒；共用一个
-const nameOrder = new Intl.Collator('zh-CN', { numeric: true })
 
 const path = ref('')
 const home = ref('')
@@ -46,10 +47,30 @@ let selectAnchor: string | undefined
 const focusedName = ref<string>()
 const preview = ref<{ entry: FileEntry; dir: string }>()
 const query = ref('')
-const directoryEntries = computed(() => entries.value.filter((e) => !props.directoryOnly || e.dir))
+const showHidden = ref(true)
+const navHistory = ref<string[]>([])
+const navIndex = ref(-1)
+const canGoBack = computed(() => navIndex.value > 0)
+const canGoForward = computed(() => navIndex.value >= 0 && navIndex.value < navHistory.value.length - 1)
+const moveState = ref<{ rows: FileEntry[]; fromDir: string }>()
+const chmodState = ref<{ paths: string[]; mode?: string; dir: boolean }>()
+const sortKey = ref<FileSortKey>('name')
+const sortDir = ref<FileSortDir>('asc')
+function toggleSort(key: FileSortKey) {
+  if (sortKey.value === key) {
+    sortDir.value = sortDir.value === 'asc' ? 'desc' : 'asc'
+  } else {
+    sortKey.value = key
+    sortDir.value = key === 'name' ? 'asc' : 'desc'
+  }
+}
+const allDirectoryEntries = computed(() => entries.value.filter((e) => !props.directoryOnly || e.dir))
+const hiddenCount = computed(() => allDirectoryEntries.value.reduce((n, e) => n + (e.name.startsWith('.') ? 1 : 0), 0))
+const directoryEntries = computed(() => (showHidden.value ? allDirectoryEntries.value : allDirectoryEntries.value.filter((e) => !e.name.startsWith('.'))))
 const shownEntries = computed(() => {
   const q = query.value.trim().toLowerCase()
-  return (q ? directoryEntries.value.filter((e) => e.name.toLowerCase().includes(q)) : directoryEntries.value.slice()).sort((a, b) => Number(b.dir) - Number(a.dir) || nameOrder.compare(a.name, b.name))
+  const list = q ? directoryEntries.value.filter((e) => e.name.toLowerCase().includes(q)) : directoryEntries.value
+  return sortFileEntries(list, sortKey.value, sortDir.value, (entry) => sizes.get(join(path.value, entry.name), entry)?.result?.bytes)
 })
 const selected = computed(() => shownEntries.value.filter((row) => selectedNames.value.has(row.name)))
 const working = ref('')
@@ -103,6 +124,10 @@ watch(() => [props.config, props.target, props.initialPath, props.initialFocus, 
   working.value = ''
   deleting.value = new Set()
   preview.value = undefined
+  moveState.value = undefined
+  chmodState.value = undefined
+  navHistory.value = []
+  navIndex.value = -1
   elevated.value = false
   canSudo.value = false
   identity.value = ''
@@ -137,15 +162,10 @@ watch(trustedTick, () => {
 })
 
 // ---- 文件列表：只画看得见的行（目录里几千个文件时，全画出来打开、勾选、删除都要卡好几秒，整个 Ferry 跟着不动）
-// 行高由权限摘要的行数决定（CSS 里 .file-row 的高度直接用这里的值）
-const ROW_PAD = 13 // 上下留白 12 + 底边线 1
-const PERM_LINE = 22
-const PERM_SPECIAL = 16
-function rowHeight(p: FilePermissionInfo): number {
-  return ROW_PAD + Math.max(24, p.summary.length * PERM_LINE + (p.special.length ? PERM_SPECIAL : 0))
-}
+// 单行紧凑布局（权限与属主浓缩为单行，悬停看完整中文详情），一屏可展示近两倍条目
+const ROW_HEIGHT = 42
 const rowPermissions = computed(() => shownEntries.value.map((e) => filePermissions(e)))
-const rowHeights = computed(() => rowPermissions.value.map(rowHeight))
+const rowHeights = computed(() => shownEntries.value.map(() => ROW_HEIGHT))
 const scroller = ref<HTMLDivElement>()
 const head = ref<HTMLDivElement>()
 const virtual = useVirtualRows(scroller, head, rowHeights)
@@ -255,7 +275,7 @@ function switchIdentity(useSudo: boolean, reload = true) {
  * 列出目录。soft：改名、删除、上传等操作后刷新同一个目录——留着勾选、焦点和已经统计的大小（条目变了的大小自动作废）；
  * 否则（换目录、点刷新）全部重来。
  */
-async function load(dir: string, initialFocus?: string, soft = false, asSudo = elevated.value) {
+async function load(dir: string, initialFocus?: string, soft = false, asSudo = elevated.value, fromHistory = false) {
   if (props.active === false) {
     reopenPath = dir
     requestedFocus = initialFocus
@@ -291,6 +311,10 @@ async function load(dir: string, initialFocus?: string, soft = false, asSudo = e
     path.value = r.path
     pathInput.value = r.path
     editingPath.value = false
+    if (!fromHistory && r.path && navHistory.value[navIndex.value] !== r.path) {
+      navHistory.value = [...navHistory.value.slice(0, navIndex.value + 1), r.path].slice(-50)
+      navIndex.value = navHistory.value.length - 1
+    }
     home.value = r.home
     identity.value = r.identity || ''
     canSudo.value = !!r.canSudo
@@ -444,6 +468,18 @@ function openDirectoryMenu(event: MouseEvent) {
   openFileMenu(rect.left, rect.bottom)
 }
 
+function goBack() {
+  if (!canGoBack.value || loading.value) return
+  navIndex.value--
+  void load(navHistory.value[navIndex.value], undefined, false, elevated.value, true)
+}
+
+function goForward() {
+  if (!canGoForward.value || loading.value) return
+  navIndex.value++
+  void load(navHistory.value[navIndex.value], undefined, false, elevated.value, true)
+}
+
 function fileMenuCommand(action: string) {
   if (busy.value) return
   focusList()
@@ -452,12 +488,16 @@ function fileMenuCommand(action: string) {
   switch (action) {
     case 'open': if (row) openEntry(row); break
     case 'download': download(rows); break
+    case 'move': openMove(rows); break
+    case 'copy-path': copyPaths(rows); break
     case 'compress': archive('compress', rows); break
     case 'extract': if (canExtract.value && row) archive('extract', [row]); break
     case 'rename': if (row) rename(row); break
+    case 'chmod': openChmod(rows); break
     case 'remove': remove(rows); break
     case 'upload-files': pickUpload(false); break
     case 'upload-directory': pickUpload(true); break
+    case 'mkfile': mkfile(); break
     case 'mkdir': mkdir(); break
     case 'mkdir-login': mkdir('login'); break
     case 'mkdir-run-as': mkdir('run-as'); break
@@ -501,21 +541,39 @@ function listKeydown(event: KeyboardEvent) {
   if (target instanceof Element && target.closest('input, textarea, button, a, [contenteditable="true"]')) return
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a') {
     event.preventDefault()
+    if (!props.directoryOnly && !busy.value) toggleAll()
     return
   }
   if (busy.value) return
   const focusedRow = shownEntries.value.find((row) => row.name === focusedName.value)
   if (event.key === 'Enter' && focusedRow) {
     event.preventDefault(); openEntry(focusedRow)
-  } else if (!props.directoryOnly && event.key === 'F2' && selected.value.length === 1) {
-    event.preventDefault(); rename()
-  } else if (!props.directoryOnly && event.key === 'Delete' && selected.value.length) {
-    event.preventDefault(); remove()
+  } else if (!props.directoryOnly && event.key === ' ' && focusedRow && canSelect(focusedRow)) {
+    event.preventDefault()
+    const next = new Set(selectedNames.value)
+    if (next.has(focusedRow.name)) next.delete(focusedRow.name)
+    else next.add(focusedRow.name)
+    selectedNames.value = next
+    selectAnchor = focusedRow.name
+  } else if (!props.directoryOnly && event.key === 'F2') {
+    const renameTarget = selected.value.length === 1 ? selected.value[0] : focusedRow
+    if (renameTarget) {
+      event.preventDefault(); rename(renameTarget)
+    }
+  } else if (!props.directoryOnly && (event.key === 'Delete' || (event.metaKey && event.key === 'Backspace'))) {
+    const removeTargets = selected.value.length ? selected.value : focusedRow ? [focusedRow] : []
+    if (removeTargets.length) {
+      event.preventDefault(); remove(removeTargets)
+    }
   } else if (event.key === 'Escape') {
     event.preventDefault(); clearSelection()
-  } else if ((event.altKey && event.key === 'ArrowUp') || event.key === 'Backspace') {
+  } else if (event.altKey && event.key === 'ArrowLeft') {
+    event.preventDefault(); goBack()
+  } else if (event.altKey && event.key === 'ArrowRight') {
+    event.preventDefault(); goForward()
+  } else if (((event.altKey || event.metaKey) && event.key === 'ArrowUp') || (!event.metaKey && !event.ctrlKey && !event.altKey && event.key === 'Backspace')) {
     event.preventDefault(); if (parent.value) load(parent.value)
-  } else if (event.key === 'F5') {
+  } else if (event.key === 'F5' || (event.metaKey && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'r')) {
     event.preventDefault(); load(path.value)
   } else if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
     event.preventDefault()
@@ -565,6 +623,99 @@ async function mkdir(owner?: 'login' | 'run-as') {
   }
   if (at !== context || dir !== path.value) return
   run(['files', 'mkdir', props.target, join(dir, name.trim()), ...(owner ? ['--owner', owner] : [])], '文件夹已创建')
+}
+
+async function mkfile() {
+  if (busy.value || !path.value) return
+  const at = context
+  const dir = path.value
+  let name: string
+  try {
+    ;({ value: name } = await ElMessageBox.prompt('文件名', '新建文件', {
+      inputValidator: (v) => {
+        if (!validRemoteName(v)) return '请输入有效的文件名，不能用 .、.. 或 /'
+        if (entries.value.some((e) => e.name === v.trim())) return '同名文件或文件夹已存在'
+        return true
+      },
+    }))
+  } catch {
+    return
+  }
+  if (at !== context || dir !== path.value) return
+  const clean = name.trim()
+  if (busy.value) return
+  working.value = '正在创建文件…'
+  try {
+    await call(fileArgs(['files', 'mkfile', props.target, join(dir, clean), '-c', props.config]))
+    if (at !== context) return
+    ElMessage.success('文件已创建')
+  } catch (e) {
+    if (at !== context) return
+    ElMessage.error({ message: handle(e, () => { if (at === context) void mkfile() }), duration: 6000 })
+    return
+  } finally {
+    if (at === context) working.value = ''
+  }
+  if (path.value === dir) void load(dir, clean, true)
+}
+
+async function copyPaths(rows: FileEntry[]) {
+  if (!path.value) return
+  const text = rows.length ? rows.map((r) => join(path.value, r.name)).join('\n') : path.value
+  try {
+    await navigator.clipboard.writeText(text)
+    ElMessage.success(rows.length > 1 ? `已复制 ${rows.length} 条路径` : '已复制完整路径')
+  } catch {
+    ElMessage.error('复制失败，请手动复制路径')
+  }
+}
+
+function openMove(rows: FileEntry[]) {
+  if (busy.value || !rows.length || !path.value) return
+  moveState.value = { rows: rows.slice(), fromDir: path.value }
+}
+
+function validateMoveTarget(dst: string): string {
+  const state = moveState.value
+  if (!state) return ''
+  const cleanDst = dst.replace(/\/+$/, '') || '/'
+  const cleanFrom = state.fromDir.replace(/\/+$/, '') || '/'
+  if (cleanDst === cleanFrom) return '目标目录与当前目录相同，请选择其他目录'
+  for (const r of state.rows) {
+    if (!r.dir) continue
+    const src = join(cleanFrom, r.name)
+    if (cleanDst === src || cleanDst.startsWith(src + '/')) {
+      return `不能把 ${r.name} 移动到它自身或子目录中`
+    }
+  }
+  return ''
+}
+
+async function confirmMove(dstDir: string) {
+  const state = moveState.value
+  moveState.value = undefined
+  if (!state || busy.value) return
+  const sources = state.rows.map((r) => join(state.fromDir, r.name))
+  clearSelection()
+  await run(['files', 'mv', props.target, '--to', dstDir, ...sources], `已移动到 ${dstDir}`)
+}
+
+function openChmod(rows: FileEntry[]) {
+  if (busy.value || !rows.length || !path.value) return
+  const paths = rows.map((r) => join(path.value, r.name))
+  const single = rows.length === 1 ? rows[0] : undefined
+  chmodState.value = {
+    paths,
+    mode: single?.mode,
+    dir: single ? single.dir : rows.every((r) => r.dir),
+  }
+}
+
+async function confirmChmod(octal: string) {
+  const state = chmodState.value
+  if (!state || busy.value) return
+  chmodState.value = undefined
+  await run(['files', 'chmod', props.target, '--mode', octal, ...state.paths], `权限已改为 ${octal}`)
 }
 
 async function checkAccess(p: string) {
@@ -656,14 +807,18 @@ async function archive(operation: 'compress' | 'extract', rows: FileEntry[]) {
   }
   let name: string
   try {
-    ;({ value: name } = await ElMessageBox.prompt(compress ? '压缩包名称' : '新文件夹名称', title, {
-      inputValue: compress ? base + '.zip' : base,
-      inputValidator: (value) => {
-        if (!validRemoteName(value)) return '请输入有效的名称，不能用 .、.. 或 /'
-        if (entries.value.some((entry) => entry.name === outputName(value))) return '这个名称已存在，请换一个'
-        return true
+    ;({ value: name } = await ElMessageBox.prompt(
+      compress ? '压缩包名称' : '新文件夹名称（解压后的文件默认采用仅所有者可读写的严格权限，如需共享可右键「修改权限」）',
+      title,
+      {
+        inputValue: compress ? base + '.zip' : base,
+        inputValidator: (value) => {
+          if (!validRemoteName(value)) return '请输入有效的名称，不能用 .、.. 或 /'
+          if (entries.value.some((entry) => entry.name === outputName(value))) return '这个名称已存在，请换一个'
+          return true
+        },
       },
-    }))
+    ))
   } catch {
     return
   }
@@ -704,7 +859,13 @@ async function download(rows: FileEntry[], remoteDir = path.value, asSudo = fals
     return
   }
   const at = context
-  const dir = await pickDir('下载到哪个文件夹')
+  let lastDir = ''
+  try {
+    lastDir = localStorage.getItem(downloadDirKey) || ''
+  } catch {
+    // 忽略存储读取失败
+  }
+  const dir = await pickDir('下载到哪个文件夹', lastDir || undefined)
   if (!dir || at !== context || busy.value) return
   try {
     localStorage.setItem(downloadDirKey, dir)
@@ -775,8 +936,14 @@ function time(t: string): string {
       </el-button>
     </div>
     <div class="bar">
-      <el-tooltip :show-after="HOVER_DELAY" content="上一级" placement="bottom">
-        <el-button size="small" :icon="Back" aria-label="上一级目录" :disabled="!parent" @click="load(parent)" />
+      <el-tooltip :show-after="HOVER_DELAY" content="后退（Alt+←）" placement="bottom">
+        <el-button size="small" :icon="ArrowLeft" aria-label="后退" :disabled="!canGoBack || loading" @click="goBack" />
+      </el-tooltip>
+      <el-tooltip :show-after="HOVER_DELAY" content="前进（Alt+→）" placement="bottom">
+        <el-button size="small" :icon="ArrowRight" aria-label="前进" :disabled="!canGoForward || loading" @click="goForward" />
+      </el-tooltip>
+      <el-tooltip :show-after="HOVER_DELAY" content="上一级（Alt+↑）" placement="bottom">
+        <el-button size="small" :icon="Top" aria-label="上一级目录" :disabled="!parent" @click="load(parent)" />
       </el-tooltip>
       <el-tooltip :show-after="HOVER_DELAY" content="主目录" placement="bottom">
         <el-button size="small" :icon="HomeFilled" aria-label="主目录" @click="load(home)" />
@@ -790,7 +957,7 @@ function time(t: string): string {
         </template>
       </nav>
       <el-button size="small" text @click="editingPath = !editingPath">{{ editingPath ? '收起' : '路径' }}</el-button>
-      <el-tooltip :show-after="HOVER_DELAY" content="刷新" placement="bottom">
+      <el-tooltip :show-after="HOVER_DELAY" content="刷新（F5）" placement="bottom">
         <el-button size="small" :icon="Refresh" :loading="loading" aria-label="刷新目录" @click="load(path)" />
       </el-tooltip>
     </div>
@@ -799,10 +966,43 @@ function time(t: string): string {
     </div>
 
     <div class="file-filter">
+      <el-dropdown v-if="!directoryOnly" trigger="click" :disabled="busy || !path" @command="fileMenuCommand">
+        <el-button size="small" :icon="Upload" :disabled="busy || !path">上传</el-button>
+        <template #dropdown>
+          <el-dropdown-menu>
+            <el-dropdown-item command="upload-files" :icon="Upload">上传文件…</el-dropdown-item>
+            <el-dropdown-item command="upload-directory" :icon="Upload">上传文件夹…</el-dropdown-item>
+          </el-dropdown-menu>
+        </template>
+      </el-dropdown>
+      <el-dropdown v-if="!directoryOnly" trigger="click" :disabled="busy || !path" @command="fileMenuCommand">
+        <el-button size="small" :icon="FolderAdd" :disabled="busy || !path">新建</el-button>
+        <template #dropdown>
+          <el-dropdown-menu>
+            <el-dropdown-item command="mkfile" :icon="DocumentAdd">新建文件…</el-dropdown-item>
+            <el-dropdown-item command="mkdir" :icon="FolderAdd">新建文件夹…</el-dropdown-item>
+            <el-dropdown-item v-if="canSetOwner && login && login !== 'root'" command="mkdir-login" divided>新建给登录用户的文件夹…</el-dropdown-item>
+            <el-dropdown-item v-if="canSetOwner && runAs" command="mkdir-run-as">新建给运行用户的文件夹…</el-dropdown-item>
+          </el-dropdown-menu>
+        </template>
+      </el-dropdown>
       <el-input v-model="query" size="small" :placeholder="directoryOnly ? '搜索子目录' : '搜索当前文件夹'" clearable :aria-label="directoryOnly ? '搜索子目录' : '搜索当前文件夹'" />
-      <span class="muted small">{{ shownEntries.length }} / {{ directoryEntries.length }} 项<span v-if="selected.length"> · 已勾选 {{ selected.length }} 项</span></span>
-      <el-button v-if="selected.length" size="small" text @click="clearSelection">取消勾选</el-button>
-      <el-button v-if="!directoryOnly" size="small" text aria-haspopup="menu" :aria-expanded="fileMenuVisible && !fileMenuRows.length" :disabled="busy || !path" @click="openDirectoryMenu">文件夹操作</el-button>
+      <el-tooltip v-if="hiddenCount > 0 || !showHidden" :show-after="HOVER_DELAY" :content="showHidden ? '点击隐藏以 . 开头的隐藏文件' : `已隐藏 ${hiddenCount} 个点文件，点击显示`" placement="bottom">
+        <el-button size="small" text :type="!showHidden ? 'primary' : undefined" :icon="Hide" @click="showHidden = !showHidden">{{ showHidden ? '隐藏项' : `隐藏项(${hiddenCount})` }}</el-button>
+      </el-tooltip>
+      <span class="muted small">{{ shownEntries.length }} / {{ directoryEntries.length }} 项</span>
+      <el-button v-if="!directoryOnly" size="small" text aria-haspopup="menu" :aria-expanded="fileMenuVisible && !fileMenuRows.length" :disabled="busy || !path" @click="openDirectoryMenu">更多操作</el-button>
+    </div>
+    <div v-if="!directoryOnly && selected.length" class="batch-bar" role="toolbar" aria-label="批量文件操作">
+      <span class="batch-count">已勾选 {{ selected.length }} 项</span>
+      <el-button size="small" :icon="Download" :disabled="busy" @click="download(selected)">下载</el-button>
+      <el-button size="small" :icon="Right" :disabled="busy" @click="openMove(selected)">移动…</el-button>
+      <el-button size="small" :icon="Box" :disabled="busy" @click="archive('compress', selected)">压缩</el-button>
+      <el-button size="small" :icon="Lock" :disabled="busy" @click="openChmod(selected)">改权限…</el-button>
+      <el-button size="small" :icon="CopyDocument" @click="copyPaths(selected)">复制路径</el-button>
+      <el-button size="small" type="danger" plain :icon="Delete" :disabled="busy" @click="remove(selected)">删除</el-button>
+      <span class="batch-spacer" />
+      <el-button size="small" text @click="clearSelection">取消勾选</el-button>
     </div>
     <el-alert v-if="error" type="error" :closable="false" show-icon class="err" :title="error"><el-button link type="primary" @click="load(requestedPath, requestedFocus)">重试</el-button></el-alert>
     <div v-loading="loading" class="list-wrap">
@@ -826,10 +1026,16 @@ function time(t: string): string {
           <span v-if="!directoryOnly" class="file-check" role="columnheader" @click.stop="toggleAll">
             <el-checkbox :model-value="allChecked" :indeterminate="!allChecked && selected.length > 0" :disabled="!selectableCount" aria-label="全选" @click.prevent />
           </span>
-          <span role="columnheader">名称</span>
-          <span v-if="!directoryOnly" role="columnheader" class="file-size">大小</span>
-          <span role="columnheader">修改时间</span>
-          <span role="columnheader">权限</span>
+          <span role="columnheader" :aria-sort="sortKey === 'name' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'">
+            <button type="button" class="sort-btn" :class="{ active: sortKey === 'name' }" @click="toggleSort('name')">名称<span v-if="sortKey === 'name'" class="sort-arrow">{{ sortDir === 'asc' ? '↑' : '↓' }}</span></button>
+          </span>
+          <span v-if="!directoryOnly" role="columnheader" class="file-size" :aria-sort="sortKey === 'size' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'">
+            <button type="button" class="sort-btn right" :class="{ active: sortKey === 'size' }" @click="toggleSort('size')">大小<span v-if="sortKey === 'size'" class="sort-arrow">{{ sortDir === 'asc' ? '↑' : '↓' }}</span></button>
+          </span>
+          <span role="columnheader" :aria-sort="sortKey === 'mtime' ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'">
+            <button type="button" class="sort-btn" :class="{ active: sortKey === 'mtime' }" @click="toggleSort('mtime')">修改时间<span v-if="sortKey === 'mtime'" class="sort-arrow">{{ sortDir === 'asc' ? '↑' : '↓' }}</span></button>
+          </span>
+          <span role="columnheader">权限 / 属主</span>
         </div>
         <div class="file-body" :style="{ height: `${virtual.total.value}px` }">
           <div
@@ -848,10 +1054,12 @@ function time(t: string): string {
             <span v-if="!directoryOnly" class="file-check" role="cell" @click.stop="toggleRow(item.row, $event)" @dblclick.stop>
               <el-checkbox :model-value="selectedNames.has(item.row.name)" :disabled="!canSelect(item.row)" :aria-label="`勾选 ${item.row.name}`" @click.prevent />
             </span>
-            <span class="name" :class="{ dir: item.row.dir }" role="cell">
+            <span class="name" :class="{ dir: item.row.dir, 'broken-link': item.row.brokenLink }" role="cell">
               <el-icon><Folder v-if="item.row.dir" /><Document v-else /></el-icon>
               <span class="name-text" data-tip="name">{{ item.row.name }}</span>
               <el-icon v-if="item.row.link" class="link"><Link /></el-icon>
+              <span v-if="item.row.linkTarget" class="link-target mono" :title="`→ ${item.row.linkTarget}`">→ {{ item.row.linkTarget }}</span>
+              <span v-if="item.row.brokenLink" class="broken-tag">断链</span>
               <span v-if="isDeleting(item.row)" class="deleting">删除中…</span>
             </span>
             <span v-if="!directoryOnly" class="file-size" role="cell">
@@ -863,11 +1071,13 @@ function time(t: string): string {
                 @cancel="sizes.cancel(join(path, item.row.name))"
               />
             </span>
-            <span role="cell">{{ time(item.row.mtime) }}</span>
+            <span role="cell" class="mtime-cell">{{ time(item.row.mtime) }}</span>
             <span role="cell">
               <span class="permission-summary" data-tip="perm" tabindex="0" @click.stop @dblclick.stop>
-                <span v-for="line in item.permissions.summary" :key="line.role" class="permission-line"><span v-if="line.role" class="permission-role">{{ line.role }}</span><span>{{ line.text }}</span></span>
-                <span v-if="item.permissions.special.length" class="permission-special">含特殊权限</span>
+                <span v-if="item.permissions.octal" class="perm-octal mono">{{ item.permissions.octal }}</span>
+                <span class="perm-compact">{{ item.permissions.compact }}</span>
+                <span v-if="item.permissions.special.length" class="perm-special-badge">特</span>
+                <span v-if="formatFileOwner(item.row)" class="perm-owner mono">{{ formatFileOwner(item.row) }}</span>
               </span>
             </span>
           </div>
@@ -895,18 +1105,23 @@ function time(t: string): string {
           <template v-if="fileMenuRows.length">
             <el-dropdown-item v-if="fileMenuRow" command="open" :icon="fileMenuRow.dir ? Folder : View">{{ fileMenuRow.dir ? '打开' : '查看内容' }}</el-dropdown-item>
             <el-dropdown-item command="download" :icon="Download">下载…</el-dropdown-item>
-            <el-dropdown-item command="compress" :icon="Box" divided>压缩为 ZIP…</el-dropdown-item>
+            <el-dropdown-item command="copy-path" :icon="CopyDocument">{{ fileMenuRows.length > 1 ? '复制所选路径' : '复制完整路径' }}</el-dropdown-item>
+            <el-dropdown-item command="move" :icon="Right" divided>移动到…</el-dropdown-item>
+            <el-dropdown-item command="compress" :icon="Box">压缩为 ZIP…</el-dropdown-item>
             <el-dropdown-item v-if="canExtract" command="extract" :icon="FolderAdd">解压到文件夹…</el-dropdown-item>
             <el-dropdown-item v-if="fileMenuRow" command="rename" :icon="EditPen" divided>改名…</el-dropdown-item>
+            <el-dropdown-item command="chmod" :icon="Lock" :divided="!fileMenuRow">修改权限…</el-dropdown-item>
             <el-dropdown-item v-if="fileMenuRow" command="access">检查实际访问权限…</el-dropdown-item>
-            <el-dropdown-item command="remove" :icon="Delete" class="file-menu-danger" :divided="!fileMenuRow">删除…</el-dropdown-item>
+            <el-dropdown-item command="remove" :icon="Delete" class="file-menu-danger" divided>删除…</el-dropdown-item>
           </template>
           <template v-else>
             <el-dropdown-item command="upload-files" :icon="Upload">上传文件…</el-dropdown-item>
             <el-dropdown-item command="upload-directory" :icon="Upload">上传文件夹…</el-dropdown-item>
+            <el-dropdown-item command="mkfile" :icon="DocumentAdd" divided>新建文件…</el-dropdown-item>
             <el-dropdown-item command="mkdir" :icon="FolderAdd">新建文件夹…</el-dropdown-item>
             <el-dropdown-item v-if="canSetOwner && login && login !== 'root'" command="mkdir-login">新建给登录用户的文件夹…</el-dropdown-item>
             <el-dropdown-item v-if="canSetOwner && runAs" command="mkdir-run-as">新建给运行用户的文件夹…</el-dropdown-item>
+            <el-dropdown-item command="copy-path" :icon="CopyDocument" divided>复制当前目录路径</el-dropdown-item>
             <el-dropdown-item command="access">检查目录实际访问权限…</el-dropdown-item>
             <el-dropdown-item command="refresh" :icon="Refresh" divided>刷新目录</el-dropdown-item>
           </template>
@@ -915,7 +1130,18 @@ function time(t: string): string {
     </el-dropdown>
     <el-tooltip :visible="!!hoverTip.tip.value" virtual-triggering :virtual-ref="hoverTip.tip.value?.el" :placement="hoverTip.tip.value?.placement ?? 'top'" :effect="hoverTip.tip.value?.effect ?? 'dark'">
       <template #content>
-        <FilePermissionDetails v-if="hoverTip.tip.value?.data" :permissions="hoverTip.tip.value.data.permissions" :mode="hoverTip.tip.value.data.entry.mode" :dir="hoverTip.tip.value.data.entry.dir" :uid="hoverTip.tip.value.data.entry.uid" :gid="hoverTip.tip.value.data.entry.gid" />
+        <FilePermissionDetails
+          v-if="hoverTip.tip.value?.data"
+          :permissions="hoverTip.tip.value.data.permissions"
+          :mode="hoverTip.tip.value.data.entry.mode"
+          :dir="hoverTip.tip.value.data.entry.dir"
+          :uid="hoverTip.tip.value.data.entry.uid"
+          :gid="hoverTip.tip.value.data.entry.gid"
+          :owner="hoverTip.tip.value.data.entry.owner"
+          :group="hoverTip.tip.value.data.entry.group"
+          :link-target="hoverTip.tip.value.data.entry.linkTarget"
+          :broken-link="hoverTip.tip.value.data.entry.brokenLink"
+        />
         <span v-else>{{ hoverTip.tip.value?.text }}</span>
       </template>
     </el-tooltip>
@@ -930,7 +1156,9 @@ function time(t: string): string {
     </div>
     <div v-else class="muted small tip" role="status">{{ working || (directoryOnly ? '单击选中目录，双击进入；未选中子目录时使用当前目录' : deleting.size ? `正在删除 ${deleting.size} 项，可以继续浏览别的文件夹` : '右键打开操作菜单，支持勾选多项和拖入文件上传。键盘可按 Shift+F10。') }}</div>
     <div v-if="dropOver" class="drop">松开就上传到 {{ path }}</div>
-    <FilePreviewDialog v-if="preview" :config="config" :target="target" :path="join(preview.dir, preview.entry.name)" :as-sudo="elevated" @close="preview = undefined" @download="download([preview!.entry], preview!.dir, $event)" @saved="load(path, undefined, true)" />
+    <FilePreviewDialog v-if="preview" :config="config" :target="target" :path="join(preview.dir, preview.entry.name)" :as-sudo="elevated" :transfer="xfer?.kind === 'download' ? xfer : undefined" @close="preview = undefined" @download="download([preview!.entry], preview!.dir, $event)" @saved="load(path, undefined, true)" />
+    <RemoteDirectoryPicker v-if="!directoryOnly && moveState" :config="config" :target="target" :path="moveState.fromDir" :validate="validateMoveTarget" @select="confirmMove" @close="moveState = undefined" />
+    <FileChmodDialog v-if="!directoryOnly && chmodState" :paths="chmodState.paths" :initial-mode="chmodState.mode" :dir="chmodState.dir" :saving="!!working" @confirm="confirmChmod" @close="chmodState = undefined" />
   </div>
 </template>
 
@@ -950,9 +1178,22 @@ function time(t: string): string {
 .file-breadcrumbs button.current { color: var(--el-text-color-primary); font-weight: 600; }
 .file-breadcrumbs button:hover { color: var(--el-color-primary); background: var(--el-fill-color-light); }
 .file-breadcrumbs button:focus-visible { outline: 2px solid var(--el-color-primary-light-5); outline-offset: -2px; }
-.file-filter { display: flex; align-items: center; gap: 12px; }
+.file-filter { display: flex; align-items: center; gap: 8px; }
 .file-filter .el-input { flex: 1; min-width: 100px; }
 .file-filter > span { white-space: nowrap; }
+.batch-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: var(--el-color-primary-light-9);
+  border: 1px solid var(--el-color-primary-light-7);
+}
+.batch-bar .el-button + .el-button { margin-left: 0; }
+.batch-count { font-size: 13px; font-weight: 500; color: var(--el-color-primary); white-space: nowrap; margin-right: 4px; }
+.batch-spacer { flex: 1; }
 .bar :deep(.el-button--small), .file-filter :deep(.el-button--small) { font-size: 14px; height: 30px; }
 .path, .file-filter .el-input { --el-input-height: 30px; --el-input-text-height: 28px; --el-input-text-color: var(--el-text-color-regular); font-size: 14px; }
 .files {
@@ -1004,32 +1245,49 @@ function time(t: string): string {
   border-bottom: 1px solid var(--el-border-color-lighter);
 }
 .list:focus { outline: none; }
-/* 列宽和原来的表格一样；窄了左右滚动（表头在同一个滚动区里，跟着一起动） */
+/* 列宽与表格对齐；窄了左右滚动（表头在同一个滚动区里，跟着一起动） */
 .file-grid {
   display: grid;
-  grid-template-columns: 34px minmax(160px, 1fr) 124px 156px 270px;
-  min-width: 744px;
+  grid-template-columns: 34px minmax(180px, 1fr) 114px 148px 256px;
+  min-width: 732px;
   align-items: center;
 }
-.directory-picker .file-grid { grid-template-columns: minmax(160px, 1fr) 156px 270px; min-width: 586px; }
+.directory-picker .file-grid { grid-template-columns: minmax(180px, 1fr) 148px 256px; min-width: 584px; }
 .file-grid > span { min-width: 0; padding: 0 10px; }
 .file-grid > .file-check { padding: 0 0 0 10px; display: flex; align-items: center; }
 .file-check .el-checkbox { height: auto; }
 .file-grid > .file-size { text-align: right; }
+.sort-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 4px;
+  margin: -2px -4px;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.sort-btn.right { justify-content: flex-end; }
+.sort-btn:hover, .sort-btn.active { color: var(--el-text-color-primary); }
+.sort-btn:hover { background: var(--el-fill-color-light); }
+.sort-arrow { font-size: 12px; color: var(--el-color-primary); }
 .file-head {
   position: sticky;
   top: 0;
   z-index: 3;
-  height: 40px;
+  height: 38px;
   box-sizing: border-box;
   border-bottom: 1px solid var(--el-border-color-lighter);
   background: var(--el-bg-color);
   color: var(--el-text-color-secondary);
-  font-size: 14px;
+  font-size: 13px;
   font-weight: 500;
 }
 .file-body { position: relative; }
-/* 高度由脚本按权限摘要的行数给（rowHeight），这里不能让内容把行撑高 */
+/* 固定单行高度 ROW_HEIGHT=42，内容保持单行省略 */
 .file-row {
   position: absolute;
   top: 0;
@@ -1040,7 +1298,8 @@ function time(t: string): string {
   border-bottom: 1px solid var(--el-border-color-lighter);
   user-select: none;
   -webkit-user-select: none;
-  line-height: 24px;
+  font-size: 14px;
+  line-height: 22px;
 }
 .file-row:hover { background: var(--el-fill-color-light); }
 .file-row.file-selected { background: var(--el-color-primary-light-9); }
@@ -1055,13 +1314,72 @@ function time(t: string): string {
 }
 .name > .el-icon { flex-shrink: 0; }
 .name-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.link-target {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+.broken-tag {
+  flex-shrink: 0;
+  padding: 0 5px;
+  border-radius: 3px;
+  font-size: 11px;
+  line-height: 18px;
+  background: var(--el-color-danger-light-9);
+  color: var(--el-color-danger);
+}
+.name.broken-link .name-text { color: var(--el-color-danger); }
+.mtime-cell { font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--el-text-color-secondary); }
 .deleting { flex-shrink: 0; margin-left: 2px; font-size: 12px; color: var(--el-color-danger); }
 .file-row.is-deleting { opacity: .55; cursor: default; }
-.permission-summary { display: inline-flex; flex-direction: column; max-width: 100%; border-radius: 4px; cursor: help; }
+.permission-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  border-radius: 4px;
+  cursor: help;
+  white-space: nowrap;
+  overflow: hidden;
+  font-size: 12px;
+}
 .permission-summary:focus-visible { outline-offset: 1px; }
-.permission-line { display: flex; flex-wrap: nowrap; column-gap: 8px; line-height: 22px; white-space: nowrap; }
-.permission-role { color: var(--el-text-color-secondary); }
-.permission-special { color: var(--el-text-color-secondary); font-size: 11px; line-height: 16px; }
+.perm-octal {
+  flex-shrink: 0;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--el-fill-color-light);
+  color: var(--el-text-color-primary);
+  font-size: 12px;
+  line-height: 20px;
+}
+.perm-compact {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--el-text-color-secondary);
+}
+.perm-special-badge {
+  flex-shrink: 0;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: var(--el-color-warning-light-9);
+  color: var(--el-color-warning);
+  font-size: 11px;
+  line-height: 18px;
+}
+.perm-owner {
+  flex-shrink: 0;
+  max-width: 96px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--el-text-color-regular);
+  font-size: 12px;
+}
 .name.dir {
   color: var(--el-color-primary);
   cursor: pointer;
