@@ -176,6 +176,7 @@ func (r *Runner) Run(s *Step) (time.Time, error) {
 	effectiveCmd := normalizeWrapperCommand(s.Command, s.Workdir, s.Shell, runtime.GOOS)
 	fmt.Fprintf(logFile, "# %s\n# 目录：%s\n# 命令：%s\n\n", start.Format(time.RFC3339), s.Workdir, effectiveCmd)
 
+	WaitHydrateEnv()
 	cmd := shellCommand(s.Shell, effectiveCmd)
 	cmd.Dir = s.Workdir
 	cmd.Env = append(append(os.Environ(), r.Env...), s.Env...)

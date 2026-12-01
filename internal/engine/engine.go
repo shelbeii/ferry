@@ -302,7 +302,7 @@ func (e *Engine) deploy(targets []string, names []string, o DeployOptions) ([]*D
 		e.Rep.Warn("%s", w)
 	}
 	if needsLocalDocker(plans) {
-		if err := artifact.CheckLocalDocker(e.ctx()); err != nil {
+		if err := artifact.CheckLocalDocker(e.dockerCtx()); err != nil {
 			return nil, err
 		}
 	}
@@ -981,6 +981,15 @@ func (e *Engine) installPin(s *session, pn pinNeed) error {
 	return err
 }
 
+func (e *Engine) buildEnv() []string {
+	build.WaitHydrateEnv()
+	return e.Settings.BuildEnv()
+}
+
+func (e *Engine) dockerCtx() context.Context {
+	return artifact.WithDockerEnv(e.ctx(), e.buildEnv())
+}
+
 // runBuilds 执行构建。built 记录本次已执行过的构建（命令、目录、环境完全相同的不再执行），值为开始时间。
 func (e *Engine) runBuilds(t *config.Target, apps []*config.App, items []*item, built map[string]time.Time) error {
 	steps, err := build.Plan(e.File, t, apps)
@@ -990,7 +999,7 @@ func (e *Engine) runBuilds(t *config.Target, apps []*config.App, items []*item, 
 	runner := &build.Runner{
 		LogDir:  filepath.Join(e.ProjectDir(), "logs"),
 		LockDir: appdir.LocksDir(),
-		Env:     e.Settings.BuildEnv(),
+		Env:     e.buildEnv(),
 		Out:     e.Rep.BuildOutput(),
 		OnWait:  func(lock string) { e.Rep.Warn("另一个构建正在使用构建锁 %s，排队等待……", lock) },
 		Ctx:     e.Ctx,
@@ -1443,14 +1452,15 @@ func (e *Engine) siteDelta(it *item, rel *proto.ReleaseSpec, remote []proto.Site
 
 // exportAndSplitDocker 导出并增量拆分 Docker 镜像：多目标并行上传时共享同一次 docker save 归档。
 func (e *Engine) exportAndSplitDocker(imageRef, targetArch string, haveDiffIDs map[string]bool, outDir, layerDir, prefix string, full bool) (*artifact.DockerSplitResult, error) {
+	dctx := e.dockerCtx()
 	if e.dockerSave != nil {
-		tarPath, err := e.dockerSave.get(e.ctx(), imageRef, targetArch)
+		tarPath, err := e.dockerSave.get(dctx, imageRef, targetArch)
 		if err != nil {
 			return nil, err
 		}
 		return artifact.SplitDockerImageTar(tarPath, imageRef, targetArch, haveDiffIDs, outDir, layerDir, prefix, full)
 	}
-	return artifact.ExportAndSplitDockerImage(e.ctx(), imageRef, targetArch, haveDiffIDs, outDir, layerDir, prefix, full)
+	return artifact.ExportAndSplitDockerImage(dctx, imageRef, targetArch, haveDiffIDs, outDir, layerDir, prefix, full)
 }
 
 // parallelMin 小于这个大小时不开额外连接（建连接的开销比省下的时间多）。

@@ -229,8 +229,9 @@ func (e *Engine) prepareComposeItem(p *targetPlan, it *item, o DeployOptions, tm
 	}
 	it.spec.Compose.ExposedPorts = analysis.ExposedPorts
 
+	dctx := e.dockerCtx()
 	if len(analysis.BuildServices) > 0 {
-		if err := artifact.CheckLocalDocker(e.ctx()); err != nil {
+		if err := artifact.CheckLocalDocker(dctx); err != nil {
 			return err
 		}
 	}
@@ -257,7 +258,7 @@ func (e *Engine) prepareComposeItem(p *targetPlan, it *item, o DeployOptions, tm
 		if !o.SkipBuild {
 			e.Rep.Step("构建 Compose 服务镜像 %s/%s（%s，%s）", a.Name, bs.Name, tag, platform)
 			omit, omitPref := e.dockerBuildOmitEnv()
-			err := artifact.BuildDockerImage(e.ctx(), artifact.DockerBuildOptions{
+			err := artifact.BuildDockerImage(dctx, artifact.DockerBuildOptions{
 				App:             a.Name + "-" + bs.Name,
 				ContextDir:      bs.ContextDir,
 				Dockerfile:      bs.Dockerfile,
@@ -267,7 +268,7 @@ func (e *Engine) prepareComposeItem(p *targetPlan, it *item, o DeployOptions, tm
 				Args:            bs.Args,
 				LogDir:          filepath.Join(e.ProjectDir(), "logs"),
 				LockDir:         appdir.LocksDir(),
-				Env:             e.Settings.BuildEnv(),
+				Env:             e.buildEnv(),
 				OmitEnv:         omit,
 				OmitEnvPrefixes: omitPref,
 				Out:             e.Rep.BuildOutput(),
@@ -278,7 +279,7 @@ func (e *Engine) prepareComposeItem(p *targetPlan, it *item, o DeployOptions, tm
 			}
 			e.Settings.CleanBuildLogs(filepath.Join(e.ProjectDir(), "logs"))
 		}
-		info, err := artifact.InspectLocalDockerImage(e.ctx(), tag, wantArch)
+		info, err := artifact.InspectLocalDockerImage(dctx, tag, wantArch)
 		if err != nil {
 			return err
 		}
@@ -287,7 +288,7 @@ func (e *Engine) prepareComposeItem(p *targetPlan, it *item, o DeployOptions, tm
 		}
 		if transfer == proto.DockerTransferRegistry && !o.SkipBuild {
 			e.Rep.Step("推送服务镜像 %s 到仓库", tag)
-			if err := artifact.PushLocalDockerImage(e.ctx(), tag, e.Rep.BuildOutput()); err != nil {
+			if err := artifact.PushLocalDockerImage(dctx, tag, e.Rep.BuildOutput()); err != nil {
 				return err
 			}
 		}

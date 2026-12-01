@@ -110,10 +110,11 @@ func (e *Engine) prepareDockerItem(p *targetPlan, it *item, o DeployOptions, bui
 			e.Rep.Info("%-12s 复用本次已构建镜像 %s（%s，%s）", a.Name, prev.Ref, prev.Arch, humanBytes(prev.Size))
 			return nil
 		}
+		dctx := e.dockerCtx()
 		if !o.SkipBuild {
 			e.Rep.Step("构建 Docker 镜像 %s（%s，%s）", a.Name, tag, platform)
 			omit, omitPref := e.dockerBuildOmitEnv()
-			err := artifact.BuildDockerImage(e.ctx(), artifact.DockerBuildOptions{
+			err := artifact.BuildDockerImage(dctx, artifact.DockerBuildOptions{
 				App:             a.Name,
 				ContextDir:      contextDir,
 				Dockerfile:      dockerfile,
@@ -123,7 +124,7 @@ func (e *Engine) prepareDockerItem(p *targetPlan, it *item, o DeployOptions, bui
 				Args:            buildArgs,
 				LogDir:          filepath.Join(e.ProjectDir(), "logs"),
 				LockDir:         appdir.LocksDir(),
-				Env:             e.Settings.BuildEnv(),
+				Env:             e.buildEnv(),
 				OmitEnv:         omit,
 				OmitEnvPrefixes: omitPref,
 				Out:             e.Rep.BuildOutput(),
@@ -134,7 +135,7 @@ func (e *Engine) prepareDockerItem(p *targetPlan, it *item, o DeployOptions, bui
 			}
 			e.Settings.CleanBuildLogs(filepath.Join(e.ProjectDir(), "logs"))
 		}
-		info, err := artifact.InspectLocalDockerImage(e.ctx(), tag, wantArch)
+		info, err := artifact.InspectLocalDockerImage(dctx, tag, wantArch)
 		if err != nil {
 			return err
 		}
@@ -143,7 +144,7 @@ func (e *Engine) prepareDockerItem(p *targetPlan, it *item, o DeployOptions, bui
 		}
 		if transfer == proto.DockerTransferRegistry && !o.SkipBuild {
 			e.Rep.Step("推送镜像 %s 到仓库", tag)
-			if err := artifact.PushLocalDockerImage(e.ctx(), tag, e.Rep.BuildOutput()); err != nil {
+			if err := artifact.PushLocalDockerImage(dctx, tag, e.Rep.BuildOutput()); err != nil {
 				return err
 			}
 		}
@@ -155,9 +156,10 @@ func (e *Engine) prepareDockerItem(p *targetPlan, it *item, o DeployOptions, bui
 	}
 
 	// 情形 3：仅配置 docker.image + transfer: save（本机镜像或本机按目标架构拉取后增量传输）
+	dctx := e.dockerCtx()
 	ref := it.spec.Docker.Image
 	pull := d.PullOr()
-	info, inspectErr := artifact.InspectLocalDockerImage(e.ctx(), ref, wantArch)
+	info, inspectErr := artifact.InspectLocalDockerImage(dctx, ref, wantArch)
 	needPull := false
 	switch pull {
 	case proto.DockerPullAlways:
@@ -171,10 +173,10 @@ func (e *Engine) prepareDockerItem(p *targetPlan, it *item, o DeployOptions, bui
 	}
 	if needPull {
 		e.Rep.Step("本机拉取镜像 %s（%s）", ref, platform)
-		if err := artifact.PullLocalDockerImage(e.ctx(), ref, platform, e.Rep.BuildOutput()); err != nil {
+		if err := artifact.PullLocalDockerImage(dctx, ref, platform, e.Rep.BuildOutput()); err != nil {
 			return err
 		}
-		info, inspectErr = artifact.InspectLocalDockerImage(e.ctx(), ref, wantArch)
+		info, inspectErr = artifact.InspectLocalDockerImage(dctx, ref, wantArch)
 		if inspectErr != nil {
 			return inspectErr
 		}

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/captain/ferry/internal/appdir"
+	"github.com/captain/ferry/internal/build"
 	"github.com/captain/ferry/internal/dbx"
 	"github.com/captain/ferry/internal/engine"
 	"github.com/captain/ferry/internal/safe"
@@ -40,6 +41,7 @@ func serve(in io.Reader, out io.Writer) int {
 	os.Stdout = os.Stderr
 
 	st, _ := settings.Load()
+	build.StartHydrateEnv()
 	// 以前中途被关掉留下的临时文件（上传到一半的 agent、部署时的打包目录）
 	safe.Go("清理临时文件", func() { appdir.CleanTemp(24 * time.Hour) })
 	pool := engine.NewPool(st.IdleTimeout())

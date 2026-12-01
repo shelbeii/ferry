@@ -26,11 +26,186 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 
+	"github.com/captain/ferry/internal/build"
 	"github.com/captain/ferry/internal/flock"
 	"github.com/captain/ferry/internal/proto"
 	"github.com/captain/ferry/internal/safe"
 	"github.com/captain/ferry/internal/zipx"
 )
+
+type dockerEnvKey struct{}
+
+// WithDockerEnv 把额外的构建环境变量（如设置里的 Build.Path / Build.Env）绑定到 ctx，
+// 使本机所有 docker 子命令（check / buildx / build / inspect / save / pull / push）统一按合并后的 PATH 查找并执行 docker。
+func WithDockerEnv(ctx context.Context, env []string) context.Context {
+	if ctx == nil || len(env) == 0 {
+		return ctx
+	}
+	prev := dockerEnvFromContext(ctx)
+	combined := make([]string, 0, len(prev)+len(env))
+	combined = append(combined, prev...)
+	combined = append(combined, env...)
+	return context.WithValue(ctx, dockerEnvKey{}, combined)
+}
+
+func dockerEnvFromContext(ctx context.Context) []string {
+	if ctx == nil {
+		return nil
+	}
+	v, _ := ctx.Value(dockerEnvKey{}).([]string)
+	return v
+}
+
+// ResolveDockerBin 按合并后的 PATH（含 Settings.Build.Path 与 macOS 常见 Docker 目录）定位本机 docker 可执行文件。
+func ResolveDockerBin(ctx context.Context, extraEnv ...string) (string, []string, error) {
+	build.WaitHydrateEnv()
+	merged := mergeDockerEnv(os.Environ(), dockerEnvFromContext(ctx), extraEnv)
+	bin, err := lookPathInEnv(merged, "docker")
+	if err != nil {
+		return "", merged, errors.New("本机未找到 docker 命令：构建镜像或使用 docker.transfer: save 需要在本机安装并启动 Docker")
+	}
+	return bin, merged, nil
+}
+
+func dockerCommand(ctx context.Context, extraEnv []string, args ...string) (*exec.Cmd, error) {
+	bin, env, err := ResolveDockerBin(ctx, extraEnv...)
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Env = env
+	return cmd, nil
+}
+
+func mergeDockerEnv(base []string, layers ...[]string) []string {
+	return mergeDockerEnvForOS(runtime.GOOS, string(os.PathListSeparator), base, layers...)
+}
+
+func mergeDockerEnvForOS(goos, sep string, base []string, layers ...[]string) []string {
+	caseInsensitive := goos == "windows"
+	normKey := func(k string) string {
+		if caseInsensitive {
+			return strings.ToUpper(k)
+		}
+		return k
+	}
+	order := make([]string, 0, len(base))
+	idx := make(map[string]int, len(base))
+	out := make([]string, 0, len(base))
+	apply := func(kv string) {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok || k == "" {
+			return
+		}
+		nk := normKey(k)
+		if pos, exists := idx[nk]; exists {
+			out[pos] = kv
+		} else {
+			idx[nk] = len(out)
+			order = append(order, nk)
+			out = append(out, kv)
+		}
+	}
+	for _, kv := range base {
+		apply(kv)
+	}
+	for _, layer := range layers {
+		for _, kv := range layer {
+			apply(kv)
+		}
+	}
+	if goos == "darwin" {
+		home, _ := os.UserHomeDir()
+		fallbacks := build.ExistingDirs(build.DarwinFallbackDirs(home))
+		if len(fallbacks) > 0 {
+			cur := ""
+			if pos, ok := idx["PATH"]; ok {
+				_, cur, _ = strings.Cut(out[pos], "=")
+			}
+			mergedPath := build.MergePathList(sep, cur, strings.Join(fallbacks, sep))
+			apply("PATH=" + mergedPath)
+		}
+	}
+	_ = order
+	return out
+}
+
+func envValue(env []string, key, goos string) string {
+	caseInsensitive := goos == "windows"
+	val := ""
+	for _, kv := range env {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		if (caseInsensitive && strings.EqualFold(k, key)) || (!caseInsensitive && k == key) {
+			val = v
+		}
+	}
+	return val
+}
+
+func lookPathInEnv(env []string, name string) (string, error) {
+	return lookPathInEnvForOS(env, name, runtime.GOOS, string(os.PathListSeparator))
+}
+
+func lookPathInEnvForOS(env []string, name, goos, sep string) (string, error) {
+	pathVal := envValue(env, "PATH", goos)
+	if pathVal == "" {
+		return exec.LookPath(name)
+	}
+	var exts []string
+	if goos == "windows" {
+		rawExt := envValue(env, "PATHEXT", goos)
+		if rawExt == "" {
+			rawExt = ".COM;.EXE;.BAT;.CMD"
+		}
+		for _, e := range strings.Split(rawExt, sep) {
+			e = strings.TrimSpace(e)
+			if e != "" {
+				if e[0] != '.' {
+					e = "." + e
+				}
+				exts = append(exts, strings.ToLower(e))
+			}
+		}
+	}
+	for _, dir := range strings.Split(pathVal, sep) {
+		dir = strings.Trim(strings.TrimSpace(dir), `"`)
+		if dir == "" {
+			continue
+		}
+		if goos == "windows" {
+			base := filepath.Join(dir, name)
+			if isExecFile(base, goos) {
+				return base, nil
+			}
+			for _, ext := range exts {
+				cand := base + ext
+				if isExecFile(cand, goos) {
+					return cand, nil
+				}
+			}
+		} else {
+			cand := filepath.Join(dir, name)
+			if isExecFile(cand, goos) {
+				return cand, nil
+			}
+		}
+	}
+	return "", exec.ErrNotFound
+}
+
+func isExecFile(path, goos string) bool {
+	fi, err := os.Stat(path)
+	if err != nil || fi.IsDir() {
+		return false
+	}
+	if goos == "windows" {
+		return true
+	}
+	return fi.Mode().Perm()&0o111 != 0
+}
 
 // DockerArch 将服务器/Go 架构名归一化为 Docker 平台架构名。
 func DockerArch(arch string) string {
@@ -48,12 +223,13 @@ func DockerArch(arch string) string {
 
 // CheckLocalDocker 检查本机是否已安装并启动 Docker 引擎。
 func CheckLocalDocker(ctx context.Context) error {
-	if _, err := exec.LookPath("docker"); err != nil {
-		return errors.New("本机未找到 docker 命令：构建镜像或使用 docker.transfer: save 需要在本机安装并启动 Docker")
-	}
 	c, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(c, "docker", "info", "--format", "{{.ServerVersion}}").CombinedOutput()
+	cmd, err := dockerCommand(c, nil, "info", "--format", "{{.ServerVersion}}")
+	if err != nil {
+		return err
+	}
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		msg := strings.TrimSpace(string(out))
 		if msg == "" {
@@ -68,7 +244,11 @@ func CheckLocalDocker(ctx context.Context) error {
 func HasBuildx(ctx context.Context) bool {
 	c, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	return exec.CommandContext(c, "docker", "buildx", "version").Run() == nil
+	cmd, err := dockerCommand(c, nil, "buildx", "version")
+	if err != nil {
+		return false
+	}
+	return cmd.Run() == nil
 }
 
 // DockerBuildOptions 本机 docker build 参数。
@@ -109,7 +289,7 @@ func BuildDockerImage(ctx context.Context, opts DockerBuildOptions) error {
 	}
 
 	var args []string
-	if HasBuildx(ctx) {
+	if HasBuildx(WithDockerEnv(ctx, opts.Env)) {
 		args = append(args, "buildx", "build", "--load")
 	} else {
 		args = append(args, "build")
@@ -152,15 +332,21 @@ func BuildDockerImage(ctx context.Context, opts DockerBuildOptions) error {
 		}
 	}
 
-	cmd := exec.CommandContext(ctx, "docker", args...)
+	cmd, err := dockerCommand(ctx, opts.Env, args...)
+	if err != nil {
+		return err
+	}
 	cmd.Dir = opts.ContextDir
-	cmd.Env = filterEnv(append(os.Environ(), opts.Env...), opts.OmitEnv, opts.OmitEnvPrefixes)
+	cmd.Env = filterEnv(cmd.Env, opts.OmitEnv, opts.OmitEnvPrefixes)
 	return runStreamCommand(ctx, cmd, logFile, opts.Out, logPath, "docker build")
 }
 
 // PushLocalDockerImage 推送本机镜像到仓库。
 func PushLocalDockerImage(ctx context.Context, imageRef string, out io.Writer) error {
-	cmd := exec.CommandContext(ctx, "docker", "push", imageRef)
+	cmd, err := dockerCommand(ctx, nil, "push", imageRef)
+	if err != nil {
+		return err
+	}
 	return runStreamCommand(ctx, cmd, nil, out, "", "docker push "+imageRef)
 }
 
@@ -171,7 +357,10 @@ func PullLocalDockerImage(ctx context.Context, imageRef, platform string, out io
 		args = append(args, "--platform", platform)
 	}
 	args = append(args, imageRef)
-	cmd := exec.CommandContext(ctx, "docker", args...)
+	cmd, err := dockerCommand(ctx, nil, args...)
+	if err != nil {
+		return err
+	}
 	return runStreamCommand(ctx, cmd, nil, out, "", "docker pull "+imageRef)
 }
 
@@ -267,13 +456,20 @@ func InspectLocalDockerImage(ctx context.Context, imageRef string, wantArch ...s
 	if len(wantArch) > 0 {
 		arch = DockerArch(wantArch[0])
 	}
+	runInspect := func(args ...string) ([]byte, error) {
+		cmd, err := dockerCommand(c, nil, args...)
+		if err != nil {
+			return nil, err
+		}
+		return cmd.CombinedOutput()
+	}
 	if arch != "" {
-		out, err = exec.CommandContext(c, "docker", "image", "inspect", "--platform", "linux/"+arch, "--format", format, imageRef).CombinedOutput()
+		out, err = runInspect("image", "inspect", "--platform", "linux/"+arch, "--format", format, imageRef)
 		if err != nil && strings.Contains(strings.ToLower(string(out)), "unknown flag") {
-			out, err = exec.CommandContext(c, "docker", "image", "inspect", "--format", format, imageRef).CombinedOutput()
+			out, err = runInspect("image", "inspect", "--format", format, imageRef)
 		}
 	} else {
-		out, err = exec.CommandContext(c, "docker", "image", "inspect", "--format", format, imageRef).CombinedOutput()
+		out, err = runInspect("image", "inspect", "--format", format, imageRef)
 	}
 	if err != nil {
 		msg := strings.TrimSpace(string(out))
@@ -345,7 +541,10 @@ func SaveDockerImageTar(ctx context.Context, imageRef, targetArch, outTar string
 			args = append(args, "--platform", "linux/"+DockerArch(targetArch))
 		}
 		args = append(args, "-o", outTar, imageRef)
-		cmd := exec.CommandContext(ctx, "docker", args...)
+		cmd, err := dockerCommand(ctx, nil, args...)
+		if err != nil {
+			return err
+		}
 		var errBuf bytes.Buffer
 		cmd.Stderr = &errBuf
 		if err := cmd.Run(); err != nil {
