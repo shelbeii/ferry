@@ -28,14 +28,18 @@ type FileClient struct {
 
 // FileEntry 远程目录里的一项。
 type FileEntry struct {
-	Name  string    `json:"name"`
-	Size  int64     `json:"size"`
-	Mode  string    `json:"mode"` // 如 drwxr-xr-x
-	Dir   bool      `json:"dir"`  // 目录（含指向目录的链接）
-	Link  bool      `json:"link,omitempty"`
-	MTime time.Time `json:"mtime"`
-	UID   *uint32   `json:"uid,omitempty"`
-	GID   *uint32   `json:"gid,omitempty"`
+	Name       string    `json:"name"`
+	Size       int64     `json:"size"`
+	Mode       string    `json:"mode"` // 如 drwxr-xr-x
+	Dir        bool      `json:"dir"`  // 目录（含指向目录的链接）
+	Link       bool      `json:"link,omitempty"`
+	LinkTarget string    `json:"linkTarget,omitempty"`
+	BrokenLink bool      `json:"brokenLink,omitempty"`
+	MTime      time.Time `json:"mtime"`
+	UID        *uint32   `json:"uid,omitempty"`
+	GID        *uint32   `json:"gid,omitempty"`
+	Owner      string    `json:"owner,omitempty"`
+	Group      string    `json:"group,omitempty"`
 }
 
 // WithCommands 返回共享同一底层 SFTP 会话、但绑定到新命令执行通道的 FileClient 副本。
@@ -85,6 +89,14 @@ func (c *FileClient) FileLocation(p string) (dir, focus string, err error) {
 
 // ListDir 列出远程目录：目录在前，各自按名称排序。返回规范化后的绝对路径。
 func (c *FileClient) ListDir(dir string) (string, []FileEntry, error) {
+	return c.ListDirContext(context.Background(), dir)
+}
+
+// ListDirContext 支持取消信号的目录列表。
+func (c *FileClient) ListDirContext(ctx context.Context, dir string) (string, []FileEntry, error) {
+	if ctx.Err() != nil {
+		return "", nil, ErrCanceled
+	}
 	s, err := c.sftpClient()
 	if err != nil {
 		return "", nil, err
@@ -92,7 +104,10 @@ func (c *FileClient) ListDir(dir string) (string, []FileEntry, error) {
 	if real, err := s.RealPath(dir); err == nil {
 		dir = real
 	}
-	infos, err := s.ReadDir(dir)
+	infos, err := s.ReadDirContext(ctx, dir)
+	if ctx.Err() != nil {
+		return dir, nil, ErrCanceled
+	}
 	if err != nil {
 		return dir, nil, fileErr("打开目录", dir, err)
 	}
@@ -110,17 +125,29 @@ func (c *FileClient) ListDir(dir string) (string, []FileEntry, error) {
 		out = append(out, e)
 	}
 	// 链接指向的是目录还是文件：数量较多（>= linkTargetsBatchMin，如 /usr/lib64）时一条 find -L 问清，
-	// 少量链接直接走并发 SFTP Stat，省去开 SSH exec 通道与派生子进程。
+	// 少量链接直接走并发 SFTP Stat/ReadLink，省去开 SSH exec 通道与派生子进程。
 	rest := links
 	if len(links) >= linkTargetsBatchMin {
-		rest = c.linkTargets(dir, out, links)
+		rest = c.linkTargetsContext(ctx, dir, out, links)
 	}
 	eachLimit(len(rest), 32, func(i int) {
+		if ctx.Err() != nil {
+			return
+		}
 		e := &out[rest[i]]
-		if st, err := s.Stat(path.Join(dir, e.Name)); err == nil {
+		p := path.Join(dir, e.Name)
+		if target, err := s.ReadLink(p); err == nil {
+			e.LinkTarget = target
+		}
+		if st, err := s.Stat(p); err == nil {
 			e.Dir, e.Size = st.IsDir(), st.Size()
+		} else if errors.Is(err, fs.ErrNotExist) {
+			e.BrokenLink = true
 		}
 	})
+	if ctx.Err() != nil {
+		return dir, nil, ErrCanceled
+	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Dir != out[j].Dir {
 			return out[i].Dir
@@ -137,6 +164,31 @@ func (c *FileClient) Mkdir(p string) error {
 		return err
 	}
 	return fileErr("新建文件夹", p, s.Mkdir(p))
+}
+
+// CreateFile 创建新的空普通文件；目标已存在时拒绝覆盖。
+func (c *FileClient) CreateFile(p string) error {
+	s, err := c.sftpClient()
+	if err != nil {
+		return err
+	}
+	if _, err := s.Lstat(p); err == nil {
+		return fmt.Errorf("%s 已经存在", p)
+	}
+	f, err := s.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
+	if err != nil {
+		return fileErr("新建文件", p, err)
+	}
+	return fileErr("新建文件", p, f.Close())
+}
+
+// Chmod 修改远程文件或目录权限。
+func (c *FileClient) Chmod(p string, mode os.FileMode) error {
+	s, err := c.sftpClient()
+	if err != nil {
+		return err
+	}
+	return fileErr("修改权限", p, s.Chmod(p, mode))
 }
 
 // MkdirOwned publishes a new owned directory only under trusted parents.

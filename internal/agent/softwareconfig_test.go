@@ -80,6 +80,25 @@ func TestSoftwareConfigSaveRestoreConflict(t *testing.T) {
 	}
 }
 
+func TestSoftwareConfigControlCharsStayReadOnly(t *testing.T) {
+	_, a, c := configFixture(t)
+	raw := strings.Repeat("# config comment\n", 10) + "value=\x00\n"
+	if err := os.WriteFile(c.Path, []byte(raw), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	doc, _, _, err := a.readConfig(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if doc.Unsupported != "" || doc.ReadOnly == "" || doc.Revision != "" || !strings.ContainsRune(doc.Content, '␀') {
+		t.Fatalf("含偶发控制字符的配置应保留只读说明且不可编辑：%+v", doc)
+	}
+	edited := "value=ok\n"
+	if _, err := a.saveConfig(c, &proto.SoftwareConfigRequest{Operation: "save", Revision: strings.Repeat("0", 64), Content: &edited}); err == nil {
+		t.Fatal("含控制字符的只读配置不能被保存")
+	}
+}
+
 func TestSoftwareConfigCommandRestrictsIdentity(t *testing.T) {
 	_, a, c := configFixture(t)
 	r := execConfigured(t, a, "swconfig", &proto.Request{FerryDir: a.req.FerryDir, SoftwareConfig: &proto.SoftwareConfigRequest{Instance: "cache", Operation: "read", ID: c.ID}})

@@ -221,7 +221,7 @@ var boolFlags = map[string]bool{
 	"no-rollback": true, "accept-new-host-key": true, "units": true, "h": true, "help": true, "f": true, "follow": true, "file": true, "write": true, "move": true, "from-env": true, "runs": true, "dry-run": true, "check": true, "keep-perms": true,
 	"public": true, "purge": true, "overwrite": true, "lower-case-tables": true, "main-log": true, "latest": true, "case": true, "all-files": true, "grep-all": true, "all": true, "keep-choice": true, "interrupt": true, "changes": true, "restart-docker": true,
 	"local": true, "fix-parents": true, "allow-changes": true, "major": true, "password": true, "default-key": true, "loaded-mark": true, "background": true, "sign": true, "force": true,
-	"ai": true, "restart": true, "tls": true, "page": true, "facets": true, "all-targets": true, "no-restart": true, "enable": true, "block": true, "parallel": true,
+	"ai": true, "restart": true, "tls": true, "page": true, "facets": true, "all-targets": true, "no-restart": true, "enable": true, "block": true, "parallel": true, "tail": true,
 }
 
 func parseArgs(argv []string) (*cli, error) {
@@ -1067,9 +1067,9 @@ const logsLoadedMark = "\x00ferry:loaded"
 var connCommands = map[string]bool{"software": true, "terminal": true, "files": true, "trust": true, "hostkey": true, "secret": true,
 	"pool": true, "disconnect": true, "validate": true, "inspect": true, "ai": true, "probe": true, "who": true, "server-info": true, "forward": true}
 
-// filesCmd ferry files ls|size|preview|save|mkdir|mv|rm|upload|download|compress|extract <目标> …
+// filesCmd ferry files ls|size|preview|save|mkdir|mkfile|chmod|mv|rm|upload|download|compress|extract <目标> …
 func filesCmd(e *engine.Engine, c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, fail func(error) int) int {
-	usage := errors.New("用法：ferry files ls|access|size|preview|save|mkdir|mv|rm|upload|download|compress|extract <目标> …（ferry help 查看）")
+	usage := errors.New("用法：ferry files ls|access|size|preview|save|mkdir|mkfile|chmod|mv|rm|upload|download|compress|extract <目标> …（ferry help 查看）")
 	if len(c.pos) < 2 {
 		return fail(usage)
 	}
@@ -1122,7 +1122,13 @@ func filesCmd(e *engine.Engine, c *cli, cio *cliIO, js *ui.JSON, con *ui.Console
 		if len(rest) != 1 {
 			return fail(usage)
 		}
-		p, err := e.PreviewFile(target, rest[0])
+		var p *remote.FilePreview
+		var err error
+		if c.has("tail") {
+			p, err = e.PreviewFileTail(target, rest[0])
+		} else {
+			p, err = e.PreviewFile(target, rest[0])
+		}
 		if err != nil {
 			return fail(err)
 		}
@@ -1132,7 +1138,11 @@ func filesCmd(e *engine.Engine, c *cli, cio *cliIO, js *ui.JSON, con *ui.Console
 			}
 			fmt.Fprint(cio.stdout, p.Content)
 			if p.Truncated {
-				con.Warn("文件较大，仅显示前 1 MiB；下载后可查看完整内容")
+				if p.Tail {
+					con.Warn("文件较大，仅显示末尾 1 MiB；下载后可查看完整内容")
+				} else {
+					con.Warn("文件较大，仅显示前 1 MiB；可加 --tail 查看末尾，或下载后查看完整内容")
+				}
 			}
 		}
 		return done(p, "")
@@ -1160,7 +1170,33 @@ func filesCmd(e *engine.Engine, c *cli, cio *cliIO, js *ui.JSON, con *ui.Console
 			return fail(err)
 		}
 		return done(map[string]any{"path": rest[0]}, "已新建 "+rest[0])
+	case "mkfile":
+		if len(rest) != 1 {
+			return fail(usage)
+		}
+		if err := e.CreateFile(target, rest[0]); err != nil {
+			return fail(err)
+		}
+		return done(map[string]any{"path": rest[0]}, "已新建 "+rest[0])
+	case "chmod":
+		mode := c.flags["mode"]
+		if len(rest) == 0 || mode == "" {
+			return fail(usage)
+		}
+		if err := e.ChmodFiles(target, mode, rest); err != nil {
+			return fail(err)
+		}
+		return done(map[string]any{"mode": mode, "paths": rest}, "权限已修改")
 	case "mv":
+		if dstDir := c.flags["to"]; dstDir != "" {
+			if len(rest) == 0 {
+				return fail(usage)
+			}
+			if err := e.MoveFiles(target, rest, dstDir); err != nil {
+				return fail(err)
+			}
+			return done(map[string]any{"moved": rest, "to": dstDir}, "已移动到 "+dstDir)
+		}
 		if len(rest) != 2 {
 			return fail(usage)
 		}

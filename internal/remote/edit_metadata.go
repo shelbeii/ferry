@@ -83,11 +83,17 @@ func metadataRevision(target, digest, stamp string) string {
 // PreviewEdit keeps files readable on SFTP-only servers while making the
 // unavailable metadata guarantee visible before allowing edits.
 func (c *FileClient) PreviewEdit(ctx context.Context, p string) (*FilePreview, error) {
-	doc, _, _, err := c.previewEdit(ctx, p)
+	doc, _, _, err := c.previewEdit(ctx, p, false)
 	return doc, err
 }
 
-func (c *FileClient) previewEdit(ctx context.Context, p string) (*FilePreview, string, editMetadata, error) {
+// PreviewEditTail previews the tail of large files (<= 1 MiB behaves like PreviewEdit).
+func (c *FileClient) PreviewEditTail(ctx context.Context, p string) (*FilePreview, error) {
+	doc, _, _, err := c.previewEdit(ctx, p, true)
+	return doc, err
+}
+
+func (c *FileClient) previewEdit(ctx context.Context, p string, tail bool) (*FilePreview, string, editMetadata, error) {
 	var meta editMetadata
 	s, err := c.sftpClient()
 	if err != nil {
@@ -97,7 +103,7 @@ func (c *FileClient) previewEdit(ctx context.Context, p string) (*FilePreview, s
 	if err != nil {
 		return nil, "", meta, fileErr("读取", p, err)
 	}
-	doc, _, err := readSFTPPreview(ctx, s, p, target)
+	doc, _, err := readSFTPPreview(ctx, s, p, target, tail)
 	if err != nil || doc.Revision == "" {
 		return doc, target, meta, err
 	}
@@ -136,7 +142,7 @@ func (c *FileClient) PrepareEdit(ctx context.Context, p string, edit FileEdit) (
 	if edit.Revision == "" {
 		return nil, errors.New("缺少有效的文件版本，请重新读取文件后再保存")
 	}
-	original, target, meta, err := c.previewEdit(ctx, p)
+	original, target, meta, err := c.previewEdit(ctx, p, false)
 	if err != nil {
 		return nil, err
 	}

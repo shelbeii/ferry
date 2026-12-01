@@ -16,6 +16,15 @@ type FilePreview = filetext.Document
 
 // PreviewFile 以登录用户的身份只读预览普通文件（允许指向普通文件的链接）。
 func (c *FileClient) PreviewFile(ctx context.Context, p string) (*FilePreview, error) {
+	return c.previewFileMode(ctx, p, false)
+}
+
+// PreviewFileTail 预览普通文件末尾最多 1 MiB（文件未超过上限时与 PreviewFile 一致）。
+func (c *FileClient) PreviewFileTail(ctx context.Context, p string) (*FilePreview, error) {
+	return c.previewFileMode(ctx, p, true)
+}
+
+func (c *FileClient) previewFileMode(ctx context.Context, p string, tail bool) (*FilePreview, error) {
 	if ctx.Err() != nil {
 		return nil, ErrCanceled
 	}
@@ -27,18 +36,18 @@ func (c *FileClient) PreviewFile(ctx context.Context, p string) (*FilePreview, e
 	if err != nil {
 		return nil, fileErr("读取", p, err)
 	}
-	return previewFile(ctx, s, p, target)
+	return previewFile(ctx, s, p, target, tail)
 }
 
-func previewFile(ctx context.Context, s *sftp.Client, p, target string) (*FilePreview, error) {
-	doc, st, err := readSFTPPreview(ctx, s, p, target)
+func previewFile(ctx context.Context, s *sftp.Client, p, target string, tail bool) (*FilePreview, error) {
+	doc, st, err := readSFTPPreview(ctx, s, p, target, tail)
 	if err == nil && doc.Revision != "" {
 		doc.Revision = fileRevision(target, doc.Revision, st)
 	}
 	return doc, err
 }
 
-func readSFTPPreview(ctx context.Context, s *sftp.Client, p, target string) (*FilePreview, os.FileInfo, error) {
+func readSFTPPreview(ctx context.Context, s *sftp.Client, p, target string, tail bool) (*FilePreview, os.FileInfo, error) {
 	// 在打开之前排除目录、设备、管道，避免在特殊文件上一直等待读取。
 	st, err := s.Stat(target)
 	if err != nil {
@@ -61,7 +70,12 @@ func readSFTPPreview(ctx context.Context, s *sftp.Client, p, target string) (*Fi
 	if err != nil {
 		return nil, nil, fileErr("读取", p, err)
 	}
-	out, err := readFilePreview(src)
+	var out *FilePreview
+	if tail {
+		out, err = filetext.DecodeTail(src, st.Size())
+	} else {
+		out, err = readFilePreview(src)
+	}
 	if ctx.Err() != nil {
 		return nil, nil, ErrCanceled
 	}

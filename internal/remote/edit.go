@@ -90,7 +90,7 @@ func (c *FileClient) SaveFile(ctx context.Context, p string, edit FileEdit) (*Fi
 	if err != nil {
 		return nil, fileErr("保存", p, err)
 	}
-	original, err := previewFile(ctx, s, p, target)
+	original, err := previewFile(ctx, s, p, target, false)
 	if err != nil {
 		return nil, err
 	}

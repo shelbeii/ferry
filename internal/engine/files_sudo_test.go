@@ -1,7 +1,9 @@
 package engine
 
 import (
+	"context"
 	"errors"
+	"os"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -96,6 +98,34 @@ func TestConnCachedHomeIsolatesByIdentity(t *testing.T) {
 	}
 }
 
+func TestConnCachedUserGroups(t *testing.T) {
+	cn := &conn{}
+	var calls atomic.Int32
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	cn.cachedUserGroups(canceled, func(context.Context) (map[uint32]string, map[uint32]string) {
+		calls.Add(1)
+		return nil, nil
+	})
+	if calls.Load() != 1 {
+		t.Fatalf("首次调用应触发读取：%d", calls.Load())
+	}
+	u, g := cn.cachedUserGroups(context.Background(), func(context.Context) (map[uint32]string, map[uint32]string) {
+		calls.Add(1)
+		return map[uint32]string{0: "root", 1002: "suidao3"}, map[uint32]string{1002: "suidao3"}
+	})
+	if u[1002] != "suidao3" || g[1002] != "suidao3" || calls.Load() != 2 {
+		t.Fatalf("取消后的首次成功查询应缓存结果：u=%v g=%v calls=%d", u, g, calls.Load())
+	}
+	u2, _ := cn.cachedUserGroups(context.Background(), func(context.Context) (map[uint32]string, map[uint32]string) {
+		calls.Add(1)
+		return map[uint32]string{1002: "wrong"}, nil
+	})
+	if u2[1002] != "suidao3" || calls.Load() != 2 {
+		t.Fatalf("后续应直接命中缓存：u2=%v calls=%d", u2, calls.Load())
+	}
+}
+
 func TestIsBenignFileErr(t *testing.T) {
 	if !isBenignFileErr(remote.FilePermissionError("denied")) {
 		t.Error("权限拒绝属于业务错误，不应销毁提权 SFTP")
@@ -129,5 +159,42 @@ func TestSudoRemoveScriptAndParser(t *testing.T) {
 		if k != tc.kind || i != tc.idx || ok != tc.ok {
 			t.Errorf("parseSudoRemoveLine(%q) = (%q, %d, %v), want (%q, %d, %v)", tc.line, k, i, ok, tc.kind, tc.idx, tc.ok)
 		}
+	}
+}
+
+func TestParseOctalMode(t *testing.T) {
+	for _, tc := range []struct {
+		in    string
+		mode  os.FileMode
+		label string
+	}{
+		{"644", 0o644, "644"},
+		{"0755", 0o755, "755"},
+		{"4755", 0o755 | os.ModeSetuid, "4755"},
+		{"2750", 0o750 | os.ModeSetgid, "2750"},
+		{"1777", 0o777 | os.ModeSticky, "1777"},
+	} {
+		m, l, err := parseOctalMode(tc.in)
+		if err != nil || m != tc.mode || l != tc.label {
+			t.Errorf("parseOctalMode(%q) = (%v, %q, %v), want (%v, %q, nil)", tc.in, m, l, err, tc.mode, tc.label)
+		}
+	}
+	for _, bad := range []string{"", "77", "77777", "888", "rwx", "-644"} {
+		if _, _, err := parseOctalMode(bad); err == nil {
+			t.Errorf("parseOctalMode(%q) 应当拒绝", bad)
+		}
+	}
+}
+
+func TestMoveFilesValidation(t *testing.T) {
+	e := &Engine{}
+	if err := e.MoveFiles("t", []string{"/"}, "/tmp"); err == nil {
+		t.Fatal("不能移动根目录")
+	}
+	if err := e.MoveFiles("t", []string{"/opt/app"}, "/opt/app/sub"); err == nil {
+		t.Fatal("不能把目录移入自身子目录")
+	}
+	if err := e.MoveFiles("t", []string{"/opt/app/a.log"}, "/opt/app"); err == nil {
+		t.Fatal("不能移动到原所在目录")
 	}
 }

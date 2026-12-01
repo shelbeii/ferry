@@ -61,6 +61,25 @@ func TestFilePreviewRejectsBinaryAndMalformedText(t *testing.T) {
 	}
 }
 
+func TestFilePreviewControlCharLogIsReadOnly(t *testing.T) {
+	dir := t.TempDir()
+	logLine := "2026/12/01 14:19:30.458 [E] [WTPlan.go:518] err:readObjectStart: expect { or n, but found \x00, error found in #0 byte\n"
+	if err := os.WriteFile(filepath.Join(dir, "app.log"), []byte(logLine), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c := previewTestClient(t, dir)
+	p, err := c.Files().PreviewFile(context.Background(), "app.log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Unsupported != "" || p.ReadOnly == "" || p.Revision != "" || !strings.ContainsRune(p.Content, '␀') {
+		t.Fatalf("含偶发 NUL 的日志应可只读预览且不可编辑：%+v", p)
+	}
+	if _, err := c.Files().SaveFile(context.Background(), "app.log", FileEdit{Revision: strings.Repeat("a", 64), Content: "edited"}); err == nil {
+		t.Fatal("含控制字符的只读预览文件不能被保存覆盖")
+	}
+}
+
 func TestFilePreviewTruncation(t *testing.T) {
 	for _, width := range []int{1, 2, 3} {
 		text := strings.Repeat("a", FilePreviewLimit-width) + "😀后面的内容"
@@ -130,6 +149,54 @@ func TestPreviewFileSFTP(t *testing.T) {
 	got, err := os.ReadFile(filepath.Join(dir, ".ferry-runtime.json"))
 	if err != nil || string(got) != content {
 		t.Fatal("预览不能改动原文件")
+	}
+}
+
+func TestPreviewFileTailAndListDirCancel(t *testing.T) {
+	dir := t.TempDir()
+	big := "FIRST_LINE\n" + strings.Repeat("x", FilePreviewLimit) + "\nLAST_LINE\n"
+	if err := os.WriteFile(filepath.Join(dir, "big.log"), []byte(big), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c := previewTestClient(t, dir)
+	head, err := c.Files().PreviewFile(context.Background(), "big.log")
+	if err != nil || !head.Truncated || head.Tail || !strings.HasPrefix(head.Content, "FIRST_LINE\n") {
+		t.Fatalf("开头预览异常：truncated=%v tail=%v err=%v", head.Truncated, head.Tail, err)
+	}
+	tail, err := c.Files().PreviewFileTail(context.Background(), "big.log")
+	if err != nil || !tail.Truncated || !tail.Tail || tail.Revision != "" || !strings.HasSuffix(tail.Content, "\nLAST_LINE\n") {
+		t.Fatalf("末尾预览异常：truncated=%v tail=%v rev=%q err=%v", tail.Truncated, tail.Tail, tail.Revision, err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, err := c.Files().ListDirContext(ctx, "."); !errors.Is(err, ErrCanceled) {
+		t.Fatalf("已取消的 ListDirContext 应返回 ErrCanceled：%v", err)
+	}
+}
+
+func TestParseIDMap(t *testing.T) {
+	passwd := "# comment\nroot:x:0:0:root:/root:/bin/bash\nsuidao3:x:1002:1002::/home/suidao3:/bin/bash\ndup:x:1002:1002:::\nbadline\n:x:1003:\n"
+	m := parseIDMap(strings.NewReader(passwd))
+	if m[0] != "root" || m[1002] != "suidao3" || len(m) != 2 {
+		t.Fatalf("parseIDMap 结果异常：%v", m)
+	}
+}
+
+func TestCreateFileAndChmodSFTP(t *testing.T) {
+	dir := t.TempDir()
+	c := previewTestClient(t, dir)
+	if err := c.Files().CreateFile("new.conf"); err != nil {
+		t.Fatalf("新建文件失败：%v", err)
+	}
+	if err := c.Files().CreateFile("new.conf"); err == nil || !strings.Contains(err.Error(), "已经存在") {
+		t.Fatalf("不能覆盖已有文件：%v", err)
+	}
+	if err := c.Files().Chmod("new.conf", 0o600); err != nil {
+		t.Fatalf("修改权限失败：%v", err)
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "new.conf"))
+	if err != nil || len(b) != 0 {
+		t.Fatalf("新建文件应为空：%q, %v", b, err)
 	}
 }
 

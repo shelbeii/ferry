@@ -508,7 +508,10 @@ func (a *Agent) readConfig(c proto.SoftwareConfigFile) (*filetext.Document, []by
 	if err != nil {
 		return nil, nil, "", err
 	}
-	doc.Path, doc.Size, doc.ReadOnly, doc.Backup = c.Path, st.Size(), c.ReadOnly, a.hasConfigBackup(c.ID)
+	doc.Path, doc.Size, doc.Backup = c.Path, st.Size(), a.hasConfigBackup(c.ID)
+	if c.ReadOnly != "" {
+		doc.ReadOnly = c.ReadOnly
+	}
 	if _, linked := configMetadata(st); linked && !c.InPlace && doc.ReadOnly == "" {
 		doc.ReadOnly = "此配置有多个硬链接，无法安全替换"
 	}

@@ -73,6 +73,12 @@ type conn struct {
 	homeMu    sync.Mutex
 	homeCache map[string]string
 
+	// 缓存 /etc/passwd 与 /etc/group 的 UID/GID -> 名称映射，同一连接只读一次
+	idMapMu     sync.Mutex
+	idMapLoaded bool
+	uidNames    map[uint32]string
+	gidNames    map[uint32]string
+
 	// 额外上传连接短时复用池：常驻连接池（桌面版）下连续部署免重复 SSH 握手，空闲 60 秒自动关闭
 	uploadPoolMu    sync.Mutex
 	uploadPool      []*remote.Client
@@ -365,6 +371,31 @@ func (c *conn) cachedHome(identity string, get func() (string, error)) (string, 
 		c.homeMu.Unlock()
 	}
 	return h, nil
+}
+
+func (c *conn) cachedUserGroups(ctx context.Context, load func(context.Context) (map[uint32]string, map[uint32]string)) (map[uint32]string, map[uint32]string) {
+	if c == nil {
+		return load(ctx)
+	}
+	c.idMapMu.Lock()
+	if c.idMapLoaded {
+		u, g := c.uidNames, c.gidNames
+		c.idMapMu.Unlock()
+		return u, g
+	}
+	c.idMapMu.Unlock()
+	u, g := load(ctx)
+	if ctx.Err() != nil {
+		return u, g
+	}
+	c.idMapMu.Lock()
+	if !c.idMapLoaded {
+		c.uidNames, c.gidNames = u, g
+		c.idMapLoaded = true
+	}
+	u, g = c.uidNames, c.gidNames
+	c.idMapMu.Unlock()
+	return u, g
 }
 
 func (c *conn) osRelease() string {

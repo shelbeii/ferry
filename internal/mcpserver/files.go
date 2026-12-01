@@ -32,6 +32,12 @@ type filePathIn struct {
 	Path string `json:"path" jsonschema:"服务器上的绝对路径"`
 }
 
+type filesPreviewIn struct {
+	targetIn
+	Path string `json:"path" jsonschema:"服务器上的绝对路径"`
+	Tail bool   `json:"tail,omitempty" jsonschema:"大文件超过 1 MiB 时查看末尾而非开头"`
+}
+
 type filesDownloadIn struct {
 	targetIn
 	Paths []string `json:"paths" jsonschema:"服务器上的文件或目录（绝对路径）"`
@@ -97,9 +103,9 @@ func (s *server) addFileTools(m *mcp.Server) {
 		}))
 
 	addTool(s, m, &mcp.Tool{Name: "files_preview", Title: "预览文件",
-		Description: "只读预览服务器上的文本文件（最多 1 MiB，超出时 truncated 为 true；二进制文件 unsupported 说明原因）。改文件用 write_file。",
+		Description: "只读预览服务器上的文本文件（最多 1 MiB，超出时 truncated 为 true，可传 tail: true 查看末尾；二进制文件 unsupported 说明原因）。改文件用 write_file。",
 		Annotations: readOnly},
-		logged(s, "files_preview", func(ctx context.Context, in filePathIn) (any, error) {
+		logged(s, "files_preview", func(ctx context.Context, in filesPreviewIn) (any, error) {
 			if in.Path == "" {
 				return nil, errors.New("path 是空的")
 			}
@@ -112,6 +118,9 @@ func (s *server) addFileTools(m *mcp.Server) {
 			return s.withEngineAny(ctx, in.Project, in.Target, func(e *engine.Engine, t string) (any, error) {
 				if err := e.CheckAIReadPath(t, in.Path); err != nil {
 					return nil, err
+				}
+				if in.Tail {
+					return e.PreviewFileReadOnlyTail(t, in.Path)
 				}
 				return e.PreviewFileReadOnly(t, in.Path)
 			})

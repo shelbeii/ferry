@@ -138,7 +138,7 @@ func aiSudoListTool() ai.Tool {
 			if files == nil || ai.ApprovedState(ctx) != toJSON(a) {
 				return "", fmt.Errorf("这项提权查看尚未获得当前用户确认")
 			}
-			dir, entries, err := files.ListDir(a.Path)
+			dir, entries, err := files.ListDirContext(ctx, a.Path)
 			if err != nil {
 				return "", err
 			}
@@ -177,11 +177,15 @@ func (e *Engine) aiFileTools(t *config.Target, change bool) []ai.Tool {
 	}, {
 		Name:            "files_preview",
 		UntrustedOutput: true,
-		Description:     "只读预览服务器上的文本文件（最多 1 MiB，超出时 truncated 为 true；二进制文件 unsupported 说明原因）。",
-		Schema:          schema(map[string]any{"path": str("文件的绝对路径")}, "path"),
+		Description:     "只读预览服务器上的文本文件（最多 1 MiB，超出时 truncated 为 true，可传 tail: true 查看末尾；二进制文件 unsupported 说明原因）。",
+		Schema: schema(map[string]any{
+			"path": str("文件的绝对路径"),
+			"tail": map[string]any{"type": "boolean", "description": "大文件超过 1 MiB 时查看末尾而非开头"},
+		}, "path"),
 		Run: func(ctx context.Context, in json.RawMessage) (string, error) {
 			var a struct {
 				Path string `json:"path"`
+				Tail bool   `json:"tail"`
 			}
 			if err := parseArgs(in, &a); err != nil {
 				return "", err
@@ -192,7 +196,13 @@ func (e *Engine) aiFileTools(t *config.Target, change bool) []ai.Tool {
 			if err := e.CheckAIReadPath(t.Name, a.Path); err != nil {
 				return "", err
 			}
-			d, err := e.PreviewFile(t.Name, a.Path)
+			var d *remote.FilePreview
+			var err error
+			if a.Tail {
+				d, err = e.PreviewFileReadOnlyTail(t.Name, a.Path)
+			} else {
+				d, err = e.PreviewFileReadOnly(t.Name, a.Path)
+			}
 			if err != nil {
 				return "", err
 			}

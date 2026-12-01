@@ -184,8 +184,22 @@ func (e *Engine) ListDir(target, dir string) (*DirListing, error) {
 		if err != nil {
 			return err
 		}
-		out.Path, out.Entries, err = c.ListDir(dir)
-		return err
+		out.Path, out.Entries, err = c.ListDirContext(e.ctx(), dir)
+		if err != nil {
+			return err
+		}
+		if len(out.Entries) > 0 {
+			users, groups := s.conn.cachedUserGroups(e.ctx(), c.ReadUserGroups)
+			for i := range out.Entries {
+				if out.Entries[i].UID != nil {
+					out.Entries[i].Owner = users[*out.Entries[i].UID]
+				}
+				if out.Entries[i].GID != nil {
+					out.Entries[i].Group = groups[*out.Entries[i].GID]
+				}
+			}
+		}
+		return nil
 	})
 	return &out, err
 }
@@ -228,12 +242,34 @@ func (e *Engine) PreviewFile(target, p string) (*remote.FilePreview, error) {
 	return out, err
 }
 
+// PreviewFileTail 查看大文件末尾最多 1 MiB（未超过上限时与 PreviewFile 一致）。
+func (e *Engine) PreviewFileTail(target, p string) (*remote.FilePreview, error) {
+	var out *remote.FilePreview
+	err := e.withClient(target, func(c *remote.FileClient, _ *session) error {
+		var err error
+		out, err = c.PreviewEditTail(e.ctx(), p)
+		return err
+	})
+	return out, err
+}
+
 // PreviewFileReadOnly 纯只读预览文本文件（跳过 /usr/bin/python3 元数据探测，降低 MCP/只读预览延迟）。
 func (e *Engine) PreviewFileReadOnly(target, p string) (*remote.FilePreview, error) {
 	var out *remote.FilePreview
 	err := e.withClient(target, func(c *remote.FileClient, _ *session) error {
 		var err error
 		out, err = c.PreviewFile(e.ctx(), p)
+		return err
+	})
+	return out, err
+}
+
+// PreviewFileReadOnlyTail 纯只读预览文本文件末尾最多 1 MiB。
+func (e *Engine) PreviewFileReadOnlyTail(target, p string) (*remote.FilePreview, error) {
+	var out *remote.FilePreview
+	err := e.withClient(target, func(c *remote.FileClient, _ *session) error {
+		var err error
+		out, err = c.PreviewFileTail(e.ctx(), p)
 		return err
 	})
 	return out, err
@@ -419,6 +455,113 @@ fi`
 // RenameFile 改名或移动。
 func (e *Engine) RenameFile(target, from, to string) error {
 	return e.withChange(target, "file-rename", from, "改成 "+to, func(_ *session, c *remote.FileClient) error { return c.Rename(from, to) })
+}
+
+// CreateFile 创建空文件（不覆盖已有文件）。
+func (e *Engine) CreateFile(target, p string) error {
+	if p == "" || strings.ContainsRune(p, 0) {
+		return errors.New("请提供有效的文件路径")
+	}
+	return e.withChange(target, "file-create", p, "", func(_ *session, c *remote.FileClient) error {
+		return c.CreateFile(p)
+	})
+}
+
+// MoveFiles 将一个或多个远程文件/目录移动到目标目录 dstDir 下，拒绝同名覆盖或移入自身子目录。
+func (e *Engine) MoveFiles(target string, sources []string, dstDir string) error {
+	if len(sources) == 0 || dstDir == "" || strings.ContainsRune(dstDir, 0) {
+		return errors.New("请指定要移动的项目和目标目录")
+	}
+	dstDir = path.Clean(dstDir)
+	for _, src := range sources {
+		if src == "" || strings.ContainsRune(src, 0) {
+			return errors.New("源路径无效")
+		}
+		clean := path.Clean(src)
+		if clean == "/" {
+			return errors.New("不能移动根目录")
+		}
+		if dstDir == clean || strings.HasPrefix(dstDir, clean+"/") {
+			return fmt.Errorf("不能把 %s 移动到它自身或子目录中", clean)
+		}
+		if path.Dir(clean) == dstDir {
+			return fmt.Errorf("%s 已经在目标目录中", path.Base(clean))
+		}
+	}
+	return e.withChange(target, "file-move", strings.Join(sources, "、"), "移到 "+dstDir, func(_ *session, c *remote.FileClient) error {
+		dsts := make([]string, len(sources))
+		for i, src := range sources {
+			dsts[i] = path.Join(dstDir, path.Base(path.Clean(src)))
+		}
+		exist, err := c.ExistsRemote(dsts)
+		if err != nil {
+			return err
+		}
+		if len(exist) > 0 {
+			return fmt.Errorf("目标目录已存在：%s", strings.Join(baseNames(exist), "、"))
+		}
+		for i, src := range sources {
+			if err := c.Rename(path.Clean(src), dsts[i]); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// parseOctalMode 将 3~4 位八进制权限字符串（如 644、0755、4755）转换为 Go os.FileMode。
+func parseOctalMode(raw string) (os.FileMode, string, error) {
+	s := strings.TrimSpace(raw)
+	if len(s) < 3 || len(s) > 4 {
+		return 0, "", errors.New("权限必须是 3~4 位八进制数字（如 644、755、0750）")
+	}
+	for _, ch := range s {
+		if ch < '0' || ch > '7' {
+			return 0, "", errors.New("权限必须是 3~4 位八进制数字（0-7）")
+		}
+	}
+	v, err := strconv.ParseUint(s, 8, 32)
+	if err != nil || v > 0o7777 {
+		return 0, "", errors.New("无效的八进制权限值")
+	}
+	mode := os.FileMode(v & 0o777)
+	if v&0o4000 != 0 {
+		mode |= os.ModeSetuid
+	}
+	if v&0o2000 != 0 {
+		mode |= os.ModeSetgid
+	}
+	if v&0o1000 != 0 {
+		mode |= os.ModeSticky
+	}
+	if v > 0o777 {
+		return mode, fmt.Sprintf("%04o", v), nil
+	}
+	return mode, fmt.Sprintf("%03o", v), nil
+}
+
+// ChmodFiles 修改一个或多个远程路径的权限。
+func (e *Engine) ChmodFiles(target, modeStr string, paths []string) error {
+	if len(paths) == 0 {
+		return errors.New("请指定要修改权限的路径")
+	}
+	mode, label, err := parseOctalMode(modeStr)
+	if err != nil {
+		return err
+	}
+	for _, p := range paths {
+		if p == "" || strings.ContainsRune(p, 0) {
+			return errors.New("路径无效")
+		}
+	}
+	return e.withChange(target, "file-chmod", strings.Join(paths, "、"), "权限改为 "+label, func(_ *session, c *remote.FileClient) error {
+		for _, p := range paths {
+			if err := c.Chmod(p, mode); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // CompressFiles packs files in the same directory into a new ZIP.

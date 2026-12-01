@@ -1555,6 +1555,41 @@ has "指向目录的链接算目录" '"dir":true' "$(printf '%s' "$lk" | grep -o
 has "指向文件的链接算文件" '"dir":false' "$(printf '%s' "$lk" | grep -o '{"name":"flink"[^}]*}')"
 has "指向文件的链接用目标的大小" '"size":1' "$(printf '%s' "$lk" | grep -o '{"name":"flink"[^}]*}')"
 has "断链不影响别的条目" '"name":"broken"' "$lk"
+has "列出文件解析属主与属组名" '"owner":"root","group":"root"' "$(printf '%s' "$lk" | grep -o '{"name":"real"[^}]*}')"
+has "符号链接返回目标路径" '"linkTarget":"real"' "$(printf '%s' "$lk" | grep -o '{"name":"dlink"[^}]*}')"
+has "断链标记 brokenLink" '"brokenLink":true' "$(printf '%s' "$lk" | grep -o '{"name":"broken"[^}]*}')"
+# 文件管理器新增能力端到端：mkfile / chmod / 批量 mv --to / 控制字符只读预览 / 大日志 --tail / GB18030 只读预览
+dx a 'rm -rf /opt/filemgr-e2e && mkdir -p /opt/filemgr-e2e/dest'
+t "新建空文件（mkfile）" ok '"ok":true' -- F files mkfile e2e-a /opt/filemgr-e2e/a.txt --json
+t "新建空文件不覆盖已有文件" fail "已经存在" -- F files mkfile e2e-a /opt/filemgr-e2e/a.txt --json
+t "修改权限 640（chmod）" ok '"ok":true' -- F files chmod e2e-a --mode 640 /opt/filemgr-e2e/a.txt --json
+t "服务器上权限已变为 640" ok "640" -- dx a 'stat -c %a /opt/filemgr-e2e/a.txt'
+t "修改权限支持特殊位 4755（setuid）" ok '"ok":true' -- F files chmod e2e-a --mode 4755 /opt/filemgr-e2e/a.txt --json
+t "服务器上权限已变为 4755" ok "4755" -- dx a 'stat -c %a /opt/filemgr-e2e/a.txt'
+t "新建第二个文件供批量移动" ok '"ok":true' -- F files mkfile e2e-a /opt/filemgr-e2e/b.txt --json
+t "批量移动到目标目录（mv --to）" ok '"ok":true' -- F files mv e2e-a --to /opt/filemgr-e2e/dest /opt/filemgr-e2e/a.txt /opt/filemgr-e2e/b.txt --json
+t "批量移动后目标存在且源消失" ok "moved" -- dx a 'test -f /opt/filemgr-e2e/dest/a.txt && test -f /opt/filemgr-e2e/dest/b.txt && test ! -e /opt/filemgr-e2e/a.txt && echo moved'
+t "拒绝把目录移入自身子目录" fail "自身或子目录" -- F files mv e2e-a --to /opt/filemgr-e2e/dest /opt/filemgr-e2e --json
+dx a 'python3 -c '\''
+with open("/opt/filemgr-e2e/nul.log", "wb") as f:
+    f.write("2026/12/01 [E] [WTPlan.go:518] err: expect { or n, but found \x00, error found in #0 byte\n".encode("utf-8"))
+with open("/opt/filemgr-e2e/big.log", "wb") as f:
+    f.write(b"HEAD_MARKER\n" + b"a" * (1024 * 1024 + 64) + b"\nTAIL_MARKER_2026\n")
+with open("/opt/filemgr-e2e/gbk.log", "wb") as f:
+    f.write("2026/12/01 [INFO] 服务启动成功，监听端口 8080\n配置加载完成\n".encode("gb18030"))
+'\'''
+nul_out=$(F files preview e2e-a /opt/filemgr-e2e/nul.log --json 2>&1)
+has "含偶发 NUL 的日志可只读预览" '␀' "$nul_out"
+has "含偶发 NUL 的日志标为只读" '"readOnly":' "$nul_out"
+lacks "含偶发 NUL 的日志不再报 unsupported" '"unsupported":' "$nul_out"
+tail_out=$(F files preview e2e-a /opt/filemgr-e2e/big.log --tail --json 2>&1)
+has "大日志 --tail 返回末尾标记" 'TAIL_MARKER_2026' "$tail_out"
+has "大日志 --tail 标记 tail 和 truncated" '"truncated":true,"tail":true' "$tail_out"
+gbk_out=$(F files preview e2e-a /opt/filemgr-e2e/gbk.log --json 2>&1)
+has "GB18030 日志可只读预览中文内容" '服务启动成功' "$gbk_out"
+has "GB18030 日志识别编码为 GB18030" '"encoding":"GB18030"' "$gbk_out"
+has "GB18030 日志标为只读" '"readOnly":' "$gbk_out"
+dx a 'rm -rf /opt/filemgr-e2e'
 t "删除连接" ok '"removed":"deployer-127.0.0.1"' -- env FERRY_HOME="$OUT/home" "$FERRY" connection remove deployer-127.0.0.1 --json
 
 step "服务器上已有的软件（只读查看）"

@@ -7,10 +7,11 @@ import (
 	"time"
 )
 
-// linkInfo 链接指向的东西：是不是目录、多大。
+// linkInfo 链接指向的东西：是不是目录、多大、是否断链。
 type linkInfo struct {
-	dir  bool
-	size int64
+	dir    bool
+	size   int64
+	broken bool
 }
 
 // linkTargetsCommand 一条命令列出目录里各项「类型 大小 名字」，-L 跟着链接看它指向的东西。
@@ -32,7 +33,7 @@ func parseLinkTargets(lines []string) map[string]linkInfo {
 		if err != nil {
 			continue
 		}
-		out[f[2]] = linkInfo{dir: f[0] == "d", size: n}
+		out[f[2]] = linkInfo{dir: f[0] == "d", size: n, broken: f[0] == "l"}
 	}
 	return out
 }
@@ -40,17 +41,21 @@ func parseLinkTargets(lines []string) map[string]linkInfo {
 // linkTargets 用一条命令问清这些链接指向目录还是文件，返回没问到的下标（调用方对这些再逐个 Stat）。
 // 不能执行命令（提权的文件会话）、没有 find、没权限看这个目录时，全部退回逐个问，结果和以前一样。
 func (c *FileClient) linkTargets(dir string, out []FileEntry, links []int) []int {
-	if c.run == nil || len(links) == 0 {
+	return c.linkTargetsContext(context.Background(), dir, out, links)
+}
+
+func (c *FileClient) linkTargetsContext(parent context.Context, dir string, out []FileEntry, links []int) []int {
+	if c.run == nil || len(links) == 0 || parent.Err() != nil {
 		return links
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 90*time.Second)
 	defer cancel()
 	var lines []string
 	res, err := c.run(ctx, linkTargetsCommand(dir), nil, func(line string) { lines = append(lines, line) })
 	if err != nil {
 		return links
 	}
-	_ = res // 断链、没权限时 find 会返回非零，但已经列出来的照样能用；没列到的下面逐个问
+	_ = res // 断链、没权限时 find 会返回非零，但已经列出来的照样用；没列到的下面逐个问
 	got := parseLinkTargets(lines)
 	var rest []int
 	for _, i := range links {
@@ -59,7 +64,7 @@ func (c *FileClient) linkTargets(dir string, out []FileEntry, links []int) []int
 			rest = append(rest, i)
 			continue
 		}
-		out[i].Dir, out[i].Size = v.dir, v.size
+		out[i].Dir, out[i].Size, out[i].BrokenLink = v.dir, v.size, v.broken
 	}
 	return rest
 }
