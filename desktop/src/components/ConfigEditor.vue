@@ -5,6 +5,8 @@ import { Search, Finished } from '@element-plus/icons-vue'
 import { openSearchPanel } from '@codemirror/search'
 import { forceLinting } from '@codemirror/lint'
 import { readConfig, writeConfig } from '../platform'
+import { cancelIdle, scheduleIdle, type IdleHandle } from '../idle'
+import { isMac } from '../os'
 import { ferry } from '../ferry'
 import { createEditor, locate, reveal, type FerryEditor } from '../editor/yamlEditor'
 import { diffHunks } from '../editor/configDoc'
@@ -39,7 +41,7 @@ let disposed = false
 let active = false
 let opened = false
 let readSeq = 0
-let idle: number | undefined
+let idle: IdleHandle | undefined
 let focusPending = false
 let pendingRead: { raw: string; baseline: string } | { error: string } | undefined
 
@@ -185,10 +187,10 @@ async function applyRead() {
 function prepareContent() {
   if (!active || !opened || !loaded.value || disposed) return
   if (tab.value === 'yaml' || props.focus?.length) buildEditor()
-  else if (!editor.value && idle === undefined) idle = requestIdleCallback(() => {
+  else if (!editor.value && idle === undefined) idle = scheduleIdle(() => {
     idle = undefined
     buildEditor()
-  }, { timeout: 1000 })
+  }, 1000)
   editor.value?.view.requestMeasure()
   if (focusPending && props.focus?.length && editor.value) {
     focusPending = false
@@ -224,7 +226,7 @@ function onClosing() {
   pendingRead = undefined
   refreshing.value = false
   clearTimeout(formTimer)
-  if (idle !== undefined) cancelIdleCallback(idle)
+  cancelIdle(idle)
   idle = undefined
 }
 
@@ -409,8 +411,8 @@ function cancel() {
         </template>
         <span :class="text !== original ? 'ev-warn' : 'muted'">{{ text !== original ? '已修改' : '未修改' }}</span>
         <span class="spacer" />
-        <span v-if="tab === 'yaml'" class="muted">YAML · 2 空格缩进 · Ctrl+Space 补全 · Ctrl+F 查找 · Ctrl+S 保存 · 悬停字段名查看说明</span>
-        <span v-else class="muted">表单和 YAML 是同一份内容，哪边改都行 · Ctrl+S 保存</span>
+        <span v-if="tab === 'yaml'" class="muted">YAML · 2 空格缩进 · Ctrl+Space 补全 · {{ isMac ? '⌘F' : 'Ctrl+F' }} 查找 · {{ isMac ? '⌘S' : 'Ctrl+S' }} 保存 · 悬停字段名查看说明</span>
+        <span v-else class="muted">表单和 YAML 是同一份内容，哪边改都行 · {{ isMac ? '⌘S' : 'Ctrl+S' }} 保存</span>
       </div>
     </div>
     <template #footer>

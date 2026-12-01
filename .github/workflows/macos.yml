@@ -1,6 +1,6 @@
 # macOS 安装包：在 GitHub 的 Mac 机器上构建 Apple 芯片与 Intel 两个 .dmg，结果在本次运行页面的 Artifacts 里下载。
 # 手动运行：仓库的 Actions → macOS 安装包 → Run workflow；推送 v 开头的标签时由「发布」（release.yml）调用，dmg 附到 Release 上。
-# 没有 Apple 开发者证书：应用是临时签名的，第一次打开要右键「打开」，或执行 xattr -cr /Applications/Ferry.app
+# 没有 Apple 开发者证书：应用是临时签名的；macOS 15+ 首次打开可在「系统设置 → 隐私与安全性」点击「仍要打开」，或执行 xattr -cr /Applications/Ferry.app
 name: macOS 安装包
 
 on:
@@ -49,6 +49,10 @@ jobs:
 
       - name: 测试
         run: go test ./...
+
+      - name: Rust 单元测试
+        working-directory: desktop/src-tauri
+        run: cargo test --lib
 
       - name: 构建 .dmg
         working-directory: desktop

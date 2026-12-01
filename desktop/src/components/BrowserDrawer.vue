@@ -8,6 +8,7 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { ArrowLeft, ArrowRight, RefreshRight, Close, Plus } from '@element-plus/icons-vue'
 import { ElMessageBox } from 'element-plus'
 import { isTauri } from '../platform'
+import { isMac } from '../os'
 import { browserOpen, browserRequest, uiPref, setUiPref } from '../state'
 import { toUrl, history, addVisit, removeVisit, clearHistory, siteOf, visitTime } from '../browser/address'
 
@@ -243,8 +244,8 @@ function onKey(e: KeyboardEvent) {
   else if (mod && k === 't') newTab()
   else if (mod && k === 'w') closeTab(active.value)
   else if (mod && k === 'l') focusAddress()
-  else if (e.altKey && e.key === 'ArrowLeft') action('back')
-  else if (e.altKey && e.key === 'ArrowRight') action('forward')
+  else if ((e.altKey && e.key === 'ArrowLeft') || (e.metaKey && (e.key === '[' || e.key === 'ArrowLeft'))) action('back')
+  else if ((e.altKey && e.key === 'ArrowRight') || (e.metaKey && (e.key === ']' || e.key === 'ArrowRight'))) action('forward')
   else if (mod && e.key === 'Tab' && tabs.value.length > 1) {
     const i = tabs.value.findIndex((t) => t.id === active.value)
     select(tabs.value[(i + (e.shiftKey ? -1 : 1) + tabs.value.length) % tabs.value.length].id)
@@ -361,19 +362,19 @@ onBeforeUnmount(() => {
             <path d="M1.75 8h12.5M8 1.75c-1.8 1.7-2.6 3.8-2.6 6.25S6.2 12.55 8 14.25M8 1.75c1.8 1.7 2.6 3.8 2.6 6.25S9.8 12.55 8 14.25" />
           </svg>
           <span class="tab-text">{{ label(t) }}</span>
-          <button class="tab-close" aria-label="关闭标签" title="关闭标签（Ctrl+W）" @mousedown.stop @click.stop="closeTab(t.id)">
+          <button class="tab-close" aria-label="关闭标签" :title="`关闭标签（${isMac ? '⌘W' : 'Ctrl+W'}）`" @mousedown.stop @click.stop="closeTab(t.id)">
             <el-icon><Close /></el-icon>
           </button>
         </div>
-        <button class="icon new-tab" aria-label="新标签页" title="新标签页（Ctrl+T）" @click="newTab"><el-icon><Plus /></el-icon></button>
+        <button class="icon new-tab" aria-label="新标签页" :title="`新标签页（${isMac ? '⌘T' : 'Ctrl+T'}）`" @click="newTab"><el-icon><Plus /></el-icon></button>
         <span class="gap" />
         <button class="icon" aria-label="收起浏览器" title="收起浏览器（网页留着，再打开接着用）" @click="browserOpen = false"><el-icon><Close /></el-icon></button>
       </div>
       <div class="nav">
-        <button class="icon" :disabled="blank" aria-label="后退" title="后退（Alt+←）" @click="action('back')"><el-icon><ArrowLeft /></el-icon></button>
-        <button class="icon" :disabled="blank" aria-label="前进" title="前进（Alt+→）" @click="action('forward')"><el-icon><ArrowRight /></el-icon></button>
+        <button class="icon" :disabled="blank" aria-label="后退" :title="`后退（${isMac ? '⌘[' : 'Alt+←'}）`" @click="action('back')"><el-icon><ArrowLeft /></el-icon></button>
+        <button class="icon" :disabled="blank" aria-label="前进" :title="`前进（${isMac ? '⌘]' : 'Alt+→'}）`" @click="action('forward')"><el-icon><ArrowRight /></el-icon></button>
         <button v-if="current?.loading" class="icon" aria-label="停止" title="停止加载" @click="action('stop')"><el-icon><Close /></el-icon></button>
-        <button v-else class="icon" :disabled="blank" aria-label="刷新" title="刷新（F5）" @click="action('reload')"><el-icon><RefreshRight /></el-icon></button>
+        <button v-else class="icon" :disabled="blank" aria-label="刷新" :title="`刷新（${isMac ? '⌘R' : 'F5'}）`" @click="action('reload')"><el-icon><RefreshRight /></el-icon></button>
         <input
           ref="input"
           v-model="address"

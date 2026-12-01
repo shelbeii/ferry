@@ -44,8 +44,8 @@ const lightTheme = EditorView.theme({
 const commonTheme = EditorView.theme({
   '&': { height: '100%', fontSize: '13px' },
   '&.cm-focused': { outline: 'none' },
-  '.cm-scroller': { fontFamily: "'Cascadia Mono', Consolas, 'Courier New', monospace", lineHeight: '1.55' },
-  '.cm-tooltip.cm-tooltip-autocomplete > ul': { fontFamily: "'Cascadia Mono', Consolas, monospace" },
+  '.cm-scroller': { fontFamily: "'SF Mono', Menlo, Monaco, 'Cascadia Mono', Consolas, 'Courier New', monospace", lineHeight: '1.55' },
+  '.cm-tooltip.cm-tooltip-autocomplete > ul': { fontFamily: "'SF Mono', Menlo, Monaco, 'Cascadia Mono', Consolas, monospace" },
 })
 const dialects = { mysql: MySQL, postgres: PostgreSQL, sqlserver: MSSQL, sqlite: SQLite, clickhouse: MySQL, dm: PostgreSQL, kingbase: PostgreSQL }
 

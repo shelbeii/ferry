@@ -1,6 +1,7 @@
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { invoke } from '@tauri-apps/api/core'
 import { isTauri } from './platform'
+import { isMac } from './os'
 import { isDarkTheme, isResolvedTheme, type ResolvedTheme } from './theme'
 
 function normalizeTheme(theme: ResolvedTheme | boolean): ResolvedTheme {
@@ -71,7 +72,8 @@ export async function waitForAppIcon(): Promise<void> {
 export function syncAppIcon(input: ResolvedTheme | boolean, options: SyncAppIconOptions = {}): Promise<void> {
   const theme = normalizeTheme(input)
   syncFavicon(theme)
-  if (!isTauri) return Promise.resolve()
+  // macOS 窗口无独立图标且 Dock 图标由 .app Bundle 决定，跳过无意义的 PNG 拉取与原生 setIcon 调用。
+  if (!isTauri || isMac) return Promise.resolve()
   // 同一个主题正在做或已经做完：不重新来一遍（保存设置、切换项目、启动时读到正式设置都会再要求一次同样的主题，
   // 重来会重新扫快捷方式，并把等着刷新任务栏的那 2.5 秒从头算）
   if (requestedTheme === theme) return latestUpdate

@@ -13,6 +13,7 @@ import {
   selectMatches,
   setSearchQuery,
 } from '@codemirror/search'
+import { isMac } from '../os'
 
 /** 最多数到这么多个匹配，再多显示「999+」 */
 const COUNT_MAX = 999
@@ -75,7 +76,7 @@ class FerrySearchPanel implements Panel {
         this.count,
         button('上一个', '上一个（Shift+Enter）', () => findPrevious(view)),
         button('下一个', '下一个（Enter）', () => findNext(view)),
-        button('全部选中', '选中全部匹配（Alt+Enter），可同时编辑', () => selectMatches(view)),
+        button('全部选中', `选中全部匹配（${isMac ? '⌥Enter' : 'Alt+Enter'}），可同时编辑`, () => selectMatches(view)),
         el('span', { class: 'fs-spacer' }),
         close,
       ),
@@ -85,7 +86,7 @@ class FerrySearchPanel implements Panel {
         el('div', { class: 'fs-field' }, this.replace),
         el('span', { class: 'fs-count fs-count-blank' }),
         button('替换', '替换当前匹配并跳到下一个（Enter）', () => replaceNext(view)),
-        button('全部替换', '替换全部匹配（Ctrl+Alt+Enter）', () => replaceAll(view)),
+        button('全部替换', `替换全部匹配（${isMac ? '⌘⌥Enter' : 'Ctrl+Alt+Enter'}）`, () => replaceAll(view)),
       ),
     )
     this.show(this.query)
@@ -115,7 +116,7 @@ class FerrySearchPanel implements Panel {
       this.view.focus()
     } else if (e.key === 'Enter') {
       e.preventDefault()
-      if (e.ctrlKey && e.altKey) replaceAll(this.view)
+      if ((e.ctrlKey || e.metaKey) && e.altKey) replaceAll(this.view)
       else if (e.altKey) selectMatches(this.view)
       else if (inReplace && !e.shiftKey) replaceNext(this.view)
       else if (e.shiftKey) findPrevious(this.view)
@@ -211,7 +212,7 @@ const panelTheme = EditorView.theme({
     borderRadius: '4px',
     background: 'var(--el-bg-color)',
     color: 'var(--el-text-color-primary)',
-    fontFamily: "'Cascadia Mono', Consolas, monospace",
+    fontFamily: "'SF Mono', Menlo, Monaco, 'Cascadia Mono', Consolas, monospace",
     fontSize: '13px',
     outline: 'none',
     transition: 'border-color .15s',
@@ -230,7 +231,7 @@ const panelTheme = EditorView.theme({
     background: 'transparent',
     color: 'var(--el-text-color-secondary)',
     fontSize: '12px',
-    fontFamily: "'Cascadia Mono', Consolas, monospace",
+    fontFamily: "'SF Mono', Menlo, Monaco, 'Cascadia Mono', Consolas, monospace",
     cursor: 'pointer',
   },
   '.ferry-search .fs-toggle:hover': { background: 'var(--el-fill-color)', color: 'var(--el-text-color-primary)' },

@@ -9,7 +9,7 @@ mod shellicon;
 mod windowchrome;
 
 use std::path::Path;
-#[cfg(not(target_os = "macos"))]
+#[cfg(any(not(target_os = "macos"), test))]
 use std::path::PathBuf;
 
 use tauri::{WebviewUrl, WebviewWindowBuilder};
@@ -276,8 +276,22 @@ pub fn run() {
             }
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("启动 Ferry 失败");
+        .build(tauri::generate_context!())
+        .expect("启动 Ferry 失败")
+        .run(|app, event| {
+            // macOS 上窗口被隐藏（⌘H）或最小化后，点击 Dock 图标重新显示并聚焦主窗口
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = event {
+                use tauri::Manager;
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.unminimize();
+                    let _ = w.show();
+                    let _ = w.set_focus();
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = (app, event);
+        });
 }
 
 #[cfg(test)]

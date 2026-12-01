@@ -1,6 +1,7 @@
 import { watch } from 'vue'
+import { cancelIdle, scheduleIdle, type IdleHandle } from '../idle'
 import { buttonPressScale, createSprings, fitButtonAxis, rubber } from './optics'
-import { glass, lensImage, reducedMotion } from './runtime'
+import { glass, lensImage, reducedMotion, svgBackdropSupported } from './runtime'
 import './buttons.css'
 
 // 事件委托也覆盖挂在 body 上的 ElMessageBox、el-popconfirm 和按需渲染的按钮。
@@ -17,7 +18,7 @@ interface Motion {
   compact: boolean
   glow: HTMLElement
   effect?: HTMLElement
-  idle?: number
+  idle?: IdleHandle
   original: { translate: string; scale: string; position: string }
   x: number
   y: number
@@ -72,7 +73,7 @@ function visibleArea(parents: Motion['clips']) {
 /** 普通按钮只给当前按住的那一颗挂折射层，长表格里的其他按钮只画材质。 */
 function addLens(button: HTMLElement, effect: HTMLElement) {
   const width = button.offsetWidth, height = button.offsetHeight
-  if (width < 2 || height < 2 || !glass.refraction) return
+  if (width < 2 || height < 2 || !glass.refraction || !svgBackdropSupported) return
   const radius = Math.min(width / 2, height / 2, parseFloat(getComputedStyle(button).borderTopLeftRadius) || 0)
   const bezel = Math.max(3, Math.min(18, Math.min(width, height) * .3))
   const lens = lensImage({ width, height, radius, bezel, edge: bezel * .85, magnify: 0 })
@@ -154,7 +155,7 @@ function reset() {
   for (const index of [0, 1, 2]) springs.jump(index, 0)
   if (layoutFrame !== undefined) cancelAnimationFrame(layoutFrame)
   layoutFrame = undefined
-  if (motion.idle !== undefined) cancelIdleCallback(motion.idle)
+  cancelIdle(motion.idle)
   const { button, glow, effect, original } = motion
   delete button.dataset.glassMoving
   button.style.translate = original.translate
@@ -198,10 +199,10 @@ function begin(button: HTMLElement, trigger: Trigger) {
   const px = 'x' in trigger ? (trigger.x - box.left) / box.width * 100 : 50
   const py = 'y' in trigger ? (trigger.y - box.top) / box.height * 100 : 50
   glow.style.backgroundPosition = `${100 - px}% ${100 - py}%`
-  if (effect) motion.idle = requestIdleCallback(() => {
+  if (effect && svgBackdropSupported) motion.idle = scheduleIdle(() => {
     motion.idle = undefined
     if (active === motion && motion.trigger) addLens(button, effect)
-  }, { timeout: 250 })
+  }, 250)
   springs.to(0, 1)
 }
 

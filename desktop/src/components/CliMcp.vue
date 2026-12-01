@@ -4,6 +4,7 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { CopyDocument, Document, Refresh, Tools } from '@element-plus/icons-vue'
 import { call, time, type Inspect } from '../ferry'
+import { isMac } from '../os'
 import { projects } from '../state'
 import McpCallsDialog from './McpCallsDialog.vue'
 import McpToolsDialog from './McpToolsDialog.vue'
@@ -238,6 +239,7 @@ async function copy(text: string, what: string) {
 // ---------------------------------------------------------------- MCP
 
 const exe = computed(() => status.value?.exe ?? 'ferry')
+const macSymlinkCmd = computed(() => `mkdir -p ~/.local/bin && ln -sf ${shellArg(exe.value)} ~/.local/bin/ferry`)
 const tool = ref('claude')
 
 const json = (v: unknown) => JSON.stringify(v, null, 2)
@@ -392,11 +394,16 @@ onMounted(() => {
           <GlassButton v-if="status.inPath" size="small" class="ml" :loading="busy" @click="setPath(false)">移除</GlassButton>
           <GlassButton v-else size="small" tone="primary" class="ml" :loading="busy" @click="setPath(true)">加入 PATH</GlassButton>
         </template>
-        <span v-else class="muted">这个系统上请自己把 <span class="mono">{{ status.dir }}</span> 加进 PATH</span>
+        <template v-else-if="isMac">
+          <span class="muted">建议建软链到 PATH（避免直接把 <span class="mono">.app/Contents/MacOS</span> 加入 PATH）：</span>
+          <span class="mono">{{ macSymlinkCmd }}</span>
+          <el-button link :icon="CopyDocument" class="ml" @click="copy(macSymlinkCmd, '命令')" />
+        </template>
+        <span v-else class="muted">这个系统上请自己把 <span class="mono">{{ status.dir }}</span> 加进 PATH，或为 <span class="mono">{{ status.exe }}</span> 建软链</span>
       </el-descriptions-item>
     </el-descriptions>
     <p class="muted small">
-      加入 PATH 后，在 cmd、PowerShell 里可以直接输入 <span class="mono">ferry status 目标</span> 这样的命令（只改当前用户的设置，重新打开的命令行窗口才生效）。命令行用的数据（已信任的服务器、密钥、设置）和桌面版是同一份。
+      {{ isMac ? '配置好后，在终端（zsh / bash）里可以直接输入 ' : '加入 PATH 后，在 cmd、PowerShell 里可以直接输入 ' }}<span class="mono">ferry status 目标</span>{{ isMac ? ' 这样的命令（需确保 ~/.local/bin 在 PATH 中，或改链到 /usr/local/bin/ferry）。' : ' 这样的命令（只改当前用户的设置，重新打开的命令行窗口才生效）。' }}命令行用的数据（已信任的服务器、密钥、设置）和桌面版是同一份。
     </p>
 
     <h4>MCP：让编程软件使用 Ferry</h4>

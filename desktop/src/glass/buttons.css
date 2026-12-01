@@ -125,6 +125,7 @@ html.dark .cg-glow {
     inset: 0;
     border-radius: inherit;
     opacity: var(--cg-action-optics);
+    -webkit-backdrop-filter: blur(calc(2px * var(--cg-blur-k, 1))) saturate(1.12);
     backdrop-filter: blur(calc(2px * var(--cg-blur-k, 1))) var(--cg-pressed-lens,) saturate(1.12);
     content: '';
   }

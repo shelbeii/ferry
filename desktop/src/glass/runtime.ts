@@ -1,6 +1,10 @@
 // 液态玻璃在浏览器里的部分：全局参数、位移图缓存、跟随指针的高光、自适应明暗。
 import { reactive, watchEffect } from 'vue'
+import { supportsSvgBackdropFilter } from '../os'
 import { lensField, type LensSpec } from './optics'
+
+/** 当前引擎是否支持在 backdrop-filter 中挂载 SVG 位移滤镜（Chromium 支持，WebKit/macOS WKWebView 不支持）。 */
+export const svgBackdropSupported = supportsSvgBackdropFilter()
 
 /** 新装时玻璃的透明度：比较通透，列表从工具栏下面滑过时看得见后面的字（和 Go 的 settings.DefaultGlassTransparency 一致） */
 export const GLASS_TRANSPARENCY_DEFAULT = 90

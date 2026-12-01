@@ -209,6 +209,7 @@ html.cg-on :is(.el-dialog, .el-drawer:not(.db-drawer, .browser-drawer)) .el-desc
 html.cg-on :is(.el-dialog, .el-drawer:not(.db-drawer, .browser-drawer)) .el-table:is(.is-scrolling-left, .is-scrolling-middle) .el-table__body-wrapper .el-table-fixed-column--right,
 html.cg-on :is(.el-dialog, .el-drawer:not(.db-drawer, .browser-drawer)) .el-table:is(.is-scrolling-right, .is-scrolling-middle) .el-table__body-wrapper .el-table-fixed-column--left {
   background: var(--ferry-overlay-glass);
+  -webkit-backdrop-filter: blur(12px);
   backdrop-filter: blur(12px);
 }
 /* 行号、折叠标记和代码共用底色，当前行的高亮贯穿两边。 */

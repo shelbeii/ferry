@@ -369,10 +369,10 @@ const lightTheme = EditorView.theme({
 
 const commonTheme = EditorView.theme({
   '&': { height: '100%', fontSize: '13px' },
-  '.cm-scroller': { fontFamily: "'Cascadia Mono', Consolas, 'Courier New', monospace", lineHeight: '1.55' },
+  '.cm-scroller': { fontFamily: "'SF Mono', Menlo, Monaco, 'Cascadia Mono', Consolas, 'Courier New', monospace", lineHeight: '1.55' },
   '.cm-ferry-doc': { padding: '6px 10px', maxWidth: '460px', lineHeight: '1.5', fontSize: '12.5px', whiteSpace: 'pre-line' },
   '.cm-ferry-doc-title': { fontWeight: '600', marginBottom: '2px' },
-  '.cm-tooltip.cm-tooltip-autocomplete > ul': { fontFamily: "'Cascadia Mono', Consolas, monospace" },
+  '.cm-tooltip.cm-tooltip-autocomplete > ul': { fontFamily: "'SF Mono', Menlo, Monaco, 'Cascadia Mono', Consolas, monospace" },
 })
 
 export function createEditor(o: EditorOptions): FerryEditor {

@@ -3,7 +3,8 @@
 // 边缘高光层、内容。内容是普通 DOM，不经过任何滤镜，文字始终清晰。
 // 设置里关掉「液态玻璃效果」时（glass.enabled 为 false）变成普通的实心底，不做任何计算和监听。
 import { computed, inject, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, useId, watch } from 'vue'
-import { cachedLensImage, glass, lensImage, trackLight, trackTone, viewport, type LensImage } from '../../glass/runtime'
+import { cancelIdle, scheduleIdle, type IdleHandle } from '../../idle'
+import { cachedLensImage, glass, lensImage, svgBackdropSupported, trackLight, trackTone, viewport, type LensImage } from '../../glass/runtime'
 import { glassMotionKey } from '../../glass/context'
 import type { LensSpec } from '../../glass/optics'
 
@@ -47,7 +48,7 @@ const style = computed(() => ({
 
 function lensSpec(): LensSpec | null {
   const { width, height } = size.value
-  if (!glass.enabled || width < 2 || height < 2) return null
+  if (!glass.enabled || !svgBackdropSupported || width < 2 || height < 2) return null
   const bezel = props.bezel ?? Math.max(6, Math.min(26, Math.min(width, height) * .32))
   return { width, height, radius: radius.value, bezel, edge: bezel * .85, magnify: props.magnify }
 }
@@ -58,10 +59,10 @@ function refresh() {
 // 生成位移图要逐像素计算，不放在抽屉滑出、拖动窗口的那几帧里：生成过的直接用；没生成过的等浏览器空下来
 // （最多等 0.3 秒）再算，这期间先只有磨砂、或拉伸着用旧图。尺寸还在变时等它停下来
 let pending: number | undefined
-let idle: number | undefined
+let idle: IdleHandle | undefined
 function cancelRefresh() {
   clearTimeout(pending)
-  if (idle !== undefined) cancelIdleCallback(idle)
+  cancelIdle(idle)
   pending = idle = undefined
 }
 function queueRefresh() {
@@ -72,7 +73,7 @@ function queueRefresh() {
   if (paused.value) return
   pending = window.setTimeout(() => {
     pending = undefined
-    idle = requestIdleCallback(() => { idle = undefined; refresh() }, { timeout: 300 })
+    idle = scheduleIdle(() => { idle = undefined; refresh() }, 300)
   }, image.value ? 150 : 0)
 }
 

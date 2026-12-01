@@ -21,12 +21,14 @@ const modules = [
   () => import('./components/BusyDialog.vue'),
 ]
 
+import { scheduleIdle } from './idle'
+
 /** 启动 delay 毫秒后开始，每次空闲加载一个，不和启动、用户操作抢时间 */
 export function preloadLater(delay = 1500) {
   let next = 0
   const one = () => {
     if (next >= modules.length) return
-    requestIdleCallback(() => { modules[next++]().catch(() => {}).finally(one) }, { timeout: 5000 })
+    scheduleIdle(() => { modules[next++]().catch(() => {}).finally(one) }, 5000)
   }
   setTimeout(one, delay)
 }

@@ -15,6 +15,7 @@ import { THEMES } from '../theme'
 import { normalizeAiStreamEffect } from '../aiStreamEffect'
 import AiStreamEffectPicker from './AiStreamEffectPicker.vue'
 import { appInfo, browserDataUsage, clearBrowserData, clearUiCache, isTauri, uiCacheUsage, openUrl, pickDir, pickFile, reveal } from '../platform'
+import { isMac } from '../os'
 import { clearHistory } from '../browser/address'
 import { glass, GLASS_TRANSPARENCY_DEFAULT } from '../glass/runtime'
 import { setParticles } from '../fx/dialogParticles'
@@ -1031,7 +1032,7 @@ async function pickKeyDir() {
         <GlassButton :icon="Plus" size="small" @click="envRows.push({ key: '', value: '' })">添加变量</GlassButton>
         <h4>加到 PATH 最前面的目录</h4>
         <div v-for="(_, i) in pathRows" :key="'p' + i" class="kv">
-          <el-input v-model="pathRows[i]" class="mono" placeholder="如 D:\Maven\bin" />
+          <el-input v-model="pathRows[i]" class="mono" :placeholder="isMac ? '如 /opt/homebrew/bin' : '如 D:\\Maven\\bin'" />
           <el-button :icon="Delete" link type="danger" @click="pathRows.splice(i, 1)" />
         </div>
         <GlassButton :icon="Plus" size="small" @click="addPathDir">添加目录</GlassButton>

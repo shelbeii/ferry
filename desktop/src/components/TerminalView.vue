@@ -9,6 +9,7 @@ import '@xterm/xterm/css/xterm.css'
 import { FolderOpened, RefreshRight } from '@element-plus/icons-vue'
 import FilesDrawer from './FilesDrawer.vue'
 import { isSecretKind, latencyInfo, latencyTip, openTerminal, type FerryLine, type FerryResult, type TerminalProc } from '../ferry'
+import { terminalKeyAction } from '../os'
 import { resolvedTheme, secretRequest, trustRequest, trustedTick, type TermTab } from '../state'
 import { themeDef } from '../theme'
 
@@ -83,17 +84,16 @@ onMounted(() => {
   term.onBinary((d) => proc?.inputBinary(d))
   term.onResize(({ cols, rows }) => proc?.resize(cols, rows))
 
-  // 复制粘贴：选中文字时 Ctrl+C 复制（没选中时照常是中断）；Ctrl+Shift+C 复制；Ctrl+V / Ctrl+Shift+V 粘贴
+  // 复制粘贴：macOS 用 ⌘C / ⌘V（Ctrl+C 始终透传 SIGINT）；Windows / Linux 有选区时 Ctrl+C 复制，Ctrl+Shift+C 复制，Ctrl+V 粘贴
   term.attachCustomKeyEventHandler((e) => {
-    if (e.type !== 'keydown' || !e.ctrlKey || e.altKey || e.metaKey) return true
-    const k = e.key.toLowerCase()
-    if (k === 'c' && (e.shiftKey || term.hasSelection())) {
+    const action = terminalKeyAction(e, term.hasSelection())
+    if (action === 'copy') {
       // 交给浏览器：触发复制事件，由 xterm 把选中的文字放进剪贴板（不需要剪贴板权限）
       afterCopy()
       return false
     }
     // 交给浏览器：触发粘贴事件，由 xterm 送给服务器
-    if (k === 'v') return false
+    if (action === 'paste') return false
     return true
   })
 
