@@ -50,13 +50,14 @@ jobs:
       - name: 测试
         run: go test ./...
 
-      - name: Rust 单元测试
-        working-directory: desktop/src-tauri
-        run: cargo test --lib
-
       - name: 构建 .dmg
         working-directory: desktop
         run: npx tauri build --target ${{ matrix.target }} --bundles dmg
+
+      - name: Rust 单元测试
+        if: matrix.target == 'aarch64-apple-darwin'
+        working-directory: desktop/src-tauri
+        run: cargo test --lib
 
       - uses: actions/upload-artifact@v7
         with:
