@@ -170,3 +170,78 @@ WHERE name = ? COLLATE NOCASE AND type IN ('table', 'view')`, table).Scan(&ti.Ty
 	}
 	return ti, rows.Err()
 }
+
+// RemoteSQLiteFetcher 由 engine.Tunnel 实现，用于从 SSH 服务器拉取 SQLite 一致性只读快照。
+type RemoteSQLiteFetcher interface {
+	FetchSQLiteSnapshot(ctx context.Context, remotePath, localDest string) error
+}
+
+func (cl *Client) sqliteFile() string {
+	cl.mu.Lock()
+	defer cl.mu.Unlock()
+	if cl.sqliteTemp != "" {
+		return cl.sqliteTemp
+	}
+	return cl.Conn.File
+}
+
+func removeSQLiteTemp(p string) {
+	if p == "" {
+		return
+	}
+	for _, suf := range []string{"", "-wal", "-shm", "-journal"} {
+		_ = os.Remove(p + suf)
+	}
+}
+
+func (cl *Client) fetchRemoteSQLiteLocked(ctx context.Context) error {
+	fetcher, ok := cl.tn.(RemoteSQLiteFetcher)
+	if !ok {
+		return errors.New("当前连接通道不支持拉取远程 SQLite 快照")
+	}
+	f, err := os.CreateTemp("", "ferry-sqlite-*.db")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	_ = f.Close()
+	if err := fetcher.FetchSQLiteSnapshot(ctx, cl.Conn.File, tmp); err != nil {
+		removeSQLiteTemp(tmp)
+		return err
+	}
+	old := cl.sqliteTemp
+	cl.sqliteTemp = tmp
+	removeSQLiteTemp(old)
+	return nil
+}
+
+// RefreshSQLite 重新从 SSH 服务器拉取远程 SQLite 的最新只读快照并重置连接池。
+func (cl *Client) RefreshSQLite(ctx context.Context) error {
+	if cl.Conn.Kind != SQLite || cl.Conn.Via == nil {
+		return errors.New("只有经 SSH 连接的远程 SQLite 需要刷新快照")
+	}
+	cl.mu.Lock()
+	if cl.closed {
+		cl.mu.Unlock()
+		return errors.New("连接已关闭，请重试")
+	}
+	for k, s := range cl.sessions {
+		_ = s.conn.Close()
+		delete(cl.sessions, k)
+	}
+	for k, db := range cl.dbs {
+		_ = db.Close()
+		delete(cl.dbs, k)
+	}
+	cl.tiCache = nil
+	err := cl.fetchRemoteSQLiteLocked(ctx)
+	cl.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	db, err := cl.DB(ctx, "")
+	if err != nil {
+		return err
+	}
+	return pingVersion(ctx, cl, db)
+}

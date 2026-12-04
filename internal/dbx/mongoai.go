@@ -166,7 +166,7 @@ func (cl *Client) aiMongoQuery(ctx context.Context, db, src string, limit int) (
 	ctx, cancel := context.WithTimeout(ctx, AITimeout)
 	defer cancel()
 	start := time.Now()
-	cursor, err := cl.mongoFind(ctx, db, in.Collection, string(in.Filter), in.Skip, int64(limit+1))
+	cursor, err := cl.mongoFind(ctx, db, in.Collection, MongoFindOptions{Filter: string(in.Filter)}, in.Skip, int64(limit+1))
 	if err != nil {
 		return nil, err
 	}

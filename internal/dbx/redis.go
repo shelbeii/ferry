@@ -145,7 +145,7 @@ func (cl *Client) redisPing(ctx context.Context) error {
 	cl.Version = strings.TrimSpace(name + " " + v)
 	if m["redis_mode"] == "cluster" {
 		cl.redisCluster = true
-		cl.Version += "（集群模式，只看这一个节点）"
+		cl.Version += "（集群模式）"
 	}
 	return nil
 }

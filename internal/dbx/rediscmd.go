@@ -327,6 +327,10 @@ func (cl *Client) RedisCommand(ctx context.Context, sid string, db int, line str
 	}
 	write := !cl.redisReadOnlyOK(cctx, r, args)
 	v, err := conn.Do(cctx, xs...).Result()
+	if cl.redisCluster && isRedisClusterRedirect(err) {
+		// 集群模式下遇 MOVED / ASK 自动经 ClusterClient 路由到正确槽位节点
+		v, err = cl.redisClusterClient().Do(cctx, xs...).Result()
+	}
 	out := &RedisCmdResult{DB: db, Write: write}
 	var re redis.Error
 	switch {

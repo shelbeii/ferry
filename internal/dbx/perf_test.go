@@ -179,6 +179,8 @@ func TestTableInfoCachedAndInvalidation(t *testing.T) {
 			}, nil
 		case strings.Contains(q, "SHOW CREATE TABLE"):
 			return []string{"Table", "Create Table"}, [][]driver.Value{{"t", "CREATE TABLE `t` (`id` bigint PRIMARY KEY)"}}, nil
+		case strings.Contains(q, "information_schema.TRIGGERS"):
+			return []string{"TRIGGER_NAME", "EVENT_OBJECT_TABLE", "ACTION_TIMING", "EVENT_MANIPULATION", "ACTION_ORIENTATION", "CREATED", "ACTION_STATEMENT"}, nil, nil
 		default:
 			return nil, nil, errors.New("unexpected query: " + q)
 		}
@@ -189,15 +191,15 @@ func TestTableInfoCachedAndInvalidation(t *testing.T) {
 	if _, err := cl.TableInfo(context.Background(), "app", "", "t"); err != nil {
 		t.Fatal(err)
 	}
-	if metaQueries.Load() != 4 {
-		t.Fatalf("首次 TableInfo 应发 4 条元数据查询，实际 %d", metaQueries.Load())
+	if metaQueries.Load() != 5 {
+		t.Fatalf("首次 TableInfo 应发 5 条元数据查询，实际 %d", metaQueries.Load())
 	}
 
 	// TTL 内调用 TableInfoCached 命中缓存，0 次新查询
 	if _, err := cl.TableInfoCached(context.Background(), "app", "", "t", 30*time.Second); err != nil {
 		t.Fatal(err)
 	}
-	if metaQueries.Load() != 4 {
+	if metaQueries.Load() != 5 {
 		t.Fatalf("TableInfoCached 应命中缓存，实际总查询数 %d", metaQueries.Load())
 	}
 
@@ -206,7 +208,7 @@ func TestTableInfoCachedAndInvalidation(t *testing.T) {
 	if _, err := cl.TableInfoCached(context.Background(), "app", "", "t", 30*time.Second); err != nil {
 		t.Fatal(err)
 	}
-	if metaQueries.Load() != 8 {
+	if metaQueries.Load() != 10 {
 		t.Fatalf("失效后应重新查询，实际总查询数 %d", metaQueries.Load())
 	}
 }

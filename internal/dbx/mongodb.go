@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"sort"
 	"strings"
@@ -121,9 +122,11 @@ func (cl *Client) mongoDatabaseName(dbName string) string {
 }
 
 type MongoFindOptions struct {
-	Filter string `json:"filter,omitempty"` // Extended JSON 对象
-	Skip   int64  `json:"skip,omitempty"`
-	Limit  int64  `json:"limit,omitempty"`
+	Filter     string `json:"filter,omitempty"`     // Extended JSON 对象
+	Sort       string `json:"sort,omitempty"`       // Extended JSON 排序对象，例如 {"createdAt": -1}
+	Projection string `json:"projection,omitempty"` // Extended JSON 投影对象，例如 {"name": 1, "status": 1}
+	Skip       int64  `json:"skip,omitempty"`
+	Limit      int64  `json:"limit,omitempty"`
 }
 
 type MongoDocument struct {
@@ -136,20 +139,58 @@ type MongoResult struct {
 	More      bool            `json:"more"`
 }
 
-func mongoFilter(src string) (bson.D, error) {
-	src = strings.TrimSpace(src)
-	if src == "" {
-		return bson.D{}, nil
-	}
-	var filter bson.D
-	data := []byte(src)
-	if src[0] != '{' || !json.Valid(data) || bson.UnmarshalExtJSON(data, false, &filter) != nil {
-		return nil, errors.New("MongoDB 筛选条件须是一个合法的 Extended JSON 对象")
-	}
-	return filter, nil
+type MongoIndexInfo struct {
+	Name   string `json:"name"`
+	Keys   string `json:"keys"`
+	Unique bool   `json:"unique,omitempty"`
+	Sparse bool   `json:"sparse,omitempty"`
+	TTL    *int32 `json:"ttl,omitempty"`
 }
 
-func (cl *Client) mongoFind(ctx context.Context, db, collection, filter string, skip, limit int64) (*mongo.Cursor, error) {
+type MongoWriteReq struct {
+	// Op: insert | replace | update | delete | create-index | drop-index
+	Op        string `json:"op"`
+	Document  string `json:"document,omitempty"`  // insert / replace 的 Extended JSON 文档
+	Filter    string `json:"filter,omitempty"`    // replace / update / delete 的筛选条件（必填非空对象）
+	Update    string `json:"update,omitempty"`    // update 的更新表达式（如 {"$set": {...}}）
+	IndexKeys string `json:"indexKeys,omitempty"` // create-index 的键定义（如 {"email": 1}）
+	IndexName string `json:"indexName,omitempty"` // create-index（可选）/ drop-index（必填）
+	Unique    bool   `json:"unique,omitempty"`    // create-index 是否唯一索引
+}
+
+type MongoWriteResult struct {
+	Op         string `json:"op"`
+	Matched    int64  `json:"matched,omitempty"`
+	Modified   int64  `json:"modified,omitempty"`
+	Deleted    int64  `json:"deleted,omitempty"`
+	InsertedID string `json:"insertedId,omitempty"`
+	IndexName  string `json:"indexName,omitempty"`
+}
+
+func mongoDoc(src, label string, required bool) (bson.D, error) {
+	src = strings.TrimSpace(src)
+	if src == "" {
+		if required {
+			return nil, errors.New("MongoDB " + label + " 不能为空")
+		}
+		return bson.D{}, nil
+	}
+	var doc bson.D
+	data := []byte(src)
+	if src[0] != '{' || !json.Valid(data) || bson.UnmarshalExtJSON(data, false, &doc) != nil {
+		return nil, errors.New("MongoDB " + label + " 须是一个合法的 Extended JSON 对象")
+	}
+	if required && len(doc) == 0 {
+		return nil, errors.New("MongoDB " + label + " 不能为空对象 {}")
+	}
+	return doc, nil
+}
+
+func mongoFilter(src string) (bson.D, error) {
+	return mongoDoc(src, "筛选条件", false)
+}
+
+func (cl *Client) mongoFind(ctx context.Context, db, collection string, opt MongoFindOptions, skip, limit int64) (*mongo.Cursor, error) {
 	if cl.Conn.Kind != MongoDB {
 		return nil, errors.New("此操作仅支持 MongoDB")
 	}
@@ -157,11 +198,27 @@ func (cl *Client) mongoFind(ctx context.Context, db, collection, filter string, 
 	if db == "" || collection == "" {
 		return nil, errors.New("请指定 MongoDB 数据库和集合")
 	}
-	f, err := mongoFilter(filter)
+	f, err := mongoFilter(opt.Filter)
 	if err != nil {
 		return nil, err
 	}
-	o := options.Find().SetSort(bson.D{{Key: "_id", Value: 1}})
+	sortDoc := bson.D{{Key: "_id", Value: 1}}
+	if strings.TrimSpace(opt.Sort) != "" {
+		sortDoc, err = mongoDoc(opt.Sort, "排序条件", false)
+		if err != nil {
+			return nil, err
+		}
+	}
+	o := options.Find().SetSort(sortDoc)
+	if strings.TrimSpace(opt.Projection) != "" {
+		proj, err := mongoDoc(opt.Projection, "投影字段", false)
+		if err != nil {
+			return nil, err
+		}
+		if len(proj) > 0 {
+			o.SetProjection(proj)
+		}
+	}
 	if skip > 0 {
 		o.SetSkip(skip)
 	}
@@ -182,7 +239,7 @@ func (cl *Client) MongoDocuments(ctx context.Context, db, collection string, o M
 	if o.Limit <= 0 || o.Limit > 100 {
 		o.Limit = 25
 	}
-	cursor, err := cl.mongoFind(ctx, db, collection, o.Filter, o.Skip, o.Limit+1)
+	cursor, err := cl.mongoFind(ctx, db, collection, o, o.Skip, o.Limit+1)
 	if err != nil {
 		return nil, err
 	}
@@ -211,9 +268,144 @@ func (cl *Client) MongoDocuments(ctx context.Context, db, collection string, o M
 	return out, cl.explain(cursor.Err())
 }
 
+// MongoIndexes 列出集合的所有索引信息。
+func (cl *Client) MongoIndexes(ctx context.Context, db, collection string) ([]MongoIndexInfo, error) {
+	if cl.Conn.Kind != MongoDB {
+		return nil, errors.New("此操作仅支持 MongoDB")
+	}
+	db = cl.mongoDatabaseName(db)
+	if db == "" || collection == "" {
+		return nil, errors.New("请指定 MongoDB 数据库和集合")
+	}
+	cursor, err := cl.mongo.Database(db).Collection(collection).Indexes().List(ctx)
+	if err != nil {
+		return nil, cl.explain(err)
+	}
+	defer closeMongoCursor(cursor)
+	out := []MongoIndexInfo{}
+	for cursor.Next(ctx) {
+		var raw struct {
+			Name               string `bson:"name"`
+			Key                bson.D `bson:"key"`
+			Unique             bool   `bson:"unique"`
+			Sparse             bool   `bson:"sparse"`
+			ExpireAfterSeconds *int32 `bson:"expireAfterSeconds"`
+		}
+		if err := cursor.Decode(&raw); err != nil {
+			return nil, err
+		}
+		keysJSON, _ := bson.MarshalExtJSON(raw.Key, true, false)
+		out = append(out, MongoIndexInfo{
+			Name:   raw.Name,
+			Keys:   string(keysJSON),
+			Unique: raw.Unique,
+			Sparse: raw.Sparse,
+			TTL:    raw.ExpireAfterSeconds,
+		})
+	}
+	return out, cl.explain(cursor.Err())
+}
+
+// MongoWrite 执行 MongoDB 文档增删改及索引创建/删除（受只读连接保护）。
+func (cl *Client) MongoWrite(ctx context.Context, db, collection string, req MongoWriteReq) (*MongoWriteResult, error) {
+	if cl.Conn.Kind != MongoDB {
+		return nil, errors.New("此操作仅支持 MongoDB")
+	}
+	if cl.Conn.ReadOnly {
+		return nil, ErrReadOnly
+	}
+	db = cl.mongoDatabaseName(db)
+	if db == "" || collection == "" {
+		return nil, errors.New("请指定 MongoDB 数据库和集合")
+	}
+	coll := cl.mongo.Database(db).Collection(collection)
+	switch req.Op {
+	case "insert":
+		doc, err := mongoDoc(req.Document, "文档内容", true)
+		if err != nil {
+			return nil, err
+		}
+		r, err := coll.InsertOne(ctx, doc)
+		if err != nil {
+			return nil, cl.explain(err)
+		}
+		idJSON, _ := bson.MarshalExtJSON(bson.D{{Key: "_id", Value: r.InsertedID}}, true, false)
+		return &MongoWriteResult{Op: req.Op, InsertedID: string(idJSON)}, nil
+	case "replace":
+		filter, err := mongoDoc(req.Filter, "定位条件", true)
+		if err != nil {
+			return nil, err
+		}
+		doc, err := mongoDoc(req.Document, "文档内容", true)
+		if err != nil {
+			return nil, err
+		}
+		r, err := coll.ReplaceOne(ctx, filter, doc)
+		if err != nil {
+			return nil, cl.explain(err)
+		}
+		return &MongoWriteResult{Op: req.Op, Matched: r.MatchedCount, Modified: r.ModifiedCount}, nil
+	case "update":
+		filter, err := mongoDoc(req.Filter, "定位条件", true)
+		if err != nil {
+			return nil, err
+		}
+		upd, err := mongoDoc(req.Update, "更新表达式", true)
+		if err != nil {
+			return nil, err
+		}
+		r, err := coll.UpdateOne(ctx, filter, upd)
+		if err != nil {
+			return nil, cl.explain(err)
+		}
+		return &MongoWriteResult{Op: req.Op, Matched: r.MatchedCount, Modified: r.ModifiedCount}, nil
+	case "delete":
+		filter, err := mongoDoc(req.Filter, "删除条件", true)
+		if err != nil {
+			return nil, err
+		}
+		r, err := coll.DeleteOne(ctx, filter)
+		if err != nil {
+			return nil, cl.explain(err)
+		}
+		return &MongoWriteResult{Op: req.Op, Deleted: r.DeletedCount}, nil
+	case "create-index":
+		keys, err := mongoDoc(req.IndexKeys, "索引键定义", true)
+		if err != nil {
+			return nil, err
+		}
+		idxOpts := options.Index()
+		if name := strings.TrimSpace(req.IndexName); name != "" {
+			idxOpts.SetName(name)
+		}
+		if req.Unique {
+			idxOpts.SetUnique(true)
+		}
+		name, err := coll.Indexes().CreateOne(ctx, mongo.IndexModel{Keys: keys, Options: idxOpts})
+		if err != nil {
+			return nil, cl.explain(err)
+		}
+		return &MongoWriteResult{Op: req.Op, IndexName: name}, nil
+	case "drop-index":
+		name := strings.TrimSpace(req.IndexName)
+		if name == "" {
+			return nil, errors.New("请指定要删除的索引名")
+		}
+		if name == "_id_" {
+			return nil, errors.New("不能删除主键索引 _id_")
+		}
+		if err := coll.Indexes().DropOne(ctx, name); err != nil {
+			return nil, cl.explain(err)
+		}
+		return &MongoWriteResult{Op: req.Op, IndexName: name}, nil
+	default:
+		return nil, fmt.Errorf("不支持的 MongoDB 写操作：%q", req.Op)
+	}
+}
+
 func (cl *Client) MongoExport(ctx context.Context, db, collection, filter, path string, progress func(int64)) (*ExportResult, error) {
 	start := time.Now()
-	cursor, err := cl.mongoFind(ctx, db, collection, filter, 0, 0)
+	cursor, err := cl.mongoFind(ctx, db, collection, MongoFindOptions{Filter: filter}, 0, 0)
 	if err != nil {
 		return nil, err
 	}

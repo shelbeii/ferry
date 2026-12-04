@@ -102,6 +102,35 @@ func OpSQL(kind, db, schema, op string, args []string) ([]string, error) {
 			return nil, errors.New("参数不合法")
 		}
 		return []string{"DROP " + word + " " + TableName(kind, db, schema, args[0]) + "(" + params + ")"}, nil
+	case "drop-trigger": // MySQL / SQLite：<名称>；PostgreSQL：<名称> <所属表名>
+		if err := need(1); err != nil {
+			return nil, err
+		}
+		if kind == MySQL {
+			return []string{"DROP TRIGGER " + TableName(kind, db, "", args[0])}, nil
+		}
+		if kind == SQLite {
+			return []string{"DROP TRIGGER " + Quote(kind, args[0])}, nil
+		}
+		if len(args) < 2 || strings.TrimSpace(args[1]) == "" {
+			return nil, errors.New("缺少触发器所属表名")
+		}
+		return []string{"DROP TRIGGER " + Quote(kind, args[0]) + " ON " + TableName(kind, db, schema, args[1])}, nil
+	case "enable-trigger", "disable-trigger": // PostgreSQL：<名称> <所属表名>
+		if !postgresProtocol(kind) {
+			return nil, errors.New("当前数据库不支持单独启用或禁用触发器")
+		}
+		if err := need(1); err != nil {
+			return nil, err
+		}
+		if len(args) < 2 || strings.TrimSpace(args[1]) == "" {
+			return nil, errors.New("缺少触发器所属表名")
+		}
+		action := "ENABLE"
+		if op == "disable-trigger" {
+			action = "DISABLE"
+		}
+		return []string{"ALTER TABLE " + TableName(kind, db, schema, args[1]) + " " + action + " TRIGGER " + Quote(kind, args[0])}, nil
 	}
 	return nil, fmt.Errorf("不认识的操作 %q", op)
 }

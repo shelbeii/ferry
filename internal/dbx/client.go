@@ -67,11 +67,14 @@ type Client struct {
 
 	// Redis：各个库的连接池、命令行窗口的连接、命令是否只读（COMMAND INFO 查过的）
 	rdbs              map[int]*redis.Client
+	rcluster          *redis.ClusterClient
 	rsess             map[string]*rsession
 	rcmdRO            map[string]bool
 	redisCluster      bool
 	mongo             *mongo.Client
 	mongoTransactions bool
+	// 远程 SQLite 经 SSH 拉取的本机只读临时快照路径（关闭连接时自动清理）
+	sqliteTemp string
 }
 
 type cachedTableInfo struct {
@@ -240,13 +243,22 @@ func connect(ctx context.Context, c *Conn, key, password string, open OpenTunnel
 	if c.Kind != SQLite {
 		cl.addr = c.Addr()
 	}
-	if c.Kind != SQLite && c.Via != nil {
+	if c.Via != nil {
+		if open == nil {
+			return nil, errors.New("经服务器连时需要提供 SSH 通道工厂")
+		}
 		tn, err := open(c.Via)
 		if err != nil {
 			return nil, err
 		}
 		cl.tn = tn
-		if c.Container != "" {
+		if c.Kind == SQLite {
+			cl.Conn.ReadOnly = true
+			if err := cl.fetchRemoteSQLiteLocked(ctx); err != nil {
+				cl.close()
+				return nil, err
+			}
+		} else if c.Container != "" {
 			addr, err := tn.ContainerAddr(ctx, c.Container, c.Port)
 			if err != nil {
 				tn.Close()
@@ -417,6 +429,10 @@ func (cl *Client) close() {
 	for _, r := range cl.rdbs {
 		r.Close()
 	}
+	if cl.rcluster != nil {
+		_ = cl.rcluster.Close()
+		cl.rcluster = nil
+	}
 	if cl.mongo != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
@@ -424,6 +440,10 @@ func (cl *Client) close() {
 	}
 	if cl.tn != nil {
 		cl.tn.Close()
+	}
+	if cl.sqliteTemp != "" {
+		removeSQLiteTemp(cl.sqliteTemp)
+		cl.sqliteTemp = ""
 	}
 }
 
@@ -580,7 +600,12 @@ func (cl *Client) pool(name string, role poolRole) (*sql.DB, error) {
 		case SQLServer:
 			db, err = cl.sqlServerPool(name)
 		case SQLite:
-			db, err = openSQLite(cl.Conn.File, name, readOnly)
+			file := cl.Conn.File
+			if cl.sqliteTemp != "" {
+				file = cl.sqliteTemp
+				readOnly = true
+			}
+			db, err = openSQLite(file, name, readOnly)
 		case ClickHouse:
 			db = cl.clickHousePool(name, readOnly)
 		case Dameng:

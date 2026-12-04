@@ -86,6 +86,10 @@ func (c *Conn) normalizePermissions() {
 	if c.Kind == SQLite {
 		c.SavePassword = false
 		c.AIUser = ""
+		if c.Via != nil {
+			// 远程 SQLite 经 SSH 拉取一致性快照查看，强制只读，防止误以为写回线上文件
+			c.ReadOnly = true
+		}
 	}
 	if !c.AI || c.ReadOnly {
 		c.AIWrite = false
@@ -130,11 +134,21 @@ func (c *Conn) Check() error {
 	}
 	c.normalizePermissions()
 	if c.Kind == SQLite {
-		if !filepath.IsAbs(c.File) {
-			return errors.New("请选择本机 SQLite 数据库文件（需要绝对路径）")
+		c.File = strings.TrimSpace(c.File)
+		if c.Container != "" {
+			return errors.New("SQLite 不支持按容器端口连接，请填写文件路径")
 		}
-		if c.Via != nil || c.Container != "" {
-			return errors.New("SQLite 连接使用本机文件")
+		if c.Via != nil {
+			if c.Via.Config == "" || c.Via.Target == "" {
+				return errors.New("经服务器连 SQLite 时要选服务器")
+			}
+			if !strings.HasPrefix(c.File, "/") || strings.ContainsRune(c.File, 0) {
+				return errors.New("请填写服务器上的 SQLite 绝对路径（以 / 开头）")
+			}
+			c.ReadOnly = true
+			c.AIWrite = false
+		} else if !filepath.IsAbs(c.File) {
+			return errors.New("请选择本机 SQLite 数据库文件（需要绝对路径）")
 		}
 		c.Host, c.Port, c.User, c.Database, c.TLS = "", 0, "", "", TLSAuto
 		c.AuthSource, c.Direct, c.Software = "", false, ""

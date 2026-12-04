@@ -295,13 +295,14 @@ type TableInfo struct {
 	Foreign    []ForeignKey `json:"foreign"`
 	PrimaryKey []string     `json:"primaryKey"`
 	// Key 改数据时用来定位一行的列（主键，没有时用不可为空的唯一索引）；为空时只能看不能改
-	Key       []string `json:"key"`
-	Comment   string   `json:"comment,omitempty"`
-	Engine    string   `json:"engine,omitempty"`
-	Collation string   `json:"collation,omitempty"`
-	Charset   string   `json:"charset,omitempty"`
-	PKName    string   `json:"pkName,omitempty"` // PostgreSQL 主键约束名
-	DDL       string   `json:"ddl"`
+	Key       []string  `json:"key"`
+	Comment   string    `json:"comment,omitempty"`
+	Engine    string    `json:"engine,omitempty"`
+	Collation string    `json:"collation,omitempty"`
+	Charset   string    `json:"charset,omitempty"`
+	PKName    string    `json:"pkName,omitempty"` // PostgreSQL 主键约束名
+	DDL       string    `json:"ddl"`
+	Triggers  []Trigger `json:"triggers,omitempty"` // 表（或视图）上的触发器
 	// checks PostgreSQL 的检查约束（导出时不带外键重新拼建表语句用）
 	checks []string
 }
@@ -332,6 +333,12 @@ func (cl *Client) TableInfo(ctx context.Context, dbName, schema, table string) (
 	}
 	if cl.Conn.Kind == MySQL || postgresProtocol(cl.Conn.Kind) {
 		ti.Key = rowKey(ti)
+	}
+	// 附带表上的触发器元数据（权限受限时静默忽略，不影响列和索引查看）
+	if cl.Conn.Kind == MySQL || postgresProtocol(cl.Conn.Kind) || cl.Conn.Kind == SQLite {
+		if trgs, terr := cl.triggersOnDB(ctx, db, dbName, schema, table); terr == nil && len(trgs) > 0 {
+			ti.Triggers = trgs
+		}
 	}
 	cl.cacheTableInfo(dbName, schema, table, ti)
 	return ti, nil
