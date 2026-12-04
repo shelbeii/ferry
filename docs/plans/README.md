@@ -9,11 +9,26 @@
 | 3 | 备份传到异地（S3 兼容）并加密 | 0.13.96 已做 | 见下面「已做」 |
 | 4 | 多台部署：分批、先发一台、失败时回滚已切换的 | 0.13.98 已做（摘流量的钩子没做） | [04-multi-target-rollout.md](04-multi-target-rollout.md) |
 | 5 | Ferry 管理的应用密钥（加密的环境变量） | 0.14.9 实现本机凭据库，0.15.1 实现团队共享 | [05-app-secrets.md](05-app-secrets.md) |
-| 6 | 后端应用填域名就有 HTTPS | 0.14.8 已实现，待发布 | [06-backend-https.md](06-backend-https.md) |
-| 7 | 部署 Docker / Compose 应用 | 待做 | [07-docker-apps.md](07-docker-apps.md) |
+| 6 | 后端应用填域名就有 HTTPS | 0.14.8 已做 | [06-backend-https.md](06-backend-https.md) |
+| 7 | 部署 Docker / Compose 应用 | 0.20.x 已做 | [07-docker-apps.md](07-docker-apps.md) |
 | 8 | 定时任务（cron）作为应用 | 0.13.97 已做 | [08-scheduled-jobs.md](08-scheduled-jobs.md) |
 | 9 | 审计补全 + 更新包签名 | 0.14.2 已做（终端录像没做） | [09-audit-and-signing.md](09-audit-and-signing.md) |
-| 10 | 英文 README、快速上手、常见问题 | 0.15.2 已实现，待发布 | [10-docs-onboarding.md](10-docs-onboarding.md) |
+| 10 | 英文 README、快速上手、常见问题 | 0.15.2 已做 | [10-docs-onboarding.md](10-docs-onboarding.md) |
+
+## 2026-12 第二轮演进计划（11～18）
+
+基于 `v0.20.6` 全库深度分析，围绕“解除企业生产硬卡点、补齐已有能力最后一公里、放大桌面与 AI/MCP 差异化优势”排定以下 8 项计划（穿插安全与缺陷小补丁）：
+
+| # | 改进 | 梯队 | 状态 | 文档 |
+| --- | --- | --- | --- | --- |
+| 11 | CI 动态变量 `--var`、`${release}`/`${git.*}`、域名参数化与安全/CLI 小补丁 | P0 | 已完成 | [11-ci-vars-and-multienv.md](11-ci-vars-and-multienv.md) |
+| 12 | AI/MCP 独立连接对等、`patch_file` 局部编辑、软件配置工具、日志与大配置校验 | P1 | 已完成 | [12-ai-mcp-parity-and-patching.md](12-ai-mcp-parity-and-patching.md) |
+| 13 | SSH 跳板机（`ProxyJump`）、SOCKS5/HTTP 代理、`~/.ssh/config` 导入与交互式 MFA | P0 | 已完成 | [13-ssh-jump-proxy-mfa.md](13-ssh-jump-proxy-mfa.md) |
+| 14 | `ferry-monitor` 轻量历史曲线、告警防丢重试/静默、全分区与 Slack/Email/Telegram | P0 | 已完成 | [14-monitor-history-and-reliability.md](14-monitor-history-and-reliability.md) |
+| 15 | `rollout.drain`、`hooks.once`/密钥注入、精准脱敏诊断与服务端非 root 装依赖 | P0 | 已完成 | [15-rollout-drain-hooks-and-redaction.md](15-rollout-drain-hooks-and-redaction.md) |
+| 16 | 备份 `age` 公钥防勒索加密、完整性校验与 Redis/MongoDB/SQLite 原生备份 | P1 | 已完成 | [16-backup-ransomware-and-engines.md](16-backup-ransomware-and-engines.md) |
+| 17 | 多机批量 CLI、全局总览、`Ctrl+K` 面板、SSH 隧道管理 UI 与终端/文件增强 | P1 | 已完成 | [17-fleet-ops-and-desktop-productivity.md](17-fleet-ops-and-desktop-productivity.md) |
+| 18 | SQL 列补全/词法切分/EXPLAIN、远程 SQLite、MongoDB 编辑与 Redis 监控 | P1 | 已完成 | [18-db-client-enhancements.md](18-db-client-enhancements.md) |
 
 ## 建议的顺序
 

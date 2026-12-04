@@ -54,7 +54,9 @@
 - `firewall_enable`：打开装了没开的防火墙（先放行 SSH 端口和指定的端口；确认框里列出打开后外部连不上的端口）；`ssh_disconnect`：断开服务器上的 SSH 连接（确认框里列出是谁、从哪里来、在干什么）。都要打开开关、每次确认（不能勾「不再询问」），只能用于项目里的服务器。
 - `backup_run`：现在备份一次（一项或全部），和部署一样要打开开关、每次确认。打开 / 关闭告警和数据备份、恢复、删掉备份只能在 Ferry 里做，编程软件做不了。
 - 和 AI 助手同一套的改动工具，都要打开开关、每次确认（不能勾「不再询问」），确认框里的内容由桌面版按参数算（危险命令标红、写文件显示和原文件的差异）：
-  - `run_change_command`：执行改动服务器的命令（固定诊断命令可直接执行）；`write_file`：写文件，先核对预览时的版本并备份原文件；`software_install`：用软件模板装软件；`save_software_template`：保存软件模板。
+  - `run_change_command`：执行改动服务器的命令（固定诊断命令可直接执行）；`write_file`：写完整文件，先核对预览时的版本并备份原文件；`patch_file`：按 `oldText` / `newText` 局部精准替换大文件片段（避免整文件重写）；`software_config_get` / `software_config_edit`：读取与按版本校验编辑软件配置文件；`software_install`：用软件模板装软件；`save_software_template`：保存软件模板。
+  - **独立连接（`connections.yaml`）对等**：`server_check`、`server_info`、`server_software`、`server_ports`、`software_logs`、`files_*`、`write_file`、`patch_file`、`run_command`、`run_change_command`、`port_control`、`firewall_enable`、`ssh_disconnect` 等服务器级工具同样适用于「新建连接」保存的独立服务器。
+  - **Compose 日志与直连数据库**：`app_logs` 支持指定 Docker Compose 的子服务名（`service`）；`db_connections` 支持按需包含直连数据库（`includeDirectDb`）。
   - `ask_secret`：要你提供密码、账号时，Ferry 弹出输入框让你填，编程软件只拿到代号 `{{secret:名字}}`，在命令里用环境变量 `FERRY_SECRET_<名字>`、在文件内容和装软件的参数里写代号，执行时由桌面版换成你填的内容，交回编程软件的输出里遮住。填的内容只记在这次打开的 Ferry 里，按编程软件的这次连接分开。
 - **确认方式（桌面端或编程软件内确认）**：
   - 默认每次改动由用户在 Ferry 桌面端逐项确认。

@@ -27,11 +27,14 @@ ferry 从当前目录向上查找 `ferry.yaml`，也可以 `-c` 指定。未知�
    | `java` | `service.java` 的值 |
    | `user` `host` | 运行用户、目标主机 |
    | `configDir` | 配置文件目录（只在本机路径和构建命令里） |
+   | `release` | 当前部署版本号（如 `20261202-010000`，仅部署渲染时可用） |
+   | `git.sha` `git.short` `git.branch` `git.tag` | 当前构建仓库的 Git 提交完整/短 SHA、分支与标签 |
 
-2. 应用的 `vars` → 目标的 `vars` → 项目的 `vars`（变量的值里还可以引用变量）
-3. `${env:NAME}`：本机环境变量（未设置时报错）
-4. `${each:名字}`：只在构建命令里，同一条构建的各应用的值，去重后逗号连接
-5. `$${` 输出字面的 `${`
+2. 命令行 `--var 名字=值`（可重复指定）与环境变量 `FERRY_VAR_<名字>`（CI 动态覆盖，优先级最高）
+3. 应用的 `vars` → 目标的 `vars` → 项目的 `vars`（变量的值里还可以引用变量）
+4. `${env:NAME}`：本机环境变量（未设置时报错）
+5. `${each:名字}`：只在构建命令里，同一条构建的各应用的值，去重后逗号连接
+6. `$${` 输出字面的 `${`
 
 YAML 的 `[ ]`、`{ }` 里，带 `${…}` 的值要加引号：`args: ["--profile=${profile}"]`。
 
@@ -88,6 +91,8 @@ apps:
 | `sudoAuth` | nopasswd | `nopasswd` 使用免密 sudo，`password` 使用独立的 sudo 凭据，`disabled` 禁用提权（普通连接可以使用） |
 | `auth` | key | `key`：私钥 / ssh-agent；`password`：密码登录（同时支持 keyboard-interactive）。密码不写在配置里，见下方「登录凭据」 |
 | `identityFile` | `~/.ssh/id_ed25519` 等 | 私钥（`auth: key`）。私钥有密码时按「登录凭据」的顺序取。也会用 ssh-agent（Windows 为 OpenSSH 代理） |
+| `jump` | | SSH 跳板机（ProxyJump）：可写 `targets` 里的另一个目标名、`user@host:port` 字符串，或 `{host, port, user, auth, identityFile, hostKey, proxy}` 对象（支持多级链式跳板） |
+| `proxy` | | 连接 SSH 时使用的代理地址，支持 `socks5://`、`http://`、`https://` |
 | `hostKey` | | 固定主机公钥指纹 `SHA256:…`；不设置时用 `~/.ferry/known_hosts` 与 `~/.ssh/known_hosts` |
 | `root` | `/opt/<project>` | 部署根目录。必须归 root 且他人不可写（含上级目录），不能是系统目录 |
 | `runAs` | | 服务默认运行用户（不能是 root；服务器上没有时部署会自动创建） |
@@ -197,11 +202,15 @@ apps:
 | --- | --- | --- |
 | `beforeSwitch`：新版本已经放到服务器上、旧版本还没停 | 新版本的目录（程序和附带文件都在） | 不切换，线上照旧；这个版本标成失败，后面的应用不再部署 |
 | `afterSwitch`：新版本已经启动、健康检查通过 | `running/` | 回滚到原来的版本（和启动失败一样） |
+| `beforeRollback`：手动回滚切换版本前 | `running/` | 中止回滚 |
+| `afterRollback`：手动回滚切换并就绪后 | `running/` | 提示失败 |
 
-- 每条可以只写命令，或写成 `{run, user, timeout, optional}`：
+- 每条可以只写命令，或写成 `{run, user, timeout, optional, once, secrets}`：
   - `user`：以谁的身份执行，默认是应用的运行用户，也可以写 `root`。
   - `timeout`：默认 `5m`，最多 `2h`，超时连同它启动的子进程一起结束。
   - `optional: true`：失败只提示，接着部署。
+  - `once: true`：多目标滚动部署时仅在第一台目标上执行一次（适合数据库 schema 迁移，避免多台并发冲突）。
+  - `secrets`：`true`（注入全部 `service.secrets`）或变量名列表（仅注入指定密钥）；钩子标准输出和错误会自动经过密钥脱敏（同时覆盖明文、Base64 与 URL 编码形式）。
 - 命令用 `sh -c` 执行，按顺序一条一条来，输出显示在部署过程里（最多 200 行）。部署锁一直拿着，同一台服务器上不会有别的部署、回滚、启停同时进行。
 - 环境变量：
   - java / binary 和服务一样拿到 `service.env`、`service.envFile`（数据库密码等不用写进命令）。
@@ -675,6 +684,7 @@ rollout:
 | `canary` | 0～50。先部署这几台（按命令里写的顺序取前面的），成功后：桌面版弹窗问「继续部署剩下的？」；命令行在终端里问；加了 `--yes` 时不问，观察完直接继续 |
 | `observe` | 0～1h，要和 `canary` 一起写。观察期间每 10 秒看一次这几台的应用，有一次没在运行或健康检查不通过就算失败（按 `onFailure` 处理） |
 | `onFailure` | `rollback`：有一台失败（或先发的之后选了不继续）时，把这次已经切换好的各台回滚到部署前在运行的版本，让各台保持同一个版本；失败的那台 Ferry 本来就会切回原来的版本。第一次部署（之前没有版本）的回滚不了，会列出来要人工处理。回滚会记进部署历史，通知里写「部署成功后又回滚到部署前的版本」 |
+| `drain` | 滚动切换前后的流量摘除与恢复钩子：`{host, before, after, wait, timeout}`。`host` 为执行命令的目标（`local` 或配置中的目标名，如网关机）；`before` 切换前摘流（可用 `${target}`、`${host}`），随后等待 `wait`（默认 5s，最多 5m）让在途请求排空；切换就绪后执行 `after` 恢复流量。若切换失败并已安全回滚，自动恢复流量；若未回滚或回滚失败则保持摘流并发出告警 |
 
 命令行可以临时改：`ferry deploy a,b,c --batch 2 --canary 1 --observe 2m --on-failure rollback`；没写的用 `rollout` 的。桌面版部署对话框勾了几台时有「部署方式」，初值来自 `rollout`。只部署一台时这些都不起作用。
 
@@ -744,7 +754,10 @@ backups:
 | 字段 | 说明 |
 | --- | --- |
 | `name` | 名字：小写字母、数字、横线 |
-| `mysql` / `postgres` | `database`（必填，`*` 为全部库）、`host`（默认 127.0.0.1）、`port`（3306 / 5432）、`user`（root / postgres）、`container`（在这个 Docker 容器里执行 mysqldump / pg_dump；不写 host 时在容器里连本机，没写密码时用容器自己的 `MYSQL_ROOT_PASSWORD` / `POSTGRES_PASSWORD`）、`bin`（mysqldump / pg_dump 所在的目录，不在 PATH 里时写） |
+| `mysql` / `postgres` | `database`（必填，`*` 为全部库）、`host`（默认 127.0.0.1）、`port`（3306 / 5432）、`user`（root / postgres）、`container`（在这个 Docker 容器里执行 mysqldump / pg_dump；不写 host 时在容器里连本机，没写密码时用容器自己的 `MYSQL_ROOT_PASSWORD` / `POSTGRES_PASSWORD`）、`bin`（mysqldump / pg_dump 所在的目录，不在 PATH 里时写）；MySQL 自动探测并安全处理 GTID |
+| `redis` | Redis 原生备份：`host`（默认 127.0.0.1）、`port`（6379）、`container`、`dataDir`（宿主机恢复目标目录）、`bin`；密码放在 `envFile` 的 `REDISCLI_AUTH` |
+| `mongodb` | MongoDB 原生备份（`mongodump` / `mongorestore`）：`database`（`*` 为全部库）、`host`（127.0.0.1）、`port`（27017）、`user`、`authSource`（默认 `admin`）、`container`、`bin`；密码放在 `envFile` 的 `MONGODB_PASSWORD` |
+| `sqlite` | SQLite 原生备份：`path`（服务器上的绝对路径）；优先用 `sqlite3 .backup` 在线一致性备份，恢复时原子替换并清理 `-wal`/`-shm` |
 | `paths` | 要打包的目录、文件（服务器上的绝对路径，可以用 `${变量}`） |
 | `command` / `restore` | 自己写的备份命令（输出就是备份内容）和恢复命令（备份内容从标准输入进来） |
 | `envFile` | 执行时读的环境变量文件（服务器上），数据库密码放这里，不写进 ferry.yaml |
@@ -752,7 +765,7 @@ backups:
 | `keep` | 保留最近几份 |
 | `beforeDeploy` | 部署前备份一次；失败就不部署 |
 | `targets` | 只在这些目标上 |
-| `upload` | 传到异地（见下面） |
+| `upload` | 传到异地（见下面，支持 `age` X25519 公钥防勒索加密、`appendOnly` 只追加模式与失败自动重试队列） |
 
 - 备份文件在服务器的 `<root>/backups/<名字>/<名字>-20261025-030000.sql.gz`（只有 root 能读），每项一个 systemd 定时器 `ferry-backup-*.timer`（这台电脑不用开着）。数据库用 `mysqldump --single-transaction`（不锁表）、`pg_dump --clean`，都压缩成 gz。
 - **恢复**：在「数据备份」里选一份点「恢复」，或 `ferry backup <目标> restore <名字> <文件>`。恢复前先自动备份一份现在的（文件名带 `pre-restore`），恢复错了还能用它恢复回来；目录先解到旁边，全部解好后再换上（备份之后才有的文件会去掉）。恢复期间最好先停掉用这些数据的应用。
@@ -772,7 +785,9 @@ backups:
 | `s3.prefix` | 放在桶里的哪个目录，默认 `ferry/<项目>/<目标>/` |
 | `s3.pathStyle` | 用 `http://地址/桶/文件` 的形式（MinIO 常用）；地址是 IP 或带端口时自动用 |
 | `encrypt` | 上传前加密，默认 `true` |
-| `keep` | 那边留几份，默认和 `keep` 一样 |
+| `publicKey` / `recipients` | `age1…` X25519 公钥（单个或多个）：启用**防勒索非对称加密**，服务器上不存任何解密口令或私钥；取回恢复时由本机私钥在内存中解密 |
+| `appendOnly` | 只追加上传，不删除对象存储上的历史备份（配合存储桶对象锁 / WORM 策略彻底防勒索擦除），默认 `false` |
+| `keep` | 那边留几份，默认和 `keep` 一样（`appendOnly: true` 时跳过删除） |
 
 访问密钥和加密的密码写在这一项的 `envFile` 里（服务器上的文件，只有 root 能读），不写进 ferry.yaml：
 

@@ -30,25 +30,25 @@
 | `secret list` / `secret delete --account <账户>` | 已保存的凭据（只列账户，不含值） |
 | `secrets <目标> list\|set\|unset\|push` | 查询应用密钥供值状态、填写或删除值、更新正在运行的版本。[应用密钥配置](config.md#应用密钥) |
 | `secrets <目标> keygen` / `secrets <目标> team [status\|init\|add\|remove]` | 生成团队共享公钥、初始化团队文件、添加或移除成员。[团队共享](config.md#团队共享) |
-| `connection list\|save\|remove <名称>` | 桌面版「新建连接」保存的服务器（数据目录的 `connections.yaml`） |
+| `connection list\|save\|remove <名称> \| import-ssh` | 桌面版「新建连接」保存的服务器（数据目录的 `connections.yaml`）；`import-ssh` 解析 `~/.ssh/config` 批量导入 |
 
 ## 部署与运维
 
 | 命令 | 说明 |
 | --- | --- |
-| `preflight <目标> [应用…]` | 检查系统、架构、systemd 版本、SELinux、运行用户、剩余空间、已有单元、部署目录安全性；以运行用户的身份检查单元里用到的程序、脚本、目录能否访问（访问不了时指出卡在哪一级目录）；java 版本和服务器上已有的 JDK |
-| `deploy <目标>[,<目标>…] [应用…]` | 部署。`--skip-build` 用现有产物；`--full` 全量上传；`--no-rollback` 失败时保留失败版本；`--keep-perms` 不自动修正权限；`-y` 不确认。部署到多台时：`--batch N` 一次同时切换几台、`--canary N` 先切换几台后确认、`--observe 2m` 先切换的观察多久、`--on-failure stop\|rollback`（默认用 `rollout`） |
-| `status <目标> [应用…]` | 运行状态、健康、端口、当前版本与提交 |
-| `start` / `stop` / `restart <目标> [应用…]` | 启动按顺序、停止按逆序；还没通过 Ferry 部署过的应用跳过；等别的操作最多 5 分钟 |
+| `preflight <目标>[,<目标>…] [应用…]` | 检查系统、架构、systemd 版本、SELinux、运行用户、剩余空间、已有单元、部署目录安全性；以运行用户的身份检查单元里用到的程序、脚本、目录能否访问（访问不了时指出卡在哪一级目录）；java 版本和服务器上已有的 JDK；支持逗号分隔多目标并发预检 |
+| `deploy <目标>[,<目标>…] [应用…]` | 部署。`--skip-build` 用现有产物；`--full` 全量上传；`--no-rollback` 失败时保留失败版本；`--keep-perms` 不自动修正权限；`-y` 不确认；`--var k=v` 传入动态变量。部署到多台时：`--batch N` 一次同时切换几台、`--canary N` 先切换几台后确认、`--observe 2m` 先切换的观察多久、`--on-failure stop\|rollback`（默认用 `rollout`） |
+| `status <目标>[,<目标>…] [应用…]` | 运行状态、健康、端口、当前版本与提交（支持逗号分隔多目标并发查询） |
+| `start` / `stop` / `restart <目标>[,<目标>…] [应用…]` | 启动按顺序、停止按逆序；支持逗号分隔多目标并发操作；还没通过 Ferry 部署过的应用跳过；等别的操作最多 5 分钟 |
 | `releases <目标> [应用…]` | 各版本（`*` 当前，标出失败的版本） |
 | `changes <目标> [应用…]` | 这次部署会带上线的改动：线上运行的版本、本地的提交、中间新增的提交（不改动服务器） |
-| `rollback <目标> <应用> [--to <版本ID\|legacy>]` | 回滚 |
-| `run-job <目标> <应用>` | 现在运行一次定时任务（写了 `job` 的应用），显示输出、等它结束 |
+| `rollback <目标>[,<目标>…] <应用> [--to <版本ID\|legacy>]` | 回滚（支持逗号分隔多目标并发回滚） |
+| `run-job <目标> <应用>` | 现在运行一次定时任务（写了 `job` 的应用），实时显示已脱敏的输出、等它结束 |
 | `history <目标> [应用…] [--limit N] [--offset N]` | 服务器上的部署历史。支持 `--since`、`--until`（如 `7d` 或 `2026-11-01`）、`--actor`、`--action`、`--result`、`--q`；操作和结果可用逗号分隔多个值。加 `--json --page` 返回记录、总条数和快照，翻页时可用 `--snapshot` 固定查询范围。 |
 | `https-renew <目标> <应用>` | 重新申请后端应用的 HTTPS 证书并重新加载 nginx。 |
 | `audit <目标> [--kind 类型] [--actor 人] [--since 24h\|7d\|2026-11-01] [--limit N] [--local] [--out 文件.csv]` | 审计记录：谁什么时候做了什么改动（终端、文件、数据库、部署、软件……），新的在前；`--kind file-` 按前缀筛；`--local` 只看这台电脑上记的；`ferry audit --local` 看这台电脑上记的全部 |
-| `monitor <目标> [status \| on \| off \| check \| test]` | 服务器告警：服务器上定时检查，有问题发到群里（`on` 可加 `--mem 90 --load 2 --ping URL`） |
-| `backup <目标> [status \| on \| off \| run \| list \| restore \| delete \| download]` | 数据备份：定时、部署前备份，恢复，下载到本机 |
+| `monitor <目标> [status \| on \| off \| check \| test \| metrics [--range 24h\|7d] \| silence <时长\|off>]` | 服务器告警：服务器上定时检查，支持历史趋势曲线、告警静默、全分区磁盘与 inode 监控（`on` 可加 `--mem 90 --load 2 --inode 90 --ping URL`） |
+| `backup <目标> [status \| on \| off \| run \| list \| restore \| delete \| download \| remote \| fetch \| verify \| retry-upload]` | 数据备份：支持 MySQL / PostgreSQL / Redis / MongoDB / SQLite / 目录 / 自定义命令、SHA-256 完整性校验、防勒索公钥加密与异地失败上传重试 |
 | `busy <目标> [应用…] [--kill <进程号>]` | 本机（Windows）正占着要构建的 jar 的进程；`--kill` 结束其中一个 |
 
 ## 日志
@@ -93,11 +93,16 @@
 | 命令 | 说明 |
 | --- | --- |
 | `files ls <目标> [目录]` / `mkdir` / `mv` / `rm` | 服务器上的文件（SFTP，以登录用户的身份） |
-| `files preview <目标> <文件>` | 只读预览文本内容，支持 UTF-8、带 BOM 的 UTF-16；大文件仅显示前 1 MiB |
+| `files search <目标> <目录> --q <关键词> [--mode name\|content] [--depth N] [--limit N]` | 在服务器指定目录下递归搜索文件名或文件内容（支持 `--as-sudo`） |
+| `files preview <目标> <文件> [--tail]` | 只读预览文本（UTF-8 / UTF-16 / GB18030，前/后 1 MiB）或二进制图片（PNG/JPEG/GIF/WebP，4 MiB 内） |
 | `files size <目标> <路径>` | 按需查看文件或目录逻辑大小；目录递归包含目录项，内部符号链接不展开，硬链接按路径累计；最多统计 2 分钟，只提供 SFTP 的连接也可使用 |
 | `files save <目标> <文件>` | 保存完整文本（最大 1 MiB）；`FERRY_FILE_VALUE` 传入 JSON：`revision` 为预览返回的版本、`content` 为新内容；保留原编码、BOM、换行、权限和所有者，保存前检查远程文件是否变化 |
 | `files upload <目标> --dir <远程目录> [--overwrite] <本机文件…>` | 上传 |
 | `files download <目标> --to <本机目录> [--overwrite] <远程路径…>` | 下载 |
+| `forward <目标> <端口> [--host 127.0.0.1] [--local-port 端口]` | 本地端口转发（`-L`），可指定本机监听端口 |
+| `forward reverse <目标> <远端端口> <本机地址:端口> [--host 127.0.0.1]` | 反向端口转发（`-R`），将服务器端口转到本机开发服务 |
+| `forward socks <目标> [--local-port 1080]` | 动态 SOCKS5 代理（`-D`），经 SSH 访问服务器内网 |
+| `forward list` / `forward close [<本机端口\|隧道ID>]` | 查看或关闭当前活跃的 SSH 隧道 |
 | `terminal <目标>` | 交互式终端（只在 `serve` 里，桌面版使用） |
 
 ## AI 助手
