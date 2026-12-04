@@ -11,12 +11,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/captain/ferry/internal/remote"
 	"github.com/captain/ferry/internal/safe"
 )
 
@@ -32,12 +34,13 @@ type netProxy struct {
 	bytes atomic.Int64
 	reqs  atomic.Int64
 
-	mu     sync.Mutex
-	failed map[string]string // 这台电脑也连不上的地址 → 原因
-	conns  map[net.Conn]bool
-	ctx    context.Context
-	cancel context.CancelFunc
-	tr     *http.Transport
+	mu        sync.Mutex
+	failed    map[string]string // 这台电脑也连不上的地址 → 原因
+	conns     map[net.Conn]bool
+	ctx       context.Context
+	cancel    context.CancelFunc
+	tr        *http.Transport
+	proxyFunc func(*http.Request) (*url.URL, error)
 }
 
 // listener 能在服务器上监听的连接（*remote.Client）。
@@ -66,13 +69,14 @@ func serveNetProxy(ln net.Listener) *netProxy {
 	ctx, cancel := context.WithCancel(context.Background())
 	dialer := &net.Dialer{Timeout: 20 * time.Second, KeepAlive: 30 * time.Second}
 	p := &netProxy{
-		ln:     ln,
-		URL:    fmt.Sprintf("http://ferry:%s@127.0.0.1:%d", pass, port),
-		auth:   "Basic " + base64.StdEncoding.EncodeToString([]byte("ferry:"+pass)),
-		failed: map[string]string{},
-		conns:  map[net.Conn]bool{},
-		ctx:    ctx,
-		cancel: cancel,
+		ln:        ln,
+		URL:       fmt.Sprintf("http://ferry:%s@127.0.0.1:%d", pass, port),
+		auth:      "Basic " + base64.StdEncoding.EncodeToString([]byte("ferry:"+pass)),
+		failed:    map[string]string{},
+		conns:     map[net.Conn]bool{},
+		ctx:       ctx,
+		cancel:    cancel,
+		proxyFunc: http.ProxyFromEnvironment,
 		tr: &http.Transport{
 			Proxy:                 http.ProxyFromEnvironment, // 这台电脑自己要走代理时照样走
 			DialContext:           dialer.DialContext,
@@ -169,12 +173,25 @@ func (p *netProxy) serve(c net.Conn) {
 }
 
 // tunnel CONNECT：连上目标后原样双向转发（https 的内容这台电脑看不到）。
+// 若本机配置了 HTTPS_PROXY / HTTP_PROXY（遵守 NO_PROXY），自动经上游代理建立隧道。
 func (p *netProxy) tunnel(c net.Conn, br *bufio.Reader, host string) {
 	if _, _, err := net.SplitHostPort(host); err != nil {
 		host = net.JoinHostPort(host, "443")
 	}
-	d := &net.Dialer{Timeout: 20 * time.Second}
-	up, err := d.DialContext(p.ctx, "tcp", host)
+	var (
+		up  net.Conn
+		err error
+	)
+	pf := p.proxyFunc
+	if pf == nil {
+		pf = http.ProxyFromEnvironment
+	}
+	if proxyURL, perr := pf(&http.Request{URL: &url.URL{Scheme: "https", Host: host}}); perr == nil && proxyURL != nil {
+		up, err = remote.DialViaProxy(p.ctx, proxyURL.String(), host, 20*time.Second)
+	} else {
+		d := &net.Dialer{Timeout: 20 * time.Second}
+		up, err = d.DialContext(p.ctx, "tcp", host)
+	}
 	if err != nil {
 		p.fail(host, err)
 		fmt.Fprintf(c, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")

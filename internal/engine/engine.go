@@ -61,8 +61,9 @@ type Engine struct {
 	Getenv func(string) string
 	// Background 桌面版的后台自动刷新：只用连接池里已有的连接（没有就返回 ErrNotConnected，不新建），
 	// 用过也不算「使用」，不推迟空闲断开
-	Background bool
-	FileSudo   bool // 本次文件操作显式选择了提权
+	Background        bool
+	FileSudo          bool // 本次文件操作显式选择了提权
+	AIIncludeDirectDB bool // 内置 AI 助手包含已勾选允许 AI 查询的直连（非 SSH 隧道）数据库
 
 	projectDir        string
 	uploadStreamLimit int
@@ -209,10 +210,14 @@ func (e *Engine) Deploy(targets []string, names []string, o DeployOptions) ([]*D
 }
 
 func (e *Engine) deploy(targets []string, names []string, o DeployOptions) ([]*DeployReport, error) {
-	f := e.File
 	if len(targets) == 0 {
 		return nil, errors.New("没有指定目标")
 	}
+	id := releaseID()
+	origFile := e.File
+	f := origFile.WithRuntimeBuiltins(map[string]string{"release": id})
+	e.File = f
+	defer func() { e.File = origFile }()
 	// 预先初始化项目数据目录，避免多台服务器并发切换写 history.jsonl 时竞争迁移。
 	_ = e.ProjectDir()
 	rp := e.rolloutOf(o.Rollout)
@@ -326,7 +331,6 @@ func (e *Engine) deploy(targets []string, names []string, o DeployOptions) ([]*D
 	// 要上线的改动：并行读取各目标线上版本并按顺序展示（读不到不影响部署）
 	e.fetchReleasesAll(plans, git)
 
-	id := releaseID()
 	confirm := false
 	var tnames, prod []string
 	active := healthyPlans(plans)
@@ -531,7 +535,8 @@ func (e *Engine) readyTarget(p *targetPlan, tmp string, o DeployOptions, built m
 			continue
 		}
 		if it.app.Type == proto.TypeStatic {
-			key := dirPackKey(it.app.Type, it.local, nil, nil)
+			excludes := artifact.Excludes(it.app)
+			key := dirPackKey(it.app.Type, it.local, excludes, nil)
 			if packs != nil {
 				if cached, ok := packs.dirPacks[key]; ok {
 					it.file, it.sha, it.size, it.site = cached.file, cached.sha, cached.size, cached.site
@@ -542,10 +547,10 @@ func (e *Engine) readyTarget(p *targetPlan, tmp string, o DeployOptions, built m
 				}
 			}
 			it.file = filepath.Join(tmp, it.app.Name+".tar.gz")
-			if err := artifact.PackDir(it.local, it.file); err != nil {
+			if err := artifact.PackDirOnlyExclude(it.local, it.file, nil, excludes); err != nil {
 				return fmt.Errorf("%s 打包失败：%w", it.app.Name, err)
 			}
-			if it.site, err = artifact.SiteManifest(it.local); err != nil {
+			if it.site, err = artifact.SiteManifestExclude(it.local, excludes); err != nil {
 				return fmt.Errorf("%s 读取站点文件失败：%w", it.app.Name, err)
 			}
 			if it.sha, it.size, err = zipx.FileSHA256(it.file); err != nil {
@@ -1004,8 +1009,8 @@ func (e *Engine) runBuilds(t *config.Target, apps []*config.App, items []*item, 
 		OnWait:  func(lock string) { e.Rep.Warn("另一个构建正在使用构建锁 %s，排队等待……", lock) },
 		Ctx:     e.Ctx,
 	}
-	runner.OmitEnv = []string{ageIdentityEnv, "FERRY_SSH_KEY", "FERRY_SECRET_VALUE"}
-	runner.OmitEnvPrefixes = []string{"FERRY_PASSWORD_", "FERRY_SSH_KEY_", "FERRY_PASSPHRASE_", "FERRY_SUDO_"}
+	runner.OmitEnv = []string{ageIdentityEnv, "FERRY_SSH_KEY", "FERRY_SECRET_VALUE", "FERRY_NOTIFY", "FERRY_NOTIFY_SECRET"}
+	runner.OmitEnvPrefixes = []string{"FERRY_PASSWORD_", "FERRY_SSH_KEY_", "FERRY_PASSPHRASE_", "FERRY_SUDO_", "FERRY_DNS_", "FERRY_SECRET_"}
 	for _, app := range e.File.Apps {
 		for _, ref := range app.Service.Secrets {
 			runner.OmitEnv = append(runner.OmitEnv, secret.AppEnv(app.Name, ref.Name))
@@ -1436,7 +1441,7 @@ func (e *Engine) siteDelta(it *item, rel *proto.ReleaseSpec, remote []proto.Site
 		return manifest, nil, nil
 	}
 	p := upFile{filepath.Join(dir, it.app.Name+".delta.tar.gz"), it.app.Name + ".delta.tar.gz"}
-	if err := artifact.PackDirOnly(it.local, p.local, changed); err != nil {
+	if err := artifact.PackDirOnlyExclude(it.local, p.local, changed, artifact.Excludes(it.app)); err != nil {
 		e.Rep.Warn("%s 无法增量打包（%v），全量上传", it.app.Name, err)
 		return manifest, nil, nil
 	}
@@ -1550,8 +1555,17 @@ func (e *Engine) uploadItems(s *session, items []remote.UploadItem, upBytes, tot
 			return ErrCanceled
 		}
 		// 断的、卡住的可能只是额外的几路：主连接还好就接着用（连接池里别的操作也在用它）
-		if !s.c.Alive() || s.c.Ping(10*time.Second) != nil {
+		if !s.c.Alive() {
 			if err := s.reconnect(); err != nil {
+				e.Rep.Warn("重新连接失败：%v", err)
+			}
+		} else if perr := s.c.PingContext(e.ctx(), 10*time.Second); perr != nil {
+			if errors.Is(perr, remote.ErrCanceled) {
+				return ErrCanceled
+			}
+			if errors.Is(perr, remote.ErrSlow) {
+				s.c.ResetSFTP()
+			} else if err := s.reconnect(); err != nil {
 				e.Rep.Warn("重新连接失败：%v", err)
 			}
 		} else {
@@ -1615,8 +1629,14 @@ func (e *Engine) uploadOnce(s *session, items []remote.UploadItem, upBytes, tota
 			it := items[i]
 			label := path.Base(it.Remote)
 			return s.c.UploadStageContext(e.ctx(), it.Local, it.Remote, it.Mode, func(d, _ int64) {
+				if e.ctx().Err() != nil {
+					return
+				}
 				mu.Lock()
 				defer mu.Unlock()
+				if e.ctx().Err() != nil {
+					return
+				}
 				sum += d - per[i]
 				per[i] = d
 				e.Rep.Progress(label, sum, upBytes)
@@ -1669,8 +1689,14 @@ func (e *Engine) uploadOnce(s *session, items []remote.UploadItem, upBytes, tota
 	var mu sync.Mutex
 	var last time.Time
 	return remote.UploadParallelWithOptions(e.ctx(), s.c, uopts, items, state, func(done int64, label string) {
+		if e.ctx().Err() != nil {
+			return
+		}
 		mu.Lock()
 		defer mu.Unlock()
+		if e.ctx().Err() != nil {
+			return
+		}
 		if time.Since(last) < 150*time.Millisecond && done < upBytes {
 			return
 		}

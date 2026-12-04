@@ -42,14 +42,16 @@ func TestMoreTools(t *testing.T) {
 		}
 	}
 
-	// 「新建连接」的服务器：列出来，只能执行只读命令
+	// 「新建连接」的服务器：列出来，支持服务器级只读工具，拦截项目级工具
 	text, _ := callText(t, cs, "list_projects", nil)
-	if !strings.Contains(text, `"name": "新建连接"`) || !strings.Contains(text, "只能用 run_command") || !strings.Contains(text, `"box"`) {
+	if !strings.Contains(text, `"name": "新建连接"`) || !strings.Contains(text, "不支持项目级部署/应用工具") || !strings.Contains(text, `"box"`) {
 		t.Fatalf("list_projects：%s", text)
 	}
-	expectErr("app_status", map[string]any{"project": "新建连接", "target": "box"}, "只能用 run_command")
+	expectErr("app_status", map[string]any{"project": "新建连接", "target": "box"}, "不支持项目级应用部署")
 	expectErr("run_command", map[string]any{"project": "新建连接", "target": "box", "command": "rm -rf /tmp/x"}, "没有执行")
 	expectErr("run_command", map[string]any{"project": "新建连接", "target": "box", "command": "df -h"}, "127.0.0.1") // 只读的会去连接（端口 1 连不上）
+	expectErr("server_ports", map[string]any{"project": "新建连接", "target": "box"}, "127.0.0.1")                    // 服务器级工具会去连接（不再被项目限制拦截）
+	expectErr("server_software", map[string]any{"project": "新建连接", "target": "box"}, "127.0.0.1")                 // 同上
 
 	// 构建日志
 	expectErr("build_log", map[string]any{"project": "shop", "file": "../../x.log"}, "日志名不对")

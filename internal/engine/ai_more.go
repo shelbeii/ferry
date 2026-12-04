@@ -117,21 +117,6 @@ func (e *Engine) aiMoreTools(t *config.Target, change bool) []ai.Tool {
 			return toJSON(r), nil
 		},
 	}, {
-		Name:        "preflight",
-		Description: "部署前检查服务器环境：目录和权限、磁盘空间、Java 等运行环境、端口有没有被别的程序占着。",
-		Schema:      schema(map[string]any{"apps": strList("只检查这些应用；不填 = 这台服务器上的全部应用")}),
-		Run: func(ctx context.Context, in json.RawMessage) (string, error) {
-			var a struct{ Apps []string }
-			if err := parseArgs(in, &a); err != nil {
-				return "", err
-			}
-			r, err := e.Preflight(t.Name, a.Apps)
-			if err != nil {
-				return "", err
-			}
-			return toJSON(r), nil
-		},
-	}, {
 		Name:            "software_logs",
 		UntrustedOutput: true,
 		Description: "服务器上软件（MySQL、Redis、Nacos 等）的日志，取最后 lines 行。Ferry 装的用 name（server_software 里的实例名），" +
@@ -185,58 +170,79 @@ func (e *Engine) aiMoreTools(t *config.Target, change bool) []ai.Tool {
 			}
 			return toJSON(map[string]any{"from": from, "log": out}), nil
 		},
-	}, {
-		Name:        "deploy_changes",
-		Description: "部署会带上线的改动：本机代码和服务器上运行的版本相比，多了哪些提交、单元文件和附带文件有什么变化。",
-		Schema:      schema(map[string]any{"apps": strList("只看这些应用；不填 = 全部")}),
-		Run: func(ctx context.Context, in json.RawMessage) (string, error) {
-			var a struct{ Apps []string }
-			if err := parseArgs(in, &a); err != nil {
-				return "", err
-			}
-			r, err := e.Changes(t.Name, a.Apps)
-			if err != nil {
-				return "", err
-			}
-			return toJSON(r), nil
-		},
-	}, {
-		Name:            "build_log",
-		UntrustedOutput: true,
-		Description:     "这台电脑上最近的构建日志（部署前在本机构建的完整输出）。不给 file 时列出最近的日志文件；给了时看它最后 lines 行。",
-		Schema: schema(map[string]any{
-			"file":  str("日志文件名（列表里的 name）"),
-			"lines": map[string]any{"type": "integer", "description": "最后多少行，默认 200，最多 2000"},
-		}),
-		Run: func(ctx context.Context, in json.RawMessage) (string, error) {
-			var a struct {
-				File  string
-				Lines int
-			}
-			if err := parseArgs(in, &a); err != nil {
-				return "", err
-			}
-			logs := e.BuildLogs(200)
-			if a.File == "" {
-				return toJSON(logs[:min(len(logs), 10)]), nil
-			}
-			for _, x := range logs {
-				if x.Name == a.File {
-					lines := a.Lines
-					if lines <= 0 {
-						lines = 200
-					}
-					return TailFile(x.Path, min(lines, 2000))
-				}
-			}
-			return "", fmt.Errorf("没有这个构建日志：%s", a.File)
-		},
 	}}
+	if !t.Plain {
+		tools = append(tools, ai.Tool{
+			Name:        "preflight",
+			Description: "部署前检查服务器环境：目录和权限、磁盘空间、Java 等运行环境、端口有没有被别的程序占着。",
+			Schema:      schema(map[string]any{"apps": strList("只检查这些应用；不填 = 这台服务器上的全部应用")}),
+			Run: func(ctx context.Context, in json.RawMessage) (string, error) {
+				var a struct{ Apps []string }
+				if err := parseArgs(in, &a); err != nil {
+					return "", err
+				}
+				r, err := e.Preflight(t.Name, a.Apps)
+				if err != nil {
+					return "", err
+				}
+				return toJSON(r), nil
+			},
+		}, ai.Tool{
+			Name:        "deploy_changes",
+			Description: "部署会带上线的改动：本机代码和服务器上运行的版本相比，多了哪些提交、单元文件和附带文件有什么变化。",
+			Schema:      schema(map[string]any{"apps": strList("只看这些应用；不填 = 全部")}),
+			Run: func(ctx context.Context, in json.RawMessage) (string, error) {
+				var a struct{ Apps []string }
+				if err := parseArgs(in, &a); err != nil {
+					return "", err
+				}
+				r, err := e.Changes(t.Name, a.Apps)
+				if err != nil {
+					return "", err
+				}
+				return toJSON(r), nil
+			},
+		}, ai.Tool{
+			Name:            "build_log",
+			UntrustedOutput: true,
+			Description:     "这台电脑上最近的构建日志（部署前在本机构建的完整输出）。不给 file 时列出最近的日志文件；给了时看它最后 lines 行。",
+			Schema: schema(map[string]any{
+				"file":  str("日志文件名（列表里的 name）"),
+				"lines": map[string]any{"type": "integer", "description": "最后多少行，默认 200，最多 2000"},
+			}),
+			Run: func(ctx context.Context, in json.RawMessage) (string, error) {
+				var a struct {
+					File  string
+					Lines int
+				}
+				if err := parseArgs(in, &a); err != nil {
+					return "", err
+				}
+				logs := e.BuildLogs(200)
+				if a.File == "" {
+					return toJSON(logs[:min(len(logs), 10)]), nil
+				}
+				for _, x := range logs {
+					if x.Name == a.File {
+						lines := a.Lines
+						if lines <= 0 {
+							lines = 200
+						}
+						return TailFile(x.Path, min(lines, 2000))
+					}
+				}
+				return "", fmt.Errorf("没有这个构建日志：%s", a.File)
+			},
+		})
+	}
 	if !change {
 		return tools
 	}
 	tools = append(tools, e.aiChangeTools(t)...)
-	return append(tools, e.aiJobTools(t)...)
+	if !t.Plain {
+		tools = append(tools, e.aiJobTools(t)...)
+	}
+	return tools
 }
 
 // aiChangeTools 改动服务器的工具：每次先给用户确认。
@@ -259,7 +265,7 @@ func (e *Engine) aiChangeTools(t *config.Target) []ai.Tool {
 	}
 	tools := []ai.Tool{{
 		Name: "port_control",
-		Description: "用服务器的防火墙（firewalld / ufw）放行或关闭一个端口（先用 server_ports 看现状）。SSH 端口不能关；" +
+		Description: "用服务器的防火墙（firewalld / ufw / iptables）放行或关闭一个端口（先用 server_ports 看现状）。SSH 端口不能关；" +
 			"Docker 映射的端口不经过防火墙，关闭时在 DOCKER-USER 规则链里拦外部访问。",
 		Schema: schema(map[string]any{
 			"port":   str("端口，如 8080/tcp、53/udp（不写协议 = tcp）"),
@@ -380,7 +386,7 @@ func (e *Engine) aiChangeTools(t *config.Target) []ai.Tool {
 			return toJSON(r), nil
 		},
 	}}
-	if e.hasTargetBackups(t.Name) {
+	if !t.Plain && e.hasTargetBackups(t.Name) {
 		tools = append(tools, ai.Tool{
 			Name: "backup_run",
 			Description: "现在备份一次配置里的 backups（一项或全部；没打开数据备份也能用），备份文件留在服务器上，按 keep 只保留最近几份。" +
@@ -409,7 +415,7 @@ func (e *Engine) aiChangeTools(t *config.Target) []ai.Tool {
 			},
 		})
 	}
-	if !t.Production {
+	if !t.Plain && !t.Production {
 		tools = append(tools, ai.Tool{
 			Name: "deploy",
 			Description: "把项目里的应用部署到这台服务器：先在用户电脑上构建（skipBuild 时跳过），上传，逐个切换到新版本并等健康检查通过；失败自动回滚该应用。" +

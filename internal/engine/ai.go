@@ -46,6 +46,7 @@ type AIOptions struct {
 	Reason             string // Decide == ai.Reject 时可选附带的修改意见
 	ApprovalID         string // 绑定用户所见的单个待确认操作
 	ShareData          bool   // 允许将日志、配置或查询明细发送给模型
+	IncludeDirectDB    bool   // 允许内置 AI 助手访问已勾选「允许 AI 查询」的直连数据库
 	Mode               string // AIReadOnly（默认）| AIConfirm
 	AutoConfirmWarning bool
 	AutoConfirmDanger  bool
@@ -216,6 +217,9 @@ func (e *Engine) AIChat(target string, o AIOptions) (AIResult, error) {
 		defer closeFiles(false)
 		ctx = context.WithValue(ctx, aiSudoFilesKey{}, files)
 	}
+	prevDirectDB := e.AIIncludeDirectDB
+	e.AIIncludeDirectDB = o.IncludeDirectDB
+	defer func() { e.AIIncludeDirectDB = prevDirectDB }()
 	tools := e.aiTools(s, t, mode, id)
 	if !o.ShareData {
 		filtered := tools[:0]
@@ -299,7 +303,7 @@ func aiProviderScope(model ai.Config) string {
 
 func aiDetailedTool(name string) bool {
 	switch name {
-	case "app_logs", "software_logs", "build_log", "audit_log", "deploy_changes",
+	case "app_logs", "software_logs", "software_config_get", "build_log", "audit_log", "deploy_changes",
 		"config_get", "db_schema", "db_query", "redis_query", "ssh_sessions", aiSudoList,
 		"files_list", "files_preview", "files_size", "files_access", "files_download",
 		"app_info", "app_log_runs", "keep_scan":
@@ -699,84 +703,157 @@ func (e *Engine) aiToolList(s *session, t *config.Target, mode, conv string) []a
 		},
 	}}
 	if change {
-		tools = append(tools, aiAskSecret(conv), e.aiWriteFile(s, t, conv), e.aiTemplateGuide(), e.aiSaveTemplate())
+		tools = append(tools, aiAskSecret(conv), e.aiWriteFile(s, t, conv), e.aiPatchFile(s, t, conv), e.aiTemplateGuide(), e.aiSaveTemplate(), e.aiSoftwareConfigEdit(t, conv))
 	}
-	if t.Plain {
-		return tools
-	}
-	tools = append(tools, ai.Tool{
-		Name: "app_status",
-		Description: "项目里各应用在这台服务器上的状态：是否运行、进程号、监听端口、健康检查、当前版本与部署时间、问题。" +
-			"后端 HTTPS 看 https：域名、证书有效期、入口是否运行及错误。" +
-			"定时任务（写了 job 的应用）不常驻，看 job：定时器开没开、下次运行时间、上次运行的结果（退出码、用了多久）。",
-		Schema: schema(map[string]any{}),
-		Run: func(ctx context.Context, _ json.RawMessage) (string, error) {
-			st, err := e.Status(t.Name, nil)
-			if err != nil {
-				return "", err
-			}
-			return toJSON(st), nil
-		},
-	}, ai.Tool{
-		Name:        "app_secrets",
-		Description: "查询目标上各应用声明的密钥名和本机是否有可用值。",
-		Schema:      schema(map[string]any{}),
-		Run: func(ctx context.Context, _ json.RawMessage) (string, error) {
-			status, err := e.AppSecretAvailability(t.Name, nil)
-			if err != nil {
-				return "", err
-			}
-			return toJSON(status), nil
-		},
-	}, ai.Tool{
-		Name:            "app_logs",
-		UntrustedOutput: true,
-		Description: "看项目里某个应用的日志。source=journal 为服务输出（控制台打印与启动、停止等事件，从这次运行开始）；" +
-			"source=file 为程序写的日志文件（默认配置的 diagLogs，可用 path 指定 logs/ 下的文件，支持通配符）。" +
-			"release/run 看以往某次运行的日志（先用 app_log_runs 列出）。" +
-			"给了 keyword 时在日志里搜索包含它的行（带前后几行）。",
-		Schema: schema(map[string]any{
-			"app":     str("应用名"),
-			"source":  map[string]any{"type": "string", "enum": []string{"journal", "file"}},
-			"path":    str("日志文件（相对运行中版本目录，如 logs/xxx/error.log）"),
-			"lines":   map[string]any{"type": "integer", "description": "最后多少行，默认 200，最多 1000"},
-			"keyword": str("要搜索的关键字"),
-			"all":     map[string]any{"type": "boolean", "description": "搜索完整的日志文件；默认每个大文件只搜最近 128MB，结果里 tailBytes 不为 0 就是只搜了最近这一段"},
-			"release": str("以往的运行：版本 ID（不填 = 当前运行）"),
-			"run":     str("以往的运行：归档名（不填 = 该版本最近一次运行）"),
-		}, "app"),
-		Run: func(ctx context.Context, in json.RawMessage) (string, error) {
-			var a struct {
-				App, Source, Path, Keyword string
-				Release, Run               string
-				Lines                      int
-				All                        bool
-			}
-			if err := json.Unmarshal(in, &a); err != nil {
-				return "", fmt.Errorf("参数格式不对：%v", err)
-			}
-			if a.Lines <= 0 {
-				a.Lines = 200
-			}
-			if a.Lines > 1000 {
-				a.Lines = 1000
-			}
-			if a.Keyword != "" {
-				r, err := e.SearchLogs(t.Name, a.App, SearchOptions{Journal: a.Source != "file", Path: a.Path, Release: a.Release, Run: a.Run,
-					DiagLog: a.Source == "file" && a.Path == "", Keyword: a.Keyword, All: a.All, Context: 2, Limit: 60})
+	if !t.Plain {
+		tools = append(tools, ai.Tool{
+			Name: "app_status",
+			Description: "项目里各应用在这台服务器上的状态：是否运行、进程号、监听端口、健康检查、当前版本与部署时间、问题。" +
+				"后端 HTTPS 看 https：域名、证书有效期、入口是否运行及错误。" +
+				"定时任务（写了 job 的应用）不常驻，看 job：定时器开没开、下次运行时间、上次运行的结果（退出码、用了多久）。",
+			Schema: schema(map[string]any{}),
+			Run: func(ctx context.Context, _ json.RawMessage) (string, error) {
+				st, err := e.Status(t.Name, nil)
+				if err != nil {
+					return "", err
+				}
+				return toJSON(st), nil
+			},
+		}, ai.Tool{
+			Name:        "app_secrets",
+			Description: "查询目标上各应用声明的密钥名和本机是否有可用值。",
+			Schema:      schema(map[string]any{}),
+			Run: func(ctx context.Context, _ json.RawMessage) (string, error) {
+				status, err := e.AppSecretAvailability(t.Name, nil)
+				if err != nil {
+					return "", err
+				}
+				return toJSON(status), nil
+			},
+		}, ai.Tool{
+			Name:            "app_logs",
+			UntrustedOutput: true,
+			Description: "看项目里某个应用的日志。source=journal 为服务输出（控制台打印与启动、停止等事件，从这次运行开始）；" +
+				"source=file 为程序写的日志文件（默认配置的 diagLogs，可用 path 指定 logs/ 下的文件，支持通配符）。" +
+				"Docker Compose 应用可传 service 只看单个子服务日志。release/run 看以往某次运行的日志（先用 app_log_runs 列出）。" +
+				"给了 keyword 时在日志里搜索包含它的行（带前后几行）。",
+			Schema: schema(map[string]any{
+				"app":            str("应用名"),
+				"source":         map[string]any{"type": "string", "enum": []string{"journal", "file"}},
+				"service":        str("Docker Compose 应用的子服务名（仅 source=journal 时可用）"),
+				"path":           str("日志文件（相对运行中版本目录，如 logs/xxx/error.log）"),
+				"lines":          map[string]any{"type": "integer", "description": "最后多少行，默认 200，最多 1000"},
+				"keyword":        str("要搜索的关键字"),
+				"case_sensitive": map[string]any{"type": "boolean", "description": "搜索区分大小写（默认不区分）"},
+				"all":            map[string]any{"type": "boolean", "description": "搜索完整的日志文件；默认每个大文件只搜最近 128MB，结果里 tailBytes 不为 0 就是只搜了最近这一段"},
+				"release":        str("以往的运行：版本 ID（不填 = 当前运行）"),
+				"run":            str("以往的运行：归档名（不填 = 该版本最近一次运行）"),
+			}, "app"),
+			Run: func(ctx context.Context, in json.RawMessage) (string, error) {
+				var a struct {
+					App, Source, Service, Path, Keyword string
+					Release, Run                        string
+					Lines                               int
+					All                                 bool
+					CaseSensitive                       bool `json:"case_sensitive"`
+				}
+				if err := json.Unmarshal(in, &a); err != nil {
+					return "", fmt.Errorf("参数格式不对：%v", err)
+				}
+				if a.Lines <= 0 {
+					a.Lines = 200
+				}
+				if a.Lines > 1000 {
+					a.Lines = 1000
+				}
+				if a.Service != "" && a.Source == "file" {
+					return "", errors.New("指定 service 查看 Compose 子服务日志时，source 必须是 journal")
+				}
+				if a.Keyword != "" {
+					r, err := e.SearchLogs(t.Name, a.App, SearchOptions{Journal: a.Source != "file", Path: a.Path, Service: a.Service, Release: a.Release, Run: a.Run,
+						DiagLog: a.Source == "file" && a.Path == "", Keyword: a.Keyword, Case: a.CaseSensitive, All: a.All, Context: 2, Limit: 60})
+					if err != nil {
+						return "", err
+					}
+					return toJSON(r), nil
+				}
+				var buf bytes.Buffer
+				stop := make(chan struct{})
+				done := context.AfterFunc(ctx, func() { close(stop) })
+				defer done()
+				err := e.Logs(t.Name, a.App, LogOptions{Lines: a.Lines, File: a.Source == "file", Path: a.Path, Service: a.Service, Release: a.Release, Run: a.Run}, &buf, stop)
+				return buf.String(), err
+			},
+		}, ai.Tool{
+			Name:        "app_releases",
+			Description: "项目里应用在这台服务器上保留的版本（哪个在运行、部署时间、是否失败过），回滚前先看这个。",
+			Schema:      schema(map[string]any{"app": str("应用名；不填 = 全部")}),
+			Run: func(ctx context.Context, in json.RawMessage) (string, error) {
+				var a struct{ App string }
+				json.Unmarshal(in, &a)
+				var names []string
+				if a.App != "" {
+					names = []string{a.App}
+				}
+				r, err := e.Releases(t.Name, names)
 				if err != nil {
 					return "", err
 				}
 				return toJSON(r), nil
-			}
-			var buf bytes.Buffer
-			stop := make(chan struct{})
-			done := context.AfterFunc(ctx, func() { close(stop) })
-			defer done()
-			err := e.Logs(t.Name, a.App, LogOptions{Lines: a.Lines, File: a.Source == "file", Path: a.Path, Release: a.Release, Run: a.Run}, &buf, stop)
-			return buf.String(), err
-		},
-	}, ai.Tool{
+			},
+		}, ai.Tool{
+			Name:        "deploy_history",
+			Description: "这台服务器上的部署、回滚、启停记录，最近的在前。带筛选条件或 page=true 时返回 items、total、snapshot。翻页时保持筛选条件，传回 snapshot 并递增 offset。",
+			Schema: schema(map[string]any{
+				"app":      str("应用名；不填为全部"),
+				"since":    str("从何时起，RFC 3339 格式"),
+				"until":    str("到何时止，RFC 3339 格式"),
+				"action":   map[string]any{"type": "array", "items": str("deploy、rollback、start、stop、restart、run 等")},
+				"result":   map[string]any{"type": "array", "items": str("OK、FAILED、ROLLED_BACK、ROLLBACK_FAILED")},
+				"actor":    str("操作人包含的文字"),
+				"text":     str("在应用名、版本、提交、操作人和说明中查找的关键词"),
+				"offset":   map[string]any{"type": "integer", "description": "跳过多少条符合条件的记录，从 0 开始"},
+				"limit":    map[string]any{"type": "integer", "description": "每页最多多少条，默认 20，最多 100"},
+				"page":     map[string]any{"type": "boolean", "description": "只指定 app 和 limit 时也返回分页信息"},
+				"snapshot": map[string]any{"type": "integer", "description": "继续翻页时传回上一次返回的 snapshot"},
+			}),
+			Run: func(ctx context.Context, in json.RawMessage) (string, error) {
+				var a struct {
+					proto.HistoryQuery
+					App  string
+					Page bool
+				}
+				if err := json.Unmarshal(in, &a); err != nil {
+					return "", fmt.Errorf("部署历史筛选条件无效：%w", err)
+				}
+				if a.Limit <= 0 || a.Limit > 100 {
+					a.Limit = 20
+				}
+				var names []string
+				if a.App != "" {
+					names = []string{a.App}
+				}
+				r, err := e.QueryHistory(t.Name, names, a.HistoryQuery, a.Page)
+				if err != nil {
+					return "", err
+				}
+				return toJSON(r), nil
+			},
+		}, ai.Tool{
+			Name: "server_problems",
+			Description: "现在检查一次这台服务器（和服务器告警同一套检查：应用停了或反复重启、健康检查不通、内存或负载太高、进程被 OOM 杀掉、磁盘快满、HTTPS 证书快到期、" +
+				"防火墙被关、新出现对外开放的端口、数据备份或传到异地失败、定时任务运行失败或定时器被关），返回发现的问题和告警设置（含心跳地址上次报到的结果）。不发告警。",
+			Schema: schema(map[string]any{}),
+			Run: func(ctx context.Context, _ json.RawMessage) (string, error) {
+				r, err := e.Monitor(t.Name, "check", MonitorOptions{})
+				if err != nil {
+					return "", err
+				}
+				return toJSON(r), nil
+			},
+		})
+	}
+	tools = append(tools, ai.Tool{
 		Name: "server_software",
 		Description: "列出服务器上已有的软件（数据库、缓存、Nacos、Nginx、Docker 容器等，包括 1Panel、宝塔装的）：版本、运行状态、监听端口、运行方式；以及系统、磁盘剩余空间、已占用的端口。" +
 			"Ferry 装的有 instance（实例名），upgradable 为 true 的能用 software_upgrade 升级；kept 是卸载时保留了数据的（能用 software_restore 恢复）；lastInstall 是最近一次安装的结果。",
@@ -788,62 +865,7 @@ func (e *Engine) aiToolList(s *session, t *config.Target, mode, conv string) []a
 			}
 			return toJSON(r.HidePanelEntrances()), nil
 		},
-	}, ai.Tool{
-		Name:        "app_releases",
-		Description: "项目里应用在这台服务器上保留的版本（哪个在运行、部署时间、是否失败过），回滚前先看这个。",
-		Schema:      schema(map[string]any{"app": str("应用名；不填 = 全部")}),
-		Run: func(ctx context.Context, in json.RawMessage) (string, error) {
-			var a struct{ App string }
-			json.Unmarshal(in, &a)
-			var names []string
-			if a.App != "" {
-				names = []string{a.App}
-			}
-			r, err := e.Releases(t.Name, names)
-			if err != nil {
-				return "", err
-			}
-			return toJSON(r), nil
-		},
-	}, ai.Tool{
-		Name:        "deploy_history",
-		Description: "这台服务器上的部署、回滚、启停记录，最近的在前。带筛选条件或 page=true 时返回 items、total、snapshot。翻页时保持筛选条件，传回 snapshot 并递增 offset。",
-		Schema: schema(map[string]any{
-			"app":      str("应用名；不填为全部"),
-			"since":    str("从何时起，RFC 3339 格式"),
-			"until":    str("到何时止，RFC 3339 格式"),
-			"action":   map[string]any{"type": "array", "items": str("deploy、rollback、start、stop、restart、run 等")},
-			"result":   map[string]any{"type": "array", "items": str("OK、FAILED、ROLLED_BACK、ROLLBACK_FAILED")},
-			"actor":    str("操作人包含的文字"),
-			"text":     str("在应用名、版本、提交、操作人和说明中查找的关键词"),
-			"offset":   map[string]any{"type": "integer", "description": "跳过多少条符合条件的记录，从 0 开始"},
-			"limit":    map[string]any{"type": "integer", "description": "每页最多多少条，默认 20，最多 100"},
-			"page":     map[string]any{"type": "boolean", "description": "只指定 app 和 limit 时也返回分页信息"},
-			"snapshot": map[string]any{"type": "integer", "description": "继续翻页时传回上一次返回的 snapshot"},
-		}),
-		Run: func(ctx context.Context, in json.RawMessage) (string, error) {
-			var a struct {
-				proto.HistoryQuery
-				App  string
-				Page bool
-			}
-			if err := json.Unmarshal(in, &a); err != nil {
-				return "", fmt.Errorf("部署历史筛选条件无效：%w", err)
-			}
-			if a.Limit <= 0 || a.Limit > 100 {
-				a.Limit = 20
-			}
-			var names []string
-			if a.App != "" {
-				names = []string{a.App}
-			}
-			r, err := e.QueryHistory(t.Name, names, a.HistoryQuery, a.Page)
-			if err != nil {
-				return "", err
-			}
-			return toJSON(r), nil
-		},
-	}, ai.Tool{
+	}, e.aiSoftwareConfigGet(t), ai.Tool{
 		Name:            "audit_log",
 		UntrustedOutput: true,
 		Description: "这台服务器上的审计记录：谁、什么时候做了什么改动（部署、终端、保存 / 删除文件、数据库里执行的语句、软件、防火墙、告警、备份……）、成功没有，最近的在前。" +
@@ -873,20 +895,8 @@ func (e *Engine) aiToolList(s *session, t *config.Target, mode, conv string) []a
 			}
 			return toJSON(r), nil
 		},
-	}, ai.Tool{
-		Name: "server_problems",
-		Description: "现在检查一次这台服务器（和服务器告警同一套检查：应用停了或反复重启、健康检查不通、内存或负载太高、进程被 OOM 杀掉、磁盘快满、HTTPS 证书快到期、" +
-			"防火墙被关、新出现对外开放的端口、数据备份或传到异地失败、定时任务运行失败或定时器被关），返回发现的问题和告警设置（含心跳地址上次报到的结果）。不发告警。",
-		Schema: schema(map[string]any{}),
-		Run: func(ctx context.Context, _ json.RawMessage) (string, error) {
-			r, err := e.Monitor(t.Name, "check", MonitorOptions{})
-			if err != nil {
-				return "", err
-			}
-			return toJSON(r), nil
-		},
 	})
-	if e.hasTargetBackups(t.Name) {
+	if !t.Plain && e.hasTargetBackups(t.Name) {
 		tools = append(tools, ai.Tool{
 			Name: "backup_status",
 			Description: "这台服务器上的数据备份（配置里的 backups）：开没开、各项上次备份的结果（失败时有原因；设了传到异地的还有 uploaded / uploadError）、下次什么时候、有几份；" +
@@ -984,86 +994,89 @@ func (e *Engine) aiToolList(s *session, t *config.Target, mode, conv string) []a
 		return tools
 	}
 	tools = append(tools, e.aiSoftwareLife(t)...)
+	if !t.Plain {
+		tools = append(tools, ai.Tool{
+			Name: "app_control",
+			Description: "启动、停止或重启项目里的应用（走 Ferry 的流程：等健康检查通过）。" +
+				"定时任务（写了 job 的）：停止 = 关掉定时器（到点不再运行），启动 = 打开定时器（不会马上运行；要马上运行用 run_job）。",
+			Schema: schema(map[string]any{
+				"apps":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "应用名"},
+				"action": map[string]any{"type": "string", "enum": []string{"start", "stop", "restart"}},
+			}, "apps", "action"),
+			Approve: func(ctx context.Context, in json.RawMessage) *ai.Approval {
+				var a struct {
+					Apps   []string
+					Action string
+				}
+				json.Unmarshal(in, &a)
+				verb := map[string]string{"start": "启动", "stop": "停止", "restart": "重启"}[a.Action]
+				if verb == "" || len(a.Apps) == 0 {
+					return nil // 参数不对，执行时报错交回模型
+				}
+				ap := &ai.Approval{Kind: "应用：" + verb, Title: verb + "应用 " + strings.Join(a.Apps, "、"), AsRoot: true}
+				if a.Action == "stop" {
+					ap.Danger = "停止后应用不再提供服务"
+				}
+				return ap
+			},
+			Run: func(ctx context.Context, in json.RawMessage) (string, error) {
+				var a struct {
+					Apps   []string
+					Action string
+				}
+				if err := json.Unmarshal(in, &a); err != nil {
+					return "", fmt.Errorf("参数格式不对：%v", err)
+				}
+				if len(a.Apps) == 0 || (a.Action != "start" && a.Action != "stop" && a.Action != "restart") {
+					return "", errors.New("要给出 apps 和 action（start / stop / restart）")
+				}
+				r, err := withProgress(e, ctx, func() (any, error) { return e.Control(t.Name, a.Apps, a.Action) })
+				if err != nil {
+					return "", err
+				}
+				return toJSON(r), nil
+			},
+		}, ai.Tool{
+			Name:        "rollback",
+			Description: "把项目里的一个应用回滚到之前的版本（先用 app_releases 看有哪些版本）。",
+			Schema: schema(map[string]any{
+				"app": str("应用名"),
+				"to":  str("回滚到的版本 ID；不填 = 上一个可用版本"),
+			}, "app"),
+			Approve: func(ctx context.Context, in json.RawMessage) *ai.Approval {
+				var a struct{ App, To string }
+				if json.Unmarshal(in, &a) != nil || a.App == "" {
+					return nil
+				}
+				current, dest, err := e.RollbackPreview(t.Name, a.App, a.To)
+				if err != nil {
+					return nil
+				}
+				return &ai.Approval{
+					Kind: "回滚", Title: "回滚应用 " + a.App, AsRoot: true,
+					Detail: fmt.Sprintf("当前：%s\n回滚到：%s", orDefault(current, "无运行版本"), dest),
+					State:  toJSON([2]string{current, dest}),
+				}
+			},
+			Run: func(ctx context.Context, in json.RawMessage) (string, error) {
+				var a struct{ App, To string }
+				if err := json.Unmarshal(in, &a); err != nil || a.App == "" {
+					return "", errors.New("要给出 app")
+				}
+				var versions [2]string
+				if err := json.Unmarshal([]byte(ai.ApprovedState(ctx)), &versions); err != nil || versions[1] == "" {
+					return "", errors.New("没有已确认的回滚版本")
+				}
+				if _, err := withProgress(e, ctx, func() (any, error) {
+					return nil, e.RollbackReviewed(t.Name, a.App, versions[1], &versions[0])
+				}); err != nil {
+					return "", err
+				}
+				return "已回滚到 " + versions[1] + "。用 app_status 看看是否正常。", nil
+			},
+		})
+	}
 	return append(tools, ai.Tool{
-		Name: "app_control",
-		Description: "启动、停止或重启项目里的应用（走 Ferry 的流程：等健康检查通过）。" +
-			"定时任务（写了 job 的）：停止 = 关掉定时器（到点不再运行），启动 = 打开定时器（不会马上运行；要马上运行用 run_job）。",
-		Schema: schema(map[string]any{
-			"apps":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "应用名"},
-			"action": map[string]any{"type": "string", "enum": []string{"start", "stop", "restart"}},
-		}, "apps", "action"),
-		Approve: func(ctx context.Context, in json.RawMessage) *ai.Approval {
-			var a struct {
-				Apps   []string
-				Action string
-			}
-			json.Unmarshal(in, &a)
-			verb := map[string]string{"start": "启动", "stop": "停止", "restart": "重启"}[a.Action]
-			if verb == "" || len(a.Apps) == 0 {
-				return nil // 参数不对，执行时报错交回模型
-			}
-			ap := &ai.Approval{Kind: "应用：" + verb, Title: verb + "应用 " + strings.Join(a.Apps, "、"), AsRoot: true}
-			if a.Action == "stop" {
-				ap.Danger = "停止后应用不再提供服务"
-			}
-			return ap
-		},
-		Run: func(ctx context.Context, in json.RawMessage) (string, error) {
-			var a struct {
-				Apps   []string
-				Action string
-			}
-			if err := json.Unmarshal(in, &a); err != nil {
-				return "", fmt.Errorf("参数格式不对：%v", err)
-			}
-			if len(a.Apps) == 0 || (a.Action != "start" && a.Action != "stop" && a.Action != "restart") {
-				return "", errors.New("要给出 apps 和 action（start / stop / restart）")
-			}
-			r, err := withProgress(e, ctx, func() (any, error) { return e.Control(t.Name, a.Apps, a.Action) })
-			if err != nil {
-				return "", err
-			}
-			return toJSON(r), nil
-		},
-	}, ai.Tool{
-		Name:        "rollback",
-		Description: "把项目里的一个应用回滚到之前的版本（先用 app_releases 看有哪些版本）。",
-		Schema: schema(map[string]any{
-			"app": str("应用名"),
-			"to":  str("回滚到的版本 ID；不填 = 上一个可用版本"),
-		}, "app"),
-		Approve: func(ctx context.Context, in json.RawMessage) *ai.Approval {
-			var a struct{ App, To string }
-			if json.Unmarshal(in, &a) != nil || a.App == "" {
-				return nil
-			}
-			current, dest, err := e.RollbackPreview(t.Name, a.App, a.To)
-			if err != nil {
-				return nil
-			}
-			return &ai.Approval{
-				Kind: "回滚", Title: "回滚应用 " + a.App, AsRoot: true,
-				Detail: fmt.Sprintf("当前：%s\n回滚到：%s", orDefault(current, "无运行版本"), dest),
-				State:  toJSON([2]string{current, dest}),
-			}
-		},
-		Run: func(ctx context.Context, in json.RawMessage) (string, error) {
-			var a struct{ App, To string }
-			if err := json.Unmarshal(in, &a); err != nil || a.App == "" {
-				return "", errors.New("要给出 app")
-			}
-			var versions [2]string
-			if err := json.Unmarshal([]byte(ai.ApprovedState(ctx)), &versions); err != nil || versions[1] == "" {
-				return "", errors.New("没有已确认的回滚版本")
-			}
-			if _, err := withProgress(e, ctx, func() (any, error) {
-				return nil, e.RollbackReviewed(t.Name, a.App, versions[1], &versions[0])
-			}); err != nil {
-				return "", err
-			}
-			return "已回滚到 " + versions[1] + "。用 app_status 看看是否正常。", nil
-		},
-	}, ai.Tool{
 		Name: "software_install",
 		Description: "用 Ferry 的软件模板在这台服务器上安装软件：自动按系统选装法、建 systemd 服务（ferry-<名称>.service）、检查端口、" +
 			"密码不填时随机生成并存进用户的凭据库（不会告诉你）。template 填模板库里的 ID；也可以用 template_yaml 直接给一个模板试装（格式见 template_guide）。" +

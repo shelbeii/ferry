@@ -21,23 +21,55 @@ import (
 //   运行   data/run（pid）、data/tmp（临时文件）
 //   单元   systemd 服务，运行用户与 java 服务一样（非 root）
 
+func expandStaticDomains(sc *config.Scope, raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(raw))
+	for _, d := range raw {
+		ex, err := sc.Expand(d)
+		if err != nil {
+			return nil, err
+		}
+		norm, err := config.ValidateStaticDomain(ex)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, norm)
+	}
+	return out, nil
+}
+
 // servedStaticSpec 补全 AppSpec：单元、nginx.conf、健康检查、运行用户等。
 func servedStaticSpec(f *config.File, t *config.Target, a *config.App, sc *config.Scope, s *proto.AppSpec) error {
 	st := &a.Static
 	wrap := func(field string, err error) error { return fmt.Errorf("%s static.%s：%w", a.Name, field, err) }
 	s.Unit = a.Service.Unit
 	s.User = appUser(t, a)
+	siteDomains, err := expandStaticDomains(sc, st.Domains)
+	if err != nil {
+		return wrap("domains", err)
+	}
+	var tlsDomains []string
+	if h := st.HTTPS; h != nil {
+		tlsDomains, err = expandHTTPSDomains(sc, h.Domains, h.DNS, false)
+		if err != nil {
+			return wrap("https.domains", err)
+		}
+	}
 	if st.NginxInstance != "" {
-		var err error
 		s.NginxInstance, err = sc.Expand(st.NginxInstance)
 		if err != nil {
 			return err
 		}
-		s.SiteNames = st.Domains
+		if err := config.ValidateNginxInstance(s.NginxInstance); err != nil {
+			return wrap("nginxInstance", err)
+		}
+		s.SiteNames = siteDomains
 		s.SitePort = st.Port
 		s.DiagLogs = []string{path.Join(sc.Builtins["data"], "logs", "error.log")}
-		if len(s.SiteNames) == 0 && st.HTTPS != nil {
-			s.SiteNames = st.HTTPS.Domains
+		if len(s.SiteNames) == 0 && len(tlsDomains) > 0 {
+			s.SiteNames = tlsDomains
 		}
 		s.Health, err = health(sc, st.Health)
 		if err != nil {
@@ -47,9 +79,9 @@ func servedStaticSpec(f *config.File, t *config.Target, a *config.App, sc *confi
 			s.Health.Host = s.SiteNames[0]
 		}
 		if h := st.HTTPS; h != nil {
-			s.TLS = &proto.TLSSpec{Domains: h.Domains, Email: h.Email, CA: h.CAURL(), DNS: h.DNS, Webroot: path.Join(sc.Builtins["data"], "acme-web")}
+			s.TLS = &proto.TLSSpec{Domains: tlsDomains, Email: h.Email, CA: h.CAURL(), DNS: h.DNS, Webroot: path.Join(sc.Builtins["data"], "acme-web")}
 		}
-		s.NginxConf, err = nginxConf(f, t, a, sc)
+		s.NginxConf, err = nginxConf(f, t, a, sc, siteDomains, tlsDomains)
 		return err
 	}
 	s.SharedDirs = []string{"run", "tmp"}
@@ -57,16 +89,15 @@ func servedStaticSpec(f *config.File, t *config.Target, a *config.App, sc *confi
 	s.RuntimeNginx = st.NginxLink()
 	if h := st.HTTPS; h != nil {
 		s.SharedDirs = append(s.SharedDirs, "acme-web") // HTTP 验证的文件
-		s.TLS = &proto.TLSSpec{Domains: h.Domains, Email: h.Email, CA: h.CAURL(), DNS: h.DNS,
+		s.TLS = &proto.TLSSpec{Domains: tlsDomains, Email: h.Email, CA: h.CAURL(), DNS: h.DNS,
 			Webroot: path.Join(sc.Builtins["data"], "acme-web")}
 	}
 	shared := sc.Builtins["data"]
 	s.DiagLogs = []string{path.Join(sc.Builtins["logs"], "error.log")}
-	var err error
 	if s.Health, err = health(sc, st.Health); err != nil {
 		return wrap("health", err)
 	}
-	if s.NginxConf, err = nginxConf(f, t, a, sc); err != nil {
+	if s.NginxConf, err = nginxConf(f, t, a, sc, siteDomains, tlsDomains); err != nil {
 		return err
 	}
 	nginx := t.RuntimeNginx(s.RuntimeNginx)
@@ -128,7 +159,7 @@ func splitListen(p string) (string, int) {
 }
 
 // nginxConf 生成站点的 nginx.conf。
-func nginxConf(f *config.File, t *config.Target, a *config.App, sc *config.Scope) (string, error) {
+func nginxConf(f *config.File, t *config.Target, a *config.App, sc *config.Scope, siteDomains, tlsDomains []string) (string, error) {
 	st := &a.Static
 	shared := sc.Builtins["data"]
 	site := path.Join(sc.Builtins["running"], "www")
@@ -223,9 +254,9 @@ func nginxConf(f *config.File, t *config.Target, a *config.App, sc *config.Scope
 	}
 	w(1, "server {")
 	listen := st.Port
-	names := st.Domains
-	if len(names) == 0 && st.HTTPS != nil {
-		names = st.HTTPS.Domains
+	names := siteDomains
+	if len(names) == 0 && len(tlsDomains) > 0 {
+		names = tlsDomains
 	}
 	if hosted && len(names) == 0 {
 		listen += " default_server"

@@ -120,7 +120,9 @@ func TestMCPDockerComposeSecurityAndFeatures(t *testing.T) {
 		value   any
 		wantDng bool
 	}{
-		{"apps.api.docker.extraArgs", []string{"--privileged"}, true},
+		{"apps.api.docker.run", []string{"--privileged"}, true},
+		{"apps.api.docker.entrypoint", []string{"/bin/sh"}, true},
+		{"apps.api.docker.ports", []string{"0.0.0.0:8080:80"}, true},
 		{"apps.api.docker.volumes", []string{"/:/host"}, true},
 		{"apps.api.docker.command", []string{"sh", "-c", "id"}, true},
 		{"apps.api.docker.user", "0:0", true},

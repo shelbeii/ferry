@@ -29,8 +29,14 @@ import (
 // ForwardSpec 转到哪里。
 type ForwardSpec struct {
 	Target string `json:"target"`
-	Host   string `json:"host,omitempty"` // 从服务器上看的地址；空 = 127.0.0.1
-	Port   int    `json:"port"`
+	// Kind 转发类型："" / "local"（本地转发 -L）| "reverse"（反向转发 -R）| "socks"（动态 SOCKS5 -D）
+	Kind string `json:"kind,omitempty"`
+	Host string `json:"host,omitempty"` // 从服务器上看的地址；空 = 127.0.0.1（reverse 时为服务器绑定地址）
+	Port int    `json:"port"`
+	// LocalPort 显式指定的本机端口（local / socks 可选；0 = 自动选择）
+	LocalPort int `json:"localPort,omitempty"`
+	// LocalAddr reverse 反向转发时要转发到的本机目标地址（如 127.0.0.1:3000）
+	LocalAddr string `json:"localAddr,omitempty"`
 	// Container 端口只在容器里、没有映射到主机：连接时查容器的 IP
 	Container string `json:"container,omitempty"`
 	// VHost 网站的域名（nginx 一个端口上有几个网站）：本机端口改成一个小的 HTTP 代理，请求里的 Host 换成它，
@@ -41,13 +47,16 @@ type ForwardSpec struct {
 
 // ForwardInfo 一个开着的转发。
 type ForwardInfo struct {
-	Local  int       `json:"local"` // 本机端口（127.0.0.1）
-	Target string    `json:"target"`
-	To     string    `json:"to"` // 服务器那边的地址（容器时是「容器 名字:端口」）
-	Server string    `json:"server"`
-	Config string    `json:"config"`
-	Since  time.Time `json:"since"`
-	Active int       `json:"active"` // 正在转发的连接
+	ID         string    `json:"id,omitempty"`         // 唯一标识（用于按 ID 关闭本地/反向/SOCKS 任意隧道）
+	Kind       string    `json:"kind,omitempty"`       // local | reverse | socks
+	Local      int       `json:"local"`                // 本机端口（127.0.0.1；reverse 时为 0）
+	RemotePort int       `json:"remotePort,omitempty"` // 反向转发在服务器上绑定的端口
+	Target     string    `json:"target"`
+	To         string    `json:"to"` // 服务器那边的地址（容器时是「容器 名字:端口」；reverse 时是本机目标地址）
+	Server     string    `json:"server"`
+	Config     string    `json:"config"`
+	Since      time.Time `json:"since"`
+	Active     int       `json:"active"` // 正在转发的连接
 }
 
 const forwardIdle = 30 * time.Minute
@@ -58,10 +67,12 @@ var forwards = struct {
 }{m: map[string]*forward{}}
 
 type forward struct {
+	id          string
 	key, config string
 	spec        ForwardSpec
 	ln          net.Listener
 	local       int
+	remotePort  int
 	since       time.Time
 	// open 重新连服务器（到服务器的连接断了时）：用的是不跟随请求取消的 Engine
 	open func() (*Tunnel, error)
@@ -75,7 +86,26 @@ type forward struct {
 	closed bool
 }
 
+func (s ForwardSpec) kind() string {
+	switch s.Kind {
+	case "reverse", "socks":
+		return s.Kind
+	default:
+		return "local"
+	}
+}
+
 func (s ForwardSpec) to() string {
+	switch s.kind() {
+	case "reverse":
+		h := s.Host
+		if h == "" {
+			h = "127.0.0.1"
+		}
+		return fmt.Sprintf("远端 %s:%d → 本机 %s", h, s.Port, s.LocalAddr)
+	case "socks":
+		return "SOCKS5 代理（经 " + s.Target + "）"
+	}
 	if s.Container != "" {
 		return fmt.Sprintf("容器 %s:%d", s.Container, s.Port)
 	}
@@ -94,15 +124,28 @@ func (s ForwardSpec) to() string {
 	return to
 }
 
+func forwardID(key string) string {
+	h := fnv.New64a()
+	io.WriteString(h, key)
+	return fmt.Sprintf("tun-%016x", h.Sum64())
+}
+
 // OpenForward 开转发（已经开着的直接返回）：先试着从服务器那边连一次，连不上时报错，不开本机端口。
 func (e *Engine) OpenForward(spec ForwardSpec) (*ForwardInfo, error) {
 	if spec.Port <= 0 || spec.Port > 65535 {
 		return nil, errors.New("端口不对")
 	}
+	if spec.LocalPort < 0 || spec.LocalPort > 65535 {
+		return nil, errors.New("本机端口不对（1～65535）")
+	}
 	if _, err := e.File.Target(spec.Target); err != nil {
 		return nil, err
 	}
-	key := e.File.Path + "\n" + spec.Target + "\n" + spec.to()
+	spec.Kind = "local"
+	key := e.File.Path + "\nlocal\n" + spec.Target + "\n" + spec.to()
+	if spec.LocalPort > 0 {
+		key += fmt.Sprintf("\nlocalPort=%d", spec.LocalPort)
+	}
 	forwards.Lock()
 	f := forwards.m[key]
 	forwards.Unlock()
@@ -124,7 +167,7 @@ func (e *Engine) OpenForward(spec ForwardSpec) (*ForwardInfo, error) {
 	// 之后重连用：不随这次请求取消，不往这次请求输出
 	bg := *e
 	bg.Ctx, bg.Rep = context.Background(), silent{}
-	f = &forward{key: key, config: e.File.Path, spec: spec, since: time.Now(), last: time.Now(),
+	f = &forward{id: forwardID(key), key: key, config: e.File.Path, spec: spec, since: time.Now(), last: time.Now(),
 		open: func() (*Tunnel, error) { return bg.OpenTunnel(spec.Target) }}
 	tn, err := e.OpenTunnel(spec.Target) // 第一次用这次请求的 Engine：要密码、核对主机公钥时能问用户
 	if err != nil {
@@ -138,13 +181,22 @@ func (e *Engine) OpenForward(spec ForwardSpec) (*ForwardInfo, error) {
 	}
 	c.Close()
 
-	ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(preferredPort(key))))
-	if err != nil {
-		ln, err = net.Listen("tcp", "127.0.0.1:0")
-	}
-	if err != nil {
-		tn.Close()
-		return nil, fmt.Errorf("这台电脑上开不了端口：%w", err)
+	var ln net.Listener
+	if spec.LocalPort > 0 {
+		ln, err = net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(spec.LocalPort)))
+		if err != nil {
+			tn.Close()
+			return nil, fmt.Errorf("本机端口 127.0.0.1:%d 监听失败：%w", spec.LocalPort, err)
+		}
+	} else {
+		ln, err = net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(preferredPort(key))))
+		if err != nil {
+			ln, err = net.Listen("tcp", "127.0.0.1:0")
+		}
+		if err != nil {
+			tn.Close()
+			return nil, fmt.Errorf("这台电脑上开不了端口：%w", err)
+		}
 	}
 	f.ln, f.local = ln, ln.Addr().(*net.TCPAddr).Port
 	forwards.Lock()
@@ -160,6 +212,306 @@ func (e *Engine) OpenForward(spec ForwardSpec) (*ForwardInfo, error) {
 	}
 	safe.Go("端口转发空闲关闭", f.reap)
 	return f.info(), nil
+}
+
+// OpenReverseForward 开启 SSH 反向端口转发（-R）：在服务器上监听 remoteHost:remotePort，连入的连接转发到本机 localAddr。
+func (e *Engine) OpenReverseForward(target, remoteHost string, remotePort int, localAddr string) (*ForwardInfo, error) {
+	if remotePort < 0 || remotePort > 65535 {
+		return nil, errors.New("远端端口不对（0～65535）")
+	}
+	if _, _, err := net.SplitHostPort(localAddr); err != nil {
+		return nil, fmt.Errorf("本机目标地址格式不对（应为 host:port，如 127.0.0.1:3000）：%w", err)
+	}
+	if _, err := e.File.Target(target); err != nil {
+		return nil, err
+	}
+	if remoteHost == "" {
+		remoteHost = "127.0.0.1"
+	}
+	spec := ForwardSpec{Target: target, Kind: "reverse", Host: remoteHost, Port: remotePort, LocalAddr: localAddr}
+	key := e.File.Path + "\nreverse\n" + target + "\n" + remoteHost + ":" + strconv.Itoa(remotePort) + "->" + localAddr
+	forwards.Lock()
+	existing := forwards.m[key]
+	forwards.Unlock()
+	if existing != nil {
+		existing.mu.Lock()
+		ok := !existing.closed
+		existing.last = time.Now()
+		existing.mu.Unlock()
+		if ok {
+			return existing.info(), nil
+		}
+	}
+
+	tn, err := e.OpenTunnel(target)
+	if err != nil {
+		return nil, err
+	}
+	ln, err := tn.ListenRemote(net.JoinHostPort(remoteHost, strconv.Itoa(remotePort)))
+	if err != nil {
+		tn.Close()
+		return nil, err
+	}
+	boundPort := remotePort
+	if ta, ok := ln.Addr().(*net.TCPAddr); ok && ta.Port > 0 {
+		boundPort = ta.Port
+	}
+	spec.Port = boundPort
+	f := &forward{
+		id:         forwardID(key),
+		key:        key,
+		config:     e.File.Path,
+		spec:       spec,
+		ln:         ln,
+		remotePort: boundPort,
+		tn:         tn,
+		since:      time.Now(),
+		last:       time.Now(),
+	}
+	forwards.Lock()
+	if old := forwards.m[key]; old != nil && old != f {
+		go old.close()
+	}
+	forwards.m[key] = f
+	forwards.Unlock()
+	safe.Go("反向端口转发", func() {
+		serveReverseListener(ln, localAddr, func(delta int) {
+			f.mu.Lock()
+			f.active += delta
+			f.last = time.Now()
+			f.mu.Unlock()
+		})
+	})
+	safe.Go("端口转发空闲关闭", f.reap)
+	return f.info(), nil
+}
+
+// serveReverseListener 接受来自远端的连接并转发到本机 localAddr。
+func serveReverseListener(ln net.Listener, localAddr string, onActive func(int)) {
+	for {
+		rc, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		if onActive != nil {
+			onActive(1)
+		}
+		safe.Go("反向转发连接", func() {
+			defer func() {
+				if onActive != nil {
+					onActive(-1)
+				}
+			}()
+			defer rc.Close()
+			lc, err := net.DialTimeout("tcp", localAddr, 10*time.Second)
+			if err != nil {
+				return
+			}
+			defer lc.Close()
+			copyTCP(rc, lc)
+		})
+	}
+}
+
+// OpenSocksForward 开启动态 SOCKS5 代理（-D）：本机监听 127.0.0.1:<localPort>，所有目标连接经 SSH 隧道从服务器发出。
+func (e *Engine) OpenSocksForward(target string, localPort int) (*ForwardInfo, error) {
+	if localPort < 0 || localPort > 65535 {
+		return nil, errors.New("本机端口不对（0～65535）")
+	}
+	if _, err := e.File.Target(target); err != nil {
+		return nil, err
+	}
+	spec := ForwardSpec{Target: target, Kind: "socks", LocalPort: localPort}
+	key := e.File.Path + "\nsocks\n" + target
+	if localPort > 0 {
+		key += fmt.Sprintf("\nlocalPort=%d", localPort)
+	}
+	forwards.Lock()
+	existing := forwards.m[key]
+	forwards.Unlock()
+	if existing != nil {
+		existing.mu.Lock()
+		ok := !existing.closed
+		existing.last = time.Now()
+		existing.mu.Unlock()
+		if ok {
+			return existing.info(), nil
+		}
+	}
+
+	bg := *e
+	bg.Ctx, bg.Rep = context.Background(), silent{}
+	f := &forward{
+		id:     forwardID(key),
+		key:    key,
+		config: e.File.Path,
+		spec:   spec,
+		since:  time.Now(),
+		last:   time.Now(),
+		open:   func() (*Tunnel, error) { return bg.OpenTunnel(target) },
+	}
+	tn, err := e.OpenTunnel(target)
+	if err != nil {
+		return nil, err
+	}
+	f.tn = tn
+	listenAddr := "127.0.0.1:0"
+	if localPort > 0 {
+		listenAddr = net.JoinHostPort("127.0.0.1", strconv.Itoa(localPort))
+	}
+	ln, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		tn.Close()
+		return nil, fmt.Errorf("本机 SOCKS5 端口 %s 监听失败：%w", listenAddr, err)
+	}
+	f.ln = ln
+	f.local = ln.Addr().(*net.TCPAddr).Port
+	forwards.Lock()
+	if old := forwards.m[key]; old != nil && old != f {
+		go old.close()
+	}
+	forwards.m[key] = f
+	forwards.Unlock()
+	safe.Go("SOCKS5 动态转发", f.serveSocks)
+	safe.Go("端口转发空闲关闭", f.reap)
+	return f.info(), nil
+}
+
+func (f *forward) dialRemoteAddr(ctx context.Context, addr string) (net.Conn, error) {
+	f.reopen.Lock()
+	f.mu.Lock()
+	tn, closed := f.tn, f.closed
+	f.mu.Unlock()
+	if closed {
+		f.reopen.Unlock()
+		return nil, errors.New("转发已关闭")
+	}
+	if tn == nil || !tn.Alive() {
+		if tn != nil {
+			tn.Close()
+		}
+		var err error
+		if tn, err = f.open(); err != nil {
+			f.reopen.Unlock()
+			return nil, err
+		}
+		f.mu.Lock()
+		if f.closed {
+			f.mu.Unlock()
+			f.reopen.Unlock()
+			tn.Close()
+			return nil, errors.New("转发已关闭")
+		}
+		f.tn = tn
+		f.mu.Unlock()
+	}
+	f.reopen.Unlock()
+	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	return tn.Dial(cctx, addr)
+}
+
+func (f *forward) serveSocks() {
+	for {
+		c, err := f.ln.Accept()
+		if err != nil {
+			return
+		}
+		f.mu.Lock()
+		f.active++
+		f.last = time.Now()
+		f.mu.Unlock()
+		safe.Go("SOCKS5 连接", func() {
+			defer func() {
+				f.mu.Lock()
+				f.active--
+				f.last = time.Now()
+				f.mu.Unlock()
+			}()
+			serveSocks5Conn(c, f.dialRemoteAddr)
+		})
+	}
+}
+
+// serveSocks5Conn 纯 Go RFC 1928 SOCKS5 服务端（仅监听本机回环，无认证，支持 IPv4 / 域名 / IPv6 CONNECT）。
+func serveSocks5Conn(c net.Conn, dial func(context.Context, string) (net.Conn, error)) {
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(15 * time.Second))
+	var hdr [2]byte
+	if _, err := io.ReadFull(c, hdr[:]); err != nil || hdr[0] != 0x05 {
+		return
+	}
+	methods := make([]byte, int(hdr[1]))
+	if _, err := io.ReadFull(c, methods); err != nil {
+		return
+	}
+	noAuth := false
+	for _, m := range methods {
+		if m == 0x00 {
+			noAuth = true
+			break
+		}
+	}
+	if !noAuth {
+		_, _ = c.Write([]byte{0x05, 0xff})
+		return
+	}
+	if _, err := c.Write([]byte{0x05, 0x00}); err != nil {
+		return
+	}
+	var req [4]byte
+	if _, err := io.ReadFull(c, req[:]); err != nil || req[0] != 0x05 {
+		return
+	}
+	var host string
+	switch req[3] {
+	case 0x01: // IPv4
+		var ip [4]byte
+		if _, err := io.ReadFull(c, ip[:]); err != nil {
+			return
+		}
+		host = net.IP(ip[:]).String()
+	case 0x03: // 域名
+		var l [1]byte
+		if _, err := io.ReadFull(c, l[:]); err != nil {
+			return
+		}
+		dom := make([]byte, int(l[0]))
+		if _, err := io.ReadFull(c, dom); err != nil {
+			return
+		}
+		host = string(dom)
+	case 0x04: // IPv6
+		var ip [16]byte
+		if _, err := io.ReadFull(c, ip[:]); err != nil {
+			return
+		}
+		host = net.IP(ip[:]).String()
+	default:
+		_, _ = c.Write([]byte{0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		return
+	}
+	var portBuf [2]byte
+	if _, err := io.ReadFull(c, portBuf[:]); err != nil {
+		return
+	}
+	if req[1] != 0x01 { // 仅支持 CONNECT（读完完整请求再回复，避免对端未读完触发 TCP RST 或管道死锁）
+		_, _ = c.Write([]byte{0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		return
+	}
+	port := int(portBuf[0])<<8 | int(portBuf[1])
+	dst := net.JoinHostPort(host, strconv.Itoa(port))
+	_ = c.SetDeadline(time.Time{})
+	rc, err := dial(context.Background(), dst)
+	if err != nil {
+		_, _ = c.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		return
+	}
+	defer rc.Close()
+	if _, err := c.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
+		return
+	}
+	copyTCP(c, rc)
 }
 
 // ReachResult 这台电脑连一个域名的端口。
@@ -454,7 +806,18 @@ func (f *forward) info() *ForwardInfo {
 	if f.tn != nil {
 		server = f.tn.Label()
 	}
-	return &ForwardInfo{Local: f.local, Target: f.spec.Target, To: f.spec.to(), Server: server, Config: f.config, Since: f.since, Active: f.active}
+	return &ForwardInfo{
+		ID:         f.id,
+		Kind:       f.spec.kind(),
+		Local:      f.local,
+		RemotePort: f.remotePort,
+		Target:     f.spec.Target,
+		To:         f.spec.to(),
+		Server:     server,
+		Config:     f.config,
+		Since:      f.since,
+		Active:     f.active,
+	}
 }
 
 // Forwards 开着的转发。
@@ -469,7 +832,15 @@ func Forwards() []ForwardInfo {
 	for _, f := range list {
 		out = append(out, *f.info())
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Local < out[j].Local })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Local != out[j].Local {
+			return out[i].Local < out[j].Local
+		}
+		if out[i].RemotePort != out[j].RemotePort {
+			return out[i].RemotePort < out[j].RemotePort
+		}
+		return out[i].ID < out[j].ID
+	})
 	return out
 }
 
@@ -479,6 +850,26 @@ func CloseForwards(local int) int {
 	var list []*forward
 	for _, f := range forwards.m {
 		if local == 0 || f.local == local {
+			list = append(list, f)
+		}
+	}
+	forwards.Unlock()
+	for _, f := range list {
+		f.close()
+	}
+	return len(list)
+}
+
+// CloseForwardByID 按隧道唯一 ID 关掉转发（支持 local / reverse / socks）。
+func CloseForwardByID(id string) int {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return 0
+	}
+	forwards.Lock()
+	var list []*forward
+	for _, f := range forwards.m {
+		if f.id == id {
 			list = append(list, f)
 		}
 	}

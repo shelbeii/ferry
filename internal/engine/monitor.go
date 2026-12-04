@@ -13,25 +13,33 @@ import (
 
 // MonitorOptions 打开监控时的设置。Channels 是设置 → 通知里的 ID 或名字；空 = 全部开着的。
 type MonitorOptions struct {
-	Channels    []string
-	IntervalMin int
-	DiskPct     int
-	CertDays    int
-	MemPct      int
-	LoadX       int
-	PingURL     string // 心跳地址（Healthchecks.io、Uptime Kuma 的 Push 监控）；空 = 不用
+	Channels       []string
+	IntervalMin    int
+	DiskPct        int
+	InodePct       int
+	AllMounts      *bool
+	CertDays       int
+	MemPct         int
+	LoadX          int
+	PingURL        string // 心跳地址（Healthchecks.io、Uptime Kuma 的 Push 监控）；空 = 不用
+	SilenceMinutes int    // silence：静默时长（分钟）
+	SilenceReason  string // silence：原因
+	Range          string // metrics：24h | 7d
 }
 
-// Monitor 服务器监控：on 打开（把告警发到的地方和设置存到服务器上，装上定时器）、off 关闭、status 查看、
-// check 立即检查一次（不发通知）、test 发一条测试告警。
+// Monitor 服务器监控：on 打开、off 关闭、status 查看、check 立即检查、test 发测试告警、silence/unsilence 维护静默。
 func (e *Engine) Monitor(target, action string, o MonitorOptions) (proto.MonitorStatus, error) {
 	var out proto.MonitorStatus
 	t, err := e.File.Target(target)
 	if err != nil {
 		return out, err
 	}
-	spec := proto.MonitorSpec{Action: action, Project: e.File.Project, Target: t.Name, Host: t.Host,
-		IntervalMin: o.IntervalMin, DiskPct: o.DiskPct, CertDays: o.CertDays, MemPct: o.MemPct, LoadX: o.LoadX, PingURL: strings.TrimSpace(o.PingURL)}
+	spec := proto.MonitorSpec{
+		Action: action, Project: e.File.Project, Target: t.Name, Host: t.Host,
+		IntervalMin: o.IntervalMin, DiskPct: o.DiskPct, InodePct: o.InodePct, AllMounts: o.AllMounts,
+		CertDays: o.CertDays, MemPct: o.MemPct, LoadX: o.LoadX, PingURL: strings.TrimSpace(o.PingURL),
+		SilenceMinutes: o.SilenceMinutes, SilenceReason: strings.TrimSpace(o.SilenceReason),
+	}
 	if action == "on" {
 		if spec.Channels, err = e.monitorChannels(o.Channels); err != nil {
 			return out, err
@@ -41,6 +49,23 @@ func (e *Engine) Monitor(target, action string, o MonitorOptions) (proto.Monitor
 		if action == "on" || action == "check" {
 			spec.Apps = monitorApps(specs)
 		}
+		return s.callData("monitor", &proto.Request{Monitor: &spec}, &out)
+	})
+	return out, err
+}
+
+// MonitorMetrics 读取服务器监控留存的轻量历史时序指标与最近告警事件（range: 24h | 7d）。
+func (e *Engine) MonitorMetrics(target, rng string) (proto.MonitorMetricsResult, error) {
+	var out proto.MonitorMetricsResult
+	t, err := e.File.Target(target)
+	if err != nil {
+		return out, err
+	}
+	if rng != "7d" {
+		rng = "24h"
+	}
+	spec := proto.MonitorSpec{Action: "metrics", Project: e.File.Project, Target: t.Name, Range: rng}
+	err = e.withSession(target, []string{}, func(s *session, _ []proto.AppSpec) error {
 		return s.callData("monitor", &proto.Request{Monitor: &spec}, &out)
 	})
 	return out, err

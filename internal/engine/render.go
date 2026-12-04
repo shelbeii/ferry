@@ -9,11 +9,13 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/captain/ferry/internal/agent"
 	"github.com/captain/ferry/internal/artifact"
 	"github.com/captain/ferry/internal/config"
+	"github.com/captain/ferry/internal/gitinfo"
 	"github.com/captain/ferry/internal/proto"
 )
 
@@ -45,20 +47,76 @@ func remoteScope(f *config.File, t *config.Target, a *config.App) *config.Scope 
 	if fn := artifactFileName(a); fn != "" {
 		b["artifact"] = path.Join(appDir, "running", fn)
 	}
-	layers := []map[string]string{a.Vars, t.Vars, f.Vars}
+	f.ApplyBuiltins(b)
+	layers := f.VarLayers(a.Vars, t.Vars)
 	// 不停机发布：${port}、${slot} 在各槽位的单元里是槽位自己的（见 slotScope），别处按槽位 a
 	if z := a.Service.ZeroDowntime; z != nil && len(z.Ports) == 2 {
 		b["slot"] = "a"
 		layers = append([]map[string]string{{"port": strconv.Itoa(z.Ports[0])}}, layers...)
 	}
-	return &config.Scope{Builtins: b, Layers: layers}
+	return &config.Scope{Builtins: b, Dynamic: runtimeBuiltinDynamic(f, t, a), Layers: layers}
 }
 
 // localScope 本机路径用的变量作用域。
 func localScope(f *config.File, t *config.Target, a *config.App) *config.Scope {
+	b := map[string]string{"project": f.Project, "target": t.Name, "app": a.Name, "configDir": f.Dir}
+	f.ApplyBuiltins(b)
 	return &config.Scope{
-		Builtins: map[string]string{"project": f.Project, "target": t.Name, "app": a.Name, "configDir": f.Dir},
-		Layers:   []map[string]string{a.Vars, t.Vars, f.Vars},
+		Builtins: b,
+		Dynamic:  runtimeBuiltinDynamic(f, t, a),
+		Layers:   f.VarLayers(a.Vars, t.Vars),
+	}
+}
+
+// runtimeBuiltinDynamic 按需解析 ${release} 与 ${git.commit|short|branch|tag}：配置未引用时不调用 git 子进程。
+func runtimeBuiltinDynamic(f *config.File, t *config.Target, a *config.App) func(string) (string, bool) {
+	var once sync.Once
+	var gi gitinfo.Info
+	readGit := func() gitinfo.Info {
+		once.Do(func() {
+			var dirs []string
+			if b := f.ResolveBuild(a); b != nil && b.Workdir != "" && !strings.Contains(b.Workdir, "${") {
+				dirs = append(dirs, existingDir(f.LocalPath(b.Workdir)))
+			}
+			if a.Docker != nil && strings.TrimSpace(a.Docker.Build) != "" && !strings.Contains(a.Docker.Build, "${") {
+				dirs = append(dirs, existingDir(f.LocalPath(a.Docker.Build)))
+			}
+			if a.Compose != nil && len(a.Compose.File) > 0 && !strings.Contains(a.Compose.File[0], "${") {
+				dirs = append(dirs, existingDir(f.LocalPath(a.Compose.File[0])))
+			}
+			if a.Artifact.Path != "" && !strings.Contains(a.Artifact.Path, "${") {
+				dirs = append(dirs, existingDir(f.LocalPath(a.Artifact.Path)))
+			}
+			if f.Dir != "" {
+				dirs = append(dirs, existingDir(f.Dir))
+			}
+			for _, d := range dirs {
+				if d == "" {
+					continue
+				}
+				if x := gitinfo.Read(d); x.Commit != "" {
+					gi = x
+					break
+				}
+			}
+		})
+		return gi
+	}
+	return func(name string) (string, bool) {
+		switch name {
+		case "release":
+			return "preview", true
+		case "git.commit":
+			return readGit().Commit, true
+		case "git.short":
+			return readGit().ShortHash(), true
+		case "git.branch":
+			return readGit().Branch, true
+		case "git.tag":
+			return readGit().Tag, true
+		default:
+			return "", false
+		}
 	}
 }
 
@@ -105,7 +163,15 @@ func LocalFiles(f *config.File, t *config.Target, a *config.App) ([]artifact.Ext
 
 // ValidateSpecs 校验配置里每个（目标, 应用）组合能否完成变量展开与单元渲染（新建项目与 MCP 创建共用）。
 func ValidateSpecs(f *config.File) error {
+	errs, _ := ValidateSpecsDetailed(f)
+	return errors.Join(errs...)
+}
+
+// ValidateSpecsDetailed 渲染所有目标×应用的部署规格，将确定性错误归入 errs，
+// 将依赖未设置环境变量（${env:NAME}）或待运行时/本机填充的空占位变量归入 warnings（不阻断本地编辑）。
+func ValidateSpecsDetailed(f *config.File) ([]error, []config.Warning) {
 	var errs []error
+	var warnings []config.Warning
 	for _, tn := range f.TargetNames() {
 		t := f.Targets[tn]
 		if t == nil {
@@ -119,11 +185,53 @@ func ValidateSpecs(f *config.File) error {
 				continue
 			}
 			if _, err := Spec(f, t, a); err != nil {
-				errs = append(errs, fmt.Errorf("目标 %s / 应用 %s：%w", t.Name, a.Name, err))
+				var unsetEnv *config.UnsetEnvVarError
+				var undefVar *config.UndefinedVarError
+				switch {
+				case errors.As(err, &unsetEnv):
+					warnings = append(warnings, config.Warning{
+						App:  a.Name,
+						Path: "apps." + a.Name,
+						Text: fmt.Sprintf("目标 %s：%v（若仅在部署/CI 环境提供，可忽略此提示）", t.Name, err),
+					})
+				case !errors.As(err, &undefVar) && isPlaceholderVarError(f, t, a, err):
+					warnings = append(warnings, config.Warning{
+						App:  a.Name,
+						Path: "apps." + a.Name,
+						Text: fmt.Sprintf("目标 %s：存在值为空的变量（等待本机设置或 --var 覆盖），暂跳过渲染检查：%v", t.Name, err),
+					})
+				default:
+					errs = append(errs, fmt.Errorf("apps.%s（目标 %s）：%w", a.Name, t.Name, err))
+				}
 			}
 		}
 	}
-	return errors.Join(errs...)
+	return errs, warnings
+}
+
+func isPlaceholderVarError(f *config.File, t *config.Target, a *config.App, origErr error) bool {
+	dummies := map[string]string{}
+	seen := map[string]bool{}
+	for _, layer := range f.VarLayers(a.Vars, t.Vars) {
+		for k, v := range layer {
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+			if strings.TrimSpace(v) == "" {
+				dummies[k] = "__ferry_placeholder__"
+			}
+		}
+	}
+	if len(dummies) == 0 {
+		return false
+	}
+	f2, err := f.WithRuntimeVars(nil, dummies)
+	if err != nil {
+		return false
+	}
+	_, err2 := Spec(f2, t, a)
+	return err2 == nil || err2.Error() != origErr.Error()
 }
 
 // Spec 把配置渲染成发给 agent 的 AppSpec（单元文件在这里生成）。
@@ -202,7 +310,15 @@ func hookSpec(f *config.File, t *config.Target, a *config.App, s *proto.AppSpec)
 			if user == "" {
 				user = appUser(t, a)
 			}
-			out = append(out, proto.Hook{Run: run, User: user, TimeoutSec: int(h.Timeout.Std() / time.Second), Optional: h.Optional})
+			out = append(out, proto.Hook{
+				Run:         run,
+				User:        user,
+				TimeoutSec:  int(h.Timeout.Std() / time.Second),
+				Optional:    h.Optional,
+				Once:        h.Once,
+				SecretsAll:  h.Secrets.All,
+				SecretNames: append([]string(nil), h.Secrets.Names...),
+			})
 		}
 		return out, nil
 	}
@@ -212,6 +328,12 @@ func hookSpec(f *config.File, t *config.Target, a *config.App, s *proto.AppSpec)
 		return err
 	}
 	if hooks.AfterSwitch, err = conv("afterSwitch", a.Hooks.AfterSwitch); err != nil {
+		return err
+	}
+	if hooks.BeforeRollback, err = conv("beforeRollback", a.Hooks.BeforeRollbackHooks()); err != nil {
+		return err
+	}
+	if hooks.AfterRollback, err = conv("afterRollback", a.Hooks.AfterRollbackHooks()); err != nil {
 		return err
 	}
 	s.Hooks = &hooks
@@ -342,6 +464,7 @@ func baseSpec(f *config.File, t *config.Target, a *config.App) (proto.AppSpec, e
 		return s, wrap("sharedDirs", err)
 	}
 	if svc.ArchiveLogs != nil {
+		s.ArchiveLogsSet = true
 		if s.ArchiveLogs, err = sc.ExpandAll(*svc.ArchiveLogs); err != nil {
 			return s, wrap("archiveLogs", err)
 		}
@@ -362,6 +485,9 @@ func baseSpec(f *config.File, t *config.Target, a *config.App) (proto.AppSpec, e
 			address, err := sc.Expand(dep.Address)
 			if err != nil {
 				return s, wrap("service.preflight.dependencies", err)
+			}
+			if err := config.CheckServiceDependencyAddress(dep.Protocol, address); err != nil {
+				return s, wrap("service.preflight.dependencies", fmt.Errorf("%s %w", dep.Name, err))
 			}
 			s.Requirements.Dependencies = append(s.Requirements.Dependencies, proto.ServiceDependency{Name: dep.Name, Protocol: dep.Protocol, Address: address})
 		}

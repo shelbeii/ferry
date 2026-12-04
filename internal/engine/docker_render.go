@@ -24,6 +24,14 @@ func dockerSpecFromApp(a *config.App, sc *config.Scope) (*proto.DockerSpec, erro
 	if err != nil {
 		return nil, wrap("image", err)
 	}
+	platform, err := sc.Expand(d.Platform)
+	if err != nil {
+		return nil, wrap("platform", err)
+	}
+	platform = strings.TrimSpace(platform)
+	if err := config.ValidateDockerPlatform(platform); err != nil {
+		return nil, wrap("platform", err)
+	}
 	netName, err := sc.Expand(d.Network)
 	if err != nil {
 		return nil, wrap("network", err)
@@ -39,6 +47,7 @@ func dockerSpecFromApp(a *config.App, sc *config.Scope) (*proto.DockerSpec, erro
 	spec := &proto.DockerSpec{
 		Container:      a.ContainerName(),
 		Image:          strings.TrimSpace(image),
+		Platform:       platform,
 		Transfer:       d.TransferOr(),
 		Pull:           d.PullOr(),
 		EnvFiles:       envFiles,

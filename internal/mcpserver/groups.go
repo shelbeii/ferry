@@ -78,10 +78,13 @@ var toolGroupByName = map[string]string{
 	"files_download":     "files",
 	"files_upload":       "files",
 	"write_file":         "files",
+	"patch_file":         "files",
 	"run_change_command": "files",
 	// software
 	"server_software":        "software",
 	"software_logs":          "software",
+	"software_config_get":    "software",
+	"software_config_edit":   "software",
 	"software_templates":     "software",
 	"template_guide":         "software",
 	"software_control":       "software",

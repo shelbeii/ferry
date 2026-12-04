@@ -552,7 +552,11 @@ func (e *Engine) uploadAgent(s *session, sha string, data []byte, ext string) (s
 		putAgentStage(stageKey, st)
 	}
 
-	streams := agentUploadStreams(e.Settings.Connect.UploadStreams, total)
+	uploadStreams := e.Settings.Connect.UploadStreams
+	if s.t != nil && s.t.UploadStreams > 0 {
+		uploadStreams = s.t.UploadStreams
+	}
+	streams := agentUploadStreams(uploadStreams, total)
 	if s.opts.Host == "" {
 		streams = 1
 	}

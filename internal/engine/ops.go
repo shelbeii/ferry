@@ -253,11 +253,16 @@ func (e *Engine) QueryHistory(target string, names []string, q proto.HistoryQuer
 	return e.History(target, names, q.Limit)
 }
 
-// HostKey 取目标的主机公钥（ferry trust）。
+// HostKey 取目标的主机公钥（ferry trust，支持经跳板机或代理连接）。
 func (e *Engine) HostKey(target string) (*config.Target, ssh.PublicKey, error) {
 	t, err := e.File.Target(target)
 	if err != nil {
 		return nil, nil, err
+	}
+	if !t.Jump.Empty() || strings.TrimSpace(t.Proxy) != "" {
+		o := e.dialOptions(t, e.credentials(t))
+		k, err := remote.ScanHostKeyWithOptions(e.ctx(), o)
+		return t, k, err
 	}
 	k, err := remote.ScanHostKey(t.Host, t.Port)
 	return t, k, err
@@ -284,7 +289,7 @@ type LogOptions struct {
 func (e *Engine) Logs(target, app string, o LogOptions, out io.Writer, stop <-chan struct{}) error {
 	return e.withSession(target, []string{app}, func(s *session, specs []proto.AppSpec) error {
 		sp := specs[0]
-		if sp.Type == proto.TypeStatic && sp.NginxInstance == "" {
+		if sp.Type == proto.TypeStatic && sp.Unit == "" && sp.NginxInstance == "" {
 			return fmt.Errorf("%s 是静态应用，没有服务日志", sp.Name)
 		}
 		if sp.NginxInstance != "" {
@@ -417,8 +422,11 @@ func (e *Engine) SearchLogs(target, app string, o SearchOptions) (*proto.LogSear
 	var out proto.LogSearch
 	err := e.withSession(target, []string{app}, func(s *session, specs []proto.AppSpec) error {
 		sp := specs[0]
-		if sp.Type == proto.TypeStatic {
+		if sp.Type == proto.TypeStatic && sp.Unit == "" && sp.NginxInstance == "" {
 			return fmt.Errorf("%s 是静态应用，没有服务日志", sp.Name)
+		}
+		if sp.NginxInstance != "" {
+			o.Journal = false
 		}
 		if o.Limit <= 0 {
 			o.Limit = 300
@@ -608,7 +616,7 @@ func appDirOf(sp proto.AppSpec, targetRoot string) string {
 func (e *Engine) LogRuns(target, app string) ([]proto.LogRun, error) {
 	var out []proto.LogRun
 	err := e.withSession(target, []string{app}, func(s *session, specs []proto.AppSpec) error {
-		if specs[0].Type == proto.TypeStatic {
+		if specs[0].Type == proto.TypeStatic && specs[0].Unit == "" && specs[0].NginxInstance == "" {
 			return fmt.Errorf("%s 是静态应用，没有服务日志", specs[0].Name)
 		}
 		return s.callData("logruns", &proto.Request{Apps: specs}, &out)
@@ -642,6 +650,11 @@ func (e *Engine) Software(target string) (*proto.SoftwareReport, error) {
 // nameConfirmer 能要求输入文字确认的输出（终端）。
 type nameConfirmer interface {
 	ConfirmName(prompt, want string) bool
+}
+
+// ConfirmProduction 对含生产目标的操作要求输入目标名确认（供命令行多目标操作复用）。
+func (e *Engine) ConfirmProduction(prompt string, prod []string) bool {
+	return e.confirmProduction(prompt, prod)
 }
 
 // confirmProduction 有生产服务器（prod 不为空）时要输入服务器名（多台用逗号连起来）才执行；没有时按普通的 y/n 确认。

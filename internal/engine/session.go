@@ -268,25 +268,38 @@ func (c *conn) closeSudoFiles() {
 }
 
 func (c *conn) acquireSudoFiles(open func() (*remote.FileClient, func(), error)) (*remote.FileClient, func(failed bool), error) {
+	var staleClose func()
 	c.sudoSftpMu.Lock()
-	if c.sudoSftp != nil && (c.c == nil || c.c.Alive()) {
+	if c.sudoSftp != nil {
+		if c.sudoSftp.Alive() && (c.c == nil || c.c.Alive()) {
+			if c.sudoSftpTimer != nil {
+				c.sudoSftpTimer.Stop()
+				c.sudoSftpTimer = nil
+			}
+			f := c.sudoSftp
+			c.sudoSftpUsers++
+			c.sudoSftpMu.Unlock()
+			return f, c.releaseSudoFiles(f), nil
+		}
+		// 缓存的提权 SFTP 管道已失效：立刻驱逐并重建，避免把死管道交给后续上传/下载
 		if c.sudoSftpTimer != nil {
 			c.sudoSftpTimer.Stop()
 			c.sudoSftpTimer = nil
 		}
-		f := c.sudoSftp
-		c.sudoSftpUsers++
-		c.sudoSftpMu.Unlock()
-		return f, c.releaseSudoFiles(f), nil
+		staleClose = c.sudoSftpClose
+		c.sudoSftp, c.sudoSftpClose, c.sudoSftpUsers = nil, nil, 0
 	}
 	c.sudoSftpMu.Unlock()
+	if staleClose != nil {
+		staleClose()
+	}
 
 	f, closeFn, err := open()
 	if err != nil {
 		return nil, nil, err
 	}
 	c.sudoSftpMu.Lock()
-	if c.sudoSftp != nil && (c.c == nil || c.c.Alive()) {
+	if c.sudoSftp != nil && c.sudoSftp.Alive() && (c.c == nil || c.c.Alive()) {
 		// 并发下已有另一协程建好，复用已有会话并关闭刚建的多余副本
 		existing := c.sudoSftp
 		if c.sudoSftpTimer != nil {
@@ -461,19 +474,37 @@ type session struct {
 }
 
 // connect 取得到目标的连接：有连接池时复用，否则新建（用完关闭）。
+// 若复用的连接刚进入半开黑洞导致准备 agent 失败，在常驻连接池下自动丢弃旧连接并透明重连一次。
 func (e *Engine) connect(t *config.Target) (*session, error) {
 	if !t.Plain && t.User != "root" && (!t.Sudo || t.SudoAuth == "disabled") {
 		return nil, fmt.Errorf("目标 %s 用 %s 登录：agent 需要 root，请设置 sudo: true，并选择服务器支持的 sudo 认证方式", t.Name, t.User)
 	}
-	s, err := e.connectSSH(t)
-	if err != nil || t.Plain {
-		return s, err
-	}
-	if err := s.prepareAgent(); err != nil {
+	for attempt := range 2 {
+		s, err := e.connectSSH(t)
+		if err != nil || t.Plain {
+			return s, err
+		}
+		err = s.prepareAgent()
+		if err == nil {
+			return s, nil
+		}
+		if attempt == 0 && s.canAutoReconnect() && (!s.c.Alive() || remote.ConnLost(err)) {
+			label := s.label
+			s.broken.Store(true)
+			s.c.Abort()
+			s.close()
+			e.Rep.Info("到 %s 的连接已断开，正在重新连接…", label)
+			continue
+		}
+		if errors.Is(err, remote.ErrCanceled) && !s.c.OKWithin(reuseCheckAfter) {
+			s.broken.Store(true)
+		} else if !s.c.Alive() || remote.ConnLost(err) {
+			s.broken.Store(true)
+		}
 		s.close()
 		return nil, err
 	}
-	return s, nil
+	return nil, errors.New("连接已断开")
 }
 
 // connectSSH only authenticates the transport. It also reuses connections that
@@ -485,7 +516,7 @@ func (e *Engine) connectSSH(t *config.Target) (*session, error) {
 	if e.Pool != nil {
 		cn, release, err = e.Pool.Acquire(e, t)
 	} else {
-		e.Rep.Step("连接 %s（%s@%s:%d）", t.Name, t.User, t.Host, t.Port)
+		e.Rep.Step("连接 %s（%s）", t.Name, targetConnDesc(t))
 		cn, err = e.dial(t)
 		if err == nil {
 			release = func() { cn.close() }
@@ -513,13 +544,17 @@ func (s *session) prepareAgent() error {
 
 // dial 新建 SSH 连接。
 func (e *Engine) dial(t *config.Target) (*conn, error) {
+	return e.dialCtx(e.ctx(), t)
+}
+
+func (e *Engine) dialCtx(ctx context.Context, t *config.Target) (*conn, error) {
 	sudo := ""
 	if t.User != "root" {
 		sudo = "sudo -n -u root "
 	}
 	cred := e.credentials(t)
 	opts := e.dialOptions(t, cred)
-	c, err := remote.Dial(opts)
+	c, err := remote.DialContext(ctx, opts)
 	if err != nil {
 		return nil, cred.translate(err)
 	}
@@ -535,10 +570,10 @@ func (e *Engine) dial(t *config.Target) (*conn, error) {
 }
 
 func identity(f *config.File, t *config.Target) string {
-	if t.IdentityFile == "" {
+	if f == nil || t == nil || t.IdentityFile == "" {
 		return ""
 	}
-	return f.LocalPath(t.IdentityFile)
+	return f.ExpandTargetIdentity(t)
 }
 
 func (s *session) close() { s.release() }
@@ -546,15 +581,19 @@ func (s *session) close() { s.release() }
 // reconnect 连接断了：换一条新连接（连接池里的旧连接作废），本次操作接着用 s。
 func (s *session) reconnect() error {
 	s.broken.Store(true)
-	s.c.Close()
+	s.c.Abort()
 	s.release()
 	s.release = func() {}
 	ns, err := s.e.connect(s.t)
 	if err != nil {
 		return err
 	}
-	s.conn, s.release = ns.conn, ns.release
+	s.conn, s.release, s.agent, s.arch = ns.conn, ns.release, ns.agent, ns.arch
 	return nil
+}
+
+func (s *session) canAutoReconnect() bool {
+	return s.e != nil && s.e.Pool != nil && !s.e.Background && s.e.ctx().Err() == nil
 }
 
 // compressedAgent 各架构 agent 压缩后的内容（按 arch|sha|alg 缓存，同一进程里只压缩一次）。
@@ -865,40 +904,74 @@ func (s *session) call(cmd string, req *proto.Request) (*proto.Result, error) {
 			}
 		}
 	}
-	// 只读的查看交给常驻的 agent：少几次网络往返；用不了时照原来的办法单独运行
-	if proto.ServeEligible(cmd, req) {
-		code, ok, err := s.callServe(cmd, req, onLine)
-		if ok {
-			if err != nil {
+	// 只读的查看交给常驻的 agent：少几次网络往返；若复用的连接刚半开断死，自动重连透明重试一次。
+	readOnly := proto.ServeEligible(cmd, req)
+	for attempt := range 2 {
+		result = nil
+		if readOnly {
+			code, ok, err := s.callServe(cmd, req, onLine)
+			if ok {
+				if err == nil {
+					if result == nil {
+						return nil, fmt.Errorf("agent %s 没有返回结果：退出码 %d", cmd, code)
+					}
+					return result, nil
+				}
+				if errors.Is(err, remote.ErrCanceled) {
+					if !s.c.OKWithin(reuseCheckAfter) {
+						s.broken.Store(true)
+					}
+					return nil, err
+				}
+				if attempt == 0 && s.canAutoReconnect() && (errors.Is(err, errServeConnDead) || !s.c.Alive() || remote.ConnLost(err)) {
+					s.e.Rep.Info("到 %s 的连接已断开，正在重新连接…", s.label)
+					if rerr := s.reconnect(); rerr == nil {
+						continue
+					}
+				}
+				s.broken.Store(true)
 				return nil, err
 			}
-			if result == nil {
-				return nil, fmt.Errorf("agent %s 没有返回结果：退出码 %d", cmd, code)
+			if attempt == 0 && !s.c.Alive() && s.canAutoReconnect() {
+				s.e.Rep.Info("到 %s 的连接已断开，正在重新连接…", s.label)
+				if rerr := s.reconnect(); rerr == nil {
+					continue
+				}
 			}
-			return result, nil
+			result = nil
 		}
-		result = nil
-	}
-	res, err := s.runPriv(s.e.ctx(), s.agentCommand(cmd), body, onLine)
-	if err != nil {
-		var need *secret.NeedError
-		if errors.As(err, &need) {
-			return nil, err
-		}
-		if !errors.Is(err, remote.ErrCanceled) {
+		res, err := s.runPriv(s.e.ctx(), s.agentCommand(cmd), body, onLine)
+		if err != nil {
+			var need *secret.NeedError
+			if errors.As(err, &need) {
+				return nil, err
+			}
+			if errors.Is(err, remote.ErrCanceled) {
+				if !s.c.OKWithin(reuseCheckAfter) {
+					s.broken.Store(true)
+				}
+				return nil, err
+			}
 			s.broken.Store(true)
+			if readOnly && attempt == 0 && s.canAutoReconnect() && (!s.c.Alive() || remote.ConnLost(err)) {
+				s.e.Rep.Info("到 %s 的连接已断开，正在重新连接…", s.label)
+				if rerr := s.reconnect(); rerr == nil {
+					continue
+				}
+			}
+			return nil, continuesNote(cmd, err)
 		}
-		return nil, continuesNote(cmd, err)
-	}
-	if result == nil {
-		msg := strings.TrimSpace(res.Stderr)
-		if msg == "" {
-			msg = fmt.Sprintf("退出码 %d", res.Code)
+		if result == nil {
+			msg := strings.TrimSpace(res.Stderr)
+			if msg == "" {
+				msg = fmt.Sprintf("退出码 %d", res.Code)
+			}
+			return nil, continuesNote(cmd, fmt.Errorf("agent %s 没有返回结果：%s", cmd, msg))
 		}
-		return nil, continuesNote(cmd, fmt.Errorf("agent %s 没有返回结果：%s", cmd, msg))
+		s.auditLocal(cmd, req, result)
+		return result, nil
 	}
-	s.auditLocal(cmd, req, result)
-	return result, nil
+	return nil, errors.New("连接已断开")
 }
 
 // auditLocal 改动服务器的 agent 命令（服务器上 agent 自己记了审计）：这台电脑上也记一份。
@@ -959,7 +1032,31 @@ func (s *session) discardStage(stage string) {
 	if stage == "" {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	if s.e != nil && s.e.ctx().Err() != nil && s.e.Pool != nil {
+		// 常驻连接池下用户主动取消：最多同步等 500ms，若慢速链路仍在排空缓冲则转后台完成，不拖慢任务退出。
+		done := make(chan struct{})
+		eCopy := *s.e
+		eCopy.Rep = quietReporter{}
+		sCopy := *s
+		sCopy.e = &eCopy
+		go func() {
+			defer close(done)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			eCopy.Ctx = ctx
+			_ = sCopy.callData("discard", &proto.Request{Stage: stage}, nil)
+		}()
+		select {
+		case <-done:
+		case <-time.After(500 * time.Millisecond):
+		}
+		return
+	}
+	timeout := 10 * time.Second
+	if s.e != nil && s.e.ctx().Err() != nil {
+		timeout = 3 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	e := *s.e
 	e.Ctx = ctx

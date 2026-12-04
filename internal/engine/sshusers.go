@@ -15,6 +15,7 @@ import (
 
 	"github.com/captain/ferry/internal/config"
 	"github.com/captain/ferry/internal/proto"
+	"github.com/captain/ferry/internal/remote"
 )
 
 // 服务器上连着的 SSH：谁（登录用户）、从哪里（对方 IP）、什么时候连上、在干什么（终端、传文件、执行命令），可以断开。
@@ -154,22 +155,39 @@ func (e *Engine) SSHSessions(target string) (*SSHReport, error) {
 	return rep, err
 }
 
-// withConn 用目标的连接（不需要应用）。
+// withConn 用目标的连接（不需要应用）；常驻连接池下若复用的连接刚半开断死，自动重连重试一次。
 func (e *Engine) withConn(target string, fn func(s *session) error) error {
 	t, err := e.File.Target(target)
 	if err != nil {
 		return err
 	}
-	s, err := e.connectSSH(t)
-	if err != nil {
+	for attempt := range 2 {
+		s, err := e.connectSSH(t)
+		if err != nil {
+			return err
+		}
+		err = fn(s)
+		if err == nil {
+			s.close()
+			return nil
+		}
+		if errors.Is(err, remote.ErrCanceled) && !s.c.OKWithin(reuseCheckAfter) {
+			s.broken.Store(true)
+		} else if !s.c.Alive() || remote.ConnLost(err) || errors.Is(err, errServeConnDead) {
+			s.broken.Store(true)
+		}
+		canRetry := attempt == 0 && e.Pool != nil && !e.Background && e.ctx().Err() == nil &&
+			(!s.c.Alive() || remote.ConnLost(err) || errors.Is(err, errServeConnDead))
+		if canRetry {
+			s.c.Abort()
+			s.close()
+			e.Rep.Info("到 %s 的连接已断开，正在重新连接…", s.label)
+			continue
+		}
+		s.close()
 		return err
 	}
-	defer s.close()
-	err = fn(s)
-	if err != nil && !s.c.Alive() {
-		s.broken.Store(true)
-	}
-	return err
+	return errors.New("连接已断开")
 }
 
 func listSSH(s *session) (*SSHReport, error) {

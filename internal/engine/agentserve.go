@@ -28,6 +28,7 @@ const serveRetryAfter = 5 * time.Minute
 
 // agentServer 一条连接上常驻的 agent。
 type agentServer struct {
+	client    *remote.Client
 	pipe      *remote.Pipe
 	wmu       sync.Mutex // 写请求
 	seq       atomic.Int64
@@ -51,21 +52,37 @@ type serveCall struct {
 // errServeDown 常驻的 agent 用不了（没启动起来、已经退出）：改为单独运行。
 var errServeDown = errors.New("常驻的 agent 用不了")
 
+// errServeConnDead 常驻 agent 所在的底层 SSH 连接已半开断死：调用方应重连后重试只读请求。
+var errServeConnDead = errors.New("常驻 agent 所在的连接已断开")
+
 // serveStartTimeout 开常驻 agent 的会话最多等多久：等的时候拿着 srvMu，别的查看都在等它。
 const serveStartTimeout = 15 * time.Second
 
+// serveProbeAfter / serveProbeTimeout 常驻请求迟迟无任何输出时发起底层 SSH 探活的等待阈值与超时（测试可缩短）。
+var (
+	serveProbeAfter   = 3 * time.Second
+	serveProbeTimeout = 3 * time.Second
+)
+
 func startAgentServer(c *remote.Client, cmd string) (*agentServer, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), serveStartTimeout)
+	return startAgentServerContext(context.Background(), c, cmd)
+}
+
+func startAgentServerContext(parent context.Context, c *remote.Client, cmd string) (*agentServer, error) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, serveStartTimeout)
 	defer cancel()
 	p, err := c.StartPipeContext(ctx, cmd)
 	if err != nil {
 		return nil, err
 	}
-	return newAgentServer(p), nil
+	return newAgentServer(c, p), nil
 }
 
-func newAgentServer(p *remote.Pipe) *agentServer {
-	a := &agentServer{pipe: p, calls: map[string]*serveCall{}, done: make(chan struct{})}
+func newAgentServer(c *remote.Client, p *remote.Pipe) *agentServer {
+	a := &agentServer{client: c, pipe: p, calls: map[string]*serveCall{}, done: make(chan struct{})}
 	safe.Go("常驻 agent 的输出", a.read)
 	return a
 }
@@ -86,6 +103,9 @@ func (a *agentServer) read() {
 			fmt.Fprintln(os.Stderr, "ferry：常驻 agent 的一行输出过大，已丢掉这一行")
 		default:
 			if text := strings.TrimRight(line, "\r\n"); text != "" {
+				if a.client != nil {
+					a.client.MarkOK()
+				}
 				a.dispatch(text)
 			}
 		}
@@ -190,7 +210,16 @@ func (a *agentServer) call(ctx context.Context, cmd string, req *proto.Request, 
 		return 0, remote.ErrCanceled
 	}
 	id := strconv.FormatInt(a.seq.Add(1), 10)
-	c := &serveCall{onLine: onLine, end: make(chan int, 1)}
+	var gotLine atomic.Bool
+	c := &serveCall{
+		onLine: func(s string) {
+			gotLine.Store(true)
+			if onLine != nil {
+				onLine(s)
+			}
+		},
+		end: make(chan int, 1),
+	}
 	b, err := json.Marshal(proto.ServeRequest{ID: id, Cmd: cmd, Req: req})
 	if err != nil {
 		return 0, err
@@ -215,23 +244,74 @@ func (a *agentServer) call(ctx context.Context, cmd string, req *proto.Request, 
 	a.wmu.Unlock()
 	if err != nil {
 		forget()
+		if a.client != nil && !a.client.Alive() {
+			return 0, errServeConnDead
+		}
 		return 0, errServeDown
 	}
-	select {
-	case code := <-c.end:
-		return code, nil
-	case <-a.done:
-		select { // 退出前刚好做完的
+
+	var probeC <-chan time.Time
+	var probeTimer *time.Timer
+	if a.client != nil && serveProbeAfter > 0 {
+		probeTimer = time.NewTimer(serveProbeAfter)
+		defer probeTimer.Stop()
+		probeC = probeTimer.C
+	}
+	var pingCh <-chan error
+
+	for {
+		select {
 		case code := <-c.end:
+			if a.client != nil {
+				a.client.MarkOK()
+			}
 			return code, nil
-		default:
+		case <-a.done:
+			select { // 退出前刚好做完的
+			case code := <-c.end:
+				return code, nil
+			default:
+			}
+			forget()
+			if a.client != nil && !a.client.Alive() {
+				return 0, errServeConnDead
+			}
+			return 0, errServeDown
+		case <-probeC:
+			if a.client == nil {
+				probeC = nil
+				continue
+			}
+			if gotLine.Swap(false) || a.client.OKWithin(serveProbeAfter) {
+				probeTimer.Reset(serveProbeAfter)
+				continue
+			}
+			ch := make(chan error, 1)
+			pingCh = ch
+			safe.Go("探活常驻 agent 连接", func() {
+				ch <- a.client.PingContext(ctx, serveProbeTimeout)
+			})
+		case perr := <-pingCh:
+			pingCh = nil
+			if perr == nil || errors.Is(perr, remote.ErrSlow) {
+				if probeTimer != nil {
+					probeTimer.Reset(serveProbeAfter)
+				}
+				continue
+			}
+			if ctx.Err() != nil {
+				forget()
+				a.cancel(id)
+				return 0, remote.ErrCanceled
+			}
+			forget()
+			a.pipe.Close()
+			return 0, errServeConnDead
+		case <-ctx.Done():
+			forget() // 输出丢掉；让服务器上也停下（还在排队的不做了，正在运行的命令杀掉）
+			a.cancel(id)
+			return 0, remote.ErrCanceled
 		}
-		forget()
-		return 0, errServeDown
-	case <-ctx.Done():
-		forget() // 输出丢掉；让服务器上也停下（还在排队的不做了，正在运行的命令杀掉）
-		a.cancel(id)
-		return 0, remote.ErrCanceled
 	}
 }
 
@@ -265,11 +345,17 @@ func (s *session) server() (*agentServer, error) {
 		if err != nil {
 			return nil, s.sudoError(err)
 		}
-		s.srv, s.srvFailedAt = newAgentServer(p), time.Time{}
+		s.srv, s.srvFailedAt = newAgentServer(s.c, p), time.Time{}
 		return s.srv, nil
 	}
-	srv, err := startAgentServer(s.c, s.sudo+s.agentCommand("serve"))
+	srv, err := startAgentServerContext(s.e.ctx(), s.c, s.sudo+s.agentCommand("serve"))
 	if err != nil {
+		if errors.Is(err, remote.ErrCanceled) || s.e.ctx().Err() != nil {
+			return nil, remote.ErrCanceled
+		}
+		if !s.c.Alive() || remote.ConnLost(err) {
+			return nil, errServeConnDead
+		}
 		s.srvFailedAt = time.Now()
 		return nil, nil
 	}

@@ -300,65 +300,68 @@ func (e *Engine) aiFileTools(t *config.Target, change bool) []ai.Tool {
 			}
 			return toJSON(r), nil
 		},
-	}, {
-		Name:        "app_info",
-		Description: "应用的实际情况：按什么运行环境（JDK 路径与会话）、运行的进程、systemd 服务的启动命令与用户、工作目录、部署目录与当前版本位置。",
-		Schema:      schema(map[string]any{"app": str("应用名")}, "app"),
-		Run: func(ctx context.Context, in json.RawMessage) (string, error) {
-			var a struct {
-				App string `json:"app"`
-			}
-			if err := parseArgs(in, &a); err != nil {
-				return "", err
-			}
-			r, err := e.AppInfo(t.Name, a.App)
-			if err != nil {
-				return "", err
-			}
-			return toJSON(r), nil
-		},
-	}, {
-		Name:        "app_log_runs",
-		Description: "应用归档的各次运行日志：每次切换版本时归档，返回版本、起止时间和目录。要读某次运行的日志，用 app_logs 的 release/run。",
-		Schema:      schema(map[string]any{"app": str("应用名")}, "app"),
-		Run: func(ctx context.Context, in json.RawMessage) (string, error) {
-			var a struct {
-				App string `json:"app"`
-			}
-			if err := parseArgs(in, &a); err != nil {
-				return "", err
-			}
-			r, err := e.LogRuns(t.Name, a.App)
-			if err != nil {
-				return "", err
-			}
-			return toJSON(r), nil
-		},
-	}, {
-		Name: "keep_scan",
-		Description: "部署时保留的文件（artifact.keep）在服务器上的情况：每项在包里的、服务器上的是否存在、是否不同；" +
-			"给了 dir 还会列出服务器上运行中的版本里这个目录下的条目（用来挑选要保留的路径）。",
-		Schema: schema(map[string]any{
-			"app":  str("应用名"),
-			"dir":  str("要列出的目录（相对应用目录，\".\" = 最上层）；不填 = 只回报配置里的那些"),
-			"keep": map[string]any{"type": "array", "description": "用这份代替 ferry.yaml 里的 artifact.keep，如 [{\"path\":\"config.js\"},{\"path\":\"uploads\",\"shared\":true}]", "items": map[string]any{"type": "object", "properties": map[string]any{"path": map[string]any{"type": "string"}, "shared": map[string]any{"type": "boolean"}}}},
-		}, "app"),
-		Run: func(ctx context.Context, in json.RawMessage) (string, error) {
-			var a struct {
-				App  string             `json:"app"`
-				Dir  string             `json:"dir"`
-				Keep []*config.KeepItem `json:"keep"`
-			}
-			if err := parseArgs(in, &a); err != nil {
-				return "", err
-			}
-			r, err := e.KeepScan(t.Name, a.App, a.Keep, a.Dir)
-			if err != nil {
-				return "", err
-			}
-			return toJSON(r), nil
-		},
 	}}
+	if !t.Plain {
+		tools = append(tools, ai.Tool{
+			Name:        "app_info",
+			Description: "应用的实际情况：按什么运行环境（JDK 路径与会话）、运行的进程、systemd 服务的启动命令与用户、工作目录、部署目录与当前版本位置。",
+			Schema:      schema(map[string]any{"app": str("应用名")}, "app"),
+			Run: func(ctx context.Context, in json.RawMessage) (string, error) {
+				var a struct {
+					App string `json:"app"`
+				}
+				if err := parseArgs(in, &a); err != nil {
+					return "", err
+				}
+				r, err := e.AppInfo(t.Name, a.App)
+				if err != nil {
+					return "", err
+				}
+				return toJSON(r), nil
+			},
+		}, ai.Tool{
+			Name:        "app_log_runs",
+			Description: "应用归档的各次运行日志：每次切换版本时归档，返回版本、起止时间和目录。要读某次运行的日志，用 app_logs 的 release/run。",
+			Schema:      schema(map[string]any{"app": str("应用名")}, "app"),
+			Run: func(ctx context.Context, in json.RawMessage) (string, error) {
+				var a struct {
+					App string `json:"app"`
+				}
+				if err := parseArgs(in, &a); err != nil {
+					return "", err
+				}
+				r, err := e.LogRuns(t.Name, a.App)
+				if err != nil {
+					return "", err
+				}
+				return toJSON(r), nil
+			},
+		}, ai.Tool{
+			Name: "keep_scan",
+			Description: "部署时保留的文件（artifact.keep）在服务器上的情况：每项在包里的、服务器上的是否存在、是否不同；" +
+				"给了 dir 还会列出服务器上运行中的版本里这个目录下的条目（用来挑选要保留的路径）。",
+			Schema: schema(map[string]any{
+				"app":  str("应用名"),
+				"dir":  str("要列出的目录（相对应用目录，\".\" = 最上层）；不填 = 只回报配置里的那些"),
+				"keep": map[string]any{"type": "array", "description": "用这份代替 ferry.yaml 里的 artifact.keep，如 [{\"path\":\"config.js\"},{\"path\":\"uploads\",\"shared\":true}]", "items": map[string]any{"type": "object", "properties": map[string]any{"path": map[string]any{"type": "string"}, "shared": map[string]any{"type": "boolean"}}}},
+			}, "app"),
+			Run: func(ctx context.Context, in json.RawMessage) (string, error) {
+				var a struct {
+					App  string             `json:"app"`
+					Dir  string             `json:"dir"`
+					Keep []*config.KeepItem `json:"keep"`
+				}
+				if err := parseArgs(in, &a); err != nil {
+					return "", err
+				}
+				r, err := e.KeepScan(t.Name, a.App, a.Keep, a.Dir)
+				if err != nil {
+					return "", err
+				}
+				return toJSON(r), nil
+			},
+		})
+	}
 	if change && !t.Production && t.AllowAIChanges() {
 		tools = append(tools, ai.Tool{
 			Name: "files_upload",

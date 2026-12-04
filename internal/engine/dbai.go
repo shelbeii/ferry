@@ -108,8 +108,16 @@ func AIDBFind(ref string) (*dbx.Conn, error) {
 
 // AIDBOnTarget 匹配当前服务器的连接。SQLite 文件和 AI 助手都在桌面端访问。
 func AIDBOnTarget(c *dbx.Conn, f *config.File, target string) bool {
+	return AIDBOnTargetWithDirect(c, f, target, false)
+}
+
+// AIDBOnTargetWithDirect 匹配当前服务器的连接；includeDirect 为 true 时同时包含未走 SSH 隧道的直连云/本地数据库。
+func AIDBOnTargetWithDirect(c *dbx.Conn, f *config.File, target string, includeDirect bool) bool {
 	if c.Kind == dbx.SQLite && c.Via == nil {
 		return f != nil
+	}
+	if includeDirect && c.Via == nil {
+		return true
 	}
 	return c.Via != nil && f != nil && c.Via.Target == target && sameConfigPath(c.Via.Config, f.Path)
 }
@@ -257,7 +265,20 @@ func (e *Engine) AIDBSchema(ctx context.Context, cn *dbx.Conn, in AIDBSchemaIn) 
 			}
 			return map[string]any{"database": db, "collections": out}, nil
 		}
-		return map[string]any{"database": db, "tables": ts}, nil
+		resp := map[string]any{"database": db, "tables": ts}
+		if cn.Kind == dbx.MySQL || cn.Kind == dbx.Postgres || cn.Kind == dbx.Kingbase || cn.Kind == dbx.SQLite {
+			if trgs, terr := cl.Triggers(ctx, db, in.Schema, ""); terr == nil && len(trgs) > 0 {
+				// 库级摘要只保留关键元数据，完整定义在传 table 时返回，避免库级响应过大
+				summary := make([]dbx.Trigger, len(trgs))
+				for i, tr := range trgs {
+					tr.Statement = ""
+					tr.Def = ""
+					summary[i] = tr
+				}
+				resp["triggers"] = summary
+			}
+		}
+		return resp, nil
 	}
 	if cn.Kind == dbx.MongoDB {
 		return cl.MongoAICollection(ctx, db, in.Table)
@@ -395,7 +416,7 @@ func (e *Engine) aiDBTools(t *config.Target, change bool) []ai.Tool {
 	}
 	var mine []dbx.Conn
 	for i := range cs {
-		if cs[i].AI && AIDBOnTarget(&cs[i], e.File, t.Name) {
+		if cs[i].AI && AIDBOnTargetWithDirect(&cs[i], e.File, t.Name, e.AIIncludeDirectDB) {
 			mine = append(mine, cs[i])
 		}
 	}
@@ -438,8 +459,8 @@ func (e *Engine) aiDBTools(t *config.Target, change bool) []ai.Tool {
 		},
 	}, {
 		Name: "db_schema",
-		Description: "看数据库的结构：不给 database 时列出全部库；给了 database 时列出表和视图（行数估计、大小、注释）；" +
-			"给了 table 时按数据库类型返回表结构。MongoDB 列出集合和视图，table 是集合名，用来查看索引。Redis：不给 database 时列出有键的库；给了 database（编号）时列出键和类型，table 当键的模式（如 user:*）。",
+		Description: "看数据库的结构：不给 database 时列出全部库；给了 database 时列出表、视图（行数估计、大小、注释）及触发器摘要；" +
+			"给了 table 时按数据库类型返回表结构（含列、索引、外键、DDL 与触发器定义）。MongoDB 列出集合和视图，table 是集合名，用来查看索引。Redis：不给 database 时列出有键的库；给了 database（编号）时列出键和类型，table 当键的模式（如 user:*）。",
 		Schema: schema(map[string]any{
 			"connection": connArg,
 			"database":   str("库名；不填 = 列出全部库（给了 table 时用连接的默认库）"),

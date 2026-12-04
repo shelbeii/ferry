@@ -19,9 +19,40 @@ import (
 // 用户填的密码只在 Ferry 里填、只记在桌面版：编程软件只拿到代号，执行时由桌面版换成真值，交回的输出里遮住。
 
 // aiActionTool 请求的操作 → 用服务器助手的哪个工具执行。
-var aiActionTool = map[string]string{"exec": "run_command", "write-file": "write_file", "install": "software_install", "tpl-save": "save_software_template",
-	"sw-upgrade": "software_upgrade", "sw-restore": "software_restore", "sw-backup": "software_backup",
+var aiActionTool = map[string]string{"exec": "run_command", "write-file": "write_file", "patch-file": "patch_file", "install": "software_install", "tpl-save": "save_software_template",
+	"sw-upgrade": "software_upgrade", "sw-restore": "software_restore", "sw-backup": "software_backup", "sw-config-edit": "software_config_edit",
 	"run-job": "run_job", "backup-fetch": "backup_fetch", "upload-file": "files_upload"}
+
+type patchFileIn struct {
+	targetIn
+	Path       string `json:"path" jsonschema:"文件的绝对路径"`
+	OldText    string `json:"old_text" jsonschema:"原文件中待替换的精确片段（含足够上下文确保唯一匹配）"`
+	NewText    string `json:"new_text" jsonschema:"替换后的新片段；写密码时用代号 {{secret:名字}}"`
+	ReplaceAll bool   `json:"replace_all,omitempty" jsonschema:"是否替换全部匹配项，默认 false（要求唯一匹配）"`
+	Reason     string `json:"reason" jsonschema:"为什么要修改（显示在确认框里）"`
+}
+
+type swConfigGetIn struct {
+	targetIn
+	Instance  string `json:"instance,omitempty" jsonschema:"Ferry 装的软件实例名"`
+	Unit      string `json:"unit,omitempty" jsonschema:"非 Ferry 安装的 systemd 服务名，如 nginx.service"`
+	Container string `json:"container,omitempty" jsonschema:"Docker 容器名"`
+	ID        string `json:"id,omitempty" jsonschema:"配置文件 ID；不填 = 列出全部已发现配置文件"`
+}
+
+type swConfigEditIn struct {
+	targetIn
+	Instance   string `json:"instance,omitempty" jsonschema:"Ferry 装的软件实例名"`
+	Unit       string `json:"unit,omitempty" jsonschema:"非 Ferry 安装的 systemd 服务名"`
+	Container  string `json:"container,omitempty" jsonschema:"Docker 容器名"`
+	ID         string `json:"id" jsonschema:"配置文件 ID（先用 software_config_get 获取）"`
+	OldText    string `json:"old_text,omitempty" jsonschema:"局部修改：待替换原文片段"`
+	NewText    string `json:"new_text,omitempty" jsonschema:"局部修改：替换后的新片段（支持 {{secret:名字}}）"`
+	ReplaceAll bool   `json:"replace_all,omitempty" jsonschema:"是否替换全部匹配项"`
+	Content    string `json:"content,omitempty" jsonschema:"完整替换：新配置文件完整内容（支持 {{secret:名字}}）"`
+	Apply      bool   `json:"apply,omitempty" jsonschema:"保存后立即重载或重启软件使配置生效"`
+	Reason     string `json:"reason" jsonschema:"为什么要修改（显示在确认框里）"`
+}
 
 type changeCmdIn struct {
 	targetIn
@@ -128,6 +159,53 @@ func (s *server) addAITools(m *mcp.Server) {
 			return s.aiChange(ctx, req, in.targetIn, "write-file", map[string]string{"path": in.Path, "content": in.Content, "mode": in.Mode}, in.Reason)
 		}))
 
+	addTool(s, m, &mcp.Tool{Name: "patch_file", Title: "局部修改文件",
+		Description: "局部修改服务器上的文本文件（最大 2 MiB，适合大型 nginx.conf、my.cnf、application.yml）：用精确匹配的 old_text 替换为 new_text，无需重写整份文件，保留原权限并自动备份原文件。" +
+			secrets + "new_text 中可用 {{secret:名字}} 引用安全输入。" + how,
+		Annotations: change()},
+		loggedReq(s, "patch_file", func(ctx context.Context, req *mcp.CallToolRequest, in patchFileIn) (any, error) {
+			if !strings.HasPrefix(in.Path, "/") {
+				return nil, errors.New("path 要写绝对路径")
+			}
+			if proto.IsAppSecretsPath(in.Path) {
+				return nil, errors.New("此文件由 Ferry 管理，请在应用详情中更新密钥")
+			}
+			if in.OldText == "" {
+				return nil, errors.New("old_text 不能为空")
+			}
+			return s.aiChange(ctx, req, in.targetIn, "patch-file", map[string]any{
+				"path": in.Path, "old_text": in.OldText, "new_text": in.NewText, "replace_all": in.ReplaceAll,
+			}, in.Reason)
+		}))
+
+	addTool(s, m, &mcp.Tool{Name: "software_config_get", Title: "查看软件配置",
+		Description: "列出服务器上软件（Nginx、MySQL、Redis、Nacos、Docker 容器等）的配置文件或读取指定 id 的配置内容。不填 id 时列出配置文件；填 id 时读取内容与 revision。",
+		Annotations: readOnly},
+		logged(s, "software_config_get", func(ctx context.Context, in swConfigGetIn) (any, error) {
+			raw, err := json.Marshal(map[string]string{"instance": in.Instance, "unit": in.Unit, "container": in.Container, "id": in.ID})
+			if err != nil {
+				return nil, err
+			}
+			return s.withEngineAny(ctx, in.Project, in.Target, func(e *engine.Engine, t string) (any, error) {
+				return e.AIExec(t, engine.MCPScope(s.session), "software_config_get", raw, "", "", nil)
+			})
+		}))
+
+	addTool(s, m, &mcp.Tool{Name: "software_config_edit", Title: "修改软件配置",
+		Description: "修改服务器上软件的配置文件（核对 revision、自动备份、校验语法/nginx -t，并可选 apply 立即重载/重启生效）。优先用 old_text + new_text 局部修改。" +
+			secrets + how,
+		Annotations: change()},
+		loggedReq(s, "software_config_edit", func(ctx context.Context, req *mcp.CallToolRequest, in swConfigEditIn) (any, error) {
+			if strings.TrimSpace(in.ID) == "" {
+				return nil, errors.New("id 不能为空（先用 software_config_get 获取）")
+			}
+			return s.aiChange(ctx, req, in.targetIn, "sw-config-edit", map[string]any{
+				"instance": in.Instance, "unit": in.Unit, "container": in.Container, "id": in.ID,
+				"old_text": in.OldText, "new_text": in.NewText, "replace_all": in.ReplaceAll,
+				"content": in.Content, "apply": in.Apply,
+			}, in.Reason)
+		}))
+
 	addTool(s, m, &mcp.Tool{Name: "software_templates", Title: "软件模板库",
 		Description: "Ferry 软件模板库里能装的软件（数据库、缓存、中间件等）：模板 ID、名称、说明、参数、各种装法（适用系统），以及 extras（参数没有的设置能补充到哪里、常用项、不能改的项）。用 software_install 安装。",
 		Annotations: readOnly},
@@ -228,7 +306,7 @@ func (s *server) aiChange(ctx context.Context, req *mcp.CallToolRequest, in targ
 
 // aiReadOnly 只读的工具：ferry mcp 自己执行。
 func (s *server) aiReadOnly(ctx context.Context, in targetIn, tool string) (any, error) {
-	return s.withEngine(ctx, in.Project, in.Target, func(e *engine.Engine, t string) (any, error) {
+	return s.withEngineAny(ctx, in.Project, in.Target, func(e *engine.Engine, t string) (any, error) {
 		out, err := e.AIExec(t, engine.MCPScope(s.session), tool, json.RawMessage("{}"), "", "", nil)
 		if err != nil {
 			return nil, err

@@ -36,7 +36,7 @@ func parseLifeArgs(in json.RawMessage) (softwareLifeArgs, error) {
 }
 
 func (e *Engine) aiSoftwareLife(t *config.Target) []ai.Tool {
-	return []ai.Tool{{
+	tools := []ai.Tool{{
 		Name: "software_upgrade",
 		Description: "把 Ferry 用安装包装的软件（server_software 里 upgradable 为 true 的）升级到新版本：换掉程序，配置、数据带到新版本，" +
 			"新版本放不上、起不来时自动换回旧版本。version 不填 = 最新；没有下载地址的软件先让用户在 Ferry 里导入新版本的安装包，用 package 指定。" +
@@ -102,7 +102,11 @@ func (e *Engine) aiSoftwareLife(t *config.Target) []ai.Tool {
 			}
 			return toJSON(r) + "\n已恢复并启动。", nil
 		},
-	}, {
+	}}
+	if t.Plain {
+		return tools
+	}
+	return append(tools, ai.Tool{
 		Name: "software_backup",
 		Description: "给 Ferry 装的 MySQL、MariaDB、PostgreSQL 设置数据备份：在服务器上写好只有 root 能读的备份密码文件，在项目的 ferry.yaml 的 backups 里加上一项。" +
 			"加好后要用户在 Ferry 的「数据备份」里打开才按时备份（你不能替用户打开）；现在就要备份一份用 backup_run。",
@@ -131,5 +135,5 @@ func (e *Engine) aiSoftwareLife(t *config.Target) []ai.Tool {
 			}
 			return fmt.Sprintf("已在配置的 backups 里加上 %s。要用户在 Ferry 的「数据备份」里打开后才按时备份；现在就要备份一份可以用 backup_run（backup: %s）。", r, r), nil
 		},
-	}}
+	})
 }

@@ -42,8 +42,96 @@ type poolEntry struct {
 	refMeta     map[poolRef]poolRefMeta
 	credentials []string
 	dialing     chan struct{} // 正在建立时不为空，建好或失败后关闭
+	dialCancel  context.CancelFunc
+	dialWaiters int
+	dialRep     *dialReporter // 隔离共享拨号协程对发起方 Reporter 的访问，发起方取消后安全断开并缓存警告
 	dialErr     error         // 建立失败的原因（dialing 关闭后读）：等它的请求直接报这个错，不再一个接一个重新连
 	stale       bool          // 已失效（配置、凭据变了或手动断开）：没人用时关闭，不再分给新请求
+}
+
+// dialReporter 保护连接池共享拨号协程对发起方 Reporter 的调用：
+// 当发起方取消并退出 Acquire、但仍有其他请求继续等待本次拨号时，detach 立即切断对原发起方 Reporter 的写入，
+// 并将后续警告缓冲到连接条目上，交由真正拿到连接的请求输出。
+type dialReporter struct {
+	quietReporter
+	mu    sync.Mutex
+	rep   Reporter
+	warns []string
+}
+
+func (d *dialReporter) detach() {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	d.rep = nil
+	d.mu.Unlock()
+}
+
+func (d *dialReporter) flushWarns(dst Reporter) {
+	if d == nil || dst == nil {
+		return
+	}
+	d.mu.Lock()
+	ws := d.warns
+	d.warns = nil
+	d.mu.Unlock()
+	for _, w := range ws {
+		dst.Warn("%s", w)
+	}
+}
+
+func (d *dialReporter) Step(format string, args ...any) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.rep != nil {
+		d.rep.Step(format, args...)
+	}
+}
+
+func (d *dialReporter) Info(format string, args ...any) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.rep != nil {
+		d.rep.Info(format, args...)
+	}
+}
+
+func (d *dialReporter) Warn(format string, args ...any) {
+	d.mu.Lock()
+	if d.rep == nil {
+		d.warns = append(d.warns, fmt.Sprintf(format, args...))
+		d.mu.Unlock()
+		return
+	}
+	defer d.mu.Unlock()
+	d.rep.Warn(format, args...)
+}
+
+func (d *dialReporter) Error(format string, args ...any) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.rep != nil {
+		d.rep.Error(format, args...)
+	}
+}
+
+func (d *dialReporter) Confirm(prompt string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.rep != nil {
+		return d.rep.Confirm(prompt)
+	}
+	return false
+}
+
+func (d *dialReporter) Secret(prompt string) (string, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.rep != nil {
+		return d.rep.Secret(prompt)
+	}
+	return "", false
 }
 
 type poolRef struct{ config, target string }
@@ -69,12 +157,12 @@ type poolConnSnap struct {
 	Created         time.Time
 }
 
-// reuseCheckAfter 空闲超过这么久、最近 recentOK 以内也没确认过的连接，复用前先确认还通（keepalive 30 秒一次，期间断了未必知道）。
-// 桌面版开着项目页时每 10 秒量一次延迟，那次就确认过了，点操作时通常不用再多等一个来回。
-const reuseCheckAfter = 10 * time.Second
-
-// recentOK 这么久以内确认过连接通的，复用前不再确认（桌面版每 10 秒量一次延迟，留点余量）。
-const recentOK = 15 * time.Second
+// reuseCheckAfter / reusePingTimeout 距离上次真实收到服务器响应超过 reuseCheckAfter 的连接，
+// 复用前先做一次限时 PingContext（测试可缩短）；不再依赖本地归还时间 lastUsed，防止超时取消刷掉探活。
+var (
+	reuseCheckAfter  = 10 * time.Second
+	reusePingTimeout = 3 * time.Second
+)
 
 // NewPool 创建连接池；idle 为 0 表示不因空闲断开。
 func NewPool(idle time.Duration) *Pool {
@@ -113,7 +201,37 @@ func poolKey(f *config.File, t *config.Target) string {
 	if ferryDir == "" {
 		ferryDir = AgentDir
 	}
-	return strings.Join([]string{t.User, t.Host, fmt.Sprint(t.Port), t.Auth, id, t.HostKey, sudoAuth, ferryDir}, "|")
+	jumpSig := jumpPoolKey(f, t.Jump, map[string]bool{t.Name: true}, 0)
+	return strings.Join([]string{t.User, t.Host, fmt.Sprint(t.Port), t.Auth, id, t.HostKey, sudoAuth, ferryDir, strings.TrimSpace(t.Proxy), jumpSig}, "|")
+}
+
+func jumpPoolKey(f *config.File, j *config.JumpSpec, visited map[string]bool, depth int) string {
+	if j == nil || j.Empty() || depth >= config.MaxJumpHops {
+		return ""
+	}
+	if j.Ref == "" {
+		id := j.IdentityFile
+		if f != nil && id != "" {
+			id = f.LocalPath(id)
+		}
+		return strings.Join([]string{j.User, j.Host, fmt.Sprint(j.Port), j.Auth, id, j.HostKey, strings.TrimSpace(j.Proxy)}, ":")
+	}
+	var segs []string
+	for _, part := range config.SplitJumpRefs(j.Ref) {
+		if f != nil {
+			if ref, ok := f.Targets[part]; ok && ref != nil && !visited[part] {
+				nextVisited := make(map[string]bool, len(visited)+1)
+				for k, v := range visited {
+					nextVisited[k] = v
+				}
+				nextVisited[part] = true
+				segs = append(segs, "ref="+part+"{"+poolKey(f, ref)+","+jumpPoolKey(f, ref.Jump, nextVisited, depth+1)+"}")
+				continue
+			}
+		}
+		segs = append(segs, "raw="+part)
+	}
+	return strings.Join(segs, ";")
 }
 
 func refOf(f *config.File, t *config.Target) poolRef {
@@ -141,11 +259,30 @@ func (p *Pool) Acquire(e *Engine, t *config.Target) (*conn, func(), error) {
 	key := poolKey(e.File, t)
 	ref := refOf(e.File, t)
 	meta := refMetaOf(e.File, t)
+	var justDialedEnt *poolEntry
+	var waitedEnt *poolEntry
+	defer func() {
+		if waitedEnt != nil {
+			p.releaseDialWaiter(waitedEnt)
+		}
+	}()
 	for {
 		p.mu.Lock()
+		if waitedEnt != nil {
+			if waitedEnt.dialWaiters > 0 {
+				waitedEnt.dialWaiters--
+			}
+			waitedEnt = nil
+		}
 		ent := p.entries[key]
 		if ent != nil && ent.dialing != nil { // 另一个请求正在连同一台服务器：等它的结果
+			if e.Background {
+				p.mu.Unlock()
+				return nil, nil, ErrNotConnected
+			}
 			ch := ent.dialing
+			ent.dialWaiters++
+			waitedEnt = ent
 			p.mu.Unlock()
 			select {
 			case <-ch:
@@ -160,18 +297,30 @@ func (p *Pool) Acquire(e *Engine, t *config.Target) (*conn, func(), error) {
 		if ent != nil && ent.stale {
 			ent = nil
 		}
-		if e.Background && (ent == nil || ent.dialing != nil) {
+		if e.Background && ent == nil {
 			p.mu.Unlock()
 			return nil, nil, ErrNotConnected
 		}
 		if ent != nil {
 			ent.users++
-			idleFor := time.Since(ent.lastUsed)
+			dialRep := ent.dialRep
 			p.mu.Unlock()
 			ok := ent.cn.c.Alive()
-			// 空闲久了先确认还通；最近 15 秒内保活、量延迟或执行命令时已经确认过的不用再确认（省一个来回）
-			if ok && (ent.cn.broken.Load() || idleFor > reuseCheckAfter && !ent.cn.c.OKWithin(recentOK)) {
-				ok = ent.cn.c.Ping(5*time.Second) == nil
+			pingSlow := false
+			// 只认底层真实收到服务器回包的时间（OKWithin）：上一次因半开黑洞超时取消的请求不会推迟 okAt，必然触发快速探活；
+			// 若探活期间底层仍在收包（慢速上传/下载拥塞），PingContext 返回 ErrSlow，保持连接存活不误杀。
+			if ok && (ent.cn.broken.Load() || !ent.cn.c.OKWithin(reuseCheckAfter)) {
+				if err := ent.cn.c.PingContext(e.ctx(), reusePingTimeout); err != nil {
+					if errors.Is(err, remote.ErrCanceled) || e.ctx().Err() != nil {
+						p.releaser(ent, false)()
+						return nil, nil, ErrCanceled
+					}
+					if errors.Is(err, remote.ErrSlow) {
+						pingSlow = true
+					} else {
+						ok = false
+					}
+				}
 			}
 			if !ok {
 				p.drop(ent)
@@ -181,38 +330,91 @@ func (p *Pool) Acquire(e *Engine, t *config.Target) (*conn, func(), error) {
 				e.Rep.Info("到 %s 的连接已断开，重新连接", ent.cn.label)
 				continue
 			}
-			ent.cn.broken.Store(false)
+			if !pingSlow {
+				ent.cn.broken.Store(false)
+			}
+			dialRep.flushWarns(e.Rep)
 			p.mu.Lock()
 			p.retarget(ent, ref, meta)
 			p.mu.Unlock()
-			e.Rep.Step("连接 %s（%s，复用已有连接）", t.Name, ent.cn.label)
+			if ent != justDialedEnt {
+				e.Rep.Step("连接 %s（%s，复用已有连接）", t.Name, ent.cn.label)
+			}
 			return ent.cn, p.releaser(ent, !e.Background), nil
 		}
-		// 新建
-		ent = &poolEntry{key: key, dialing: make(chan struct{}), refs: map[poolRef]bool{}, refMeta: map[poolRef]poolRefMeta{}, credentials: poolCredentials(e.File, t)}
+		// 新建：在独立拨号协程中执行，引用计数归零（所有等待方均取消或主动断开）时立即中止底层 TCP/SSH 握手。
+		dialCtx, dialCancel := context.WithCancel(context.Background())
+		ch := make(chan struct{})
+		dialRep := &dialReporter{rep: e.Rep}
+		ent = &poolEntry{
+			key: key, dialing: ch, dialCancel: dialCancel, dialWaiters: 1, dialRep: dialRep,
+			refs: map[poolRef]bool{}, refMeta: map[poolRef]poolRefMeta{}, credentials: poolCredentials(e.File, t),
+		}
 		p.entries[key] = ent
+		waitedEnt = ent
 		p.mu.Unlock()
 
-		e.Rep.Step("连接 %s（%s@%s:%d）", t.Name, t.User, t.Host, t.Port)
-		cn, err := e.dial(t)
-
-		p.mu.Lock()
-		ent.dialErr = err
-		close(ent.dialing)
-		ent.dialing = nil
-		if err != nil {
-			if p.entries[key] == ent {
-				delete(p.entries, key)
+		e.Rep.Step("连接 %s（%s）", t.Name, targetConnDesc(t))
+		dialEng := *e
+		dialEng.Ctx = dialCtx
+		dialEng.Rep = dialRep
+		safe.Go("连接池拨号", func() {
+			defer dialCancel()
+			cn, err := dialEng.dialCtx(dialCtx, t)
+			p.mu.Lock()
+			ent.dialErr = err
+			ent.dialCancel = nil
+			ent.dialing = nil
+			if err != nil || ent.stale || ent.dialWaiters <= 0 {
+				if p.entries[key] == ent {
+					delete(p.entries, key)
+				}
+				p.mu.Unlock()
+				close(ch)
+				if cn != nil {
+					cn.close()
+				}
+				return
 			}
+			ent.cn, ent.created, ent.lastUsed = cn, time.Now(), time.Now()
 			p.mu.Unlock()
-			return nil, nil, err
+			close(ch)
+		})
+
+		select {
+		case <-ch:
+			dialRep.detach()
+			if ent.dialErr != nil {
+				if e.ctx().Err() != nil {
+					return nil, nil, ErrCanceled
+				}
+				return nil, nil, ent.dialErr
+			}
+			justDialedEnt = ent
+			continue
+		case <-e.ctx().Done():
+			dialRep.detach()
+			return nil, nil, ErrCanceled
 		}
-		ent.cn, ent.users, ent.created, ent.lastUsed = cn, 1, time.Now(), time.Now()
-		if !ent.stale {
-			p.retarget(ent, ref, meta)
+	}
+}
+
+func (p *Pool) releaseDialWaiter(ent *poolEntry) {
+	p.mu.Lock()
+	var cancel context.CancelFunc
+	if ent.dialWaiters > 0 {
+		ent.dialWaiters--
+		if ent.dialing != nil && ent.dialWaiters == 0 {
+			ent.stale = true
+			if p.entries[ent.key] == ent {
+				delete(p.entries, ent.key)
+			}
+			cancel = ent.dialCancel
 		}
-		p.mu.Unlock()
-		return cn, p.releaser(ent, true), nil
+	}
+	p.mu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 }
 
@@ -256,10 +458,19 @@ func (p *Pool) releaser(ent *poolEntry, used bool) func() {
 			p.mu.Lock()
 			defer p.mu.Unlock()
 			ent.users--
-			if used {
+			dead := ent.cn == nil || ent.cn.c == nil || !ent.cn.c.Alive()
+			healthy := !dead && !ent.cn.broken.Load()
+			if used && healthy {
 				ent.lastUsed = time.Now()
 			}
-			if ent.users == 0 && (ent.stale || ent.cn == nil || ent.cn.c == nil || !ent.cn.c.Alive()) {
+			// 连接已断死时立即从池索引中摘除，避免并发请求或本请求紧接着 reconnect() 再次命中死条目并重复打印断连提示。
+			if dead {
+				ent.stale = true
+				if p.entries[ent.key] == ent {
+					delete(p.entries, ent.key)
+				}
+			}
+			if ent.users == 0 && (ent.stale || dead) {
 				p.remove(ent)
 			}
 		})
@@ -272,6 +483,9 @@ func (p *Pool) drop(ent *poolEntry) {
 	defer p.mu.Unlock()
 	ent.users--
 	ent.stale = true
+	if p.entries[ent.key] == ent {
+		delete(p.entries, ent.key)
+	}
 	if ent.users == 0 {
 		p.remove(ent)
 	}
@@ -294,6 +508,12 @@ func (p *Pool) invalidate(ent *poolEntry) {
 		ent.cn.cancelAgentFlight()
 	}
 	if ent.dialing != nil {
+		if ent.dialCancel != nil {
+			go ent.dialCancel()
+		}
+		if p.entries[ent.key] == ent {
+			delete(p.entries, ent.key)
+		}
 		return
 	}
 	if ent.users == 0 {
@@ -327,6 +547,21 @@ func (p *Pool) InvalidateAll() {
 	for _, ent := range p.entries {
 		p.invalidate(ent)
 	}
+}
+
+func targetConnDesc(t *config.Target) string {
+	s := fmt.Sprintf("%s@%s:%d", t.User, t.Host, t.Port)
+	p := config.MaskProxyURL(t.Proxy)
+	hasJump := !t.Jump.Empty()
+	switch {
+	case p != "" && hasJump:
+		return s + "，经 代理 " + p + " → 跳板机 " + t.Jump.String()
+	case hasJump:
+		return s + "，经 跳板机 " + t.Jump.String()
+	case p != "":
+		return s + "，经 代理 " + p
+	}
+	return s
 }
 
 func poolCredentials(f *config.File, t *config.Target) []string {
@@ -440,7 +675,7 @@ func (p *Pool) reap() {
 		}
 		p.mu.Lock()
 		for _, ent := range p.entries {
-			if ent.dialing != nil || ent.users > 0 {
+			if ent.dialing != nil || ent.dialWaiters > 0 || ent.users > 0 {
 				continue
 			}
 			if !ent.cn.c.Alive() || (p.idle > 0 && time.Since(ent.lastUsed) >= p.idle) {

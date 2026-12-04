@@ -15,10 +15,10 @@ import (
 
 // AIExecTools 编程软件能经 ferry ai-exec 用的工具；值为 true 的是只读的，ferry mcp 自己执行，不用确认。
 var AIExecTools = map[string]bool{
-	"run_command": false, "write_file": false, "software_install": false, "save_software_template": false,
-	"software_upgrade": false, "software_restore": false, "software_backup": false, "run_job": false, "backup_fetch": false,
+	"run_command": false, "write_file": false, "patch_file": false, "software_install": false, "save_software_template": false,
+	"software_upgrade": false, "software_restore": false, "software_backup": false, "software_config_edit": false, "run_job": false, "backup_fetch": false,
 	"files_upload":       false,
-	"software_templates": true, "template_guide": true,
+	"software_templates": true, "template_guide": true, "software_config_get": true,
 	"files_list": true, "files_preview": true, "files_size": true, "files_access": true, "files_download": true,
 	"server_info": true, "app_info": true, "app_log_runs": true, "keep_scan": true,
 }

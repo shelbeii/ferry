@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -36,23 +37,64 @@ func (e *Engine) Ports(target string) (*proto.PortReport, error) {
 	return &out, nil
 }
 
-// PortSet 用服务器的防火墙（firewalld / ufw）放行（open）或关闭（close）一个端口，返回改完的情况。
+// PortSetOptions 端口放行 / 关闭 / 持久化参数。
+type PortSetOptions struct {
+	Port   int
+	End    int    // 可选端口范围上限（> Port 表示端口范围）
+	Proto  string // tcp（默认）| udp
+	Action string // open | close | persist
+	Source string // 可选来源 IP / CIDR（空 = 全部来源）
+}
+
+// PortSet 用服务器的防火墙（firewalld / ufw / iptables）放行（open）或关闭（close）一个端口，返回改完的情况。
 func (e *Engine) PortSet(target string, port int, pr, action string) (*proto.PortReport, error) {
-	if action != "open" && action != "close" {
-		return nil, fmt.Errorf("未知操作：%s（open 或 close）", action)
+	return e.PortSetWithOptions(target, PortSetOptions{Port: port, Proto: pr, Action: action})
+}
+
+// PortSetWithOptions 放行 / 关闭 / 持久化端口（支持范围、可选来源 IP/CIDR 与临时规则转永久）。
+func (e *Engine) PortSetWithOptions(target string, o PortSetOptions) (*proto.PortReport, error) {
+	if o.Action != "open" && o.Action != "close" && o.Action != "persist" {
+		return nil, fmt.Errorf("未知操作：%s（open、close 或 persist）", o.Action)
+	}
+	pr := o.Proto
+	if pr == "" {
+		pr = "tcp"
+	}
+	what := fmt.Sprintf("%d/%s", o.Port, pr)
+	if o.End > o.Port {
+		what = fmt.Sprintf("%d-%d/%s", o.Port, o.End, pr)
+	}
+	if o.Source != "" {
+		what += "（来源 " + o.Source + "）"
 	}
 	var out proto.PortReport
 	err := e.withTarget(target, func(s *session) error {
 		if s.t.NeedConfirm() && !e.Yes {
-			q := fmt.Sprintf("在 %s 的防火墙上放行端口 %d/%s？之后外部都能连这个端口", s.t.Name, port, pr)
-			if action == "close" {
-				q = fmt.Sprintf("在 %s 的防火墙上关闭端口 %d/%s？之后外部连不上这个端口（服务器本机不受影响）", s.t.Name, port, pr)
+			var q string
+			switch o.Action {
+			case "open":
+				if o.Source != "" {
+					q = fmt.Sprintf("在 %s 的防火墙上仅对 %s 放行端口 %s？", s.t.Name, o.Source, what)
+				} else {
+					q = fmt.Sprintf("在 %s 的防火墙上放行端口 %s？之后外部都能连这个端口", s.t.Name, what)
+				}
+			case "close":
+				q = fmt.Sprintf("在 %s 的防火墙上关闭端口 %s？之后外部连不上这个端口（服务器本机不受影响）", s.t.Name, what)
+			case "persist":
+				q = fmt.Sprintf("将 %s 上端口 %s 的临时放行规则写入永久配置？", s.t.Name, what)
 			}
 			if !e.Rep.Confirm(q) {
 				return ErrCanceled
 			}
 		}
-		if err := s.callData("portset", &proto.Request{Port: port, PortProto: pr, Action: action, KeepPorts: keepPorts(s)}, &out); err != nil {
+		if err := s.callData("portset", &proto.Request{
+			Port:       o.Port,
+			PortEnd:    o.End,
+			PortProto:  pr,
+			PortSource: o.Source,
+			Action:     o.Action,
+			KeepPorts:  keepPorts(s),
+		}, &out); err != nil {
 			return err
 		}
 		out.Firewall.UninstallAuth = e.firewallUninstallAuth(s.t)
@@ -82,7 +124,7 @@ type PortProbe struct {
 	Msg string `json:"msg,omitempty"`
 }
 
-// PortCheck 从本机（运行 Ferry 的电脑）连服务器的这些 TCP 端口，看能不能连上（不连 SSH，不改动服务器）。
+// PortCheck 从本机（运行 Ferry 的电脑）连服务器的这些 TCP 端口，看能不能连上（不改动服务器；配置了代理或跳板机时沿对应链路探测）。
 func (e *Engine) PortCheck(target string, ports []int, timeout time.Duration) ([]PortProbe, error) {
 	t, err := e.File.Target(target)
 	if err != nil {
@@ -94,6 +136,28 @@ func (e *Engine) PortCheck(target string, ports []int, timeout time.Duration) ([
 	if timeout <= 0 {
 		timeout = 3 * time.Second
 	}
+	var dialFn func(ctx context.Context, addr string) (net.Conn, error)
+	var cleanup func()
+	if !t.Jump.Empty() {
+		opts := e.dialOptions(t, e.credentials(t))
+		if opts.Jump != nil {
+			jc, err := remote.DialContext(e.ctx(), *opts.Jump)
+			if err != nil {
+				return nil, fmt.Errorf("经跳板机探测端口失败：%w", err)
+			}
+			cleanup = func() { jc.Close() }
+			dialFn = func(ctx context.Context, addr string) (net.Conn, error) {
+				return jc.DialTCP(ctx, addr)
+			}
+		}
+	} else if proxy := strings.TrimSpace(t.Proxy); proxy != "" {
+		dialFn = func(ctx context.Context, addr string) (net.Conn, error) {
+			return remote.DialViaProxy(ctx, proxy, addr, timeout)
+		}
+	}
+	if cleanup != nil {
+		defer cleanup()
+	}
 	out := make([]PortProbe, len(ports))
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 16)
@@ -104,7 +168,7 @@ func (e *Engine) PortCheck(target string, ports []int, timeout time.Duration) ([
 			defer safe.Recover("测端口", nil)
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			out[i] = probePort(t.Host, p, timeout)
+			out[i] = probePortWithDial(e.ctx(), t.Host, p, timeout, dialFn)
 		}()
 	}
 	wg.Wait()
@@ -112,9 +176,22 @@ func (e *Engine) PortCheck(target string, ports []int, timeout time.Duration) ([
 }
 
 func probePort(host string, port int, timeout time.Duration) PortProbe {
+	return probePortWithDial(context.Background(), host, port, timeout, nil)
+}
+
+func probePortWithDial(ctx context.Context, host string, port int, timeout time.Duration, dialFn func(context.Context, string) (net.Conn, error)) PortProbe {
 	r := PortProbe{Port: port}
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
 	start := time.Now()
-	c, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(port)), timeout)
+	var c net.Conn
+	var err error
+	if dialFn != nil {
+		dctx, cancel := context.WithTimeout(ctx, timeout)
+		c, err = dialFn(dctx, addr)
+		cancel()
+	} else {
+		c, err = net.DialTimeout("tcp", addr, timeout)
+	}
 	r.Ms = time.Since(start).Milliseconds()
 	if err == nil {
 		c.Close()
@@ -126,7 +203,7 @@ func probePort(host string, port int, timeout time.Duration) PortProbe {
 	switch {
 	case errors.Is(err, syscall.ECONNREFUSED) || strings.Contains(r.Msg, "refused"):
 		r.Why = "refused"
-	case errors.As(err, &ne) && ne.Timeout():
+	case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout()):
 		r.Why = "timeout"
 	default:
 		r.Why = "error"
@@ -163,23 +240,48 @@ func (e *Engine) FirewallEnable(target string, allow []string, restartDocker boo
 	return &out, nil
 }
 
-// verifyAndConfirmFirewallEnable 用新的 TCP 连接确认 SSH 端口可达，连得上才取消 3 分钟自动恢复定时器。
+// verifyAndConfirmFirewallEnable 用新的连接确认 SSH 端口可达（兼容跳板机与代理），连得上才取消 3 分钟自动恢复定时器。
 func (e *Engine) verifyAndConfirmFirewallEnable(s *session, out *proto.PortReport) error {
 	port := s.t.Port
 	if port == 0 {
 		port = 22
 	}
 	addr := net.JoinHostPort(s.t.Host, strconv.Itoa(port))
-	e.Rep.Info("用新的连接试 %s 能不能连上", addr)
+	useRoute := !s.t.Jump.Empty() || strings.TrimSpace(s.t.Proxy) != ""
+	if useRoute {
+		e.Rep.Info("经跳板机 / 代理发起新连接试 %s 能不能连上", addr)
+	} else {
+		e.Rep.Info("用新的连接试 %s 能不能连上", addr)
+	}
 	var last error
 	for i := 0; i < 3; i++ {
-		c, err := net.DialTimeout("tcp", addr, 10*time.Second)
-		if err == nil {
-			c.Close()
-			last = nil
-			break
+		if !s.t.Jump.Empty() {
+			opts := e.dialOptions(s.t, e.credentials(s.t))
+			opts.Timeout = 10 * time.Second
+			c, err := remote.DialContext(e.ctx(), opts)
+			if err == nil {
+				c.Close()
+				last = nil
+				break
+			}
+			last = err
+		} else if proxy := strings.TrimSpace(s.t.Proxy); proxy != "" {
+			c, err := remote.DialViaProxy(e.ctx(), proxy, addr, 10*time.Second)
+			if err == nil {
+				c.Close()
+				last = nil
+				break
+			}
+			last = err
+		} else {
+			c, err := net.DialTimeout("tcp", addr, 10*time.Second)
+			if err == nil {
+				c.Close()
+				last = nil
+				break
+			}
+			last = err
 		}
-		last = err
 		time.Sleep(2 * time.Second)
 	}
 	if last != nil {
@@ -235,7 +337,8 @@ type FirewallAuthOptions struct {
 type FirewallUninstallOptions struct {
 	Kind          string // firewalld | ufw | nftables | iptables
 	Purge         bool   // 同时清除防火墙配置文件
-	RestartDocker bool   // 卸载运行中的 firewalld 且 Docker 运行中时重启 Docker
+	FlushRules    bool   // 卸载 iptables / nftables 时同时清空当前内核过滤规则
+	RestartDocker bool   // 卸载运行中的 firewalld / iptables 且 Docker 运行中时重启 Docker
 	Token         string // FirewallUninstallAuth 签发的一次性卸载令牌
 }
 
@@ -521,19 +624,20 @@ func (e *Engine) FirewallUninstallAuth(target string, o FirewallAuthOptions) (*p
 	return &ticket, nil
 }
 
-// verifySSHPassword 用用户刚刚输入的密码建立全新 SSH 认证，绝不读取系统凭据库或会话缓存。
+// verifySSHPassword 用用户刚刚输入的密码建立全新 SSH 认证（保留跳板机 / 代理链路），绝不读取目标已保存的密码。
 func (e *Engine) verifySSHPassword(t *config.Target, wantFP, password string) error {
-	c, err := remote.Dial(remote.Options{
-		Host:    t.Host,
-		Port:    t.Port,
-		User:    t.User,
-		HostKey: t.HostKey,
-		Auth:    "password",
-		Timeout: e.Settings.Timeout(),
-		Password: func() (string, error) {
-			return password, nil
-		},
-	})
+	opts := e.dialOptions(t, e.credentials(t))
+	opts.Auth = "password"
+	opts.IdentityFile = ""
+	opts.KeyData = nil
+	opts.KeyName = ""
+	opts.OnlyIdentity = false
+	opts.Passphrase = nil
+	opts.Challenge = nil
+	opts.Password = func() (string, error) {
+		return password, nil
+	}
+	c, err := remote.DialContext(e.ctx(), opts)
 	if err != nil {
 		return err
 	}
@@ -544,7 +648,7 @@ func (e *Engine) verifySSHPassword(t *config.Target, wantFP, password string) er
 	return nil
 }
 
-// verifyKeyPassphrase 解密私钥并用该私钥实时重连服务器，确认口令正确且密钥仍获授权。
+// verifyKeyPassphrase 解密私钥并用该私钥实时重连服务器（保留跳板机 / 代理链路），确认口令正确且密钥仍获授权。
 func (e *Engine) verifyKeyPassphrase(t *config.Target, wantFP, keyPath, passphrase string) error {
 	pem, err := os.ReadFile(keyPath)
 	if err != nil {
@@ -553,20 +657,18 @@ func (e *Engine) verifyKeyPassphrase(t *config.Target, wantFP, keyPath, passphra
 	if _, err := ssh.ParsePrivateKeyWithPassphrase(pem, []byte(passphrase)); err != nil {
 		return errors.New("SSH 私钥密码不正确，认证未通过")
 	}
-	c, err := remote.Dial(remote.Options{
-		Host:         t.Host,
-		Port:         t.Port,
-		User:         t.User,
-		HostKey:      t.HostKey,
-		Auth:         "key",
-		KeyData:      pem,
-		KeyName:      keyPath,
-		OnlyIdentity: true,
-		Timeout:      e.Settings.Timeout(),
-		Passphrase: func(string) (string, error) {
-			return passphrase, nil
-		},
-	})
+	opts := e.dialOptions(t, e.credentials(t))
+	opts.Auth = "key"
+	opts.IdentityFile = ""
+	opts.KeyData = pem
+	opts.KeyName = keyPath
+	opts.OnlyIdentity = true
+	opts.Password = nil
+	opts.Challenge = nil
+	opts.Passphrase = func(string) (string, error) {
+		return passphrase, nil
+	}
+	c, err := remote.DialContext(e.ctx(), opts)
 	if err != nil {
 		return fmt.Errorf("使用该私钥实时认证服务器失败：%v", err)
 	}
@@ -609,6 +711,7 @@ func (e *Engine) FirewallUninstall(target string, o FirewallUninstallOptions) (*
 		if err := s.callData("fwuninstall", &proto.Request{
 			FirewallKind:  kind,
 			Purge:         o.Purge,
+			FlushRules:    o.FlushRules,
 			RestartDocker: o.RestartDocker,
 			FirewallToken: token,
 			KeepPorts:     keepPorts(s),

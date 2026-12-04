@@ -117,7 +117,7 @@ func (s *server) addExtraTools(m *mcp.Server) {
 				lines = 200
 			}
 			lines = min(lines, 2000)
-			return s.withEngine(ctx, in.Project, in.Target, func(e *engine.Engine, t string) (any, error) {
+			return s.withEngineAny(ctx, in.Project, in.Target, func(e *engine.Engine, t string) (any, error) {
 				var out any
 				var from string
 				var err error
@@ -209,7 +209,7 @@ func (s *server) addExtraTools(m *mcp.Server) {
 				case fw.Active:
 					return nil, fmt.Errorf("%s 的防火墙（%s）已经在运行：放行端口用 port_control", t, fw.Kind)
 				case !fw.Enable:
-					return nil, fmt.Errorf("%s 上没有 Ferry 能打开的防火墙（只支持装了没开的 firewalld、ufw；Ferry 不替你装防火墙）", t)
+					return nil, fmt.Errorf("%s 上没有 Ferry 能直接打开的防火墙（只支持装了没开的 firewalld、ufw；如未安装，可在桌面端「端口」页或命令行 ferry port install 安装）", t)
 				}
 				detail = formatFWEnablePreview(rep, approve.Request{Allow: allow, RestartDocker: in.RestartDocker})
 				return nil, nil

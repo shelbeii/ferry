@@ -209,8 +209,8 @@ func (s *server) addMoreTools(m *mcp.Server) {
 		}))
 
 	addTool(s, m, &mcp.Tool{Name: "port_control", Title: "放行 / 关闭端口",
-		Description: "用服务器的防火墙（firewalld / ufw）放行或关闭一个端口（运行时和永久配置一起改；先用 server_ports 看现状）。" +
-			"SSH 端口不能关；Docker 映射的端口不经过防火墙，关闭时在 Docker 的 DOCKER-USER 规则链里拦外部访问（本机、其他容器照常能连）；端口范围、限制来源的规则 Ferry 不改。" + confirmHow,
+		Description: "用服务器的防火墙（firewalld / ufw / iptables）放行或关闭一个端口（运行时和永久配置一起改；先用 server_ports 看现状）。" +
+			"SSH 端口不能关；Docker 映射的端口不经过防火墙，关闭时在 Docker 的 DOCKER-USER 规则链里拦外部访问（本机、其他容器照常能连）。" + confirmHow,
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(true), OpenWorldHint: ptr(true)}},
 		loggedReq(s, "port_control", func(ctx context.Context, req *mcp.CallToolRequest, in portIn) (any, error) {
 			if in.Action != "open" && in.Action != "close" {

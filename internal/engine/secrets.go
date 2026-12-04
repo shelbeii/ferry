@@ -164,17 +164,27 @@ func (c *credentials) offerRemember() {
 	}
 }
 
-// dialOptions 目标的连接参数（不含主机公钥相关之外的特殊设置）。
+// dialOptions 目标的连接参数（含跳板机链、代理、交互式 MFA 回调）。
 // 指定的私钥在这台电脑上不存在时改用默认私钥、ssh-agent 试（登录不了时报 MissingKeyError）。
 func (e *Engine) dialOptions(t *config.Target, cred *credentials) remote.Options {
+	return e.buildDialOptions(t, cred, "", map[string]bool{t.Name: true}, 0)
+}
+
+func (e *Engine) buildDialOptions(t *config.Target, cred *credentials, jumpLabel string, visited map[string]bool, depth int) remote.Options {
 	key := identity(e.File, t)
-	if p := e.File.KeyMissing(t); p != "" {
-		cred.missingKey, key = p, ""
+	if e.File != nil {
+		if p := e.File.KeyMissing(t); p != "" {
+			cred.missingKey, key = p, ""
+		}
 	}
 	o := remote.Options{
 		Host: t.Host, Port: t.Port, User: t.User, HostKey: t.HostKey, AcceptNew: e.AcceptNewHostKey,
 		IdentityFile: key, Auth: t.Auth,
-		Password: cred.Password, Passphrase: cred.Passphrase,
+		ProxyURL:     strings.TrimSpace(t.Proxy),
+		JumpLabel:    jumpLabel,
+		Password:     cred.Password,
+		Passphrase:   cred.Passphrase,
+		Challenge:    cred.Challenge,
 		Timeout:      e.Settings.Timeout(),
 		OnNewHostKey: func(fp string) { e.Rep.Warn("首次连接，已记录主机公钥 %s", fp) },
 	}
@@ -190,7 +200,152 @@ func (e *Engine) dialOptions(t *config.Target, cred *credentials) remote.Options
 			}
 		}
 	}
+	if !t.Jump.Empty() && depth < config.MaxJumpHops {
+		o.Jump = e.resolveJumpOptions(t.Jump, visited, depth)
+		if o.Jump != nil && o.ProxyURL != "" {
+			applyLeafProxy(o.Jump, o.ProxyURL)
+			o.ProxyURL = ""
+		}
+	}
 	return o
+}
+
+func (e *Engine) resolveJumpOptions(j *config.JumpSpec, visited map[string]bool, depth int) *remote.Options {
+	if j == nil || j.Empty() || depth >= config.MaxJumpHops {
+		return nil
+	}
+	if j.Ref == "" {
+		jt := &config.Target{
+			Name:         "jump-" + j.Host,
+			Host:         j.Host,
+			Port:         j.Port,
+			User:         j.User,
+			Auth:         j.Auth,
+			IdentityFile: j.IdentityFile,
+			HostKey:      j.HostKey,
+			Proxy:        j.Proxy,
+		}
+		if jt.Port == 0 {
+			jt.Port = 22
+		}
+		if jt.User == "" {
+			jt.User = "root"
+		}
+		if jt.Auth == "" {
+			jt.Auth = "key"
+		}
+		opt := e.buildDialOptions(jt, e.credentials(jt), jt.StringLabel(), visited, depth+1)
+		return &opt
+	}
+
+	// 支持多跳逗号分隔：hop1,hop2 → 先连 hop1，再经 hop1 连 hop2
+	parts := config.SplitJumpRefs(j.Ref)
+	var chain *remote.Options
+	curDepth := depth
+	for _, part := range parts {
+		if curDepth >= config.MaxJumpHops {
+			break
+		}
+		user, host, port, _, err := config.ParseJumpRef(part)
+		if err != nil {
+			continue
+		}
+		var opt remote.Options
+		if e.File != nil {
+			if refTarget, ok := e.File.Targets[part]; ok && refTarget != nil && !visited[part] {
+				nextVisited := make(map[string]bool, len(visited)+1)
+				for k, v := range visited {
+					nextVisited[k] = v
+				}
+				nextVisited[part] = true
+				opt = e.buildDialOptions(refTarget, e.credentials(refTarget), part, nextVisited, curDepth+1)
+				if chain != nil {
+					// 如果当前跳本身没有上级跳板机，则挂到前一个逗号跳上
+					attachLeafJump(&opt, chain)
+				}
+				chain = &opt
+				curDepth++
+				continue
+			}
+		}
+		if host == "" {
+			host = part
+		}
+		if user == "" {
+			user = "root"
+		}
+		if port == 0 {
+			port = 22
+		}
+		jt := &config.Target{Name: "jump-" + host, Host: host, Port: port, User: user, Auth: "key"}
+		opt = e.buildDialOptions(jt, e.credentials(jt), part, visited, curDepth+1)
+		opt.Jump = chain
+		chain = &opt
+		curDepth++
+	}
+	return chain
+}
+
+func attachLeafJump(opt *remote.Options, base *remote.Options) {
+	cur := opt
+	for cur.Jump != nil {
+		cur = cur.Jump
+	}
+	cur.Jump = base
+}
+
+func applyLeafProxy(opt *remote.Options, proxyURL string) {
+	cur := opt
+	for cur.Jump != nil {
+		cur = cur.Jump
+	}
+	if strings.TrimSpace(cur.ProxyURL) == "" {
+		cur.ProxyURL = proxyURL
+	}
+}
+
+// Challenge 交互式 MFA / TOTP 键盘交互验证回调（绝不保存到凭据库）。
+func (c *credentials) Challenge(name, instruction string, questions []string, echos []bool) ([]string, error) {
+	if len(questions) == 0 {
+		return nil, nil
+	}
+	t := c.t
+	account := secret.MFAAccount(t.User, t.Host, t.Port)
+	envName := secret.SessionEnv(account)
+	answers := make([]string, len(questions))
+	for i, q := range questions {
+		qText := strings.TrimSpace(q)
+		if qText == "" {
+			qText = "动态验证码（MFA / TOTP）"
+		}
+		prompt := fmt.Sprintf("%s@%s:%d 二次验证：%s", t.User, t.Host, t.Port, qText)
+		if instruction != "" && i == 0 {
+			prompt = fmt.Sprintf("%s@%s:%d（%s）%s", t.User, t.Host, t.Port, strings.TrimSpace(instruction), qText)
+		}
+		// 1. 优先读取一次性环境变量（桌面端弹窗或 CI 传入）
+		if v := strings.TrimSpace(c.e.getenv(envName)); v != "" && i == 0 {
+			answers[i] = v
+			continue
+		}
+		if v := strings.TrimSpace(c.e.getenv("FERRY_MFA_CODE")); v != "" && i == 0 {
+			answers[i] = v
+			continue
+		}
+		// 2. 交互终端询问
+		if p, ok := c.e.Rep.Secret(prompt + " "); ok {
+			answers[i] = strings.TrimSpace(p)
+			continue
+		}
+		// 3. 非交互模式（如桌面版）：返回 NeedError(KindMFA) 让界面弹窗询问（绝不记住）
+		return nil, &secret.NeedError{
+			Kind:    secret.KindMFA,
+			Target:  t.Name,
+			Env:     envName,
+			Account: account,
+			Prompt:  prompt,
+		}
+	}
+	return answers, nil
 }
 
 // envKey CI 里用的私钥：环境变量 FERRY_SSH_KEY_<目标名大写> 或 FERRY_SSH_KEY 的内容（私钥文件原文，

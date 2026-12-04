@@ -82,6 +82,9 @@ func (e *Engine) appSecretLookup(t *config.Target) appSecretLookup {
 		return e.readTeamSecrets(t, id)
 	})
 	return func(app, name string) (string, string, error) {
+		if v := e.getenv(secret.TargetAppEnv(t.Name, app, name)); v != "" {
+			return v, "env", nil
+		}
 		if v := e.getenv(secret.AppEnv(app, name)); v != "" {
 			return v, "env", nil
 		}

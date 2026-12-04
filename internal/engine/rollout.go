@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/captain/ferry/internal/config"
 	"github.com/captain/ferry/internal/proto"
+	"github.com/captain/ferry/internal/remote"
 	"github.com/captain/ferry/internal/safe"
 )
 
@@ -38,6 +40,7 @@ type rolloutPlan struct {
 	parallel      bool
 	observe       time.Duration
 	onFailure     string // stop | rollback | continue
+	drain         *config.RolloutDrain
 }
 
 func (r rolloutPlan) rollback() bool { return r.onFailure == config.OnFailureRollback }
@@ -74,6 +77,7 @@ func (e *Engine) rolloutOf(o RolloutOptions) rolloutPlan {
 		if c.OnFailure != "" {
 			r.onFailure = c.OnFailure
 		}
+		r.drain = c.Drain
 	}
 	if o.Parallel {
 		r.parallel = true
@@ -198,8 +202,20 @@ func (e *Engine) switchAll(plans []*targetPlan, ups []uploaded, id string, git D
 		return nil, nil
 	}
 	batches := [][]int{{0}}
+	canaryBatchIdx := -1
 	if n > 1 {
 		batches = splitBatches(n, rp.canary, rp.effectiveBatch(n))
+		if rp.canary > 0 && rp.canary < n {
+			canaryBatchIdx = 0
+		}
+		if e.prepareOnceHooks(plans, ups) && len(batches[0]) > 1 {
+			first := batches[0][0]
+			restFirst := append([]int(nil), batches[0][1:]...)
+			batches = append([][]int{{first}, restFirst}, batches[1:]...)
+			if canaryBatchIdx == 0 {
+				canaryBatchIdx = 1
+			}
+		}
 		if d := rp.describe(n); d != "" {
 			e.Rep.Info("切换方式：%s", d)
 		}
@@ -219,7 +235,7 @@ func (e *Engine) switchAll(plans []*targetPlan, ups []uploaded, id string, git D
 	var allFailed []string
 	var firstAllErr error
 	for bi, b := range batches {
-		e.switchBatch(plans, ups, b, id, git, tmp, o, reports, errs)
+		e.switchBatch(plans, ups, b, id, git, tmp, o, rp.drain, reports, errs)
 		tried = append(tried, b...)
 		var failed []string
 		var first error
@@ -257,8 +273,8 @@ func (e *Engine) switchAll(plans []*targetPlan, ups []uploaded, id string, git D
 			if len(failed) > 1 {
 				stop = fmt.Errorf("%s（%v）", head, first)
 			}
-		case bi == 0 && rp.canary > 0 && len(batches) > 1:
-			if err := e.canaryGate(plans, b, rest(plans, batches[1:]), rp); err != nil {
+		case bi == canaryBatchIdx && bi < len(batches)-1:
+			if err := e.canaryGate(plans, tried, rest(plans, batches[bi+1:]), rp); err != nil {
 				if rp.cont() && !errors.Is(err, errCanaryStopped) && !errors.Is(err, ErrCanceled) {
 					allFailed = append(allFailed, plans[b[0]].t.Name)
 					if firstAllErr == nil {
@@ -289,7 +305,7 @@ func (e *Engine) switchAll(plans []*targetPlan, ups []uploaded, id string, git D
 			}
 		}
 		if rp.rollback() && n > 1 {
-			e.revertSwitched(plans, tried, reports)
+			e.revertSwitched(plans, tried, reports, rp.drain)
 		}
 		return collect(), stop
 	}
@@ -314,11 +330,11 @@ func rest(plans []*targetPlan, batches [][]int) []string {
 }
 
 // switchBatch 同一批同时切换（只有一台时照常输出；多台时各台的输出前面带上服务器名）。
-func (e *Engine) switchBatch(plans []*targetPlan, ups []uploaded, b []int, id string, git DeployGit, tmp string, o DeployOptions, reports []*DeployReport, errs []error) {
+func (e *Engine) switchBatch(plans []*targetPlan, ups []uploaded, b []int, id string, git DeployGit, tmp string, o DeployOptions, drain *config.RolloutDrain, reports []*DeployReport, errs []error) {
 	if len(b) == 1 {
 		i := b[0]
 		e.emitTargetState(plans[i].t.Name, "switching", "切换上线")
-		reports[i], errs[i] = switchOne(e, plans[i], ups[i], id, git, filepath.Join(tmp, plans[i].t.Name), o)
+		reports[i], errs[i] = e.switchTargetWithDrain(plans[i], ups[i], id, git, filepath.Join(tmp, plans[i].t.Name), o, drain)
 		if errs[i] != nil {
 			e.emitTargetState(plans[i].t.Name, "failed", errs[i].Error())
 		} else {
@@ -342,7 +358,7 @@ func (e *Engine) switchBatch(plans []*targetPlan, ups []uploaded, b []int, id st
 			ec.Rep = &targetReporter{Reporter: e.Rep, target: plans[i].t.Name, prog: prog, i: k}
 			defer plans[i].s.useEngine(&ec)()
 			ec.emitTargetState(plans[i].t.Name, "switching", "切换上线")
-			reports[i], errs[i] = switchOne(&ec, plans[i], ups[i], id, git, filepath.Join(tmp, plans[i].t.Name), o)
+			reports[i], errs[i] = ec.switchTargetWithDrain(plans[i], ups[i], id, git, filepath.Join(tmp, plans[i].t.Name), o, drain)
 			if errs[i] != nil {
 				ec.emitTargetState(plans[i].t.Name, "failed", errs[i].Error())
 			} else {
@@ -352,6 +368,281 @@ func (e *Engine) switchBatch(plans []*targetPlan, ups []uploaded, b []int, id st
 	}
 	wg.Wait()
 	prog.finish()
+}
+
+// prepareOnceHooks 多目标部署时：将第 2 台及后续目标的 once: true 钩子剥离并提示跳过。
+// 返回首台是否包含 once: true 的 beforeSwitch 钩子（需要首台先完成切换再并行后续节点）。
+func (e *Engine) prepareOnceHooks(plans []*targetPlan, ups []uploaded) bool {
+	if len(plans) <= 1 {
+		return false
+	}
+	firstHasBefore := false
+	firstName := plans[0].t.Name
+	for _, it := range plans[0].items {
+		if it != nil && it.spec.Hooks != nil {
+			for _, h := range it.spec.Hooks.BeforeSwitch {
+				if h.Once {
+					firstHasBefore = true
+					break
+				}
+			}
+		}
+	}
+	if !firstHasBefore && len(ups) > 0 && ups[0].req != nil {
+		for _, sp := range ups[0].req.Apps {
+			if sp.Hooks != nil {
+				for _, h := range sp.Hooks.BeforeSwitch {
+					if h.Once {
+						firstHasBefore = true
+						break
+					}
+				}
+			}
+		}
+	}
+	for i := 1; i < len(plans); i++ {
+		logged := map[string]bool{}
+		logSkip := func(app, phase string) {
+			k := app + ":" + phase
+			if logged[k] {
+				return
+			}
+			logged[k] = true
+			e.Rep.Info("%s：%s 的 %s 钩子设了 once: true，已在首台 %s 执行，跳过", plans[i].t.Name, app, phase, firstName)
+		}
+		for _, it := range plans[i].items {
+			if it == nil || it.spec.Hooks == nil {
+				continue
+			}
+			h, sb, sa := stripOnceHooks(it.spec.Hooks)
+			it.spec.Hooks = h
+			if sb > 0 {
+				logSkip(it.spec.Name, "beforeSwitch")
+			}
+			if sa > 0 {
+				logSkip(it.spec.Name, "afterSwitch")
+			}
+		}
+		if i < len(ups) && ups[i].req != nil {
+			for k := range ups[i].req.Apps {
+				sp := &ups[i].req.Apps[k]
+				if sp.Hooks == nil {
+					continue
+				}
+				h, sb, sa := stripOnceHooks(sp.Hooks)
+				sp.Hooks = h
+				if sb > 0 {
+					logSkip(sp.Name, "beforeSwitch")
+				}
+				if sa > 0 {
+					logSkip(sp.Name, "afterSwitch")
+				}
+			}
+		}
+	}
+	return firstHasBefore
+}
+
+func stripOnceHooks(in *proto.Hooks) (*proto.Hooks, int, int) {
+	if in == nil {
+		return nil, 0, 0
+	}
+	filter := func(hs []proto.Hook) ([]proto.Hook, int) {
+		var out []proto.Hook
+		removed := 0
+		for _, h := range hs {
+			if h.Once {
+				removed++
+				continue
+			}
+			out = append(out, h)
+		}
+		return out, removed
+	}
+	bs, sb := filter(in.BeforeSwitch)
+	as, sa := filter(in.AfterSwitch)
+	if sb == 0 && sa == 0 {
+		return in, 0, 0
+	}
+	cp := *in
+	cp.BeforeSwitch = bs
+	cp.AfterSwitch = as
+	return &cp, sb, sa
+}
+
+// expandDrainCmd 展开 rollout.drain 命令中的 ${target.name}、${target.host}、${project} 以及配置变量 / ${env:...}。
+func expandDrainCmd(f *config.File, tmpl string, t *config.Target) (string, error) {
+	project := ""
+	var layers []map[string]string
+	if f != nil {
+		project = f.Project
+		layers = f.VarLayers(t.Vars)
+	} else if t != nil && len(t.Vars) > 0 {
+		layers = []map[string]string{t.Vars}
+	}
+	sc := &config.Scope{
+		Builtins: map[string]string{
+			"target.name": t.Name,
+			"target.host": t.Host,
+			"target":      t.Name,
+			"host":        t.Host,
+			"project":     project,
+			"root":        t.Root,
+		},
+		Layers: layers,
+	}
+	return sc.Expand(tmpl)
+}
+
+func (e *Engine) switchTargetWithDrain(p *targetPlan, u uploaded, id string, git DeployGit, tmp string, o DeployOptions, drain *config.RolloutDrain) (*DeployReport, error) {
+	if drain == nil {
+		return switchOne(e, p, u, id, git, tmp, o)
+	}
+	afterCmd := ""
+	if strings.TrimSpace(drain.After) != "" {
+		var err error
+		if afterCmd, err = expandDrainCmd(e.File, drain.After, p.t); err != nil {
+			return nil, fmt.Errorf("rollout.drain.after：%w", err)
+		}
+	}
+	drained := false
+	if strings.TrimSpace(drain.Before) != "" {
+		beforeCmd, err := expandDrainCmd(e.File, drain.Before, p.t)
+		if err != nil {
+			return nil, fmt.Errorf("rollout.drain.before：%w", err)
+		}
+		e.Rep.Info("摘除 %s 流量：%s", p.t.Name, beforeCmd)
+		if err := drainExec(e, drain.Host, p, beforeCmd, drain.TimeoutOr()); err != nil {
+			return nil, fmt.Errorf("摘流失败（未切换）：%w", err)
+		}
+		drained = true
+		if w := drain.WaitOr(); w > 0 {
+			e.Rep.Info("等待 %s 连接排空（%s）…", p.t.Name, humanDuration(w))
+			if err := drainWait(e, w); err != nil {
+				if afterCmd != "" {
+					e.Rep.Warn("排空等待被取消，尝试恢复 %s 流量：%s", p.t.Name, afterCmd)
+					if aerr := drainExec(e, drain.Host, p, afterCmd, drain.TimeoutOr()); aerr != nil {
+						e.Rep.Warn("恢复 %s 流量失败（请手动检查负载均衡）：%v", p.t.Name, aerr)
+					}
+				}
+				return nil, err
+			}
+		}
+	}
+
+	rep, err := switchOne(e, p, u, id, git, tmp, o)
+	if afterCmd == "" {
+		return rep, err
+	}
+	if err == nil {
+		e.Rep.Info("恢复 %s 流量：%s", p.t.Name, afterCmd)
+		if aerr := drainExec(e, drain.Host, p, afterCmd, drain.TimeoutOr()); aerr != nil {
+			return rep, fmt.Errorf("恢复流量失败：%w", aerr)
+		}
+		return rep, nil
+	}
+	// 切换失败：如果节点保持在旧版本或已成功回滚旧版本（非 ROLLBACK_FAILED 且未开启 --no-rollback），尝试恢复流量；
+	// 否则不盲目把流量放回受损节点，给出明确人工指引。
+	broken := o.NoRollback
+	if rep != nil {
+		for _, a := range rep.Apps {
+			if a.Result == "ROLLBACK_FAILED" {
+				broken = true
+				break
+			}
+		}
+	}
+	if broken {
+		if drained {
+			e.Rep.Warn("%s 切换失败且未恢复到健康版本，保持摘流状态（修复后请手动执行：%s）", p.t.Name, afterCmd)
+		}
+		return rep, err
+	}
+	if drained {
+		e.Rep.Info("%s 切换失败但已保持/回滚旧版本，尝试恢复流量：%s", p.t.Name, afterCmd)
+		if aerr := drainExec(e, drain.Host, p, afterCmd, drain.TimeoutOr()); aerr != nil {
+			e.Rep.Warn("恢复 %s 流量失败（请手动检查负载均衡）：%v", p.t.Name, aerr)
+		}
+	}
+	return rep, err
+}
+
+func (e *Engine) execDrainCmd(drainHost string, p *targetPlan, cmd string, timeout time.Duration) error {
+	if timeout <= 0 {
+		timeout = time.Minute
+	}
+	ctx, cancel := context.WithTimeout(e.ctx(), timeout)
+	defer cancel()
+
+	var s *session
+	var closeAfter bool
+	if drainHost == "" || drainHost == p.t.Name {
+		s = p.s
+	} else {
+		if e.File == nil {
+			return fmt.Errorf("未配置 rollout.drain.host 目标 %q", drainHost)
+		}
+		ht, err := e.File.Target(drainHost)
+		if err != nil {
+			return fmt.Errorf("rollout.drain.host：%w", err)
+		}
+		s, err = e.connectSSH(ht)
+		if err != nil {
+			return fmt.Errorf("连接摘流主机 %s 失败：%w", drainHost, err)
+		}
+		closeAfter = true
+	}
+	if closeAfter {
+		defer s.close()
+	}
+	if s == nil || s.conn == nil || s.c == nil {
+		return errors.New("没有可用的 SSH 连接")
+	}
+	var outLines []string
+	onLine := func(l string) {
+		if len(outLines) < 20 {
+			outLines = append(outLines, l)
+		}
+		e.Rep.Info("  %s", l)
+	}
+	var (
+		res remote.RunResult
+		err error
+	)
+	if s.sudo != "" && s.allowsSudo() {
+		res, err = s.runPriv(ctx, "sh -c "+shQuote(cmd), nil, onLine)
+	} else {
+		res, err = s.c.RunContext(ctx, cmd, nil, onLine)
+	}
+	if err != nil {
+		if ctx.Err() == context.DeadlineExceeded {
+			return fmt.Errorf("命令超时（%s）", humanDuration(timeout))
+		}
+		return err
+	}
+	if res.Code != 0 {
+		msg := strings.TrimSpace(res.Stderr)
+		if msg == "" && len(outLines) > 0 {
+			msg = strings.Join(outLines, "\n")
+		}
+		if msg != "" {
+			return fmt.Errorf("退出码 %d：%s", res.Code, msg)
+		}
+		return fmt.Errorf("退出码 %d", res.Code)
+	}
+	return nil
+}
+
+func (e *Engine) waitDrain(d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	select {
+	case <-time.After(d):
+		return nil
+	case <-e.ctx().Done():
+		return ErrCanceled
+	}
 }
 
 // observeTick 观察期间多久查一次。
@@ -423,8 +714,8 @@ func (e *Engine) unhealthy(p *targetPlan) string {
 				sp = &specs[k]
 			}
 		}
-		if sp == nil || sp.Job != nil || sp.Unit == "" {
-			continue // 定时任务、没有服务的静态站点：没有一直在运行的东西可看
+		if sp == nil || sp.Job != nil || (sp.Unit == "" && sp.NginxInstance == "") {
+			continue // 定时任务、仅放文件的静态站点：没有一直在运行的东西可看
 		}
 		if a.Active != "active" {
 			return fmt.Sprintf("%s 没在运行（%s）", a.Name, orDefault(a.Active, "未知"))
@@ -438,7 +729,7 @@ func (e *Engine) unhealthy(p *targetPlan) string {
 
 // revertSwitched 有一台失败（或先发的之后不继续）：把这次已经切换上线的应用回滚到部署前的版本，让各台保持同一个版本。
 // 各台同时回滚；回滚不了的（第一次部署、回滚失败）写清楚，要人工处理。
-func (e *Engine) revertSwitched(plans []*targetPlan, tried []int, reports []*DeployReport) {
+func (e *Engine) revertSwitched(plans []*targetPlan, tried []int, reports []*DeployReport, drain *config.RolloutDrain) {
 	var todo []int
 	for _, i := range tried {
 		if r := reports[i]; r != nil {
@@ -464,13 +755,49 @@ func (e *Engine) revertSwitched(plans []*targetPlan, tried []int, reports []*Dep
 			var err error
 			defer safe.Recover("回滚 "+plans[i].t.Name, &err)
 			rep := e.Rep
+			ec := e
 			if len(todo) > 1 {
-				ec := *e
-				ec.Rep = &targetReporter{Reporter: e.Rep, target: plans[i].t.Name, prog: &mergedProgress{rep: e.Rep, done: []int64{0}, total: []int64{0}}}
-				rep = ec.Rep
-				defer plans[i].s.useEngine(&ec)()
+				cp := *e
+				cp.Rep = &targetReporter{Reporter: e.Rep, target: plans[i].t.Name, prog: &mergedProgress{rep: e.Rep, done: []int64{0}, total: []int64{0}}}
+				rep = cp.Rep
+				ec = &cp
+				defer plans[i].s.useEngine(&cp)()
 			}
-			bad := revertOne(e, plans[i], reports[i], rep)
+			drained := false
+			afterCmd := ""
+			if drain != nil {
+				if strings.TrimSpace(drain.After) != "" {
+					if ac, aerr := expandDrainCmd(e.File, drain.After, plans[i].t); aerr == nil {
+						afterCmd = ac
+					}
+				}
+				if strings.TrimSpace(drain.Before) != "" {
+					if beforeCmd, berr := expandDrainCmd(e.File, drain.Before, plans[i].t); berr != nil {
+						rep.Warn("回滚前展开摘流命令失败（继续回滚）：%v", berr)
+					} else {
+						rep.Info("回滚前摘除 %s 流量：%s", plans[i].t.Name, beforeCmd)
+						if derr := drainExec(ec, drain.Host, plans[i], beforeCmd, drain.TimeoutOr()); derr != nil {
+							rep.Warn("回滚前摘除 %s 流量失败（继续回滚）：%v", plans[i].t.Name, derr)
+						} else {
+							drained = true
+							if w := drain.WaitOr(); w > 0 {
+								_ = drainWait(ec, w)
+							}
+						}
+					}
+				}
+			}
+			bad := revertOne(ec, plans[i], reports[i], rep)
+			if drained && afterCmd != "" {
+				if len(bad) == 0 {
+					rep.Info("回滚完成，恢复 %s 流量：%s", plans[i].t.Name, afterCmd)
+					if aerr := drainExec(ec, drain.Host, plans[i], afterCmd, drain.TimeoutOr()); aerr != nil {
+						rep.Warn("回滚后恢复 %s 流量失败（请手动检查负载均衡）：%v", plans[i].t.Name, aerr)
+					}
+				} else {
+					rep.Warn("%s 部分应用未成功回滚，保持摘流状态（人工修复后请执行：%s）", plans[i].t.Name, afterCmd)
+				}
+			}
 			if reports[i] != nil && reports[i].Reverted {
 				e.emitTargetState(plans[i].t.Name, "reverted", "已回滚到部署前版本")
 			}
@@ -526,9 +853,11 @@ func (s *session) useEngine(ec *Engine) func() {
 	return func() { s.e = old }
 }
 
-// 测试时换成假的：切换一台、看一台的状态、回滚一台。
+// 测试时换成假的：切换一台、看一台的状态、回滚一台、摘流命令与排空等待。
 var (
 	switchOne = (*Engine).switchTarget
 	healthOf  = (*Engine).unhealthy
 	revertOne = (*Engine).revertTarget
+	drainExec = (*Engine).execDrainCmd
+	drainWait = (*Engine).waitDrain
 )

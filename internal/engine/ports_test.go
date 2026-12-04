@@ -106,3 +106,10 @@ func TestRemoteKeyEncrypted(t *testing.T) {
 		t.Fatal("加密私钥应识别为需要密码")
 	}
 }
+
+func TestPortSetWithOptionsRejectsUnknownAction(t *testing.T) {
+	e := &Engine{File: &config.File{Targets: map[string]*config.Target{"t": {Name: "t", Host: "127.0.0.1"}}}}
+	if _, err := e.PortSetWithOptions("t", PortSetOptions{Port: 80, Action: "invalid"}); err == nil {
+		t.Fatal("未知 action 应报错")
+	}
+}

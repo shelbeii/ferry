@@ -219,7 +219,7 @@ func newServer(o Options) (*server, *mcp.Server) {
 			"「昨天谁改了 nginx 配置」「谁删了这个文件」这类问题用它。终端只记开关不记敲的命令，文件不记内容，数据库不记查询结果。",
 		Annotations: readOnly},
 		logged(s, "audit_log", func(ctx context.Context, in auditIn) (any, error) {
-			return s.withEngine(ctx, in.Project, in.Target, func(e *engine.Engine, t string) (any, error) {
+			return s.withEngineAny(ctx, in.Project, in.Target, func(e *engine.Engine, t string) (any, error) {
 				return e.AuditLog(t, in.query())
 			})
 		}))
@@ -230,7 +230,7 @@ func newServer(o Options) (*server, *mcp.Server) {
 			"kept 是卸载时保留了数据的（能用 software_restore 恢复）；lastInstall 是最近一次安装的结果（连接断开没拿到结果时看它）。",
 		Annotations: readOnly},
 		logged(s, "server_software", func(ctx context.Context, in targetIn) (any, error) {
-			return s.withEngine(ctx, in.Project, in.Target, func(e *engine.Engine, t string) (any, error) {
+			return s.withEngineAny(ctx, in.Project, in.Target, func(e *engine.Engine, t string) (any, error) {
 				r, err := e.Software(t)
 				return r.HidePanelEntrances(), err
 			})
@@ -240,7 +240,7 @@ func newServer(o Options) (*server, *mcp.Server) {
 			"以及防火墙的种类、Ferry 能不能改它。外部连不上某个端口时先看这里。",
 		Annotations: readOnly},
 		logged(s, "server_ports", func(ctx context.Context, in targetIn) (any, error) {
-			return s.withEngine(ctx, in.Project, in.Target, func(e *engine.Engine, t string) (any, error) {
+			return s.withEngineAny(ctx, in.Project, in.Target, func(e *engine.Engine, t string) (any, error) {
 				return e.Ports(t)
 			})
 		}))
@@ -457,7 +457,7 @@ func describeWith(name, path string, withMachine bool) projectInfo {
 		p.Machine = f.MachineProblems()
 	}
 	if f.Kind == config.KindConnections {
-		p.Note = "Ferry「新建连接」保存的服务器（不是项目）：只能用 run_command、server_check、port_check、ssh_sessions（只读）"
+		p.Note = "Ferry「新建连接」保存的服务器（非项目）：支持服务器诊断、文件、端口、软件与日志查询（不支持项目级部署/应用工具）"
 	}
 	for _, n := range f.TargetNames() {
 		t := f.Targets[n]
@@ -615,7 +615,7 @@ func (s *server) engineFor(ctx context.Context, project, target string, conn boo
 		return nil, err
 	}
 	if f.Kind == config.KindConnections && !conn {
-		return nil, errors.New("「新建连接」保存的服务器不是项目，只能用 run_command、server_check、port_check、ssh_sessions（只读）")
+		return nil, errors.New("「新建连接」保存的服务器不是项目，不支持项目级应用部署/监控/备份工具（请使用服务器级工具：run_command、server_info、server_ports、server_software、software_logs、software_config_get、files_*、audit_log、ssh_sessions 等）")
 	}
 	names := f.TargetNames()
 	if target == "" {

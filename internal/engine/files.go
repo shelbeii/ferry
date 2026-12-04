@@ -13,6 +13,7 @@ import (
 
 	"github.com/captain/ferry/internal/ai"
 	"github.com/captain/ferry/internal/remote"
+	"github.com/captain/ferry/internal/safe"
 )
 
 // 服务器上的文件默认以登录用户的身份操作。新建文件夹及选择自动提权的保存可以使用目标配置的 sudo 重试。
@@ -116,7 +117,10 @@ func (s *session) openFileClient(asSudo, readOnly bool) (*remote.FileClient, fun
 		if err != nil {
 			return nil, nil, s.sudoError(err)
 		}
-		return remote.FilesOverPipe(s.e.ctx(), pipe)
+		if readOnly {
+			return remote.FilesOverPipe(s.e.ctx(), pipe)
+		}
+		return remote.FilesOverPipePooled(s.e.ctx(), pipe)
 	}
 	if readOnly {
 		files, closeFiles, err := openRaw()
@@ -133,27 +137,89 @@ func (s *session) openFileClient(asSudo, readOnly bool) (*remote.FileClient, fun
 	return base.WithCommands(s.runPriv), release, nil
 }
 
+// fileOpProbeAfter / fileOpProbeTimeout 文件浏览或预览在长时间无任何入站回包时触发底层探活的阈值与超时（测试可缩短）。
+var (
+	fileOpProbeAfter   = 5 * time.Second
+	fileOpProbeTimeout = 3 * time.Second
+)
+
 func (e *Engine) withClient(target string, fn func(f *remote.FileClient, s *session) error) error {
+	return e.withClientOpts(target, false, fn)
+}
+
+func (e *Engine) withReadClient(target string, fn func(f *remote.FileClient, s *session) error) error {
+	return e.withClientOpts(target, true, fn)
+}
+
+func (e *Engine) withClientOpts(target string, retryable bool, fn func(f *remote.FileClient, s *session) error) error {
 	t, err := e.File.Target(target)
 	if err != nil {
 		return err
 	}
-	s, err := e.connectSSH(t)
-	if err != nil {
-		return err
+	attempts := 1
+	if retryable {
+		attempts = 2
 	}
-	defer s.close()
-	f, releaseFiles, err := s.fileClient(e.FileSudo)
-	if err == nil {
-		var opErr error
-		defer func() { releaseFiles(opErr != nil && !isBenignFileErr(opErr)) }()
-		opErr = fn(f, s)
-		err = opErr
+	for attempt := range attempts {
+		s, err := e.connectSSH(t)
+		if err != nil {
+			return err
+		}
+		watchDone := make(chan struct{})
+		if fileOpProbeAfter > 0 && s.c != nil {
+			ctx := e.ctx()
+			safe.Go("文件会话探活", func() {
+				tk := time.NewTicker(fileOpProbeAfter)
+				defer tk.Stop()
+				for {
+					select {
+					case <-watchDone:
+						return
+					case <-ctx.Done():
+						return
+					case <-tk.C:
+						if !s.c.Alive() {
+							return
+						}
+						if s.c.OKWithin(fileOpProbeAfter) {
+							continue
+						}
+						perr := s.c.PingContext(ctx, fileOpProbeTimeout)
+						if perr != nil && !errors.Is(perr, remote.ErrSlow) && !errors.Is(perr, remote.ErrCanceled) {
+							return
+						}
+					}
+				}
+			})
+		}
+		f, releaseFiles, err := s.fileClient(e.FileSudo)
+		if err == nil {
+			opErr := fn(f, s)
+			releaseFiles(opErr != nil && (!isBenignFileErr(opErr) || !s.c.Alive()))
+			err = opErr
+		}
+		close(watchDone)
+		if err == nil {
+			s.close()
+			return nil
+		}
+		if errors.Is(err, remote.ErrCanceled) && e.ctx().Err() != nil && !s.c.OKWithin(reuseCheckAfter) {
+			s.broken.Store(true)
+		} else if !s.c.Alive() || remote.ConnLost(err) {
+			s.broken.Store(true)
+		}
+		if attempt == 0 && retryable && s.canAutoReconnect() && (!s.c.Alive() || remote.ConnLost(err)) {
+			label := s.label
+			s.c.Abort()
+			s.close()
+			e.Rep.Info("到 %s 的连接已断开，正在重新连接…", label)
+			continue
+		}
+		explained := s.explainFileError(err)
+		s.close()
+		return explained
 	}
-	if err != nil && !s.c.Alive() {
-		s.broken.Store(true)
-	}
-	return s.explainFileError(err)
+	return errors.New("连接已断开")
 }
 
 // isBenignFileErr 正常的业务/权限错误不代表底层提权 SFTP 管道损坏，可继续复用会话。
@@ -169,7 +235,8 @@ func isBenignFileErr(err error) bool {
 // ListDir 列出目录；空路径使用登录用户的主目录，文件路径打开所在目录并返回定位项。
 func (e *Engine) ListDir(target, dir string) (*DirListing, error) {
 	var out DirListing
-	err := e.withClient(target, func(c *remote.FileClient, s *session) error {
+	err := e.withReadClient(target, func(c *remote.FileClient, s *session) error {
+		out = DirListing{}
 		home, err := s.conn.cachedHome(s.fileIdentity, c.Home)
 		if err != nil {
 			return err
@@ -177,14 +244,15 @@ func (e *Engine) ListDir(target, dir string) (*DirListing, error) {
 		out.Home = home
 		out.Identity, out.CanSudo = s.fileIdentity, s.canSudoFiles()
 		out.Login, out.RunAs = s.t.User, s.t.RunAs
-		if dir == "" {
-			dir = home
+		targetDir := dir
+		if targetDir == "" {
+			targetDir = home
 		}
-		dir, out.Focus, err = c.FileLocation(dir)
+		targetDir, out.Focus, err = c.FileLocation(targetDir)
 		if err != nil {
 			return err
 		}
-		out.Path, out.Entries, err = c.ListDirContext(e.ctx(), dir)
+		out.Path, out.Entries, err = c.ListDirContext(e.ctx(), targetDir)
 		if err != nil {
 			return err
 		}
@@ -210,7 +278,7 @@ func (e *Engine) CheckAIReadPath(target, p string) error {
 		return errors.New(reason)
 	}
 	var resolved string
-	err := e.withClient(target, func(c *remote.FileClient, _ *session) error {
+	err := e.withReadClient(target, func(c *remote.FileClient, _ *session) error {
 		r, err := c.ResolveTarget(p)
 		if err != nil {
 			return err
@@ -234,7 +302,7 @@ func (e *Engine) CheckAIReadPath(target, p string) error {
 // PreviewFile 查看文本文件（带权限元数据探测，供桌面端判断是否可在线编辑），不在服务器上安装 agent。
 func (e *Engine) PreviewFile(target, p string) (*remote.FilePreview, error) {
 	var out *remote.FilePreview
-	err := e.withClient(target, func(c *remote.FileClient, _ *session) error {
+	err := e.withReadClient(target, func(c *remote.FileClient, _ *session) error {
 		var err error
 		out, err = c.PreviewEdit(e.ctx(), p)
 		return err
@@ -245,7 +313,7 @@ func (e *Engine) PreviewFile(target, p string) (*remote.FilePreview, error) {
 // PreviewFileTail 查看大文件末尾最多 1 MiB（未超过上限时与 PreviewFile 一致）。
 func (e *Engine) PreviewFileTail(target, p string) (*remote.FilePreview, error) {
 	var out *remote.FilePreview
-	err := e.withClient(target, func(c *remote.FileClient, _ *session) error {
+	err := e.withReadClient(target, func(c *remote.FileClient, _ *session) error {
 		var err error
 		out, err = c.PreviewEditTail(e.ctx(), p)
 		return err
@@ -256,7 +324,7 @@ func (e *Engine) PreviewFileTail(target, p string) (*remote.FilePreview, error) 
 // PreviewFileReadOnly 纯只读预览文本文件（跳过 /usr/bin/python3 元数据探测，降低 MCP/只读预览延迟）。
 func (e *Engine) PreviewFileReadOnly(target, p string) (*remote.FilePreview, error) {
 	var out *remote.FilePreview
-	err := e.withClient(target, func(c *remote.FileClient, _ *session) error {
+	err := e.withReadClient(target, func(c *remote.FileClient, _ *session) error {
 		var err error
 		out, err = c.PreviewFile(e.ctx(), p)
 		return err
@@ -267,7 +335,7 @@ func (e *Engine) PreviewFileReadOnly(target, p string) (*remote.FilePreview, err
 // PreviewFileReadOnlyTail 纯只读预览文本文件末尾最多 1 MiB。
 func (e *Engine) PreviewFileReadOnlyTail(target, p string) (*remote.FilePreview, error) {
 	var out *remote.FilePreview
-	err := e.withClient(target, func(c *remote.FileClient, _ *session) error {
+	err := e.withReadClient(target, func(c *remote.FileClient, _ *session) error {
 		var err error
 		out, err = c.PreviewFileTail(e.ctx(), p)
 		return err
@@ -278,7 +346,7 @@ func (e *Engine) PreviewFileReadOnlyTail(target, p string) (*remote.FilePreview,
 // FileSize 按需统计文件或目录大小；连接管理与文件浏览相同，不安装 agent。
 func (e *Engine) FileSize(target, p string) (*remote.FileSize, error) {
 	var out *remote.FileSize
-	err := e.withClient(target, func(c *remote.FileClient, _ *session) error {
+	err := e.withReadClient(target, func(c *remote.FileClient, _ *session) error {
 		var err error
 		out, err = c.FileSize(e.ctx(), p)
 		return err
@@ -403,53 +471,47 @@ func (e *Engine) FileAccess(target, p string) (FileAccess, error) {
 	if !path.IsAbs(p) || strings.ContainsRune(p, 0) {
 		return out, errors.New("检查权限需要服务器上的绝对路径")
 	}
-	t, err := e.File.Target(target)
-	if err != nil {
-		return out, err
-	}
-	s, err := e.connectSSH(t)
-	if err != nil {
-		return out, err
-	}
-	defer s.close()
-	out.Identity = t.User
-	run := s.c.RunContext
-	if e.FileSudo && t.User != "root" {
-		if !s.canSudoFiles() {
-			return out, errors.New("此目标未启用文件提权")
-		}
-		out.Identity = "sudo:root"
-		run = s.runPriv
-	}
-	var checks []string
 	script := "p=" + shQuote(p) + `; for flag in e r w x; do if test "-$flag" "$p"; then printf '%s\n' "$flag"; fi; done
 if test -f "$p" && resolved=$(readlink -f -- "$p"); then
   parent=${resolved%/*}
   if test -w "${parent:-/}" && test -x "${parent:-/}"; then echo parent-yes; else echo parent-no; fi
 fi`
-	res, err := run(e.ctx(), "sh -c "+shQuote(script), nil, func(line string) { checks = append(checks, line) })
-	if err != nil {
-		return out, err
-	}
-	if res.Code != 0 {
-		return out, fmt.Errorf("检查服务器文件权限失败：%s", strings.TrimSpace(res.Stderr))
-	}
-	for _, check := range checks {
-		switch check {
-		case "e":
-			out.Exists = true
-		case "r":
-			out.Read = true
-		case "w":
-			out.Write = true
-		case "x":
-			out.Execute = true
-		case "parent-yes", "parent-no":
-			writable := check == "parent-yes"
-			out.ParentWrite = &writable
+	err := e.withConn(target, func(s *session) error {
+		out = FileAccess{Identity: s.t.User}
+		run := s.c.RunContext
+		if e.FileSudo && s.t.User != "root" {
+			if !s.canSudoFiles() {
+				return errors.New("此目标未启用文件提权")
+			}
+			out.Identity = "sudo:root"
+			run = s.runPriv
 		}
-	}
-	return out, nil
+		var checks []string
+		res, err := run(e.ctx(), "sh -c "+shQuote(script), nil, func(line string) { checks = append(checks, line) })
+		if err != nil {
+			return err
+		}
+		if res.Code != 0 {
+			return fmt.Errorf("检查服务器文件权限失败：%s", strings.TrimSpace(res.Stderr))
+		}
+		for _, check := range checks {
+			switch check {
+			case "e":
+				out.Exists = true
+			case "r":
+				out.Read = true
+			case "w":
+				out.Write = true
+			case "x":
+				out.Execute = true
+			case "parent-yes", "parent-no":
+				writable := check == "parent-yes"
+				out.ParentWrite = &writable
+			}
+		}
+		return nil
+	})
+	return out, err
 }
 
 // RenameFile 改名或移动。
@@ -774,4 +836,178 @@ func uploadDetail(locals []string, overwrite bool) string {
 		d += "，覆盖同名的"
 	}
 	return d
+}
+
+// FileSearchMatch 远端目录搜索的一条结果（按文件名或内容 grep）。
+type FileSearchMatch struct {
+	Path    string `json:"path"`
+	Dir     bool   `json:"dir,omitempty"`
+	Line    int    `json:"line,omitempty"`
+	Preview string `json:"preview,omitempty"`
+}
+
+// FileSearchResult 远端文件搜索结果。
+type FileSearchResult struct {
+	Dir       string            `json:"dir"`
+	Mode      string            `json:"mode"` // name | content
+	Query     string            `json:"query"`
+	Matches   []FileSearchMatch `json:"matches"`
+	Truncated bool              `json:"truncated,omitempty"`
+	Identity  string            `json:"identity"`
+}
+
+// buildFileSearchScript 安全构造参数化 find / grep 搜索命令（拒绝注入与逃逸，跳过 .git/node_modules/.venv）。
+func buildFileSearchScript(dir, query, mode string, maxDepth, maxResults int) (string, error) {
+	if !path.IsAbs(dir) || strings.ContainsRune(dir, 0) {
+		return "", errors.New("搜索目录必须是服务器上的绝对路径")
+	}
+	query = strings.TrimSpace(query)
+	if query == "" || len(query) > 256 || strings.ContainsAny(query, "\x00\r\n") {
+		return "", errors.New("请输入有效的搜索关键词（不超过 256 字符且不含换行）")
+	}
+	if mode == "" {
+		mode = "name"
+	}
+	if mode != "name" && mode != "content" {
+		return "", fmt.Errorf("搜索模式只能是 name 或 content（当前 %q）", mode)
+	}
+	if maxDepth <= 0 {
+		maxDepth = 6
+	}
+	if maxDepth > 12 {
+		maxDepth = 12
+	}
+	if maxResults <= 0 {
+		maxResults = 100
+	}
+	if maxResults > 200 {
+		maxResults = 200
+	}
+	limit := maxResults + 1
+	if mode == "name" {
+		pattern := query
+		if !strings.ContainsAny(pattern, "*?") {
+			pattern = "*" + pattern + "*"
+		}
+		// GNU find 支持 -printf '%y\t%p\n' 区分目录与文件；BusyBox 等精简 find 自动回退 -print
+		script := fmt.Sprintf(
+			`d=%s; q=%s; if find /dev/null -maxdepth 0 -printf '' 2>/dev/null; then find "$d" -maxdepth %d \( -name .git -o -name node_modules -o -name .venv \) -prune -o -iname "$q" -printf '%%y\t%%p\n' 2>/dev/null; else find "$d" -maxdepth %d \( -name .git -o -name node_modules -o -name .venv \) -prune -o -iname "$q" -print 2>/dev/null; fi | head -n %d`,
+			shQuote(dir), shQuote(pattern), maxDepth, maxDepth, limit,
+		)
+		return script, nil
+	}
+	// 内容搜索：固定字符串 -F + -e <query> 彻底防止连字符参数注入与正则 ReDoS
+	script := fmt.Sprintf(
+		`grep -rnIF --max-count=5 --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=.venv -e %s -- %s 2>/dev/null | head -n %d`,
+		shQuote(query), shQuote(dir), limit,
+	)
+	return script, nil
+}
+
+func parseFileSearchOutput(dir, mode string, lines []string, maxResults int) ([]FileSearchMatch, bool) {
+	if maxResults <= 0 {
+		maxResults = 100
+	}
+	truncated := len(lines) > maxResults
+	if truncated {
+		lines = lines[:maxResults]
+	}
+	out := make([]FileSearchMatch, 0, len(lines))
+	cleanDir := path.Clean(dir)
+	for _, raw := range lines {
+		if raw == "" {
+			continue
+		}
+		if mode == "name" {
+			if len(raw) > 2 && raw[1] == '\t' {
+				kind := raw[0]
+				p := raw[2:]
+				if path.Clean(p) == cleanDir {
+					continue
+				}
+				out = append(out, FileSearchMatch{Path: p, Dir: kind == 'd'})
+				continue
+			}
+			if path.Clean(raw) == cleanDir {
+				continue
+			}
+			out = append(out, FileSearchMatch{Path: raw})
+			continue
+		}
+		// grep -rnIF 输出：/path/to/file:123:line text
+		idx1 := strings.IndexByte(raw, ':')
+		if idx1 <= 0 {
+			continue
+		}
+		rest := raw[idx1+1:]
+		idx2 := strings.IndexByte(rest, ':')
+		if idx2 <= 0 {
+			continue
+		}
+		ln, err := strconv.Atoi(rest[:idx2])
+		if err != nil || ln <= 0 {
+			continue
+		}
+		preview := strings.TrimSpace(rest[idx2+1:])
+		if len(preview) > 240 {
+			preview = preview[:240] + "…"
+		}
+		out = append(out, FileSearchMatch{Path: raw[:idx1], Line: ln, Preview: preview})
+	}
+	return out, truncated
+}
+
+// SearchFiles 在服务器指定目录下递归搜索文件名或文件内容，受限深、结果数上限和 15 秒超时保护。
+func (e *Engine) SearchFiles(target, dir, query, mode string, maxDepth, maxResults int) (*FileSearchResult, error) {
+	if mode == "" {
+		mode = "name"
+	}
+	if maxResults <= 0 {
+		maxResults = 100
+	}
+	if maxResults > 200 {
+		maxResults = 200
+	}
+	script, err := buildFileSearchScript(dir, query, mode, maxDepth, maxResults)
+	if err != nil {
+		return nil, err
+	}
+	var out *FileSearchResult
+	err = e.withConn(target, func(s *session) error {
+		identity := s.t.User
+		run := s.c.RunContext
+		if e.FileSudo && s.t.User != "root" {
+			if !s.canSudoFiles() {
+				return errors.New("此目标未启用文件提权")
+			}
+			identity = "sudo:root"
+			run = s.runPriv
+		}
+		ctx, cancel := context.WithTimeout(e.ctx(), 15*time.Second)
+		defer cancel()
+		var lines []string
+		_, err := run(ctx, "sh -c "+shQuote(script), nil, func(line string) {
+			lines = append(lines, line)
+		})
+		if err != nil && len(lines) == 0 {
+			if ctx.Err() == context.DeadlineExceeded && s.c.Alive() {
+				return errors.New("搜索超时（目录过大，请缩小搜索范围或关键词）")
+			}
+			return err
+		}
+		matches, truncated := parseFileSearchOutput(dir, mode, lines, maxResults)
+		if ctx.Err() == context.DeadlineExceeded {
+			truncated = true
+		}
+		out = &FileSearchResult{
+			Dir:       path.Clean(dir),
+			Mode:      mode,
+			Query:     strings.TrimSpace(query),
+			Matches:   matches,
+			Truncated: truncated,
+			Identity:  identity,
+		}
+		return nil
+	})
+	return out, err
 }

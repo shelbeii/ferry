@@ -12,13 +12,63 @@ import (
 	"github.com/captain/ferry/internal/proto"
 )
 
+func expandHTTPSDomains(sc *config.Scope, raw []string, dns string, custom bool) ([]string, error) {
+	out := make([]string, 0, len(raw))
+	seen := map[string]bool{}
+	for _, d := range raw {
+		ex, err := sc.Expand(d)
+		if err != nil {
+			return nil, err
+		}
+		norm, err := config.ValidateDomain(ex, dns, custom)
+		if err != nil {
+			return nil, err
+		}
+		if !seen[norm] {
+			seen[norm] = true
+			out = append(out, norm)
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("domains 不能为空")
+	}
+	return out, nil
+}
+
 func backendHTTPSSpec(f *config.File, t *config.Target, a *config.App, sc *config.Scope, s *proto.AppSpec) error {
 	h := a.HTTPS
 	meta := path.Join(t.Root, ".ferry", "apps", a.Name)
 	port, _ := strconv.Atoi(h.HTTPSPort())
+	custom := h.Cert != "" || h.Key != ""
+	domains, err := expandHTTPSDomains(sc, h.Domains, h.DNS, custom)
+	if err != nil {
+		return fmt.Errorf("%s https.domains：%w", a.Name, err)
+	}
+	inst, err := sc.Expand(h.NginxInstance)
+	if err != nil {
+		return fmt.Errorf("%s https.nginxInstance：%w", a.Name, err)
+	}
+	if err := config.ValidateNginxInstance(inst); err != nil {
+		return fmt.Errorf("%s https.%w", a.Name, err)
+	}
+	certPath, keyPath := h.Cert, h.Key
+	if custom {
+		if certPath, err = sc.Expand(h.Cert); err != nil {
+			return fmt.Errorf("%s https.cert：%w", a.Name, err)
+		}
+		if keyPath, err = sc.Expand(h.Key); err != nil {
+			return fmt.Errorf("%s https.key：%w", a.Name, err)
+		}
+		if err := config.ValidateCertPath(certPath); err != nil {
+			return fmt.Errorf("%s %w", a.Name, err)
+		}
+		if err := config.ValidateCertPath(keyPath); err != nil {
+			return fmt.Errorf("%s %w", a.Name, err)
+		}
+	}
 	p := &proto.BackendHTTPS{
-		Port: port, HTTP: h.HasHTTP(), Instance: h.NginxInstance, Cert: h.Cert, Key: h.Key,
-		TLS: proto.TLSSpec{Domains: h.Domains, Email: h.Email, DNS: h.DNS, CA: h.CAURL(), Webroot: path.Join(meta, "acme-web")},
+		Port: port, HTTP: h.HasHTTP(), Instance: inst, Cert: certPath, Key: keyPath,
+		TLS: proto.TLSSpec{Domains: domains, Email: h.Email, DNS: h.DNS, CA: h.CAURL(), Webroot: path.Join(meta, "acme-web")},
 	}
 	if s.ZD == nil {
 		address, err := sc.Expand(h.Upstream)
@@ -115,7 +165,7 @@ func backendHTTPSConfig(f *config.File, t *config.Target, a *config.App, p *prot
 	if p.HTTP {
 		w(1, "server {")
 		w(2, "listen 80;")
-		w(2, "server_name %s;", strings.Join(h.Domains, " "))
+		w(2, "server_name %s;", strings.Join(p.TLS.Domains, " "))
 		if h.Cert == "" && h.DNS == "" {
 			w(2, "location ^~ /.well-known/acme-challenge/ { root %s; default_type text/plain; }", nginxString(p.TLS.Webroot))
 		}
@@ -143,7 +193,7 @@ func backendHTTPSConfig(f *config.File, t *config.Target, a *config.App, p *prot
 	cert, key := path.Join(meta, certDir, "fullchain.pem"), path.Join(meta, certDir, "privkey.pem")
 	w(1, "server {")
 	w(2, "listen %d ssl;", p.Port)
-	w(2, "server_name %s;", strings.Join(h.Domains, " "))
+	w(2, "server_name %s;", strings.Join(p.TLS.Domains, " "))
 	w(2, "ssl_certificate %s;", nginxString(cert))
 	w(2, "ssl_certificate_key %s;", nginxString(key))
 	w(2, "ssl_protocols TLSv1.2 TLSv1.3;")

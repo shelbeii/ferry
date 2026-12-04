@@ -123,6 +123,7 @@ type fakeFleet struct {
 	mu                  sync.Mutex
 	switched, reverted  []string
 	running, maxRunning int
+	delay               time.Duration
 	fail, unhealthy     map[string]bool
 	revertFail          map[string]bool
 }
@@ -134,8 +135,12 @@ func (f *fakeFleet) install(t *testing.T) {
 		f.mu.Lock()
 		f.running++
 		f.maxRunning = max(f.maxRunning, f.running)
+		d := f.delay
+		if d <= 0 {
+			d = 20 * time.Millisecond
+		}
 		f.mu.Unlock()
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(d)
 		f.mu.Lock()
 		f.running--
 		f.switched = append(f.switched, p.t.Name)
@@ -207,11 +212,11 @@ func TestSwitchAll(t *testing.T) {
 		t.Fatalf("回滚：%v %s %v", err, results(rs), f.reverted)
 	}
 
-	// 分批：每次 2 台同时切换，耗时约等于两批
-	f = &fakeFleet{}
+	// 分批：每次 2 台同时切换，耗时约等于两批（串行需 4 批 = 240ms，并发 2 批约 120ms，留足 Windows 定时器抖动余量）
+	f = &fakeFleet{delay: 60 * time.Millisecond}
 	start := time.Now()
 	rs, err = run(f, &config.Rollout{Batch: 2}, &logRep{}, true, "a", "b", "c", "d")
-	if err != nil || len(rs) != 4 || f.maxRunning != 2 || time.Since(start) > 70*time.Millisecond {
+	if err != nil || len(rs) != 4 || f.maxRunning != 2 || time.Since(start) > 220*time.Millisecond {
 		t.Fatalf("分批：%v %d 台，最多同时 %d，用了 %s", err, len(rs), f.maxRunning, time.Since(start))
 	}
 

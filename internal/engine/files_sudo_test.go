@@ -3,12 +3,14 @@ package engine
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/captain/ferry/internal/remote"
+	"github.com/pkg/sftp"
 )
 
 // 提权 SFTP 会话在当前连接内复用，空闲超时或遇到非业务故障/连接关闭时自动清理释放。
@@ -196,5 +198,64 @@ func TestMoveFilesValidation(t *testing.T) {
 	}
 	if err := e.MoveFiles("t", []string{"/opt/app/a.log"}, "/opt/app"); err == nil {
 		t.Fatal("不能移动到原所在目录")
+	}
+}
+
+// 缓存的提权 SFTP 管道若在空闲期间被远端关闭，下次获取前应自动驱逐并重建，不再把死管道交给调用方。
+func TestConnSudoSftpEvictsDeadPipeBeforeReuse(t *testing.T) {
+	dir := t.TempDir()
+	var opens, closes atomic.Int32
+	var serverConns []net.Conn
+	openFn := func() (*remote.FileClient, func(), error) {
+		opens.Add(1)
+		clientConn, serverConn := net.Pipe()
+		srv, err := sftp.NewServer(serverConn, sftp.WithServerWorkingDirectory(dir))
+		if err != nil {
+			return nil, nil, err
+		}
+		serverConns = append(serverConns, serverConn)
+		go srv.Serve()
+		fc, closeFn, err := remote.FilesOverPipePooled(context.Background(), &remote.Pipe{In: clientConn, Out: clientConn})
+		if err != nil {
+			return nil, nil, err
+		}
+		return fc, func() {
+			closes.Add(1)
+			closeFn()
+			_ = serverConn.Close()
+			_ = srv.Close()
+		}, nil
+	}
+
+	cn := &conn{sudoSftpIdle: time.Minute}
+	defer cn.close()
+
+	f1, rel1, err := cn.acquireSudoFiles(openFn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel1(false)
+
+	// 模拟远端 sftp-server 进程退出
+	_ = serverConns[0].Close()
+	deadline := time.Now().Add(time.Second)
+	for f1.Alive() && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if f1.Alive() {
+		t.Fatal("远端断开后 f1.Alive() 应变为 false")
+	}
+
+	// 再次获取时必须自动驱逐 f1 并新建 f2
+	f2, rel2, err := cn.acquireSudoFiles(openFn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rel2(false)
+	if f2 == f1 || opens.Load() != 2 || closes.Load() != 1 {
+		t.Fatalf("应驱逐失效会话并重建：same=%v opens=%d closes=%d", f2 == f1, opens.Load(), closes.Load())
+	}
+	if _, _, err := f2.ListDir("."); err != nil {
+		t.Fatalf("重建后的提权 SFTP 应可正常列目录：%v", err)
 	}
 }

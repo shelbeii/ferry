@@ -124,9 +124,16 @@ type cancelTaskIn struct {
 var actionNames = map[string]string{"deploy": "部署", "start": "启动", "stop": "停止", "restart": "重启", "rollback": "回滚",
 	"sw-start": "启动软件", "sw-stop": "停止软件", "sw-restart": "重启软件", "port-open": "放行端口", "port-close": "关闭端口",
 	"fw-enable": "打开防火墙", "ssh-kick": "断开 SSH 连接", "backup-run": "现在备份", "create": "新建项目",
-	"exec": "执行命令", "write-file": "写文件", "install": "安装软件", "tpl-save": "保存软件模板", "secret": "填写密码",
-	"sw-upgrade": "升级软件", "sw-restore": "恢复软件", "sw-backup": "设置数据备份", "db-exec": "改数据库", "config-edit": "改项目配置",
+	"exec": "执行命令", "write-file": "写文件", "patch-file": "局部修改文件", "install": "安装软件", "tpl-save": "保存软件模板", "secret": "填写密码",
+	"sw-upgrade": "升级软件", "sw-restore": "恢复软件", "sw-backup": "设置数据备份", "sw-config-edit": "修改软件配置", "db-exec": "改数据库", "config-edit": "改项目配置",
 	"run-job": "现在运行定时任务", "backup-fetch": "取回异地的备份", "upload-file": "上传文件"}
+
+// serverLevelActions 不依赖项目 ferry.yaml，可在「新建连接」服务器上使用的改动操作。
+var serverLevelActions = map[string]bool{
+	"exec": true, "write-file": true, "patch-file": true, "install": true, "tpl-save": true, "secret": true,
+	"sw-start": true, "sw-stop": true, "sw-restart": true, "sw-upgrade": true, "sw-restore": true, "sw-config-edit": true,
+	"port-open": true, "port-close": true, "fw-enable": true, "ssh-kick": true, "upload-file": true,
+}
 
 // reSoftware Ferry 装的软件的名称（安装时的 --name）。
 var reSoftware = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
@@ -459,7 +466,7 @@ func (s *server) change(ctx context.Context, req *mcp.CallToolRequest, in target
 	if req != nil && req.Params != nil && req.Params.RequestState != "" {
 		return s.resumeMRTR(ctx, req)
 	}
-	_, err := s.withEngine(ctx, in.Project, in.Target, func(e *engine.Engine, target string) (any, error) {
+	_, err := s.engineFor(ctx, in.Project, in.Target, serverLevelActions[r.Action], func(e *engine.Engine, target string) (any, error) {
 		t, _ := e.File.Target(target)
 		if err := ChangeAllowed(e.Settings, e.File, t); err != nil {
 			return nil, err

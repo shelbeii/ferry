@@ -284,32 +284,48 @@ func LocalAuditLog(q proto.AuditQuery, project, target string) ([]proto.AuditEnt
 	offset := max(q.Offset, 0)
 	localAuditMu.Lock()
 	defer localAuditMu.Unlock()
-	f, err := os.Open(localAuditPath())
-	if err != nil {
-		if os.IsNotExist(err) {
-			return []proto.AuditEntry{}, nil
-		}
-		return nil, err
-	}
-	defer f.Close()
+	p := localAuditPath()
+	// 按时间从旧到新合并读取已轮转的 audit-*.jsonl 与当前 audit.jsonl
+	files, _ := filepath.Glob(filepath.Join(filepath.Dir(p), "audit-*.jsonl"))
+	sort.Strings(files)
+	files = append(files, p)
 	var all []proto.AuditEntry
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 64<<10), 1<<20)
-	for sc.Scan() {
-		var e proto.AuditEntry
-		if json.Unmarshal(sc.Bytes(), &e) != nil {
-			continue
+	foundAny := false
+	for _, fp := range files {
+		f, err := os.Open(fp)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return nil, err
 		}
-		if !q.Since.IsZero() && e.Time.Before(q.Since) {
-			continue
+		foundAny = true
+		sc := bufio.NewScanner(f)
+		sc.Buffer(make([]byte, 64<<10), 1<<20)
+		for sc.Scan() {
+			var e proto.AuditEntry
+			if json.Unmarshal(sc.Bytes(), &e) != nil {
+				continue
+			}
+			if !q.Since.IsZero() && e.Time.Before(q.Since) {
+				continue
+			}
+			if !q.Until.IsZero() && e.Time.After(q.Until) {
+				continue
+			}
+			if !AuditMatch(e, q) || (project != "" && e.Project != project) || (target != "" && e.Target != target) {
+				continue
+			}
+			all = append(all, e)
 		}
-		if !q.Until.IsZero() && e.Time.After(q.Until) {
-			continue
+		serr := sc.Err()
+		f.Close()
+		if serr != nil {
+			return nil, serr
 		}
-		if !AuditMatch(e, q) || (project != "" && e.Project != project) || (target != "" && e.Target != target) {
-			continue
-		}
-		all = append(all, e)
+	}
+	if !foundAny {
+		return []proto.AuditEntry{}, nil
 	}
 	out := []proto.AuditEntry{}
 	skipped := 0
@@ -320,7 +336,7 @@ func LocalAuditLog(q proto.AuditQuery, project, target string) ([]proto.AuditEnt
 		}
 		out = append(out, all[i])
 	}
-	return out, sc.Err()
+	return out, nil
 }
 
 // AuditMatch 类型（以 - 结尾按前缀）、操作人（含这几个字）、关键词对得上。

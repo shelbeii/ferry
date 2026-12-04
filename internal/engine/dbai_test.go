@@ -302,3 +302,87 @@ func TestEstimateTargetsParallelConcurrencyAndBudget(t *testing.T) {
 		}
 	}
 }
+
+func TestAIDBSchemaTriggers(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("FERRY_HOME", home)
+	appdir.Reset()
+	t.Cleanup(appdir.Reset)
+
+	f := filepath.Join(home, "trg.sqlite")
+	db, err := sqlite.Open(filepath.ToSlash(f))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`
+		CREATE TABLE orders (id INTEGER PRIMARY KEY, amount INT);
+		CREATE TABLE audit_log (msg TEXT);
+		CREATE TRIGGER trg_orders_audit AFTER INSERT ON orders BEGIN
+			INSERT INTO audit_log(msg) VALUES ('order:' || NEW.id);
+		END;
+	`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	cn, err := dbx.Save(dbx.Conn{Kind: dbx.SQLite, Name: "订单库", File: f, AI: true}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { dbx.Default.Close(cn.ID) })
+	e := &Engine{
+		File: &config.File{Path: filepath.Join(home, "ferry.yaml"), Project: "shop"},
+		Ctx:  t.Context(),
+	}
+
+	// 1. 库级 AIDBSchema：返回 triggers 摘要，不含完整 Def
+	dbRes, err := e.AIDBSchema(t.Context(), cn, AIDBSchemaIn{Database: "main"})
+	if err != nil {
+		t.Fatalf("AIDBSchema(db): %v", err)
+	}
+	m, ok := dbRes.(map[string]any)
+	if !ok {
+		t.Fatalf("库级返回类型异常：%T", dbRes)
+	}
+	trgs, ok := m["triggers"].([]dbx.Trigger)
+	if !ok || len(trgs) != 1 {
+		t.Fatalf("库级应返回 1 个触发器摘要：%+v", m["triggers"])
+	}
+	if trgs[0].Name != "trg_orders_audit" || trgs[0].Table != "orders" || trgs[0].Def != "" || trgs[0].Statement != "" {
+		t.Fatalf("库级触发器摘要不符预期：%+v", trgs[0])
+	}
+
+	// 2. 表级 AIDBSchema：返回完整 TableInfo（包含触发器完整 Def）
+	tbRes, err := e.AIDBSchema(t.Context(), cn, AIDBSchemaIn{Database: "main", Table: "orders"})
+	if err != nil {
+		t.Fatalf("AIDBSchema(table): %v", err)
+	}
+	ti, ok := tbRes.(*dbx.TableInfo)
+	if !ok || len(ti.Triggers) != 1 {
+		t.Fatalf("表级返回应包含 1 个触发器：%+v", tbRes)
+	}
+	if ti.Triggers[0].Name != "trg_orders_audit" || !strings.Contains(ti.Triggers[0].Def, "audit_log") {
+		t.Fatalf("表级触发器完整定义不符预期：%+v", ti.Triggers[0])
+	}
+
+	// 3. 经 AI 工具 db_schema 调用：同时验证工具描述和 JSON 输出
+	tools := e.aiDBTools(&config.Target{Name: "prod", User: "root"}, false)
+	var schemaTool ai.Tool
+	for _, tl := range tools {
+		if tl.Name == "db_schema" {
+			schemaTool = tl
+			break
+		}
+	}
+	if schemaTool.Name == "" || !strings.Contains(schemaTool.Description, "触发器") {
+		t.Fatalf("db_schema 工具描述应包含触发器说明：%q", schemaTool.Description)
+	}
+	outDB, err := schemaTool.Run(t.Context(), []byte(`{"connection":"订单库","database":"main"}`))
+	if err != nil || !strings.Contains(outDB, "trg_orders_audit") {
+		t.Fatalf("db_schema(db) 输出应包含触发器摘要：err=%v out=%s", err, outDB)
+	}
+	outTable, err := schemaTool.Run(t.Context(), []byte(`{"connection":"订单库","database":"main","table":"orders"}`))
+	if err != nil || !strings.Contains(outTable, "trg_orders_audit") || !strings.Contains(outTable, "audit_log") {
+		t.Fatalf("db_schema(table) 输出应包含完整触发器定义：err=%v out=%s", err, outTable)
+	}
+}

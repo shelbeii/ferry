@@ -2,9 +2,14 @@ package engine
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
+	"os"
+	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -46,6 +51,18 @@ func (tn *Tunnel) Dial(ctx context.Context, addr string) (net.Conn, error) {
 	return c, nil
 }
 
+// ListenRemote 在服务器上监听 addr（反向端口转发 -R）。
+func (tn *Tunnel) ListenRemote(addr string) (net.Listener, error) {
+	ln, err := tn.s.c.ListenRemote(addr)
+	if err != nil {
+		if !tn.s.c.Alive() {
+			return nil, fmt.Errorf("到服务器 %s 的连接已断开：%w", tn.s.label, err)
+		}
+		return nil, fmt.Errorf("在服务器 %s 上监听 %s 失败（检查 sshd_config 的 AllowTcpForwarding / 端口是否被占用）：%w", tn.s.label, addr, err)
+	}
+	return ln, nil
+}
+
 // Alive 到服务器的连接还在。
 func (tn *Tunnel) Alive() bool { return tn.s.c.Alive() }
 
@@ -80,4 +97,82 @@ func (tn *Tunnel) ContainerAddr(ctx context.Context, container string, port int)
 		}
 	}
 	return "", fmt.Errorf("容器 %s 没有可以连的 IP（可能用的是 host 网络，请直接填 127.0.0.1）", container)
+}
+
+// FetchSQLiteSnapshot 经 SSH 在服务器上安全生成 SQLite 一致性只读快照并下载到本机 localDest（自动清理远端临时文件）。
+func (tn *Tunnel) FetchSQLiteSnapshot(ctx context.Context, remotePath, localDest string) error {
+	remotePath = path.Clean(strings.TrimSpace(remotePath))
+	if !path.IsAbs(remotePath) || strings.ContainsRune(remotePath, 0) {
+		return errors.New("服务器上的 SQLite 文件路径必须是绝对路径")
+	}
+	var rnd [8]byte
+	_, _ = rand.Read(rnd[:])
+	tag := hex.EncodeToString(rnd[:])
+	remoteDir := "/tmp/ferry-sqlite-" + tag
+	remoteSnap := remoteDir + "/snapshot.db"
+
+	useSudo := tn.s.allowsSudo() && tn.s.t.User != "root"
+	run := tn.s.c.RunContext
+	if useSudo {
+		run = tn.s.runPriv
+	}
+	defer func() {
+		_, _ = run(context.Background(), "rm -rf -- "+shQuote(remoteDir), nil, nil)
+	}()
+
+	// 优先用 sqlite3 .backup 生成 WAL 安全的一致性快照；未装 sqlite3 CLI 时回退只读拷贝
+	ownerFix := ""
+	if useSudo && tn.s.t.User != "" {
+		ownerFix = fmt.Sprintf("chown -R %s -- %s && chmod 700 %s && chmod 600 %s", shQuote(tn.s.t.User), shQuote(remoteDir), shQuote(remoteDir), shQuote(remoteSnap))
+	} else {
+		ownerFix = fmt.Sprintf("chmod 700 %s && chmod 600 %s", shQuote(remoteDir), shQuote(remoteSnap))
+	}
+	script := fmt.Sprintf(
+		`set -e
+src=%s
+dir=%s
+dst=%s
+[ -f "$src" ] || { echo "文件不存在：$src" >&2; exit 1; }
+mkdir -p "$dir"
+if command -v sqlite3 >/dev/null 2>&1; then
+  sqlite3 -readonly "$src" ".timeout 5000" ".backup '$dst'" 2>/dev/null || sqlite3 "$src" ".timeout 5000" ".backup '$dst'"
+else
+  cp -f -- "$src" "$dst"
+fi
+%s`,
+		shQuote(remotePath), shQuote(remoteDir), shQuote(remoteSnap), ownerFix,
+	)
+	res, err := run(ctx, "sh -c "+shQuote(script), nil, nil)
+	if err != nil {
+		return fmt.Errorf("生成服务器 SQLite 快照失败：%w", err)
+	}
+	if res.Code != 0 {
+		msg := strings.TrimSpace(res.Stderr)
+		if msg == "" {
+			msg = "退出码 " + strconv.Itoa(res.Code)
+		}
+		return fmt.Errorf("读取服务器 SQLite 文件 %s 失败：%s", remotePath, msg)
+	}
+
+	dlDir, err := os.MkdirTemp("", "ferry-sqlite-dl-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dlDir)
+
+	if err := tn.s.c.Files().DownloadTree(ctx, []string{remoteSnap}, dlDir, nil); err != nil {
+		return fmt.Errorf("下载服务器 SQLite 快照失败：%w", err)
+	}
+	downloaded := filepath.Join(dlDir, "snapshot.db")
+	if err := os.Rename(downloaded, localDest); err != nil {
+		// 跨卷时回退拷贝
+		data, rerr := os.ReadFile(downloaded)
+		if rerr != nil {
+			return rerr
+		}
+		if werr := os.WriteFile(localDest, data, 0o600); werr != nil {
+			return werr
+		}
+	}
+	return nil
 }

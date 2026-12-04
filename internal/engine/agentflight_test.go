@@ -106,7 +106,8 @@ func TestAgentFlightStallWatchdogAndActivityReset(t *testing.T) {
 		testEnsureAgentHook = oldHook
 	})
 
-	// 1. 持续上报进度时，超过 stallTimeout 也不应被误杀。
+	// 1. 持续上报进度时，超过 stallTimeout 也不应被误杀（留足 Windows 调度抖动余量）。
+	agentFlightStallTimeout = 250 * time.Millisecond
 	testEnsureAgentHook = func(e *Engine, s *session) error {
 		for i := int64(1); i <= 4; i++ {
 			select {
@@ -131,6 +132,7 @@ func TestAgentFlightStallWatchdogAndActivityReset(t *testing.T) {
 	}
 
 	// 2. 长时间没有任何进度时，看门狗中止并返回可重试提示。
+	agentFlightStallTimeout = 80 * time.Millisecond
 	testEnsureAgentHook = func(e *Engine, _ *session) error {
 		<-e.ctx().Done()
 		return ErrCanceled

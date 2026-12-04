@@ -37,7 +37,14 @@ func needsLocalDocker(plans []*targetPlan) bool {
 
 func dockerTargetArch(a *config.App, serverArch string) string {
 	if a.Docker != nil && a.Docker.Platform != "" {
-		if _, rest, ok := strings.Cut(a.Docker.Platform, "/"); ok {
+		return dockerPlatformArch(a.Docker.Platform, serverArch)
+	}
+	return artifact.DockerArch(serverArch)
+}
+
+func dockerPlatformArch(platform, serverArch string) string {
+	if platform != "" {
+		if _, rest, ok := strings.Cut(platform, "/"); ok {
 			arch, _, _ := strings.Cut(rest, "/")
 			if arch != "" {
 				return artifact.DockerArch(arch)
@@ -48,13 +55,13 @@ func dockerTargetArch(a *config.App, serverArch string) string {
 }
 
 func (e *Engine) dockerBuildOmitEnv() ([]string, []string) {
-	omit := []string{ageIdentityEnv, "FERRY_SSH_KEY", "FERRY_SECRET_VALUE"}
+	omit := []string{ageIdentityEnv, "FERRY_SSH_KEY", "FERRY_SECRET_VALUE", "FERRY_NOTIFY", "FERRY_NOTIFY_SECRET"}
 	for _, app := range e.File.Apps {
 		for _, ref := range app.Service.Secrets {
 			omit = append(omit, secret.AppEnv(app.Name, ref.Name))
 		}
 	}
-	prefixes := []string{"FERRY_PASSWORD_", "FERRY_SSH_KEY_", "FERRY_PASSPHRASE_", "FERRY_SUDO_"}
+	prefixes := []string{"FERRY_PASSWORD_", "FERRY_SSH_KEY_", "FERRY_PASSPHRASE_", "FERRY_SUDO_", "FERRY_DNS_", "FERRY_SECRET_"}
 	return omit, prefixes
 }
 
@@ -63,13 +70,34 @@ func (e *Engine) prepareDockerItem(p *targetPlan, it *item, o DeployOptions, bui
 	a := it.app
 	d := a.Docker
 	transfer := d.TransferOr()
-	wantArch := dockerTargetArch(a, p.s.arch)
-	platform := "linux/" + wantArch
 	sc := localScope(e.File, p.t, a)
+	platformSpec := ""
+	if it.spec.Docker != nil {
+		platformSpec = strings.TrimSpace(it.spec.Docker.Platform)
+	}
+	if platformSpec == "" && strings.TrimSpace(d.Platform) != "" {
+		expanded, err := sc.Expand(d.Platform)
+		if err != nil {
+			return fmt.Errorf("%s docker.platform：%w", a.Name, err)
+		}
+		platformSpec = strings.TrimSpace(expanded)
+		if err := config.ValidateDockerPlatform(platformSpec); err != nil {
+			return fmt.Errorf("%s docker.platform：%w", a.Name, err)
+		}
+	}
+	wantArch := dockerPlatformArch(platformSpec, p.s.arch)
+	platform := platformSpec
+	if platform == "" {
+		platform = "linux/" + wantArch
+	}
 
 	// 情形 1：无本机构建 + transfer: registry → 目标服务器自行拉取
 	if strings.TrimSpace(d.Build) == "" && transfer == proto.DockerTransferRegistry {
-		e.Rep.Info("%-12s Docker 镜像 %s（服务器拉取：%s）", a.Name, it.spec.Docker.Image, it.spec.Docker.Pull)
+		if platformSpec != "" {
+			e.Rep.Info("%-12s Docker 镜像 %s（服务器拉取：%s，%s）", a.Name, it.spec.Docker.Image, it.spec.Docker.Pull, platformSpec)
+		} else {
+			e.Rep.Info("%-12s Docker 镜像 %s（服务器拉取：%s）", a.Name, it.spec.Docker.Image, it.spec.Docker.Pull)
+		}
 		return nil
 	}
 

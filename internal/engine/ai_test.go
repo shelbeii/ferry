@@ -65,8 +65,15 @@ func TestAIToolsByMode(t *testing.T) {
 	for _, tool := range e.aiTools(nil, &config.Target{Name: "p", Plain: true, User: "root"}, AIConfirm, "c") {
 		plain[tool.Name] = true
 	}
-	if plain["software_install"] || plain["app_control"] || !plain["write_file"] {
-		t.Errorf("连接（没有 agent）的工具：%v", plain)
+	for _, want := range []string{"write_file", "patch_file", "server_info", "server_ports", "server_software", "software_install", "software_config_get", "software_config_edit", "files_list"} {
+		if !plain[want] {
+			t.Errorf("独立连接应开放服务器级工具 %s：%v", want, plain)
+		}
+	}
+	for _, forbid := range []string{"app_control", "app_status", "app_logs", "deploy", "rollback", "config_get", "keep_scan"} {
+		if plain[forbid] {
+			t.Errorf("独立连接不应暴露项目级工具 %s：%v", forbid, plain)
+		}
 	}
 
 	for _, tool := range e.aiTools(nil, tg, AIConfirm, "c") {

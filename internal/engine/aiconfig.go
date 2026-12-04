@@ -215,7 +215,7 @@ func schemaView(n *config.SchemaNode, norm string) map[string]any {
 		put("needs", "同一个对象里写了 "+n.Needs+" 才有用")
 	}
 	if n.Unless != "" {
-		put("unless", "同一个对象里写了 "+n.Unless+" 时不用写")
+		put("unless", "同一个对象里写了 "+strings.ReplaceAll(n.Unless, ",", "、")+" 时不用写")
 	}
 	if len(n.OneOf) > 0 {
 		var g []string

@@ -104,8 +104,8 @@ func (s *server) addDBTools(m *mcp.Server) {
 		}))
 
 	addTool(s, m, &mcp.Tool{Name: "db_schema", Title: "数据库结构",
-		Description: "看数据库的结构：不给 database 时列出全部库（system 是系统库）；给了 database 时列出表和视图（行数估计、大小、注释）；" +
-			"给了 table 时按数据库类型返回表结构。MongoDB 列出集合和视图，table 是集合名，用来查看索引。" +
+		Description: "看数据库的结构：不给 database 时列出全部库（system 是系统库）；给了 database 时列出表、视图（行数估计、大小、注释）及触发器摘要；" +
+			"给了 table 时按数据库类型返回表结构（含列、索引、外键、DDL 与触发器定义）。MongoDB 列出集合和视图，table 是集合名，用来查看索引。" +
 			"Redis：不给 database 时列出有键的库；给了 database（编号）时列出键和类型（最多 200 个），table 当键的模式（如 user:*）。",
 		Annotations: readOnly},
 		logged(s, "db_schema", func(ctx context.Context, in dbSchemaIn) (any, error) {
