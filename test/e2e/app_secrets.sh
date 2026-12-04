@@ -81,7 +81,7 @@ t "轮换启动失败时恢复旧文件和服务" fail '已恢复旧密钥并重
 t "恢复后仍读取上一次成功轮换的值" ok '' -- sf_expect_value a 18401 TEST_TOKEN deferred_token
 t "回滚普通应用" ok '回滚完成' -- SF rollback e2e-a api -y
 t "回滚时旧版本值保持原样" ok '' -- sf_expect_value a 18401 TEST_TOKEN target_token
-t "部署的新版本启动失败时，任务省略可能含密钥值的进程日志" fail '部署诊断省略进程日志' -- sf_deploy_bad deploy e2e-a api --skip-build -v -y
+t "部署的新版本启动失败时，诊断日志对密钥值自动脱敏" fail 'refusing startup for simulated credential ******' -- sf_deploy_bad deploy e2e-a api --skip-build -v -y
 t "失败部署回滚后仍使用旧版密钥" ok '' -- sf_expect_value a 18401 TEST_TOKEN target_token
 
 cp "$OUT/demo-v1" "$OUT/secrets-api"

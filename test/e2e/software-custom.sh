@@ -6,7 +6,7 @@
 #      在线编辑服务设置 + 失败自动回滚、自定义软件无模板原地升级。
 set -uo pipefail
 cd "$(dirname "$0")"
-winpwd() { pwd -W 2>/dev/null || pwd; }
+source "./lib.sh"
 E2E=$(winpwd)
 ROOT=$(cd ../.. && winpwd)
 OUT=$E2E/out/software-custom
@@ -17,44 +17,12 @@ export FERRY_AGENT_DIR=$OUT/agents
 IMAGE=ferry-e2e:ol9
 CONTAINER=ferry-e2e-swcustom
 SSH_PORT=2291
-PASS=0
-FAILED=0
 
 rm -rf "$OUT"
 mkdir -p "$OUT/home" "$OUT/agents" "$OUT/pkgs"
 : > "$LOG"
-
-step() { printf '\n== %s\n' "$*"; }
-die() { echo "错误：$*" >&2; exit 2; }
-
-finish() {
-  if [[ ${KEEP:-} != 1 ]]; then
-    docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
-  fi
-  printf '\n通过 %d，失败 %d（详细日志：%s）\n' "$PASS" "$FAILED" "$LOG"
-  (( FAILED == 0 ))
-}
-trap finish EXIT
-
-t() {
-  local desc=$1 want=$2 needle=$3
-  shift 4
-  local out rc good=1
-  out=$("$@" 2>&1)
-  rc=$?
-  printf '\n### %s\n$ %s\n%s\n(rc=%d)\n' "$desc" "$*" "$out" "$rc" >> "$LOG"
-  [[ $want == ok && $rc -ne 0 ]] && good=0
-  [[ $want == fail && $rc -eq 0 ]] && good=0
-  [[ -n $needle && $out != *"$needle"* ]] && good=0
-  if (( good )); then
-    PASS=$((PASS + 1))
-    echo "  ✔ $desc"
-  else
-    FAILED=$((FAILED + 1))
-    echo "  ✗ $desc（rc=$rc，期望 $want${needle:+，包含「$needle」}）"
-    echo "$out" | tail -n 15 | sed 's/^/      /'
-  fi
-}
+e2e_register_container "$CONTAINER"
+e2e_enable_finish_trap
 
 F() { FERRY_HOME="$OUT/home" "$FERRY" -c "$OUT/ferry.yaml" "$@"; }
 Ftpl() { local tpl=$1; shift; FERRY_SOFTWARE_TEMPLATE="$tpl" FERRY_HOME="$OUT/home" "$FERRY" -c "$OUT/ferry.yaml" "$@"; }
@@ -319,7 +287,12 @@ variants:
       keepOnFail: true
       ready: {port: "${port}", timeout: 45}
 '
-t "修正配置后复用缓存重装成功" ok "已安装" -- Ftpl "$GOOD_FLAT_TPL" software install e2e-sw - --name flatdemo --package flat-demo-amd64.tar.gz
+reinstall_out=$(Ftpl "$GOOD_FLAT_TPL" software install e2e-sw - --name flatdemo --package flat-demo-amd64.tar.gz 2>&1)
+reinstall_rc=$?
+printf '\n### 修正配置后复用缓存重装\n%s\n(rc=%d)\n' "$reinstall_out" "$reinstall_rc" >> "$LOG"
+t "修正配置后重装返回成功" ok "" -- test "$reinstall_rc" -eq 0
+has "修正配置后重装完成" "已安装" "$reinstall_out"
+has "重装命中服务器端安装包缓存（无需重传）" "不用再上传" "$reinstall_out"
 t "验证重装成功后已自动清理 .failed/flatdemo" ok "cleaned" -- dx "test ! -e /usr/local/lib/ferry/software/.failed/flatdemo && echo cleaned"
 t "验证 flatdemo 健康接口返回 v1" ok "v1" -- dx "curl -sf http://127.0.0.1:19090/health"
 
@@ -340,13 +313,15 @@ variants:
         PORT: "19091"
       ready: {port: "${port}", timeout: 180}
 '
-t "快速检测出实际监听 19091 而非 19092 并提前失败" fail "19091" -- Ftpl "$MISMATCH_TPL" software install e2e-sw - --name mismatch --package flat-demo-amd64.tar.gz
+t_within 65 "快速检测出实际监听 19091 而非 19092 并提前失败" fail "19091" -- Ftpl "$MISMATCH_TPL" software install e2e-sw - --name mismatch --package flat-demo-amd64.tar.gz
 
 step "6. 装后在线编辑服务设置（software service get/save）与失败自动回滚"
 t "读取 flatdemo 当前服务设置" ok "19090" -- F software service get e2e-sw flatdemo --json
 EDIT_OK='{"exec":"/opt/ferry-software/flatdemo/app/demo","workdir":"/opt/ferry-software/flatdemo","serviceType":"simple","readyMode":"tcp","readyPort":19090,"env":{"PORT":"19090","E2E_EDITED":"yes"}}'
 t "更新服务设置添加环境变量并重启验证通过" ok "已更新" -- Fval "$EDIT_OK" software service save e2e-sw flatdemo
-t "验证服务环境变量已生效" ok "E2E_EDITED=yes" -- dx "cat /opt/ferry-software/flatdemo/ferry.env"
+t "验证服务环境文件已写入" ok "E2E_EDITED=yes" -- dx "cat /opt/ferry-software/flatdemo/ferry.env"
+edited_want=$(printf '%s' "yes" | sha256sum | cut -d' ' -f1)
+t "验证运行中进程实际读取到新环境变量" ok "$edited_want" -- dx "curl -fsS 'http://127.0.0.1:19090/env-digest?name=E2E_EDITED'"
 
 EDIT_BAD='{"exec":"/opt/ferry-software/flatdemo/app/demo","workdir":"/opt/ferry-software/flatdemo","serviceType":"simple","readyMode":"tcp","readyPort":19090,"env":{"PORT":"19090","E2E_START_CHECK":"1","TEST_TOKEN":"e2e-test-refuse-start"}}'
 t "修改为启动失败的配置后触发自动回滚" fail "回滚" -- Fval "$EDIT_BAD" software service save e2e-sw flatdemo

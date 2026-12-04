@@ -1,4 +1,4 @@
-name: Go 跨平台测试
+name: Go 与桌面端门禁测试
 
 on:
   push:
@@ -7,18 +7,18 @@ on:
       - '**/*.go'
       - go.mod
       - go.sum
-      - test/e2e/database-migration.sh
-      - test/e2e/database-native-migration.sh
-      - test/e2e/Dockerfile.db-native
+      - 'desktop/**'
+      - 'scripts/**'
+      - 'test/e2e/**'
       - .github/workflows/test.yml
   pull_request:
     paths:
       - '**/*.go'
       - go.mod
       - go.sum
-      - test/e2e/database-migration.sh
-      - test/e2e/database-native-migration.sh
-      - test/e2e/Dockerfile.db-native
+      - 'desktop/**'
+      - 'scripts/**'
+      - 'test/e2e/**'
       - .github/workflows/test.yml
   workflow_dispatch:
 
@@ -31,9 +31,9 @@ concurrency:
 
 jobs:
   test:
-    name: ${{ matrix.os }}
+    name: Go (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -43,8 +43,65 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - name: 测试（禁用测试结果缓存）
+      - name: 检查 Go 代码格式（gofmt）
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          bad=$(find internal cmd scripts test/e2e \( -path 'test/e2e/out' -o -path 'test/e2e/.cache' \) -prune -o -name '*.go' -print0 | xargs -0 gofmt -l)
+          if [ -n "$bad" ]; then
+            echo "以下 Go 文件未通过 gofmt 格式化："
+            echo "$bad"
+            exit 1
+          fi
+      - name: 预编译双架构内嵌 agent（避免跳过 agentbin 相关测试）
+        shell: bash
+        run: bash scripts/build.sh
+      - name: 静态检查（go vet）
+        run: go vet ./...
+      - name: 单元测试（禁用缓存）
         run: go test -count=1 ./...
+      - name: 发布脚本与安装包配置自检（Windows）
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-release.ps1
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-installer-windows.ps1 -CheckOnly
+
+  desktop:
+    name: 桌面端与发布说明检查 (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - name: 检查发布说明生成脚本
+        if: matrix.os == 'ubuntu-latest'
+        run: node --test scripts/release-notes.test.mjs
+      - name: 安装前端依赖并检查类型与单测
+        if: matrix.os == 'ubuntu-latest'
+        working-directory: desktop
+        run: |
+          npm ci
+          npx vue-tsc --noEmit
+          npx vitest run
+      - uses: dtolnay/rust-toolchain@stable
+        if: matrix.os == 'windows-latest'
+      - uses: Swatinem/rust-cache@v2
+        if: matrix.os == 'windows-latest'
+        with:
+          workspaces: desktop/src-tauri -> target
+      - name: Windows Rust 原生单元测试（含文件占用清理测试）
+        if: matrix.os == 'windows-latest'
+        working-directory: desktop/src-tauri
+        run: cargo test --lib
 
   database-migration-e2e:
     name: 数据库迁移端到端
@@ -57,3 +114,14 @@ jobs:
           go-version-file: go.mod
       - run: bash test/e2e/database-migration.sh
       - run: bash test/e2e/database-native-migration.sh
+
+  e2e-fast:
+    name: 核心与自更新 E2E 快速门禁
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: bash test/e2e/run-all.sh --fast

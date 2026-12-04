@@ -43,12 +43,17 @@ jobs:
         with:
           workspaces: desktop/src-tauri -> target
 
-      - name: 安装前端依赖
+      - name: 安装前端依赖并检查类型与测试
         working-directory: desktop
-        run: npm ci
+        run: |
+          npm ci
+          npx vue-tsc --noEmit
+          npm test
 
-      - name: 测试
-        run: go test ./...
+      - name: 预编译内嵌 agent 并执行 Go 测试
+        run: |
+          bash scripts/build.sh
+          go test -count=1 ./...
 
       - name: 构建 .dmg
         working-directory: desktop

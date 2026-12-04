@@ -43,12 +43,17 @@ apps:
       key: /etc/ferry-e2e.key
 EOS
 BF() { F -c "$OUT/backend-https.yaml" "$@"; }
-backend_get() { dx a "curl -kfsS --max-time 4 --resolve $1:$2:127.0.0.1 https://$1:$2/health"; }
+backend_get() { dx a "curl -fsS --max-time 4 --cacert /etc/pki/ca-trust/source/anchors/pebble-acme-root.pem --resolve $1:$2:127.0.0.1 https://$1:$2/health"; }
+backend_cert_fp() { dx a "openssl s_client -connect 127.0.0.1:$2 -servername $1 </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256"; }
 dx a 'systemctl stop e2e-tls.service; rm -f /opt/e2e/.ferry/acme/apps/tls.json'
 t "部署 Java 后端并通过 Pebble 签发" ok "证书已换上" -- BF deploy e2e-a backtls --skip-build -y
-t "域名的 HTTPS 转发到 Java 后端" ok "UP v1" -- backend_get api.e2e.test 443
+t "域名的 HTTPS 经 Pebble 根证书校验并转发到 Java 后端" ok "UP v1" -- backend_get api.e2e.test 443
+t "未签发域名访问后端 HTTPS 被证书主机名校验拒绝" fail "" -- backend_get wrong-host.e2e.test 443
 t "状态返回证书到期时间" ok '"expires":' -- BF status e2e-a backtls --json
+back_fp1=$(backend_cert_fp api.e2e.test 443)
 t "手动续期并换证书" ok "证书已换上" -- BF https-renew e2e-a backtls
+back_fp2=$(backend_cert_fp api.e2e.test 443)
+t "手动续期后对端实际返回新的叶证书指纹" ok "" -- test -n "$back_fp1" -a -n "$back_fp2" -a "$back_fp1" != "$back_fp2"
 t "手动续期记录到服务器审计" ok '"kind":"https-renew"' -- BF audit e2e-a --kind https-renew --json
 t "服务器续期任务能读取后端 HTTPS 记录" ok "backtls 证书有效到" -- dx a '/usr/local/lib/ferry/ferry-acme acme-renew'
 sed 's/18381/18385/g' "$OUT/backend-https.yaml" > "$OUT/backend-new-port.yaml"
@@ -66,13 +71,16 @@ t "不停机应用首次部署签发 HTTPS" ok "证书已换上" -- BF deploy e2
 t "不停机 HTTPS 返回 v1" ok "UP v1" -- backend_get slots.e2e.test 443
 cp "$OUT/demo-v2" "$OUT/zd"
 backend_tls_cutover() {
-  dx a 'setsid sh /tmp/zt.sh https://slots.e2e.test/health 240 slots.e2e.test >/dev/null 2>&1 < /dev/null &'
-  sleep 0.5
-  BF deploy e2e-a backzd --skip-build -y || return
-  for i in $(seq 1 90); do dx a 'grep -q "^done$" /tmp/zt' && break; sleep 0.3; done
-  dx a 'test "$(grep -c "^200$" /tmp/zt)" = 240 && grep -qx done /tmp/zt'
+  local sample
+  dx a 'rm -f /tmp/bzt /tmp/bzt.stop && ZT_CACERT=/etc/pki/ca-trust/source/anchors/pebble-acme-root.pem setsid sh /tmp/zt.sh https://slots.e2e.test/health /tmp/bzt /tmp/bzt.stop slots.e2e.test:443:127.0.0.1 >/dev/null 2>&1 < /dev/null &'
+  sleep 0.4
+  BF deploy e2e-a backzd --skip-build -y || { dx a 'touch /tmp/bzt.stop' || true; return 1; }
+  dx a 'touch /tmp/bzt.stop'
+  for i in $(seq 1 90); do dx a 'grep -qx done /tmp/bzt 2>/dev/null' && break; sleep 0.2; done
+  sample=$(dx a 'cat /tmp/bzt 2>/dev/null || true')
+  zd_verify_sample "$sample" 15 "UP v"
 }
-t "HTTPS 不停机切换期间 240 次请求都是 200" ok "" -- backend_tls_cutover
+t "HTTPS 不停机切换期间持续请求全部 200 且证书有效" ok "失败 0 次" -- backend_tls_cutover
 t "不停机 HTTPS 已转到 v2" ok "UP v2" -- backend_get slots.e2e.test 443
 t "HTTPS 回滚仍使用同一入口" ok "" -- BF rollback e2e-a backzd -y
 t "不停机 HTTPS 回滚到 v1" ok "UP v1" -- backend_get slots.e2e.test 443

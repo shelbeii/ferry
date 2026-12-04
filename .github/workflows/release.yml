@@ -1,7 +1,6 @@
 # 发布：推送 v 开头的标签（如 v0.12.80）时，构建 Linux 版 ferry（amd64、arm64）、Windows 安装包、macOS 安装包（Apple 芯片、Intel），
-# 建一个 GitHub Release 并附上它们、SHA256SUMS.txt 和它的签名 SHA256SUMS.txt.sig。标签要和 desktop/package.json 里的版本号一致（v + 版本号），不一致时不发布。
-# 签名的私钥在仓库 Settings → Secrets 的 FERRY_SIGN_KEY（scripts/signsums）；没有它、或者和编进 Ferry 的公钥不是一对时不发布——
-# Ferry 自动更新时验这个签名，没签名的版本装不上。
+# 并并行运行全量 E2E 发版门禁（含原生 ARM64 容器冒烟）与 Windows NSIS 占用热升级冒烟；
+# 全部通过后才建 GitHub Release 并附上安装包、SHA256SUMS.txt 和绑定版本号的签名 SHA256SUMS.txt.sig。
 #
 #   git tag v0.12.80 && git push origin v0.12.80
 #
@@ -61,13 +60,12 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - name: 测试
-        run: go test ./...
-      - name: 构建（内嵌服务器端组件）
+      - name: 预编译内嵌服务器端组件并执行测试
         env:
           VERSION: ${{ needs.check.outputs.version }}
         run: |
-          bash scripts/build.sh                 # 先编译要内嵌的 agent（linux amd64、arm64）
+          bash scripts/build.sh
+          go test -count=1 ./...
           export CGO_ENABLED=0
           for arch in amd64 arm64; do
             GOOS=linux GOARCH=$arch go build -trimpath -ldflags "-s -w -X main.Version=$VERSION" -o dist/ferry-linux-$arch ./cmd/ferry
@@ -80,7 +78,7 @@ jobs:
           if-no-files-found: error
 
   windows:
-    name: Windows 安装包
+    name: Windows 安装包与升级冒烟
     needs: check
     runs-on: windows-latest
     steps:
@@ -100,12 +98,20 @@ jobs:
       - name: 安装前端依赖
         working-directory: desktop
         run: npm ci
-      - name: 前端测试
+      - name: 前端类型检查与单元测试
         working-directory: desktop
-        run: npm test
+        run: |
+          npx vue-tsc --noEmit
+          npm test
       - name: 构建安装包
         working-directory: desktop
         run: npx tauri build --bundles nsis --ci
+      - name: Rust 单元测试
+        working-directory: desktop/src-tauri
+        run: cargo test --lib
+      - name: NSIS 静默安装、占用热升级与数据保留冒烟测试
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-installer-windows.ps1
       - uses: actions/upload-artifact@v7
         with:
           name: ferry-windows
@@ -117,9 +123,14 @@ jobs:
     needs: check
     uses: ./.github/workflows/macos.yml
 
+  e2e:
+    name: 全量 E2E 发版门禁
+    needs: check
+    uses: ./.github/workflows/e2e-full.yml
+
   release:
     name: 建 Release
-    needs: [check, linux, windows, macos]
+    needs: [check, linux, windows, macos, e2e]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -138,10 +149,11 @@ jobs:
           ls -l
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
-      - name: 签名
+      - name: 版本绑定签名（防重放降级）
         env:
           FERRY_SIGN_KEY: ${{ secrets.FERRY_SIGN_KEY }}
-        run: go run ./scripts/signsums sign -key-env FERRY_SIGN_KEY files/SHA256SUMS.txt
+          VERSION: ${{ needs.check.outputs.version }}
+        run: go run ./scripts/signsums sign -key-env FERRY_SIGN_KEY -version "$VERSION" files/SHA256SUMS.txt
       - name: 发布
         env:
           GH_TOKEN: ${{ github.token }}

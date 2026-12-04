@@ -1,0 +1,110 @@
+# 发版级全量端到端测试门禁：
+# - 4 个 Linux x64 分片并行覆盖全部 10 大 E2E 套件（约 12-15 分钟跑完）
+# - 1 个原生 ARM64 runner（ubuntu-24.04-arm）真实启动 systemd + sshd 目标容器，验证 linux/arm64 agent 部署与回滚
+# 由 release.yml 在打 v* 标签发布前强制调用（任一分片失败则阻断创建 GitHub Release），也可在 Actions 页面手动触发。
+name: 全量 E2E 发版门禁
+
+on:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  e2e-x64:
+    name: E2E (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: core
+            args: --suite selfcheck --suite core
+          - shard: runtimes-software-update
+            args: --suite runtimes --suite software-custom --suite update
+          - shard: docker-network-fleet
+            args: --suite docker-apps --suite network-fleet
+          - shard: db-backup-ops
+            args: --suite database-migration --suite database-native --suite backup-db-ops
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: 运行分片 E2E (${{ matrix.shard }})
+        run: bash test/e2e/run-all.sh ${{ matrix.args }}
+      - name: 上传失败现场日志
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-logs-${{ matrix.shard }}
+          path: |
+            test/e2e/out/**/*.log
+            test/e2e/out/run-all/*.log
+          if-no-files-found: ignore
+
+  e2e-arm64:
+    name: 原生 linux/arm64 目标部署与回滚冒烟
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: 构建双架构 agent 与原生 ARM64 ferry
+        run: |
+          bash scripts/build.sh
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags "-X main.version=v1" -o /tmp/demo-arm64-v1 ./test/e2e/demo
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags "-X main.version=v2" -o /tmp/demo-arm64-v2 ./test/e2e/demo
+      - name: 启动原生 ARM64 systemd 容器并验证部署与回滚
+        run: |
+          set -euo pipefail
+          docker build -t ferry-e2e:ol9-arm64 test/e2e
+          docker run -d --name ferry-arm64-smoke --privileged --cgroupns=host \
+            -v /sys/fs/cgroup:/sys/fs/cgroup:rw \
+            -p 127.0.0.1:2249:22 ferry-e2e:ol9-arm64
+          trap 'docker rm -f ferry-arm64-smoke >/dev/null 2>&1 || true' EXIT
+          for _ in $(seq 1 30); do
+            [ "$(docker exec ferry-arm64-smoke systemctl is-active sshd 2>/dev/null || true)" = "active" ] && break
+            sleep 1
+          done
+          mkdir -p /tmp/arm64-proj /tmp/arm64-home
+          ssh-keygen -t ed25519 -N '' -f /tmp/arm64-proj/id_test -q
+          docker exec -i ferry-arm64-smoke sh -c 'cat > /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys' < /tmp/arm64-proj/id_test.pub
+          cp /tmp/demo-arm64-v1 /tmp/arm64-proj/app
+          cat > /tmp/arm64-proj/ferry.yaml <<'EOF'
+          version: 1
+          project: arm64smoke
+          targets:
+            armhost:
+              host: 127.0.0.1
+              port: 2249
+              user: root
+              identityFile: id_test
+              runAs: demo
+              confirm: false
+          apps:
+            - name: app
+              type: binary
+              artifact: {path: app}
+              service:
+                env: {PORT: "18901"}
+                health: {http: "http://127.0.0.1:18901/health", contains: UP, timeout: 20s}
+          EOF
+          FERRY_HOME=/tmp/arm64-home ./dist/ferry -c /tmp/arm64-proj/ferry.yaml trust armhost --yes
+          pf=$(FERRY_HOME=/tmp/arm64-home ./dist/ferry -c /tmp/arm64-proj/ferry.yaml preflight armhost --json)
+          echo "$pf" | grep -q '"arch":"arm64"'
+          FERRY_HOME=/tmp/arm64-home ./dist/ferry -c /tmp/arm64-proj/ferry.yaml deploy armhost app --skip-build -y
+          [ "$(docker exec ferry-arm64-smoke curl -fsS http://127.0.0.1:18901/health)" = "UP v1" ]
+          cp /tmp/demo-arm64-v2 /tmp/arm64-proj/app
+          FERRY_HOME=/tmp/arm64-home ./dist/ferry -c /tmp/arm64-proj/ferry.yaml deploy armhost app --skip-build -y
+          [ "$(docker exec ferry-arm64-smoke curl -fsS http://127.0.0.1:18901/health)" = "UP v2" ]
+          FERRY_HOME=/tmp/arm64-home ./dist/ferry -c /tmp/arm64-proj/ferry.yaml rollback armhost app -y
+          [ "$(docker exec ferry-arm64-smoke curl -fsS http://127.0.0.1:18901/health)" = "UP v1" ]

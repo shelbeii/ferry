@@ -1,7 +1,7 @@
 # 由 run.sh 加载，使用真实的 SSH、agent 和 systemd，测试压缩包由 mkjdk 生成。
 step "服务器运行环境：安装、版本并存与部署复用"
-jdkPortA=$(docker port ferry-e2e-a 22/tcp) || die "未找到测试服务器 a 的 SSH 端口"
-jdkPortB=$(docker port ferry-e2e-b 22/tcp) || die "未找到测试服务器 b 的 SSH 端口"
+jdkPortA=$(docker port "$containerPrefix-a" 22/tcp) || die "未找到测试服务器 a 的 SSH 端口"
+jdkPortB=$(docker port "$containerPrefix-b" 22/tcp) || die "未找到测试服务器 b 的 SSH 端口"
 cat > "$OUT/jdk-connections.yaml" <<EOF
 version: 1
 kind: connections
@@ -71,11 +71,11 @@ t "软件页的数据包含 JDK 路径和架构" ok '"arch":"x64","path":"/opt/e
 
 # 让客户端通过真实 HTTP 从受控的本地镜像取包，覆盖下载、摘要和目标架构选择。
 dx a 'mkdir -p /tmp/jdk-mirror' || die "创建测试镜像目录失败"
-docker cp "$OUT/jdk-new.tar.gz" ferry-e2e-a:/tmp/jdk-mirror/jdk-21-x64.tar.gz || die "复制测试 JDK 失败"
-docker cp "$OUT/jdk-wrong-arch.tar.gz" ferry-e2e-a:/tmp/jdk-mirror/jdk-25-x64.tar.gz || die "复制测试 JDK 失败"
+docker cp "$OUT/jdk-new.tar.gz" "$containerPrefix-a:/tmp/jdk-mirror/jdk-21-x64.tar.gz" || die "复制测试 JDK 失败"
+docker cp "$OUT/jdk-wrong-arch.tar.gz" "$containerPrefix-a:/tmp/jdk-mirror/jdk-25-x64.tar.gz" || die "复制测试 JDK 失败"
 dx a 'cd /tmp/jdk-mirror && printf "%064d\n" 0 > jdk-21-x64.tar.gz.sha256 && sha256sum jdk-25-x64.tar.gz > jdk-25-x64.tar.gz.sha256'
-docker exec -d ferry-e2e-a sh -c 'echo "$$" > /tmp/jdk-mirror.pid; exec python3 -m http.server 18597 --directory /tmp/jdk-mirror' || die "启动测试镜像失败"
-jdkMirror=$(docker port ferry-e2e-a 18597/tcp)
+docker exec -d "$containerPrefix-a" sh -c 'echo "$$" > /tmp/jdk-mirror.pid; exec python3 -m http.server 18597 --directory /tmp/jdk-mirror' || die "启动测试镜像失败"
+jdkMirror=$(docker port "$containerPrefix-a" 18597/tcp)
 for _ in $(seq 1 30); do
   if curl -fsS "http://$jdkMirror/" >/dev/null 2>&1; then break; fi
   sleep 1
@@ -180,7 +180,7 @@ t "被拒后的锁定链接仍可用" ok '21.0.100' -- dx a "'$jdkPublic/java-21
 
 jdkHome=${jdkJava%/bin/java}
 dx a "cp /usr/local/bin/demoserver '$jdkHome/bin/removal-probe'" || die "准备运行环境进程测试失败"
-docker exec -d ferry-e2e-a sh -c "echo \"\$\$\" > /tmp/jdk-removal-probe.pid; PORT=18499 exec '$jdkHome/bin/removal-probe'" || die "启动运行环境进程测试失败"
+docker exec -d "$containerPrefix-a" sh -c "echo \"\$\$\" > /tmp/jdk-removal-probe.pid; PORT=18499 exec '$jdkHome/bin/removal-probe'" || die "启动运行环境进程测试失败"
 for _ in $(seq 1 20); do
   [[ $(health a 18499) == *UP* ]] && break
   sleep 0.2

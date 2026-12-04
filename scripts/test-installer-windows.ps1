@@ -1,0 +1,197 @@
+﻿# Windows NSIS 安装包静态与升级冒烟检查脚本。
+#
+# 安全护栏（默认绝不污染开发机）：
+# - 在本机（非 CI 环境）默认仅运行静态配置、NSIS 钩子与二进制 PE/serve 握手校验（等同 -CheckOnly），
+#   绝不执行 NSIS setup.exe 以免改写宿主机 HKCU\...\Uninstall 注册表或开始菜单快捷方式。
+# - 在 GitHub Actions（$env:CI -eq 'true'）或显式传入 -AllowHostRegistryMutation 时，
+#   额外在隔离临时目录执行真实的 NSIS 静默安装 + 占用中 ferry.exe 静默升级（/S /UPDATE /D=...），
+#   验证：1) 运行中的 ferry.exe 自动改名为 ferry.exe.old-* 而不阻断升级；
+#         2) 安装目录下的 data\settings.json 用户数据完整保留；
+#         3) 新装入的 ferry.exe 内嵌 amd64/arm64 双架构 agent 且 ferry serve 协议握手正常。
+param(
+    [string]$InstallerPath = '',
+    [switch]$CheckOnly,
+    [switch]$AllowHostRegistryMutation
+)
+
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+$tauriConfPath = Join-Path $root 'desktop\src-tauri\tauri.conf.json'
+$hooksPath = Join-Path $root 'desktop\src-tauri\windows\hooks.nsh'
+$checks = 0
+
+function Assert-True([bool]$cond, [string]$msg) {
+    if (-not $cond) {
+        throw "FAIL: $msg"
+    }
+    $script:checks++
+    Write-Host "  PASS: $msg" -ForegroundColor Green
+}
+
+function Assert-PEHeader([string]$filePath, [string]$label) {
+    Assert-True (Test-Path -LiteralPath $filePath) "$label 存在：$filePath"
+    $bytes = [byte[]]::new(2)
+    $fs = [IO.File]::OpenRead($filePath)
+    try {
+        $read = $fs.Read($bytes, 0, 2)
+    } finally {
+        $fs.Close()
+    }
+    Assert-True ($read -eq 2 -and $bytes[0] -eq 0x4D -and $bytes[1] -eq 0x5A) "$label 具有合法的 Windows PE (MZ) 文件头"
+}
+
+function Test-FerrySidecar([string]$exePath, [string]$expectedVer) {
+    Assert-PEHeader $exePath 'ferry sidecar'
+    $isolatedHome = Join-Path ([IO.Path]::GetTempPath()) ('ferry-installer-check-' + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force $isolatedHome | Out-Null
+    try {
+        $savedHome = $env:FERRY_HOME
+        $env:FERRY_HOME = $isolatedHome
+        try {
+            $verRaw = (& $exePath version --json 2>&1) -join "`n"
+            Assert-True ($LASTEXITCODE -eq 0) "ferry.exe version --json 正常退出"
+            $verObj = $verRaw | ConvertFrom-Json
+            Assert-True ($verObj.ok -eq $true) "version --json ok=true"
+            if ($expectedVer) {
+                Assert-True ($verObj.data.version -eq $expectedVer) "ferry.exe 版本号匹配 $expectedVer（实际 $($verObj.data.version)）"
+            }
+            $archs = @($verObj.data.agents | ForEach-Object { $_.arch })
+            Assert-True ($archs -contains 'amd64' -and $archs -contains 'arm64') "内嵌 linux/amd64 与 linux/arm64 双架构 agent"
+            foreach ($ag in $verObj.data.agents) {
+                Assert-True (-not [string]::IsNullOrWhiteSpace($ag.sha256) -and $ag.sha256 -ne 'missing') "agent linux/$($ag.arch) 具有非空 sha256 ($($ag.sha256))"
+            }
+
+            # 验证 ferry serve 常驻 JSON-RPC 握手与优雅退出
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $exePath
+            $psi.Arguments = 'serve'
+            $psi.RedirectStandardInput = $true
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $psi.EnvironmentVariables['FERRY_HOME'] = $isolatedHome
+            $proc = [System.Diagnostics.Process]::Start($psi)
+            try {
+                $readyLine = $proc.StandardOutput.ReadLine()
+                Assert-True ($readyLine -match '"ready":true') "ferry serve 首行输出 ready=true 握手消息"
+                $proc.StandardInput.WriteLine('{"id":"q1","op":"quit"}')
+                $proc.StandardInput.Close()
+                Assert-True ($proc.WaitForExit(10000)) "ferry serve 收到 quit 后 10 秒内退出"
+                Assert-True ($proc.ExitCode -eq 0) "ferry serve 退出码为 0"
+            } finally {
+                if (-not $proc.HasExited) { $proc.Kill() }
+                $proc.Dispose()
+            }
+        } finally {
+            $env:FERRY_HOME = $savedHome
+        }
+    } finally {
+        Remove-Item -LiteralPath $isolatedHome -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+Write-Host "==> 1. 校验 tauri.conf.json 与 NSIS hooks.nsh 关键升级与数据保护规则" -ForegroundColor Cyan
+$conf = Get-Content -LiteralPath $tauriConfPath -Raw -Encoding UTF8 | ConvertFrom-Json
+$expectVersion = [string]$conf.version
+Assert-True ($expectVersion -match '^\d+\.\d+\.\d+$') "tauri.conf.json 版本号格式合法 ($expectVersion)"
+Assert-True ($conf.bundle.externalBin -contains 'binaries/ferry') "tauri.conf.json 声明 externalBin binaries/ferry"
+Assert-True ($conf.bundle.windows.nsis.installMode -eq 'currentUser') "NSIS installMode 为 currentUser"
+Assert-True ($conf.bundle.windows.nsis.installerHooks -eq './windows/hooks.nsh') "NSIS installerHooks 挂载 ./windows/hooks.nsh"
+
+$hooksText = Get-Content -LiteralPath $hooksPath -Raw -Encoding UTF8
+Assert-True ($hooksText -match 'Function FerryPreInstall') "hooks.nsh 定义 FerryPreInstall 函数"
+Assert-True ($hooksText -match 'Rename "\$INSTDIR\\ferry\.exe" "\$INSTDIR\\ferry\.exe\.old-\$9"') "hooks.nsh 包含占用中 ferry.exe 改名为 .old-* 的逻辑"
+Assert-True ($hooksText -match '\$\{AndIf\} \$UpdateMode <> 1') "hooks.nsh 在升级模式下保护应用数据目录 data 不被删除"
+
+if (-not $InstallerPath) {
+    $nsisDir = Join-Path $root 'desktop\src-tauri\target\release\bundle\nsis'
+    if (Test-Path -LiteralPath $nsisDir) {
+        $found = Get-ChildItem -LiteralPath $nsisDir -Filter '*-setup.exe' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        if ($found) { $InstallerPath = $found.FullName }
+    }
+}
+
+if ($InstallerPath) {
+    Write-Host "==> 2. 校验 NSIS 安装包产物：$InstallerPath" -ForegroundColor Cyan
+    Assert-PEHeader $InstallerPath 'NSIS setup.exe'
+    $lenMB = [math]::Round((Get-Item -LiteralPath $InstallerPath).Length / 1MB, 2)
+    Assert-True ($lenMB -gt 3) "NSIS 安装包体积合理 (${lenMB} MB > 3 MB)"
+}
+
+$sidecarCandidate = Join-Path $root 'desktop\src-tauri\binaries\ferry-x86_64-pc-windows-msvc.exe'
+if (Test-Path -LiteralPath $sidecarCandidate) {
+    Write-Host "==> 3. 校验已构建的 Windows sidecar 二进制" -ForegroundColor Cyan
+    Test-FerrySidecar $sidecarCandidate ''
+}
+
+$canMutateRegistry = (-not $CheckOnly) -and (($env:CI -eq 'true') -or $AllowHostRegistryMutation)
+if (-not $canMutateRegistry) {
+    Write-Host "`n跳过真实执行 NSIS setup.exe（保护开发机 HKCU Uninstall 注册表与开始菜单；在 CI 环境或传 -AllowHostRegistryMutation 时开启全流程安装升级冒烟）。共通过 $checks 项检查。" -ForegroundColor Yellow
+    exit 0
+}
+
+if (-not $InstallerPath -or -not (Test-Path -LiteralPath $InstallerPath)) {
+    throw "CI 模式下必须提供已构建的 NSIS 安装包（未找到 *-setup.exe）"
+}
+
+Write-Host "==> 4. 执行 CI 真实 NSIS 静默安装 + 占用中 ferry.exe 热升级 + data 数据保留验证" -ForegroundColor Cyan
+$tempInstDir = Join-Path ([IO.Path]::GetTempPath()) ('FerryInstallSmoke-' + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Force $tempInstDir | Out-Null
+$lockedProc = $null
+try {
+    # 首次静默安装（注意 NSIS 要求 /D=... 必须是最后一个参数且不加引号）
+    $p1 = Start-Process -FilePath $InstallerPath -ArgumentList "/S /D=$tempInstDir" -Wait -PassThru
+    Assert-True ($p1.ExitCode -eq 0) "首次 NSIS 静默安装退出码为 0"
+
+    $installedFerry = Join-Path $tempInstDir 'ferry.exe'
+    $installedGui = Join-Path $tempInstDir 'Ferry.exe'
+    Assert-PEHeader $installedFerry '安装后的 ferry.exe'
+    Assert-PEHeader $installedGui '安装后的 Ferry.exe'
+
+    # 写入用户数据哨兵，验证升级绝不抹除 data 目录
+    $dataDir = Join-Path $tempInstDir 'data'
+    New-Item -ItemType Directory -Force $dataDir | Out-Null
+    $sentinelPath = Join-Path $dataDir 'settings.json'
+    $sentinelJson = '{"ui":{"theme":"dark"},"team":{"name":"nsis-upgrade-sentinel"}}'
+    [IO.File]::WriteAllText($sentinelPath, $sentinelJson, (New-Object System.Text.UTF8Encoding($false)))
+
+    # 启动一个真实占用 ferry.exe 的后台进程（模拟编程软件持有 ferry mcp）
+    $mcpPsi = New-Object System.Diagnostics.ProcessStartInfo
+    $mcpPsi.FileName = $installedFerry
+    $mcpPsi.Arguments = 'mcp'
+    $mcpPsi.RedirectStandardInput = $true
+    $mcpPsi.RedirectStandardOutput = $true
+    $mcpPsi.RedirectStandardError = $true
+    $mcpPsi.UseShellExecute = $false
+    $mcpPsi.CreateNoWindow = $true
+    $mcpPsi.EnvironmentVariables['FERRY_HOME'] = $dataDir
+    $lockedProc = [System.Diagnostics.Process]::Start($mcpPsi)
+    Start-Sleep -Milliseconds 600
+    Assert-True (-not $lockedProc.HasExited) "模拟外部 IDE 占用的 ferry.exe mcp 正在运行 (PID=$($lockedProc.Id))"
+
+    # 执行静默覆盖升级（/S /UPDATE /D=...）
+    $p2 = Start-Process -FilePath $InstallerPath -ArgumentList "/S /UPDATE /D=$tempInstDir" -Wait -PassThru
+    Assert-True ($p2.ExitCode -eq 0) "占用状态下 NSIS 静默升级退出码为 0"
+    Assert-True (-not $lockedProc.HasExited) "升级期间外部占用的旧 ferry mcp 未被粗暴杀死"
+
+    $oldBins = @(Get-ChildItem -LiteralPath $tempInstDir -Filter 'ferry.exe.old-*')
+    Assert-True ($oldBins.Count -ge 1) "被占用的旧 ferry.exe 已自动改名为 ferry.exe.old-*"
+    Assert-PEHeader $installedFerry '升级后新写入的 ferry.exe'
+    Assert-True (Test-Path -LiteralPath $sentinelPath) "升级后 data\settings.json 依然存在"
+    $afterSentinel = [IO.File]::ReadAllText($sentinelPath, [Text.Encoding]::UTF8)
+    Assert-True ($afterSentinel.Contains('nsis-upgrade-sentinel')) "升级后 data\settings.json 用户内容毫发无损"
+
+    # 验证新装入的 ferry.exe 版本、内嵌双架构 agent 与 serve 握手
+    Test-FerrySidecar $installedFerry $expectVersion
+} finally {
+    if ($lockedProc -and -not $lockedProc.HasExited) {
+        $lockedProc.Kill()
+        $lockedProc.WaitForExit(3000) | Out-Null
+    }
+    if ($lockedProc) { $lockedProc.Dispose() }
+    Start-Sleep -Milliseconds 300
+    Remove-Item -LiteralPath $tempInstDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+Write-Host "`n全部 $checks 项 Windows 安装包与热升级冒烟检查通过！" -ForegroundColor Green

@@ -41,23 +41,25 @@ func run(args []string) error {
 	case "sign":
 		fs := flag.NewFlagSet("sign", flag.ContinueOnError)
 		env := fs.String("key-env", "FERRY_SIGN_KEY", "私钥所在的环境变量")
+		ver := fs.String("version", "", "可选：绑定发布版本号（防旧签名回放降级）")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
 		if fs.NArg() != 1 {
-			return errors.New("用法：signsums sign -key-env 变量名 文件")
+			return errors.New("用法：signsums sign -key-env 变量名 [-version 版本] 文件")
 		}
-		return sign(os.Getenv(*env), *env, fs.Arg(0))
+		return sign(os.Getenv(*env), *env, *ver, fs.Arg(0))
 	case "verify":
 		fs := flag.NewFlagSet("verify", flag.ContinueOnError)
 		pub := fs.String("pub", "", "base64 的公钥；不写时用编进 Ferry 的")
+		ver := fs.String("version", "", "可选：期望版本号")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
 		if fs.NArg() != 1 {
-			return errors.New("用法：signsums verify [-pub 公钥] 文件")
+			return errors.New("用法：signsums verify [-pub 公钥] [-version 版本] 文件")
 		}
-		return verify(*pub, fs.Arg(0))
+		return verify(*pub, *ver, fs.Arg(0))
 	}
 	return fmt.Errorf("不认识的子命令：%s", args[0])
 }
@@ -87,7 +89,7 @@ func genkey(dir string) error {
 	return nil
 }
 
-func sign(key64, env, file string) error {
+func sign(key64, env, ver, file string) error {
 	key64 = strings.TrimSpace(key64)
 	if key64 == "" {
 		return fmt.Errorf("环境变量 %s 是空的：不允许发布没签名的版本（在仓库 Settings → Secrets 里加上 %s）", env, env)
@@ -100,12 +102,12 @@ func sign(key64, env, file string) error {
 	if err != nil {
 		return err
 	}
-	out, err := update.SignSums(seed, sums)
+	out, err := update.SignSumsVersion(seed, sums, ver)
 	if err != nil {
 		return err
 	}
 	// 签完马上用编进 Ferry 的公钥验一遍：私钥和代码里的公钥对不上时，发出去的版本谁也装不上
-	if err := update.VerifyTrusted(sums, out); err != nil {
+	if err := update.VerifyTrustedVersion(sums, out, ver); err != nil {
 		return fmt.Errorf("签好了，但编进 Ferry 的公钥验不过（私钥和 internal/update/keys.go 里的公钥不是一对）：%w", err)
 	}
 	if err := os.WriteFile(file+".sig", out, 0o644); err != nil {
@@ -115,7 +117,7 @@ func sign(key64, env, file string) error {
 	return nil
 }
 
-func verify(pub64, file string) error {
+func verify(pub64, ver, file string) error {
 	sums, err := os.ReadFile(file)
 	if err != nil {
 		return err
@@ -125,13 +127,13 @@ func verify(pub64, file string) error {
 		return err
 	}
 	if pub64 == "" {
-		err = update.VerifyTrusted(sums, sig)
+		err = update.VerifyTrustedVersion(sums, sig, ver)
 	} else {
 		b, derr := base64.StdEncoding.DecodeString(pub64)
 		if derr != nil || len(b) != ed25519.PublicKeySize {
 			return errors.New("-pub 不是 base64 的 Ed25519 公钥")
 		}
-		err = update.VerifySums(sums, sig, []ed25519.PublicKey{b})
+		err = update.VerifySumsVersion(sums, sig, ver, []ed25519.PublicKey{b})
 	}
 	if err != nil {
 		return err

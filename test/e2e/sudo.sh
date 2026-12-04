@@ -224,4 +224,4 @@ if [[ $(go env GOOS) == windows ]]; then
   t "删除凭据后需重新认证" ok '"stored":false' -- SudoFiles secret delete --sudo secured --json
   t "删除后提权要求密码" fail 'sudo-required' -- SudoFiles files ls secured /root --as-sudo --json
 fi
-t "密码未出现在服务器 sudo 日志中" fail '' -- dx b 'journalctl --no-pager -t sudo | grep -F ferry-e2e-sudo-only'
+t_lacks "密码未出现在服务器 sudo 日志中" "" "ferry-e2e-sudo-only" -- dx b 'journalctl --no-pager -t sudo'

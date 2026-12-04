@@ -3,6 +3,7 @@
 #   powershell -File scripts\package.ps1 -Bump            # 版本号末位加 1 再打包，逢十进一（0.14.1 -> 0.14.2，0.14.9 -> 0.15.0）
 #   powershell -File scripts\package.ps1 -Version 0.13.0  # 指定版本号再打包
 #   powershell -File scripts\package.ps1 -Bump -SkipCheck # 跳过检查，直接打包（比如刚检查过）
+#   powershell -File scripts\package.ps1 -StrictFmt       # 严格模式：发现未 gofmt 的文件直接报错停止（默认自动执行 gofmt -w）
 #   powershell -File scripts\package.ps1 -Open            # 打好后在资源管理器里选中安装包
 #   powershell -File scripts\package.ps1 -Ask             # 先问要不要升版本号（双击 scripts\package.cmd 就是这样）
 #
@@ -14,6 +15,7 @@ param(
     [string]$Version = '',
     [switch]$Bump,
     [switch]$SkipCheck,
+    [switch]$StrictFmt,
     [switch]$Open,
     [switch]$Ask,
     [string]$GoDir = 'E:\go\install\bin',
@@ -67,15 +69,47 @@ if ($SkipCheck) {
 } else {
     Push-Location $root
     try {
+        Step 'gofmt 检查（internal cmd scripts）'
+        $bad = @(& gofmt -l internal cmd scripts | Where-Object { $_ })
+        if ($bad.Count -gt 0) {
+            if ($StrictFmt) {
+                throw "这些文件没有 gofmt：`n$($bad -join "`n")"
+            }
+            Write-Host "发现 $($bad.Count) 个未格式化的 Go 文件，自动执行 gofmt -w：" -ForegroundColor Yellow
+            $bad | ForEach-Object { Write-Host "  $_" -ForegroundColor Yellow }
+            & gofmt -w @bad
+            if ($LASTEXITCODE) { throw 'gofmt -w 执行失败' }
+            $stillBad = @(& gofmt -l internal cmd scripts | Where-Object { $_ })
+            if ($stillBad.Count -gt 0) {
+                throw "自动 gofmt 后仍有未格式化文件：`n$($stillBad -join "`n")"
+            }
+            Write-Host '已自动完成 gofmt 格式化，继续检查。' -ForegroundColor Green
+        }
         Step 'go vet ./...'
         & go vet ./...
         if ($LASTEXITCODE) { throw 'go vet 没通过' }
-        Step 'gofmt -l internal cmd'
-        $bad = & gofmt -l internal cmd
-        if ($bad) { throw "这些文件没有 gofmt：`n$($bad -join "`n")" }
         Step 'go test ./...'
-        & go test ./...
-        if ($LASTEXITCODE) { throw 'go test 没通过' }
+        $testLines = [System.Collections.Generic.List[string]]::new()
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            & go test ./... 2>&1 | ForEach-Object {
+                $line = $_.ToString()
+                $testLines.Add($line)
+                Write-Host $line
+            }
+            $testExit = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+        if ($testExit) {
+            $failSummary = @($testLines | Where-Object { $_ -match '^--- FAIL:|^FAIL\s+\S+|\.go:\d+:' })
+            if ($failSummary.Count -gt 0) {
+                Write-Host "`n失败用例汇总：" -ForegroundColor Red
+                $failSummary | Select-Object -Last 30 | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
+            }
+            throw 'go test 没通过'
+        }
     } finally { Pop-Location }
     Push-Location $desktop
     try {

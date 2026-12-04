@@ -12,8 +12,8 @@
 # 不会碰本机的 ferry 数据目录：运行时 FERRY_HOME 指向 out/home。
 set -uo pipefail
 cd "$(dirname "$0")"
+source "./lib.sh"
 # Git Bash 下用 D:/... 形式的路径：go、docker 是 Windows 程序，不认 /d/...
-winpwd() { pwd -W 2>/dev/null || pwd; }
 E2E=$(winpwd)
 ROOT=$(cd ../.. && winpwd)
 OUT=$E2E/out
@@ -22,76 +22,42 @@ sudoOnly=${E2E_SUDO_ONLY:-0}
 focused=${E2E_JDK_ONLY:-0}
 [[ $runtimeOnly == 1 || $sudoOnly == 1 ]] && focused=1
 containerPrefix=ferry-e2e
-# 专项测试用独立的产物目录和动态 SSH 端口，方便和桌面预览同时运行。
+# 专项测试用独立的产物目录、容器前缀和动态 SSH 端口，方便并行运行且互不删容器或日志。
 if [[ $sudoOnly == 1 ]]; then
   mkdir -p "$OUT" || exit 2
   OUT=$(mktemp -d "$OUT/sudo-only.XXXXXX") || exit 2
   containerPrefix="ferry-e2e-${OUT##*/}"
 elif [[ $runtimeOnly == 1 ]]; then
   OUT=$OUT/runtime-only
+  containerPrefix="ferry-e2e-rt-$$"
+  rm -rf "$OUT"
 elif [[ $focused == 1 ]]; then
   OUT=$OUT/jdk-only
+  containerPrefix="ferry-e2e-jdk-$$"
+  rm -rf "$OUT"
+else
+  mkdir -p "$OUT"
+  find "$OUT" -mindepth 1 -maxdepth 1 \
+    ! -name 'docker-e2e' \
+    ! -name 'software-custom' \
+    ! -name 'runtime-only' \
+    ! -name 'jdk-only' \
+    ! -name 'sudo-only.*' \
+    ! -name 'update-e2e' \
+    ! -name 'network-fleet' \
+    ! -name 'backup-db-ops' \
+    ! -name 'run-all' \
+    -exec rm -rf {} +
 fi
 LOG=$OUT/e2e.log
 export MSYS_NO_PATHCONV=1
 IMAGE=ferry-e2e:ol9
 OLD_REF=${OLD_REF:-5e35281}   # 0.12.13：以前的目录结构（releases/、shared/）
-PASS=0
-FAILED=0
 
-[[ $sudoOnly == 1 ]] || rm -rf "$OUT"
 mkdir -p "$OUT/web" "$OUT/site" "$OUT/home" "$OUT/agents"
 : > "$LOG"
-
-step() { printf '\n== %s\n' "$*"; }
-die() { echo "错误：$*" >&2; exit 2; }
-
-finish() {
-  if [[ ${KEEP:-} != 1 ]]; then
-    docker rm -f "$containerPrefix-a" "$containerPrefix-b" "$containerPrefix-u" >/dev/null 2>&1
-  fi
-  printf '\n通过 %d，失败 %d（详细输出：%s）\n' "$PASS" "$FAILED" "$LOG"
-  (( FAILED == 0 ))
-}
-
-# t <描述> <ok|fail> <输出须包含（可空）> -- <命令…>
-t() {
-  local desc=$1 want=$2 needle=$3
-  shift 4
-  local out rc good=1
-  out=$("$@" 2>&1)
-  rc=$?
-  printf '\n### %s\n$ %s\n%s\n(rc=%d)\n' "$desc" "$*" "$out" "$rc" >> "$LOG"
-  [[ $want == ok && $rc -ne 0 ]] && good=0
-  [[ $want == fail && $rc -eq 0 ]] && good=0
-  [[ -n $needle && $out != *"$needle"* ]] && good=0
-  if (( good )); then
-    PASS=$((PASS + 1))
-    echo "  ✔ $desc"
-  else
-    FAILED=$((FAILED + 1))
-    echo "  ✗ $desc（rc=$rc，期望 $want${needle:+，包含「$needle」}）"
-    echo "$out" | tail -n 15 | sed 's/^/      /'
-  fi
-}
-
-# has <描述> <须包含> <文本>：对已捕获的输出再做检查
-has() {
-  if [[ $3 == *"$2"* ]]; then
-    PASS=$((PASS + 1)); echo "  ✔ $1"
-  else
-    FAILED=$((FAILED + 1)); echo "  ✗ $1（输出中没有「$2」）"
-  fi
-}
-
-# lacks <描述> <不能包含> <文本>
-lacks() {
-  if [[ $3 != *"$2"* ]]; then
-    PASS=$((PASS + 1)); echo "  ✔ $1"
-  else
-    FAILED=$((FAILED + 1)); echo "  ✗ $1（输出中不该有「$2」）"
-  fi
-}
+e2e_register_container "$containerPrefix-a" "$containerPrefix-b" "$containerPrefix-u" "ferry-e2e-chall" "ferry-e2e-pebble"
+e2e_enable_finish_trap
 
 # 凭据存到单独的服务名下，测完删除，不碰本机真实的凭据
 export FERRY_KEYRING_SERVICE=ferry-e2e-test
@@ -158,8 +124,11 @@ ssh-keygen -q -t ed25519 -N "" -f "$OUT/id_test" || die "ssh-keygen 失败"
 
 step "启动容器"
 if ! docker build -q -t "$IMAGE" "$E2E" >/dev/null; then
-  docker image inspect "$IMAGE" >/dev/null 2>&1 || die "构建镜像失败"
-  echo "  ! docker build 失败，改用本机已有的 $IMAGE 镜像"
+  if [[ ${E2E_OFFLINE:-0} == 1 ]] && docker image inspect "$IMAGE" >/dev/null 2>&1; then
+    echo "  ! E2E_OFFLINE=1：改用本机已有的 $IMAGE 镜像"
+  else
+    die "构建镜像 $IMAGE 失败（离线调试可显式指定 E2E_OFFLINE=1）"
+  fi
 fi
 for spec in a:2222 b:2223; do
   n=${spec%%:*} port=${spec#*:}
@@ -187,8 +156,7 @@ if [[ $sudoOnly == 1 || $focused != 1 ]]; then
   source "$E2E/sudo.sh"
 fi
 if [[ $sudoOnly == 1 ]]; then
-  finish
-  exit $?
+  exit 0
 fi
 
 source "$E2E/jdk.sh"
@@ -197,8 +165,7 @@ if [[ $runtimeOnly == 1 ]]; then
   source "$E2E/runtime-details.sh"
 fi
 if [[ $focused == 1 ]]; then
-  finish
-  exit $?
+  exit 0
 fi
 
 # ---------------------------------------------------------------- 场景
@@ -214,16 +181,15 @@ ai_security_tests() {
 t "AI 助手 CLI、模型工具、SSH 和确认端到端" ok "PASS" -- ai_security_tests
 t "AI 诊断和审批前不安装 agent" ok "" -- dx a 'test ! -d /usr/local/lib/ferry'
 t "首次连接上传压缩后的 agent" ok "已压缩" -- F status e2e-a api
-noagent() { ! F status e2e-a api 2>&1 | grep -q "上传 ferry 的服务器端组件"; }
-t "第二次连接不再上传 agent" ok "" -- noagent
+t_lacks "第二次连接不再上传 agent" "api" "上传 ferry 的服务器端组件" -- F status e2e-a api
 t "preflight（sudo 登录）" ok "预检通过" -- F preflight e2e-b api,sys,web
 
 step "主机公钥类型（服务器同时有 ED25519 / ECDSA / RSA，known_hosts 只记了其中一种）"
-for kt in ed25519 rsa; do
+for kt in ed25519 ecdsa rsa; do
   KH="$OUT/home-kh-$kt"
   mkdir -p "$KH"
   echo "[127.0.0.1]:2222 $(dx a "cut -d' ' -f1,2 /etc/ssh/ssh_host_${kt}_key.pub")" > "$KH/known_hosts"
-  t "只记录了 $kt 时按记录的类型协商，能连上" ok '"active"' -- env FERRY_HOME="$KH" "$FERRY" -c "$E2E/ferry.yaml" status e2e-a api --json
+  t "只记录了 $kt 时按记录的类型协商，能连上" ok '"name":"api"' -- env FERRY_HOME="$KH" "$FERRY" -c "$E2E/ferry.yaml" status e2e-a api --json
   t "hostkey 取到的是已记录的那把（$kt）" ok '"state":"known"' -- env FERRY_HOME="$KH" "$FERRY" -c "$E2E/ferry.yaml" hostkey e2e-a --json
 done
 
@@ -237,30 +203,39 @@ t "静态链接指向 running（真实目录）" ok "/opt/e2e/apps/web/running" 
 t "静态文件" ok "<h1>v1</h1>" -- dx b 'cat /srv/www/e2e/index.html'
 t "版本文件 root:demo 640" ok "root:demo 640" -- dx a 'stat -c "%U:%G %a" /opt/e2e/apps/sys/running/sys.jar'
 t "data 归运行用户" ok "demo:demo" -- dx b 'stat -c "%U:%G" /opt/e2e/apps/sys/data/logs'
-t "running/ 里只有程序和日志" ok "api logs " -- dx a 'ls -A /opt/e2e/apps/api/running/ | tr "\n" " "'
+t "running/ 里只有程序和日志" ok "" -- dx a 'test "$(LC_ALL=C ls -A /opt/e2e/apps/api/running | paste -sd " " -)" = "api logs"'
 t "running 是真实目录、不是链接" ok "directory" -- dx a 'stat -c %F /opt/e2e/apps/api/running'
-t "Ferry 的文件在部署目录的 .ferry/apps/<应用>/ 下" ok "release.json unit.service" -- dx a 'ls /opt/e2e/.ferry/apps/api/versions/$(cat /opt/e2e/.ferry/apps/api/running)/ | tr "\n" " "'
-t "应用目录里只有 running、versions（没有 .ferry，用不到 data 也不建）" ok "running versions " -- dx a 'ls -A /opt/e2e/apps/api | tr "\n" " "'
+t "Ferry 的文件在部署目录的 .ferry/apps/<应用>/ 下" ok "release.json unit.service" -- dx a 'LC_ALL=C ls /opt/e2e/.ferry/apps/api/versions/$(cat /opt/e2e/.ferry/apps/api/running)/ | tr "\n" " "'
+t "应用目录里只有 running、versions（没有 .ferry，用不到 data 也不建）" ok "" -- dx a 'test "$(LC_ALL=C ls -A /opt/e2e/apps/api | paste -sd " " -)" = "running versions"'
 t "工作目录是 running" ok "WorkingDirectory=/opt/e2e/apps/api/running" -- dx a 'cat /etc/systemd/system/e2e-api.service'
 t "按相对路径写的日志也在 running/logs 下" ok "started v1" -- dx a 'cat /opt/e2e/apps/api/running/logs/rel/app.log'
 t "日志目录归运行用户" ok "demo" -- dx a 'stat -c %U /opt/e2e/apps/api/running/logs'
 
 step "增量上传"
+verify_remote_jar() {
+  local host=$1 want_ver=$2 local_sha remote_sha
+  local_sha=$(sha256sum "$OUT/sys.jar" | cut -d' ' -f1)
+  remote_sha=$(dx "$host" 'sha256sum /opt/e2e/apps/sys/running/sys.jar | cut -d" " -f1')
+  [[ "$local_sha" == "$remote_sha" ]] || { echo "sha256 不一致: local=$local_sha remote=$remote_sha"; return 1; }
+  dx "$host" "python3 -c 'import zipfile,sys; z=zipfile.ZipFile(\"/opt/e2e/apps/sys/running/sys.jar\"); assert z.testzip() is None; data=z.read(\"BOOT-INF/classes/demo/App.class\"); assert b\"class App ${want_ver}\" in data, data; print(\"jar-ok ${want_ver}\")'"
+}
 (cd "$ROOT" && go run ./test/e2e/mkjar "$OUT/sys.jar" v2)
 t "sys v2 只传变化的字节" ok "复用缓存" -- F deploy e2e-a sys --skip-build
+t "sys v2 服务器重拼装 JAR 字节与条目校验完全一致" ok "jar-ok v2" -- verify_remote_jar a v2
 t "部署后没有上传目录和依赖缓存残留" ok "" -- dx a 'test -z "$(find /opt/e2e/.ferry/cache /opt/e2e/.ferry/incoming -mindepth 1 -print -quit)"'
 (cd "$ROOT" && go run ./test/e2e/mkjar "$OUT/sys.jar" v3)
 t "清空临时缓存后仍从现有 JAR 增量上传" ok "复用缓存" -- F deploy e2e-a sys --skip-build
 (cd "$ROOT" && go run ./test/e2e/mkjar "$OUT/sys.jar" v4)
-out=$(F deploy e2e-a sys --skip-build 2>&1)
-has "再次部署仍能重建临时依赖并增量上传" "复用缓存" "$out"
+t "再次部署仍能重建临时依赖并增量上传" ok "复用缓存" -- F deploy e2e-a sys --skip-build
+t "sys v4 服务器重拼装 JAR 字节与条目校验完全一致" ok "jar-ok v4" -- verify_remote_jar a v4
 
 step "静态站点只传变化的文件"
+vendor_sha=$(sha256sum "$OUT/web/assets/vendor.js" | cut -d' ' -f1)
 echo '<h1>v2</h1>' > "$OUT/web/index.html"
 t "改了一个文件：只传它，其余沿用服务器上的" ok "增量：上传 1 个变化的文件" -- F deploy e2e-a web --skip-build
 t "服务器上拼出完整站点并核对" ok "2 个文件沿用当前版本，1 个新传，全部核对一致" -- grep -A40 '### 改了一个文件' "$LOG"
 t "新内容已生效" ok "<h1>v2</h1>" -- dx a 'cat /srv/www/e2e/index.html'
-t "没变的文件还在、内容不变" ok "300000" -- dx a 'stat -c %s /srv/www/e2e/assets/vendor.js'
+t "没变的文件还在、SHA-256 内容摘要完全不变" ok "$vendor_sha" -- dx a 'sha256sum /srv/www/e2e/assets/vendor.js | cut -d" " -f1'
 dx a 'echo hacked > /opt/e2e/apps/web/running/assets/app.css'
 echo '<h1>v3</h1>' > "$OUT/web/index.html"
 t "服务器上的文件被改过：核对不过，改为全量上传" ok "改为全量上传重试" -- F deploy e2e-a web --skip-build
@@ -270,16 +245,20 @@ step "多连接切片上传"
 t "全量上传走 4 路并行（目标配置），服务器校验 sha256 通过" ok "4 路并行" -- F deploy e2e-a sys --skip-build --full
 t "sudo 登录也能多路上传（设置默认 6 路）" ok "6 路并行" -- F deploy e2e-b sys --skip-build --full
 out=$(FERRY_TEST_DROP_UPLOAD_AFTER=4194304 F deploy e2e-a sys --skip-build --full 2>&1)
+drop_rc=$?
 printf '
 ### 上传中途断线
 %s
-' "$out" >> "$LOG"
+(rc=%d)
+' "$out" "$drop_rc" >> "$LOG"
+t "断线续传部署命令返回成功" ok "" -- test "$drop_rc" -eq 0
 has "上传中途连接断了：重新连接" "上传时连接断了" "$out"
 has "接着传剩下的，少用几路" "改用 2 路" "$out"
 has "接着传完，部署成功（服务器校验 sha256 通过）" "部署完成" "$out"
+t "断线续传后远端 sys.jar 与本机字节完全一致" ok "jar-ok v4" -- verify_remote_jar a v4
 t "记下断线后成功的并行度（之后 30 分钟沿用）" ok '"streams":2' -- sh -c 'cat "$1"/upload-hints/*.json' _ "$OUT/home"
 rm -rf "$OUT/home/upload-hints" # 后面的测试要看配置的并行度
-t "多路上传后 sys 正常运行" ok '"active"' -- F status e2e-b sys --json
+t "多路上传后 sys 正常运行" ok '"active":"active"' -- F status e2e-b sys --json
 
 step "崩溃回滚、多目标失败即停"
 cp "$OUT/demo-bad" "$OUT/api"
@@ -313,7 +292,7 @@ killed() { dx b 'kill -9 $(systemctl show -p MainPID --value e2e-api.service); s
 t "kill -9 后 5 秒自动重启，记下次数" ok '"restarts":1' -- killed
 t "自动重启后正常提供服务" ok "UP v1" -- health b 18080
 t "全部应用重启时跳过没部署过的" ok "未通过 ferry 部署，跳过" -- F restart e2e-b
-t "status --json" ok '"active"' -- F status e2e-a --json
+t "status --json" ok '"active":"active"' -- F status e2e-a --json
 t "status 显示实际监听的端口" ok '"listen":["127.0.0.1:18080"]' -- F status e2e-a api --json
 t "status 带配置的健康检查端口" ok '"port":"18080"' -- F status e2e-a api --json
 t "status 其他端口算附加端口" ok '"extra":[{"addr":"*:18719"}]' -- F status e2e-a api --json
@@ -363,13 +342,10 @@ run2=$(grep -o '"release":"[^"]*","id":"[^"]*"' <<<"$runs" | head -1 | sed 's/.*
 has "找到 v2 那次运行的归档" "-" "${rel2:-}${run2:-}"
 t "归档的日志文件是那次运行写的" ok "started v2" -- F logs e2e-b api --release "$rel2" --run "$run2" --file
 t "归档的 journald 是那次运行期间的" ok "listening 18080 v2" -- F logs e2e-b api --release "$rel2" --run "$run2"
-nov1() { ! F logs e2e-b api --release "$rel2" --run "$run2" | grep -q "listening 18080 v1"; }
-t "归档的 journald 不含别的运行" ok "" -- nov1
+t_lacks "归档的 journald 不含别的运行" "listening 18080 v2" "listening 18080 v1" -- F logs e2e-b api --release "$rel2" --run "$run2"
 t "当前运行的日志文件从这次运行开始" ok "started v1" -- F logs e2e-b api --file
-nov2() { ! F logs e2e-b api --file | grep -q "started v2"; }
-t "当前运行的日志文件里没有上一个版本的内容" ok "" -- nov2
-nov2j() { ! F logs e2e-b api | grep -q "listening 18080 v2"; }
-t "当前运行的 journald 从这次运行开始" ok "" -- nov2j
+t_lacks "当前运行的日志文件里没有上一个版本的内容" "started v1" "started v2" -- F logs e2e-b api --file
+t_lacks "当前运行的 journald 从这次运行开始" "listening 18080" "listening 18080 v2" -- F logs e2e-b api
 t "--log 指定日志文件" ok "started v1" -- F logs e2e-b api --log logs/api.log
 t "以前运行的日志和程序放在一起（versions/<版本>/logs/，更早的在 .ferry/versions/<版本>/runs/）" ok "api.log" -- dx b "ls /opt/e2e/apps/api/versions/$rel2/logs/ /opt/e2e/.ferry/apps/api/versions/$rel2/runs/*/logs/ 2>/dev/null; true"
 t "以前运行的日志交给 root，运行用户只能读" ok "root:demo 640" -- dx b "stat -c '%U:%G %a' /opt/e2e/apps/api/versions/$rel2/logs/api.log /opt/e2e/.ferry/apps/api/versions/$rel2/runs/*/logs/api.log 2>/dev/null; true"
@@ -499,6 +475,7 @@ NLOG=$OUT/notify.log
 : > "$NLOG"
 "$OUT/recv$(go env GOEXE)" 127.0.0.1:18799 "$NLOG" &
 NRECV=$!
+e2e_register_pid "$NRECV"
 for i in $(seq 1 40); do curl -s -o /dev/null -X POST http://127.0.0.1:18799/ready && break; sleep 0.25; done
 : > "$NLOG"
 export FERRY_NOTIFY="webhook:http://127.0.0.1:18799/hook wecom:http://127.0.0.1:18799/wecom"
@@ -537,7 +514,7 @@ t "加 --yes 照常执行（CI）" ok "" -- FP restart e2e-a hk --yes
 t "重启后照常运行" ok "UP" -- hk
 
 step "服务器告警（ferry monitor）：服务器上定时检查，出现、恢复时各发一次"
-docker cp "$OUT/recv-linux" ferry-e2e-a:/usr/local/bin/recv >/dev/null
+docker cp "$OUT/recv-linux" "$containerPrefix-a:/usr/local/bin/recv" >/dev/null
 dx a 'rm -f /tmp/alerts.log; setsid /usr/local/bin/recv 127.0.0.1:18798 /tmp/alerts.log >/dev/null 2>&1 < /dev/null &'
 # 告警发到服务器上的 recv（地址是服务器上看到的）
 MON() { local FERRY_NOTIFY="webhook:http://127.0.0.1:18798/alert"; export FERRY_NOTIFY; F monitor "$@"; }
@@ -562,9 +539,9 @@ t "恢复了：发恢复通知" ok "已恢复：应用 hk 停了" -- monrun
 dx a 'systemctl restart e2e-hk.service'
 t "不是部署引起的重启：提醒一次" ok "应用 hk 重启过" -- monrun
 deployed() {
-  F deploy e2e-a hk --skip-build >/dev/null 2>&1
-  local before; before=$(nlines)
-  dx a '/usr/local/lib/ferry/ferry-monitor monitor-run' >/dev/null
+  F deploy e2e-a hk --skip-build >/dev/null 2>&1 || return 1
+  local before; before=$(nlines) || return 1
+  dx a '/usr/local/lib/ferry/ferry-monitor monitor-run' >/dev/null || return 1
   [[ $(nlines) == "$before" ]] && echo "没有提醒"
 }
 t "部署引起的重启不提醒" ok "没有提醒" -- deployed
@@ -616,8 +593,7 @@ t "ai-exec run_job：现在运行" ok '"ok":true' -- env FERRY_AI_INPUT='{"app":
 t "ai-exec run_job：不是定时任务" fail "没有应用" -- env FERRY_AI_INPUT='{"app":"nope"}' FERRY_HOME="$OUT/home" "$FERRY" -c "$OUT/job.yaml" ai-exec e2e-a run_job --scope mcp-e2e
 t "停止：关掉定时器" ok "" -- JF stop e2e-a tick --yes
 t "定时器关了" ok "inactive" -- dx a 'systemctl is-active jb-tick-schedule.timer || true'
-nojob() { JF monitor e2e-a check 2>&1 | grep -q "定时任务 tick" || echo "没有报 tick"; }
-t "停着时告警不报它" ok "没有报 tick" -- nojob
+t_lacks "停着时告警不报它" "" "定时任务 tick" -- JF monitor e2e-a check
 t "启动：打开定时器" ok "" -- JF start e2e-a tick
 t "定时器又开着了" ok "active" -- dx a 'systemctl is-active jb-tick-schedule.timer'
 JF stop e2e-a tick --yes >/dev/null 2>&1
@@ -682,6 +658,7 @@ RONLOG=$OUT/ro-notify.log
 : > "$RONLOG"
 "$OUT/recv$(go env GOEXE)" 127.0.0.1:18797 "$RONLOG" &
 RONRECV=$!
+e2e_register_pid "$RONRECV"
 for i in $(seq 1 40); do curl -s -o /dev/null -X POST http://127.0.0.1:18797/ready && break; sleep 0.25; done
 : > "$RONLOG"
 rcnt() { echo "=$( (grep -c "^$1 " "$RONLOG" || true) | tr -d ' \r')="; }
@@ -926,10 +903,10 @@ sed -e 's#out/##g' -e '/identityFile:/d' "$E2E/ferry.yaml" > "$OUT/ci.yaml"
 CIKEY=$(cat "$OUT/id_test")
 FC() { FERRY_HOME="$OUT/ci-home" FERRY_SSH_KEY="$CIKEY" "$FERRY" -c "$OUT/ci.yaml" "$@"; }
 t "没核对过主机公钥时拒绝连接" fail "未知主机" -- FC status e2e-a hk
-t "--accept-new-host-key 记下主机公钥，用环境变量里的私钥登录" ok '"active"' -- FC status e2e-a hk --json --accept-new-host-key
+t "--accept-new-host-key 记下主机公钥，用环境变量里的私钥登录" ok '"active":"active"' -- FC status e2e-a hk --json --accept-new-host-key
 t "CI 里部署（--yes，不询问）" ok "部署完成" -- FC deploy e2e-a hk --skip-build --yes
 CIKEY=$(base64 -w0 "$OUT/id_test")
-t "私钥写成 base64 也行" ok '"active"' -- FC status e2e-a hk --json
+t "私钥写成 base64 也行" ok '"active":"active"' -- FC status e2e-a hk --json
 CIKEY=garbage
 t "私钥不对时说明来自哪个环境变量" fail "环境变量 FERRY_SSH_KEY" -- FC status e2e-a hk
 
@@ -954,7 +931,7 @@ cp "$OUT/demo-v2" "$OUT/slow"
 t "断开后本机报告连接中断" fail "服务器上这次操作会继续做完" -- cutmid
 t "服务器上照常做完：运行新版本 v2" ok "UP v2" -- health a 18094
 t "部署历史记下了这次的结果（两次部署都成功）" ok "=2=" -- dx a 'echo "=$(grep "\"app\":\"slow\"" /opt/e2e/.ferry/history.jsonl | grep -c "\"result\":\"OK\"")="'
-t "之后的操作照常（锁已释放）" ok '"active"' -- F status e2e-a slow --json
+t "之后的操作照常（锁已释放）" ok '"active":"active"' -- F status e2e-a slow --json
 t "断开的那次部署也清掉了上传目录" ok "=0=" -- dx a 'echo "=$(ls /opt/e2e/.ferry/incoming | wc -l)="'
 
 step "预检：运行用户能否访问单元里用到的文件"
@@ -1010,8 +987,7 @@ t "单元文件用 java-17 链接" ok "/usr/local/lib/ferry/runtimes/java-17/bin
 t "java-17 指向安装的 JDK" ok "jdk-17.0.99_9-x64" -- dx a 'readlink /usr/local/lib/ferry/runtimes/java-17'
 t "JDK 目录内的符号链接保留" ok "JAVA_VERSION" -- dx a 'cat /usr/local/lib/ferry/runtimes/java-17/legal/LICENSE'
 t "JDK 归 root、他人不可写" ok "root 755" -- dx a 'stat -c "%U %a" /usr/local/lib/ferry/runtimes/jdk-17.0.99_9-x64/bin/java'
-nojdk() { ! F deploy e2e-a rt --skip-build 2>&1 | grep -q "上传 JDK"; }
-t "第二次部署不再上传 JDK" ok "" -- nojdk
+t_lacks "第二次部署不再上传 JDK" "部署完成" "上传 JDK" -- F deploy e2e-a rt --skip-build
 t "自定义 ferryDir：e2e-b 的 agent 在 /opt/ferry-tools" ok "ferry-agent-" -- dx b 'ls /opt/ferry-tools'
 t "自定义 ferryDir 也能安装 JDK" ok "部署完成" -- F deploy e2e-b rt --skip-build
 t "e2e-b 的 JDK 在 /opt/ferry-tools/runtimes" ok "/opt/ferry-tools/runtimes/java-17/bin/java" -- dx b 'grep ExecStart /etc/systemd/system/e2e-rt.service'
@@ -1081,8 +1057,7 @@ t "status：站点作为服务，显示主端口" ok '"listen":["*:18090"]' -- F
 t "访问日志和这个版本放在一起（running/logs）" ok "GET /api/health" -- dx a 'cat /opt/e2e/apps/site/running/logs/access.log'
 t "站点文件在 running/www" ok "site v1" -- dx a 'cat /opt/e2e/apps/site/running/www/index.html'
 echo '<h1>site v2</h1>' > "$OUT/site/index.html"
-nonginx() { ! F deploy e2e-a site --skip-build 2>&1 | grep -q "上传 nginx"; }
-t "第二次部署不再上传 nginx" ok "" -- nonginx
+t_lacks "第二次部署不再上传 nginx" "部署完成" "上传 nginx" -- F deploy e2e-a site --skip-build
 t "新版本生效" ok "site v2" -- dx a 'curl -s 127.0.0.1:18090/'
 t "回滚" ok "" -- F rollback e2e-a site
 t "回滚后是旧版本" ok "site v1" -- dx a 'curl -s 127.0.0.1:18090/'
@@ -1125,18 +1100,32 @@ t "回滚不动共用目录" ok "U1" -- dx a 'curl -s 127.0.0.1:18099/uploads/u1
 t "保留的路径不对时部署前就停下" fail "不能保留" -- F deploy e2e-a kp --skip-build --keep-files '{"kp":[{"path":".ferry"}]}'
 
 step "不停机发布（zeroDowntime）：新版本在另一个端口启动、就绪后再停旧的"
-docker cp "$E2E/zd_traffic.sh" ferry-e2e-a:/tmp/zt.sh >/dev/null
+docker cp "$E2E/zd_traffic.sh" "$containerPrefix-a:/tmp/zt.sh" >/dev/null
 zdget() { dx a 'curl -s --max-time 3 http://127.0.0.1:18101/health'; }
-# zdwith <命令…>：一边执行一边每 50 毫秒经 nginx 请求一次，结束后说有几次失败
+# zdwith <命令…>：一边执行一边每 40 毫秒经 nginx 请求一次（同时发起跨越切流窗口的慢请求验证 drain），要求全程完成标记、请求数与正文全部合格
 zdwith() {
-  local i out rc
-  dx a 'setsid sh /tmp/zt.sh http://127.0.0.1:18101/health 400 >/dev/null 2>&1 < /dev/null &'
-  sleep 0.5
+  local id=$RANDOM$RANDOM out rc sample slow_ok=1
+  dx a "rm -f /tmp/zt-$id /tmp/zt-$id.stop /tmp/zt-slow-$id && setsid sh /tmp/zt.sh http://127.0.0.1:18101/health /tmp/zt-$id /tmp/zt-$id.stop >/dev/null 2>&1 < /dev/null &"
+  # 启动后台慢请求循环（每轮耗时 1.2s，确保覆盖新旧槽位切换瞬间，检验 drain: 2s 不中断在途长连接）
+  dx a "setsid sh -c 'while [ ! -e /tmp/zt-$id.stop ]; do r=\$(curl -sS --max-time 5 \"http://127.0.0.1:18101/slow?ms=1200\" 2>&1 || echo FAIL); echo \"\$r\" >> /tmp/zt-slow-$id; done' >/dev/null 2>&1 < /dev/null &"
+  sleep 0.4
   out=$("$@" 2>&1)
   rc=$?
-  for i in $(seq 1 120); do dx a 'grep -q done /tmp/zt 2>/dev/null' && break; sleep 0.5; done
+  dx a "touch /tmp/zt-$id.stop" || true
+  for _ in $(seq 1 80); do dx a "grep -qx done /tmp/zt-$id 2>/dev/null" && break; sleep 0.2; done
+  sleep 1.5
+  sample=$(dx a "cat /tmp/zt-$id 2>/dev/null || true")
+  if dx a "test ! -s /tmp/zt-slow-$id || grep -qv '^SLOW_OK v' /tmp/zt-slow-$id"; then
+    slow_ok=0
+    echo "在途慢请求异常：$(dx a "cat /tmp/zt-slow-$id 2>/dev/null || true")"
+  fi
+  dx a "rm -f /tmp/zt-$id /tmp/zt-$id.stop /tmp/zt-slow-$id" || true
   echo "$out"
-  echo "请求 $(dx a 'grep -c "^[0-9]" /tmp/zt') 次，失败 $(dx a 'grep -v "^200$" /tmp/zt | grep -vc "^done$"') 次"
+  if zd_verify_sample "$sample" 15 "UP v" && (( slow_ok == 1 )); then
+    echo "ZD_SAMPLE_OK"
+  else
+    return 1
+  fi
   return "$rc"
 }
 cp "$OUT/demo-v1" "$OUT/zd"
@@ -1146,15 +1135,15 @@ t "经 nginx 访问到 v1" ok "UP v1" -- zdget
 t "槽位 a 在运行、开机自启" ok "active enabled" -- dx a 'echo $(systemctl is-active e2e-zd.service) $(systemctl is-enabled e2e-zd.service)'
 t "running 是指向版本目录的链接" ok "versions/" -- dx a 'readlink /opt/e2e/apps/zd/running'
 cp "$OUT/demo-v2" "$OUT/zd"
-t "部署 v2 时一直有请求：一次都没失败" ok "失败 0 次" -- zdwith F deploy e2e-a zd --skip-build
+t "部署 v2 时持续请求与在途慢请求均一次未失败" ok "ZD_SAMPLE_OK" -- zdwith F deploy e2e-a zd --skip-build
 t "换到了 v2" ok "UP v2" -- zdget
 t "新版本在槽位 b，旧的停了、不再开机自启" ok "active inactive disabled" -- dx a 'echo $(systemctl is-active e2e-zd-b.service) $(systemctl is-active e2e-zd.service) $(systemctl is-enabled e2e-zd.service)'
-t "先启动新版本再停旧版本，中间等了 drain" ok "等 2 秒再停旧版本" -- grep -A60 '### 部署 v2 时一直有请求' "$LOG"
+t "先启动新版本再停旧版本，中间等了 drain" ok "等 2 秒再停旧版本" -- grep -A60 '### 部署 v2 时持续请求' "$LOG"
 cp "$OUT/demo-bad" "$OUT/zd"
 t "新版本起不来：部署失败" fail "旧版本一直在运行，没有中断" -- zdwith F deploy e2e-a zd --skip-build
-t "失败的部署期间请求也没失败" ok "失败 0 次" -- grep -A40 '### 新版本起不来' "$LOG"
+t "失败的部署期间持续请求与在途慢请求均零失败" ok "ZD_SAMPLE_OK" -- grep -A60 '### 新版本起不来' "$LOG"
 t "还是 v2" ok "UP v2" -- zdget
-t "回滚时也一直有请求：一次都没失败" ok "失败 0 次" -- zdwith F rollback e2e-a zd -y
+t "回滚时持续请求与在途慢请求也一次未失败" ok "ZD_SAMPLE_OK" -- zdwith F rollback e2e-a zd -y
 t "回到 v1（槽位 a）" ok "UP v1" -- zdget
 t "状态按正在用的槽位" ok '"unit":"e2e-zd.service"' -- F status e2e-a zd --json
 t "日志看正在用的槽位" ok "listening 18102 v1" -- F logs e2e-a zd -n 20
@@ -1165,8 +1154,9 @@ t "重启后照常" ok "UP v1" -- zdget
 step "HTTPS 证书（Pebble：Let's Encrypt 的测试用证书服务，HTTP 验证）"
 # Pebble 和它的 DNS（把 www.e2e.test 解析到 e2e-a）放在一个网络里；e2e-a 信任 Pebble 的证书（连它的 https 接口）
 docker network create ferry-e2e-net >/dev/null 2>&1
-docker network connect ferry-e2e-net ferry-e2e-a >/dev/null 2>&1
-AIP=$(docker inspect -f '{{(index .NetworkSettings.Networks "ferry-e2e-net").IPAddress}}' ferry-e2e-a)
+e2e_register_network "ferry-e2e-net"
+docker network connect ferry-e2e-net "$containerPrefix-a" >/dev/null 2>&1
+AIP=$(docker inspect -f '{{(index .NetworkSettings.Networks "ferry-e2e-net").IPAddress}}' "$containerPrefix-a")
 docker rm -f ferry-e2e-chall ferry-e2e-pebble >/dev/null 2>&1
 cat > "$OUT/pebble.json" <<'EOS'
 {"pebble": {"listenAddress": "0.0.0.0:14000", "managementListenAddress": "0.0.0.0:15000",
@@ -1176,35 +1166,43 @@ EOS
 docker run -d --name ferry-e2e-chall --network ferry-e2e-net ghcr.io/letsencrypt/pebble-challtestsrv:latest   -defaultIPv6 "" -defaultIPv4 "$AIP" >/dev/null || die "启动 pebble-challtestsrv 失败"
 docker run -d --name ferry-e2e-pebble --network ferry-e2e-net --network-alias pebble -e PEBBLE_VA_NOSLEEP=1 -e PEBBLE_WFE_NONCEREJECT=0   -v "$OUT/pebble.json:/ferry/pebble.json" ghcr.io/letsencrypt/pebble:latest -config /ferry/pebble.json -dnsserver ferry-e2e-chall:8053 >/dev/null   || die "启动 pebble 失败"
 docker cp ferry-e2e-pebble:/test/certs/pebble.minica.pem "$OUT/pebble.minica.pem" >/dev/null
-docker cp "$OUT/pebble.minica.pem" ferry-e2e-a:/etc/pki/ca-trust/source/anchors/pebble.pem >/dev/null
+docker cp "$OUT/pebble.minica.pem" "$containerPrefix-a:/etc/pki/ca-trust/source/anchors/pebble.pem" >/dev/null
 dx a 'update-ca-trust'
 for i in $(seq 1 30); do dx a 'curl -s -o /dev/null https://pebble:14000/dir' && break; sleep 1; done
-tlsget() { dx a "curl -sv --max-time 5 --resolve www.e2e.test:443:127.0.0.1 --cacert /dev/null -k https://www.e2e.test/ 2>&1"; }
+dx a 'curl -fsS --cacert /etc/pki/ca-trust/source/anchors/pebble.pem https://pebble:15000/roots/0 > /etc/pki/ca-trust/source/anchors/pebble-acme-root.pem && update-ca-trust'
+tlsget() { dx a "curl -sv --max-time 5 --cacert /etc/pki/ca-trust/source/anchors/pebble-acme-root.pem --resolve www.e2e.test:443:127.0.0.1 https://www.e2e.test/ 2>&1"; }
+tlscert_fp() { dx a "openssl s_client -connect 127.0.0.1:443 -servername www.e2e.test </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256"; }
 t "部署 tls（站点在 80，https 在 443）：申请到证书" ok "证书已换上" -- F deploy e2e-a tls --skip-build
 t "先用临时证书启动，站点起来之后再申请" ok "先用自签名的临时证书启动" -- grep -A60 '### 部署 tls（站点在 80' "$LOG"
 t "HTTP 验证通过" ok "www.e2e.test 验证通过" -- grep -A60 '### 部署 tls（站点在 80' "$LOG"
-t "https 访问到站点" ok "<h1>site v" -- tlsget
+t "https 严格校验证书链与域名访问到站点" ok "<h1>site v" -- tlsget
 t "证书是证书服务签发的" ok "issuer: CN=Pebble" -- tlsget
+t "错误域名访问 https 被证书 SAN 校验拒绝" fail "" -- dx a "curl -fsS --max-time 5 --cacert /etc/pki/ca-trust/source/anchors/pebble-acme-root.pem --resolve wrong.e2e.test:443:127.0.0.1 https://wrong.e2e.test/"
 t "http 跳到 https" ok "301 https://www.e2e.test/" -- dx a 'curl -s -o /dev/null -w "%{http_code} %{redirect_url}" -H "Host: www.e2e.test" http://127.0.0.1/'
 t "私钥只有 root 和运行用户的组能读" ok "root:demo 640" -- dx a 'stat -c "%U:%G %a" /opt/e2e/.ferry/apps/tls/tls/privkey.pem'
 t "装上了每天续期的定时器" ok "enabled" -- dx a 'systemctl is-enabled ferry-acme.timer'
 t "再部署：证书还有效，不重新申请" ok "证书有效到" -- F deploy e2e-a tls --skip-build
 t "续期：没到期不续" ok "证书有效到" -- dx a '/usr/local/lib/ferry/ferry-acme acme-renew'
+tls_fp1=$(tlscert_fp)
 t "续期：--force 重新申请并重新加载 nginx" ok "证书已换上" -- dx a '/usr/local/lib/ferry/ferry-acme acme-renew --force'
-t "换上新证书后照常访问" ok "<h1>site v" -- tlsget
+tls_fp2=$(tlscert_fp)
+t "强制续期后对端实际返回新的叶证书指纹" ok "" -- test -n "$tls_fp1" -a -n "$tls_fp2" -a "$tls_fp1" != "$tls_fp2"
+t "换上新证书后严格 TLS 校验照常访问" ok "<h1>site v" -- tlsget
 
 source "$E2E/backend_https.sh"
 docker rm -f ferry-e2e-chall ferry-e2e-pebble >/dev/null 2>&1
+docker network disconnect ferry-e2e-net "$containerPrefix-a" >/dev/null 2>&1 || true
+docker network rm ferry-e2e-net >/dev/null 2>&1 || true
 
 step "密码登录"
 F secret delete e2e-pw >/dev/null 2>&1
 t "没有密码：返回需要密码（GUI 据此弹框）" fail '"password-required"' -- F status e2e-pw --json
 t "密码错误：返回密码被拒绝" fail '"password-rejected"' -- withpw wrong-pw F status e2e-pw --json
-t "环境变量提供密码" ok '"active"' -- withpw ferry-e2e-pw F status e2e-pw --json
+t "环境变量提供密码" ok '"active":"active"' -- withpw ferry-e2e-pw F status e2e-pw --json
 t "secret set（从环境变量读值）" ok "" -- env FERRY_SECRET_VALUE=ferry-e2e-pw FERRY_HOME="$OUT/home" "$FERRY" -c "$E2E/ferry.yaml" secret set e2e-pw
 t "secret status" ok '"stored":true' -- F secret status e2e-pw --json
 t "secret list 只列账户" ok 'deployer@127.0.0.1:2223' -- F secret list --json
-t "从系统凭据库取密码" ok '"active"' -- F status e2e-pw --json
+t "从系统凭据库取密码" ok '"active":"active"' -- F status e2e-pw --json
 
 step "生成密钥对并配置免密登录"
 cp "$E2E/ferry.yaml" "$OUT/kg.yaml"
@@ -1214,7 +1212,7 @@ t "配置写入 identityFile、去掉 auth: password" ok "kg_key" -- grep -A6 '^
 noauth() { ! grep -A8 '^  e2e-pw:' "$OUT/kg.yaml" | grep -q 'auth: password'; }
 t "配置里不再有 auth: password" ok "" -- noauth
 F secret delete e2e-pw >/dev/null 2>&1
-t "删掉密码后用私钥免密登录" ok '"active"' -- FK status e2e-pw --json
+t "删掉密码后用私钥免密登录" ok '"active":"active"' -- FK status e2e-pw --json
 t "再次 keygen：复用私钥，不重复安装" ok '"installed":false' -- withpw ferry-e2e-pw FK keygen e2e-pw --key "$OUT/kg_key" --json
 t "authorized_keys 里只有一条 ferry 公钥" ok "1" -- dx b 'grep -c " ferry:" /home/deployer/.ssh/authorized_keys'
 t "authorized_keys 权限 600" ok "600" -- dx b 'stat -c %a /home/deployer/.ssh/authorized_keys'
@@ -1235,7 +1233,7 @@ t "ferry.yaml 没改" ok "identityFile: out/id_test" -- grep -A4 '^  e2e-a:' "$O
 t "原来的配置不受影响（本机设置按配置文件分开）" ok '"keyMissing":false' -- F inspect --json
 t "密码登录的目标：配置这台电脑的免密登录，记到本机设置" ok '"localUpdated":true' -- withpw ferry-e2e-pw FO keygen e2e-pw --local --json
 t "私钥放在数据目录的 keys 下" ok "e2e-e2e-pw_ed25519" -- ls "$OUT/home/keys"
-t "不用密码、用这台电脑的私钥登录" ok '"active"' -- FO status e2e-pw --json
+t "不用密码、用这台电脑的私钥登录" ok '"active":"active"' -- FO status e2e-pw --json
 t "ferry.yaml 里还是密码登录" ok "auth: password" -- grep -A6 '^  e2e-pw:' "$OUT/other/ferry.yaml"
 t "local 列出两个目标的本机设置" ok "e2e-pw" -- FO local
 t "改用密码登录（本机设置）" ok "" -- FO local set e2e-b --password
@@ -1286,7 +1284,7 @@ kg2=$(withpw ferry-e2e-pw FN keygen e2e-pw --local --json 2>&1)
 has "用同一个密码接着执行：成功，记到本机设置" '"localUpdated":true' "$kg2"
 has "复用第一次生成的私钥" '"generated":false' "$kg2"
 has "这次装上了公钥" '"installed":true' "$kg2"
-t "不用密码登录" ok '"active"' -- FN status e2e-pw --json
+t "不用密码登录" ok '"active":"active"' -- FN status e2e-pw --json
 dx b "sed -i '/ ferry:/d' /home/deployer/.ssh/authorized_keys"
 
 step "数据目录与设置"
@@ -1331,7 +1329,7 @@ sed -i 's#: out/#: #' "$OUT/pool.yaml"
 P="$OUT/pool.yaml"
 
 n0=$(accepted a)
-t "第一次操作建立连接" ok '"active"' -- srun status e2e-a api -c "$P"
+t "第一次操作建立连接" ok '"active":"active"' -- srun status e2e-a api -c "$P"
 t "pool 显示已连接" ok '"connected":true' -- srun pool -c "$P"
 t "releases 复用连接" ok "复用已有连接" -- srun releases e2e-a api -c "$P"
 t "history 复用连接" ok '"ok":true' -- srun history e2e-a -c "$P"
@@ -1383,7 +1381,7 @@ has "共享连接视角：当前连接标为 self" '"origin":"self","originLabel
 step "常驻连接：断线重连、配置变化、手动断开、空闲断开"
 dx a "pkill -f '^sshd(-session)?: root' || true"
 sleep 1
-t "服务器断开后，下次操作自动重新连接" ok '"active"' -- srun status e2e-a api -c "$P"
+t "服务器断开后，下次操作自动重新连接" ok '"active":"active"' -- srun status e2e-a api -c "$P"
 fp=$(F hostkey e2e-a --json | grep -o 'SHA256:[A-Za-z0-9+/=]*' | head -1)
 sed -i "s#^    port: 2222#    port: 2222\n    hostKey: $fp#" "$P"
 t "配置改了（固定主机公钥）：建立新连接" ok "127.0.0.1:2222）" -- srun status e2e-a api -c "$P"
@@ -1392,7 +1390,7 @@ n=$(grep -o '127.0.0.1:2222' <<<"$list" | wc -l)
 has "旧连接已关闭，只剩一条" "=1=" "=$n="
 t "断开 e2e-a" ok '"disconnected":true' -- srun disconnect e2e-a -c "$P"
 t "断开后显示未连接" ok '"target":"e2e-a","connected":false' -- srun pool -c "$P"
-t "e2e-b 建立连接" ok '"active"' -- srun status e2e-b api -c "$P"
+t "e2e-b 建立连接" ok '"active":"active"' -- srun status e2e-b api -c "$P"
 # 取消：持续输出的日志，收到第一行后取消
 cid=c$RANDOM$RANDOM
 printf '{"id":"%s","op":"run","args":["logs","e2e-b","api","-f","-n","5","-c",%s]}\n' "$cid" "$(jsq "$P")" >&"$SRV_IN"
@@ -1657,7 +1655,7 @@ echo "$* MYSQL_PWD=$MYSQL_PWD" > /tmp/mysqldump-seen
 echo "-- fake dump"
 EOS
 chmod 755 $p/bin/mysqld $p/bin/mysql $p/bin/mysqldump && cd /tmp/mysqlpkg && tar -cJf /tmp/mysql-8.4.10-linux-glibc2.17-x86_64-minimal.tar.xz mysql-8.4.10-linux-glibc2.17-x86_64-minimal'
-docker cp ferry-e2e-a:/tmp/mysql-8.4.10-linux-glibc2.17-x86_64-minimal.tar.xz "$OUT/pkg/" >/dev/null
+docker cp "$containerPrefix-a:/tmp/mysql-8.4.10-linux-glibc2.17-x86_64-minimal.tar.xz" "$OUT/pkg/" >/dev/null
 cp "$OUT/pkg/sentinel-dashboard-1.8.10.jar" "$OUT/pkg/sentinel.jar"
 swpw() { FERRY_SOFTWARE_PASSWORD=$1 "${@:2}"; }
 t "导入 Sentinel 安装包" ok "已导入 sentinel 1.8.10" -- F software lib import "$OUT/pkg/sentinel-dashboard-1.8.10.jar"
@@ -1889,6 +1887,7 @@ F software remove e2e-a redis-chg --purge >/dev/null 2>&1
 mkdir -p "$OUT/repo" && echo rpm-via-ferry > "$OUT/repo/redis.rpm"
 python -m http.server 18931 --bind 127.0.0.2 --directory "$OUT/repo" >/dev/null 2>&1 &
 REPOPID=$!
+e2e_register_pid "$REPOPID"
 for i in $(seq 1 40); do curl -s -m 1 -o /dev/null http://127.0.0.2:18931/redis.rpm && break; sleep 0.25; done
 dx a 'cat > /usr/local/bin/dnf <<"EOS"
 #!/bin/sh
@@ -1934,8 +1933,11 @@ dx a 'rm -rf /opt/ferry-software /tmp/mysqlpkg /tmp/mysql-init-seen.sql'
 step "离线 DEB 系统包：真实的 apt（Ubuntu 目标）"
 UB_IMAGE=ferry-e2e:ubuntu2204
 if ! docker build -q -t "$UB_IMAGE" -f "$E2E/Dockerfile.ubuntu" "$E2E" >/dev/null; then
-  docker image inspect "$UB_IMAGE" >/dev/null 2>&1 || die "构建 Ubuntu 镜像失败"
-  echo "  ! docker build 失败，改用本机已有的 $UB_IMAGE 镜像"
+  if [[ ${E2E_OFFLINE:-0} == 1 ]] && docker image inspect "$UB_IMAGE" >/dev/null 2>&1; then
+    echo "  ! E2E_OFFLINE=1：改用本机已有的 $UB_IMAGE 镜像"
+  else
+    die "构建 Ubuntu 镜像失败（离线调试可显式指定 E2E_OFFLINE=1）"
+  fi
 fi
 docker rm -f "$containerPrefix-u" >/dev/null 2>&1
 docker run -d --name "$containerPrefix-u" --privileged --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw \
@@ -2262,7 +2264,7 @@ t "服务以新用户运行" ok "nuser" -- dx a 'ps -o user= -p $(systemctl show
 dx a 'systemctl disable --now nu-nua >/dev/null 2>&1; true'
 
 step "端口与防火墙（假的 firewall-cmd、ufw）"
-docker cp "$E2E/fakefirewalld.sh" ferry-e2e-a:/usr/local/bin/firewall-cmd >/dev/null
+docker cp "$E2E/fakefirewalld.sh" "$containerPrefix-a:/usr/local/bin/firewall-cmd" >/dev/null
 dx a 'chmod 755 /usr/local/bin/firewall-cmd; rm -rf /var/lib/fakefw; systemd-run --unit=porttest -E PORT=16500 /usr/local/bin/demoserver >/dev/null 2>&1; sleep 1'
 pr=$(F port e2e-a --json 2>&1)
 has "firewalld 在运行，看默认路由网卡的区域" '"kind":"firewalld","active":true,"manage":true,"zone":"public"' "$pr"
@@ -2290,7 +2292,7 @@ dx a 'echo stopped > /var/lib/fakefw/state'
 t "firewalld 没运行：只显示" ok '"kind":"firewalld","active":false,"manage":false' -- F port e2e-a --json
 t "firewalld 没运行：不替用户放行" fail "没有运行" -- F port open e2e-a 16500 -y
 dx a 'rm -rf /usr/local/bin/firewall-cmd /var/lib/fakefw'
-docker cp "$E2E/fakeufw.sh" ferry-e2e-a:/usr/local/bin/ufw >/dev/null
+docker cp "$E2E/fakeufw.sh" "$containerPrefix-a:/usr/local/bin/ufw" >/dev/null
 dx a 'chmod 755 /usr/local/bin/ufw'
 t "ufw：放行" ok "放行 16500/tcp 完成" -- F port open e2e-a 16500 -y
 t "ufw 规则加上了" ok "allow 16500/tcp" -- dx a 'cat /var/lib/fakeufw/rules'
@@ -2315,7 +2317,7 @@ esac
 EOS
 chmod 755 /usr/local/bin/docker'
 pr=$(F port e2e-a --json 2>&1)
-has "能在 DOCKER-USER 里拦，拦默认路由的网卡" '"dockerGuard":{"ok":true,"iface":"eth0"}' "$pr"
+has "能在 DOCKER-USER 里拦，拦默认路由的网卡" '"dockerGuard":{"ok":true,"iface":"eth0","ifaces":["eth0"]}' "$pr"
 has "compose 的容器：文件、目录、服务、容器端口" '"container":"shop-db-1","ctrPort":3306,"manager":"compose","composeFile":"/opt/shop/docker-compose.yml","composeDir":"/opt/shop","composeService":"db"' "$pr"
 has "1Panel 的容器" '"container":"1Panel-redis-x","ctrPort":6379,"manager":"1Panel"' "$pr"
 t "关闭 Docker 端口" ok "关闭 3306/tcp 完成" -- F port close e2e-a 3306 -y
@@ -2338,7 +2340,7 @@ t "没有 DOCKER-USER：拦不了" fail "DOCKER-USER" -- F port close e2e-a 3306
 dx a 'rm -f /usr/local/bin/docker'
 
 step "打开防火墙、只在内部网卡上监听（假的 firewalld、ufw）"
-docker cp "$E2E/fakefirewalld.sh" ferry-e2e-a:/usr/local/bin/firewall-cmd >/dev/null
+docker cp "$E2E/fakefirewalld.sh" "$containerPrefix-a:/usr/local/bin/firewall-cmd" >/dev/null
 dx a 'chmod 755 /usr/local/bin/firewall-cmd; ln -sf /usr/local/bin/firewall-cmd /usr/local/bin/firewall-offline-cmd
 rm -rf /var/lib/fakefw /tmp/docker-starts; firewall-cmd --state >/dev/null; echo stopped > /var/lib/fakefw/state
 printf "[Unit]\nDescription=fake firewalld\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/usr/local/bin/firewall-cmd --start\nExecStop=/usr/local/bin/firewall-cmd --stop\n[Install]\nWantedBy=multi-user.target\n" > /etc/systemd/system/firewalld.service
@@ -2367,7 +2369,7 @@ t "放行规则留在永久配置里" ok "16500/tcp" -- dx a 'cat /var/lib/fakef
 t "关了以后：所有端口都不拦、又能打开" ok '"why":"firewalld 装了但没有运行：所有端口都不拦","enable":true' -- F port e2e-a --json
 t "已经关着：不用再关" ok "已经是关着的" -- F port disable e2e-a -y
 dx a 'systemctl disable --now firewalld >/dev/null 2>&1; systemctl stop docker; rm -f /etc/systemd/system/firewalld.service /etc/systemd/system/docker.service /usr/local/bin/firewall-cmd /usr/local/bin/firewall-offline-cmd /tmp/docker-starts; rm -rf /var/lib/fakefw; systemctl daemon-reload'
-docker cp "$E2E/fakeufw.sh" ferry-e2e-a:/usr/local/bin/ufw >/dev/null
+docker cp "$E2E/fakeufw.sh" "$containerPrefix-a:/usr/local/bin/ufw" >/dev/null
 dx a 'chmod 755 /usr/local/bin/ufw; rm -rf /var/lib/fakeufw; mkdir -p /var/lib/fakeufw; touch /var/lib/fakeufw/inactive'
 t "ufw 没启用：Ferry 能打开" ok '"kind":"ufw","active":false,"manage":false,"why":"ufw 装了但没有启用：所有端口都不拦","enable":true' -- F port e2e-a --json
 t "ufw：打开" ok "防火墙已打开（ufw）" -- F port enable e2e-a --allow 16500 -y
@@ -2384,7 +2386,7 @@ t "表格里写明网卡" ok "192.168.199.1（virbr9）" -- F port e2e-a
 dx a 'kill $(cat /run/sshd-e2e.pid); ip link del virbr9; true'
 
 step "安装与认证卸载防火墙（firewalld / 冲突保护 / 挑战码与单次令牌）"
-docker cp "$E2E/fakefirewalld.sh" ferry-e2e-a:/tmp/e2e-fakefirewalld.sh >/dev/null
+docker cp "$E2E/fakefirewalld.sh" "$containerPrefix-a:/tmp/e2e-fakefirewalld.sh" >/dev/null
 dx a 'rm -rf /var/lib/fakefw /var/lib/fakefw-pkg; mkdir -p /var/lib/fakefw-pkg
 cat > /usr/local/bin/rpm <<"EOS"
 #!/bin/sh
@@ -2532,7 +2534,7 @@ t "终端那边也断了" ok "" -- gone "$SSH1"
 kill "$SSH1" "$SSH2" "$SSH3" 2>/dev/null
 
 step "互斥"
-docker exec -d ferry-e2e-a flock /opt/e2e/.ferry/lock sleep 8
+docker exec -d "$containerPrefix-a" flock /opt/e2e/.ferry/lock sleep 8
 sleep 1
 cp "$OUT/demo-v1" "$OUT/api"
 t "部署被锁拒绝" fail "正在进行" -- F deploy e2e-a api --skip-build
@@ -2541,6 +2543,3 @@ t "restart 等锁后完成" ok "restart 完成" -- F restart e2e-a api
 
 source "$E2E/app_secrets.sh"
 source "$E2E/team_secrets.sh"
-
-# ---------------------------------------------------------------- 结束
-finish

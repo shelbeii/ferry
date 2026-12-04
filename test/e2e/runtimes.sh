@@ -86,9 +86,9 @@ app.MapGet("/health", () => "FERRY_NET " + RuntimeInformation.FrameworkDescripti
 app.Run();
 EOF
 echo '<configuration><packageSources><clear /></packageSources></configuration>' > "$OUT/runtime-apps/dotnet-src/NuGet.Config"
-docker cp "$OUT/runtime-apps/dotnet-src" ferry-e2e-a:/tmp/ferry-dotnet-src || die "上传 .NET 测试源码失败"
+docker cp "$OUT/runtime-apps/dotnet-src" "$containerPrefix-a:/tmp/ferry-dotnet-src" || die "上传 .NET 测试源码失败"
 dx a "cd /tmp/ferry-dotnet-src && DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_GENERATE_ASPNET_CERTIFICATE=false DOTNET_NOLOGO=1 '$sdk' publish --configuration Release -o /tmp/ferry-dotnet-test --configfile NuGet.Config" || die "构建 .NET 测试应用失败"
-docker cp ferry-e2e-a:/tmp/ferry-dotnet-test/. "$OUT/runtime-apps/dotnet" || die "复制 .NET 测试产物失败"
+docker cp "$containerPrefix-a:/tmp/ferry-dotnet-test/." "$OUT/runtime-apps/dotnet" || die "复制 .NET 测试产物失败"
 
 cat > "$OUT/runtime-project.yaml" <<EOF
 version: 1
@@ -151,3 +151,59 @@ t "卸载未引用的基础 .NET Runtime" ok '已卸载' -- RR software runtime 
 t "卸载基础 .NET Runtime 后 ASP.NET 应用仍可用" ok 'FERRY_NET' -- health a 18512
 t "安装写入审计" ok 'runtime-install' -- RP audit jdk-a --kind runtime-install --json
 t "卸载写入审计" ok 'runtime-uninstall' -- RP audit jdk-a --kind runtime-uninstall --json
+
+step "真实 HotSpot JVM：真实发行包安装、真实字节码 JAR 增量拼装（zipx）与回滚"
+realJreTar="$E2E/.cache/real-temurin-21-x64.tar.gz"
+if [[ ! -s $realJreTar ]]; then
+  mkdir -p "$E2E/.cache"
+  if ! docker image inspect eclipse-temurin:21-jre >/dev/null 2>&1; then
+    docker pull --platform linux/amd64 eclipse-temurin:21-jre >> "$LOG" 2>&1 || die "拉取 eclipse-temurin:21-jre 失败"
+  fi
+  MSYS_NO_PATHCONV=1 docker run --rm --platform linux/amd64 eclipse-temurin:21-jre \
+    tar -C /opt/java -czf - --transform 's|^openjdk|jdk-21-real|' openjdk > "$realJreTar.tmp" \
+    && mv "$realJreTar.tmp" "$realJreTar" || die "提取真实 Temurin 21 JRE 归档失败"
+fi
+(
+  cd "$ROOT" || exit 1
+  go run ./test/e2e/mkrealjar "$OUT/real-java-v1.jar" v1 &&
+    go run ./test/e2e/mkrealjar "$OUT/real-java-v2.jar" v2
+) || die "生成真实 JVM 测试 JAR 失败"
+cp "$OUT/real-java-v1.jar" "$OUT/real-java.jar"
+
+cat > "$OUT/real-jvm-project.yaml" <<EOF
+version: 1
+project: e2e-real-jvm
+targets:
+  jdk-a:
+    host: 127.0.0.1
+    port: ${jdkPortA##*:}
+    identityFile: id_test
+    ferryDir: /opt/e2e-real-jvm-tools
+    runAs: demo
+    confirm: false
+apps:
+  - name: real-java
+    type: java
+    artifact: {path: real-java.jar}
+    service:
+      runtime: {java: 21}
+      env: {PORT: "18513"}
+      health: {http: "http://127.0.0.1:18513/health", contains: FERRY_REAL_JVM, timeout: 30s}
+EOF
+RJ() { FERRY_HOME="$OUT/real-jvm-home" "$FERRY" -c "$OUT/real-jvm-project.yaml" "$@"; }
+
+t "核对真实 JVM 测试项目的 SSH 主机密钥" ok '已记录' -- RJ trust jdk-a --yes
+t "导入真实 Temurin 21 Linux x64 运行时归档" ok 'jdk-21.' -- RJ runtime import "$realJreTar"
+t "使用真实 HotSpot JVM 首次部署可执行 JAR（v1）" ok '部署完成' -- RJ deploy jdk-a real-java --skip-build
+t "服务器上安装的 bin/java 为真实 ELF 二进制而非脚本桩" ok 'ELF' -- dx a 'head -c 4 /opt/e2e-real-jvm-tools/runtimes/java-21/bin/java | tr -d "\177"'
+t "真实 HotSpot JVM 执行字节码并读取嵌套 BOOT-INF/lib/dep.jar（v1）" ok 'OpenJDK 64-Bit Server VM v1 dep-shared-ok' -- health a 18513
+cp "$OUT/real-java-v2.jar" "$OUT/real-java.jar"
+real_v2_out=$(RJ deploy jdk-a real-java --skip-build 2>&1)
+real_v2_rc=$?
+printf '\n### 真实 JVM v2 zipx 增量部署\n%s\n(rc=%d)\n' "$real_v2_out" "$real_v2_rc" >> "$LOG"
+t "真实 JAR v2 部署成功" ok '' -- test "$real_v2_rc" -eq 0
+has "真实 JAR v2 命中 zipx 依赖增量复用" '复用缓存' "$real_v2_out"
+t "增量拼装后的 JAR 在真实 HotSpot JVM 上运行并读取嵌套依赖（v2）" ok 'OpenJDK 64-Bit Server VM v2 dep-shared-ok' -- health a 18513
+t "真实 JVM 应用回滚到 v1" ok '回滚完成' -- RJ rollback jdk-a real-java
+t "回滚后真实 HotSpot JVM 恢复运行 v1" ok 'OpenJDK 64-Bit Server VM v1 dep-shared-ok' -- health a 18513
+RJ stop jdk-a real-java --yes >/dev/null 2>&1 || true

@@ -4,7 +4,7 @@
 # 不会修改本机 Ferry 数据目录或真实服务器（FERRY_HOME 与凭据库均完全隔离）。
 set -uo pipefail
 cd "$(dirname "$0")"
-winpwd() { pwd -W 2>/dev/null || pwd; }
+source "./lib.sh"
 E2E=$(winpwd)
 ROOT=$(cd ../.. && winpwd)
 OUT=$E2E/out/docker-e2e
@@ -14,44 +14,12 @@ export FERRY_KEYRING_SERVICE=ferry-e2e-docker-test
 IMAGE=ferry-e2e:docker
 CTR=ferry-e2e-docker-host
 SSH_PORT=2229
-PASS=0
-FAILED=0
 
 rm -rf "$OUT"
 mkdir -p "$OUT/home" "$OUT/agents" "$OUT/app" "$OUT/compose" "$OUT/job"
 : > "$LOG"
-
-step() { printf '\n== %s\n' "$*"; }
-die() { echo "错误：$*" >&2; exit 2; }
-
-finish() {
-  if [[ ${KEEP:-} != 1 ]]; then
-    docker rm -f "$CTR" >/dev/null 2>&1
-  fi
-  printf '\n通过 %d，失败 %d（详细输出：%s）\n' "$PASS" "$FAILED" "$LOG"
-  (( FAILED == 0 ))
-}
-trap finish EXIT
-
-t() {
-  local desc=$1 want=$2 needle=$3
-  shift 4
-  local out rc good=1
-  out=$("$@" 2>&1)
-  rc=$?
-  printf '\n### %s\n$ %s\n%s\n(rc=%d)\n' "$desc" "$*" "$out" "$rc" >> "$LOG"
-  [[ $want == ok && $rc -ne 0 ]] && good=0
-  [[ $want == fail && $rc -eq 0 ]] && good=0
-  [[ -n $needle && $out != *"$needle"* ]] && good=0
-  if (( good )); then
-    PASS=$((PASS + 1))
-    echo "  ✔ $desc"
-  else
-    FAILED=$((FAILED + 1))
-    echo "  ✗ $desc（rc=$rc，期望 $want${needle:+，包含「$needle」}）"
-    echo "$out" | tail -n 20 | sed 's/^/      /'
-  fi
-}
+e2e_register_container "$CTR"
+e2e_enable_finish_trap
 
 dx() { docker exec "$CTR" sh -c "$1"; }
 F() { FERRY_HOME="$OUT/home" FERRY_AGENT_DIR="$OUT/agents" "$FERRY" -c "$OUT/ferry.yaml" "$@"; }
@@ -238,7 +206,8 @@ apps:
       ports: ["127.0.0.1:\${port}:8080"]
       stopTimeout: 10s
     service:
-      zeroDowntime: {ports: [18610, 18611], drain: 1s}
+      user: demo
+      zeroDowntime: {ports: [18610, 18611], listen: 18609, drain: 1s}
       health: {http: "http://127.0.0.1:\${port}/health", timeout: 30s, stable: 1s}
 
   - name: task
@@ -312,7 +281,11 @@ t "容器重启后读取到轮换后的新密钥" ok '' -- expect_digest 18601 T
 t "status 显示运行中且健康" ok '健康' -- F status dhost api
 t "app-info 包含容器详情与已应用密钥名" ok '"appliedSecrets":["TEST_TOKEN"]' -- F app-info dhost api --json
 t "logs 可直接读取容器标准输出" ok 'docker-demo listening' -- F logs dhost api -n 50
-t "portcheck 无自冲突" ok '' -- F status dhost api --json
+t_lacks "已部署容器再次 changes 预览（portcheck）不会误报端口自冲突" '"app":"api"' '"ports":[' -- F changes dhost api --json
+dx "docker run -d --name port-occupier -p 127.0.0.1:18699:8080 ferry-e2e-base:local >/dev/null"
+sed 's/18601/18699/g' "$OUT/ferry.yaml" > "$OUT/ferry-conflict.yaml"
+t "其他容器占用目标端口时 changes 预览（portcheck）准确报出容器占用冲突" ok '端口 18699 已被 Docker 容器' -- env FERRY_HOME="$OUT/home" FERRY_AGENT_DIR="$OUT/agents" "$FERRY" -c "$OUT/ferry-conflict.yaml" changes dhost api --json
+dx "docker rm -f port-occupier >/dev/null 2>&1 || true"
 t "software 列表保留第三方容器且不泄露 Ferry 托管容器" ok '' -- bash -c 'out=$(FERRY_HOME="'"$OUT/home"'" "'"$FERRY"'" -c "'"$OUT/ferry.yaml"'" software dhost --json); [[ "$out" == *"thirdparty-demo"* && "$out" != *"e2edock-api"* ]]'
 t "部署 transfer: registry（pull: never）纯镜像应用" ok '部署完成' -- F deploy dhost regapp -y
 t "registry 应用日志正常输出" ok 'registry-ok' -- F logs dhost regapp -n 20
@@ -322,13 +295,31 @@ t "回滚 api 到上一版本" ok '回滚完成' -- F rollback dhost api -y
 t "回滚后恢复上一版本的密钥" ok '' -- expect_digest 18601 TEST_TOKEN secret_v1
 
 step "2. type: docker 不停机双槽位发布（zeroDowntime）与定时任务（job）"
+NGX=$E2E/.cache/nginx-1.30.5-x86_64-linux
+if [[ ! -s $NGX ]]; then
+  mkdir -p "$E2E/.cache"
+  curl -fsSL -o "$NGX.tmp" https://jirutka.github.io/nginx-binaries/nginx-1.30.5-x86_64-linux && mv "$NGX.tmp" "$NGX" || die "下载 nginx 失败"
+fi
+t "导入静态 nginx 供 Docker 不停机前置代理使用" ok 'nginx' -- F runtime import --nginx "$NGX"
+docker cp "$E2E/zd_traffic.sh" "$CTR:/tmp/zt.sh" >/dev/null
 printf 'zd-v1\n' > "$OUT/app/version.txt"
-t "部署 zdapi v1（槽位 a）" ok '部署完成' -- F deploy dhost zdapi -y
-t "zdapi 槽位 a（18610）响应 UP zd-v1" ok 'UP zd-v1' -- dx "curl -fsS http://127.0.0.1:18610/health"
+t "部署 zdapi v1（槽位 a + 统一监听 18609）" ok '部署完成' -- F deploy dhost zdapi -y
+t "zdapi 统一入口（18609）响应 UP zd-v1" ok 'UP zd-v1' -- dx "curl -fsS http://127.0.0.1:18609/health"
 
 printf 'zd-v2\n' > "$OUT/app/version.txt"
-t "部署 zdapi v2（不停机切换到槽位 b）" ok '部署完成' -- F deploy dhost zdapi -y
-t "zdapi 槽位 b（18611）响应 UP zd-v2" ok 'UP zd-v2' -- dx "curl -fsS http://127.0.0.1:18611/health"
+docker_zd_cutover() {
+  local sample
+  dx "rm -f /tmp/dzt /tmp/dzt.stop && setsid sh /tmp/zt.sh http://127.0.0.1:18609/health /tmp/dzt /tmp/dzt.stop >/dev/null 2>&1 < /dev/null &"
+  sleep 0.4
+  F deploy dhost zdapi -y || { dx "touch /tmp/dzt.stop" || true; return 1; }
+  dx "touch /tmp/dzt.stop"
+  for _ in $(seq 1 80); do dx "grep -qx done /tmp/dzt 2>/dev/null" && break; sleep 0.2; done
+  sample=$(dx "cat /tmp/dzt 2>/dev/null || true")
+  zd_verify_sample "$sample" 15 "UP zd-"
+}
+t "部署 zdapi v2 期间统一入口持续请求零失败" ok '失败 0 次' -- docker_zd_cutover
+t "zdapi 统一入口（18609）已切换到 UP zd-v2" ok 'UP zd-v2' -- dx "curl -fsS http://127.0.0.1:18609/health"
+t "zdapi 槽位 b（18611）响应 UP zd-v2 且旧槽位 a 已停用" ok 'UP zd-v2' -- bash -c 'docker exec "'"$CTR"'" curl -fsS http://127.0.0.1:18611/health && ! docker exec "'"$CTR"'" curl -fsS --max-time 1 http://127.0.0.1:18610/health >/dev/null 2>&1'
 
 t "部署 Docker 定时任务 task" ok '部署完成' -- F deploy dhost task -y
 t "手动触发 Docker 定时任务运行一次" ok '' -- F run-job dhost task
@@ -395,7 +386,10 @@ t "部署 Compose 栈 v1（本地 build + oneShot migrate + secrets + \${data}�
   FC_secret FERRY_SECRET_STACK_CMP_SECRET cmp_sec1 deploy dhost stack -v -y
 t "Compose api 返回 UP cmp-v1" ok 'UP cmp-v1' -- dx "curl -fsS http://127.0.0.1:18621/health"
 t "Compose api 收到未转义的原始密钥（保留 \$、反引号、引号与首尾空格）" ok '' -- expect_digest 18621 CMP_SECRET cmp_sec1
-t "Compose status 返回子服务状态（oneShot exit 0 正常）" ok '"composeServices"' -- FC status dhost stack --json
+cmp_status=$(FC status dhost stack --json 2>&1)
+has "Compose status 包含 running 的 api 子服务" '"service":"api"' "$cmp_status"
+has "Compose status 包含 oneShot migrate 子服务" '"service":"migrate"' "$cmp_status"
+has "Compose stack 整体处于 active 运行态" '"active":"active"' "$cmp_status"
 t "Compose app-info 列出已应用密钥名" ok '"appliedSecrets":["CMP_SECRET"]' -- FC app-info dhost stack --json
 t "Compose 按子服务 api 读取容器日志" ok 'docker-demo listening' -- FC logs dhost stack --service api -n 50
 t "Compose 按子服务 api 搜索关键字日志" ok 'docker-demo listening' -- FC logs dhost stack --service api --grep listening

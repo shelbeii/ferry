@@ -53,8 +53,8 @@ EnvironmentFile=$envDir/*.conf
 ExecStart=/bin/sh -c 'exec "\$\${FERRY_TEST_NODE}" --version'
 EOF
 dx b "install -d -m 0700 '$envDir'" || die "创建环境文件测试目录失败"
-docker cp "$OUT/runtime-detail.env" "ferry-e2e-b:$envDir/runtime.conf" || die "准备环境文件失败"
-docker cp "$OUT/$unit" "ferry-e2e-b:/etc/systemd/system/$unit" || die "准备引用运行环境的单元失败"
+docker cp "$OUT/runtime-detail.env" "$containerPrefix-b:$envDir/runtime.conf" || die "准备环境文件失败"
+docker cp "$OUT/$unit" "$containerPrefix-b:/etc/systemd/system/$unit" || die "准备引用运行环境的单元失败"
 dx b 'systemctl daemon-reload' || die "重新加载环境文件测试单元失败"
 t "测试服务从未启动" ok 'ActiveState=inactive' -- dx b "systemctl show -p ActiveState '$unit'"
 removeOutput=$(RR software runtime remove jdk-b "$guardNode" --yes 2>&1)

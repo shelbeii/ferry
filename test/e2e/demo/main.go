@@ -9,7 +9,9 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 )
 
 var (
@@ -48,6 +50,14 @@ func main() {
 		port = portFromArgs(os.Args[1:])
 	}
 	http.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprintln(w, "UP", version) })
+	http.HandleFunc("/slow", func(w http.ResponseWriter, r *http.Request) {
+		ms, _ := strconv.Atoi(r.URL.Query().Get("ms"))
+		if ms <= 0 || ms > 10000 {
+			ms = 1000
+		}
+		time.Sleep(time.Duration(ms) * time.Millisecond)
+		fmt.Fprintln(w, "SLOW_OK", version)
+	})
 	http.HandleFunc("/env-digest", func(w http.ResponseWriter, r *http.Request) {
 		value, ok := os.LookupEnv(r.URL.Query().Get("name"))
 		if !ok {
