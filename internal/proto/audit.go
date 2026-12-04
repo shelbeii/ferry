@@ -56,6 +56,7 @@ var AuditKinds = map[string]string{
 	"software-control": "启停软件", "software-config": "改软件配置",
 	"port": "放行 / 关闭端口", "firewall-on": "打开防火墙", "firewall-off": "关闭防火墙",
 	"firewall-install": "安装防火墙", "firewall-uninstall": "卸载防火墙",
+	"ssh-kick":   "断开 SSH 连接",
 	"monitor-on": "打开告警", "monitor-off": "关闭告警",
 	"backup-on": "打开数据备份", "backup-off": "关闭数据备份", "backup-run": "现在备份", "backup-restore": "恢复备份",
 	"backup-fetch": "取回异地备份", "backup-delete": "删除备份",
@@ -144,7 +145,7 @@ func AuditOf(cmd string, q *Request) (kind, object, detail string, ok bool) {
 		return "software-restore", q.Instance, "", true
 	case "swconfig":
 		c := q.SoftwareConfig
-		if c == nil || (c.Operation != "save" && c.Operation != "restore") {
+		if c == nil || (c.Operation != "save" && c.Operation != "restore" && c.Operation != "apply" && c.Operation != "associate") {
 			return "", "", "", false
 		}
 		o := c.Instance
@@ -160,7 +161,15 @@ func AuditOf(cmd string, q *Request) (kind, object, detail string, ok bool) {
 		if pr == "" {
 			pr = "tcp"
 		}
-		return "port", fmt.Sprintf("%d/%s", q.Port, pr), q.Action, true
+		target := fmt.Sprintf("%d/%s", q.Port, pr)
+		if q.PortEnd > q.Port {
+			target = fmt.Sprintf("%d-%d/%s", q.Port, q.PortEnd, pr)
+		}
+		detail := q.Action
+		if q.PortSource != "" {
+			detail += " source=" + q.PortSource
+		}
+		return "port", target, detail, true
 	case "fwenable":
 		return "firewall-on", "", "放行 " + strings.Join(q.Allow, " "), true
 	case "fwdisable":

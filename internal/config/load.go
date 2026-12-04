@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -149,7 +151,7 @@ func (f *File) normalize(setupTarget string) error {
 		if f.Project == "" {
 			f.Project = "connections"
 		}
-		if len(f.Apps) > 0 || len(f.Builds) > 0 {
+		if len(f.Apps) > 0 || len(f.Builds) > 0 || len(f.Backups) > 0 || f.Rollout != nil {
 			bad("kind: connections 的文件里只有 targets")
 		}
 	default:
@@ -181,6 +183,7 @@ func (f *File) normalize(setupTarget string) error {
 		if strings.TrimSpace(b.Command) == "" {
 			bad("builds.%s：command 不能为空", name)
 		}
+		checkBuildLock(b.Lock, "builds."+name, bad)
 	}
 
 	if len(f.Targets) == 0 && f.Kind != KindConnections {
@@ -242,7 +245,9 @@ func (f *File) normalize(setupTarget string) error {
 		if t.FerryDir == t.Root || strings.HasPrefix(t.FerryDir, t.Root+"/apps") {
 			bad("%s：ferryDir 不能是部署目录或在它的 apps 里", where)
 		}
-		if t.RunAs != "" && !reUser.MatchString(t.RunAs) {
+		if t.RunAs == "root" {
+			bad("%s：runAs 不能是 root（服务应以非 root 用户运行）", where)
+		} else if t.RunAs != "" && !reUser.MatchString(t.RunAs) {
 			bad("%s：runAs %q 无效", where, t.RunAs)
 		}
 		switch t.Arch {
@@ -269,8 +274,13 @@ func (f *File) normalize(setupTarget string) error {
 		if t.HostKey != "" && !strings.HasPrefix(t.HostKey, "SHA256:") {
 			bad("%s：hostKey 应为 SHA256:... 格式的指纹", where)
 		}
+		if err := ValidateProxyURL(t.Proxy); err != nil {
+			bad("%s：%v", where, err)
+		}
+		validateJumpSpec(t.Jump, where, bad)
 		checkVars(where+".vars", t.Vars)
 	}
+	validateTargetJumps(f, bad)
 
 	if len(f.Apps) == 0 && f.Kind != KindConnections && setupTarget == "" {
 		bad("至少需要一个 apps")
@@ -307,6 +317,7 @@ func (f *File) normalize(setupTarget string) error {
 			if strings.TrimSpace(a.Build.Inline.Command) == "" {
 				bad("%s：build.command 不能为空", where)
 			}
+			checkBuildLock(a.Build.Inline.Lock, where+".build", bad)
 		}
 		if a.Artifact.Path == "" && !proto.IsContainer(a.Type) {
 			bad("%s：artifact.path 不能为空", where)
@@ -366,29 +377,12 @@ func (f *File) normalize(setupTarget string) error {
 					bad("%s：conflicts 中的 %q 无效", where, c)
 				}
 			}
-			if s.User != "" && !reUser.MatchString(s.User) {
+			if s.User == "root" {
+				bad("%s：service.user 不能是 root（服务应以非 root 用户运行）", where)
+			} else if s.User != "" && !reUser.MatchString(s.User) {
 				bad("%s：user %q 无效", where, s.User)
 			}
-			if p := s.Preflight; p != nil {
-				for _, name := range p.RequiredEnv {
-					if !proto.ValidAppSecretName(name) {
-						bad("%s：service.preflight.requiredEnv 中的变量名 %q 无效", where, name)
-					}
-				}
-				if len(p.Dependencies) > 16 {
-					bad("%s：每个服务最多配置 16 项预检依赖", where)
-				}
-				for _, dep := range p.Dependencies {
-					if strings.TrimSpace(dep.Name) == "" || strings.TrimSpace(dep.Address) == "" {
-						bad("%s：service.preflight.dependencies 需要 name 和 address", where)
-					}
-					switch dep.Protocol {
-					case "", "tcp", "http", "mysql", "redis", "nacos":
-					default:
-						bad("%s：service.preflight.dependencies 的协议 %q 无效", where, dep.Protocol)
-					}
-				}
-			}
+			checkServicePreflight(s.Preflight, where, bad)
 			if s.Runtime != nil {
 				switch {
 				case a.Type != "java":
@@ -482,7 +476,7 @@ func (f *File) normalize(setupTarget string) error {
 					bad("%s：没有设置 static.port 的静态站点不是服务，不需要 service", where)
 				}
 			}
-			normalizeStaticHealth(&st.Health)
+			normalizeStaticHealth(&st.Health, where, bad)
 			if hasServiceExtras(&a.Service) {
 				bad("%s：静态站点的 service 只能设置 unit、user、description", where)
 			}
@@ -547,7 +541,7 @@ func (f *File) normalize(setupTarget string) error {
 		}
 	}
 	checkBackups(f, bad)
-	checkRollout(f.Rollout, bad)
+	checkRollout(f, f.Rollout, bad)
 	return errors.Join(errs...)
 }
 
@@ -556,6 +550,7 @@ func (a *App) RequiresTargetRunAs() bool {
 	if a.Service.User != "" {
 		return false
 	}
+	allHooks := [][]*Hook{a.Hooks.BeforeSwitch, a.Hooks.AfterSwitch, a.Hooks.BeforeRollbackHooks(), a.Hooks.AfterRollbackHooks()}
 	if proto.IsContainer(a.Type) {
 		if a.HTTPS != nil && a.HTTPS.NginxInstance == "" {
 			return true
@@ -563,7 +558,7 @@ func (a *App) RequiresTargetRunAs() bool {
 		if a.Service.ZeroDowntime != nil && a.Service.ZeroDowntime.Listen != "" {
 			return true
 		}
-		for _, hooks := range [][]*Hook{a.Hooks.BeforeSwitch, a.Hooks.AfterSwitch} {
+		for _, hooks := range allHooks {
 			if slices.ContainsFunc(hooks, func(h *Hook) bool { return h != nil && h.User == "" }) {
 				return true
 			}
@@ -573,7 +568,7 @@ func (a *App) RequiresTargetRunAs() bool {
 	if a.Type != "static" {
 		return true
 	}
-	for _, hooks := range [][]*Hook{a.Hooks.BeforeSwitch, a.Hooks.AfterSwitch} {
+	for _, hooks := range allHooks {
 		if slices.ContainsFunc(hooks, func(h *Hook) bool { return h != nil && h.User == "" }) {
 			return true
 		}
@@ -589,8 +584,9 @@ func (f *File) AppRoot(t *Target, a *App) (string, error) {
 	}
 	sc := &Scope{
 		Builtins: map[string]string{"project": f.Project, "target": t.Name, "app": a.Name, "host": t.Host, "root": t.Root},
-		Layers:   []map[string]string{a.Vars, t.Vars, f.Vars},
+		Layers:   f.VarLayers(a.Vars, t.Vars),
 	}
+	f.ApplyBuiltins(sc.Builtins)
 	r, err := sc.Expand(a.Root)
 	if err != nil {
 		return "", err
@@ -618,11 +614,83 @@ func normalizeHealth(h *Health, where string, bad func(string, ...any)) {
 	if h.HTTP != "" && !strings.HasPrefix(h.HTTP, "http://") && !strings.HasPrefix(h.HTTP, "https://") {
 		bad("%s：health.http 必须以 http:// 或 https:// 开头", where)
 	}
+	if h.Timeout < 0 || (h.Timeout > 0 && h.Timeout.Std() < time.Second) {
+		bad("%s：health.timeout 至少 1s（不支持毫秒，当前 %s）", where, h.Timeout.Std())
+	}
+	if h.Stable < 0 || (h.Stable > 0 && h.Stable.Std() < time.Second) {
+		bad("%s：health.stable 不能小于 1s（不支持毫秒，0 表示不要求额外稳定时间，当前 %s）", where, h.Stable.Std())
+	}
 	if h.Timeout == 0 {
 		h.Timeout = Duration(180 * time.Second)
 	}
 	if h.TCP == "" && h.HTTP == "" && h.Stable == 0 {
 		h.Stable = Duration(10 * time.Second)
+	}
+}
+
+var reBuildLock = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+
+func checkBuildLock(lock, where string, bad func(string, ...any)) {
+	if lock == "" {
+		return
+	}
+	if strings.Contains(lock, "..") || !reBuildLock.MatchString(lock) {
+		bad("%s：lock %q 只能包含字母、数字、点、下划线和短横线（不能含 .. 或路径分隔符）", where, lock)
+	}
+}
+
+// CheckServiceDependencyAddress 校验展开后的服务预检依赖地址格式。
+func CheckServiceDependencyAddress(protocol, addr string) error {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return fmt.Errorf("address 不能为空")
+	}
+	switch protocol {
+	case "", "tcp", "mysql", "redis":
+		host, portStr, err := net.SplitHostPort(addr)
+		portNum, perr := strconv.Atoi(portStr)
+		if err != nil || strings.TrimSpace(host) == "" || perr != nil || portNum < 1 || portNum > 65535 {
+			return fmt.Errorf("address 要写成 主机:端口（端口 1～65535，当前 %q）", addr)
+		}
+	case "http", "nacos":
+		u, err := url.Parse(addr)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" {
+			return fmt.Errorf("address 需要 HTTP/HTTPS 地址且不含用户信息和查询参数（当前 %q）", addr)
+		}
+	default:
+		return fmt.Errorf("协议 %q 无效", protocol)
+	}
+	return nil
+}
+
+func checkServicePreflight(p *ServicePreflight, where string, bad func(string, ...any)) {
+	if p == nil {
+		return
+	}
+	for _, name := range p.RequiredEnv {
+		if !proto.ValidAppSecretName(name) {
+			bad("%s：service.preflight.requiredEnv 中的变量名 %q 无效", where, name)
+		}
+	}
+	if len(p.Dependencies) > 16 {
+		bad("%s：每个服务最多配置 16 项预检依赖", where)
+	}
+	for i, dep := range p.Dependencies {
+		addr := strings.TrimSpace(dep.Address)
+		if strings.TrimSpace(dep.Name) == "" || addr == "" {
+			bad("%s：service.preflight.dependencies 需要 name 和 address", where)
+			continue
+		}
+		switch dep.Protocol {
+		case "", "tcp", "mysql", "redis", "http", "nacos":
+			if !strings.Contains(addr, "${") {
+				if err := CheckServiceDependencyAddress(dep.Protocol, addr); err != nil {
+					bad("%s：service.preflight.dependencies[%d].%v", where, i, err)
+				}
+			}
+		default:
+			bad("%s：service.preflight.dependencies 的协议 %q 无效", where, dep.Protocol)
+		}
 	}
 }
 
@@ -732,8 +800,11 @@ func checkServedStatic(f *File, a *App, where string, units map[string]string, b
 		bad("%s：选择 nginxInstance 后不再指定 static.nginx 版本", where)
 	}
 	for _, name := range st.Domains {
-		if !regexp.MustCompile(`^[A-Za-z0-9_.*-]+$`).MatchString(name) {
-			bad("%s：无效站点域名 %q", where, name)
+		if strings.Contains(name, "${") {
+			continue
+		}
+		if _, err := ValidateStaticDomain(name); err != nil {
+			bad("%s：%v", where, err)
 		}
 	}
 	m := rePort.FindStringSubmatch(st.Port)
@@ -789,7 +860,9 @@ func checkServedStatic(f *File, a *App, where string, units map[string]string, b
 	} else if s.Unit != "" {
 		bad("%s：共用 nginx 的站点不需要 service.unit", where)
 	}
-	if s.User != "" && !reUser.MatchString(s.User) {
+	if s.User == "root" {
+		bad("%s：service.user 不能是 root（服务应以非 root 用户运行）", where)
+	} else if s.User != "" && !reUser.MatchString(s.User) {
 		bad("%s：user %q 无效", where, s.User)
 	}
 	// 默认健康检查：首页能打开
@@ -879,9 +952,18 @@ func checkRestart(r *Restart, where string, bad func(string, ...any)) {
 
 var reSeries = regexp.MustCompile(`^\d+\.\d+$`)
 
-func normalizeStaticHealth(h *Health) {
+func normalizeStaticHealth(h *Health, where string, bad func(string, ...any)) {
 	if h.TCP != "" && !strings.Contains(h.TCP, ":") {
 		h.TCP = "127.0.0.1:" + h.TCP
+	}
+	if h.HTTP != "" && !strings.HasPrefix(h.HTTP, "http://") && !strings.HasPrefix(h.HTTP, "https://") {
+		bad("%s：static.health.http 必须以 http:// 或 https:// 开头", where)
+	}
+	if h.Timeout < 0 || (h.Timeout > 0 && h.Timeout.Std() < time.Second) {
+		bad("%s：static.health.timeout 至少 1s（不支持毫秒，当前 %s）", where, h.Timeout.Std())
+	}
+	if h.Stable < 0 || (h.Stable > 0 && h.Stable.Std() < time.Second) {
+		bad("%s：static.health.stable 不能小于 1s（不支持毫秒，当前 %s）", where, h.Stable.Std())
 	}
 	if h.Timeout == 0 {
 		h.Timeout = Duration(30 * time.Second)
@@ -1047,12 +1129,24 @@ func (f *File) LocalPath(p string) string {
 	return filepath.Clean(p)
 }
 
-// checkHooks 部署钩子：命令不能为空，用户名有效，超时不超过 2 小时。
+// checkHooks 部署与回滚钩子：命令不能为空，用户名有效，超时不超过 2 小时，按需密钥须在 service.secrets 中声明。
 func checkHooks(a *App, where string, bad func(string, ...any)) {
+	declared := map[string]bool{}
+	for _, ref := range a.Service.Secrets {
+		if ref.Name != "" {
+			declared[ref.Name] = true
+		}
+	}
 	for _, g := range []struct {
-		name  string
-		hooks []*Hook
-	}{{"beforeSwitch", a.Hooks.BeforeSwitch}, {"afterSwitch", a.Hooks.AfterSwitch}} {
+		name     string
+		rollback bool
+		hooks    []*Hook
+	}{
+		{"beforeSwitch", false, a.Hooks.BeforeSwitch},
+		{"afterSwitch", false, a.Hooks.AfterSwitch},
+		{"beforeRollback", true, a.Hooks.BeforeRollbackHooks()},
+		{"afterRollback", true, a.Hooks.AfterRollbackHooks()},
+	} {
 		for i, h := range g.hooks {
 			at := fmt.Sprintf("%s：hooks.%s[%d]", where, g.name, i)
 			switch {
@@ -1062,6 +1156,25 @@ func checkHooks(a *App, where string, bad func(string, ...any)) {
 				bad("%s：user %q 无效", at, h.User)
 			case h.Timeout < 0 || h.Timeout.Std() > 2*time.Hour:
 				bad("%s：timeout 最多 2h（当前 %s）", at, h.Timeout.Std())
+			case h.Timeout > 0 && h.Timeout.Std() < time.Second:
+				bad("%s：timeout 至少 1s（不支持毫秒，当前 %s）", at, h.Timeout.Std())
+			}
+			if h != nil && g.rollback && h.Once {
+				bad("%s：回滚钩子不支持 once（回滚通常按单台服务器触发，请去掉 once）", at)
+			}
+			if h == nil || !h.Secrets.Any() {
+				continue
+			}
+			if a.Type == "static" {
+				bad("%s：静态站点不支持 hooks.secrets", at)
+				continue
+			}
+			for _, name := range h.Secrets.Names {
+				if !proto.ValidAppSecretName(name) {
+					bad("%s：secrets 中的变量名 %q 无效", at, name)
+				} else if !declared[name] {
+					bad("%s：secrets 中的 %q 未在 service.secrets 中声明", at, name)
+				}
 			}
 		}
 	}
@@ -1099,6 +1212,8 @@ func checkZD(z *ZeroDowntime, where string, bad func(string, ...any)) {
 	}
 	if z.Drain != nil && (*z.Drain < 0 || z.Drain.Std() > 10*time.Minute) {
 		bad("%s.drain 最多 10m（当前 %s）", at, z.Drain.Std())
+	} else if z.Drain != nil && *z.Drain > 0 && z.Drain.Std() < time.Second {
+		bad("%s.drain 写 0 或至少 1s（不支持毫秒，当前 %s）", at, z.Drain.Std())
 	}
 }
 

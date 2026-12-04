@@ -3,10 +3,12 @@ package filetext
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"path"
 	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -14,7 +16,10 @@ import (
 	"golang.org/x/text/encoding/simplifiedchinese"
 )
 
-const Limit = 1 << 20
+const (
+	Limit      = 1 << 20
+	ImageLimit = 4 << 20
+)
 
 const (
 	controlReadOnlyReason = "此文件包含不可见控制字符（预览已用占位符显示），为避免改动原字节，因此只能查看"
@@ -36,6 +41,76 @@ type Document struct {
 	Revision    string `json:"revision,omitempty"` // 完整内容及目标元数据的指纹，保存前校验。
 	BOM         bool   `json:"bom"`
 	LineEnding  string `json:"lineEnding"`
+	ImageMime   string `json:"imageMime,omitempty"` // 二进制图片预览的 MIME 类型（png/jpeg/gif/webp）
+	ImageData   string `json:"imageData,omitempty"` // 二进制图片预览的 base64 数据
+}
+
+// ImageExtMime 根据文件名后缀判断是否为支持安全预览的二进制图片格式（不含 SVG，SVG 作为文本可编辑并前端单独预览）。
+func ImageExtMime(filePath string) string {
+	switch strings.ToLower(path.Ext(filePath)) {
+	case ".png":
+		return "image/png"
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
+	case ".gif":
+		return "image/gif"
+	case ".webp":
+		return "image/webp"
+	default:
+		return ""
+	}
+}
+
+func matchImageMagic(mime string, b []byte) bool {
+	switch mime {
+	case "image/png":
+		return len(b) >= 8 && bytes.Equal(b[:8], []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'})
+	case "image/jpeg":
+		return len(b) >= 3 && b[0] == 0xff && b[1] == 0xd8 && b[2] == 0xff
+	case "image/gif":
+		return len(b) >= 6 && (bytes.HasPrefix(b, []byte("GIF87a")) || bytes.HasPrefix(b, []byte("GIF89a")))
+	case "image/webp":
+		return len(b) >= 12 && bytes.HasPrefix(b, []byte("RIFF")) && bytes.Equal(b[8:12], []byte("WEBP"))
+	}
+	return false
+}
+
+// DecodeImage 若文件是支持的二进制图片格式则编码为 base64 预览文档（上限 4 MiB）。
+func DecodeImage(filePath string, r io.Reader, size int64) (*Document, bool, error) {
+	mime := ImageExtMime(filePath)
+	if mime == "" {
+		return nil, false, nil
+	}
+	if size > ImageLimit {
+		return &Document{
+			Path:        filePath,
+			Size:        size,
+			Limit:       ImageLimit,
+			Unsupported: "图片文件超过 4 MiB 预览上限，请下载后查看。",
+		}, true, nil
+	}
+	b, err := io.ReadAll(io.LimitReader(r, ImageLimit+1))
+	if err != nil {
+		return nil, true, err
+	}
+	if len(b) > ImageLimit {
+		return &Document{
+			Path:        filePath,
+			Size:        size,
+			Limit:       ImageLimit,
+			Unsupported: "图片文件超过 4 MiB 预览上限，请下载后查看。",
+		}, true, nil
+	}
+	if !matchImageMagic(mime, b) {
+		return nil, false, nil
+	}
+	return &Document{
+		Path:      filePath,
+		Size:      size,
+		Limit:     ImageLimit,
+		ImageMime: mime,
+		ImageData: base64.StdEncoding.EncodeToString(b),
+	}, true, nil
 }
 
 const unsupportedMessage = "此文件包含二进制数据或使用了暂不支持的编码，请下载后查看。支持 UTF-8、带 BOM 的 UTF-16 及 GB18030（GBK）文本。"

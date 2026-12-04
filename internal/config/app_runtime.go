@@ -159,6 +159,14 @@ func (f *File) siteDirApp(a *App, r AppRuntime) (*App, error) {
 		// 原来按 Ferry 运行 nginx 的端口生成的默认检查：端口还是那个，状态码放宽
 		h.Status = nil
 	}
-	normalizeStaticHealth(h)
+	var hErr error
+	normalizeStaticHealth(h, "apps."+a.Name, func(format string, args ...any) {
+		if hErr == nil {
+			hErr = fmt.Errorf(format, args...)
+		}
+	})
+	if hErr != nil {
+		return nil, hErr
+	}
 	return a, nil
 }

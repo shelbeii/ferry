@@ -268,5 +268,7 @@ ferry.yaml 写大家共用的配置；这台电脑上不一样的（私钥放在
 - vars.<变量名>：项目变量在这台电脑上的值，所有服务器共用（如源码目录）。只能改 ferry.yaml 的 vars 里已有的变量
 - targets.<服务器>.auth：这台电脑上登录这台服务器的方式，key（私钥或 ssh-agent）或 password（密码存在系统凭据库，由用户在 Ferry 里填，这里不能写密码）
 - targets.<服务器>.identityFile：私钥文件（这台电脑上的路径，相对 ferry.yaml 所在目录，支持 ~）；auth 为 password 时不要写
+- targets.<服务器>.proxy：这台电脑连接这台服务器时使用的 SSH 代理（如 socks5://127.0.0.1:1080 或 http://proxy:8080）
+- targets.<服务器>.jump：这台电脑连接这台服务器时使用的跳板机（目标名、user@host:port 简写或跳板机对象）
 - targets.<服务器>.vars.<变量名>：变量只在这台服务器上的值（JDK、脚本的位置……）。只能改 ferry.yaml 里已有的变量（项目的 vars 或这台服务器的 vars）
-值都是字符串；delete 去掉一项后按 ferry.yaml。`
+除 targets.<服务器>.jump 支持字符串或对象外，其余值都是字符串；delete 去掉一项后按 ferry.yaml。`

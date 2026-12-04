@@ -39,10 +39,10 @@ func ServeEligible(cmd string, req *Request) bool {
 			(req.SoftwareConfig.Operation == "list" || req.SoftwareConfig.Operation == "read")
 	case "backup":
 		return req != nil && req.Backup != nil &&
-			(req.Backup.Action == "" || req.Backup.Action == "status" || req.Backup.Action == "list")
+			(req.Backup.Action == "" || req.Backup.Action == "status" || req.Backup.Action == "list" || req.Backup.Action == "verify")
 	case "monitor":
 		return req != nil && req.Monitor != nil &&
-			(req.Monitor.Action == "" || req.Monitor.Action == "status" || req.Monitor.Action == "check")
+			(req.Monitor.Action == "" || req.Monitor.Action == "status" || req.Monitor.Action == "check" || req.Monitor.Action == "metrics")
 	case "swunit":
 		return req != nil && req.Action == "logs"
 	case "swservice":
@@ -61,6 +61,8 @@ func IsServeHeavy(cmd string, req *Request) bool {
 	switch cmd {
 	case "monitor":
 		return req != nil && req.Monitor != nil && req.Monitor.Action == "check"
+	case "backup":
+		return req != nil && req.Backup != nil && req.Backup.Action == "verify"
 	case "logread":
 		// 无字节偏移、按行号从头扫定位时归入重队列；尾部读取和 AroundOffset 均为 O(1) 轻请求
 		return req != nil && req.Around > 0 && req.AroundOffset == 0

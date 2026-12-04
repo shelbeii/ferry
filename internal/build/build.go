@@ -24,6 +24,7 @@ import (
 
 	"github.com/captain/ferry/internal/config"
 	"github.com/captain/ferry/internal/flock"
+	"github.com/captain/ferry/internal/gitinfo"
 	"github.com/captain/ferry/internal/safe"
 )
 
@@ -65,15 +66,59 @@ func Plan(f *config.File, t *config.Target, apps []*config.App) ([]*Step, error)
 	for _, s := range steps {
 		b := builds[s.Name]
 		base := map[string]string{"project": f.Project, "configDir": f.Dir, "target": t.Name}
+		f.ApplyBuiltins(base)
+		var gitOnce sync.Once
+		var gi gitinfo.Info
+		var resolvedWorkdir string
+		readGit := func() gitinfo.Info {
+			gitOnce.Do(func() {
+				var dirs []string
+				if resolvedWorkdir != "" {
+					dirs = append(dirs, resolvedWorkdir)
+				} else if b.Workdir != "" && !strings.Contains(b.Workdir, "${") {
+					dirs = append(dirs, f.LocalPath(b.Workdir))
+				}
+				if f.Dir != "" {
+					dirs = append(dirs, f.Dir)
+				}
+				for _, d := range dirs {
+					if d == "" {
+						continue
+					}
+					if x := gitinfo.Read(d); x.Commit != "" {
+						gi = x
+						break
+					}
+				}
+			})
+			return gi
+		}
+		dyn := func(name string) (string, bool) {
+			switch name {
+			case "git.commit":
+				return readGit().Commit, true
+			case "git.short":
+				return readGit().ShortHash(), true
+			case "git.branch":
+				return readGit().Branch, true
+			case "git.tag":
+				return readGit().Tag, true
+			default:
+				return "", false
+			}
+		}
 		sc := &config.Scope{
 			Builtins: base,
-			Layers:   []map[string]string{t.Vars, f.Vars},
+			Dynamic:  dyn,
+			Layers:   f.VarLayers(t.Vars),
 			Each: func(name string) (string, error) {
 				var vals []string
 				seen := map[string]bool{}
 				for _, a := range s.Apps {
-					one := &config.Scope{Builtins: map[string]string{"app": a.Name, "project": f.Project, "target": t.Name},
-						Layers: []map[string]string{a.Vars, t.Vars, f.Vars}}
+					oneBase := map[string]string{"app": a.Name, "project": f.Project, "configDir": f.Dir, "target": t.Name}
+					f.ApplyBuiltins(oneBase)
+					one := &config.Scope{Builtins: oneBase, Dynamic: dyn,
+						Layers: f.VarLayers(a.Vars, t.Vars)}
 					v, err := one.Expand("${" + name + "}")
 					if err != nil {
 						return "", fmt.Errorf("应用 %s：%w", a.Name, err)
@@ -87,24 +132,20 @@ func Plan(f *config.File, t *config.Target, apps []*config.App) ([]*Step, error)
 			},
 		}
 		if len(s.Apps) == 1 {
-			// 单个应用的构建可以直接用应用变量
-			sc.Layers = append([]map[string]string{s.Apps[0].Vars}, sc.Layers...)
+			// 单个应用的构建可以直接用应用变量（临时变量 --var 仍居最高优先级）
+			sc.Layers = f.VarLayers(s.Apps[0].Vars, t.Vars)
 			sc.Builtins["app"] = s.Apps[0].Name
 		}
-		cmd, err := sc.Expand(b.Command)
-		if err != nil {
-			return nil, fmt.Errorf("构建 %s：%w", s.Name, err)
-		}
-		s.Command = cmd
-		s.Shell = b.Shell
 		wd := b.Workdir
 		if wd == "" {
 			wd = "."
 		}
+		var err error
 		if wd, err = sc.Expand(wd); err != nil {
 			return nil, fmt.Errorf("构建 %s：%w", s.Name, err)
 		}
 		s.Workdir = f.LocalPath(wd)
+		resolvedWorkdir = s.Workdir
 		// 相对路径按配置文件所在目录计算：配置文件挪了位置，相对路径常会指到磁盘根目录或不存在的目录
 		if st, err := os.Stat(s.Workdir); err != nil || !st.IsDir() {
 			return nil, fmt.Errorf("构建 %s 的目录 %s 不存在（workdir 相对配置文件所在目录 %s；配置文件挪过位置？）", s.Name, s.Workdir, f.Dir)
@@ -112,6 +153,12 @@ func Plan(f *config.File, t *config.Target, apps []*config.App) ([]*Step, error)
 		if filepath.Dir(s.Workdir) == s.Workdir {
 			return nil, fmt.Errorf("构建 %s 的目录是磁盘根目录 %s：检查 workdir 及其中的变量（相对路径按配置文件所在目录 %s 计算，配置文件挪过位置？）", s.Name, s.Workdir, f.Dir)
 		}
+		cmd, err := sc.Expand(b.Command)
+		if err != nil {
+			return nil, fmt.Errorf("构建 %s：%w", s.Name, err)
+		}
+		s.Command = cmd
+		s.Shell = b.Shell
 		env, err := sc.ExpandMap(b.Env)
 		if err != nil {
 			return nil, fmt.Errorf("构建 %s：%w", s.Name, err)

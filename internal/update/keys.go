@@ -12,6 +12,11 @@ var trustedKeys = []ed25519.PublicKey{
 // VerifyTrusted 用编进程序的公钥验签。
 func VerifyTrusted(sums, sig []byte) error { return VerifySums(sums, sig, keys()) }
 
+// VerifyTrustedVersion 用编进程序的公钥验签并校验目标版本（存在 version/vsig 头时）。
+func VerifyTrustedVersion(sums, sig []byte, expectedVersion string) error {
+	return VerifySumsVersion(sums, sig, expectedVersion, keys())
+}
+
 func keys() []ed25519.PublicKey {
 	return append(append([]ed25519.PublicKey{}, trustedKeys...), extraKeys()...)
 }

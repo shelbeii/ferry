@@ -52,14 +52,15 @@ func Check(a *config.App, p string, notBefore time.Time, targetArch string) (*In
 		if !st.IsDir() {
 			return nil, fmt.Errorf("static 产物应是目录：%s", p)
 		}
-		if err := checkStatic(p, a.Artifact.Verify.Static, info); err != nil {
+		ex := Excludes(a)
+		if err := checkStatic(p, a.Artifact.Verify.Static, ex, info); err != nil {
 			return nil, err
 		}
 		if err := checkDirSize(a, p, info); err != nil {
 			return nil, err
 		}
 		if !notBefore.IsZero() {
-			if newest, err := newestFile(p); err == nil && newest.Before(notBefore.Add(-2*time.Second)) {
+			if newest, err := newestFile(p, ex); err == nil && newest.Before(notBefore.Add(-2*time.Second)) {
 				return nil, fmt.Errorf("%s 里的文件都早于本次构建开始时间，构建可能没有输出到这里", p)
 			}
 		}
@@ -259,10 +260,14 @@ func readZipFile(f *zip.File, limit int64) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(rc, limit))
 }
 
-func checkStatic(dir string, v *config.StaticVerify, info *Info) error {
+func checkStatic(dir string, v *config.StaticVerify, exclude []string, info *Info) error {
 	index := "index.html"
 	if v != nil && v.Index != "" {
 		index = v.Index
+	}
+	indexRel := path.Clean(strings.TrimPrefix(filepath.ToSlash(index), "/"))
+	if excluded(indexRel, exclude) {
+		return fmt.Errorf("%s 的入口文件 %s 被 artifact.exclude 排除了", dir, index)
 	}
 	if st, err := os.Stat(filepath.Join(dir, filepath.FromSlash(index))); err != nil || st.IsDir() {
 		return fmt.Errorf("%s 里没有 %s", dir, index)
@@ -270,6 +275,15 @@ func checkStatic(dir string, v *config.StaticVerify, info *Info) error {
 	return filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
+		}
+		if p != dir && len(exclude) > 0 {
+			rel, _ := filepath.Rel(dir, p)
+			if excluded(filepath.ToSlash(rel), exclude) {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
 		}
 		if d.Type()&fs.ModeSymlink != 0 {
 			return fmt.Errorf("静态目录里不能有符号链接：%s", p)
@@ -294,11 +308,23 @@ func checkDirSize(a *config.App, dir string, info *Info) error {
 	return nil
 }
 
-func newestFile(dir string) (time.Time, error) {
+func newestFile(dir string, exclude []string) (time.Time, error) {
 	var newest time.Time
 	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || !d.Type().IsRegular() {
+		if err != nil {
 			return err
+		}
+		if p != dir && len(exclude) > 0 {
+			rel, _ := filepath.Rel(dir, p)
+			if excluded(filepath.ToSlash(rel), exclude) {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+		}
+		if !d.Type().IsRegular() {
+			return nil
 		}
 		fi, err := d.Info()
 		if err == nil && fi.ModTime().After(newest) {
@@ -310,10 +336,15 @@ func newestFile(dir string) (time.Time, error) {
 }
 
 // PackDir 把目录打成 tar.gz（条目排序、路径用 /，不含符号链接）。
-func PackDir(dir, out string) error { return PackDirOnly(dir, out, nil) }
+func PackDir(dir, out string) error { return PackDirOnlyExclude(dir, out, nil, nil) }
 
 // PackDirOnly 同 PackDir，但只放 only 里的文件（路径相对 dir，用 /）；目录全都放。only 为空时放全部文件。
 func PackDirOnly(dir, out string, only map[string]bool) error {
+	return PackDirOnlyExclude(dir, out, only, nil)
+}
+
+// PackDirOnlyExclude 同 PackDirOnly，并跳过匹配 exclude 的文件或目录。
+func PackDirOnlyExclude(dir, out string, only map[string]bool, exclude []string) error {
 	f, err := os.Create(out)
 	if err != nil {
 		return err
@@ -328,17 +359,25 @@ func PackDirOnly(dir, out string, only map[string]bool) error {
 		if p == dir {
 			return nil
 		}
+		rel, rerr := filepath.Rel(dir, p)
+		if rerr != nil {
+			return rerr
+		}
+		relSlash := filepath.ToSlash(rel)
+		if len(exclude) > 0 && excluded(relSlash, exclude) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
 		if d.Type()&fs.ModeSymlink != 0 {
 			return fmt.Errorf("静态目录里不能有符号链接：%s", p)
 		}
 		if d.IsDir() {
 			paths = append(paths, p)
 		} else if d.Type().IsRegular() {
-			if only != nil {
-				rel, err := filepath.Rel(dir, p)
-				if err != nil || !only[filepath.ToSlash(rel)] {
-					return err
-				}
+			if only != nil && !only[relSlash] {
+				return nil
 			}
 			paths = append(paths, p)
 		}

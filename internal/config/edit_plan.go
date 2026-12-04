@@ -166,11 +166,23 @@ func PlanLocalEdit(configPath string, edits []Edit) (*EditPlan, error) {
 		var val any
 		switch e.Op {
 		case "set":
-			var s string
-			if json.Unmarshal(e.Value, &s) != nil {
-				return nil, errors.New(where + "本机设置的值都是字符串")
+			if len(path) == 3 && path[0] == "targets" && path[2] == "jump" {
+				var s string
+				var m map[string]any
+				if json.Unmarshal(e.Value, &s) == nil {
+					val = s
+				} else if json.Unmarshal(e.Value, &m) == nil && m != nil {
+					val = m
+				} else {
+					return nil, errors.New(where + "targets.<服务器>.jump 应为字符串（目标名或 user@host:port）或对象")
+				}
+			} else {
+				var s string
+				if json.Unmarshal(e.Value, &s) != nil {
+					return nil, errors.New(where + "本机设置的值都是字符串")
+				}
+				val = s
 			}
-			val = s
 		case "delete":
 		default:
 			return nil, errors.New(where + "本机设置只能 set 或 delete")
@@ -226,10 +238,10 @@ func localJSON(l *Local) string {
 }
 
 func localPathOK(p []string) error {
-	bad := errors.New("本机设置能改的只有 vars.<变量>、targets.<服务器>.auth、targets.<服务器>.identityFile、targets.<服务器>.vars.<变量>")
+	bad := errors.New("本机设置能改的只有 vars.<变量>、targets.<服务器>.auth、targets.<服务器>.identityFile、targets.<服务器>.proxy、targets.<服务器>.jump、targets.<服务器>.vars.<变量>")
 	switch {
 	case len(p) == 2 && p[0] == "vars":
-	case len(p) == 3 && p[0] == "targets" && (p[2] == "auth" || p[2] == "identityFile"):
+	case len(p) == 3 && p[0] == "targets" && (p[2] == "auth" || p[2] == "identityFile" || p[2] == "proxy" || p[2] == "jump"):
 	case len(p) == 4 && p[0] == "targets" && p[2] == "vars":
 	default:
 		return bad
@@ -352,28 +364,39 @@ var riskyFields = []struct{ prefix, why string }{
 	{"apps.[].hooks", "部署时在服务器上执行的命令"},
 	{"apps.[].service.exec", "服务的启动命令"},
 	{"apps.[].service.execStartPre", "服务启动前执行的命令"},
+	{"apps.[].service.envFile", "服务的环境变量文件"},
+	{"apps.[].service.secrets", "服务的应用密钥声明"},
 	{"apps.[].service.unitExtra", "systemd 单元文件的原样内容"},
 	{"apps.[].service.java", "服务用的 java"},
 	{"apps.[].service.user", "服务以谁的身份运行"},
 	{"apps.[].static.reload", "切换后在服务器上执行的命令"},
 	{"apps.[].static.server", "nginx 的原样配置"},
+	{"apps.[].static.siteDir", "已有站点的网站目录（部署时会替换目录内容）"},
 	{"apps.[].docker.build", "Docker 构建上下文（部署时在这台电脑上执行 docker build）"},
 	{"apps.[].docker.dockerfile", "Docker 构建文件（部署时在这台电脑上执行 docker build）"},
-	{"apps.[].docker.extraArgs", "Docker 容器的附加参数"},
+	{"apps.[].docker.run", "Docker 容器的附加运行参数"},
+	{"apps.[].docker.entrypoint", "Docker 容器的入口命令"},
+	{"apps.[].docker.ports", "Docker 容器的端口映射"},
 	{"apps.[].docker.volumes", "Docker 容器的宿主机目录挂载"},
 	{"apps.[].docker.command", "Docker 容器的启动命令"},
 	{"apps.[].docker.user", "Docker 容器的运行用户"},
 	{"apps.[].docker.network", "Docker 容器的网络模式"},
-	{"apps.[].docker.envFiles", "Docker 容器的宿主机环境变量文件"},
 	{"apps.[].compose.file", "Docker Compose 编排文件"},
 	{"backups.[].command", "以 root 执行的备份命令"},
 	{"backups.[].restore", "以 root 执行的恢复命令"},
+	{"backups.[].envFile", "备份任务的环境变量文件"},
+	{"rollout.drain.before", "摘流命令（滚动发布切换前执行）"},
+	{"rollout.drain.after", "挂流命令（滚动发布完成后执行）"},
+	{"rollout.drain.host", "执行摘流/挂流命令的目标主机"},
 	{"targets.*.host", "服务器地址"},
 	{"targets.*.port", "SSH 端口"},
 	{"targets.*.user", "SSH 用户"},
 	{"targets.*.auth", "登录方式"},
 	{"targets.*.identityFile", "登录用的私钥"},
 	{"targets.*.hostKey", "主机公钥指纹"},
+	{"targets.*.proxy", "SSH 连接代理"},
+	{"targets.*.jump", "SSH 跳板机"},
+	{"targets.*.secretsFrom", "目标的应用密钥来源"},
 	{"targets.*.sudo", "是否用 sudo"},
 	{"targets.*.sudoAuth", "sudo 认证"},
 	{"targets.*.root", "部署根目录"},
@@ -411,8 +434,13 @@ func (p *EditPlan) check() error {
 		}
 		why := ""
 		if p.Local {
-			if len(segs) == 3 && (segs[2] == "auth" || segs[2] == "identityFile") {
-				why = "这台电脑登录服务器的方式"
+			if len(segs) >= 3 {
+				switch segs[2] {
+				case "auth", "identityFile":
+					why = "这台电脑登录服务器的方式"
+				case "proxy", "jump":
+					why = "这台电脑连接服务器的跳板机或代理"
+				}
 			}
 		} else {
 			norm := NormalizePath(segs)

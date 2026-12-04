@@ -146,9 +146,11 @@ type Request struct {
 	SwUnit      string `json:"swUnit,omitempty"`
 	SwContainer string `json:"swContainer,omitempty"`
 
-	// portset：防火墙放行 / 关闭一个端口（Action 为 open / close）
-	Port      int    `json:"port,omitempty"`
-	PortProto string `json:"portProto,omitempty"` // tcp（默认）| udp
+	// portset：防火墙放行 / 关闭 / 持久化端口（Action 为 open / close / persist）
+	Port       int    `json:"port,omitempty"`
+	PortEnd    int    `json:"portEnd,omitempty"`    // 可选端口范围上限（> Port 时表示端口范围，如 8000-8100）
+	PortProto  string `json:"portProto,omitempty"`  // tcp（默认）| udp
+	PortSource string `json:"portSource,omitempty"` // 可选来源 IP / CIDR（如 10.0.0.0/8；空 = 全部来源）
 	// KeepPorts 不许关闭的端口（Ferry 连这台服务器用的 SSH 端口）；sshd 监听的端口 agent 自己找
 	KeepPorts []int `json:"keepPorts,omitempty"`
 	// fwenable：打开防火墙前先放行这些端口（8080/tcp……；SSH 端口 agent 自己加上）；RestartDocker 打开（fwdisable：关闭）后重启 Docker
@@ -160,6 +162,7 @@ type Request struct {
 	FirewallProxy         string   `json:"firewallProxy,omitempty"`         // fwinstall：经本机代理下载时的代理地址
 	FirewallNoProxy       []string `json:"firewallNoProxy,omitempty"`       // fwinstall：服务器直连的软件源主机
 	FirewallAllowChg      bool     `json:"firewallAllowChg,omitempty"`      // fwinstall：允许顺带改动已装的系统包
+	FlushRules            bool     `json:"flushRules,omitempty"`            // fwuninstall：卸载 iptables / nftables 时同时清空当前内核拦截规则
 	FirewallToken         string   `json:"firewallToken,omitempty"`         // fwuninstall：认证通过后服务端签发的一次性令牌
 	FirewallAuthMethod    string   `json:"firewallAuthMethod,omitempty"`    // fwauth-issue：认证方式（sudo-password | ssh-password | key-passphrase | ssh-key-challenge）
 	FirewallChallengeID   string   `json:"firewallChallengeId,omitempty"`   // fwauth-issue：免密密钥认证时的挑战 ID
@@ -203,7 +206,9 @@ type AppSpec struct {
 	SharedDirs []string `json:"sharedDirs,omitempty"` // shared 下要创建的子目录（属主为 User）
 	// ArchiveLogs shared 下的日志目录：切换版本时随离开的版本归档，新的运行从空目录开始
 	ArchiveLogs []string `json:"archiveLogs,omitempty"`
-	DiagLogs    []string `json:"diagLogs,omitempty"` // 启动失败时输出尾部的日志文件（绝对路径）
+	// ArchiveLogsSet 是否在配置中显式设置了 service.archiveLogs（为 true 且 ArchiveLogs 为空时表示明确禁用归档）
+	ArchiveLogsSet bool     `json:"archiveLogsSet,omitempty"`
+	DiagLogs       []string `json:"diagLogs,omitempty"` // 启动失败时输出尾部的日志文件（绝对路径）
 
 	Health Health `json:"health"`
 
@@ -225,7 +230,7 @@ type AppSpec struct {
 	// Keep 部署时保留服务器上的文件、目录（不用包里的），见 KeepItem
 	Keep []KeepItem `json:"keep,omitempty"`
 
-	// Hooks 部署时在服务器上执行的命令（手动回滚时不执行）
+	// Hooks 部署与回滚时在服务器上执行的命令
 	Hooks *Hooks `json:"hooks,omitempty"`
 	// HookEnv / HookEnvFiles 钩子的环境变量：和服务一样的 env、envFile（以 - 开头表示文件不存在也不报错）
 	HookEnv      map[string]string `json:"hookEnv,omitempty"`
@@ -289,12 +294,14 @@ type TLSSpec struct {
 // MonitorSpec 服务器监控（monitor 命令）：服务器上的定时器每隔几分钟检查一次，有问题时发通知。
 // 一台服务器上可以有几个项目各自开着（各自的通知），按「项目 / 目标」区分。
 type MonitorSpec struct {
-	Action      string `json:"action"` // on | off | status | check（只检查、不发通知）| test（发一条测试告警）
+	Action      string `json:"action"` // on | off | status | check（只检查、不发通知）| test（发一条测试告警）| metrics | silence | unsilence
 	Project     string `json:"project"`
 	Target      string `json:"target"`
 	Host        string `json:"host,omitempty"`
 	IntervalMin int    `json:"intervalMin,omitempty"` // 默认 5
 	DiskPct     int    `json:"diskPct,omitempty"`     // 磁盘用到百分之几告警，默认 90
+	InodePct    int    `json:"inodePct,omitempty"`    // inode 用到百分之几告警，默认 90
+	AllMounts   *bool  `json:"allMounts,omitempty"`   // 是否扫描全部真实磁盘挂载点，默认 true
 	CertDays    int    `json:"certDays,omitempty"`    // HTTPS 证书还剩几天告警，默认 14
 	MemPct      int    `json:"memPct,omitempty"`      // 内存用到百分之几告警，默认 90
 	LoadX       int    `json:"loadX,omitempty"`       // 负载（15 分钟平均）超过 CPU 核数的几倍告警，默认 2
@@ -303,6 +310,44 @@ type MonitorSpec struct {
 	Channels []MonitorChannel `json:"channels,omitempty"`
 	// Apps 项目里各应用单元的健康检查（部署时服务器上也会记下最新的；这里给没重新部署过的应用用）
 	Apps []MonitorApp `json:"apps,omitempty"`
+	// SilenceMinutes / SilenceReason 维护静默窗口（action=silence）
+	SilenceMinutes int    `json:"silenceMinutes,omitempty"`
+	SilenceReason  string `json:"silenceReason,omitempty"`
+	// Range 历史指标查询区间（action=metrics）：24h | 7d
+	Range string `json:"range,omitempty"`
+}
+
+// MetricSample 一次 monitor-run 采集的轻量系统资源快照。
+type MetricSample struct {
+	TS           int64   `json:"ts"`
+	CPUPct       float64 `json:"cpuPct"`
+	MemPct       float64 `json:"memPct"`
+	Load1        float64 `json:"load1"`
+	Load5        float64 `json:"load5"`
+	Load15       float64 `json:"load15"`
+	DiskMaxPct   int     `json:"diskMaxPct"`
+	NetRxBps     int64   `json:"netRxBps,omitempty"`
+	NetTxBps     int64   `json:"netTxBps,omitempty"`
+	ProblemCount int     `json:"problemCount,omitempty"`
+}
+
+// MonitorEvent 一次告警触发或恢复的历史事件记录。
+type MonitorEvent struct {
+	Time      time.Time `json:"time"`
+	Action    string    `json:"action"` // alert | recovered
+	Project   string    `json:"project,omitempty"`
+	Target    string    `json:"target,omitempty"`
+	Lines     []string  `json:"lines"`
+	Silenced  bool      `json:"silenced,omitempty"`
+	Delivered bool      `json:"delivered"`
+	Error     string    `json:"error,omitempty"`
+}
+
+// MonitorMetricsResult action=metrics 返回的轻量历史时序指标与告警事件。
+type MonitorMetricsResult struct {
+	Range   string         `json:"range"`
+	Samples []MetricSample `json:"samples"`
+	Events  []MonitorEvent `json:"events,omitempty"`
 }
 
 // MonitorApp 一个应用单元平时也要通过的健康检查。
@@ -322,17 +367,23 @@ type MonitorChannel struct {
 
 // MonitorStatus monitor 的结果：开没开、多久检查一次、上次检查的时间、现在有哪些问题。
 type MonitorStatus struct {
-	On          bool             `json:"on"`
-	IntervalMin int              `json:"intervalMin,omitempty"`
-	DiskPct     int              `json:"diskPct,omitempty"`
-	CertDays    int              `json:"certDays,omitempty"`
-	MemPct      int              `json:"memPct,omitempty"`
-	LoadX       int              `json:"loadX,omitempty"`
-	PingURL     string           `json:"pingUrl,omitempty"`
-	PingError   string           `json:"pingError,omitempty"` // 上次访问 PingURL 失败的原因
-	Channels    []string         `json:"channels,omitempty"`  // 发到哪（只有名字）
-	LastRun     time.Time        `json:"lastRun,omitzero"`
-	Problems    []MonitorProblem `json:"problems"`
+	On            bool             `json:"on"`
+	IntervalMin   int              `json:"intervalMin,omitempty"`
+	DiskPct       int              `json:"diskPct,omitempty"`
+	InodePct      int              `json:"inodePct,omitempty"`
+	AllMounts     *bool            `json:"allMounts,omitempty"`
+	CertDays      int              `json:"certDays,omitempty"`
+	MemPct        int              `json:"memPct,omitempty"`
+	LoadX         int              `json:"loadX,omitempty"`
+	PingURL       string           `json:"pingUrl,omitempty"`
+	PingError     string           `json:"pingError,omitempty"` // 上次访问 PingURL 失败的原因
+	Channels      []string         `json:"channels,omitempty"`  // 发到哪（只有名字）
+	LastRun       time.Time        `json:"lastRun,omitzero"`
+	SilencedUntil time.Time        `json:"silencedUntil,omitzero"`
+	SilenceReason string           `json:"silenceReason,omitempty"`
+	PendingCount  int              `json:"pendingCount,omitempty"`
+	Problems      []MonitorProblem `json:"problems"`
+	RecentEvents  []MonitorEvent   `json:"recentEvents,omitempty"`
 	// Sent test：发出去的通知（名字 → 错误；空 = 成功）
 	Sent map[string]string `json:"sent,omitempty"`
 }
@@ -347,16 +398,18 @@ type MonitorProblem struct {
 
 // BackupSpec 数据备份（backup 命令）。
 //
-//	status  查看：开没开、各项上次备份的结果、有几份
-//	on      打开：记下各项、装上定时器（之后按时备份；部署前要备份的在部署前备份）
-//	off     关闭：去掉定时器，已有的备份文件留着
-//	before  部署前：开着的话同步各项，执行 beforeDeploy 的；没开什么也不做
-//	run     现在备份（Name 空 = 全部）；关着也能用
-//	list    列出备份文件（Name 空 = 全部）
-//	restore 用 File 恢复 Name（先自动备份一份现在的）
-//	delete  删掉 Name 的备份文件 File
-//	remote  列出 Name 传到异地（upload）的备份
-//	fetch   把异地的 File 取回服务器（解密），之后就能用它恢复
+//	status        查看：开没开、各项上次备份的结果、有几份、待补传数
+//	on            打开：记下各项、装上定时器（之后按时备份；部署前要备份的在部署前备份）
+//	off           关闭：去掉定时器，已有的备份文件留着
+//	before        部署前：开着的话同步各项，执行 beforeDeploy 的；没开什么也不做
+//	run           现在备份（Name 空 = 全部）；关着也能用
+//	list          列出备份文件（Name 空 = 全部）
+//	verify        校验备份文件 SHA-256 与 gzip 完整性（Name/File 空 = 全部）
+//	retry-upload  补传之前异地上传失败的备份（Name 空 = 全部）
+//	restore       用 File 恢复 Name（先自动备份一份现在的）
+//	delete        删掉 Name 的备份文件 File
+//	remote        列出 Name 传到异地（upload）的备份
+//	fetch         把异地的 File 取回服务器（解密），之后就能用它恢复
 type BackupSpec struct {
 	Action  string       `json:"action"`
 	Project string       `json:"project"`
@@ -365,13 +418,15 @@ type BackupSpec struct {
 	Items   []BackupItem `json:"items,omitempty"`
 	Name    string       `json:"name,omitempty"`
 	File    string       `json:"file,omitempty"`
+	// Identity 仅 fetch 解密非对称公钥加密备份时在内存中传入的 X25519 私钥，绝不落盘
+	Identity string `json:"identity,omitempty"`
 	// Force restore：恢复前备份现在的数据失败了也照样恢复
 	Force bool `json:"force,omitempty"`
 	// IncludeFiles status：同时返回所有备份文件列表，避免弹窗发两次请求
 	IncludeFiles bool `json:"includeFiles,omitempty"`
 }
 
-// BackupItem 一项备份（配置里的 backups，变量已展开）。Kind：mysql | postgres | paths | command。
+// BackupItem 一项备份（配置里的 backups，变量已展开）。Kind：mysql | postgres | redis | mongodb | sqlite | paths | command。
 type BackupItem struct {
 	Name         string   `json:"name"`
 	Kind         string   `json:"kind"`
@@ -379,8 +434,11 @@ type BackupItem struct {
 	Host         string   `json:"host,omitempty"`
 	Port         int      `json:"port,omitempty"`
 	User         string   `json:"user,omitempty"`
+	AuthSource   string   `json:"authSource,omitempty"`
+	DataDir      string   `json:"dataDir,omitempty"`
+	SQLitePath   string   `json:"sqlitePath,omitempty"`
 	Container    string   `json:"container,omitempty"`
-	Bin          string   `json:"bin,omitempty"` // mysqldump / pg_dump 所在的目录
+	Bin          string   `json:"bin,omitempty"` // mysqldump / pg_dump / redis-cli / mongodump / sqlite3 所在的目录
 	Paths        []string `json:"paths,omitempty"`
 	Command      string   `json:"command,omitempty"`
 	Restore      string   `json:"restore,omitempty"`
@@ -392,23 +450,38 @@ type BackupItem struct {
 	Upload *BackupUpload `json:"upload,omitempty"`
 }
 
-// BackupUpload 异地备份的位置（变量已展开）。访问密钥、加密的密码在 envFile 里，不经过这里。
+// BackupUpload 异地备份的位置（变量已展开）。访问密钥、对称加密密码在 envFile 里；非对称防勒索模式仅需 Recipients 公钥。
 type BackupUpload struct {
-	Endpoint  string `json:"endpoint"`
-	Bucket    string `json:"bucket"`
-	Region    string `json:"region,omitempty"`
-	Prefix    string `json:"prefix"` // 以 / 结尾，如 ferry/shop/prod/
-	PathStyle bool   `json:"pathStyle,omitempty"`
-	Encrypt   bool   `json:"encrypt"`
-	Keep      int    `json:"keep"`
+	Endpoint   string   `json:"endpoint"`
+	Bucket     string   `json:"bucket"`
+	Region     string   `json:"region,omitempty"`
+	Prefix     string   `json:"prefix"` // 以 / 结尾，如 ferry/shop/prod/
+	PathStyle  bool     `json:"pathStyle,omitempty"`
+	Encrypt    bool     `json:"encrypt"`
+	Recipients []string `json:"recipients,omitempty"` // age X25519 公钥（age1...）
+	AppendOnly bool     `json:"appendOnly,omitempty"` // 跳过远端旧备份删除
+	Keep       int      `json:"keep"`
 }
 
-// BackupStatus status / on / off / run 的结果。
+// BackupStatus status / on / off / run / verify / retry-upload 的结果。
 type BackupStatus struct {
-	On    bool               `json:"on"`
-	Dir   string             `json:"dir"` // 备份文件在服务器上的目录
-	Items []BackupItemStatus `json:"items"`
-	Files []BackupFile       `json:"files,omitempty"` // list
+	On             bool                 `json:"on"`
+	Dir            string               `json:"dir"` // 备份文件在服务器上的目录
+	Items          []BackupItemStatus   `json:"items"`
+	Files          []BackupFile         `json:"files,omitempty"`          // list / status --with-files
+	PendingUploads int                  `json:"pendingUploads,omitempty"` // 待补传的异地备份数
+	Verified       []BackupVerifyResult `json:"verified,omitempty"`       // verify 结果
+}
+
+// BackupVerifyResult 单个备份文件的完整性校验结果。
+type BackupVerifyResult struct {
+	Item        string `json:"item"`
+	File        string `json:"file"`
+	OK          bool   `json:"ok"`
+	ExpectedSHA string `json:"expectedSha,omitempty"`
+	ActualSHA   string `json:"actualSha,omitempty"`
+	GzipOK      bool   `json:"gzipOk"`
+	Error       string `json:"error,omitempty"`
 }
 
 // BackupItemStatus 一项的情况。Changed：服务器上记的和现在的配置不一样（重新打开或部署一次就同步了）。
@@ -430,20 +503,24 @@ type BackupRun struct {
 	Error  string    `json:"error,omitempty"`
 	File   string    `json:"file,omitempty"`
 	Size   int64     `json:"size,omitempty"`
+	SHA256 string    `json:"sha256,omitempty"`
 	Sec    float64   `json:"sec"`
 	Reason string    `json:"reason"`
 	// Uploaded 传到了异地的哪里（s3://桶/文件）；UploadError 没传上去的原因（本机的备份是好的）
-	Uploaded    string `json:"uploaded,omitempty"`
-	UploadError string `json:"uploadError,omitempty"`
+	Uploaded      string `json:"uploaded,omitempty"`
+	UploadError   string `json:"uploadError,omitempty"`
+	EncryptedMode string `json:"encryptedMode,omitempty"` // x25519 | scrypt | ""
 }
 
 // BackupFile 服务器上的一个备份文件。
 type BackupFile struct {
-	Item string    `json:"item"`
-	Name string    `json:"name"`
-	Path string    `json:"path"` // 服务器上的路径；异地的是 s3://桶/文件
-	Size int64     `json:"size"`
-	Time time.Time `json:"time"`
+	Item          string    `json:"item"`
+	Name          string    `json:"name"`
+	Path          string    `json:"path"` // 服务器上的路径；异地的是 s3://桶/文件
+	Size          int64     `json:"size"`
+	SHA256        string    `json:"sha256,omitempty"`
+	EncryptedMode string    `json:"encryptedMode,omitempty"`
+	Time          time.Time `json:"time"`
 	// Remote 在异地（remote 列出的）；Local 服务器上已经有同一份了（不用取回）
 	Remote bool `json:"remote,omitempty"`
 	Local  bool `json:"local,omitempty"`
@@ -476,20 +553,27 @@ type Slot struct {
 // ProxyPort nginx 配置里转发到的端口的占位。
 const ProxyPort = "{{FERRY_PORT}}"
 
-// Hooks 部署时在服务器上执行的命令。
+// Hooks 部署与回滚时在服务器上执行的命令。
 //   - BeforeSwitch：新版本放好之后、停止旧版本之前，工作目录是新版本的目录；失败时不切换，线上照旧
 //   - AfterSwitch：新版本就绪之后，工作目录是 running/；失败时回滚（Optional 的只提示）
+//   - BeforeRollback：手动回滚切换之前，工作目录是当前运行目录
+//   - AfterRollback：手动回滚就绪之后，工作目录是 running/
 type Hooks struct {
-	BeforeSwitch []Hook `json:"beforeSwitch,omitempty"`
-	AfterSwitch  []Hook `json:"afterSwitch,omitempty"`
+	BeforeSwitch   []Hook `json:"beforeSwitch,omitempty"`
+	AfterSwitch    []Hook `json:"afterSwitch,omitempty"`
+	BeforeRollback []Hook `json:"beforeRollback,omitempty"`
+	AfterRollback  []Hook `json:"afterRollback,omitempty"`
 }
 
 // Hook 一条命令（sh -c），以 User 的身份执行。
 type Hook struct {
-	Run        string `json:"run"`
-	User       string `json:"user"`
-	TimeoutSec int    `json:"timeoutSec"`
-	Optional   bool   `json:"optional,omitempty"` // 失败只提示，不中止部署
+	Run         string   `json:"run"`
+	User        string   `json:"user"`
+	TimeoutSec  int      `json:"timeoutSec"`
+	Optional    bool     `json:"optional,omitempty"`    // 失败只提示，不中止部署
+	Once        bool     `json:"once,omitempty"`        // 多目标部署时仅在首个待切换目标执行
+	SecretsAll  bool     `json:"secretsAll,omitempty"`  // 注入全部应用密钥（.ferry-secrets.env）
+	SecretNames []string `json:"secretNames,omitempty"` // 仅注入显式声明的密钥名
 }
 
 // Health 就绪判断。TCP、HTTP 都为空时：进程持续运行 StableSec 秒即就绪。
@@ -1444,9 +1528,10 @@ type PortReport struct {
 
 // DockerGuard 拦 Docker 映射端口的外部访问（不经过 firewalld / ufw）。
 type DockerGuard struct {
-	OK    bool   `json:"ok"`
-	Iface string `json:"iface,omitempty"` // 拦从这张网卡（默认路由的网卡）进来的连接
-	Why   string `json:"why,omitempty"`   // 拦不了的原因
+	OK     bool     `json:"ok"`
+	Iface  string   `json:"iface,omitempty"`  // 主外网卡（默认路由的网卡）
+	Ifaces []string `json:"ifaces,omitempty"` // 实际防护的全部外网卡列表（多网卡服务器）
+	Why    string   `json:"why,omitempty"`    // 拦不了的原因
 }
 
 // Firewall 服务器的防火墙。
@@ -1454,17 +1539,25 @@ type Firewall struct {
 	// Kind firewalld | ufw | iptables | nftables；空 = 没找到防火墙
 	Kind   string `json:"kind,omitempty"`
 	Active bool   `json:"active"`
-	// Manage Ferry 能不能放行 / 关闭端口（firewalld、ufw 在运行，而且不是默认放行全部）
+	// Manage Ferry 能不能放行 / 关闭端口（firewalld / ufw / 可安全管理的 iptables）
 	Manage bool   `json:"manage"`
 	Zone   string `json:"zone,omitempty"` // firewalld：查看、改动的区域（默认路由那张网卡的区域）
-	Why    string `json:"why,omitempty"`  // 不能改的原因
+	// Zones firewalld 活跃/可用区域概览（多网卡排查用）
+	Zones []string `json:"zones,omitempty"`
+	Why   string   `json:"why,omitempty"` // 不能改或需注意的原因
 	// Rules 放行的规则（给人看）：ssh、8080/tcp、9000-9100/tcp、3306/tcp 只允许 10.0.0.0/8……
 	Rules []string `json:"rules,omitempty"`
+	// RawRules 防火墙原始规则摘要（供桌面端/排障只读查看，截断至安全上限）
+	RawRules string `json:"rawRules,omitempty"`
+	// PersistHint 持久化方式提示（主要用于 iptables，如 /etc/sysconfig/iptables 或仅运行时）
+	PersistHint string `json:"persistHint,omitempty"`
+	// Uncertain 规则中存在自定义跳转链/集合等无法完全静态判定的内容
+	Uncertain bool `json:"uncertain,omitempty"`
 	// Enable 装了没开、Ferry 能打开（firewalld、ufw）
 	Enable bool `json:"enable,omitempty"`
 	// Disable 在运行、Ferry 能关掉（firewalld、ufw）
 	Disable bool `json:"disable,omitempty"`
-	// Docker 服务器上的 Docker 正在运行（打开、关闭 firewalld 后要重启它，容器的端口映射才正常）
+	// Docker 服务器上的 Docker 正在运行（打开、关闭、卸载 firewalld / iptables 后要重启它，容器的端口映射才正常）
 	Docker bool `json:"docker,omitempty"`
 	// PkgMgr 服务器软件包管理器（dnf | yum | apt-get）；空 = 不支持自动安装 / 卸载防火墙
 	PkgMgr string `json:"pkgMgr,omitempty"`
@@ -1537,9 +1630,10 @@ type PortInfo struct {
 	ComposeDir     string `json:"composeDir,omitempty"`     // compose：工作目录
 	ComposeService string `json:"composeService,omitempty"` // compose：服务名
 	// Firewall 防火墙对它：open 放行 | blocked 拦截 | partial 只放行部分来源；空 = 没有防火墙或看不出来
-	Firewall string `json:"firewall,omitempty"`
-	Rule     string `json:"rule,omitempty"` // 起作用的规则：8080/tcp、服务 http（80/tcp 443/tcp）、范围 8000-8100/tcp……
-	Temp     bool   `json:"temp,omitempty"` // 放行只在这次开机有效（没写进永久配置）
+	Firewall string   `json:"firewall,omitempty"`
+	Rule     string   `json:"rule,omitempty"`    // 起作用的规则：8080/tcp、服务 http（80/tcp 443/tcp）、范围 8000-8100/tcp……
+	Sources  []string `json:"sources,omitempty"` // 只对部分来源放行时的来源 IP / CIDR 列表
+	Temp     bool     `json:"temp,omitempty"`    // 放行只在这次开机有效（没写进永久配置）
 }
 
 // evLabels 事件代码给人看的名称（代码本身留在协议与 --json 输出里，程序按代码判断）。

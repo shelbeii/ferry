@@ -84,6 +84,12 @@ func indexRemove(account string) {
 }
 
 func describe(account string) (kind, label string) {
+	if rest, ok := strings.CutPrefix(account, KindApp+"/"); ok {
+		if rest == "age-identity" {
+			return KindApp, "团队密钥身份（age 私钥）"
+		}
+		return KindApp, rest
+	}
 	for _, k := range []string{KindPassword, KindSudo, KindPassphrase, KindSoftware, KindAI, KindNotify, KindDNS, KindAIInput, KindDB, KindWeb} {
 		if len(account) > len(k)+1 && account[:len(k)+1] == k+":" {
 			label = account[len(k)+1:]

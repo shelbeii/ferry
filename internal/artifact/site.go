@@ -11,20 +11,38 @@ import (
 
 // SiteManifest 静态站点目录里各文件的 sha256 与大小（路径相对 dir，用 /，排好序）。
 func SiteManifest(dir string) ([]proto.SiteFile, error) {
+	return SiteManifestExclude(dir, nil)
+}
+
+// SiteManifestExclude 同 SiteManifest，但跳过匹配 exclude 的文件或目录。
+func SiteManifestExclude(dir string, exclude []string) ([]proto.SiteFile, error) {
 	var files []proto.SiteFile
 	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || !d.Type().IsRegular() {
+		if err != nil {
 			return err
+		}
+		if p == dir {
+			return nil
 		}
 		rel, err := filepath.Rel(dir, p)
 		if err != nil {
 			return err
 		}
+		relSlash := filepath.ToSlash(rel)
+		if len(exclude) > 0 && excluded(relSlash, exclude) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
 		sha, size, err := zipx.FileSHA256(p)
 		if err != nil {
 			return err
 		}
-		files = append(files, proto.SiteFile{Path: filepath.ToSlash(rel), SHA256: sha, Size: size})
+		files = append(files, proto.SiteFile{Path: relSlash, SHA256: sha, Size: size})
 		return nil
 	})
 	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })

@@ -35,6 +35,10 @@ type File struct {
 	Dir  string `yaml:"-"` // 配置文件所在目录：相对路径都相对它
 	// LocalVars 值来自本机设置的变量（见 Local）
 	LocalVars []string `yaml:"-"`
+	// RuntimeVars 本次命令行 --var 或 FERRY_VAR_* 传入的临时变量覆盖（不修改文件，最高变量优先级）
+	RuntimeVars map[string]string `yaml:"-"`
+	// RuntimeBuiltins 本次运行注入的内置变量（如 release、git.commit、git.short、git.branch、git.tag）
+	RuntimeBuiltins map[string]string `yaml:"-"`
 	// Warnings 写了不起作用的地方（不挡部署），见 unused.go
 	Warnings []Warning `yaml:"-"`
 }
@@ -75,21 +79,23 @@ func (b *BuildRef) UnmarshalYAML(n *yaml.Node) error {
 
 // Target 一台目标服务器。
 type Target struct {
-	Name          string `yaml:"-"`
-	Host          string `yaml:"host"`
-	Port          int    `yaml:"port"`
-	User          string `yaml:"user"`               // SSH 用户，默认 root
-	Auth          string `yaml:"auth"`               // key（默认，私钥 / ssh-agent）或 password（密码不写在这里，见 ferry secret）
-	IdentityFile  string `yaml:"identityFile"`       // 私钥；相对配置目录，支持 ~
-	HostKey       string `yaml:"hostKey"`            // 可选：固定主机公钥指纹 SHA256:...
-	Sudo          bool   `yaml:"sudo"`               // 非 root 时用 sudo 执行 agent
-	SudoAuth      string `yaml:"sudoAuth,omitempty"` // 空或 nopasswd 沿用免密；password 提示输入或使用凭据库
-	Root          string `yaml:"root"`               // 部署根目录，默认 /opt/<project>
-	RunAs         string `yaml:"runAs"`              // 默认运行用户
-	Arch          string `yaml:"arch"`               // 可选：amd64 / arm64；与服务器实际不符时报错
-	KeepReleases  int    `yaml:"keepReleases"`       // 每个应用保留的版本数，默认 5
-	UploadStreams int    `yaml:"uploadStreams"`      // 上传并行连接数（0 = 用设置里的默认值）；VPN 等对单条连接限速时调大
-	SecretsFrom   string `yaml:"secretsFrom"`        // keyring（默认）或 file:<相对路径>.age
+	Name          string    `yaml:"-"`
+	Host          string    `yaml:"host"`
+	Port          int       `yaml:"port"`
+	User          string    `yaml:"user"`               // SSH 用户，默认 root
+	Auth          string    `yaml:"auth"`               // key（默认，私钥 / ssh-agent）或 password（密码不写在这里，见 ferry secret）
+	IdentityFile  string    `yaml:"identityFile"`       // 私钥；相对配置目录，支持 ~
+	HostKey       string    `yaml:"hostKey"`            // 可选：固定主机公钥指纹 SHA256:...
+	Jump          *JumpSpec `yaml:"jump,omitempty"`     // 可选：跳板机（目标名、user@host:port 或内联对象，最多 3 跳）
+	Proxy         string    `yaml:"proxy,omitempty"`    // 可选：SSH 代理地址（socks5://、socks5h://、http://、https://）
+	Sudo          bool      `yaml:"sudo"`               // 非 root 时用 sudo 执行 agent
+	SudoAuth      string    `yaml:"sudoAuth,omitempty"` // 空或 nopasswd 沿用免密；password 提示输入或使用凭据库
+	Root          string    `yaml:"root"`               // 部署根目录，默认 /opt/<project>
+	RunAs         string    `yaml:"runAs"`              // 默认运行用户
+	Arch          string    `yaml:"arch"`               // 可选：amd64 / arm64；与服务器实际不符时报错
+	KeepReleases  int       `yaml:"keepReleases"`       // 每个应用保留的版本数，默认 5
+	UploadStreams int       `yaml:"uploadStreams"`      // 上传并行连接数（0 = 用设置里的默认值）；VPN 等对单条连接限速时调大
+	SecretsFrom   string    `yaml:"secretsFrom"`        // keyring（默认）或 file:<相对路径>.age
 	// FerryDir 服务器上存放 ferry 组件的目录：agent 与 Ferry 提供的运行环境（JDK）。默认 /usr/local/lib/ferry；必须归 root、他人不可写
 	FerryDir    string                `yaml:"ferryDir"`
 	Confirm     *bool                 `yaml:"confirm"` // 部署前是否要求确认，默认 true
@@ -206,23 +212,83 @@ func (x *ExtraFile) UnmarshalYAML(n *yaml.Node) error {
 	return n.Decode((*plain)(x))
 }
 
-// Hooks 部署时在服务器上执行的命令（手动回滚时不执行）。
+// Hooks 部署与回滚时在服务器上执行的命令。
 type Hooks struct {
 	// BeforeSwitch 新版本放好之后、停止旧版本之前（工作目录是新版本的目录），如数据库迁移；失败时不切换，线上照旧
 	BeforeSwitch []*Hook `yaml:"beforeSwitch"`
 	// AfterSwitch 新版本就绪之后（工作目录是 running/），如预热、刷新缓存；失败时回滚（optional 的只提示）
 	AfterSwitch []*Hook `yaml:"afterSwitch"`
+	// BeforeRollback 手动回滚切换之前执行（工作目录是当前运行目录）
+	BeforeRollback []*RollbackHook `yaml:"beforeRollback"`
+	// AfterRollback 手动回滚成功并就绪后执行（工作目录是 running/）
+	AfterRollback []*RollbackHook `yaml:"afterRollback"`
+}
+
+// BeforeRollbackHooks 返回与 Hook 兼容的回滚前钩子切片。
+func (h *Hooks) BeforeRollbackHooks() []*Hook { return rollbackAsHooks(h.BeforeRollback) }
+
+// AfterRollbackHooks 返回与 Hook 兼容的回滚后钩子切片。
+func (h *Hooks) AfterRollbackHooks() []*Hook { return rollbackAsHooks(h.AfterRollback) }
+
+func rollbackAsHooks(in []*RollbackHook) []*Hook {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]*Hook, len(in))
+	for i, rh := range in {
+		if rh != nil {
+			out[i] = &Hook{Run: rh.Run, User: rh.User, Timeout: rh.Timeout, Optional: rh.Optional, Secrets: rh.Secrets}
+		}
+	}
+	return out
 }
 
 // Any 有没有钩子。
-func (h *Hooks) Any() bool { return len(h.BeforeSwitch) > 0 || len(h.AfterSwitch) > 0 }
+func (h *Hooks) Any() bool {
+	return len(h.BeforeSwitch) > 0 || len(h.AfterSwitch) > 0 || len(h.BeforeRollback) > 0 || len(h.AfterRollback) > 0
+}
 
-// Hook 一条命令（sh -c）。可以只写命令，或 {run, user, timeout, optional}。
+// HookSecrets 钩子是否允许按需读取应用密钥（.ferry-secrets.env）：false（默认）/ true（全部）/ 密钥名列表。
+type HookSecrets struct {
+	All   bool
+	Names []string
+}
+
+// Any 是否启用了密钥注入。
+func (hs HookSecrets) Any() bool { return hs.All || len(hs.Names) > 0 }
+
+// UnmarshalYAML 支持布尔值（true/false）或密钥名列表（[DB_PASSWORD]）。
+func (hs *HookSecrets) UnmarshalYAML(n *yaml.Node) error {
+	switch n.Kind {
+	case yaml.ScalarNode:
+		var b bool
+		if err := n.Decode(&b); err != nil {
+			return fmt.Errorf("第 %d 行：hooks.secrets 应为布尔值（true/false）或密钥名列表", n.Line)
+		}
+		hs.All = b
+		hs.Names = nil
+		return nil
+	case yaml.SequenceNode:
+		var names []string
+		if err := n.Decode(&names); err != nil {
+			return fmt.Errorf("第 %d 行：hooks.secrets 应为布尔值（true/false）或密钥名列表", n.Line)
+		}
+		hs.All = false
+		hs.Names = names
+		return nil
+	default:
+		return fmt.Errorf("第 %d 行：hooks.secrets 应为布尔值（true/false）或密钥名列表", n.Line)
+	}
+}
+
+// Hook 一条命令（sh -c）。可以只写命令，或 {run, user, timeout, optional, once, secrets}。
 type Hook struct {
-	Run      string   `yaml:"run"`
-	User     string   `yaml:"user"`     // 以谁的身份执行，默认应用的运行用户；可以写 root
-	Timeout  Duration `yaml:"timeout"`  // 默认 5m
-	Optional bool     `yaml:"optional"` // 失败只提示，不中止部署
+	Run      string      `yaml:"run"`
+	User     string      `yaml:"user"`     // 以谁的身份执行，默认应用的运行用户；可以写 root
+	Timeout  Duration    `yaml:"timeout"`  // 默认 5m
+	Optional bool        `yaml:"optional"` // 失败只提示，不中止部署
+	Once     bool        `yaml:"once"`     // 多目标部署时仅在首个待切换目标执行，其余目标跳过
+	Secrets  HookSecrets `yaml:"secrets"`  // 是否从 .ferry-secrets.env 注入应用密钥（true 全部，或密钥名列表）
 }
 
 // UnmarshalYAML 支持字符串或对象两种写法。
@@ -231,10 +297,39 @@ func (h *Hook) UnmarshalYAML(n *yaml.Node) error {
 		h.Run = n.Value
 		return nil
 	}
-	if err := checkKeys(n, "run", "user", "timeout", "optional"); err != nil {
+	if err := checkKeys(n, "run", "user", "timeout", "optional", "once", "secrets"); err != nil {
 		return err
 	}
 	type plain Hook
+	return n.Decode((*plain)(h))
+}
+
+// RollbackHook 回滚阶段执行的钩子命令（不支持 once）。
+type RollbackHook struct {
+	Run      string      `yaml:"run"`
+	User     string      `yaml:"user"`     // 以谁的身份执行，默认应用的运行用户；可以写 root
+	Timeout  Duration    `yaml:"timeout"`  // 默认 5m
+	Optional bool        `yaml:"optional"` // 失败只提示，不中止回滚
+	Secrets  HookSecrets `yaml:"secrets"`  // 是否从 .ferry-secrets.env 注入应用密钥（true 全部，或密钥名列表）
+}
+
+// UnmarshalYAML 支持字符串或对象两种写法；回滚钩子不支持 once。
+func (h *RollbackHook) UnmarshalYAML(n *yaml.Node) error {
+	if n.Kind == yaml.ScalarNode {
+		h.Run = n.Value
+		return nil
+	}
+	if n.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			if n.Content[i].Value == "once" {
+				return fmt.Errorf("第 %d 行：回滚钩子不支持 once（回滚通常按单台服务器触发，请去掉 once）", n.Content[i].Line)
+			}
+		}
+	}
+	if err := checkKeys(n, "run", "user", "timeout", "optional", "secrets"); err != nil {
+		return err
+	}
+	type plain RollbackHook
 	return n.Decode((*plain)(h))
 }
 
@@ -335,6 +430,9 @@ func (r *Restart) UnmarshalYAML(n *yaml.Node) error {
 			r.When = RestartNo
 		}
 		return nil
+	}
+	if err := checkKeys(n, "when", "delay", "max", "within"); err != nil {
+		return err
 	}
 	type plain Restart
 	return n.Decode((*plain)(r))

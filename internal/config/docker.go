@@ -126,6 +126,18 @@ var (
 	reDockerHost     = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 )
 
+// ValidateDockerPlatform 校验展开后的 docker.platform（允许为空；非空须符合 linux/<arch>[/<variant>]）。
+func ValidateDockerPlatform(p string) error {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return nil
+	}
+	if !reDockerPlatform.MatchString(p) {
+		return fmt.Errorf("格式无效（如 linux/amd64、linux/arm64，当前 %q）", p)
+	}
+	return nil
+}
+
 // NormalizeDockerPort 校验并归一化 Docker 端口映射。
 // 简写 "8080:8080" 或 "${port}:8080" 自动补全为 "127.0.0.1:..."，防止默认绑 0.0.0.0 绕过防火墙。
 func NormalizeDockerPort(raw string) (normalized, hostIP, hostPort string, exposed bool, err error) {
@@ -565,29 +577,12 @@ func checkContainerCommon(f *File, a *App, where string, units map[string]string
 			bad("%s：conflicts 中的 %q 无效", where, c)
 		}
 	}
-	if s.User != "" && !reUser.MatchString(s.User) {
+	if s.User == "root" {
+		bad("%s：service.user 不能是 root（服务应以非 root 用户运行）", where)
+	} else if s.User != "" && !reUser.MatchString(s.User) {
 		bad("%s：user %q 无效", where, s.User)
 	}
-	if p := s.Preflight; p != nil {
-		for _, name := range p.RequiredEnv {
-			if !proto.ValidAppSecretName(name) {
-				bad("%s：service.preflight.requiredEnv 中的变量名 %q 无效", where, name)
-			}
-		}
-		if len(p.Dependencies) > 16 {
-			bad("%s：每个服务最多配置 16 项预检依赖", where)
-		}
-		for _, dep := range p.Dependencies {
-			if strings.TrimSpace(dep.Name) == "" || strings.TrimSpace(dep.Address) == "" {
-				bad("%s：service.preflight.dependencies 需要 name 和 address", where)
-			}
-			switch dep.Protocol {
-			case "", "tcp", "http", "mysql", "redis", "nacos":
-			default:
-				bad("%s：service.preflight.dependencies 的协议 %q 无效", where, dep.Protocol)
-			}
-		}
-	}
+	checkServicePreflight(s.Preflight, where, bad)
 	if s.ArchiveLogs != nil {
 		for _, d := range *s.ArchiveLogs {
 			if d == "" || d == "." || strings.HasPrefix(d, "/") || strings.Contains(d, "..") {

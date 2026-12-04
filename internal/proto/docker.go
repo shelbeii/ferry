@@ -118,6 +118,7 @@ func dockerTagSegment(s string) string {
 type DockerSpec struct {
 	Container      string   `json:"container"`                // 基础容器名（不停机发布槽位加 -a / -b）
 	Image          string   `json:"image,omitempty"`          // 仓库镜像名或构建可读标签
+	Platform       string   `json:"platform,omitempty"`       // 目标平台（如 linux/amd64、linux/arm64）
 	Transfer       string   `json:"transfer"`                 // save | registry
 	Pull           string   `json:"pull,omitempty"`           // always | missing | never
 	Ports          []string `json:"ports,omitempty"`          // 已展开并归一化的端口映射（-p 参数）

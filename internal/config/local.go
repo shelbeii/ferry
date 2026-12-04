@@ -23,19 +23,23 @@ type Local struct {
 
 // LocalTarget 一个目标的本机设置。
 type LocalTarget struct {
-	Auth         string `json:"auth,omitempty"`         // key / password；空 = 按 ferry.yaml
-	IdentityFile string `json:"identityFile,omitempty"` // 私钥（auth 为 key 时）；空 = 按 ferry.yaml
+	Auth         string    `json:"auth,omitempty"`         // key / password；空 = 按 ferry.yaml
+	IdentityFile string    `json:"identityFile,omitempty"` // 私钥（auth 为 key 时）；空 = 按 ferry.yaml
+	Proxy        string    `json:"proxy,omitempty"`        // 本机覆盖 SSH 代理地址（socks5:// / http://）
+	Jump         *JumpSpec `json:"jump,omitempty"`         // 本机覆盖跳板机配置
 	// Vars 这台服务器上变量的值（ferry.yaml 里已有的项目变量、这台服务器的变量），只对这台生效
 	Vars map[string]string `json:"vars,omitempty"`
 }
 
 // Empty 什么都没设置。
 func (t *LocalTarget) Empty() bool {
-	return t == nil || (t.Auth == "" && t.IdentityFile == "" && len(t.Vars) == 0)
+	return t == nil || (t.Auth == "" && t.IdentityFile == "" && t.Proxy == "" && t.Jump.Empty() && len(t.Vars) == 0)
 }
 
-// HasLogin 设置了登录方式（否则按 ferry.yaml 登录）。
-func (t *LocalTarget) HasLogin() bool { return t != nil && (t.Auth != "" || t.IdentityFile != "") }
+// HasLogin 设置了登录方式或连接路径（否则按 ferry.yaml 登录）。
+func (t *LocalTarget) HasLogin() bool {
+	return t != nil && (t.Auth != "" || t.IdentityFile != "" || t.Proxy != "" || !t.Jump.Empty())
+}
 
 // LocalFile 本机设置文件：数据目录/projects/<项目>-<配置路径摘要>/local.json。
 func LocalFile(project, configPath string) string {
@@ -112,6 +116,27 @@ func CheckLocal(f *File, l *Local) error {
 		default:
 			errs = append(errs, fmt.Errorf("目标 %s：登录方式只能是 key 或 password", name))
 		}
+		if err := ValidateProxyURL(t.Proxy); err != nil {
+			errs = append(errs, fmt.Errorf("目标 %s：%w", name, err))
+		}
+		if !t.Jump.Empty() {
+			validateJumpSpec(t.Jump, "local.targets."+name, func(format string, a ...any) {
+				errs = append(errs, fmt.Errorf(format, a...))
+			})
+		}
+		effProxy := strings.TrimSpace(t.Proxy)
+		if effProxy == "" && ft != nil {
+			effProxy = strings.TrimSpace(ft.Proxy)
+		}
+		effJump := t.Jump
+		if effJump.Empty() && ft != nil {
+			effJump = ft.Jump
+		}
+		if effProxy != "" && !effJump.Empty() {
+			if hopProxy, hopLabel := firstJumpHopProxy(f, effJump, map[string]bool{name: true}, 0); hopProxy != "" {
+				errs = append(errs, fmt.Errorf("目标 %s：同时配置了 proxy 和跳板机 %s 的 proxy（两者不会串联；请只保留一处 proxy）", name, hopLabel))
+			}
+		}
 	}
 	return errors.Join(errs...)
 }
@@ -175,7 +200,32 @@ func (f *File) ApplyLocal(l *Local) {
 			t.Auth = "key" // 不指定私钥：用 ~/.ssh 下的默认私钥、ssh-agent
 			t.IdentityFile = ""
 		}
+		if lt.Proxy != "" {
+			t.Proxy = lt.Proxy
+		}
+		if !lt.Jump.Empty() {
+			cp := *lt.Jump
+			t.Jump = &cp
+		}
 	}
+}
+
+// ExpandTargetIdentity 展开目标 identityFile 中的变量（如 ${key_dir}/id_ed25519）并转为本机绝对路径。
+func (f *File) ExpandTargetIdentity(t *Target) string {
+	if t == nil || t.IdentityFile == "" {
+		return ""
+	}
+	raw := t.IdentityFile
+	if strings.Contains(raw, "${") {
+		sc := &Scope{
+			Builtins: map[string]string{"project": f.Project, "target": t.Name, "configDir": f.Dir},
+			Layers:   f.VarLayers(t.Vars),
+		}
+		if exp, err := sc.Expand(raw); err == nil && strings.TrimSpace(exp) != "" {
+			raw = exp
+		}
+	}
+	return f.LocalPath(raw)
 }
 
 // KeyMissing 目标指定的私钥在这台电脑上不存在时返回它的位置。
@@ -183,7 +233,7 @@ func (f *File) KeyMissing(t *Target) string {
 	if t.Auth == "password" || t.IdentityFile == "" {
 		return ""
 	}
-	p := f.LocalPath(t.IdentityFile)
+	p := f.ExpandTargetIdentity(t)
 	if _, err := os.Stat(p); errors.Is(err, os.ErrNotExist) {
 		return p
 	}

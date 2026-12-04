@@ -30,6 +30,7 @@ const (
 	KindPassword   = "password"   // 服务器登录密码
 	KindSudo       = "sudo"       // 服务器 sudo 密码
 	KindPassphrase = "passphrase" // 私钥密码
+	KindMFA        = "mfa"        // 一次性 MFA / TOTP 验证码（绝不落盘、不写入凭据库）
 	KindSoftware   = "software"   // Ferry 安装的软件的管理员 / root 密码
 	KindAI         = "ai"         // 服务器助手用的大模型 API Key
 	KindNotify     = "notify"     // 部署通知的机器人地址、加签密钥
@@ -63,6 +64,11 @@ func SudoEnv(user, host string, port int) string {
 	return SessionEnv(SudoAccount(user, host, port))
 }
 
+// MFAAccount 一次性 MFA 挑战的会话标识（仅用于推导本次进程环境变量名，绝不写入凭据库）。
+func MFAAccount(user, host string, port int) string {
+	return fmt.Sprintf("mfa:%s@%s:%d", user, strings.ToLower(host), port)
+}
+
 func SessionEnv(account string) string {
 	kind, value, ok := strings.Cut(account, ":")
 	if !ok {
@@ -71,7 +77,7 @@ func SessionEnv(account string) string {
 	switch kind {
 	case KindPassphrase:
 		return PassphraseEnv(value)
-	case KindSudo, KindPassword:
+	case KindSudo, KindPassword, KindMFA:
 		sum := sha256.Sum256([]byte(account))
 		return "FERRY_" + strings.ToUpper(kind) + "_SESSION_" + strings.ToUpper(hex.EncodeToString(sum[:])[:24])
 	}
@@ -114,6 +120,12 @@ func AppAccount(project, target, app, name string) string {
 // AppEnv 环境变量名：应用名大写，标点替换为下划线。
 func AppEnv(app, name string) string {
 	return "FERRY_SECRET_" + strings.TrimPrefix(PasswordEnv(app), "FERRY_PASSWORD_") + "_" + name
+}
+
+// TargetAppEnv 按目标区分的环境变量名（优先于 AppEnv）：FERRY_SECRET_<目标>_<应用>_<变量>。
+func TargetAppEnv(target, app, name string) string {
+	return "FERRY_SECRET_" + strings.TrimPrefix(PasswordEnv(target), "FERRY_PASSWORD_") + "_" +
+		strings.TrimPrefix(PasswordEnv(app), "FERRY_PASSWORD_") + "_" + name
 }
 
 // DNSEnv 环境变量名（CI 用）：FERRY_DNS_ALIYUN_ID、FERRY_DNS_CLOUDFLARE_TOKEN……

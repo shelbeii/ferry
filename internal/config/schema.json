@@ -208,6 +208,83 @@
        "default": "用 known_hosts"
       },
       {
+       "name": "jump",
+       "label": "跳板机",
+       "doc": "通过跳板机（Bastion / ProxyJump）中转连接目标服务器；可简写为目标名或 user@host:port（多跳用逗号分隔，最多 3 跳），或写对象配置",
+       "kind": "obj",
+       "type": "字符串或对象",
+       "short": "@jump",
+       "fields": [
+        {
+         "name": "host",
+         "label": "跳板机地址",
+         "doc": "IP 或域名",
+         "kind": "str",
+         "type": "字符串",
+         "required": true
+        },
+        {
+         "name": "port",
+         "label": "跳板机 SSH 端口",
+         "doc": "",
+         "kind": "num",
+         "type": "数字",
+         "default": "22",
+         "min": 1,
+         "max": 65535
+        },
+        {
+         "name": "user",
+         "label": "跳板机 SSH 用户",
+         "doc": "",
+         "kind": "str",
+         "type": "字符串",
+         "default": "root"
+        },
+        {
+         "name": "auth",
+         "label": "跳板机登录方式",
+         "doc": "key 或 password",
+         "kind": "str",
+         "type": "字符串",
+         "values": [
+          "key",
+          "password"
+         ],
+         "default": "key"
+        },
+        {
+         "name": "identityFile",
+         "label": "跳板机私钥",
+         "doc": "相对配置文件所在目录，支持 ~",
+         "kind": "str",
+         "type": "字符串"
+        },
+        {
+         "name": "hostKey",
+         "label": "跳板机公钥指纹",
+         "doc": "SHA256:…",
+         "kind": "str",
+         "type": "字符串",
+         "default": "用 known_hosts"
+        },
+        {
+         "name": "proxy",
+         "label": "跳板机代理",
+         "doc": "连接跳板机时使用的 SOCKS5 / HTTP 代理地址，如 socks5://127.0.0.1:1080",
+         "kind": "str",
+         "type": "字符串"
+        }
+       ]
+      },
+      {
+       "name": "proxy",
+       "label": "SSH 代理",
+       "doc": "通过 SOCKS5 / HTTP CONNECT 代理建立 SSH 连接，如 socks5://127.0.0.1:1080 或 http://proxy:8080",
+       "kind": "str",
+       "type": "字符串"
+      },
+      {
        "name": "sudo",
        "label": "用 sudo",
        "doc": "非 root 登录时，为部署等管理操作启用 sudo",
@@ -386,49 +463,70 @@
           "label": "Java 程序",
           "doc": "已安装 JDK 的 java 绝对路径",
           "kind": "str",
-          "type": "字符串"
+          "type": "字符串",
+          "appTypes": [
+           "java"
+          ]
          },
          {
           "name": "nginxInstance",
           "label": "Nginx 实例",
           "doc": "已有共享 Nginx 实例名，或 system:nginx.service",
           "kind": "str",
-          "type": "字符串"
+          "type": "字符串",
+          "appTypes": [
+           "static"
+          ]
          },
          {
           "name": "python",
           "label": "Python 程序",
           "doc": "解释器绝对路径；项目虚拟环境会使用它重建",
           "kind": "str",
-          "type": "字符串"
+          "type": "字符串",
+          "appTypes": [
+           "python"
+          ]
          },
          {
           "name": "node",
           "label": "Node 程序",
           "doc": "Node 绝对路径；服务及安装依赖使用相同版本",
           "kind": "str",
-          "type": "字符串"
+          "type": "字符串",
+          "appTypes": [
+           "node"
+          ]
          },
          {
           "name": "dotnet",
           "label": ".NET 主机",
           "doc": "dotnet 绝对路径，适用于通过 dotnet 启动的应用",
           "kind": "str",
-          "type": "字符串"
+          "type": "字符串",
+          "appTypes": [
+           "dotnet"
+          ]
          },
          {
           "name": "siteDir",
           "label": "已有站点的网站目录",
           "doc": "前端站点改成只换服务器上已有站点（nginx / OpenResty，容器里的也行）网站目录里的文件，不改 nginx 配置",
           "kind": "str",
-          "type": "字符串"
+          "type": "字符串",
+          "appTypes": [
+           "static"
+          ]
          },
          {
           "name": "port",
           "label": "网站端口",
           "doc": "切换 Nginx 时可同时调整本站点端口；用 siteDir 时是已有站点的端口（部署后检查首页能打开）",
           "kind": "str",
-          "type": "字符串"
+          "type": "字符串",
+          "appTypes": [
+           "static"
+          ]
          }
         ]
        }
@@ -622,6 +720,7 @@
            "appTypes": [
             "java"
            ],
+           "allowEmpty": true,
            "fields": [
             {
              "name": "requireLibs",
@@ -792,7 +891,10 @@
          "doc": "建 venv 用的 Python",
          "kind": "str",
          "type": "字符串",
-         "default": "python3"
+         "default": "python3",
+         "appTypes": [
+          "python"
+         ]
         },
         {
          "name": "off",
@@ -1122,7 +1224,8 @@
           "docker",
           "compose"
          ],
-         "default": "sharedDirs 里的 logs（有的话）"
+         "default": "sharedDirs 里的 logs（有的话）",
+         "allowEmpty": true
         },
         {
          "name": "health",
@@ -1267,6 +1370,7 @@
          "doc": "程序自己退出了（崩溃、被系统杀掉）怎么自动拉起来。在 Ferry 里点「停止」或用 systemctl stop 停的不会被拉起。只改「什么时候重启」时可以只写一个值，如 restart: always",
          "kind": "obj",
          "type": "字符串或对象",
+         "short": "when",
          "appTypes": [
           "java",
           "binary",
@@ -1299,7 +1403,8 @@
            "type": "时长",
            "default": "5s",
            "min": 0,
-           "max": 600
+           "max": 600,
+           "ms": true
           },
           {
            "name": "max",
@@ -1757,7 +1862,8 @@
          "label": "联系邮箱",
          "doc": "提交给证书服务，可留空",
          "kind": "str",
-         "type": "字符串"
+         "type": "字符串",
+         "unless": "cert,key"
         },
         {
          "name": "port",
@@ -1779,7 +1885,8 @@
           "cloudflare",
           "huaweicloud",
           "route53"
-         ]
+         ],
+         "unless": "cert,key"
         },
         {
          "name": "ca",
@@ -1792,7 +1899,8 @@
           "letsencrypt-staging"
          ],
          "open": true,
-         "default": "letsencrypt"
+         "default": "letsencrypt",
+         "unless": "cert,key"
         },
         {
          "name": "redirect",
@@ -1844,14 +1952,16 @@
          "label": "自带证书",
          "doc": "服务器上的 PEM 证书链绝对路径，与私钥一起填写",
          "kind": "str",
-         "type": "字符串"
+         "type": "字符串",
+         "unless": "dns,ca,email"
         },
         {
          "name": "key",
          "label": "自带证书私钥",
          "doc": "服务器上的 PEM 私钥绝对路径，与证书一起填写",
          "kind": "str",
-         "type": "字符串"
+         "type": "字符串",
+         "unless": "dns,ca,email"
         }
        ]
       },
@@ -1886,7 +1996,8 @@
          "label": "网站端口",
          "doc": "如 8081，或 127.0.0.1:8081 只让本机访问；配合 nginxInstance 使用已安装的 nginx。旧配置未绑定实例时沿用独立运行环境",
          "kind": "str",
-         "type": "字符串"
+         "type": "字符串",
+         "unless": "siteDir"
         },
         {
          "name": "nginx",
@@ -1895,6 +2006,7 @@
          "kind": "str",
          "type": "字符串",
          "needs": "port",
+         "unless": "nginxInstance",
          "default": "服务器上 Ferry 已装的（没有就装最新稳定版）"
         },
         {
@@ -2019,7 +2131,7 @@
          "doc": "额外维护的符号链接，指向当前版本（例如 nginx 的 root）",
          "kind": "str",
          "type": "字符串",
-         "unless": "port"
+         "unless": "port,siteDir"
         },
         {
          "name": "reload",
@@ -2035,7 +2147,7 @@
          "doc": "服务器上原来就有的 nginx / OpenResty（1Panel、宝塔、容器里的也行）在用的网站目录（服务器上的路径）：每次部署把这一版的文件换进去，不改 nginx 的配置；第一次部署前备份原来的文件，可以「回到接管前」。不能和 port、link 一起用",
          "kind": "str",
          "type": "字符串",
-         "unless": "port"
+         "unless": "port,link"
         },
         {
          "name": "health",
@@ -2098,8 +2210,8 @@
       },
       {
        "name": "hooks",
-       "label": "部署时执行的命令",
-       "doc": "在服务器上执行（sh -c），过程显示在部署输出里；手动回滚时不执行。命令里可以用 $FERRY_RELEASE、$FERRY_PREVIOUS 等环境变量，java / binary 还能拿到服务的 env、envFile",
+       "label": "部署与回滚时执行的命令",
+       "doc": "在服务器上执行（sh -c），过程显示在输出里。命令里可以用 $FERRY_RELEASE、$FERRY_PREVIOUS 等环境变量，非静态应用还能拿到服务的 env、envFile，以及按需声明的 secrets",
        "kind": "obj",
        "type": "对象",
        "fields": [
@@ -2111,7 +2223,7 @@
          "type": "列表",
          "item": {
           "label": "命令",
-          "doc": "一条命令，或 {run, user, timeout, optional}",
+          "doc": "一条命令，或 {run, user, timeout, optional, once, secrets}",
           "kind": "obj",
           "type": "字符串或对象",
           "short": "run",
@@ -2153,6 +2265,26 @@
              "false"
             ],
             "default": "false（失败就中止）"
+           },
+           {
+            "name": "once",
+            "label": "多目标仅执行一次",
+            "doc": "一次部署到多台服务器时，仅在首个待切换目标执行，其余目标自动跳过（适合全集群共享的数据库迁移）",
+            "kind": "bool",
+            "type": "布尔",
+            "values": [
+             "true",
+             "false"
+            ],
+            "default": "false"
+           },
+           {
+            "name": "secrets",
+            "label": "注入应用密钥",
+            "doc": "写 true 注入全部 service.secrets，或写密钥名列表按需注入（如 [DB_PASSWORD]）；默认不注入，输出会自动脱敏",
+            "kind": "list",
+            "type": "布尔或列表",
+            "boolList": true
            }
           ]
          }
@@ -2165,7 +2297,7 @@
          "type": "列表",
          "item": {
           "label": "命令",
-          "doc": "一条命令，或 {run, user, timeout, optional}",
+          "doc": "一条命令，或 {run, user, timeout, optional, once, secrets}",
           "kind": "obj",
           "type": "字符串或对象",
           "short": "run",
@@ -2207,6 +2339,150 @@
              "false"
             ],
             "default": "false（失败就中止）"
+           },
+           {
+            "name": "once",
+            "label": "多目标仅执行一次",
+            "doc": "一次部署到多台服务器时，仅在首个待切换目标执行，其余目标自动跳过（适合全集群共享的数据库迁移）",
+            "kind": "bool",
+            "type": "布尔",
+            "values": [
+             "true",
+             "false"
+            ],
+            "default": "false"
+           },
+           {
+            "name": "secrets",
+            "label": "注入应用密钥",
+            "doc": "写 true 注入全部 service.secrets，或写密钥名列表按需注入（如 [DB_PASSWORD]）；默认不注入，输出会自动脱敏",
+            "kind": "list",
+            "type": "布尔或列表",
+            "boolList": true
+           }
+          ]
+         }
+        },
+        {
+         "name": "beforeRollback",
+         "label": "回滚前",
+         "doc": "手动回滚到目标版本之前执行（工作目录是当前运行目录）；失败时不切换",
+         "kind": "objList",
+         "type": "列表",
+         "item": {
+          "label": "命令",
+          "doc": "一条命令，或 {run, user, timeout, optional, secrets}",
+          "kind": "obj",
+          "type": "字符串或对象",
+          "short": "run",
+          "fields": [
+           {
+            "name": "run",
+            "label": "命令",
+            "doc": "用 sh -c 执行，如 java -jar flyway.jar migrate",
+            "kind": "str",
+            "type": "字符串",
+            "required": true
+           },
+           {
+            "name": "user",
+            "label": "执行用户",
+            "doc": "以谁的身份执行；可以写 root",
+            "kind": "str",
+            "type": "字符串",
+            "default": "应用的运行用户"
+           },
+           {
+            "name": "timeout",
+            "label": "最长执行多久",
+            "doc": "最多 2 小时",
+            "kind": "dur",
+            "type": "时长",
+            "default": "5m",
+            "min": 0,
+            "max": 7200
+           },
+           {
+            "name": "optional",
+            "label": "失败也接着部署",
+            "doc": "失败只提示、接着部署",
+            "kind": "bool",
+            "type": "布尔",
+            "values": [
+             "true",
+             "false"
+            ],
+            "default": "false（失败就中止）"
+           },
+           {
+            "name": "secrets",
+            "label": "注入应用密钥",
+            "doc": "写 true 注入全部 service.secrets，或写密钥名列表按需注入（如 [DB_PASSWORD]）；默认不注入，输出会自动脱敏",
+            "kind": "list",
+            "type": "布尔或列表",
+            "boolList": true
+           }
+          ]
+         }
+        },
+        {
+         "name": "afterRollback",
+         "label": "回滚后",
+         "doc": "手动回滚成功并就绪后执行（工作目录是 running/），如清理缓存、通知",
+         "kind": "objList",
+         "type": "列表",
+         "item": {
+          "label": "命令",
+          "doc": "一条命令，或 {run, user, timeout, optional, secrets}",
+          "kind": "obj",
+          "type": "字符串或对象",
+          "short": "run",
+          "fields": [
+           {
+            "name": "run",
+            "label": "命令",
+            "doc": "用 sh -c 执行，如 java -jar flyway.jar migrate",
+            "kind": "str",
+            "type": "字符串",
+            "required": true
+           },
+           {
+            "name": "user",
+            "label": "执行用户",
+            "doc": "以谁的身份执行；可以写 root",
+            "kind": "str",
+            "type": "字符串",
+            "default": "应用的运行用户"
+           },
+           {
+            "name": "timeout",
+            "label": "最长执行多久",
+            "doc": "最多 2 小时",
+            "kind": "dur",
+            "type": "时长",
+            "default": "5m",
+            "min": 0,
+            "max": 7200
+           },
+           {
+            "name": "optional",
+            "label": "失败也接着部署",
+            "doc": "失败只提示、接着部署",
+            "kind": "bool",
+            "type": "布尔",
+            "values": [
+             "true",
+             "false"
+            ],
+            "default": "false（失败就中止）"
+           },
+           {
+            "name": "secrets",
+            "label": "注入应用密钥",
+            "doc": "写 true 注入全部 service.secrets，或写密钥名列表按需注入（如 [DB_PASSWORD]）；默认不注入，输出会自动脱敏",
+            "kind": "list",
+            "type": "布尔或列表",
+            "boolList": true
            }
           ]
          }
@@ -2316,13 +2592,16 @@
     "type": "列表",
     "item": {
      "label": "数据备份",
-     "doc": "一项数据备份：MySQL、PostgreSQL、目录、命令写一个",
+     "doc": "一项数据备份：MySQL、PostgreSQL、Redis、MongoDB、SQLite、目录、命令写一个",
      "kind": "obj",
      "type": "对象",
      "oneOf": [
       [
        "mysql",
        "postgres",
+       "redis",
+       "mongodb",
+       "sqlite",
        "paths",
        "command"
       ]
@@ -2452,6 +2731,148 @@
        ]
       },
       {
+       "name": "redis",
+       "label": "Redis",
+       "doc": "Redis RDB 原生备份（redis-cli --rdb -）；密码写在 envFile 的 REDISCLI_AUTH 里",
+       "kind": "obj",
+       "type": "对象",
+       "fields": [
+        {
+         "name": "host",
+         "label": "地址",
+         "doc": "",
+         "kind": "str",
+         "type": "字符串",
+         "default": "127.0.0.1（写了容器时在容器里连本机）"
+        },
+        {
+         "name": "port",
+         "label": "端口",
+         "doc": "",
+         "kind": "num",
+         "type": "数字",
+         "default": "6379",
+         "min": 1,
+         "max": 65535
+        },
+        {
+         "name": "user",
+         "label": "ACL 用户名",
+         "doc": "Redis 6+ 启用 ACL 时填写",
+         "kind": "str",
+         "type": "字符串"
+        },
+        {
+         "name": "container",
+         "label": "Docker 容器",
+         "doc": "Redis 在 Docker 容器里时在容器内执行",
+         "kind": "str",
+         "type": "字符串"
+        },
+        {
+         "name": "bin",
+         "label": "程序目录",
+         "doc": "redis-cli 所在的目录（不在 PATH 里时写）",
+         "kind": "str",
+         "type": "字符串"
+        },
+        {
+         "name": "dataDir",
+         "label": "数据目录",
+         "doc": "恢复 RDB 时写入 dump.rdb 的绝对路径（填写 container 时为容器内路径，否则为宿主机路径）",
+         "kind": "str",
+         "type": "字符串"
+        }
+       ]
+      },
+      {
+       "name": "mongodb",
+       "label": "MongoDB",
+       "doc": "MongoDB 原生备份（mongodump --archive / mongorestore --archive --drop）；连接串或密码写在 envFile 的 MONGO_URI / MONGO_PASSWORD 里",
+       "kind": "obj",
+       "type": "对象",
+       "fields": [
+        {
+         "name": "database",
+         "label": "库名",
+         "doc": "* 或留空表示全部库",
+         "kind": "str",
+         "type": "字符串"
+        },
+        {
+         "name": "host",
+         "label": "地址",
+         "doc": "",
+         "kind": "str",
+         "type": "字符串",
+         "default": "127.0.0.1（写了容器时在容器里连本机）"
+        },
+        {
+         "name": "port",
+         "label": "端口",
+         "doc": "",
+         "kind": "num",
+         "type": "数字",
+         "default": "27017",
+         "min": 1,
+         "max": 65535
+        },
+        {
+         "name": "user",
+         "label": "用户",
+         "doc": "",
+         "kind": "str",
+         "type": "字符串"
+        },
+        {
+         "name": "authSource",
+         "label": "认证库",
+         "doc": "认证数据库名",
+         "kind": "str",
+         "type": "字符串",
+         "default": "admin"
+        },
+        {
+         "name": "container",
+         "label": "Docker 容器",
+         "doc": "MongoDB 在 Docker 容器里时在容器内执行",
+         "kind": "str",
+         "type": "字符串"
+        },
+        {
+         "name": "bin",
+         "label": "程序目录",
+         "doc": "mongodump / mongorestore 所在的目录（不在 PATH 里时写）",
+         "kind": "str",
+         "type": "字符串"
+        }
+       ]
+      },
+      {
+       "name": "sqlite",
+       "label": "SQLite",
+       "doc": "SQLite 在线快照备份（sqlite3 .backup 或内置一致性安全拷贝）",
+       "kind": "obj",
+       "type": "对象",
+       "fields": [
+        {
+         "name": "path",
+         "label": "数据库文件路径",
+         "doc": "服务器上的 SQLite 文件绝对路径，支持 ${变量}",
+         "kind": "str",
+         "type": "字符串",
+         "required": true
+        },
+        {
+         "name": "bin",
+         "label": "程序目录",
+         "doc": "sqlite3 所在的目录（可选）",
+         "kind": "str",
+         "type": "字符串"
+        }
+       ]
+      },
+      {
        "name": "paths",
        "label": "目录或文件",
        "doc": "要打包的目录或文件（服务器上的绝对路径，可以用 ${变量}）",
@@ -2476,7 +2897,7 @@
       {
        "name": "envFile",
        "label": "环境变量文件",
-       "doc": "执行时读的环境变量文件（服务器上）：MYSQL_PWD=…、PGPASSWORD=…；传到异地时还有 S3_ACCESS_KEY_ID、S3_SECRET_ACCESS_KEY、FERRY_BACKUP_PASSWORD",
+       "doc": "执行时读的环境变量文件（服务器上）：MYSQL_PWD / PGPASSWORD / REDISCLI_AUTH / MONGO_URI；传到异地时写 S3_ACCESS_KEY_ID、S3_SECRET_ACCESS_KEY（未用公钥加密时还需 FERRY_BACKUP_PASSWORD）",
        "kind": "list",
        "type": "列表",
        "single": true
@@ -2484,7 +2905,7 @@
       {
        "name": "upload",
        "label": "传到异地",
-       "doc": "每次定时、手动备份完，再加密传一份到对象存储（服务器坏了、被删、被勒索加密时数据还在）；访问密钥、加密的密码写在 envFile 里",
+       "doc": "每次定时、手动备份完，再加密传一份到对象存储（服务器坏了、被删、被勒索加密时数据还在）",
        "kind": "obj",
        "type": "对象",
        "fields": [
@@ -2544,7 +2965,7 @@
         {
          "name": "encrypt",
          "label": "加密",
-         "doc": "age 格式，密码是 envFile 里的 FERRY_BACKUP_PASSWORD（没有 Ferry 也能用 age -d 解开）；密码记在别处一份",
+         "doc": "age 格式，密码是 envFile 里的 FERRY_BACKUP_PASSWORD（配置 publicKey/recipients 时自动使用公钥防勒索加密）",
          "kind": "bool",
          "type": "布尔",
          "values": [
@@ -2554,9 +2975,35 @@
          "default": "true"
         },
         {
+         "name": "publicKey",
+         "label": "防勒索公钥",
+         "doc": "age X25519 公钥（age1...）：服务器上只需公钥即可加密，无需存放解密口令",
+         "kind": "str",
+         "type": "字符串"
+        },
+        {
+         "name": "recipients",
+         "label": "多个防勒索公钥",
+         "doc": "多个 age1... 公钥，任一对应私钥均可解密",
+         "kind": "list",
+         "type": "列表"
+        },
+        {
+         "name": "appendOnly",
+         "label": "仅追加模式",
+         "doc": "不删除远端旧备份（配合对象存储只写权限 / Object Lock 防勒索删库）",
+         "kind": "bool",
+         "type": "布尔",
+         "values": [
+          "true",
+          "false"
+         ],
+         "default": "false"
+        },
+        {
          "name": "keep",
          "label": "异地留几份",
-         "doc": "1～1000",
+         "doc": "1～1000（仅追加模式下不删除远端）",
          "kind": "num",
          "type": "数字",
          "default": "和 keep 一样",
@@ -2648,7 +3095,11 @@
       "doc": "这期间应用一直要在运行、健康检查一直要通过才继续；要同时写 canary；最长 1h",
       "kind": "dur",
       "type": "时长",
-      "default": "不观察"
+      "default": "不观察",
+      "needs": "canary",
+      "min": 0,
+      "max": 3600,
+      "ms": true
      },
      {
       "name": "onFailure",
@@ -2662,6 +3113,58 @@
        "continue"
       ],
       "default": "stop"
+     },
+     {
+      "name": "drain",
+      "label": "摘流量钩子",
+      "doc": "切换单台目标前摘除流量、等待排空、切换完成后恢复流量（适用于无双槽位的多节点滚动发布）",
+      "kind": "obj",
+      "type": "对象",
+      "fields": [
+       {
+        "name": "host",
+        "label": "执行主机",
+        "doc": "targets 里的目标名（如负载均衡宿主机）；留空则在当前切换的目标机执行",
+        "kind": "str",
+        "type": "字符串"
+       },
+       {
+        "name": "before",
+        "label": "摘流命令",
+        "doc": "切换前执行，支持 ${target.name}、${target.host}、${project}",
+        "kind": "str",
+        "type": "字符串"
+       },
+       {
+        "name": "after",
+        "label": "恢复命令",
+        "doc": "切换后执行，支持 ${target.name}、${target.host}、${project}",
+        "kind": "str",
+        "type": "字符串"
+       },
+       {
+        "name": "wait",
+        "label": "排空等待",
+        "doc": "摘流命令完成后等多久再切换，0～10m",
+        "kind": "dur",
+        "type": "时长",
+        "default": "0s",
+        "min": 0,
+        "max": 600,
+        "ms": true
+       },
+       {
+        "name": "timeout",
+        "label": "命令超时",
+        "doc": "单条摘流/恢复命令超时，1s～30m",
+        "kind": "dur",
+        "type": "时长",
+        "default": "1m",
+        "min": 1,
+        "max": 1800,
+        "ms": true
+       }
+      ]
      }
     ]
    }
@@ -2684,6 +3187,11 @@
   "java": "service.java 的值",
   "user": "运行用户",
   "host": "目标主机",
-  "configDir": "配置文件所在目录（只在本机路径、构建命令里）"
+  "configDir": "配置文件所在目录（只在本机路径、构建命令里）",
+  "release": "本次部署的版本号（部署前预览为 preview）",
+  "git.commit": "当前 Git 提交完整哈希",
+  "git.short": "当前 Git 提交前 8 位哈希（不含 *）",
+  "git.branch": "当前 Git 分支名",
+  "git.tag": "当前提交精确匹配的 Git 标签名（无标签时为空）"
  }
 }

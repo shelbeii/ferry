@@ -156,7 +156,11 @@ func TestEnvTargets(t *testing.T) {
 	if err != nil || len(ts) != 2 || ts[0].Channel.Kind != "dingtalk" || ts[0].Sign != "S" || ts[1].Sign != "" || ts[1].URL != "https://y/hook" {
 		t.Fatalf("%v %+v", err, ts)
 	}
-	env["FERRY_NOTIFY"] = "slack:https://x"
+	env["FERRY_NOTIFY"] = "slack:https://hooks.slack.com/services/T/B/X email:smtp://u:p@smtp.example.com:587/a@b.com?to=c@d.com"
+	if ts, err := EnvTargets(func(k string) string { return env[k] }); err != nil || len(ts) != 2 {
+		t.Fatalf("slack/email 应支持：%v %+v", err, ts)
+	}
+	env["FERRY_NOTIFY"] = "unknownkind:https://x"
 	if _, err := EnvTargets(func(k string) string { return env[k] }); err == nil {
 		t.Fatal("不认识的方式应报错")
 	}

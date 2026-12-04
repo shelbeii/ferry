@@ -6,12 +6,16 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/smtp"
 	"net/url"
 	"slices"
 	"strconv"
@@ -395,8 +399,10 @@ func EnvTargets(getenv func(string) string) ([]Target, error) {
 	var out []Target
 	for i, f := range strings.Fields(getenv("FERRY_NOTIFY")) {
 		kind, u, ok := strings.Cut(f, ":")
-		if _, known := settings.NotifyKinds[kind]; !ok || !known || !strings.HasPrefix(u, "http") {
-			return nil, fmt.Errorf("环境变量 FERRY_NOTIFY 的第 %d 项要写成 <方式>:<地址>，方式是 wecom、dingtalk、feishu、webhook", i+1)
+		validScheme := strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://") ||
+			(kind == "email" && (strings.HasPrefix(u, "smtp://") || strings.HasPrefix(u, "smtps://")))
+		if _, known := settings.NotifyKinds[kind]; !ok || !known || !validScheme {
+			return nil, fmt.Errorf("环境变量 FERRY_NOTIFY 的第 %d 项要写成 <方式>:<地址>，方式是 wecom、dingtalk、feishu、slack、telegram、email、webhook", i+1)
 		}
 		t := Target{Channel: settings.NotifyChannel{ID: fmt.Sprintf("env%d", i+1), Name: "FERRY_NOTIFY（" + settings.NotifyKinds[kind] + "）", Kind: kind}, URL: u}
 		if i == 0 {
@@ -410,10 +416,16 @@ func EnvTargets(getenv func(string) string) ([]Target, error) {
 // Client 发送用的 HTTP 客户端（测试时换掉）。
 var Client = &http.Client{Timeout: 10 * time.Second}
 
-// Send 发一条通知。错误信息里不带地址（地址里有令牌）。
+// RetryDelays 瞬时网络错误或 429/5xx 时的重试退避间隔（测试可置零加速）。
+var RetryDelays = []time.Duration{250 * time.Millisecond, 750 * time.Millisecond}
+
+// Send 发一条通知。错误信息里不带地址（地址里有令牌/密码）。
 func Send(ctx context.Context, t Target, ev Event) error {
 	if t.URL == "" {
 		return errors.New("没有保存地址")
+	}
+	if t.Channel.Kind == "email" {
+		return sendEmail(ctx, t, ev)
 	}
 	u, err := url.Parse(t.URL)
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
@@ -421,6 +433,7 @@ func Send(ctx context.Context, t Target, ev Event) error {
 	}
 	now := time.Now()
 	var body any
+	var extraHeaders map[string]string
 	switch t.Channel.Kind {
 	case "wecom":
 		body = map[string]any{"msgtype": "markdown", "markdown": map[string]string{"content": cutBytes(ev.Markdown(), 4000)}}
@@ -452,6 +465,34 @@ func Send(ctx context.Context, t Target, ev Event) error {
 			m["timestamp"], m["sign"] = ts, hmacB64(ts+"\n"+t.Sign, "")
 		}
 		body = m
+	case "slack":
+		var sb strings.Builder
+		sb.WriteString("*" + ev.Title() + "*")
+		for _, l := range ev.lines() {
+			sb.WriteString("\n• " + l)
+		}
+		body = map[string]any{"text": cutBytes(sb.String(), 12000)}
+	case "telegram":
+		chatID := strings.TrimSpace(u.Query().Get("chat_id"))
+		if chatID == "" {
+			chatID = strings.TrimSpace(t.Sign)
+		}
+		if chatID == "" {
+			return errors.New("Telegram 通知缺少 chat_id（请在 URL 末尾加 ?chat_id=... 或填在密钥框中）")
+		}
+		q := u.Query()
+		q.Del("chat_id")
+		u.RawQuery = q.Encode()
+		var sb strings.Builder
+		sb.WriteString(ev.Title())
+		for _, l := range ev.lines() {
+			sb.WriteString("\n- " + l)
+		}
+		body = map[string]any{
+			"chat_id":                  chatID,
+			"text":                     cutBytes(sb.String(), 4000),
+			"disable_web_page_preview": true,
+		}
 	default:
 		body = struct {
 			Event
@@ -460,27 +501,78 @@ func Send(ctx context.Context, t Target, ev Event) error {
 		}{ev, ev.Title(), ev.Markdown()}
 	}
 	b, _ := json.Marshal(body)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(b))
+	if (t.Channel.Kind == "webhook" || t.Channel.Kind == "") && t.Sign != "" {
+		ts := strconv.FormatInt(now.Unix(), 10)
+		sig := hmacHex(t.Sign, ts+"."+string(b))
+		extraHeaders = map[string]string{
+			"X-Ferry-Timestamp": ts,
+			"X-Ferry-Signature": "sha256=" + sig,
+		}
+	}
+
+	var lastErr error
+	attempts := 1 + len(RetryDelays)
+	for attempt := 0; attempt < attempts; attempt++ {
+		if attempt > 0 {
+			delay := RetryDelays[attempt-1]
+			if delay > 0 {
+				timer := time.NewTimer(delay)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return fmt.Errorf("发送取消：%v", ctx.Err())
+				case <-timer.C:
+				}
+			}
+		}
+		retryable, err := sendHTTPOnce(ctx, u.String(), t.Channel.Kind, b, extraHeaders)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if !retryable || ctx.Err() != nil {
+			return err
+		}
+	}
+	return lastErr
+}
+
+func sendHTTPOnce(ctx context.Context, rawURL, kind string, payload []byte, headers map[string]string) (retryable bool, err error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, rawURL, bytes.NewReader(payload))
 	if err != nil {
-		return errors.New("地址无效")
+		return false, errors.New("地址无效")
 	}
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
 	req.Header.Set("User-Agent", "ferry")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
 	resp, err := Client.Do(req)
 	if err != nil {
 		var ue *url.Error
 		if errors.As(err, &ue) {
 			err = ue.Err // 去掉地址
 		}
-		return fmt.Errorf("发送失败：%v", err)
+		return true, fmt.Errorf("发送失败：%v", err)
 	}
 	defer resp.Body.Close()
 	rb, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if resp.StatusCode/100 != 2 {
-		return fmt.Errorf("接口返回 %d：%s", resp.StatusCode, cut(oneLine(string(rb)), 200))
+		isTransient := resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
+		return isTransient, fmt.Errorf("接口返回 %d：%s", resp.StatusCode, cut(oneLine(string(rb)), 200))
 	}
-	if t.Channel.Kind == "webhook" {
-		return nil
+	if kind == "webhook" || kind == "slack" {
+		return false, nil
+	}
+	if kind == "telegram" {
+		var tr struct {
+			OK          bool   `json:"ok"`
+			Description string `json:"description"`
+		}
+		if json.Unmarshal(rb, &tr) == nil && !tr.OK {
+			return false, fmt.Errorf("Telegram 拒绝了：%s", tr.Description)
+		}
+		return false, nil
 	}
 	// 群机器人返回 200 也可能没发出去：errcode / code 不为 0
 	var r struct {
@@ -491,17 +583,148 @@ func Send(ctx context.Context, t Target, ev Event) error {
 		SCode   *int   `json:"StatusCode"`
 	}
 	if json.Unmarshal(rb, &r) != nil {
-		return nil
+		return false, nil
 	}
 	switch {
 	case r.ErrCode != nil && *r.ErrCode != 0:
-		return fmt.Errorf("机器人拒绝了：%s（%d）%s", r.ErrMsg, *r.ErrCode, hint(t.Channel.Kind, *r.ErrCode))
+		return false, fmt.Errorf("机器人拒绝了：%s（%d）%s", r.ErrMsg, *r.ErrCode, hint(kind, *r.ErrCode))
 	case r.Code != nil && *r.Code != 0:
-		return fmt.Errorf("机器人拒绝了：%s（%d）%s", r.Msg, *r.Code, hint(t.Channel.Kind, *r.Code))
+		return false, fmt.Errorf("机器人拒绝了：%s（%d）%s", r.Msg, *r.Code, hint(kind, *r.Code))
 	case r.SCode != nil && *r.SCode != 0:
-		return fmt.Errorf("机器人拒绝了（%d）", *r.SCode)
+		return false, fmt.Errorf("机器人拒绝了（%d）", *r.SCode)
 	}
+	return false, nil
+}
+
+// sendEmail 通过标准库 net/smtp 发送邮件通知。
+// 地址格式：smtp://[user[:pass]@]host[:port]/from?to=a@b.com,c@d.com 或 smtps://...（密码也可写在加签密钥字段中）。
+func sendEmail(ctx context.Context, t Target, ev Event) error {
+	u, err := url.Parse(strings.TrimSpace(t.URL))
+	if err != nil || (u.Scheme != "smtp" && u.Scheme != "smtps") || u.Hostname() == "" {
+		return errors.New("邮件地址格式无效，应为 smtp://user:pass@smtp.example.com:587/from@example.com?to=ops@example.com")
+	}
+	host := u.Hostname()
+	port := u.Port()
+	if port == "" {
+		if u.Scheme == "smtps" {
+			port = "465"
+		} else {
+			port = "587"
+		}
+	}
+	from := strings.TrimPrefix(strings.TrimSpace(u.Path), "/")
+	if from == "" && u.User != nil {
+		from = u.User.Username()
+	}
+	if from == "" || strings.ContainsAny(from, "\r\n") {
+		return errors.New("邮件通知缺少合法发件人地址")
+	}
+	var to []string
+	for _, addr := range strings.Split(u.Query().Get("to"), ",") {
+		addr = strings.TrimSpace(addr)
+		if addr != "" {
+			if strings.ContainsAny(addr, "\r\n") {
+				return errors.New("收件人邮箱包含非法换行符")
+			}
+			to = append(to, addr)
+		}
+	}
+	if len(to) == 0 {
+		return errors.New("邮件通知缺少收件人（请在地址中指定 ?to=ops@example.com）")
+	}
+	var user, pass string
+	if u.User != nil {
+		user = u.User.Username()
+		pass, _ = u.User.Password()
+	}
+	if pass == "" && t.Sign != "" {
+		pass = t.Sign
+	}
+
+	subject := strings.NewReplacer("\r", " ", "\n", " ").Replace(ev.Title())
+	var body strings.Builder
+	body.WriteString("From: " + from + "\r\n")
+	body.WriteString("To: " + strings.Join(to, ", ") + "\r\n")
+	body.WriteString("Subject: =?UTF-8?B?" + base64.StdEncoding.EncodeToString([]byte(subject)) + "?=\r\n")
+	body.WriteString("MIME-Version: 1.0\r\n")
+	body.WriteString("Content-Type: text/plain; charset=UTF-8\r\n\r\n")
+	body.WriteString(ev.Title() + "\r\n\r\n")
+	for _, l := range ev.lines() {
+		body.WriteString("- " + l + "\r\n")
+	}
+
+	addr := net.JoinHostPort(host, port)
+	d := &net.Dialer{Timeout: 10 * time.Second}
+	var nc net.Conn
+	if u.Scheme == "smtps" {
+		raw, derr := d.DialContext(ctx, "tcp", addr)
+		if derr != nil {
+			return fmt.Errorf("连接 SMTP 服务器失败：%v", derr)
+		}
+		tlsConn := tls.Client(raw, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
+		if herr := tlsConn.HandshakeContext(ctx); herr != nil {
+			_ = raw.Close()
+			return fmt.Errorf("SMTP TLS 握手失败：%v", herr)
+		}
+		nc = tlsConn
+	} else {
+		raw, derr := d.DialContext(ctx, "tcp", addr)
+		if derr != nil {
+			return fmt.Errorf("连接 SMTP 服务器失败：%v", derr)
+		}
+		nc = raw
+	}
+	stop := context.AfterFunc(ctx, func() { _ = nc.Close() })
+	defer stop()
+
+	cl, err := smtp.NewClient(nc, host)
+	if err != nil {
+		_ = nc.Close()
+		return fmt.Errorf("SMTP 初始化失败：%v", err)
+	}
+	defer cl.Close()
+
+	if u.Scheme == "smtp" {
+		if ok, _ := cl.Extension("STARTTLS"); ok {
+			if err := cl.StartTLS(&tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}); err != nil {
+				return fmt.Errorf("SMTP STARTTLS 失败：%v", err)
+			}
+		}
+	}
+	if user != "" {
+		if ok, _ := cl.Extension("AUTH"); ok {
+			if err := cl.Auth(smtp.PlainAuth("", user, pass, host)); err != nil {
+				return fmt.Errorf("SMTP 认证失败：%v", err)
+			}
+		}
+	}
+	if err := cl.Mail(from); err != nil {
+		return fmt.Errorf("SMTP 发件人被拒：%v", err)
+	}
+	for _, rcpt := range to {
+		if err := cl.Rcpt(rcpt); err != nil {
+			return fmt.Errorf("SMTP 收件人被拒：%v", err)
+		}
+	}
+	w, err := cl.Data()
+	if err != nil {
+		return fmt.Errorf("SMTP 写入正文失败：%v", err)
+	}
+	if _, err := io.WriteString(w, body.String()); err != nil {
+		_ = w.Close()
+		return fmt.Errorf("SMTP 写入正文失败：%v", err)
+	}
+	if err := w.Close(); err != nil {
+		return fmt.Errorf("SMTP 提交失败：%v", err)
+	}
+	_ = cl.Quit()
 	return nil
+}
+
+func hmacHex(key, msg string) string {
+	h := hmac.New(sha256.New, []byte(key))
+	h.Write([]byte(msg))
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // hint 常见错误码的说明。

@@ -18,6 +18,7 @@ import (
 // artifact（current 下的程序文件）java（java 可执行文件）。
 type Scope struct {
 	Builtins map[string]string
+	Dynamic  func(name string) (string, bool)
 	Layers   []map[string]string
 	Each     func(name string) (string, error)
 }
@@ -26,6 +27,13 @@ type Scope struct {
 type UndefinedVarError struct{ Name string }
 
 func (e *UndefinedVarError) Error() string { return fmt.Sprintf("未定义的变量 ${%s}", e.Name) }
+
+// UnsetEnvVarError 引用的本机环境变量 ${env:NAME} 当前未设置。
+type UnsetEnvVarError struct{ Name string }
+
+func (e *UnsetEnvVarError) Error() string {
+	return fmt.Sprintf("本机环境变量 %s 未设置", e.Name)
+}
 
 func (e *UndefinedVarError) CanDefine() bool {
 	return reVar.MatchString(e.Name) && !slices.Contains(BuiltinNames, e.Name)
@@ -115,7 +123,7 @@ func (sc *Scope) resolve(name string, depth int) (string, error) {
 		key := strings.TrimPrefix(name, "env:")
 		v, ok := os.LookupEnv(key)
 		if !ok {
-			return "", fmt.Errorf("本机环境变量 %s 未设置", key)
+			return "", &UnsetEnvVarError{Name: key}
 		}
 		return v, nil
 	case strings.HasPrefix(name, "each:"):
@@ -126,6 +134,11 @@ func (sc *Scope) resolve(name string, depth int) (string, error) {
 	}
 	if v, ok := sc.Builtins[name]; ok {
 		return v, nil
+	}
+	if sc.Dynamic != nil {
+		if v, ok := sc.Dynamic(name); ok {
+			return v, nil
+		}
 	}
 	for _, layer := range sc.Layers {
 		if v, ok := layer[name]; ok {
@@ -139,4 +152,163 @@ func (sc *Scope) resolve(name string, depth int) (string, error) {
 var BuiltinNames = []string{
 	"project", "target", "app", "root", "appDir", "versions", "releases", "running", "current", "logs", "data", "shared",
 	"release", "user", "host", "artifact", "java", "configDir",
+	"git.commit", "git.short", "git.branch", "git.tag",
+}
+
+// VarLayers 返回从高到低排列的变量查找层：本次临时变量（--var / FERRY_VAR_*）→ 调用方传入层（如 app、target）→ 项目 vars。
+func (f *File) VarLayers(extra ...map[string]string) []map[string]string {
+	out := make([]map[string]string, 0, len(extra)+2)
+	if len(f.RuntimeVars) > 0 {
+		out = append(out, f.RuntimeVars)
+	}
+	for _, m := range extra {
+		if len(m) > 0 {
+			out = append(out, m)
+		}
+	}
+	if len(f.Vars) > 0 {
+		out = append(out, f.Vars)
+	}
+	return out
+}
+
+// ApplyBuiltins 把 File 上预注入的运行时内置变量（如 release、git.*）补进 b（不覆盖已有键）。
+func (f *File) ApplyBuiltins(b map[string]string) {
+	if f == nil || b == nil {
+		return
+	}
+	for k, v := range f.RuntimeBuiltins {
+		if _, ok := b[k]; !ok {
+			b[k] = v
+		}
+	}
+}
+
+// WithRuntimeBuiltins 返回浅拷贝，附带运行时内置变量（不改动缓存的 *File）。
+func (f *File) WithRuntimeBuiltins(extra map[string]string) *File {
+	if f == nil || len(extra) == 0 {
+		return f
+	}
+	cp := *f
+	merged := make(map[string]string, len(f.RuntimeBuiltins)+len(extra))
+	for k, v := range f.RuntimeBuiltins {
+		merged[k] = v
+	}
+	for k, v := range extra {
+		merged[k] = v
+	}
+	cp.RuntimeBuiltins = merged
+	return &cp
+}
+
+// ParseVarFlags 解析按行拼接的 --var k=v 参数。
+func ParseVarFlags(raw string) (map[string]string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	out := map[string]string{}
+	for _, line := range strings.Split(raw, "\n") {
+		if line == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		k = strings.TrimSpace(k)
+		if !ok || k == "" {
+			return nil, fmt.Errorf("--var 要写成 变量名=值（当前 %q）", line)
+		}
+		if !reVar.MatchString(k) {
+			return nil, fmt.Errorf("--var 变量名无效：%q", k)
+		}
+		if slices.Contains(BuiltinNames, k) {
+			return nil, fmt.Errorf("--var 不能覆盖内置变量 %q", k)
+		}
+		out[k] = v
+	}
+	return out, nil
+}
+
+// EnvRuntimeVars 从环境变量列表（如 os.Environ()）提取 FERRY_VAR_<NAME>=VALUE。
+func EnvRuntimeVars(environ []string) map[string]string {
+	var out map[string]string
+	for _, kv := range environ {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok || !strings.HasPrefix(k, "FERRY_VAR_") {
+			continue
+		}
+		name := strings.TrimPrefix(k, "FERRY_VAR_")
+		if name == "" {
+			continue
+		}
+		if out == nil {
+			out = map[string]string{}
+		}
+		out[name] = v
+	}
+	return out
+}
+
+// WithRuntimeVars 返回浅拷贝并合并环境变量 FERRY_VAR_* 与命令行 --var（cliVars 优先于 envVars）。
+// envVars 的键按不区分大小写匹配配置中已有的 vars 键名（含忽略下划线与驼峰差异的精确小写回退）。
+func (f *File) WithRuntimeVars(envVars, cliVars map[string]string) (*File, error) {
+	if f == nil || (len(envVars) == 0 && len(cliVars) == 0) {
+		return f, nil
+	}
+	knownLower := map[string]string{}
+	knownCompact := map[string]string{}
+	record := func(m map[string]string) {
+		for k := range m {
+			lk := strings.ToLower(k)
+			if _, ok := knownLower[lk]; !ok {
+				knownLower[lk] = k
+			}
+			ck := strings.ReplaceAll(lk, "_", "")
+			if _, ok := knownCompact[ck]; !ok {
+				knownCompact[ck] = k
+			}
+		}
+	}
+	record(f.Vars)
+	for _, t := range f.Targets {
+		if t != nil {
+			record(t.Vars)
+		}
+	}
+	for _, a := range f.Apps {
+		if a != nil {
+			record(a.Vars)
+		}
+	}
+
+	merged := make(map[string]string, len(f.RuntimeVars)+len(envVars)+len(cliVars))
+	for k, v := range f.RuntimeVars {
+		merged[k] = v
+	}
+	for rawKey, v := range envVars {
+		lk := strings.ToLower(rawKey)
+		targetKey := lk
+		if exact, ok := knownLower[lk]; ok {
+			targetKey = exact
+		} else if compact, ok := knownCompact[strings.ReplaceAll(lk, "_", "")]; ok {
+			targetKey = compact
+		}
+		if !reVar.MatchString(targetKey) || slices.Contains(BuiltinNames, targetKey) {
+			continue
+		}
+		merged[targetKey] = v
+	}
+	for k, v := range cliVars {
+		if !reVar.MatchString(k) {
+			return nil, fmt.Errorf("--var 变量名无效：%q", k)
+		}
+		if slices.Contains(BuiltinNames, k) {
+			return nil, fmt.Errorf("--var 不能覆盖内置变量 %q", k)
+		}
+		merged[k] = v
+	}
+	if len(merged) == 0 {
+		return f, nil
+	}
+	cp := *f
+	cp.RuntimeVars = merged
+	return &cp, nil
 }

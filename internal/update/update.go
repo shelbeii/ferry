@@ -285,7 +285,7 @@ func Sums(ctx context.Context, s Source, version string) (map[string]string, err
 	if err != nil {
 		return nil, fmt.Errorf("%w（取不到签名文件 %s：%v）", ErrBadSig, SumsSigFile, err)
 	}
-	if err := VerifyTrusted(b, sig); err != nil {
+	if err := VerifyTrustedVersion(b, sig, version); err != nil {
 		return nil, err
 	}
 	sums := map[string]string{}

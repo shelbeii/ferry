@@ -27,19 +27,62 @@ func checkHTTPS(h *HTTPS, port []string, where string, bad func(string, ...any))
 	}
 }
 
+// ValidateDomain 校验单个 HTTPS 证书域名（展开变量后同样适用）。
+func ValidateDomain(d, dns string, custom bool) (string, error) {
+	d = strings.ToLower(strings.TrimSpace(d))
+	switch {
+	case !reDomain.MatchString(d):
+		return "", fmt.Errorf("%q 不是域名", d)
+	case strings.HasPrefix(d, "*.") && dns == "" && !custom:
+		return "", fmt.Errorf("通配符域名 %s 只能用 DNS 验证（https.dns）", d)
+	}
+	return d, nil
+}
+
+// ValidateStaticDomain 校验静态站点 server_name 域名。
+func ValidateStaticDomain(d string) (string, error) {
+	d = strings.TrimSpace(d)
+	if !reStaticDomain.MatchString(d) {
+		return "", fmt.Errorf("无效站点域名 %q", d)
+	}
+	return d, nil
+}
+
+// ValidateNginxInstance 校验共享 nginx 实例名。
+func ValidateNginxInstance(inst string) error {
+	if inst != "" && inst != proto.SystemNginxInstance && !httpsInstanceName.MatchString(inst) {
+		return fmt.Errorf("nginxInstance 必须是已安装的 nginx 实例名（当前 %q）", inst)
+	}
+	return nil
+}
+
+// ValidateCertPath 校验自带证书/私钥的服务器绝对路径。
+func ValidateCertPath(file string) error {
+	if !path.IsAbs(file) || path.Clean(file) != file || strings.ContainsAny(file, "\r\n\x00") {
+		return fmt.Errorf("https.cert 和 https.key 要成对填写服务器上的绝对路径")
+	}
+	return nil
+}
+
+var reStaticDomain = regexp.MustCompile(`^[A-Za-z0-9_.*-]+$`)
+
 func checkTLS(h *HTTPS, at string, custom bool, bad func(string, ...any)) {
 	if len(h.Domains) == 0 {
 		bad("%s.domains 要写证书里的域名，如 [www.example.com]", at)
 	}
 	for i, d := range h.Domains {
-		d = strings.ToLower(strings.TrimSpace(d))
-		h.Domains[i] = d
-		switch {
-		case !reDomain.MatchString(d):
-			bad("%s.domains：%q 不是域名", at, d)
-		case strings.HasPrefix(d, "*.") && h.DNS == "" && !custom:
-			bad("%s.domains：通配符域名 %s 只能用 DNS 验证（https.dns）", at, d)
+		d = strings.TrimSpace(d)
+		if strings.Contains(d, "${") {
+			h.Domains[i] = d
+			continue
 		}
+		norm, err := ValidateDomain(d, h.DNS, custom)
+		if err != nil {
+			bad("%s.domains：%v", at, err)
+			h.Domains[i] = strings.ToLower(d)
+			continue
+		}
+		h.Domains[i] = norm
 	}
 	seen := map[string]bool{}
 	h.Domains = slices.DeleteFunc(h.Domains, func(domain string) bool {
@@ -87,10 +130,17 @@ func checkAppHTTPS(a *App, where string, units map[string]string, bad func(strin
 		bad("%s 只用于常驻后端应用", at)
 	}
 	if custom {
-		for _, file := range []string{h.Cert, h.Key} {
-			if !path.IsAbs(file) || path.Clean(file) != file || strings.ContainsAny(file, "\r\n\x00") {
-				bad("%s.cert 和 https.key 要成对填写服务器上的绝对路径", at)
-				break
+		if h.Cert == "" || h.Key == "" {
+			bad("%s.cert 和 https.key 要成对填写服务器上的绝对路径", at)
+		} else {
+			for _, file := range []string{h.Cert, h.Key} {
+				if strings.Contains(file, "${") {
+					continue
+				}
+				if err := ValidateCertPath(file); err != nil {
+					bad("%s.cert 和 https.key 要成对填写服务器上的绝对路径", at)
+					break
+				}
 			}
 		}
 		if h.DNS != "" || h.CA != "" || h.Email != "" {
@@ -105,7 +155,7 @@ func checkAppHTTPS(a *App, where string, units map[string]string, bad func(strin
 	if h.MaxBody != "" && !reNgxSize.MatchString(h.MaxBody) {
 		bad("%s.maxBody 要写大小，如 100m", at)
 	}
-	if h.NginxInstance != "" && h.NginxInstance != proto.SystemNginxInstance && !httpsInstanceName.MatchString(h.NginxInstance) {
+	if h.NginxInstance != "" && !strings.Contains(h.NginxInstance, "${") && h.NginxInstance != proto.SystemNginxInstance && !httpsInstanceName.MatchString(h.NginxInstance) {
 		bad("%s.nginxInstance 必须是已安装的 nginx 实例名", at)
 	}
 	if z := a.Service.ZeroDowntime; z != nil {

@@ -34,9 +34,10 @@ func TestFieldList(t *testing.T) {
 }
 
 var (
-	buildRefType   = reflect.TypeOf(BuildRef{})
-	durationType   = reflect.TypeOf(Duration(0))
-	stringListType = reflect.TypeOf(StringList{})
+	buildRefType    = reflect.TypeOf(BuildRef{})
+	durationType    = reflect.TypeOf(Duration(0))
+	stringListType  = reflect.TypeOf(StringList{})
+	hookSecretsType = reflect.TypeOf(HookSecrets{})
 )
 
 func walkFields(t reflect.Type, prefix string, out *[]string) {
@@ -64,7 +65,7 @@ func walkType(t reflect.Type, p string, out *[]string) {
 		t = t.Elem()
 	}
 	switch {
-	case t == durationType || t == stringListType:
+	case t == durationType || t == stringListType || t == hookSecretsType:
 	case t == buildRefType:
 		walkFields(reflect.TypeOf(Build{}), p, out)
 	case t.Kind() == reflect.Struct:

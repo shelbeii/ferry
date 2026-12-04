@@ -1,6 +1,9 @@
 package config
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 // Rollout 一次部署到多台服务器时（ferry deploy a,b,c，或桌面版多选）怎么切换。不写 = 一台一台切换，一台失败就停。
 type Rollout struct {
@@ -12,6 +15,38 @@ type Rollout struct {
 	Observe *Duration `yaml:"observe"`
 	// OnFailure 有一台失败时：stop 停下，后面的不部署（默认）；rollback 再把这次已经切换的回滚到部署前的版本；continue 忽略失败，继续部署其余服务器
 	OnFailure string `yaml:"onFailure"`
+	// Drain 切换单台目标前后的摘流量/恢复流量钩子（适用于无双槽位的多节点滚动发布）
+	Drain *RolloutDrain `yaml:"drain"`
+}
+
+// RolloutDrain 切换目标前后的摘流量/恢复流量配置。
+type RolloutDrain struct {
+	// Host 可选：targets 里的目标名（负载均衡宿主机）；留空则在当前切换的目标机执行
+	Host string `yaml:"host"`
+	// Before 切换前执行的摘流命令（支持 ${target.name}、${target.host}、${project}）
+	Before string `yaml:"before"`
+	// After 切换后执行的恢复流量命令（支持 ${target.name}、${target.host}、${project}）
+	After string `yaml:"after"`
+	// Wait 摘流完成后等待连接排空的时长，默认 0，最多 10m
+	Wait *Duration `yaml:"wait"`
+	// Timeout 单条 drain 命令最长执行时长，默认 1m，最多 30m
+	Timeout *Duration `yaml:"timeout"`
+}
+
+// WaitOr 摘流后等待排空的时长（默认 0）。
+func (d *RolloutDrain) WaitOr() time.Duration {
+	if d == nil || d.Wait == nil || d.Wait.Std() <= 0 {
+		return 0
+	}
+	return d.Wait.Std()
+}
+
+// TimeoutOr 单条摘流/恢复命令超时（默认 1 分钟）。
+func (d *RolloutDrain) TimeoutOr() time.Duration {
+	if d == nil || d.Timeout == nil || d.Timeout.Std() <= 0 {
+		return time.Minute
+	}
+	return d.Timeout.Std()
 }
 
 // 失败时的做法
@@ -27,7 +62,13 @@ const RolloutMaxBatch = 50
 // RolloutMaxObserve 最长观察多久。
 const RolloutMaxObserve = time.Hour
 
-func checkRollout(r *Rollout, bad func(string, ...any)) {
+// RolloutMaxDrainWait / RolloutMaxDrainTimeout 摘流排空与命令超时上限。
+const (
+	RolloutMaxDrainWait    = 10 * time.Minute
+	RolloutMaxDrainTimeout = 30 * time.Minute
+)
+
+func checkRollout(f *File, r *Rollout, bad func(string, ...any)) {
 	if r == nil {
 		return
 	}
@@ -47,5 +88,21 @@ func checkRollout(r *Rollout, bad func(string, ...any)) {
 	case "", OnFailureStop, OnFailureRollback, OnFailureContinue:
 	default:
 		bad("rollout.onFailure：写 stop（停下，默认）、rollback（把这次已经切换的回滚）或 continue（忽略失败，继续部署其余服务器）（当前 %q）", r.OnFailure)
+	}
+	if d := r.Drain; d != nil {
+		if strings.TrimSpace(d.Before) == "" && strings.TrimSpace(d.After) == "" {
+			bad("rollout.drain：before 和 after 至少写一个")
+		}
+		if d.Host != "" {
+			if f == nil || f.Targets[d.Host] == nil {
+				bad("rollout.drain.host：没有目标 %q", d.Host)
+			}
+		}
+		if d.Wait != nil && (d.Wait.Std() < 0 || d.Wait.Std() > RolloutMaxDrainWait) {
+			bad("rollout.drain.wait：写 0～10m，如 10s（当前 %s）", d.Wait.Std())
+		}
+		if d.Timeout != nil && (d.Timeout.Std() < time.Second || d.Timeout.Std() > RolloutMaxDrainTimeout) {
+			bad("rollout.drain.timeout：写 1s～30m，如 1m（当前 %s）", d.Timeout.Std())
+		}
 	}
 }

@@ -11,6 +11,7 @@ import (
 type Info struct {
 	Commit string   `json:"commit"`
 	Branch string   `json:"branch"`
+	Tag    string   `json:"tag,omitempty"`
 	Dirty  bool     `json:"dirty"`
 	Files  []string `json:"files,omitempty"` // 未提交的文件（最多 20 个）
 	Top    string   `json:"top,omitempty"`   // 仓库根目录
@@ -25,6 +26,7 @@ func Read(dir string) Info {
 	}
 	in.Commit = out
 	in.Branch, _ = git(dir, "rev-parse", "--abbrev-ref", "HEAD")
+	in.Tag, _ = git(dir, "describe", "--tags", "--exact-match")
 	in.Top, _ = git(dir, "rev-parse", "--show-toplevel")
 	if st, err := git(dir, "status", "--porcelain", "--untracked-files=no"); err == nil && st != "" {
 		in.Dirty = true
@@ -36,6 +38,14 @@ func Read(dir string) Info {
 		}
 	}
 	return in
+}
+
+// ShortHash 纯提交号前 8 位（不带 * 或 -，适合嵌入镜像标签和变量占位符）。
+func (i Info) ShortHash() string {
+	if len(i.Commit) > 8 {
+		return i.Commit[:8]
+	}
+	return i.Commit
 }
 
 // Short 提交号前 8 位（带 * 表示有未提交修改）。

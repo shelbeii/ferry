@@ -60,7 +60,15 @@ type NotifyChannel struct {
 }
 
 // NotifyKinds 支持的通知方式。
-var NotifyKinds = map[string]string{"wecom": "企业微信", "dingtalk": "钉钉", "feishu": "飞书", "webhook": "自定义接口"}
+var NotifyKinds = map[string]string{
+	"wecom":    "企业微信",
+	"dingtalk": "钉钉",
+	"feishu":   "飞书",
+	"slack":    "Slack",
+	"telegram": "Telegram",
+	"email":    "邮件 (SMTP)",
+	"webhook":  "自定义接口",
+}
 
 // MCP 编程软件通过 ferry mcp 使用 Ferry。
 type MCP struct {
