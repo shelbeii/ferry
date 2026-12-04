@@ -14,6 +14,7 @@ import { supportsImages, prepareImage, base64Blob, imageUrl, MAX_IMAGES, type Ai
 import { renderMarkdown, classifyAiError, type AiErrorKind } from '../aiMarkdown'
 import { buildDisplayEntries, formatDuration } from '../aiGrouping'
 import { useAiAccess, type AiAccessServer } from '../aiAccess'
+import { loadAiRunbooks, saveAiRunbooks, type AiRunbook } from '../aiRunbooks'
 import GlassPane from './glass/GlassPane.vue'
 import { glass, reducedMotion, setVar } from '../glass/runtime'
 import { glassMotionKey } from '../glass/context'
@@ -143,6 +144,41 @@ const liveEls = new Map<string, HTMLElement>()
 
 const { allowChange, shareData, autoConfirm } = useAiAccess(props, () => open.value)
 const autoConfirmAvailable = computed(() => !props.production && !props.noChanges && !props.plain)
+
+const DIRECT_DB_KEY = 'ferry.ai.includeDirectDB'
+const includeDirectDB = ref((() => {
+  try { return localStorage.getItem(DIRECT_DB_KEY) === '1' } catch { return false }
+})())
+watch(includeDirectDB, (v) => {
+  try { localStorage.setItem(DIRECT_DB_KEY, v ? '1' : '0') } catch { /* ignore */ }
+})
+
+const runbooks = ref<AiRunbook[]>(loadAiRunbooks())
+const runbookOpen = ref(false)
+const newRunbookTitle = ref('')
+const newRunbookPrompt = ref('')
+
+function addRunbook() {
+  const title = newRunbookTitle.value.trim()
+  const prompt = newRunbookPrompt.value.trim()
+  if (!title || !prompt) return
+  runbooks.value = [...runbooks.value, { id: 'rb_' + Date.now().toString(36), title, prompt }]
+  saveAiRunbooks(runbooks.value)
+  newRunbookTitle.value = ''
+  newRunbookPrompt.value = ''
+}
+function removeRunbook(id: string) {
+  runbooks.value = runbooks.value.filter((r) => r.id !== id)
+  saveAiRunbooks(runbooks.value)
+}
+function useRunbook(rb: AiRunbook) {
+  runbookOpen.value = false
+  if (running.value) {
+    input.value = input.value.trim() ? `${input.value}\n${rb.prompt}` : rb.prompt
+    return
+  }
+  void send(rb.prompt)
+}
 
 const waitingItem = computed(() => items.value.find((x) => x.waiting))
 const hasActiveTool = computed(() => items.value.some((x) => x.kind === 'tool' && !x.done && !x.waiting))
@@ -610,6 +646,7 @@ async function run(message: string, decide?: { choice: string; id: string; reaso
   if (conv.value) args.push('--conv', conv.value)
   if (decide) args.push('--decide', decide.choice, '--approval', decide.id)
   if (shareData.value) args.push('--share-data')
+  if (includeDirectDB.value) args.push('--include-direct-db')
   if (!decide && mode === 'confirm' && autoConfirmAvailable.value) {
     for (const level of autoConfirm.value) args.push(`--auto-confirm-${level}`)
   }
@@ -1040,7 +1077,7 @@ function callTitle(c: Call): string {
     case 'app_status':
       return '查看各应用的状态'
     case 'app_logs':
-      return `看 ${i.app} 的${i.source === 'file' ? '日志文件' : '服务输出'}${i.path ? '（' + i.path + '）' : ''}${i.keyword ? '，搜索「' + i.keyword + '」' : ''}`
+      return `看 ${i.app}${i.service ? '（服务 ' + i.service + '）' : ''} 的${i.source === 'file' ? '日志文件' : '服务输出'}${i.path ? '（' + i.path + '）' : ''}${i.keyword ? '，搜索「' + i.keyword + '」' : ''}`
     case 'server_software':
       return '列出服务器上已有的软件'
     case 'app_releases':
@@ -1051,6 +1088,12 @@ function callTitle(c: Call): string {
       return '查看软件模板的格式'
     case 'write_file':
       return `写文件 ${i.path ?? ''}`
+    case 'patch_file':
+      return `局部修改 ${i.path ?? ''}`
+    case 'software_config_get':
+      return i.id ? `查看软件配置 ${i.id}` : `列出 ${i.instance || i.unit || i.container || '软件'} 的配置文件`
+    case 'software_config_edit':
+      return `修改软件配置 ${i.id ?? ''}${c.input.apply ? '（并重载生效）' : ''}`
     case 'app_control': {
       const apps = (c.input.apps as string[] | undefined) ?? []
       return `${verbs[i.action] ?? i.action}应用 ${apps.join('、')}`
@@ -1322,6 +1365,7 @@ function copy(text: string) {
                     <li>SSH 登录用户、来源 IP，以及你批准执行的自定义命令输出</li>
                     <li>你单次批准使用 sudo 查看时，指定目录的条目名称和属性</li>
                   </ul>
+                  <el-checkbox v-model="includeDirectDB" size="small" :disabled="running">同时包含已授权 AI 查询的直连数据库（如云 RDS / Redis）</el-checkbox>
                   <p>是否能读到仍取决于服务器权限、数据库授权和日志是否可用。</p>
                   <p>关闭时，AI 仍可检查应用状态、端口和磁盘等基础信息。</p>
                 </div>
@@ -1373,6 +1417,7 @@ function copy(text: string) {
         </div>
         <div class="examples">
           <el-button v-for="e in examples" :key="e" size="small" round @click="send(e)">{{ e }}</el-button>
+          <el-button v-for="rb in runbooks" :key="rb.id" size="small" round plain type="primary" :title="rb.prompt" @click="useRunbook(rb)">{{ rb.title }}</el-button>
         </div>
       </div>
       <template v-for="entry in displayEntries" :key="entry.key">
@@ -1690,6 +1735,27 @@ function copy(text: string) {
               <el-icon><Lock /></el-icon>
             </button>
           </el-tooltip>
+          <el-popover v-if="models.length" v-model:visible="runbookOpen" placement="top-start" :width="340" trigger="click" :hide-after="0">
+            <template #reference>
+              <button type="button" class="chip" title="自定义运维模板（Runbooks）" aria-label="自定义运维模板">
+                <span class="chip-text">模板{{ runbooks.length ? ` (${runbooks.length})` : '' }}</span>
+              </button>
+            </template>
+            <div class="rb-panel">
+              <div class="rb-list" v-if="runbooks.length">
+                <div v-for="rb in runbooks" :key="rb.id" class="rb-row">
+                  <button type="button" class="rb-run" :title="rb.prompt" @click="useRunbook(rb)">{{ rb.title }}</button>
+                  <el-button text size="small" :icon="Delete" aria-label="删除模板" @click="removeRunbook(rb.id)" />
+                </div>
+              </div>
+              <div v-else class="muted small">还没有自定义运维模板，可在下方添加常用巡检或排查指令。</div>
+              <div class="rb-add">
+                <el-input v-model="newRunbookTitle" size="small" placeholder="模板标题（如：排查 502）" maxlength="32" />
+                <el-input v-model="newRunbookPrompt" type="textarea" :rows="2" size="small" placeholder="发送给 AI 的提示词…" />
+                <el-button size="small" type="primary" :disabled="!newRunbookTitle.trim() || !newRunbookPrompt.trim()" @click="addRunbook">保存模板</el-button>
+              </div>
+            </div>
+          </el-popover>
           <span class="spacer" />
           <span v-if="totalText" class="muted hint total">{{ totalText }}</span>
           <span v-else class="muted hint">Enter {{ running ? '排队' : '发送' }} · Shift+Enter 换行</span>
@@ -1773,6 +1839,12 @@ html.dark[data-theme="obsidian"] .cg.composer-glass { --cg-fill: linear-gradient
 .position-pill { display: inline-flex; align-items: center; gap: 12px; }
 .ai-drawer.ai-glass .position-pill { gap: 10px; padding: 2px 6px 2px 14px; pointer-events: auto; }
 .ai-drawer.ai-glass .edit-bar { padding: 6px 8px 6px 12px; }
+.rb-panel { display: flex; flex-direction: column; gap: 8px; }
+.rb-list { display: flex; flex-direction: column; gap: 4px; max-height: 180px; overflow: auto; }
+.rb-row { display: flex; align-items: center; gap: 4px; }
+.rb-run { flex: 1; text-align: left; border: 1px solid var(--ferry-stroke); background: var(--el-fill-color-lighter); color: var(--el-text-color-primary); border-radius: 6px; padding: 4px 8px; font-size: 12px; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rb-run:hover { border-color: var(--el-color-primary); color: var(--el-color-primary); }
+.rb-add { display: flex; flex-direction: column; gap: 6px; padding-top: 6px; border-top: 1px solid var(--ferry-stroke); }
 </style>
 
 <style scoped>

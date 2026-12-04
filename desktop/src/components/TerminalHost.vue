@@ -1,8 +1,8 @@
 <script setup lang="ts">
 // 终端窗口：停靠在主界面下方，可以开多个标签、拖动上边调高度、铺满窗口、收起（收起后终端保持连接）。
-import { computed, defineAsyncComponent, onBeforeUnmount, ref } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, ref, watch } from 'vue'
 import { ElMessageBox } from 'element-plus'
-import { Close, FullScreen, Minus, Monitor, Plus, ScaleToOriginal } from '@element-plus/icons-vue'
+import { Close, Connection, FullScreen, Minus, Monitor, Plus, ScaleToOriginal } from '@element-plus/icons-vue'
 import { activeTerminal, addTerminal, removeTerminal, terminalHeight, terminalShown, terminals, type TermTab } from '../state'
 import GlassButton from './glass/GlassButton.vue'
 
@@ -10,7 +10,29 @@ import GlassButton from './glass/GlassButton.vue'
 const TerminalView = defineAsyncComponent(() => import('./TerminalView.vue'))
 
 const full = ref(false)
+const broadcast = ref(false)
 const current = computed(() => terminals.find((t) => t.id === activeTerminal.value))
+const canBroadcast = computed(() => terminals.length > 1)
+const broadcastActive = computed(() => broadcast.value && canBroadcast.value)
+
+watch(canBroadcast, (ok) => {
+  if (!ok) broadcast.value = false
+})
+
+type TermRef = { focus?: () => void; sendInput?: (data: string) => void }
+const termRefs = new Map<number, TermRef>()
+function setTermRef(id: number, el: unknown) {
+  if (el) termRefs.set(id, el as TermRef)
+  else termRefs.delete(id)
+}
+
+function onBroadcastInput(data: string) {
+  for (const t of terminals) {
+    if (t.state === 'open') {
+      termRefs.get(t.id)?.sendInput?.(data)
+    }
+  }
+}
 
 async function close(t: TermTab) {
   if (t.state === 'open') {
@@ -71,6 +93,23 @@ onBeforeUnmount(stopDrag)
           <el-button text size="small" :icon="Plus" class="head-btn" @click="another" />
         </el-tooltip>
       </div>
+      <el-tooltip
+        v-if="canBroadcast"
+        :show-after="HOVER_DELAY"
+        :content="broadcastActive ? '广播输入已开启：按键与常用命令会同步发送到所有已连接的终端标签，点击关闭' : '将键盘输入同步广播到所有已连接的终端标签'"
+        placement="bottom"
+      >
+        <el-button
+          text
+          size="small"
+          :icon="Connection"
+          class="head-btn broadcast-btn"
+          :class="{ on: broadcastActive }"
+          @click="broadcast = !broadcast"
+        >
+          {{ broadcastActive ? '广播中' : '广播输入' }}
+        </el-button>
+      </el-tooltip>
       <el-tooltip :show-after="HOVER_DELAY" :content="full ? '还原' : '铺满窗口'" placement="bottom">
         <el-button text size="small" :icon="full ? ScaleToOriginal : FullScreen" class="head-btn" @click="full = !full" />
       </el-tooltip>
@@ -83,8 +122,11 @@ onBeforeUnmount(stopDrag)
         v-for="t in terminals"
         v-show="t.id === activeTerminal"
         :key="t.id"
+        :ref="(el) => setTermRef(t.id, el)"
         :tab="t"
         :active="terminalShown && t.id === activeTerminal"
+        :broadcast="broadcastActive"
+        @broadcast-input="onBroadcastInput"
       />
     </div>
   </div>
@@ -173,6 +215,10 @@ onBeforeUnmount(stopDrag)
 }
 .head-btn {
   color: #ccc;
+}
+.broadcast-btn.on {
+  color: #e6a23c;
+  background: rgba(230, 162, 60, 0.16);
 }
 .term-body {
   flex: 1;

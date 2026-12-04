@@ -37,12 +37,18 @@ const hint: Record<NotifyChannel['kind'], string> = {
   wecom: '群聊 → 群机器人 → 添加机器人，复制 Webhook 地址（https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=…）',
   dingtalk: '群设置 → 机器人 → 添加机器人 → 自定义，复制 Webhook 地址。安全设置选「加签」就把密钥填在下面；选「自定义关键词」就加上「部署」',
   feishu: '群设置 → 群机器人 → 添加机器人 → 自定义机器人，复制 Webhook 地址。设了签名校验就把密钥填在下面；设了关键词就加上「部署」',
-  webhook: 'Ferry 用 POST 发 JSON：项目、服务器、成功与否、版本、提交、操作人、各应用的结果，以及现成的 title、markdown',
+  slack: '在 Slack App 中开启 Incoming Webhooks，复制频道 Webhook 地址（https://hooks.slack.com/services/…）',
+  telegram: 'BotFather 创建机器人后填写 https://api.telegram.org/bot<TOKEN>/sendMessage?chat_id=<群或用户ID>（chat_id 也可填在下方密钥框）',
+  email: 'SMTP 地址格式：smtp://用户:密码@smtp.example.com:587/发件人@example.com?to=a@example.com,b@example.com（465 端口用 smtps://；密码也可填下方密钥框）',
+  webhook: 'Ferry 用 POST 发 JSON；填写下方密钥后自动附加 X-Ferry-Timestamp 与 X-Ferry-Signature: sha256=<HMAC> 请求头',
 }
 const placeholder: Record<NotifyChannel['kind'], string> = {
   wecom: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=…',
   dingtalk: 'https://oapi.dingtalk.com/robot/send?access_token=…',
   feishu: 'https://open.feishu.cn/open-apis/bot/v2/hook/…',
+  slack: 'https://hooks.slack.com/services/T000/B000/XXX',
+  telegram: 'https://api.telegram.org/bot<TOKEN>/sendMessage?chat_id=-100123456',
+  email: 'smtp://user:pass@smtp.example.com:587/bot@example.com?to=ops@example.com',
   webhook: 'https://…',
 }
 
@@ -95,8 +101,9 @@ function openEdit(i: number) {
 
 function saveEdit() {
   const url = draftURL.value.trim()
-  if (url && !/^https?:\/\//.test(url)) {
-    ElMessage.warning('地址要以 https:// 开头')
+  const okUrl = draft.kind === 'email' ? /^smtps?:\/\//.test(url) : /^https?:\/\//.test(url)
+  if (url && !okUrl) {
+    ElMessage.warning(draft.kind === 'email' ? '邮件地址要以 smtp:// 或 smtps:// 开头' : '地址要以 https:// 开头')
     return
   }
   if (editIndex.value < 0 && !url) {
@@ -222,14 +229,14 @@ defineExpose({ getSecretChanges, acceptSecretChanges })
           />
           <div class="muted small tip">地址里有令牌，存在系统凭据库，不写进设置文件</div>
         </el-form-item>
-        <el-form-item v-if="draft.kind === 'dingtalk' || draft.kind === 'feishu'" label="加签密钥">
+        <el-form-item v-if="draft.kind === 'dingtalk' || draft.kind === 'feishu' || draft.kind === 'webhook' || draft.kind === 'telegram' || draft.kind === 'email'" :label="draft.kind === 'telegram' ? 'Chat ID' : draft.kind === 'email' ? 'SMTP 密码' : '加签密钥'">
           <div class="row">
             <el-input
               v-model="draftSign"
               type="password"
               show-password
               class="mono"
-              :placeholder="draft.id && has('sign', draft.id) ? '已保存（填写则替换）' : '机器人设了加签 / 签名校验才填'"
+              :placeholder="draft.id && has('sign', draft.id) ? '已保存（填写则替换）' : draft.kind === 'webhook' ? '可选：HMAC-SHA256 签名密钥' : draft.kind === 'telegram' ? 'URL 已带 chat_id 时可留空' : draft.kind === 'email' ? 'URL 已含密码时可留空' : '机器人设了加签 / 签名校验才填'"
             />
             <GlassButton v-if="draft.id && has('sign', draft.id)" @click="deleteDraftSign">删除</GlassButton>
           </div>

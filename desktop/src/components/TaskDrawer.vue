@@ -93,7 +93,7 @@ watch(
 const switching = ref(false)
 const cancelling = ref(new Set<number>())
 async function cancelTask(t: Task) {
-  if (!t.kill || cancelling.value.has(t.id)) return
+  if (!t.kill || t.canceling || cancelling.value.has(t.id)) return
   cancelling.value.add(t.id)
   try { await t.kill() } catch (e) { ElMessage.error((e as Error).message) } finally { cancelling.value.delete(t.id) }
 }
@@ -328,7 +328,15 @@ async function clearFinished() {
       <div v-if="selected" class="detail">
         <div class="detail-head">
           <strong>{{ selected.title }}</strong>
-          <el-button v-if="selected.kill" size="small" type="danger" plain :loading="cancelling.has(selected.id)" @click="cancelTask(selected)">{{ cancelling.has(selected.id) ? '正在停止…' : '取消任务' }}</el-button>
+          <el-button
+            v-if="selected.kill"
+            size="small"
+            type="danger"
+            plain
+            :loading="Boolean(selected.canceling || cancelling.has(selected.id))"
+            :disabled="Boolean(selected.canceling || cancelling.has(selected.id))"
+            @click="cancelTask(selected)"
+          >{{ selected.canceling || cancelling.has(selected.id) ? '正在停止…' : '取消任务' }}</el-button>
         </div>
         <div class="detail-meta"><el-tag :type="selected.status === 'ok' ? 'success' : selected.status === 'failed' ? 'danger' : selected.status === 'interrupted' ? 'warning' : 'primary'" size="small">{{ { running: '进行中', ok: '完成', failed: '失败', interrupted: '中断' }[selected.status] }}</el-tag><span>{{ clock(selected.startedAt) }} · 用时 {{ elapsed(selected) }}</span><span v-if="selected.target" class="mono">{{ selected.target }}</span></div>
         <el-alert v-if="selected.detailLoadError" :title="selected.detailLoadError" type="error" :closable="false"><el-button link type="primary" @click="loadTaskDetail(selected)">重新读取</el-button></el-alert>

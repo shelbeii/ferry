@@ -34,8 +34,10 @@ describe('schema', () => {
       for (const g of n.oneOf ?? []) for (const k of g) if (!f[k]) bad.push(`${at} oneOf ${k}`)
       for (const [k, c] of Object.entries(f)) {
         if (c.needs && !f[c.needs]) bad.push(`${at}${k} needs ${c.needs}`)
-        if (c.unless && !f[c.unless]) bad.push(`${at}${k} unless ${c.unless}`)
-        if (c.short && c.short !== '@build' && !c.fields?.[c.short]) bad.push(`${at}${k} short ${c.short}`)
+        if (c.unless) {
+          for (const u of c.unless.split(',')) if (!f[u]) bad.push(`${at}${k} unless ${u}`)
+        }
+        if (c.short && c.short !== '@build' && c.short !== '@jump' && !c.fields?.[c.short]) bad.push(`${at}${k} short ${c.short}`)
         walk(c, `${at}${k}.`)
         if (c.map) walk(c.map, `${at}${k}.*.`)
         if (c.item) {

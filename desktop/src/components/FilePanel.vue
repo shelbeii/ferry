@@ -2,8 +2,8 @@
 // 文件管理先用登录用户列目录，权限不足时可用目标配置的 sudo 重试。
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, useId, watch } from 'vue'
 import { ElMessage, ElMessageBox, ElNotification, type DropdownInstance } from 'element-plus'
-import { ArrowLeft, ArrowRight, Box, CopyDocument, Delete, Document, DocumentAdd, Download, EditPen, Folder, FolderAdd, Hide, HomeFilled, Link, Lock, Refresh, Right, Top, Upload, View } from '@element-plus/icons-vue'
-import { bytes, call, ferry, FerryError, isSecretKind, type DirListing, type ErrorDetail, type FileAccess, type FileEntry } from '../ferry'
+import { ArrowLeft, ArrowRight, Box, Close, CopyDocument, Delete, Document, DocumentAdd, Download, EditPen, Folder, FolderAdd, Hide, HomeFilled, Link, Lock, Refresh, Right, Search, Top, Upload, View } from '@element-plus/icons-vue'
+import { bytes, call, ferry, FerryError, isSecretKind, type DirListing, type ErrorDetail, type FileAccess, type FileEntry, type FileSearchMatch, type FileSearchResult } from '../ferry'
 import { readCall, ReadCanceled, useReadRequests } from '../readRequests'
 import { validRemoteName } from '../fileNames'
 import { filePermissions, type FilePermissionInfo } from '../filePermissions'
@@ -925,6 +925,61 @@ function time(t: string): string {
   const p = (n: number) => String(n).padStart(2, '0')
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
 }
+
+// 远端递归搜索（按文件名 find 或按内容 grep -rnIF）
+const remoteSearchOpen = ref(false)
+const remoteSearchMode = ref<'name' | 'content'>('name')
+const remoteSearchQuery = ref('')
+const remoteSearching = ref(false)
+const remoteSearchErr = ref('')
+const remoteSearchResult = ref<FileSearchResult | null>(null)
+let remoteSearchSeq = 0
+
+async function runRemoteSearch() {
+  const q = remoteSearchQuery.value.trim()
+  if (!q || !path.value) return
+  const seq = ++remoteSearchSeq
+  const at = context
+  remoteSearching.value = true
+  remoteSearchErr.value = ''
+  try {
+    const res = await call<FileSearchResult>(
+      fileArgs(['files', 'search', props.target, path.value, '--q', q, '--mode', remoteSearchMode.value, '-c', props.config]),
+    )
+    if (seq !== remoteSearchSeq || at !== context) return
+    remoteSearchResult.value = res
+  } catch (e) {
+    if (seq !== remoteSearchSeq || at !== context) return
+    remoteSearchErr.value = handle(e, () => {
+      if (at === context) void runRemoteSearch()
+    })
+  } finally {
+    if (seq === remoteSearchSeq) remoteSearching.value = false
+  }
+}
+
+function openSearchMatch(m: FileSearchMatch) {
+  if (m.dir) {
+    void load(m.path)
+    return
+  }
+  const idx = m.path.lastIndexOf('/')
+  const dir = idx > 0 ? m.path.slice(0, idx) : '/'
+  const name = idx >= 0 ? m.path.slice(idx + 1) : m.path
+  void load(dir, name)
+  if (m.line && m.line > 0) {
+    preview.value = { dir, entry: { name, size: 0, mode: '-rw-r--r--', dir: false, mtime: '' } }
+  }
+}
+
+function toggleRemoteSearch() {
+  remoteSearchOpen.value = !remoteSearchOpen.value
+  if (!remoteSearchOpen.value) {
+    remoteSearchSeq++
+    remoteSearching.value = false
+    remoteSearchErr.value = ''
+  }
+}
 </script>
 
 <template>
@@ -965,7 +1020,18 @@ function time(t: string): string {
       <el-button size="small" :icon="FolderAdd" :disabled="busy || !path" @click="mkdir()">新建文件夹</el-button>
     </div>
 
-    <div class="file-filter">
+    <div v-if="!directoryOnly && selected.length" class="batch-bar file-toolbar-row" role="toolbar" aria-label="批量文件操作">
+      <span class="batch-count">已勾选 {{ selected.length }} 项</span>
+      <el-button size="small" :icon="Download" :disabled="busy" @click="download(selected)">下载</el-button>
+      <el-button size="small" :icon="Right" :disabled="busy" @click="openMove(selected)">移动…</el-button>
+      <el-button size="small" :icon="Box" :disabled="busy" @click="archive('compress', selected)">压缩</el-button>
+      <el-button size="small" :icon="Lock" :disabled="busy" @click="openChmod(selected)">改权限…</el-button>
+      <el-button size="small" :icon="CopyDocument" @click="copyPaths(selected)">复制路径</el-button>
+      <el-button size="small" type="danger" plain :icon="Delete" :disabled="busy" @click="remove(selected)">删除</el-button>
+      <span class="batch-spacer" />
+      <el-button size="small" text @click="clearSelection">取消勾选</el-button>
+    </div>
+    <div v-else class="file-filter file-toolbar-row">
       <el-dropdown v-if="!directoryOnly" trigger="click" :disabled="busy || !path" @command="fileMenuCommand">
         <el-button size="small" :icon="Upload" :disabled="busy || !path">上传</el-button>
         <template #dropdown>
@@ -986,23 +1052,48 @@ function time(t: string): string {
           </el-dropdown-menu>
         </template>
       </el-dropdown>
-      <el-input v-model="query" size="small" :placeholder="directoryOnly ? '搜索子目录' : '搜索当前文件夹'" clearable :aria-label="directoryOnly ? '搜索子目录' : '搜索当前文件夹'" />
+      <el-input v-model="query" size="small" :placeholder="directoryOnly ? '搜索子目录' : '过滤当前文件夹'" clearable :aria-label="directoryOnly ? '搜索子目录' : '过滤当前文件夹'" />
+      <el-tooltip v-if="!directoryOnly" :show-after="HOVER_DELAY" content="在服务器当前目录及子目录中按文件名或文件内容搜索" placement="bottom">
+        <el-button size="small" :icon="Search" :type="remoteSearchOpen ? 'primary' : undefined" :disabled="busy || !path" @click="toggleRemoteSearch">远端搜索</el-button>
+      </el-tooltip>
       <el-tooltip v-if="hiddenCount > 0 || !showHidden" :show-after="HOVER_DELAY" :content="showHidden ? '点击隐藏以 . 开头的隐藏文件' : `已隐藏 ${hiddenCount} 个点文件，点击显示`" placement="bottom">
         <el-button size="small" text :type="!showHidden ? 'primary' : undefined" :icon="Hide" @click="showHidden = !showHidden">{{ showHidden ? '隐藏项' : `隐藏项(${hiddenCount})` }}</el-button>
       </el-tooltip>
       <span class="muted small">{{ shownEntries.length }} / {{ directoryEntries.length }} 项</span>
       <el-button v-if="!directoryOnly" size="small" text aria-haspopup="menu" :aria-expanded="fileMenuVisible && !fileMenuRows.length" :disabled="busy || !path" @click="openDirectoryMenu">更多操作</el-button>
     </div>
-    <div v-if="!directoryOnly && selected.length" class="batch-bar" role="toolbar" aria-label="批量文件操作">
-      <span class="batch-count">已勾选 {{ selected.length }} 项</span>
-      <el-button size="small" :icon="Download" :disabled="busy" @click="download(selected)">下载</el-button>
-      <el-button size="small" :icon="Right" :disabled="busy" @click="openMove(selected)">移动…</el-button>
-      <el-button size="small" :icon="Box" :disabled="busy" @click="archive('compress', selected)">压缩</el-button>
-      <el-button size="small" :icon="Lock" :disabled="busy" @click="openChmod(selected)">改权限…</el-button>
-      <el-button size="small" :icon="CopyDocument" @click="copyPaths(selected)">复制路径</el-button>
-      <el-button size="small" type="danger" plain :icon="Delete" :disabled="busy" @click="remove(selected)">删除</el-button>
-      <span class="batch-spacer" />
-      <el-button size="small" text @click="clearSelection">取消勾选</el-button>
+    <div v-if="!directoryOnly && remoteSearchOpen" class="remote-search-box">
+      <div class="remote-search-bar">
+        <el-radio-group v-model="remoteSearchMode" size="small">
+          <el-radio-button value="name">文件名</el-radio-button>
+          <el-radio-button value="content">内容</el-radio-button>
+        </el-radio-group>
+        <el-input
+          v-model="remoteSearchQuery"
+          size="small"
+          clearable
+          :placeholder="remoteSearchMode === 'name' ? `在 ${path || '/'} 下递归按文件名搜索（如 *.conf）` : `在 ${path || '/'} 下按文件内容搜索（固定文本）`"
+          @keyup.enter="runRemoteSearch"
+        />
+        <el-button size="small" type="primary" :icon="Search" :loading="remoteSearching" :disabled="!remoteSearchQuery.trim() || !path" @click="runRemoteSearch">搜索</el-button>
+        <el-button size="small" text :icon="Close" aria-label="关闭远端搜索" @click="toggleRemoteSearch" />
+      </div>
+      <el-alert v-if="remoteSearchErr" type="error" :closable="false" show-icon :title="remoteSearchErr" class="remote-search-err" />
+      <div v-else-if="remoteSearchResult" class="remote-search-res">
+        <div class="remote-search-meta muted small">
+          <span>在 {{ remoteSearchResult.dir }} 找到 {{ remoteSearchResult.matches.length }} 条匹配</span>
+          <span v-if="remoteSearchResult.truncated">（结果已截断，请缩小范围）</span>
+        </div>
+        <div v-if="!remoteSearchResult.matches.length" class="remote-search-empty muted small">未找到匹配项</div>
+        <ul v-else class="remote-search-list">
+          <li v-for="(m, idx) in remoteSearchResult.matches" :key="`${m.path}:${m.line ?? 0}:${idx}`" @click="openSearchMatch(m)">
+            <el-icon><Folder v-if="m.dir" /><Document v-else /></el-icon>
+            <span class="mono rs-path" :title="m.path">{{ m.path }}</span>
+            <span v-if="m.line" class="mono rs-line">:{{ m.line }}</span>
+            <span v-if="m.preview" class="mono rs-preview muted">{{ m.preview }}</span>
+          </li>
+        </ul>
+      </div>
     </div>
     <el-alert v-if="error" type="error" :closable="false" show-icon class="err" :title="error"><el-button link type="primary" @click="load(requestedPath, requestedFocus)">重试</el-button></el-alert>
     <div v-loading="loading" class="list-wrap">
@@ -1178,22 +1269,33 @@ function time(t: string): string {
 .file-breadcrumbs button.current { color: var(--el-text-color-primary); font-weight: 600; }
 .file-breadcrumbs button:hover { color: var(--el-color-primary); background: var(--el-fill-color-light); }
 .file-breadcrumbs button:focus-visible { outline: 2px solid var(--el-color-primary-light-5); outline-offset: -2px; }
-.file-filter { display: flex; align-items: center; gap: 8px; }
+/* 工具栏与批量操作栏共用同一固定高度槽位，勾选/取消勾选时下方文件列表不发生上下跳动。 */
+.file-toolbar-row {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  height: 36px;
+  box-sizing: border-box;
+}
+.file-filter { gap: 8px; }
 .file-filter .el-input { flex: 1; min-width: 100px; }
 .file-filter > span { white-space: nowrap; }
 .batch-bar {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 6px;
-  padding: 5px 8px;
+  padding: 0 8px;
   border-radius: 6px;
   background: var(--el-color-primary-light-9);
   border: 1px solid var(--el-color-primary-light-7);
+  overflow-x: auto;
+  scrollbar-width: none;
 }
+.batch-bar::-webkit-scrollbar { display: none; }
+.batch-bar > :not(.batch-spacer) { flex-shrink: 0; }
 .batch-bar .el-button + .el-button { margin-left: 0; }
+.batch-bar :deep(.el-button--small) { height: 26px; }
 .batch-count { font-size: 13px; font-weight: 500; color: var(--el-color-primary); white-space: nowrap; margin-right: 4px; }
-.batch-spacer { flex: 1; }
+.batch-spacer { flex: 1; min-width: 0; }
 .bar :deep(.el-button--small), .file-filter :deep(.el-button--small) { font-size: 14px; height: 30px; }
 .path, .file-filter .el-input { --el-input-height: 30px; --el-input-text-height: 28px; --el-input-text-color: var(--el-text-color-regular); font-size: 14px; }
 .files {
@@ -1419,5 +1521,73 @@ function time(t: string): string {
   color: var(--el-color-primary);
   font-size: 15px;
   pointer-events: none;
+}
+.remote-search-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 6px;
+  background: var(--el-fill-color-extra-light);
+}
+.remote-search-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.remote-search-bar .el-input {
+  flex: 1;
+  min-width: 140px;
+}
+.remote-search-res {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.remote-search-meta {
+  display: flex;
+  gap: 8px;
+}
+.remote-search-empty {
+  padding: 6px 2px;
+}
+.remote-search-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 180px;
+  overflow-y: auto;
+  border-top: 1px solid var(--el-border-color-lighter);
+}
+.remote-search-list li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 6px;
+  font-size: 12.5px;
+  cursor: pointer;
+  border-radius: 4px;
+}
+.remote-search-list li:hover {
+  background: var(--el-fill-color-light);
+}
+.rs-path {
+  color: var(--el-color-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 55%;
+}
+.rs-line {
+  color: var(--el-color-warning);
+  flex-shrink: 0;
+}
+.rs-preview {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 </style>

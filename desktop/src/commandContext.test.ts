@@ -27,6 +27,7 @@ describe('任务与认证的目标解析', () => {
       ['backup', '41', 'restore'],
       ['files', 'ls', '41', '/'],
       ['keygen', '41'],
+      ['speedtest', '41', '-c', 'ferry.yaml'],
       ['mcp-exec', '41', '-c', 'ferry.yaml'],
       ['mcp-exec', '41,162', '-c', 'ferry.yaml'],
     ]) expect(commandTarget(args)).toBe('41')

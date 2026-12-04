@@ -2,12 +2,13 @@
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { pickConfig, pickSaveFile } from './platform'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Plus, Delete, List, Setting, Monitor, Fold, Expand, FolderOpened, MoreFilled, EditPen, SwitchButton, Search, Compass, Coin, Download } from '@element-plus/icons-vue'
+import { Plus, Delete, List, Setting, Monitor, Fold, Expand, FolderOpened, MoreFilled, EditPen, SwitchButton, Search, Compass, Coin, Download, Odometer, Share } from '@element-plus/icons-vue'
 import { ask } from '@tauri-apps/plugin-dialog'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { isTauri } from './platform'
 import { call, FerryError, type Connection, type Inspect } from './ferry'
-import { appSecretsRequest, connectionsPath as connPath, CONN_PREFIX, pageTerminals, loadTaskHistory } from './state'
+import type { PaletteItem } from './commandPalette'
+import { appSecretsRequest, connectionsPath as connPath, CONN_PREFIX, formatConnectionTip, pageTerminals, loadTaskHistory } from './state'
 import { projects, currentPath, loadProjects, addProject, removeProject, relocateProject, selectProject, connGen, hangupConnection, tasks, drawerOpen, browserOpen, browserRequest, localRequest, trustRequest, trustedTick, secretRequest, busyRequest, settingsRequest, onboardingRequest, appSettings, settingsInfo, terminals, terminalShown, terminalHeight, connections, loadConnections, projectSummary, projectTraits, uiPref, setUiPref } from './state'
 import ProjectScene from './components/ProjectScene.vue'
 import FerryLogo from './components/FerryLogo.vue'
@@ -20,10 +21,12 @@ import ConnectionView from './components/ConnectionView.vue'
 import McpApprovals from './components/McpApprovals.vue'
 import { completeRequest, requestKey } from './requestQueue'
 import { dbOpen, dbRequest } from './db'
+import { activeSpeedTarget, speedTestDialog } from './speedtest'
 import { openUpdateDialog, startAutoCheck, updater } from './update'
 
 // 用到时才加载（编辑器、终端、AI 助手和各个对话框不放进启动时加载的代码里）
 const SettingsDialog = defineAsyncComponent(() => import('./components/SettingsDialog.vue'))
+const SpeedTestCard = defineAsyncComponent(() => import('./components/SpeedTestCard.vue'))
 const WelcomeSetupDialog = defineAsyncComponent(() => import('./components/WelcomeSetupDialog.vue'))
 const NewProjectDialog = defineAsyncComponent(() => import('./components/NewProjectDialog.vue'))
 const ConnectionDialog = defineAsyncComponent(() => import('./components/ConnectionDialog.vue'))
@@ -31,6 +34,13 @@ const BusyDialog = defineAsyncComponent(() => import('./components/BusyDialog.vu
 const AppSecretsDialog = defineAsyncComponent(() => import('./components/AppSecretsDialog.vue'))
 const BrowserDrawer = defineAsyncComponent(() => import('./components/BrowserDrawer.vue'))
 const UpdateDialog = defineAsyncComponent(() => import('./components/UpdateDialog.vue'))
+const OverviewView = defineAsyncComponent(() => import('./components/OverviewView.vue'))
+const TunnelDrawer = defineAsyncComponent(() => import('./components/TunnelDrawer.vue'))
+const CommandPalette = defineAsyncComponent(() => import('./components/CommandPalette.vue'))
+const OVERVIEW_PATH = '__overview__'
+const overviewOpen = computed(() => currentPath.value === OVERVIEW_PATH)
+const tunnelOpen = ref(false)
+const paletteOpen = ref(false)
 // 浏览器第一次打开后一直留着（关上抽屉网页还在，再打开接着用）
 const browserUsed = ref(false)
 watch(browserOpen, (v) => v && (browserUsed.value = true))
@@ -69,14 +79,124 @@ function focusNavigation(event: KeyboardEvent) {
   if (event.defaultPrevented || (event.target instanceof Element && event.target.closest('.el-dialog, .el-drawer'))) return
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
     event.preventDefault()
-    listOpen.value = true
-    nextTick(() => navigationSearch.value?.focus())
+    if (event.shiftKey) {
+      listOpen.value = true
+      nextTick(() => navigationSearch.value?.focus())
+    } else {
+      paletteOpen.value = true
+    }
   }
 }
 onMounted(() => window.addEventListener('keydown', focusNavigation))
 onBeforeUnmount(() => window.removeEventListener('keydown', focusNavigation))
 const matchingProjects = computed(() => projects.value.filter((p) => `${p.name} ${p.path}`.toLowerCase().includes(navigationQuery.value.trim().toLowerCase())))
 const matchingConnections = computed(() => connections.value.filter((c) => `${c.title} ${c.host} ${c.user}`.toLowerCase().includes(navigationQuery.value.trim().toLowerCase())))
+const paletteItems = computed<PaletteItem[]>(() => {
+  const items: PaletteItem[] = [
+    {
+      id: 'act-overview',
+      kind: 'action',
+      title: '全局工作台总览',
+      subtitle: '查看全部项目、连接、活跃隧道与任务',
+      keywords: 'overview dashboard zonglan fleet',
+      run: () => void selectProject(OVERVIEW_PATH),
+    },
+  ]
+  const speedTarget = currentConn.value
+    ? { config: connPath.value, target: currentConn.value.name, title: currentConn.value.title }
+    : current.value && activeSpeedTarget.value?.config === current.value.path
+      ? activeSpeedTarget.value
+      : null
+  if (speedTarget) {
+    items.push({
+      id: 'act-speedtest',
+      kind: 'action',
+      title: `网络测速：${speedTarget.title || speedTarget.target}`,
+      subtitle: '测试本机与当前服务器之间的延迟、单路/多路上传与下载速度',
+      keywords: 'speedtest network bandwidth cesu wangsu Sudu',
+      run: () => { speedTestDialog.value = speedTarget },
+    })
+  }
+  items.push(
+    {
+      id: 'act-tunnels',
+      kind: 'action',
+      title: 'SSH 隧道管理',
+      subtitle: '查看、新建或关闭本地 (-L) / 反向 (-R) / SOCKS5 (-D) 隧道',
+      keywords: 'tunnel forward socks proxy suidao',
+      run: () => { tunnelOpen.value = true },
+    },
+    {
+      id: 'act-db',
+      kind: 'action',
+      title: '数据库客户端',
+      subtitle: 'MySQL / PostgreSQL / Redis / MongoDB / SQLite',
+      keywords: 'database sql redis mongo shujuku',
+      run: () => { dbOpen.value = true },
+    },
+    {
+      id: 'act-browser',
+      kind: 'action',
+      title: '内置浏览器',
+      subtitle: '打开内置 Web 预览与管理台',
+      keywords: 'browser web liulanqi',
+      run: () => { browserOpen.value = true },
+    },
+    {
+      id: 'act-tasks',
+      kind: 'action',
+      title: '任务列表',
+      subtitle: running.value ? `${running.value} 个任务进行中` : '查看部署与后台任务记录',
+      keywords: 'task job history renwu',
+      run: () => { drawerOpen.value = true },
+    },
+    {
+      id: 'act-new-project',
+      kind: 'action',
+      title: '新建项目…',
+      subtitle: '引导创建 ferry.yaml 配置',
+      keywords: 'new project create xinjian',
+      run: () => { newOpen.value = true },
+    },
+    {
+      id: 'act-new-conn',
+      kind: 'action',
+      title: '新建 SSH 连接…',
+      subtitle: '添加独立服务器终端与文件连接',
+      keywords: 'new connection ssh server lianjie',
+      run: () => { connEdit.value = null },
+    },
+    {
+      id: 'act-settings',
+      kind: 'action',
+      title: '设置',
+      subtitle: '界面主题、凭据、AI 模型、告警通知与关于',
+      keywords: 'settings preferences shezhi',
+      run: () => { settingsOpen.value = true },
+    },
+  )
+  for (const p of projects.value) {
+    items.push({
+      id: 'proj:' + p.path,
+      kind: 'project',
+      title: p.name,
+      subtitle: p.path,
+      keywords: folderOf(p.path),
+      run: () => void selectProject(p.path),
+    })
+  }
+  for (const c of connections.value) {
+    items.push({
+      id: 'conn:' + c.name,
+      kind: 'connection',
+      title: c.title,
+      subtitle: `${c.user}@${c.host}:${c.port}`,
+      keywords: c.name,
+      run: () => void selectProject(CONN_PREFIX + c.name),
+    })
+  }
+  return items
+})
 
 async function initialize() {
   loaded.value = false
@@ -214,10 +334,8 @@ const connState = computed(() => {
   return out
 })
 
-function connTip(c: Connection): string {
-  const s = connState.value[c.name]
-  const state = !s ? '没有连接' : s.open ? `已连接（${s.open} 个终端）` : '正在连接…'
-  return `${c.user}@${c.host}:${c.port} · ${state}`
+function connTip(c: Connection) {
+  return formatConnectionTip(c, connState.value[c.name])
 }
 
 // 列表每一行的操作收在「⋯」菜单里（右键也能打开）：选项目时不会误点到删除
@@ -283,6 +401,11 @@ async function moveConfig(path: string) {
     <!-- 最左边的图标栏：收起 / 展开项目列表、添加、数据库、浏览器、任务、设置 -->
     <nav class="rail" aria-label="主导航">
       <FerryLogo class="logo" />
+      <el-tooltip :show-after="HOVER_DELAY" content="全局总览" placement="right">
+        <button class="rail-btn" :class="{ on: overviewOpen }" aria-label="全局总览" @click="selectProject(OVERVIEW_PATH)">
+          <el-icon :size="18"><Odometer /></el-icon>
+        </button>
+      </el-tooltip>
       <el-tooltip :show-after="HOVER_DELAY" :content="listOpen ? '收起项目列表' : '展开项目列表'" placement="right">
         <button class="rail-btn" :class="{ on: listOpen }" :aria-label="listOpen ? '收起项目列表' : '展开项目列表'" @click="listOpen = !listOpen">
           <el-icon :size="18"><Fold v-if="listOpen" /><Expand v-else /></el-icon>
@@ -301,6 +424,11 @@ async function moveConfig(path: string) {
         </template>
       </el-dropdown>
       <span class="rail-gap" />
+      <el-tooltip :show-after="HOVER_DELAY" content="SSH 隧道" placement="right">
+        <button class="rail-btn" :class="{ on: tunnelOpen }" aria-label="SSH 隧道" @click="tunnelOpen = !tunnelOpen">
+          <el-icon :size="18"><Share /></el-icon>
+        </button>
+      </el-tooltip>
       <el-tooltip :show-after="HOVER_DELAY" content="数据库" placement="right">
         <button class="rail-btn" :class="{ on: dbOpen }" aria-label="数据库" @click="dbOpen = !dbOpen">
           <el-icon :size="18"><Coin /></el-icon>
@@ -402,7 +530,13 @@ async function moveConfig(path: string) {
               <el-icon><Monitor /></el-icon>
               <span v-if="connState[c.name]" class="cdot" :class="connState[c.name].open ? 'on' : 'connecting'" />
             </span>
-            <el-tooltip :show-after="HOVER_DELAY" :content="connTip(c)" placement="right">
+            <el-tooltip :show-after="HOVER_DELAY" placement="right">
+              <template #content>
+                <div class="conn-tip">
+                  <div class="conn-tip-title">{{ connTip(c).title }}</div>
+                  <div class="conn-tip-meta">{{ connTip(c).detail }}</div>
+                </div>
+              </template>
               <span class="ptext">
                 <span class="pname">{{ c.title }}</span>
                 <span class="psub mono">{{ c.user }}@{{ c.host }}</span>
@@ -415,11 +549,12 @@ async function moveConfig(path: string) {
               class="pmore"
               :class="{ open: menuOpen === CONN_PREFIX + c.name }"
               @visible-change="(v: boolean) => (menuOpen = v ? CONN_PREFIX + c.name : menuOpen === CONN_PREFIX + c.name ? '' : menuOpen)"
-              @command="(cmd: string) => (cmd === 'edit' ? (connEdit = c) : cmd === 'hangup' ? hangupConnection(c.name, c.title) : removeConn(c))"
+              @command="(cmd: string) => (cmd === 'speedtest' ? (speedTestDialog = { config: connPath, target: c.name, title: c.title }) : cmd === 'edit' ? (connEdit = c) : cmd === 'hangup' ? hangupConnection(c.name, c.title) : removeConn(c))"
             >
               <el-button :icon="MoreFilled" text size="small" aria-label="更多操作" @click.stop />
               <template #dropdown>
                 <el-dropdown-menu>
+                  <el-dropdown-item command="speedtest" :icon="Odometer">网络测速…</el-dropdown-item>
                   <el-dropdown-item v-if="connState[c.name]" command="hangup" :icon="SwitchButton">断开连接</el-dropdown-item>
                   <el-dropdown-item command="edit" :icon="EditPen">修改连接…</el-dropdown-item>
                   <el-dropdown-item command="remove" :icon="Delete" divided class="danger-item">删除连接</el-dropdown-item>
@@ -445,8 +580,14 @@ async function moveConfig(path: string) {
           @remove="removeConn(currentConn)"
         />
       </KeepAlive>
+      <OverviewView
+        v-if="overviewOpen && !startupError"
+        @open-tunnels="tunnelOpen = true"
+        @new-project="newOpen = true"
+        @new-conn="connEdit = null"
+      />
       <el-alert v-if="startupError" type="error" :closable="false" show-icon title="工作台加载失败" class="startup-error"><p>{{ startupError }}</p><el-button type="primary" size="small" @click="initialize">重新加载工作台</el-button></el-alert>
-      <div v-else-if="loaded && !current && !currentConn" class="welcome">
+      <div v-else-if="loaded && !current && !currentConn && !overviewOpen" class="welcome">
         <span class="welcome-kicker">FERRY WORKSPACE</span>
         <h1>从代码，到稳定运行。</h1>
         <p>连接服务器，部署应用，让每一次上线都有迹可循。</p>
@@ -455,6 +596,22 @@ async function moveConfig(path: string) {
       </div>
     </el-main>
     <TaskDrawer />
+    <TunnelDrawer v-model="tunnelOpen" />
+    <CommandPalette v-model="paletteOpen" :items="paletteItems" />
+    <el-dialog
+      :model-value="!!speedTestDialog"
+      :title="speedTestDialog ? `网络测速：${speedTestDialog.title || speedTestDialog.target}` : '网络测速'"
+      width="min(520px, 92vw)"
+      append-to-body
+      @close="speedTestDialog = null"
+    >
+      <SpeedTestCard
+        v-if="speedTestDialog"
+        :config="speedTestDialog.config"
+        :target="speedTestDialog.target"
+        compact
+      />
+    </el-dialog>
     <BrowserDrawer v-if="browserUsed" :side="sideWidth" />
     <DbDrawer v-if="dbUsed" :side="sideWidth" />
     <TerminalHost />
@@ -685,6 +842,19 @@ async function moveConfig(path: string) {
 }
 :global(.danger-item) {
   color: var(--el-color-danger) !important;
+}
+.conn-tip {
+  max-width: 360px;
+  line-height: 1.5;
+}
+.conn-tip-title {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.conn-tip-meta {
+  margin-top: 2px;
+  opacity: 0.78;
+  overflow-wrap: anywhere;
 }
 .main {
   min-width: 0;

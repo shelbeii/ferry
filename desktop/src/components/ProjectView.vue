@@ -19,6 +19,8 @@ import PortPanel from './PortPanel.vue'
 import SshPanel from './SshPanel.vue'
 import { sessionFilterLabel, type SessionFilter } from '../sshSessions'
 import ServerInfoPanel from './ServerInfoPanel.vue'
+import SpeedTestCard from './SpeedTestCard.vue'
+import { activeSpeedTarget, speedTestDialog } from '../speedtest'
 import { serverInfoCards } from '../serverinfo'
 import MonitorDialog from './MonitorDialog.vue'
 import BackupDialog from './BackupDialog.vue'
@@ -52,8 +54,15 @@ watch(info, (project) => {
 })
 const loadError = ref('')
 const activeTarget = ref('')
+const speedPop = ref(false)
 const captureContext = useInteractionScope(() => [props.project.path, activeTarget.value])
 const target = computed<InspectTarget | undefined>(() => info.value?.targets.find((t) => t.name === activeTarget.value))
+watch([() => props.project.path, activeTarget, () => target.value?.title], ([cfg, tgt, ttl]) => {
+  activeSpeedTarget.value = tgt ? { config: cfg, target: tgt, title: ttl || tgt } : null
+}, { immediate: true })
+onActivated(() => {
+  activeSpeedTarget.value = activeTarget.value ? { config: props.project.path, target: activeTarget.value, title: target.value?.title || activeTarget.value } : null
+})
 
 // 每个目标的状态单独缓存
 const statuses = ref<Record<string, AppStatus[]>>({})
@@ -873,16 +882,36 @@ const panelStats = computed<{ ready: boolean; busy: boolean; cards: StatCard[] }
   if (view.value === 'ports') {
     const c = portPanel.value?.counts
     const hasFw = !!c?.fw.kind || !!c?.fw.installed?.length
+    const unknownSub = c?.unknown ? ` · ${c.unknown} 个无法判定` : ''
     cards = [
       {
         label: '防火墙',
         num: c?.fw.active ? '在运行' : hasFw ? '没开' : '未安装',
         cls: c?.fw.active ? 'ok' : 'warn',
-        sub: `${c?.fw.kind || '没有找到防火墙'}${c?.fw.active && !c.fw.manage ? ' · 只能查看' : !hasFw && c?.fw.pkgMgr ? ' · 可安装' : ''}`,
+        sub: `${c?.fw.kind || '没有找到防火墙'}${c?.fw.active ? (c.fw.manage ? ' · 可管理' : ' · 只能查看') : !hasFw && c?.fw.pkgMgr ? ' · 可安装' : ''}`,
       },
-      { label: '对外开放', num: c?.open, cls: c?.open ? 'warn' : 'off', sub: `共 ${c?.listening} 个端口在监听`, filter: 'open' },
-      { label: '已拦住', num: c?.blocked, cls: 'off', sub: '只有服务器本机能连', filter: 'blocked' },
-      { label: '需要留意', num: c?.attention, cls: c?.attention ? 'warn' : 'off', sub: c?.why || '没有要处理的', title: c?.why, filter: 'attention' },
+      {
+        label: '对外开放',
+        num: c?.open,
+        cls: c?.open || c?.unknown ? 'warn' : 'off',
+        sub: `共 ${c?.listening} 个端口在监听${unknownSub}`,
+        filter: 'open',
+      },
+      {
+        label: '已拦住',
+        num: c?.blocked,
+        cls: 'off',
+        sub: c?.unknown && !c.blocked ? `${c.unknown} 个端口状态无法判定` : '只有服务器本机能连',
+        filter: 'blocked',
+      },
+      {
+        label: '需要留意',
+        num: c?.attention,
+        cls: c?.attention ? 'warn' : 'off',
+        sub: c?.why || (c?.unknown ? `${c.unknown} 个端口状态未知，建议查看规则` : '没有要处理的'),
+        title: c?.why,
+        filter: 'attention',
+      },
     ]
     return { ready: !!c, busy, cards }
   }
@@ -1252,9 +1281,32 @@ async function onSaved(deployment?: DeploymentRequest) {
           <el-tooltip :show-after="HOVER_DELAY" :content="connTip" placement="bottom">
             <span class="conn" :class="{ on: conn?.connected }"><span class="conn-led" />{{ conn?.connected ? '已连接' : loadingStatus ? '正在连接' : '未连接' }}</span>
           </el-tooltip>
-          <el-tooltip v-if="conn?.connected && latency" :show-after="HOVER_DELAY" :content="latencyTip(latency.level)" placement="bottom">
-            <span class="latency" :class="latency.level">延迟 {{ latency.text }}</span>
-          </el-tooltip>
+          <el-popover
+            v-if="conn?.connected && latency"
+            v-model:visible="speedPop"
+            trigger="click"
+            :hide-after="0"
+            placement="bottom"
+            :width="430"
+            :popper-style="{ maxWidth: 'calc(100vw - 32px)' }"
+          >
+            <template #reference>
+              <button
+                type="button"
+                class="latency latency-btn"
+                :class="latency.level"
+                :title="`${latencyTip(latency.level)} 点击可测试上传与下载速度`"
+                aria-label="测试网络传输速度"
+              >延迟 {{ latency.text }}</button>
+            </template>
+            <SpeedTestCard
+              :config="project.path"
+              :target="target.name"
+              compact
+              can-edit-streams
+              @edit-streams="speedPop = false; openEditor('uploadStreams')"
+            />
+          </el-popover>
           <el-tooltip v-if="conn?.connected" :show-after="HOVER_DELAY" content="断开与这台服务器的连接" placement="bottom">
             <GlassButton :icon="SwitchButton" aria-label="断开连接" @click="disconnect">断开</GlassButton>
           </el-tooltip>
@@ -1331,6 +1383,11 @@ async function onSaved(deployment?: DeploymentRequest) {
             <el-tooltip :show-after="HOVER_DELAY" :content="fieldTip('auth')" placement="left">
               <button type="button" class="deployment-field cg-menu-item" @click="openEditor('auth')"><span>登录方式</span><span>{{ target.auth === 'password' ? '密码登录' : '密钥登录' }}</span><el-icon><EditPen /></el-icon></button>
             </el-tooltip>
+            <button
+              type="button"
+              class="deployment-field cg-menu-item"
+              @click="targetDetails = false; speedTestDialog = { config: project.path, target: target.name, title: target.title || target.name }"
+            ><span>网络测速</span><span class="muted">测试延迟与上传 / 下载速度</span><el-icon><DataLine /></el-icon></button>
             <el-button v-if="target.keyMissing" size="small" plain type="danger" :icon="Setting" @click="targetDetails = false; localOpen = true">私钥不在这台电脑上，打开本机设置</el-button>
           </section>
         </el-popover>
@@ -1529,7 +1586,9 @@ async function onSaved(deployment?: DeploymentRequest) {
         :target="activeTarget"
         :connected="!!(conn?.connected && conn?.agentReady)"
         :active="view === 'server'"
+        can-edit-streams
         @loaded="loadConns"
+        @edit-streams="openEditor('uploadStreams')"
       />
       <SoftwarePanel
         v-else-if="view === 'software' && activeTarget"
@@ -1832,7 +1891,9 @@ async function onSaved(deployment?: DeploymentRequest) {
       :target="activeTarget"
       :app="logsApp"
       :release="logsRelease || undefined"
+      :compose-services="statuses[activeTarget]?.find((x) => x.name === logsApp)?.composeServices?.map((s) => s.service)"
       @close="(logsApp = ''), (logsRelease = '')"
+      @ask-ai="(prompt: string) => { logsApp = ''; logsRelease = ''; openAi(activeTarget, prompt) }"
     />
     <HistoryDialog v-if="historyOpen" :config="project.path" :target="activeTarget" @close="historyOpen = false" />
     <AiDrawer
@@ -2185,6 +2246,17 @@ async function onSaved(deployment?: DeploymentRequest) {
   font-size: 12px;
   font-variant-numeric: tabular-nums;
   cursor: default;
+}
+.latency-btn {
+  border: 0;
+  background: transparent;
+  padding: 3px 7px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background-color 0.15s ease;
+}
+.latency-btn:hover {
+  background: var(--el-fill-color-light);
 }
 .latency.good {
   color: var(--el-color-success);

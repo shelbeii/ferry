@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { __test } from './yamlEditor'
 import { lookup } from './schema'
 
-const { pathAt, mapErrors, locate } = __test
+const { pathAt, mapErrors, mapWarnings, locate } = __test
 
 const doc = `version: 1
 project: shop
@@ -69,6 +69,18 @@ describe('mapErrors', () => {
     expect(doc.slice(d[0].from, d[0].from + 6)).toBe('prod-a')
     expect(doc.slice(d[1].from, d[1].from + 10)).toBe('name: File')
     expect(doc.slice(d[2].from, d[2].from + 7)).toBe('project')
+  })
+  it('定位 rollout / backups / git / kind 顶层错误', () => {
+    const extra = doc + 'rollout:\n  canary: 1\n'
+    const d = mapErrors('rollout.observe 需要先写 canary', extra)
+    expect(d).toHaveLength(1)
+    expect(extra.slice(d[0].from, d[0].from + 7)).toBe('rollout')
+  })
+  it('mapWarnings 映射为 warning 级别诊断', () => {
+    const d = mapWarnings([{ app: 'File', path: 'apps.File.service.health', text: '存在未设置的环境变量' }], doc)
+    expect(d).toHaveLength(1)
+    expect(d[0].severity).toBe('warning')
+    expect(doc.slice(d[0].from, d[0].from + 6)).toBe('health')
   })
 })
 

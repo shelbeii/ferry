@@ -98,4 +98,19 @@ describe('新增应用的运行配置', () => {
     ]) expect(setupError(doc, setup(extra))).not.toBe('')
     expect(setupError(doc, setup({ port: '[::1]:8081' }))).toBe('')
   })
+
+  it('docker / compose 应用也支持部署前构建命令', () => {
+    const doc = parse(source)
+    applyAppSetup(doc, setup({
+      name: 'worker',
+      type: 'docker',
+      path: '',
+      dockerBuild: '.',
+      build: '@inline',
+      buildCommand: 'go generate ./...',
+      buildWorkdir: 'backend',
+    }))
+    expect(doc.toJS().apps[1].type).toBe('docker')
+    expect(doc.toJS().apps[1].build).toEqual({ command: 'go generate ./...', workdir: 'backend' })
+  })
 })

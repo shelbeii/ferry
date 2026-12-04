@@ -8,7 +8,7 @@ import { readConfig, writeConfig } from '../platform'
 import { cancelIdle, scheduleIdle, type IdleHandle } from '../idle'
 import { isMac } from '../os'
 import { ferry } from '../ferry'
-import { createEditor, locate, reveal, type FerryEditor } from '../editor/yamlEditor'
+import { createEditor, locate, reveal, type ConfigWarning, type FerryEditor } from '../editor/yamlEditor'
 import { diffHunks } from '../editor/configDoc'
 import { saveDraft } from '../editor/saveDraft'
 import type { DeploymentRequest } from '../editor/appSetup'
@@ -32,6 +32,7 @@ const loadError = ref('')
 const saveMsg = ref<{ ok: boolean; text: string } | null>(null)
 const cursor = ref({ line: 1, col: 1 })
 const problems = ref(0)
+const yamlWarnings = ref(0)
 const checking = ref(false)
 const focusHint = ref('')
 // 文件原来用 CRLF 换行时，保存时保持（编辑器内部统一用 LF）
@@ -72,13 +73,32 @@ watch(tab, (t) => {
   } else checkForm()
 })
 
-// 实时校验：内容经环境变量交给 ferry（不用先保存）；Windows 单个环境变量上限约 32K 字符
-async function validate(content: string): Promise<string | null> {
-  if (!active || content.length > 30000) return null
+function parseWarnings(raw: unknown): ConfigWarning[] {
+  if (!Array.isArray(raw)) return []
+  const out: ConfigWarning[] = []
+  for (const item of raw) {
+    if (typeof item === 'string' && item.trim()) {
+      const m = /^([^\s：]+)：([\s\S]+)$/.exec(item.trim())
+      out.push(m ? { path: m[1], text: m[2] } : { path: '', text: item.trim() })
+    } else if (item && typeof item === 'object') {
+      const w = item as { app?: unknown; path?: unknown; text?: unknown }
+      const text = typeof w.text === 'string' ? w.text : ''
+      const path = typeof w.path === 'string' ? w.path : ''
+      if (text || path) out.push({ app: typeof w.app === 'string' ? w.app : undefined, path, text })
+    }
+  }
+  return out
+}
+
+// 实时校验：内容经 ferry serve 内存 JSON 传给 ferry validate --from-env（不受 Windows 32KB 环境变量上限限制）
+async function validate(content: string): Promise<{ error?: string | null; warnings?: ConfigWarning[] }> {
+  if (!active || content.length > 2_000_000) return {}
   checking.value = true
   try {
     const r = await ferry(['validate', '-c', props.path, '--from-env'], undefined, { FERRY_CONFIG_CONTENT: content }).done
-    return r.ok ? null : (r.error ?? '校验失败')
+    if (!r.ok) return { error: r.error ?? '校验失败', warnings: [] }
+    const data = r.data as { warnings?: unknown } | undefined
+    return { error: null, warnings: parseWarnings(data?.warnings) }
   } finally {
     checking.value = false
   }
@@ -86,6 +106,7 @@ async function validate(content: string): Promise<string | null> {
 
 // 表单页的校验：内容变了半秒后校验一次（YAML 页由编辑器自己校验）
 const formErrors = ref('')
+const formWarnings = ref<ConfigWarning[]>([])
 let formTimer: ReturnType<typeof setTimeout> | undefined
 let formSeq = 0
 function checkForm() {
@@ -93,8 +114,11 @@ function checkForm() {
   clearTimeout(formTimer)
   if (!active || !opened || !loaded.value) return
   formTimer = setTimeout(async () => {
-    const err = await validate(text.value)
-    if (seq === formSeq && active && !disposed) formErrors.value = err ?? ''
+    const res = await validate(text.value)
+    if (seq === formSeq && active && !disposed) {
+      formErrors.value = res.error ?? ''
+      formWarnings.value = res.warnings ?? []
+    }
   }, 500)
 }
 watch(text, () => {
@@ -122,7 +146,10 @@ function buildEditor() {
       saveMsg.value = null
     },
     onCursor: (line, col) => (cursor.value = { line, col }),
-    onDiagnostics: (n) => (problems.value = n),
+    onDiagnostics: (errs, warns) => {
+      problems.value = errs
+      yamlWarnings.value = warns
+    },
     onSave: save,
   })
 }
@@ -177,6 +204,7 @@ async function applyRead() {
     // 文件内容换了，旧的撤销记录也不能带进来。
     destroyEditor()
     formErrors.value = ''
+    formWarnings.value = []
   }
   loaded.value = true
   await nextTick()
@@ -294,14 +322,21 @@ async function doSave() {
     })
     reviewing.value = false
     const checked = content.length > 30000 ? await ferry(['validate', '-c', props.path]).done : undefined
-    const err = checked ? checked.ok ? null : checked.error ?? '配置校验失败' : await validate(content)
+    const res = checked
+      ? {
+          error: checked.ok ? null : checked.error ?? '配置校验失败',
+          warnings: checked.ok ? parseWarnings((checked.data as { warnings?: unknown } | undefined)?.warnings) : [],
+        }
+      : await validate(content)
+    const err = res.error ?? null
     formErrors.value = err ?? ''
+    formWarnings.value = res.warnings ?? []
     if (err) {
       deployment.value = undefined
       saveMsg.value = { ok: false, text: tab.value === 'form' ? '已保存，但配置有错误：见表单里的红字' : '已保存，但配置有错误：见编辑器中的红色标记' }
       if (editor.value) forceLinting(editor.value.view)
     } else {
-      saveMsg.value = { ok: true, text: '已保存，校验通过' }
+      saveMsg.value = { ok: true, text: formWarnings.value.length ? `已保存，校验通过（${formWarnings.value.length} 条提示）` : '已保存，校验通过' }
       deployment.value = undefined
       const deploy = text.value === content ? request : undefined
       emit('saved', deploy)
@@ -392,7 +427,7 @@ function cancel() {
       <el-alert v-if="loadError" type="error" :title="loadError" :closable="false" show-icon />
       <el-alert v-if="focusHint && tab === 'yaml'" type="info" :title="focusHint" show-icon class="hint" @close="focusHint = ''" />
       <div v-loading="loading" class="body">
-        <ConfigForm v-if="loaded" v-show="tab === 'form'" ref="form" :text="text" :config="path" :target="target" :errors="formErrors" @update:text="onFormText" @deploy="saveAndDeploy" />
+        <ConfigForm v-if="loaded" v-show="tab === 'form'" ref="form" :text="text" :config="path" :target="target" :errors="formErrors" :warnings="formWarnings" @update:text="onFormText" @deploy="saveAndDeploy" />
         <div v-show="tab === 'yaml'" class="editor-wrap">
           <div ref="host" class="editor-host" />
         </div>
@@ -403,11 +438,13 @@ function cancel() {
           <span v-if="checking" class="muted">校验中…</span>
           <span v-else-if="problems > 0" class="ev-error">{{ problems }} 个问题</span>
           <span v-else class="ev-ok">没有问题</span>
+          <span v-if="!checking && yamlWarnings > 0" class="ev-warn">{{ yamlWarnings }} 条提示</span>
         </template>
         <template v-else>
           <span v-if="checking" class="muted">校验中…</span>
           <span v-else-if="formProblems > 0" class="ev-error">{{ formProblems }} 个问题</span>
           <span v-else class="ev-ok">没有问题</span>
+          <span v-if="!checking && formWarnings.length > 0" class="ev-warn">{{ formWarnings.length }} 条提示</span>
         </template>
         <span :class="text !== original ? 'ev-warn' : 'muted'">{{ text !== original ? '已修改' : '未修改' }}</span>
         <span class="spacer" />

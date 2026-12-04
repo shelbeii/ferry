@@ -49,6 +49,12 @@ export interface SchemaNode {
   numbers?: boolean
   /** list：也可以只写一个值（不写成列表） */
   single?: boolean
+  /** list：支持 true（全部）或字符串列表（如 hooks.*.secrets） */
+  boolList?: boolean
+  /** list / obj：允许显式写入空列表 [] 或空对象 {} 以表达独立语义 */
+  allowEmpty?: boolean
+  /** dur：支持毫秒精度（默认仅支持秒/分/小时） */
+  ms?: boolean
   /** num：最小、最大值；dur：最短、最长（秒）。超出时表单里提示 */
   min?: number
   max?: number
@@ -95,16 +101,24 @@ const health = (forStatic = false): SchemaNode =>
     },
   )
 
-function hookItem(): SchemaNode {
+function hookItem(allowOnce = true): SchemaNode {
+  const fields: Record<string, SchemaNode> = {
+    run: str('命令', '用 sh -c 执行，如 java -jar flyway.jar migrate', { required: true }),
+    user: str('执行用户', '以谁的身份执行；可以写 root', { default: '应用的运行用户' }),
+    timeout: dur('最长执行多久', '最多 2 小时', { default: '5m', min: 0, max: 7200 }),
+    optional: bool('失败也接着部署', '失败只提示、接着部署', { default: 'false（失败就中止）' }),
+  }
+  if (allowOnce) {
+    fields.once = bool('多目标仅执行一次', '一次部署到多台服务器时，仅在首个待切换目标执行，其余目标自动跳过（适合全集群共享的数据库迁移）', { default: 'false' })
+  }
+  fields.secrets = {
+    ...list('注入应用密钥', '写 true 注入全部 service.secrets，或写密钥名列表按需注入（如 [DB_PASSWORD]）；默认不注入，输出会自动脱敏', { boolList: true }),
+    type: '布尔或列表',
+  }
   return obj(
     '命令',
-    '一条命令，或 {run, user, timeout, optional}',
-    {
-      run: str('命令', '用 sh -c 执行，如 java -jar flyway.jar migrate', { required: true }),
-      user: str('执行用户', '以谁的身份执行；可以写 root', { default: '应用的运行用户' }),
-      timeout: dur('最长执行多久', '最多 2 小时', { default: '5m', min: 0, max: 7200 }),
-      optional: bool('失败也接着部署', '失败只提示、接着部署', { default: 'false（失败就中止）' }),
-    },
+    allowOnce ? '一条命令，或 {run, user, timeout, optional, once, secrets}' : '一条命令，或 {run, user, timeout, optional, secrets}',
+    fields,
     { type: '字符串或对象', short: 'run' },
   )
 }
@@ -164,7 +178,7 @@ const service = obj('服务', 'systemd 服务：怎样启动程序', {
   conflicts: list('要替换的旧服务', '同端口的其他单元：部署前停止，成功后取消它的开机自启，失败回滚时恢复', { appTypes: allSvc }),
   sharedDirs: list('数据目录', 'data 下要创建的目录（不随版本变化）；不写时不建 data', { appTypes: allSvc }),
   diagLogs: list('启动失败时看的日志', '启动失败时显示这些日志文件的末尾，如 ${logs}/error.log（相对路径为相对 data）', { appTypes: allSvc }),
-  archiveLogs: list('随版本归档的日志目录', 'data 下的日志目录，切换版本时随离开的版本归档；写 [] 表示不归档', { appTypes: allSvc, default: 'sharedDirs 里的 logs（有的话）' }),
+  archiveLogs: list('随版本归档的日志目录', 'data 下的日志目录，切换版本时随离开的版本归档；写 [] 表示不归档', { appTypes: allSvc, default: 'sharedDirs 里的 logs（有的话）', allowEmpty: true }),
   health: { ...health(), appTypes: allSvc },
   preflight: obj('部署预检', '上传前检查目标服务器上的环境变量和外部依赖', {
     requiredEnv: list('必需环境变量', '非空的服务环境变量名。值可以来自 env、服务器上的 envFile 或 Ferry 应用密钥'),
@@ -189,7 +203,7 @@ const service = obj('服务', 'systemd 服务：怎样启动程序', {
           ['on-failure', 'always', 'no'],
           { default: 'on-failure' },
         ),
-        delay: dur('等多久再重启', '程序退出后等多久再启动，0 秒～10 分钟', { default: '5s', min: 0, max: 600 }),
+        delay: dur('等多久再重启', '程序退出后等多久再启动，0 秒～10 分钟', { default: '5s', min: 0, max: 600, ms: true }),
         max: num(
           '最多重启几次',
           '在下面「多长时间内」这段时间里最多自动重启几次（1～100）。次数用完还要重启时就不再重启，应用停着，打开了服务器告警会报「应用停了」。用来防止起不来的程序（配置写错、端口被占）一直被反复拉起',
@@ -203,6 +217,7 @@ const service = obj('服务', 'systemd 服务：怎样启动程序', {
       },
     ),
     type: '字符串或对象',
+    short: 'when',
     appTypes: allSvc,
     default: '出错退出时等 5 秒重启，一直重启',
   },
@@ -294,7 +309,7 @@ const app: SchemaNode = obj('应用', '一个可部署的应用', {
       springBoot: obj('Spring Boot 检查', '检查是 Spring Boot 可执行 JAR；写 {} 表示只做这一项', {
         requireLibs: list('必须有的依赖', 'BOOT-INF/lib 下必须存在的依赖（通配符），如 my-common-core-*.jar'),
         nonEmptyLibs: bool('依赖不能是空包', '上面匹配到的依赖里必须有 .class'),
-      }, { appTypes: ['java'] }),
+      }, { appTypes: ['java'], allowEmpty: true }),
       static: obj('静态目录检查', '前端目录里必须有某个文件', { index: str('必须有的文件', '相对产物目录', { default: 'index.html' }) }, { appTypes: ['static'] }),
       minSize: num('最小字节数', '产物比这个小就不上传；目录（static、python、node、dotnet）按要上传的文件加起来算', { min: 0, unit: '字节' }),
     }, { appTypes: nonContainer }),
@@ -320,7 +335,7 @@ const app: SchemaNode = obj('应用', '一个可部署的应用', {
   }, { required: nonContainer }),
   deps: obj('装依赖', '部署时在服务器上装依赖（requirements.txt / package.json），依赖文件没变就用上次装好的', {
     registry: str('镜像源', 'pip 的 index-url（如 https://mirrors.aliyun.com/pypi/simple）/ npm 的 registry（如 https://registry.npmmirror.com）'),
-    python: str('Python', '建 venv 用的 Python', { default: 'python3' }),
+    python: str('Python', '建 venv 用的 Python', { default: 'python3', appTypes: ['python'] }),
     off: bool('不装依赖', '依赖已经在上传的目录里'),
   }, { appTypes: ['python', 'node'] }),
   service: { ...service, appTypes: [...allSvc, 'static'] },
@@ -328,23 +343,23 @@ const app: SchemaNode = obj('应用', '一个可部署的应用', {
   compose,
   https: obj('后端 HTTPS', '通过 nginx 转发到运行中的后端。Ferry 自动申请并续期证书，也可以使用服务器上的证书', {
     domains: list('域名', '如 api.example.com；HTTP 验证要求域名指向服务器且外网可访问 80 端口', { required: true }),
-    email: str('联系邮箱', '提交给证书服务，可留空'),
+    email: str('联系邮箱', '提交给证书服务，可留空', { unless: 'cert,key' }),
     port: str('HTTPS 端口', 'HTTP 验证使用 443', { default: '443' }),
-    dns: pick('DNS 验证', '在设置 → 部署中填写 DNS 密钥', ['aliyun', 'dnspod', 'cloudflare', 'huaweicloud', 'route53']),
-    ca: pick('证书服务', '可填写 HTTPS ACME 目录地址', ['letsencrypt', 'letsencrypt-staging'], { open: true, default: 'letsencrypt' }),
+    dns: pick('DNS 验证', '在设置 → 部署中填写 DNS 密钥', ['aliyun', 'dnspod', 'cloudflare', 'huaweicloud', 'route53'], { unless: 'cert,key' }),
+    ca: pick('证书服务', '可填写 HTTPS ACME 目录地址', ['letsencrypt', 'letsencrypt-staging'], { open: true, default: 'letsencrypt', unless: 'cert,key' }),
     redirect: bool('HTTP 跳到 HTTPS', '仅在 HTTP 验证时默认启用 80 端口；显式打开也可在 DNS 验证或自带证书时启用'),
     upstream: str('后端地址', '如 127.0.0.1:8080；留空时从健康检查或 docker 唯一回环端口推断，不停机发布时自动转发到当前槽位'),
     nginxInstance: str('共享 nginx 实例', '软件中已安装的 nginx 实例名，或 system:nginx.service；留空由 Ferry 启动 nginx'),
     maxBody: str('请求体上限', '如 100m', { default: '100m' }),
     websocket: bool('WebSocket 转发', '', { default: 'true' }),
-    cert: str('自带证书', '服务器上的 PEM 证书链绝对路径，与私钥一起填写'),
-    key: str('自带证书私钥', '服务器上的 PEM 私钥绝对路径，与证书一起填写'),
+    cert: str('自带证书', '服务器上的 PEM 证书链绝对路径，与私钥一起填写', { unless: 'dns,ca,email' }),
+    key: str('自带证书私钥', '服务器上的 PEM 私钥绝对路径，与证书一起填写', { unless: 'dns,ca,email' }),
   }, { appTypes: allSvc }),
   static: obj('静态站点', '选择软件中已安装的 nginx 实例托管站点；旧配置仍兼容独立运行', {
     nginxInstance: str('nginx 实例', '软件中安装的实例名称，或 system:nginx.service 使用现有系统 nginx（需 http include 站点目录）；支持目标变量，如 ${nginxInstance}', { needs: 'port' }),
     domains: list('站点域名', '同一个 nginx 可按域名托管多个站点；不填为此端口的默认站点', { needs: 'port' }),
-    port: str('网站端口', '如 8081，或 127.0.0.1:8081 只让本机访问；配合 nginxInstance 使用已安装的 nginx。旧配置未绑定实例时沿用独立运行环境'),
-    nginx: str('nginx 版本', 'nginx 版本系列，如 1.30', { needs: 'port', default: '服务器上 Ferry 已装的（没有就装最新稳定版）' }),
+    port: str('网站端口', '如 8081，或 127.0.0.1:8081 只让本机访问；配合 nginxInstance 使用已安装的 nginx。旧配置未绑定实例时沿用独立运行环境', { unless: 'siteDir' }),
+    nginx: str('nginx 版本', 'nginx 版本系列，如 1.30', { needs: 'port', unless: 'nginxInstance', default: '服务器上 Ferry 已装的（没有就装最新稳定版）' }),
     spa: bool('前端路由（history 模式）', '找不到的路径返回 index.html', { needs: 'port', default: 'true' }),
     proxy: strMap('接口转发', '路径前缀 → 后端地址，如 /prod-api/: http://127.0.0.1:8080/（末尾带 / 时去掉前缀再转发）', { needs: 'port' }),
     maxBody: str('请求体上限', '经接口转发上传文件时的大小上限', { needs: 'port', default: '100m' }),
@@ -362,14 +377,16 @@ const app: SchemaNode = obj('应用', '一个可部署的应用', {
       },
       { needs: 'port' },
     ),
-    link: str('链接', '额外维护的符号链接，指向当前版本（例如 nginx 的 root）', { unless: 'port' }),
+    link: str('链接', '额外维护的符号链接，指向当前版本（例如 nginx 的 root）', { unless: 'port,siteDir' }),
     reload: str('切换后执行', '用 sh -c 执行，失败则切回，如 nginx -t && nginx -s reload', { unless: 'port' }),
-    siteDir: str('已有站点的网站目录', '服务器上原来就有的 nginx / OpenResty（1Panel、宝塔、容器里的也行）在用的网站目录（服务器上的路径）：每次部署把这一版的文件换进去，不改 nginx 的配置；第一次部署前备份原来的文件，可以「回到接管前」。不能和 port、link 一起用', { unless: 'port' }),
+    siteDir: str('已有站点的网站目录', '服务器上原来就有的 nginx / OpenResty（1Panel、宝塔、容器里的也行）在用的网站目录（服务器上的路径）：每次部署把这一版的文件换进去，不改 nginx 的配置；第一次部署前备份原来的文件，可以「回到接管前」。不能和 port、link 一起用', { unless: 'port,link' }),
     health: health(true),
   }, { appTypes: ['static'] }),
-  hooks: obj('部署时执行的命令', '在服务器上执行（sh -c），过程显示在部署输出里；手动回滚时不执行。命令里可以用 $FERRY_RELEASE、$FERRY_PREVIOUS 等环境变量，java / binary 还能拿到服务的 env、envFile', {
-    beforeSwitch: { ...list('切换前', '新版本放好之后、停止旧版本之前执行（工作目录是新版本的目录），如数据库迁移；失败时不切换，线上照旧'), kind: 'objList', item: hookItem() },
-    afterSwitch: { ...list('切换后', '新版本就绪之后执行（工作目录是 running/），如预热、刷新缓存；失败时回滚（optional 的只提示）'), kind: 'objList', item: hookItem() },
+  hooks: obj('部署与回滚时执行的命令', '在服务器上执行（sh -c），过程显示在输出里。命令里可以用 $FERRY_RELEASE、$FERRY_PREVIOUS 等环境变量，非静态应用还能拿到服务的 env、envFile，以及按需声明的 secrets', {
+    beforeSwitch: { ...list('切换前', '新版本放好之后、停止旧版本之前执行（工作目录是新版本的目录），如数据库迁移；失败时不切换，线上照旧'), kind: 'objList', item: hookItem(true) },
+    afterSwitch: { ...list('切换后', '新版本就绪之后执行（工作目录是 running/），如预热、刷新缓存；失败时回滚（optional 的只提示）'), kind: 'objList', item: hookItem(true) },
+    beforeRollback: { ...list('回滚前', '手动回滚到目标版本之前执行（工作目录是当前运行目录）；失败时不切换'), kind: 'objList', item: hookItem(false) },
+    afterRollback: { ...list('回滚后', '手动回滚成功并就绪后执行（工作目录是 running/），如清理缓存、通知'), kind: 'objList', item: hookItem(false) },
   }),
   job: obj('定时任务', '写了就是定时任务：到点由 systemd 定时器运行一次，运行完就结束（不常驻、不开机自启）；照常构建、部署、回滚，失败时服务器告警会报', {
     schedule: { ...list('什么时候运行', 'daily（每天 0 点）、hourly、weekly、minutely，或 systemd 的 OnCalendar，如 *-*-* 02:30:00、Mon..Fri 09:00；可以写几个', { required: true }), values: ['daily', 'hourly', 'weekly', 'minutely'] },
@@ -390,6 +407,20 @@ const target: SchemaNode = obj('服务器', '一台要部署到的服务器', {
   auth: pick('登录方式', 'key：私钥或 ssh-agent；password：密码（密码不写在这里，存在系统凭据库）', ['key', 'password'], { default: 'key' }),
   identityFile: str('私钥', '相对配置文件所在目录，支持 ~；用「配置免密登录」可以自动生成并写入。登录方式是 password 时不要写'),
   hostKey: str('主机公钥指纹', 'SHA256:…', { default: '用 known_hosts' }),
+  jump: {
+    ...obj('跳板机', '通过跳板机（Bastion / ProxyJump）中转连接目标服务器；可简写为目标名或 user@host:port（多跳用逗号分隔，最多 3 跳），或写对象配置', {
+      host: str('跳板机地址', 'IP 或域名', { required: true }),
+      port: num('跳板机 SSH 端口', '', { default: '22', min: 1, max: 65535 }),
+      user: str('跳板机 SSH 用户', '', { default: 'root' }),
+      auth: pick('跳板机登录方式', 'key 或 password', ['key', 'password'], { default: 'key' }),
+      identityFile: str('跳板机私钥', '相对配置文件所在目录，支持 ~'),
+      hostKey: str('跳板机公钥指纹', 'SHA256:…', { default: '用 known_hosts' }),
+      proxy: str('跳板机代理', '连接跳板机时使用的 SOCKS5 / HTTP 代理地址，如 socks5://127.0.0.1:1080'),
+    }),
+    type: '字符串或对象',
+    short: '@jump',
+  },
+  proxy: str('SSH 代理', '通过 SOCKS5 / HTTP CONNECT 代理建立 SSH 连接，如 socks5://127.0.0.1:1080 或 http://proxy:8080'),
   sudo: bool('用 sudo', '非 root 登录时，为部署等管理操作启用 sudo'),
   sudoAuth: pick('sudo 认证', 'nopasswd 为免密。password 使用单独的 sudo 密码。disabled 禁用提权。', ['nopasswd', 'password', 'disabled'], { default: 'nopasswd' }),
   root: str('部署根目录', '必须归 root 且其他人不可写', { default: '/opt/<项目名>' }),
@@ -406,13 +437,13 @@ const target: SchemaNode = obj('服务器', '一台要部署到的服务器', {
   apps: list('只部署这些应用', '应用名', { default: '全部应用' }),
   vars: strMap('变量', '这台服务器的变量（优先于项目变量）'),
   appRuntimes: { label: '应用运行环境', doc: '只覆盖当前服务器上的指定应用；由运行情况中的切换功能填写', kind: 'objMap', type: '映射', map: obj('运行环境', '选择与应用类型一致的一项', {
-    java: str('Java 程序', '已安装 JDK 的 java 绝对路径'),
-    nginxInstance: str('Nginx 实例', '已有共享 Nginx 实例名，或 system:nginx.service'),
-    python: str('Python 程序', '解释器绝对路径；项目虚拟环境会使用它重建'),
-    node: str('Node 程序', 'Node 绝对路径；服务及安装依赖使用相同版本'),
-    dotnet: str('.NET 主机', 'dotnet 绝对路径，适用于通过 dotnet 启动的应用'),
-    siteDir: str('已有站点的网站目录', '前端站点改成只换服务器上已有站点（nginx / OpenResty，容器里的也行）网站目录里的文件，不改 nginx 配置'),
-    port: str('网站端口', '切换 Nginx 时可同时调整本站点端口；用 siteDir 时是已有站点的端口（部署后检查首页能打开）'),
+    java: str('Java 程序', '已安装 JDK 的 java 绝对路径', { appTypes: ['java'] }),
+    nginxInstance: str('Nginx 实例', '已有共享 Nginx 实例名，或 system:nginx.service', { appTypes: ['static'] }),
+    python: str('Python 程序', '解释器绝对路径；项目虚拟环境会使用它重建', { appTypes: ['python'] }),
+    node: str('Node 程序', 'Node 绝对路径；服务及安装依赖使用相同版本', { appTypes: ['node'] }),
+    dotnet: str('.NET 主机', 'dotnet 绝对路径，适用于通过 dotnet 启动的应用', { appTypes: ['dotnet'] }),
+    siteDir: str('已有站点的网站目录', '前端站点改成只换服务器上已有站点（nginx / OpenResty，容器里的也行）网站目录里的文件，不改 nginx 配置', { appTypes: ['static'] }),
+    port: str('网站端口', '切换 Nginx 时可同时调整本站点端口；用 siteDir 时是已有站点的端口（部署后检查首页能打开）', { appTypes: ['static'] }),
   }, { oneOf: [['java','nginxInstance','siteDir','python','node','dotnet']], oneOfRequired: true }) },
 })
 
@@ -426,15 +457,36 @@ const db = (name: string, tool: string, port: number, user: string): SchemaNode 
     bin: str('程序目录', `${tool} 所在的目录（服务器上的绝对路径）；不在 PATH 里时写，如 Ferry 装的 MySQL 的 <安装目录>/mysql/bin`),
   })
 
-const backup: SchemaNode = obj('数据备份', '一项数据备份：MySQL、PostgreSQL、目录、命令写一个', {
+const backup: SchemaNode = obj('数据备份', '一项数据备份：MySQL、PostgreSQL、Redis、MongoDB、SQLite、目录、命令写一个', {
   name: str('名字', '小写字母、数字、横线；备份文件在 <root>/backups/<名字>/', { required: true }),
   mysql: db('MySQL / MariaDB', 'mysqldump', 3306, 'root'),
   postgres: db('PostgreSQL', 'pg_dump', 5432, 'postgres'),
+  redis: obj('Redis', 'Redis RDB 原生备份（redis-cli --rdb -）；密码写在 envFile 的 REDISCLI_AUTH 里', {
+    host: str('地址', '', { default: '127.0.0.1（写了容器时在容器里连本机）' }),
+    port: num('端口', '', { default: '6379', min: 1, max: 65535 }),
+    user: str('ACL 用户名', 'Redis 6+ 启用 ACL 时填写'),
+    container: str('Docker 容器', 'Redis 在 Docker 容器里时在容器内执行'),
+    bin: str('程序目录', 'redis-cli 所在的目录（不在 PATH 里时写）'),
+    dataDir: str('数据目录', '恢复 RDB 时写入 dump.rdb 的绝对路径（填写 container 时为容器内路径，否则为宿主机路径）'),
+  }),
+  mongodb: obj('MongoDB', 'MongoDB 原生备份（mongodump --archive / mongorestore --archive --drop）；连接串或密码写在 envFile 的 MONGO_URI / MONGO_PASSWORD 里', {
+    database: str('库名', '* 或留空表示全部库'),
+    host: str('地址', '', { default: '127.0.0.1（写了容器时在容器里连本机）' }),
+    port: num('端口', '', { default: '27017', min: 1, max: 65535 }),
+    user: str('用户', ''),
+    authSource: str('认证库', '认证数据库名', { default: 'admin' }),
+    container: str('Docker 容器', 'MongoDB 在 Docker 容器里时在容器内执行'),
+    bin: str('程序目录', 'mongodump / mongorestore 所在的目录（不在 PATH 里时写）'),
+  }),
+  sqlite: obj('SQLite', 'SQLite 在线快照备份（sqlite3 .backup 或内置一致性安全拷贝）', {
+    path: str('数据库文件路径', '服务器上的 SQLite 文件绝对路径，支持 ${变量}', { required: true }),
+    bin: str('程序目录', 'sqlite3 所在的目录（可选）'),
+  }),
   paths: list('目录或文件', '要打包的目录或文件（服务器上的绝对路径，可以用 ${变量}）'),
   command: str('备份命令', '输出就是备份内容的命令（以 root 执行），如 redis-cli --rdb -'),
   restore: str('恢复命令', '备份的内容从标准输入进来', { needs: 'command' }),
-  envFile: list('环境变量文件', '执行时读的环境变量文件（服务器上）：MYSQL_PWD=…、PGPASSWORD=…；传到异地时还有 S3_ACCESS_KEY_ID、S3_SECRET_ACCESS_KEY、FERRY_BACKUP_PASSWORD', { single: true }),
-  upload: obj('传到异地', '每次定时、手动备份完，再加密传一份到对象存储（服务器坏了、被删、被勒索加密时数据还在）；访问密钥、加密的密码写在 envFile 里', {
+  envFile: list('环境变量文件', '执行时读的环境变量文件（服务器上）：MYSQL_PWD / PGPASSWORD / REDISCLI_AUTH / MONGO_URI；传到异地时写 S3_ACCESS_KEY_ID、S3_SECRET_ACCESS_KEY（未用公钥加密时还需 FERRY_BACKUP_PASSWORD）', { single: true }),
+  upload: obj('传到异地', '每次定时、手动备份完，再加密传一份到对象存储（服务器坏了、被删、被勒索加密时数据还在）', {
     s3: obj('对象存储', 'S3 兼容的：阿里云 OSS、腾讯云 COS、MinIO、AWS S3……', {
       endpoint: str('地址', 'https://oss-cn-hangzhou.aliyuncs.com、https://cos.ap-guangzhou.myqcloud.com、http://10.0.0.5:9000', { required: true }),
       bucket: str('桶', '先在对象存储的控制台建好', { required: true }),
@@ -442,14 +494,17 @@ const backup: SchemaNode = obj('数据备份', '一项数据备份：MySQL、Pos
       prefix: str('目录', '放在桶里的哪个目录', { default: 'ferry/<项目>/<服务器>/' }),
       pathStyle: bool('路径形式', '用 http://地址/桶/文件（MinIO 常用）；地址是 IP 或带端口时自动用'),
     }, { required: true }),
-    encrypt: bool('加密', 'age 格式，密码是 envFile 里的 FERRY_BACKUP_PASSWORD（没有 Ferry 也能用 age -d 解开）；密码记在别处一份', { default: 'true' }),
-    keep: num('异地留几份', '1～1000', { default: '和 keep 一样', min: 1, max: 1000, unit: '份' }),
+    encrypt: bool('加密', 'age 格式，密码是 envFile 里的 FERRY_BACKUP_PASSWORD（配置 publicKey/recipients 时自动使用公钥防勒索加密）', { default: 'true' }),
+    publicKey: str('防勒索公钥', 'age X25519 公钥（age1...）：服务器上只需公钥即可加密，无需存放解密口令'),
+    recipients: list('多个防勒索公钥', '多个 age1... 公钥，任一对应私钥均可解密'),
+    appendOnly: bool('仅追加模式', '不删除远端旧备份（配合对象存储只写权限 / Object Lock 防勒索删库）', { default: 'false' }),
+    keep: num('异地留几份', '1～1000（仅追加模式下不删除远端）', { default: '和 keep 一样', min: 1, max: 1000, unit: '份' }),
   }),
   schedule: pick('什么时候备份', 'daily 每天 3 点、hourly 每小时、weekly 每周，或 systemd 的 OnCalendar（如 *-*-* 02:30:00）', ['daily', 'hourly', 'weekly'], { open: true, default: 'daily' }),
   keep: num('保留几份', '1～1000', { default: '7', min: 1, max: 1000, unit: '份' }),
   beforeDeploy: bool('部署前先备份', '失败就不部署'),
   targets: list('只在这些服务器上', '服务器名', { default: '全部服务器' }),
-}, { oneOf: [['mysql', 'postgres', 'paths', 'command']], oneOfRequired: true })
+}, { oneOf: [['mysql', 'postgres', 'redis', 'mongodb', 'sqlite', 'paths', 'command']], oneOfRequired: true })
 
 export const schema: SchemaNode = obj('ferry.yaml', 'ferry.yaml', {
   version: pick('配置格式版本', '固定为 1', ['1'], { kind: 'num', type: '数字', required: true }),
@@ -464,8 +519,15 @@ export const schema: SchemaNode = obj('ferry.yaml', 'ferry.yaml', {
   rollout: obj('部署到多台', '一次部署到几台服务器时怎么切换（命令行、部署对话框可以改）；不写 = 一台一台切换，一台失败就停', {
     batch: num('一次切换几台', '同一批同时切换，一批做完再做下一批；1～50', { default: '1', min: 1, max: 50, unit: '台' }),
     canary: num('先切换几台', '先切换的成功后暂停，确认了再部署其余的；0 = 不暂停', { default: '0', min: 0, max: 50, unit: '台' }),
-    observe: dur('先切换的观察多久', '这期间应用一直要在运行、健康检查一直要通过才继续；要同时写 canary；最长 1h', { default: '不观察' }),
+    observe: dur('先切换的观察多久', '这期间应用一直要在运行、健康检查一直要通过才继续；要同时写 canary；最长 1h', { default: '不观察', needs: 'canary', min: 0, max: 3600, ms: true }),
     onFailure: pick('有一台失败时', 'stop：停下，后面的不部署；rollback：把这次已经切换的回滚到部署前的版本；continue：忽略失败，继续部署其余服务器', ['stop', 'rollback', 'continue'], { default: 'stop' }),
+    drain: obj('摘流量钩子', '切换单台目标前摘除流量、等待排空、切换完成后恢复流量（适用于无双槽位的多节点滚动发布）', {
+      host: str('执行主机', 'targets 里的目标名（如负载均衡宿主机）；留空则在当前切换的目标机执行'),
+      before: str('摘流命令', '切换前执行，支持 ${target.name}、${target.host}、${project}'),
+      after: str('恢复命令', '切换后执行，支持 ${target.name}、${target.host}、${project}'),
+      wait: dur('排空等待', '摘流命令完成后等多久再切换，0～10m', { default: '0s', min: 0, max: 600, ms: true }),
+      timeout: dur('命令超时', '单条摘流/恢复命令超时，1s～30m', { default: '1m', min: 1, max: 1800, ms: true }),
+    }),
   }),
 })
 
@@ -488,6 +550,11 @@ export const builtinVars: Record<string, string> = {
   user: '运行用户',
   host: '目标主机',
   configDir: '配置文件所在目录（只在本机路径、构建命令里）',
+  release: '本次部署的版本号（部署前预览为 preview）',
+  'git.commit': '当前 Git 提交完整哈希',
+  'git.short': '当前 Git 提交前 8 位哈希（不含 *）',
+  'git.branch': '当前 Git 分支名',
+  'git.tag': '当前提交精确匹配的 Git 标签名（无标签时为空）',
 }
 
 /** 按路径找结构说明。路径元素：字段名；映射的任意键用实际键名；列表元素用 '[]'。 */
@@ -510,7 +577,7 @@ export function describe(n: SchemaNode): string {
   else if (Array.isArray(n.required)) parts.push(`${n.required.join('、')} 必填`)
   if (n.appTypes) parts.push(`只用于 ${n.appTypes.join('、')} 应用`)
   if (n.needs) parts.push(`写了 ${n.needs} 才有用`)
-  if (n.unless) parts.push(`写了 ${n.unless} 时不用`)
+  if (n.unless) parts.push(`写了 ${n.unless.replaceAll(',', '、')} 时不用`)
   return parts.filter(Boolean).join('\n')
 }
 

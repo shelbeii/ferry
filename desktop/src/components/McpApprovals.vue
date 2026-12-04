@@ -31,7 +31,7 @@ interface McpRequest {
   client?: string
   action:
     | 'deploy' | 'start' | 'stop' | 'restart' | 'rollback' | 'sw-start' | 'sw-stop' | 'sw-restart' | 'port-open' | 'port-close' | 'fw-enable' | 'ssh-kick' | 'backup-run' | 'create'
-    | 'exec' | 'write-file' | 'install' | 'tpl-save' | 'secret' | 'sw-upgrade' | 'sw-restore' | 'sw-backup' | 'db-exec' | 'config-edit'
+    | 'exec' | 'write-file' | 'patch-file' | 'install' | 'tpl-save' | 'secret' | 'sw-upgrade' | 'sw-restore' | 'sw-backup' | 'sw-config-edit' | 'db-exec' | 'config-edit'
     | 'run-job' | 'backup-fetch' | 'upload-file'
   project: string
   config: string
@@ -111,19 +111,21 @@ const VERBS: Record<string, string> = {
   create: '新建项目',
   exec: '执行命令',
   'write-file': '写文件',
+  'patch-file': '局部修改文件',
   install: '安装软件',
   'tpl-save': '保存软件模板',
   secret: '填写密码',
   'sw-upgrade': '升级软件',
   'sw-restore': '恢复软件',
   'sw-backup': '设置数据备份',
+  'sw-config-edit': '改软件配置',
   'db-exec': '改数据库',
   'config-edit': '改项目配置',
   'run-job': '现在运行定时任务',
   'backup-fetch': '取回异地的备份',
 }
 // 用服务器助手的工具执行的操作：确认内容按命令、差异整块显示，每次都要确认
-const AI_ACTIONS = ['exec', 'write-file', 'install', 'tpl-save', 'sw-upgrade', 'sw-restore', 'sw-backup', 'run-job', 'backup-fetch', 'upload-file']
+const AI_ACTIONS = ['exec', 'write-file', 'patch-file', 'install', 'tpl-save', 'sw-upgrade', 'sw-restore', 'sw-backup', 'sw-config-edit', 'run-job', 'backup-fetch', 'upload-file']
 const isAI = (r: McpRequest) => AI_ACTIONS.includes(r.action)
 const isDB = (r: McpRequest) => r.action === 'db-exec'
 const isCfg = (r: McpRequest) => r.action === 'config-edit'
@@ -229,7 +231,8 @@ const titleOf = (r: McpRequest) => {
   if (r.action === 'fw-enable') return VERBS[r.action]
   if (r.action === 'ssh-kick') return `${VERBS[r.action]}（PID ${(r.pids ?? []).join('、')}）`
   if (r.action === 'backup-run') return `${VERBS[r.action]} ${r.backup || '全部'}`
-  if (r.action === 'write-file') return `${VERBS[r.action]} ${String(r.input?.path ?? '')}`
+  if (r.action === 'write-file' || r.action === 'patch-file') return `${VERBS[r.action]} ${String(r.input?.path ?? '')}`
+  if (r.action === 'sw-config-edit') return `${VERBS[r.action]} ${String(r.input?.instance || r.input?.unit || r.input?.container || r.input?.id || '')}`
   if (r.action === 'run-job') return `${VERBS[r.action]} ${String(r.input?.app ?? '')}`
   if (r.action === 'backup-fetch') return `${VERBS[r.action]} ${String(r.input?.file ?? '')}`
   if (r.action === 'upload-file') return `${VERBS[r.action]} ${(r.input?.locals as string[] | undefined)?.length ?? 0} 个文件`

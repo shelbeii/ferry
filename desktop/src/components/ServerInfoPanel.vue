@@ -13,16 +13,17 @@ const observations = reactive<Record<string, { at: number; cpu: number | null; m
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Key, Refresh } from '@element-plus/icons-vue'
-import { FerryError } from '../ferry'
+import { FerryError, type MonitorMetricsResult } from '../ferry'
 import { readCall, ReadCanceled, useReadRequests } from '../readRequests'
 import { useManualRefresh } from '../manualRefresh'
 import { appSettings, secretRequest, trustRequest, trustedTick } from '../state'
 import { capacity, percentText, serverInfoCards, uptimeText, usageClass, usagePercent, visibleMounts } from '../serverinfo'
 import LoadingBlock from './LoadingBlock.vue'
 import ResourceTrend from './ResourceTrend.vue'
+import SpeedTestCard from './SpeedTestCard.vue'
 
-const props = defineProps<{ config: string; target: string; connected: boolean; active: boolean; bar?: boolean }>()
-const emit = defineEmits<{ loaded: [] }>()
+const props = defineProps<{ config: string; target: string; connected: boolean; active: boolean; bar?: boolean; canEditStreams?: boolean }>()
+const emit = defineEmits<{ loaded: []; editStreams: [] }>()
 const key = computed(() => `${props.config}|${props.target}`)
 const report = computed(() => cache[key.value]?.report)
 const error = computed(() => errors[key.value])
@@ -37,6 +38,41 @@ const mountQuery = ref('')
 const matchingMounts = computed(() => mounts.value.filter((m) => `${m.path} ${m.device} ${m.fsType}`.toLowerCase().includes(mountQuery.value.trim().toLowerCase())))
 const cpuPoints = computed(() => (observations[key.value] ?? []).map((p) => ({ at: p.at, value: p.cpu })))
 const memoryPoints = computed(() => (observations[key.value] ?? []).map((p) => ({ at: p.at, value: p.memory })))
+const trendMode = ref<'live' | '24h' | '7d'>('live')
+const historyMetrics = ref<MonitorMetricsResult | null>(null)
+const historyLoading = ref(false)
+const historyError = ref('')
+const shownCpuPoints = computed(() =>
+  trendMode.value === 'live'
+    ? cpuPoints.value
+    : (historyMetrics.value?.samples ?? []).map((s) => ({ at: s.ts * 1000, value: s.cpuPct })),
+)
+const shownMemPoints = computed(() =>
+  trendMode.value === 'live'
+    ? memoryPoints.value
+    : (historyMetrics.value?.samples ?? []).map((s) => ({ at: s.ts * 1000, value: s.memPct })),
+)
+const trendCaption = computed(() => (trendMode.value === 'live' ? '' : trendMode.value === '24h' ? '服务端 24 小时历史' : '服务端 7 天历史'))
+const trendGapMs = computed(() => (trendMode.value === 'live' ? undefined : 30 * 60_000))
+
+async function loadHistoryMetrics(rng: '24h' | '7d') {
+  historyLoading.value = true
+  historyError.value = ''
+  try {
+    const r = await reads.run('metrics-' + key.value, (s) => readCall<MonitorMetricsResult>(['monitor', props.target, 'metrics', '--range', rng, '-c', props.config], s))
+    historyMetrics.value = r ?? { range: rng, samples: [] }
+  } catch (e) {
+    if (e instanceof ReadCanceled) return
+    historyError.value = (e as Error).message
+    historyMetrics.value = null
+  } finally {
+    historyLoading.value = false
+  }
+}
+
+watch([trendMode, key], ([m]) => {
+  if (m === '24h' || m === '7d') void loadHistoryMetrics(m)
+})
 const memoryUsage = computed(() => report.value ? usagePercent(report.value.memory.used, report.value.memory.total) : undefined)
 const swapUsage = computed(() => report.value ? usagePercent(report.value.swap.used, report.value.swap.total) : undefined)
 const interval = computed(() => appSettings.value?.connect.statusMinutes ?? 1)
@@ -127,7 +163,17 @@ defineExpose({ load, refresh, refreshing, loading, error, report, cards, readTim
       </div>
       <el-alert v-if="report.notes?.length" type="warning" :closable="false" show-icon :title="report.notes.join('；')" />
 
-      <div class="resource-charts"><ResourceTrend title="CPU 使用趋势" :points="cpuPoints" :interval="interval" /><ResourceTrend title="内存使用趋势" :points="memoryPoints" :interval="interval" accent="var(--el-color-success)" /></div>
+      <div class="trend-toolbar">
+        <el-radio-group v-model="trendMode" size="small">
+          <el-radio-button value="live">实时</el-radio-button>
+          <el-radio-button value="24h">24 小时</el-radio-button>
+          <el-radio-button value="7d">7 天</el-radio-button>
+        </el-radio-group>
+        <span v-if="trendMode !== 'live' && historyLoading" class="muted small">正在读取服务端历史曲线…</span>
+        <span v-else-if="trendMode !== 'live' && historyError" class="muted small">{{ historyError }}</span>
+        <span v-else-if="trendMode !== 'live' && !(historyMetrics?.samples?.length)" class="muted small">暂无服务端历史数据（在「告警」里开启服务器监控后自动留存）</span>
+      </div>
+      <div class="resource-charts"><ResourceTrend title="CPU 使用趋势" :points="shownCpuPoints" :interval="interval" :caption="trendCaption" :max-gap-ms="trendGapMs" /><ResourceTrend title="内存使用趋势" :points="shownMemPoints" :interval="interval" accent="var(--el-color-success)" :caption="trendCaption" :max-gap-ms="trendGapMs" /></div>
       <details class="section system-details">
         <summary><span><strong>{{ report.hostname || '系统与硬件' }}</strong><span class="muted small">{{ report.os }} · {{ report.arch }}</span></span><span class="muted small">已运行 {{ uptimeText(report.uptime) }} · 系统详情</span></summary>
         <div class="system-grid">
@@ -177,6 +223,8 @@ defineExpose({ load, refresh, refreshing, loading, error, report, cards, readTim
         </section>
       </div>
 
+      <SpeedTestCard :config="config" :target="target" :can-edit-streams="canEditStreams" @edit-streams="emit('editStreams')" />
+
       <section class="section disks">
         <div class="section-head"><h3>磁盘与挂载点 <span class="muted small">{{ mounts.length }} 个</span></h3><el-checkbox v-model="temporary">显示临时 / 虚拟文件系统</el-checkbox></div>
         <div class="disk-tools"><el-input v-model="mountQuery" placeholder="筛选挂载点、设备或文件系统" clearable aria-label="筛选挂载点" /><span class="muted small">按容量使用率从高到低</span></div>
@@ -219,6 +267,7 @@ defineExpose({ load, refresh, refreshing, loading, error, report, cards, readTim
 }
 .server-info { container-type: inline-size; display: flex; flex-direction: column; gap: 16px; padding-bottom: 16px; }
 .resource-charts, .memory-grid, .overview { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.trend-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
 .system-details summary { display: flex; align-items: center; justify-content: space-between; gap: 12px; cursor: pointer; list-style: none; }
 .system-details summary::-webkit-details-marker { display: none; }
 .system-details summary > span:first-child { display: flex; flex-wrap: wrap; gap: 10px; align-items: baseline; }

@@ -3,12 +3,20 @@
 // 保存在数据目录的 connections.yaml 里；密码不写进文件：勾选「记住」时存系统凭据库，否则只在这次打开 Ferry 期间记住。
 import { reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
-import { call, clearSessionCredential, setSessionCredential, type Connection } from '../ferry'
+import { call, clearSessionCredential, setSessionCredential, type Connection, type SSHConfigHost } from '../ferry'
 import { pickMany } from '../platform'
 import { CONN_PREFIX, loadConnections, selectProject } from '../state'
 
 const props = defineProps<{ conn?: Connection }>()
 const emit = defineEmits<{ close: [] }>()
+
+function jumpToString(j?: Connection['jump']): string {
+  if (!j) return ''
+  if (typeof j === 'string') return j
+  if (j.ref) return j.ref
+  if (j.host) return `${j.user || 'root'}@${j.host}${j.port && j.port !== 22 ? ':' + j.port : ''}`
+  return ''
+}
 
 const visible = ref(true)
 const saving = ref(false)
@@ -16,6 +24,9 @@ const error = ref('')
 const savedWithoutCredentials = ref(false)
 const editing = !!props.conn
 const savedName = ref(props.conn?.name ?? '')
+const sshHosts = ref<SSHConfigHost[]>([])
+const sshConfigLoading = ref(false)
+const sshConfigOpen = ref(false)
 const form = reactive({
   title: props.conn?.title ?? '',
   host: props.conn?.host ?? '',
@@ -25,9 +36,37 @@ const form = reactive({
   sudoAuth: props.conn?.sudoAuth ?? (editing ? '' : 'disabled'),
   sudoPassword: '',
   identityFile: props.conn?.identityFile ?? '',
+  jump: jumpToString(props.conn?.jump),
+  proxy: props.conn?.proxy ?? '',
   password: '',
   remember: true,
 })
+
+async function loadSshConfig() {
+  sshConfigLoading.value = true
+  try {
+    const r = await call<{ hosts: SSHConfigHost[] }>(['ssh-config', 'list'])
+    sshHosts.value = r.hosts ?? []
+    if (!sshHosts.value.length) ElMessage.info('~/.ssh/config 中没有可导入的独立主机配置')
+  } catch (e) {
+    ElMessage.error((e as Error).message)
+  } finally {
+    sshConfigLoading.value = false
+  }
+}
+
+function applySshHost(h: SSHConfigHost) {
+  form.title = h.alias
+  form.host = h.hostName || h.alias
+  form.port = h.port || 22
+  if (h.user) form.user = h.user
+  form.auth = 'key'
+  if (h.identityFile) form.identityFile = h.identityFile
+  if (h.proxyJump) form.jump = h.proxyJump
+  sshConfigOpen.value = false
+  if (h.ignoredProxyCommand) ElMessage.warning(`已导入 ${h.alias}（出于安全原因已忽略 ProxyCommand）`)
+  else ElMessage.success(`已填充 ${h.alias}`)
+}
 
 async function pickKey() {
   const [p] = await pickMany('选择私钥文件', false)
@@ -63,6 +102,8 @@ async function save(connect: boolean) {
       auth: form.auth,
       sudoAuth: form.user.trim() === 'root' ? '' : form.sudoAuth,
       identityFile: form.auth === 'key' ? form.identityFile.trim() : '',
+      jump: form.jump.trim() || undefined,
+      proxy: form.proxy.trim() || undefined,
     }
     const r = await call<{ name: string; path: string; passwordEnv: string }>(['connection', 'save'], { FERRY_CONNECTION_VALUE: JSON.stringify(value) })
     savedName.value = r.name
@@ -102,6 +143,21 @@ async function save(connect: boolean) {
 
 <template>
   <el-dialog v-model="visible" :title="editing ? '修改连接' : '新建连接'" width="520px" append-to-body :before-close="(done: () => void) => { if (!saving) done() }" @closed="emit('close')">
+    <div v-if="!editing" class="ssh-import-row">
+      <el-popover v-model:visible="sshConfigOpen" placement="bottom-start" :width="380" trigger="click" @before-enter="loadSshConfig">
+        <template #reference>
+          <el-button size="small" plain :loading="sshConfigLoading">从 ~/.ssh/config 导入</el-button>
+        </template>
+        <div v-if="sshConfigLoading" class="muted small">正在读取 ~/.ssh/config…</div>
+        <div v-else-if="!sshHosts.length" class="muted small">未找到可导入的主机配置</div>
+        <div v-else class="ssh-host-list">
+          <div v-for="h in sshHosts" :key="h.alias" class="ssh-host-item" @click="applySshHost(h)">
+            <div class="ssh-host-alias">{{ h.alias }}</div>
+            <div class="muted small mono">{{ h.user || 'root' }}@{{ h.hostName }}:{{ h.port }}<template v-if="h.proxyJump"> · via {{ h.proxyJump }}</template></div>
+          </div>
+        </div>
+      </el-popover>
+    </div>
     <el-form label-width="84px" @submit.prevent>
       <el-form-item label="主机" required>
         <div class="row">
@@ -136,6 +192,12 @@ async function save(connect: boolean) {
       </el-form-item>
       <el-form-item label="名称">
         <el-input v-model="form.title" :placeholder="`${form.user || 'root'}@${form.host || '主机'}`" />
+      </el-form-item>
+      <el-form-item label="跳板机">
+        <el-input v-model="form.jump" placeholder="可选：user@bastion:22（多跳用逗号分隔）" clearable />
+      </el-form-item>
+      <el-form-item label="SSH 代理">
+        <el-input v-model="form.proxy" placeholder="可选：socks5://127.0.0.1:1080 或 http://proxy:8080" clearable />
       </el-form-item>
       <el-form-item v-if="form.user.trim() && form.user.trim() !== 'root'" label="sudo 认证">
         <div>
@@ -183,5 +245,29 @@ async function save(connect: boolean) {
 }
 .mt {
   margin-top: 10px;
+}
+.ssh-import-row {
+  margin-bottom: 10px;
+  display: flex;
+  justify-content: flex-end;
+}
+.ssh-host-list {
+  max-height: 240px;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.ssh-host-item {
+  padding: 6px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.ssh-host-item:hover {
+  background: var(--el-fill-color-light);
+}
+.ssh-host-alias {
+  font-weight: 600;
+  font-size: 13px;
 }
 </style>

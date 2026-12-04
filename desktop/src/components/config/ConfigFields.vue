@@ -7,6 +7,7 @@ import type { Document } from 'yaml'
 import type { SchemaNode } from '../../editor/schema'
 import {
   append,
+  boolOrListAt,
   expandShort,
   has,
   hasAlias,
@@ -17,6 +18,7 @@ import {
   nodeAt,
   remove,
   scalarAt,
+  setEmptyMap,
   setList,
   setMap,
   setScalar,
@@ -44,8 +46,8 @@ const ctx = inject(formCtx)!
 const doc = computed(() => ctx.doc.value)
 
 const self = computed(() => nodeAt(doc.value, props.path))
-// 只写了一个值的写法（hooks 里的一条命令、附带文件）
-const shortScalar = computed(() => !!props.node.short && props.node.short !== '@build' && isScalar(self.value))
+// 只写了一个值的写法（hooks 里的一条命令、附带文件、service.restart）
+const shortScalar = computed(() => !!props.node.short && props.node.short !== '@build' && props.node.short !== '@jump' && isScalar(self.value))
 const readonly = computed(() => hasAlias(doc.value, props.path))
 
 const fields = computed(() => Object.entries(props.node.fields ?? {}).filter(([k]) => !props.exclude?.includes(k)))
@@ -62,6 +64,7 @@ function isSet(k: string): boolean {
 function valueOf(k: string, c: SchemaNode): FieldValue {
   if (shortScalar.value) return k === props.node.short ? (scalarAt(doc.value, props.path) as FieldValue) : undefined
   const p = fieldPath(k)
+  if (c.boolList) return boolOrListAt(doc.value, p)
   if (c.kind === 'list') return listAt(doc.value, p)
   if (c.kind === 'map') return mapAt(doc.value, p)
   return scalarAt(doc.value, p) as FieldValue
@@ -81,16 +84,35 @@ const hidden = computed(() => (props.appType ? fields.value.filter(([k, c]) => c
 
 const labelOf = (k: string) => props.node.fields?.[k]?.label ?? k
 
+function unlessConflict(c: SchemaNode): string | undefined {
+  if (!c.unless) return undefined
+  return c.unless.split(',').find((u) => isSet(u))
+}
+
+function valueBlocked(k: string): string {
+  if (k === 'autostartDelay' && scalarAt(doc.value, fieldPath('autostart')) === false) {
+    return '关闭了「开机自启」时用不到这项'
+  }
+  if (props.path.at(-1) === 'restart' && k !== 'when') {
+    const when = shortScalar.value ? scalarAt(doc.value, props.path) : scalarAt(doc.value, fieldPath('when'))
+    if (when === 'no') return '「什么时候重启」为 no 时不用写'
+  }
+  return ''
+}
+
 /** 不能写的原因（写了别的、缺前提）；已经写了的照样能改、能删。 */
 function blocked(k: string, c: SchemaNode): string {
+  const vb = valueBlocked(k)
+  if (vb) return vb
+  const uc = unlessConflict(c)
   if (isSet(k)) {
     if (c.appTypes && props.appType && !c.appTypes.includes(props.appType)) return `${props.appType} 应用用不到这项，可以删掉`
     if (c.needs && !isSet(c.needs)) return `要先填「${labelOf(c.needs)}」才有用`
-    if (c.unless && isSet(c.unless)) return `填了「${labelOf(c.unless)}」时用不到这项`
+    if (uc) return `填了「${labelOf(uc)}」时用不到这项`
     return ''
   }
   if (c.needs && !isSet(c.needs)) return `要先填「${labelOf(c.needs)}」`
-  if (c.unless && isSet(c.unless)) return `填了「${labelOf(c.unless)}」时用不到`
+  if (uc) return `填了「${labelOf(uc)}」时用不到`
   for (const g of props.node.oneOf ?? []) {
     if (!g.includes(k)) continue
     const other = g.find((o) => o !== k && isSet(o))
@@ -110,9 +132,28 @@ const unknown = computed(() => {
   return shortScalar.value || !isMap(self.value) ? [] : keysAt(doc.value, props.path).filter((k) => !known.has(k) && k !== '<<')
 })
 
+function appDeclaredSecrets(): string[] {
+  if (props.path[0] !== 'apps' || props.path.length < 2) return []
+  const sec = nodeAt(doc.value, [props.path[0], props.path[1], 'service', 'secrets'])
+  if (!isSeq(sec)) return []
+  const out: string[] = []
+  for (const item of sec.items) {
+    if (isScalar(item) && item.value) out.push(String(item.value))
+    else if (isMap(item)) {
+      const name = item.get('name')
+      if (name) out.push(String(name))
+    }
+  }
+  return out
+}
+
 function options(k: string): string[] | undefined {
   if (props.path[0] === 'targets' && props.path.length === 2 && k === 'apps') return ctx.names.value.apps
   if (props.path[0] === 'backups' && props.path.length === 2 && k === 'targets') return ctx.names.value.targets
+  if (k === 'secrets' && props.path.includes('hooks')) {
+    const declared = appDeclaredSecrets()
+    return declared.length ? declared : undefined
+  }
   return undefined
 }
 
@@ -120,7 +161,7 @@ function options(k: string): string[] | undefined {
 
 /** 字段在文档里的路径；只写了一个值的对象先改成对象写法。 */
 function writePath(d: Document, k: string): Path {
-  if (props.node.short && props.node.short !== '@build' && isScalar(nodeAt(d, props.path))) {
+  if (props.node.short && props.node.short !== '@build' && props.node.short !== '@jump' && isScalar(nodeAt(d, props.path))) {
     if (k === props.node.short) return props.path
     expandShort(d, props.path, props.node.short)
   }
@@ -131,13 +172,22 @@ function commit(k: string, c: SchemaNode, v: FieldValue) {
   ctx.edit((d) => {
     const p = writePath(d, k)
     if (v === undefined) {
-      // 只写了一个值的对象，清空它就是写空
-      if (p === props.path) setScalar(d, p, '')
+      // 只写了一个值的对象：主字段必填时保留空串占位，非必填时（如 service.restart）直接删除
+      if (p === props.path && required(c)) setScalar(d, p, '')
       else remove(d, p, props.keep)
-    } else if (c.kind === 'list') setList(d, p, v as (string | number)[], props.keep, c.single)
+    } else if (c.boolList) {
+      if (v === true) setScalar(d, p, true)
+      else if (Array.isArray(v)) setList(d, p, v as string[], props.keep, false, false)
+      else remove(d, p, props.keep)
+    } else if (c.kind === 'list') setList(d, p, v as (string | number)[], props.keep, c.single, c.allowEmpty)
     else if (c.kind === 'map') setMap(d, p, v as [string, string][], props.keep)
     else setScalar(d, p, v as string | number | boolean)
   })
+}
+
+function enableEmptyObj(k: string) {
+  ctx.edit((d) => setEmptyMap(d, writePath(d, k)))
+  opened.add(k)
 }
 
 function removeField(k: string) {
@@ -231,6 +281,41 @@ function setBuildRef(v: string) {
 
 const buildRef = computed(() => (buildState.value === 'ref' ? String(scalarAt(doc.value, fieldPath('build')) ?? '') : ''))
 
+// ---------------------------------------------------------------- 服务器的跳板机：不用 / 简写（目标名或 user@host:port）/ 对象参数
+
+const jumpMode = ref<'' | 'ref' | 'inline'>('')
+const jumpState = computed(() => {
+  const n = nodeAt(doc.value, fieldPath('jump'))
+  if (isScalar(n)) return 'ref'
+  if (isMap(n)) return 'inline'
+  return jumpMode.value || 'none'
+})
+
+const jumpTargetOptions = computed(() => {
+  const selfName = props.path[0] === 'targets' ? String(props.path[1] ?? '') : ''
+  return ctx.names.value.targets.filter((t) => t !== selfName)
+})
+
+function setJumpMode(m: string | number | boolean | undefined) {
+  jumpMode.value = m === 'ref' || m === 'inline' ? m : ''
+  ctx.edit((d) => {
+    const p = fieldPath('jump')
+    remove(d, p, props.keep)
+  })
+  if (m === 'inline') opened.add('jump')
+}
+
+const jumpRef = computed(() => (jumpState.value === 'ref' ? String(scalarAt(doc.value, fieldPath('jump')) ?? '') : ''))
+
+function setJumpRef(v: string | undefined) {
+  const s = (v ?? '').trim()
+  ctx.edit((d) => {
+    const p = fieldPath('jump')
+    if (s) setScalar(d, p, s)
+    else remove(d, p, props.keep)
+  })
+}
+
 const kindText: Record<string, string> = { list: '列表', map: '名字 → 值', dur: '时长', num: '数字' }
 </script>
 
@@ -266,6 +351,42 @@ const kindText: Record<string, string> = { list: '列表', map: '名字 → 值'
           </div>
         </div>
 
+        <!-- 服务器的跳板机 -->
+        <div v-else-if="c.short === '@jump'" class="sect" :class="{ set: isSet(k) }" :data-path="fieldPath(k).join('.')">
+          <div class="sect-head static">
+            <span class="label">{{ c.label }}</span>
+            <span class="key mono">{{ k }}</span>
+            <span class="spacer" />
+            <el-button v-if="isSet(k) && !readonly" size="small" text :icon="Delete" @click="setJumpMode('none')">删除</el-button>
+          </div>
+          <div class="doc muted">{{ c.doc }}</div>
+          <div class="build">
+            <el-radio-group :model-value="jumpState" size="small" :disabled="readonly" @update:model-value="setJumpMode">
+              <el-radio-button value="none">不经跳板机</el-radio-button>
+              <el-radio-button value="ref">目标名 / 简写地址</el-radio-button>
+              <el-radio-button value="inline">自定义跳板机参数</el-radio-button>
+            </el-radio-group>
+            <el-select
+              v-if="jumpState === 'ref'"
+              :model-value="jumpRef"
+              placeholder="选择目标名，或输入 user@host:port（多跳用逗号分隔）"
+              size="small"
+              class="jump-ref"
+              filterable
+              allow-create
+              default-first-option
+              clearable
+              :disabled="readonly"
+              @update:model-value="setJumpRef"
+            >
+              <el-option v-for="t in jumpTargetOptions" :key="t" :label="t" :value="t" />
+            </el-select>
+          </div>
+          <div v-if="jumpState === 'inline'" class="sect-body">
+            <ConfigFields :path="fieldPath(k)" :node="c" :keep="keep" />
+          </div>
+        </div>
+
         <!-- 嵌套的对象 -->
         <div v-else-if="c.kind === 'obj'" class="sect" :class="{ set: isSet(k) }" :data-path="fieldPath(k).join('.')">
           <div class="sect-head" @click="toggle(k)">
@@ -276,6 +397,7 @@ const kindText: Record<string, string> = { list: '列表', map: '名字 → 值'
             <span v-if="!isSet(k)" class="muted small">没写</span>
             <span v-if="blocked(k, c)" class="ev-warn small">{{ blocked(k, c) }}</span>
             <span class="spacer" />
+            <el-button v-if="c.allowEmpty && !isSet(k) && !readonly" size="small" text type="primary" @click.stop="enableEmptyObj(k)">启用（写入 {}）</el-button>
             <el-button v-if="isSet(k) && !readonly" size="small" text :icon="Delete" @click.stop="removeField(k)">删除整段</el-button>
           </div>
           <div class="doc muted">{{ c.doc }}</div>
@@ -288,7 +410,7 @@ const kindText: Record<string, string> = { list: '列表', map: '名字 → 值'
           <div class="sect-head" @click="toggle(k)"><el-icon class="arrow"><ArrowDown v-if="isOpen(k)" /><ArrowRight v-else /></el-icon><span class="label">{{ c.label }}</span><span class="key mono">{{ k }}</span></div>
           <div class="doc muted">{{ c.doc }}</div>
           <div v-if="isOpen(k)" class="sect-body">
-            <div v-for="name in keysAt(doc,fieldPath(k))" :key="name" class="card"><div class="card-head"><b>{{ name }}</b><span class="spacer" /><el-button v-if="!readonly" size="small" text :icon="Delete" @click="ctx.edit((d)=>remove(d,[...fieldPath(k),name],keep))">删除覆盖</el-button></div><ConfigFields :path="[...fieldPath(k),name]" :node="c.map" :keep="keep" /></div>
+            <div v-for="name in keysAt(doc,fieldPath(k))" :key="name" class="card"><div class="card-head"><b>{{ name }}</b><span class="spacer" /><el-button v-if="!readonly" size="small" text :icon="Delete" @click="ctx.edit((d)=>remove(d,[...fieldPath(k),name],keep))">删除覆盖</el-button></div><ConfigFields :path="[...fieldPath(k),name]" :node="c.map" :app-type="k === 'appRuntimes' ? ctx.names.value.appTypes[name] : appType" :keep="keep" /></div>
             <el-button v-if="!readonly" size="small" :icon="Plus" @click="addMapItem(k)">添加应用运行环境</el-button>
           </div>
         </div>
@@ -337,7 +459,7 @@ const kindText: Record<string, string> = { list: '列表', map: '名字 → 值'
                 :disabled="readonly || (!!blocked(k, c) && !isSet(k))"
                 @commit="(v) => commit(k, c, v)"
               />
-              <el-button v-if="isSet(k) && !readonly && !(shortScalar && k === node.short)" size="small" text class="del" @click="removeField(k)">删除</el-button>
+              <el-button v-if="isSet(k) && !readonly && !(shortScalar && k === node.short && required(c))" size="small" text class="del" @click="removeField(k)">删除</el-button>
             </div>
             <div v-if="blocked(k, c)" class="ev-warn small">{{ blocked(k, c) }}</div>
             <div v-if="c.doc" class="doc muted">{{ c.doc }}</div>
@@ -445,6 +567,9 @@ const kindText: Record<string, string> = { list: '列表', map: '名字 → 值'
 }
 .build-ref {
   width: 200px;
+}
+.jump-ref {
+  width: 320px;
 }
 .card {
   border: 1px dashed var(--el-border-color);

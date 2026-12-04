@@ -67,10 +67,8 @@ export function setupError(doc: Document, f: AppSetup): string {
   if (!f.targets.length || f.targets.some((t) => !targets.includes(t))) return '请选择目标服务器'
   if (hasAlias(doc, ['apps']) || targets.some((t) => hasAlias(doc, ['targets', t, 'apps']) || hasAlias(doc, ['targets', t, 'vars']))) return '应用或服务器使用了 YAML 别名，请在 YAML 页添加应用'
   if (!appNames(doc).length && f.targets.length !== targets.length) return '项目的第一个应用需要选择全部服务器；之后可分别设置应用范围'
-  if (!isContainer) {
-    if (f.build === '@inline' && !f.buildCommand.trim()) return '请填写构建命令'
-    if (f.build && f.build !== '@inline' && !keysAt(doc, ['builds']).includes(f.build)) return '选择的构建已不存在，请重新选择'
-  }
+  if (f.build === '@inline' && !f.buildCommand.trim()) return '请填写构建命令'
+  if (f.build && f.build !== '@inline' && !keysAt(doc, ['builds']).includes(f.build)) return '选择的构建已不存在，请重新选择'
   if (f.type === 'docker') {
     if (!f.dockerBuild?.trim() && !f.dockerImage?.trim()) return '请填写 Dockerfile 构建目录或镜像名'
     if (f.dockerTransfer === 'registry' && !f.dockerImage?.trim()) return '选择经镜像仓库传输时必须填写镜像名'
@@ -115,10 +113,8 @@ export function applyAppSetup(doc: Document, f: AppSetup): number {
   const name = f.name.trim()
   const oldApps = appNames(doc)
   const app: Record<string, unknown> = isContainer ? { name, type: f.type } : { name, type: f.type, artifact: { path: f.path.trim() } }
-  if (!isContainer) {
-    if (f.build === '@inline') app.build = { command: f.buildCommand.trim(), ...(f.buildWorkdir.trim() ? { workdir: f.buildWorkdir.trim() } : {}) }
-    else if (f.build) app.build = f.build
-  }
+  if (f.build === '@inline') app.build = { command: f.buildCommand.trim(), ...(f.buildWorkdir.trim() ? { workdir: f.buildWorkdir.trim() } : {}) }
+  else if (f.build) app.build = f.build
 
   function perTarget(prefix: string, values: Record<string, string>): string {
     const unique = [...new Set(f.targets.map((t) => values[t]))]

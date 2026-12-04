@@ -4,7 +4,7 @@
 import { computed, ref, watch } from 'vue'
 import { Delete, Plus } from '@element-plus/icons-vue'
 import type { SchemaNode } from '../../editor/schema'
-import { DUR_UNITS, durMs, durText, splitDur } from '../../editor/duration'
+import { DUR_UNITS, DUR_UNITS_SEC, durMs, durText, splitDur } from '../../editor/duration'
 
 type Scalar = string | number | boolean | null
 export type FieldValue = Scalar | string[] | [string, string][] | undefined
@@ -79,6 +79,7 @@ const numError = computed(() => {
 
 // ---------------------------------------------------------------- 时长：数字 + 单位
 
+const durUnits = computed(() => (props.node.ms ? DUR_UNITS : DUR_UNITS_SEC))
 const durNum = ref('')
 const durUnit = ref('s')
 /** 配置里的值写法不认识（如 1.5x）：用文字框原样改 */
@@ -101,9 +102,10 @@ function onDurInput(v: string) {
 function commitDur() {
   const s = durNum.value.trim()
   if (!s) return props.value == null ? undefined : emit('commit', undefined)
-  const next = `${Number(s)}${durUnit.value}`
+  const unit = !props.node.ms && durUnit.value === 'ms' ? 's' : durUnit.value
+  const next = `${Number(s)}${unit}`
   const cur = splitDur(props.value)
-  if (cur && cur.n === Number(s) && cur.u === durUnit.value) return
+  if (cur && cur.n === Number(s) && cur.u === unit) return
   emit('commit', next)
 }
 
@@ -114,6 +116,7 @@ function setDurUnit(u: string) {
 
 const durError = computed(() => {
   if (props.node.kind !== 'dur' || !durNum.value.trim()) return ''
+  if (!props.node.ms && durUnit.value === 'ms') return '此项不支持毫秒，请改用秒、分钟或小时'
   const sec = (Number(durNum.value) * (DUR_UNITS.find((u) => u.v === durUnit.value)?.ms ?? 1000)) / 1000
   const { min, max } = props.node
   return (min != null && sec < min) || (max != null && sec > max) ? rangeText(min, max, (n) => durText(n)) : ''
@@ -136,13 +139,62 @@ function commitBool(v: string | number | boolean | undefined) {
   emit('commit', v === 'yes' ? true : v === 'no' ? false : undefined)
 }
 
-// ---------------------------------------------------------------- 列表
+// ---------------------------------------------------------------- 列表 / 布尔或列表 / 可显式置空列表
+
+const listOptions = computed(() => props.options ?? props.node.values)
+
+// boolList 模式（如 hooks.*.secrets：不注入 / 全部密钥 true / 按名注入）
+const boolListCustom = ref(false)
+const boolListMode = computed<'none' | 'all' | 'list'>(() => {
+  if (props.value === true) return 'all'
+  if (Array.isArray(props.value) && props.value.length > 0) return 'list'
+  if (boolListCustom.value) return 'list'
+  return 'none'
+})
+function setBoolListMode(m: string | number | boolean | undefined) {
+  if (m === 'all') {
+    boolListCustom.value = false
+    emit('commit', true)
+  } else if (m === 'list') {
+    boolListCustom.value = true
+    if (props.value === true) emit('commit', undefined)
+    if (!rows.value.length && !listOptions.value?.length) rows.value = ['']
+  } else {
+    boolListCustom.value = false
+    rows.value = []
+    emit('commit', undefined)
+  }
+}
+
+// allowEmpty 列表模式（如 service.archiveLogs：默认不写 / 禁用 [] / 指定目录）
+const emptyListCustom = ref(false)
+const emptyListMode = computed<'unset' | 'empty' | 'list'>(() => {
+  if (Array.isArray(props.value)) {
+    if (props.value.length > 0) return 'list'
+    return emptyListCustom.value ? 'list' : 'empty'
+  }
+  return emptyListCustom.value ? 'list' : 'unset'
+})
+function setEmptyListMode(m: string | number | boolean | undefined) {
+  if (m === 'empty') {
+    emptyListCustom.value = false
+    rows.value = []
+    emit('commit', [])
+  } else if (m === 'list') {
+    emptyListCustom.value = true
+    if (!rows.value.length) rows.value = ['']
+  } else {
+    emptyListCustom.value = false
+    rows.value = []
+    emit('commit', undefined)
+  }
+}
 
 const rows = ref<string[]>([])
 watch(
   () => props.value,
   (v) => {
-    const list = Array.isArray(v) ? (v as unknown[]).map((x) => (Array.isArray(x) ? '' : String(x))) : v != null && v !== '' ? [String(v)] : []
+    const list = Array.isArray(v) ? (v as unknown[]).map((x) => (Array.isArray(x) ? '' : String(x))) : v != null && v !== '' && typeof v !== 'boolean' ? [String(v)] : []
     // 正在编辑的空行不丢
     if (rows.value.filter((r) => r.trim()).join('\n') !== list.join('\n')) rows.value = list
   },
@@ -163,8 +215,8 @@ function delRow(i: number) {
   commitRows()
 }
 
-// 有候选值的列表（只部署这些应用、只在这些服务器上）用多选
-const multi = computed(() => (Array.isArray(props.value) ? (props.value as string[]) : props.value ? [String(props.value)] : []))
+// 有候选值的列表（只部署这些应用、只在这些服务器上、定时任务 schedule、hooks.secrets）用多选
+const multi = computed(() => (Array.isArray(props.value) ? (props.value as string[]) : typeof props.value === 'string' && props.value ? [props.value] : []))
 
 function commitMulti(v: string[]) {
   emit('commit', v.length ? v : undefined)
@@ -251,7 +303,7 @@ function delPair(i: number) {
       @change="commitDur"
     />
     <el-select :model-value="durUnit" size="small" class="ctl-unit" :disabled="disabled" aria-label="单位" @update:model-value="setDurUnit">
-      <el-option v-for="u in DUR_UNITS" :key="u.v" :label="u.label" :value="u.v" />
+      <el-option v-for="u in durUnits" :key="u.v" :label="u.label" :value="u.v" />
     </el-select>
     <span v-if="durError" class="ev-error small">{{ durError }}</span>
     <span v-else-if="defaultText && !durNum.trim()" class="muted small">不写时：{{ defaultText }}</span>
@@ -263,9 +315,59 @@ function delPair(i: number) {
     <span v-if="durRaw" class="ev-error small">时长写法不对，如 30s、5m、1h，清空后重新填</span>
   </div>
 
+  <!-- 布尔或列表（如 hooks.*.secrets：不注入 / 全部 true / 按名注入） -->
+  <div v-else-if="node.kind === 'list' && node.boolList" class="ctl-rows">
+    <el-radio-group :model-value="boolListMode" size="small" :disabled="disabled" @update:model-value="setBoolListMode">
+      <el-radio-button value="none">不注入</el-radio-button>
+      <el-radio-button value="all">全部密钥 (true)</el-radio-button>
+      <el-radio-button value="list">按名注入</el-radio-button>
+    </el-radio-group>
+    <template v-if="boolListMode === 'list'">
+      <el-select
+        v-if="listOptions?.length"
+        :model-value="multi"
+        placeholder="选择或输入 service.secrets 中的变量名"
+        :disabled="disabled"
+        multiple
+        filterable
+        allow-create
+        default-first-option
+        size="small"
+        class="ctl-multi"
+        @update:model-value="commitMulti"
+      >
+        <el-option v-for="v in listOptions" :key="v" :label="v" :value="v" />
+      </el-select>
+      <template v-else>
+        <div v-for="(_, i) in rows" :key="i" class="ctl-row">
+          <el-input :model-value="rows[i]" size="small" placeholder="密钥变量名，如 DB_PASSWORD" :disabled="disabled" @update:model-value="(v: string) => (rows[i] = v)" @change="commitRows" />
+          <el-button :icon="Delete" size="small" text :disabled="disabled" aria-label="删除这一项" @click="delRow(i)" />
+        </div>
+        <el-button :icon="Plus" size="small" text type="primary" :disabled="disabled" @click="addRow">添加密钥名</el-button>
+      </template>
+    </template>
+  </div>
+
+  <!-- 允许显式置空 [] 的列表（如 service.archiveLogs） -->
+  <div v-else-if="node.kind === 'list' && node.allowEmpty" class="ctl-rows">
+    <el-radio-group :model-value="emptyListMode" size="small" :disabled="disabled" @update:model-value="setEmptyListMode">
+      <el-radio-button value="unset">默认（不写）</el-radio-button>
+      <el-radio-button value="empty">禁用（[]）</el-radio-button>
+      <el-radio-button value="list">指定目录</el-radio-button>
+    </el-radio-group>
+    <template v-if="emptyListMode === 'list'">
+      <div v-for="(_, i) in rows" :key="i" class="ctl-row">
+        <el-input :model-value="rows[i]" size="small" placeholder="data 下的目录，如 logs" :disabled="disabled" @update:model-value="(v: string) => (rows[i] = v)" @change="commitRows" />
+        <el-button :icon="Delete" size="small" text :disabled="disabled" aria-label="删除这一项" @click="delRow(i)" />
+      </div>
+      <el-button :icon="Plus" size="small" text type="primary" :disabled="disabled" @click="addRow">添加一项</el-button>
+    </template>
+    <span v-else-if="emptyListMode === 'unset' && node.default" class="muted small">不写：{{ node.default }}</span>
+  </div>
+
   <!-- 列表：有候选值时多选 -->
   <el-select
-    v-else-if="node.kind === 'list' && options"
+    v-else-if="node.kind === 'list' && listOptions"
     :model-value="multi"
     :placeholder="placeholder"
     :disabled="disabled"
@@ -277,7 +379,7 @@ function delPair(i: number) {
     class="ctl-multi"
     @update:model-value="commitMulti"
   >
-    <el-option v-for="v in options" :key="v" :label="v" :value="v" />
+    <el-option v-for="v in listOptions" :key="v" :label="v" :value="v" />
   </el-select>
 
   <!-- 列表 -->

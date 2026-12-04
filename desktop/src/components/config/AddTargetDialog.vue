@@ -61,7 +61,7 @@ const draft = computed(() => {
   if (form.auth === 'password') entry.auth = 'password'
   else if (form.identityFile.trim()) entry.identityFile = form.identityFile.trim()
   if (nonRoot.value && form.sudo) entry.sudo = true
-  if (form.user.trim() && form.user.trim() !== 'root' && form.sudoAuth === 'password') entry.sudoAuth = 'password'
+  if (form.user.trim() && form.user.trim() !== 'root' && (form.sudoAuth === 'password' || (!deploy.value && form.sudoAuth === 'disabled'))) entry.sudoAuth = form.sudoAuth
   if (deploy.value) {
     if (form.root.trim()) entry.root = form.root.trim()
     if (form.runAs.trim() && !runAsInvalid.value) entry.runAs = form.runAs.trim()
@@ -133,6 +133,7 @@ function add() {
         <el-radio-group v-model="form.sudoAuth">
           <el-radio-button value="nopasswd">免密</el-radio-button>
           <el-radio-button value="password">使用密码</el-radio-button>
+          <el-radio-button v-if="!deploy" value="disabled">禁用提权</el-radio-button>
         </el-radio-group>
       </el-form-item>
       <el-form-item label="登录方式">

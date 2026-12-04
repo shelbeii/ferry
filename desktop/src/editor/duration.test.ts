@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { durMs, durText, splitDur } from './duration'
+import { DUR_UNITS, DUR_UNITS_SEC, durMs, durText, splitDur } from './duration'
 
 describe('duration', () => {
   it('读出配置里的写法', () => {
@@ -30,5 +30,10 @@ describe('duration', () => {
     expect(durText('1h30m')).toBe('1 小时 30 分钟')
     expect(durText(600)).toBe('10 分钟')
     expect(durText('没有 tcp 时 10 秒')).toBe('没有 tcp 时 10 秒')
+  })
+
+  it('整秒时长单位不含毫秒', () => {
+    expect(DUR_UNITS.map((u) => u.v)).toEqual(['ms', 's', 'm', 'h'])
+    expect(DUR_UNITS_SEC.map((u) => u.v)).toEqual(['s', 'm', 'h'])
   })
 })

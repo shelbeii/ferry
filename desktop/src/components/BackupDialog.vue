@@ -30,8 +30,9 @@ interface Run {
 }
 interface Item {
   name: string
-  kind: 'mysql' | 'postgres' | 'paths' | 'command'
+  kind: 'mysql' | 'postgres' | 'redis' | 'mongodb' | 'sqlite' | 'paths' | 'command'
   database?: string
+  sqlitePath?: string
   container?: string
   paths?: string[]
   onCalendar: string
@@ -44,22 +45,35 @@ interface Item {
   bytes: number
   changed?: boolean
   removed?: boolean
-  upload?: { endpoint: string; bucket: string; prefix: string; encrypt: boolean; keep: number }
+  upload?: { endpoint: string; bucket: string; prefix: string; encrypt: boolean; recipients?: string[]; appendOnly?: boolean; keep: number }
 }
 interface BFile {
   item: string
   name: string
   path: string
   size: number
+  sha256?: string
+  encryptedMode?: string
   time: string
   remote?: boolean
   local?: boolean
+}
+interface VerifyResult {
+  item: string
+  file: string
+  ok: boolean
+  expectedSha?: string
+  actualSha?: string
+  gzipOk: boolean
+  error?: string
 }
 interface Status {
   on: boolean
   dir: string
   items: Item[]
   files?: BFile[]
+  pendingUploads?: number
+  verified?: VerifyResult[]
 }
 
 const status = ref<Status>()
@@ -222,9 +236,49 @@ async function remove(f: BFile) {
   if (current() && await long('delete:' + f.name, ['backup', props.target, 'delete', f.item, f.name, '--yes'])) await load()
 }
 
-const kindText = (it: Item) =>
-  ({ mysql: `MySQL ${it.database}`, postgres: `PostgreSQL ${it.database}`, paths: (it.paths ?? []).join('、'), command: '自己写的命令' })[it.kind] +
-  (it.container ? `（容器 ${it.container}）` : '')
+async function verifyFile(f?: BFile) {
+  const args = f ? ['backup', props.target, 'verify', f.item, f.name] : ['backup', props.target, 'verify']
+  const key = f ? 'verify:' + f.name : 'verify:all'
+  const r = await long<Status>(key, args)
+  if (!r) return
+  const list = r.verified ?? []
+  if (!list.length) {
+    ElMessage.info('没有可校验的备份文件')
+    return
+  }
+  const bad = list.filter((x) => !x.ok)
+  if (bad.length) {
+    ElMessage.error(`校验发现 ${bad.length} 份异常：${bad[0].file}（${bad[0].error || '校验失败'}）`)
+  } else {
+    ElMessage.success(f ? `${f.name} 校验通过（SHA-256 与 gzip 完整）` : `全部 ${list.length} 份备份校验通过`)
+  }
+}
+
+async function retryUploads() {
+  if (await long('retry-upload', ['backup', props.target, 'retry-upload'])) {
+    ElMessage.success('待补传队列已处理')
+    await load()
+  }
+}
+
+const kindText = (it: Item) => {
+  const base =
+    {
+      mysql: `MySQL ${it.database ?? ''}`,
+      postgres: `PostgreSQL ${it.database ?? ''}`,
+      redis: 'Redis RDB',
+      mongodb: `MongoDB ${it.database || '*'}`,
+      sqlite: `SQLite ${it.sqlitePath ?? ''}`,
+      paths: (it.paths ?? []).join('、'),
+      command: '自己写的命令',
+    }[it.kind] ?? it.kind
+  return base + (it.container ? `（容器 ${it.container}）` : '')
+}
+const uploadDesc = (u: NonNullable<Item['upload']>) => {
+  const enc = u.recipients?.length ? '防勒索公钥加密' : u.encrypt ? '口令加密' : '不加密'
+  const keep = u.appendOnly ? '仅追加不删远端' : `留 ${u.keep} 份`
+  return `异地：${enc}，${keep}`
+}
 const calendar = (c: string) => ({ '*-*-* 03:00:00': '每天 3 点', hourly: '每小时', 'Sun *-*-* 03:00:00': '每周日 3 点' })[c] ?? c
 const when = (t?: string) => (t ? new Date(t).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '')
 function size(n = 0) {
@@ -271,16 +325,19 @@ const example = `backups:
           <span class="small">{{ status.on ? '开着：服务器上按时备份' : '没开：不定时备份、部署前也不备份（下面的「现在备份」、恢复照样能用）' }}</span>
           <span class="muted small">· 备份文件在服务器的 {{ status.dir }}</span>
         </div>
+        <el-alert v-if="status.pendingUploads" type="warning" :closable="false" show-icon class="block" :title="`有 ${status.pendingUploads} 份异地备份上次上传失败，待补传`">
+          <el-button size="small" type="warning" plain :loading="busy === 'retry-upload'" :disabled="!!busy" @click="retryUploads">立即补传</el-button>
+        </el-alert>
         <el-table :data="status.items" size="small" class="items">
           <el-table-column label="名字" prop="name" width="96" />
           <el-table-column label="备份什么" min-width="170">
             <template #default="{ row }">{{ kindText(row) }}</template>
           </el-table-column>
-          <el-table-column label="什么时候" width="150">
+          <el-table-column label="什么时候" width="170">
             <template #default="{ row }">
               {{ calendar(row.onCalendar) }}<span v-if="row.beforeDeploy">、部署前</span>
               <div class="muted">留 {{ row.keep }} 份</div>
-              <div v-if="row.upload" class="muted">传到异地，留 {{ row.upload.keep }} 份{{ row.upload.encrypt ? '（加密）' : '' }}</div>
+              <div v-if="row.upload" class="muted">{{ uploadDesc(row.upload) }}</div>
             </template>
           </el-table-column>
           <el-table-column label="上次" min-width="170">
@@ -309,20 +366,29 @@ const example = `backups:
 
         <div class="files-head">
           <h4>备份文件</h4>
-          <el-select v-model="filter" size="small" clearable placeholder="全部" style="width: 140px">
-            <el-option v-for="it in status.items" :key="it.name" :label="it.name" :value="it.name" />
-          </el-select>
+          <div class="remote-tools">
+            <el-button v-if="files.length" size="small" :loading="busy === 'verify:all'" :disabled="!!busy" @click="verifyFile()">全部校验</el-button>
+            <el-select v-model="filter" size="small" clearable placeholder="全部" style="width: 140px">
+              <el-option v-for="it in status.items" :key="it.name" :label="it.name" :value="it.name" />
+            </el-select>
+          </div>
         </div>
         <el-table :data="shown" size="small" max-height="260" empty-text="还没有备份文件">
-          <el-table-column label="文件" prop="name" min-width="250" />
+          <el-table-column label="文件" min-width="250">
+            <template #default="{ row }">
+              <div>{{ row.name }}</div>
+              <div v-if="row.sha256" class="muted" style="font-size: 11px">sha256: {{ row.sha256.slice(0, 12) }}</div>
+            </template>
+          </el-table-column>
           <el-table-column label="大小" width="90">
             <template #default="{ row }">{{ size(row.size) }}</template>
           </el-table-column>
           <el-table-column label="时间" width="110">
             <template #default="{ row }">{{ when(row.time) }}</template>
           </el-table-column>
-          <el-table-column width="190">
+          <el-table-column width="225">
             <template #default="{ row }">
+              <el-button link type="success" size="small" :loading="busy === 'verify:' + row.name" :disabled="!!busy" @click="verifyFile(row)">校验</el-button>
               <el-button link type="primary" size="small" :loading="busy === 'download:' + row.name" :disabled="!!busy" @click="download(row)">下载</el-button>
               <el-button link type="warning" size="small" :loading="busy === 'restore:' + row.name" :disabled="!!busy" @click="doRestore(row)">恢复</el-button>
               <el-button link type="danger" size="small" :loading="busy === 'delete:' + row.name" :disabled="!!busy" @click="remove(row)">删除</el-button>

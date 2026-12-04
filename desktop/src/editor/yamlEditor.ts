@@ -19,7 +19,7 @@ import { bracketMatching, foldGutter, foldKeymap, indentOnInput, indentUnit, syn
 import { autocompletion, closeBrackets, closeBracketsKeymap, completionKeymap, type CompletionContext, type CompletionResult } from '@codemirror/autocomplete'
 import { highlightSelectionMatches, searchKeymap } from '@codemirror/search'
 import { ferrySearch } from './searchPanel'
-import { diagnosticCount, lintGutter, linter, lintKeymap, type Diagnostic } from '@codemirror/lint'
+import { forEachDiagnostic, lintGutter, linter, lintKeymap, type Diagnostic } from '@codemirror/lint'
 import { yaml } from '@codemirror/lang-yaml'
 import { oneDark } from '@codemirror/theme-one-dark'
 import { isMap, isScalar, isSeq, parseDocument, type Document } from 'yaml'
@@ -217,7 +217,15 @@ const ferryHover = hoverTooltip((view, pos) => {
 
 // ---------------------------------------------------------------- 校验
 
-export type Validate = (text: string) => Promise<string | null>
+export interface ConfigWarning {
+  app?: string
+  path: string
+  text: string
+}
+
+export type ValidateResult = string | null | { error?: string | null; warnings?: ConfigWarning[] }
+
+export type Validate = (text: string) => Promise<ValidateResult>
 
 /** 把 ferry 的错误信息映射到文档位置。 */
 function mapErrors(error: string, text: string): Diagnostic[] {
@@ -246,9 +254,30 @@ function mapErrors(error: string, text: string): Diagnostic[] {
       out.push({ ...lineRange(Number(lm[1] ?? lm[2])), severity: 'error', message: msg })
       continue
     }
-    const pm = /^([^\s：]+)：/.exec(msg) ?? /^(project|version|targets|apps|builds|vars)\b/.exec(msg)
+    const pm = /^([^\s：]+)：/.exec(msg) ?? /^(project|version|kind|git|targets|apps|builds|backups|rollout|vars)\b/.exec(msg)
     const range = pm && doc ? rangeOf(doc, pm[1]) : undefined
     out.push({ ...(range ?? { from: 0, to: Math.min(text.length, lineRange(1).to) }), severity: 'error', message: msg })
+  }
+  return out
+}
+
+/** 把 ferry 的非阻断警告映射到文档位置（黄色波浪线）。 */
+function mapWarnings(warnings: ConfigWarning[], text: string): Diagnostic[] {
+  if (!warnings.length) return []
+  let doc: Document | undefined
+  try {
+    doc = parseDocument(text)
+  } catch {
+    doc = undefined
+  }
+  const firstEnd = text.indexOf('\n')
+  const fallback = { from: 0, to: Math.min(text.length, firstEnd >= 0 ? firstEnd : text.length) }
+  const out: Diagnostic[] = []
+  for (const w of warnings) {
+    const msg = w.path ? `${w.path}：${w.text}` : w.text
+    if (!msg) continue
+    const range = w.path && doc ? rangeOf(doc, w.path) : undefined
+    out.push({ ...(range ?? fallback), severity: 'warning', message: msg })
   }
   return out
 }
@@ -297,8 +326,13 @@ function ferryLinter(validate: Validate) {
           message: e.message.split('\n')[0],
         }))
       }
-      const err = await validate(text)
-      return err ? mapErrors(err, text) : []
+      const res = await validate(text)
+      if (typeof res === 'string') return mapErrors(res, text)
+      if (!res) return []
+      return [
+        ...(res.error ? mapErrors(res.error, text) : []),
+        ...(res.warnings?.length ? mapWarnings(res.warnings, text) : []),
+      ]
     },
     { delay: 700 },
   )
@@ -353,7 +387,7 @@ export interface EditorOptions {
   validate: Validate
   onChange?: (text: string) => void
   onCursor?: (line: number, col: number) => void
-  onDiagnostics?: (count: number) => void
+  onDiagnostics?: (errors: number, warnings: number) => void
   onSave?: () => void
 }
 
@@ -428,7 +462,13 @@ export function createEditor(o: EditorOptions): FerryEditor {
             const line = u.state.doc.lineAt(head)
             o.onCursor?.(line.number, head - line.from + 1)
           }
-          o.onDiagnostics?.(diagnosticCount(u.state))
+          let errs = 0
+          let warns = 0
+          forEachDiagnostic(u.state, (d) => {
+            if (d.severity === 'warning') warns++
+            else errs++
+          })
+          o.onDiagnostics?.(errs, warns)
         }),
       ],
     }),
@@ -452,4 +492,4 @@ export function createEditor(o: EditorOptions): FerryEditor {
 }
 
 // 供测试
-export const __test = { parseLine, pathAt, mapErrors, schema, locate }
+export const __test = { parseLine, pathAt, mapErrors, mapWarnings, schema, locate }

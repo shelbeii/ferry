@@ -15,6 +15,9 @@ export const DUR_UNITS: DurUnit[] = [
   { v: 'h', label: '小时', ms: 3_600_000 },
 ]
 
+/** 不支持毫秒的时长字段（后端按整秒传给 systemd / agent） */
+export const DUR_UNITS_SEC: DurUnit[] = DUR_UNITS.filter((u) => u.v !== 'ms')
+
 const UNIT_MS: Record<string, number> = { ms: 1, s: 1000, m: 60_000, h: 3_600_000 }
 
 /** 时长有多少毫秒；写法不认识时是 null。 */

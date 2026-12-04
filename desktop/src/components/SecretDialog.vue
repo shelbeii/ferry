@@ -16,8 +16,9 @@ const error = ref('')
 
 const isPassphrase = computed(() => props.detail.kind.startsWith('passphrase'))
 const isSudo = computed(() => props.detail.kind.startsWith('sudo-'))
+const isMFA = computed(() => props.detail.kind.startsWith('mfa-'))
 const rejected = computed(() => props.detail.kind.endsWith('-rejected'))
-const title = computed(() => isSudo.value ? 'sudo 密码' : isPassphrase.value ? '私钥密码' : '服务器登录密码')
+const title = computed(() => isMFA.value ? '二次验证（MFA / TOTP）' : isSudo.value ? 'sudo 密码' : isPassphrase.value ? '私钥密码' : '服务器登录密码')
 
 async function submit() {
   if (!value.value || saving.value) return
@@ -26,7 +27,7 @@ async function submit() {
   saving.value = true
   error.value = ''
   try {
-    if (remember.value) {
+    if (remember.value && !isMFA.value) {
       // 存进系统凭据库：值只经环境变量传给 ferry，不出现在命令行参数里
       const args = isPassphrase.value
         ? ['secret', 'set', '--passphrase', props.detail.key ?? '', '-c', props.config]
@@ -37,7 +38,7 @@ async function submit() {
       if (result.passwordless) ElMessage.info('服务器未要求 sudo 密码')
       else ElMessage.success('已保存到系统凭据库')
     } else if (detail.env) {
-      // 只在本次运行期间记住
+      // 只在本次运行期间记住（MFA 一次性验证码绝不写入凭据库）
       setSessionCredential(detail.env, secret)
     }
     visible.value = false
@@ -61,10 +62,10 @@ async function submit() {
       class="mb"
     />
     <p>{{ detail.prompt }}</p>
-    <el-input v-model="value" type="password" show-password autofocus placeholder="输入后回车" @keyup.enter="submit" />
-    <el-checkbox v-model="remember" class="mt">记住到系统凭据库（Windows 凭据管理器 / macOS 钥匙串），以后不再询问</el-checkbox>
+    <el-input v-model="value" :type="isMFA ? 'text' : 'password'" :show-password="!isMFA" autofocus :placeholder="isMFA ? '输入 6 位动态验证码后回车' : '输入后回车'" @keyup.enter="submit" />
+    <el-checkbox v-if="!isMFA" v-model="remember" class="mt">记住到系统凭据库（Windows 凭据管理器 / macOS 钥匙串），以后不再询问</el-checkbox>
     <p class="muted small">
-      不勾选时只在本次打开 Ferry 期间记住。密码不会写进 ferry.yaml。
+      {{ isMFA ? '一次性验证码仅用于本次 SSH 认证，不会落盘或保存到凭据库。' : '不勾选时只在本次打开 Ferry 期间记住。密码不会写进 ferry.yaml。' }}
     </p>
     <el-alert v-if="error" type="error" :title="error" :closable="false" show-icon />
     <template #footer>

@@ -6,15 +6,20 @@ import { FitAddon } from '@xterm/addon-fit'
 import { WebglAddon } from '@xterm/addon-webgl'
 import { Unicode11Addon } from '@xterm/addon-unicode11'
 import '@xterm/xterm/css/xterm.css'
-import { FolderOpened, RefreshRight } from '@element-plus/icons-vue'
+import { ArrowDown, ArrowUp, Close, FolderOpened, RefreshRight, Search } from '@element-plus/icons-vue'
 import FilesDrawer from './FilesDrawer.vue'
+import SpeedTestCard from './SpeedTestCard.vue'
+import TerminalSnippets from './TerminalSnippets.vue'
 import { isSecretKind, latencyInfo, latencyTip, openTerminal, type FerryLine, type FerryResult, type TerminalProc } from '../ferry'
 import { terminalKeyAction } from '../os'
-import { resolvedTheme, secretRequest, trustRequest, trustedTick, type TermTab } from '../state'
+import { openUrl } from '../platform'
+import { resolvedTheme, secretRequest, setUiPref, trustRequest, trustedTick, uiPref, type TermTab } from '../state'
+import { clampTermFontSize, findUrlsInLine, searchTerminalLines, type TerminalMatch } from '../terminalSnippets'
 import { themeDef } from '../theme'
 
 // noFiles：所在页面自己有「文件」按钮（连接页），状态栏里不再放
-const props = defineProps<{ tab: TermTab; active: boolean; noFiles?: boolean }>()
+const props = defineProps<{ tab: TermTab; active: boolean; noFiles?: boolean; broadcast?: boolean }>()
+const emit = defineEmits<{ broadcastInput: [data: string] }>()
 
 const box = ref<HTMLDivElement>()
 const status = ref('')
@@ -24,6 +29,15 @@ const flash = ref('')
 const latency = ref<ReturnType<typeof latencyInfo>>()
 /** 上次断开是因为还没核对主机公钥：核对后自动重连 */
 let waitTrust = false
+
+const fontSize = ref(clampTermFontSize(Number(uiPref('termFontSize') || 14)))
+const searchOpen = ref(false)
+const searchQuery = ref('')
+const searchCase = ref(false)
+const searchRegex = ref(false)
+const searchMatches = ref<TerminalMatch[]>([])
+const searchIndex = ref(-1)
+const searchInput = ref<{ focus: () => void }>()
 
 let term: Terminal
 let fit: FitAddon
@@ -52,7 +66,7 @@ onMounted(() => {
   term = new Terminal({
     allowProposedApi: true,
     cursorBlink: true,
-    fontSize: 14,
+    fontSize: fontSize.value,
     lineHeight: 1.1,
     fontFamily: '"Cascadia Mono", Consolas, "Sarasa Mono SC", "Microsoft YaHei Mono", Menlo, Monaco, "PingFang SC", "Microsoft YaHei", monospace',
     scrollback: 5000,
@@ -77,15 +91,63 @@ onMounted(() => {
     // 没有 WebGL：用默认的 DOM 渲染
   }
 
+  // 识别终端输出中的 HTTP(S) 链接，点击直接打开
+  term.registerLinkProvider({
+    provideLinks(bufferLineNumber, callback) {
+      const line = term.buffer.active.getLine(bufferLineNumber - 1)
+      if (!line) {
+        callback(undefined)
+        return
+      }
+      const text = line.translateToString(true)
+      const found = findUrlsInLine(text)
+      if (!found.length) {
+        callback(undefined)
+        return
+      }
+      callback(
+        found.map((u) => ({
+          text: u.url,
+          range: {
+            start: { x: u.start + 1, y: bufferLineNumber },
+            end: { x: u.end, y: bufferLineNumber },
+          },
+          activate(_event, linkText) {
+            void openUrl(linkText)
+          },
+        })),
+      )
+    },
+  })
+
   term.onData((d) => {
+    if (props.broadcast && proc) {
+      emit('broadcastInput', d)
+      return
+    }
     if (proc) proc.input(d)
     else if (props.tab.state === 'closed' && d === '\r') connect()
   })
   term.onBinary((d) => proc?.inputBinary(d))
   term.onResize(({ cols, rows }) => proc?.resize(cols, rows))
 
-  // 复制粘贴：macOS 用 ⌘C / ⌘V（Ctrl+C 始终透传 SIGINT）；Windows / Linux 有选区时 Ctrl+C 复制，Ctrl+Shift+C 复制，Ctrl+V 粘贴
+  // 复制粘贴与查找：Ctrl+Shift+F 打开终端查找；Ctrl+=/Ctrl+- 调整字号
   term.attachCustomKeyEventHandler((e) => {
+    if (e.type === 'keydown' && (e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'f') {
+      e.preventDefault()
+      openSearch()
+      return false
+    }
+    if (e.type === 'keydown' && (e.ctrlKey || e.metaKey) && (e.key === '=' || e.key === '+')) {
+      e.preventDefault()
+      changeFontSize(1)
+      return false
+    }
+    if (e.type === 'keydown' && (e.ctrlKey || e.metaKey) && e.key === '-') {
+      e.preventDefault()
+      changeFontSize(-1)
+      return false
+    }
     const action = terminalKeyAction(e, term.hasSelection())
     if (action === 'copy') {
       // 交给浏览器：触发复制事件，由 xterm 把选中的文字放进剪贴板（不需要剪贴板权限）
@@ -119,6 +181,13 @@ watch(termPalette, (pal) => {
     cursor: pal.cursor,
     selectionBackground: pal.selectionBackground,
   }
+})
+
+watch(fontSize, (sz) => {
+  setUiPref('termFontSize', String(sz))
+  if (!term) return
+  term.options.fontSize = sz
+  refit()
 })
 
 watch(
@@ -310,11 +379,115 @@ function toggleFiles() {
   props.tab.files = !props.tab.files
 }
 
-defineExpose({ focus: () => term?.focus() })
+function changeFontSize(delta: number) {
+  fontSize.value = clampTermFontSize(fontSize.value + delta)
+  showFlash(`字号 ${fontSize.value}px`)
+}
+
+function openSearch() {
+  searchOpen.value = true
+  void nextTick(() => searchInput.value?.focus())
+}
+
+function closeSearch() {
+  searchOpen.value = false
+  searchMatches.value = []
+  searchIndex.value = -1
+  term?.clearSelection()
+  term?.focus()
+}
+
+function collectBufferLines(): string[] {
+  if (!term) return []
+  const buf = term.buffer.active
+  const out: string[] = []
+  for (let i = 0; i < buf.length; i++) {
+    out.push(buf.getLine(i)?.translateToString(true) ?? '')
+  }
+  return out
+}
+
+function runSearch(jumpToLast = true) {
+  const q = searchQuery.value
+  if (!q) {
+    searchMatches.value = []
+    searchIndex.value = -1
+    term?.clearSelection()
+    return
+  }
+  const list = searchTerminalLines(collectBufferLines(), q, {
+    caseSensitive: searchCase.value,
+    regex: searchRegex.value,
+  })
+  searchMatches.value = list
+  if (!list.length) {
+    searchIndex.value = -1
+    term?.clearSelection()
+    return
+  }
+  searchIndex.value = jumpToLast ? list.length - 1 : 0
+  selectMatch(list[searchIndex.value])
+}
+
+function stepSearch(delta: number) {
+  if (!searchMatches.value.length) {
+    runSearch(delta < 0)
+    return
+  }
+  const n = searchMatches.value.length
+  searchIndex.value = (searchIndex.value + delta + n) % n
+  selectMatch(searchMatches.value[searchIndex.value])
+}
+
+function selectMatch(m: TerminalMatch) {
+  if (!term) return
+  term.scrollToLine(Math.max(0, m.row - 2))
+  term.select(m.col, m.row, m.length)
+}
+
+watch([searchQuery, searchCase, searchRegex], () => {
+  if (searchOpen.value) runSearch(true)
+})
+
+function sendSnippet(payload: string) {
+  if (!proc) {
+    showFlash('终端尚未连接')
+    return
+  }
+  if (props.broadcast) emit('broadcastInput', payload)
+  else proc.input(payload)
+  term?.focus()
+}
+
+function sendInput(data: string) {
+  if (proc && props.tab.state === 'open') {
+    proc.input(data)
+  }
+}
+
+defineExpose({ focus: () => term?.focus(), sendInput })
 </script>
 
 <template>
   <div class="term-view" :style="termStyle">
+    <div v-if="searchOpen" class="term-search-bar">
+      <el-input
+        ref="searchInput"
+        v-model="searchQuery"
+        size="small"
+        placeholder="在终端历史中查找…"
+        clearable
+        @keyup.enter.exact="stepSearch(-1)"
+        @keyup.shift.enter="stepSearch(1)"
+        @keyup.esc="closeSearch"
+      />
+      <el-button size="small" text :type="searchCase ? 'primary' : undefined" title="区分大小写" @click="searchCase = !searchCase">Aa</el-button>
+      <el-button size="small" text :type="searchRegex ? 'primary' : undefined" title="正则表达式" @click="searchRegex = !searchRegex">.*</el-button>
+      <span class="search-count mono">{{ searchMatches.length ? `${searchIndex + 1}/${searchMatches.length}` : '0/0' }}</span>
+      <el-button size="small" text :icon="ArrowUp" title="上一处（Enter）" :disabled="!searchMatches.length" @click="stepSearch(-1)" />
+      <el-button size="small" text :icon="ArrowDown" title="下一处（Shift+Enter）" :disabled="!searchMatches.length" @click="stepSearch(1)" />
+      <el-button size="small" text :icon="Close" title="关闭（Esc）" @click="closeSearch" />
+    </div>
     <div class="term-main">
       <div ref="box" class="term-box" @contextmenu.capture="onContextMenu" />
       <FilesDrawer v-if="!noFiles" v-model="tab.files" :config="tab.config" :target="tab.target" :title="tab.title" />
@@ -322,17 +495,44 @@ defineExpose({ focus: () => term?.focus() })
     <div class="term-status">
       <span class="led" :class="tab.state" />
       <span class="mono">{{ status }}</span>
-      <el-tooltip v-if="latency && tab.state === 'open'" :show-after="HOVER_DELAY" :content="latencyTip(latency.level)" placement="top">
-        <span class="latency" :class="latency.level">延迟 {{ latency.text }}</span>
-      </el-tooltip>
+      <el-tag v-if="broadcast" size="small" type="warning" effect="dark" class="broadcast-pill">广播输入中</el-tag>
+      <el-popover
+        v-if="latency && tab.state === 'open'"
+        trigger="click"
+        :hide-after="0"
+        placement="top"
+        :width="420"
+        :popper-style="{ maxWidth: 'calc(100vw - 32px)' }"
+      >
+        <template #reference>
+          <button
+            type="button"
+            class="latency latency-btn"
+            :class="latency.level"
+            :title="`${latencyTip(latency.level)} 点击可测试上传与下载速度`"
+            aria-label="测试网络传输速度"
+          >延迟 {{ latency.text }}</button>
+        </template>
+        <SpeedTestCard :config="tab.config" :target="tab.target" compact />
+      </el-popover>
       <span v-if="flash" class="flash">{{ flash }}</span>
       <span class="spacer" />
+      <el-tooltip :show-after="HOVER_DELAY" content="在终端输出中查找（Ctrl+Shift+F）" placement="top">
+        <el-button link size="small" :icon="Search" :class="{ on: searchOpen }" @click="searchOpen ? closeSearch() : openSearch()">查找</el-button>
+      </el-tooltip>
+      <TerminalSnippets @run="sendSnippet" />
+      <span class="font-ctrl">
+        <el-button link size="small" title="减小字号（Ctrl+-）" :disabled="fontSize <= 10" @click="changeFontSize(-1)">A-</el-button>
+        <span class="mono font-val">{{ fontSize }}</span>
+        <el-button link size="small" title="增大字号（Ctrl++）" :disabled="fontSize >= 24" @click="changeFontSize(1)">A+</el-button>
+      </span>
       <el-tooltip :show-after="HOVER_DELAY" placement="top">
         <template #content>
           复制：选中文字后按 Ctrl+C（没选中时 Ctrl+C 是中断命令），或点右键<br />
-          粘贴：Ctrl+V，或在没选中文字时点右键
+          粘贴：Ctrl+V，或在没选中文字时点右键<br />
+          链接：点击终端里的 http/https 网址可直接打开
         </template>
-        <span class="hint">复制粘贴</span>
+        <span class="hint">操作提示</span>
       </el-tooltip>
       <el-tooltip v-if="!noFiles" :show-after="HOVER_DELAY" content="打开服务器上的文件：上传、下载、新建文件夹、改名、删除" placement="top">
         <el-button link size="small" :icon="FolderOpened" :class="{ on: tab.files }" @click="toggleFiles">文件</el-button>
@@ -344,11 +544,29 @@ defineExpose({ focus: () => term?.focus() })
 
 <style scoped>
 .term-view {
+  position: relative;
   display: flex;
   flex-direction: column;
   height: 100%;
   min-height: 0;
   background: var(--term-bg, #1e1e1e);
+}
+.term-search-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  background: var(--term-status-bg, #252526);
+  border-bottom: 1px solid var(--term-status-border, #333);
+}
+.term-search-bar .el-input {
+  width: 220px;
+}
+.search-count {
+  font-size: 11.5px;
+  min-width: 44px;
+  text-align: center;
+  color: var(--term-status-text, #a0a0a0);
 }
 .term-main {
   flex: 1;
@@ -379,6 +597,23 @@ defineExpose({ focus: () => term?.focus() })
 .term-status .el-button {
   color: var(--term-status-text, #a0a0a0);
 }
+.broadcast-pill {
+  height: 18px;
+  line-height: 16px;
+  padding: 0 6px;
+  font-size: 11px;
+}
+.font-ctrl {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.font-val {
+  font-size: 11px;
+  opacity: 0.75;
+  min-width: 16px;
+  text-align: center;
+}
 .led {
   width: 8px;
   height: 8px;
@@ -397,6 +632,17 @@ defineExpose({ focus: () => term?.focus() })
 .latency {
   font-variant-numeric: tabular-nums;
   cursor: default;
+}
+.latency-btn {
+  border: 0;
+  background: transparent;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: inherit;
+  cursor: pointer;
+}
+.latency-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
 }
 .latency.good {
   color: #4caf50;

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { reactive } from 'vue'
-import { installPollDelay, maxTaskLines, pushLine, type Task } from './state'
+import { formatConnectionTip, installPollDelay, maxTaskLines, pushLine, type Task } from './state'
 
 const newTask = () => reactive<Task>({ id: 1, hid: 'abcdef-1', title: 't', status: 'running', lines: [], startedAt: 0, lastAt: 0 }) as Task
 
@@ -33,5 +33,28 @@ describe('任务输出限量', () => {
     const omitted = Number(/省略了 (\d+) 行/.exec(t.lines[0].msg!)![1])
     expect(omitted + t.lines.length - 1).toBe(maxTaskLines + 300)
     expect(t.lines[1].msg).toBe(`提示 ${omitted}`)
+  })
+})
+
+describe('侧栏连接悬停提示', () => {
+  const conn = { name: 'c-162', title: '162.168.1.10-中原-郑-分-站-临时', user: 'root', host: '162.168.1.10', port: 3451 }
+
+  it('首行返回完整连接名称，次行保留地址与连接状态', () => {
+    expect(formatConnectionTip(conn)).toEqual({
+      title: '162.168.1.10-中原-郑-分-站-临时',
+      detail: 'root@162.168.1.10:3451 · 没有连接',
+    })
+    expect(formatConnectionTip(conn, { open: 2, connecting: 0 })).toEqual({
+      title: '162.168.1.10-中原-郑-分-站-临时',
+      detail: 'root@162.168.1.10:3451 · 已连接（2 个终端）',
+    })
+    expect(formatConnectionTip(conn, { open: 0, connecting: 1 })).toEqual({
+      title: '162.168.1.10-中原-郑-分-站-临时',
+      detail: 'root@162.168.1.10:3451 · 正在连接…',
+    })
+  })
+
+  it('缺少显示名时回退到连接标识', () => {
+    expect(formatConnectionTip({ ...conn, title: '' }).title).toBe('c-162')
   })
 })

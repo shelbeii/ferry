@@ -7,8 +7,8 @@ export interface FormCtx {
   doc: ComputedRef<Document>
   /** 修改配置：在一份新解析的文档上改，再写回文字 */
   edit: (fn: (d: Document) => void) => void
-  /** 配置里的构建名、服务器名、应用名（下拉候选） */
-  names: ComputedRef<{ builds: string[]; targets: string[]; apps: string[] }>
+  /** 配置里的构建名、服务器名、应用名与应用类型映射（下拉候选与按类型筛选） */
+  names: ComputedRef<{ builds: string[]; targets: string[]; apps: string[]; appTypes: Record<string, string> }>
   /** 只显示写了的配置 */
   onlySet: Ref<boolean>
 }

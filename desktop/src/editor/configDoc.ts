@@ -57,6 +57,14 @@ export function listAt(doc: Document, path: Path): string[] | undefined {
   return undefined
 }
 
+/** 布尔或字符串列表（hooks.*.secrets：true 表示全部，列表表示按名注入，未写或 false 表示不注入）。 */
+export function boolOrListAt(doc: Document, path: Path): boolean | string[] | undefined {
+  const n = nodeAt(doc, path)
+  if (isScalar(n) && typeof n.value === 'boolean') return n.value
+  if (isSeq(n)) return n.items.map((x) => (isScalar(x) ? String(x.value ?? '') : String(x)))
+  return undefined
+}
+
 /** 映射的键值（文字）。 */
 export function mapAt(doc: Document, path: Path): [string, string][] | undefined {
   const n = nodeAt(doc, path)
@@ -112,9 +120,12 @@ function newCollection(doc: Document, value: unknown): Node {
   return n
 }
 
-/** 设置列表；空列表 = 删除。single：原来只写了一个值、现在也只有一项时保持一个值。 */
-export function setList(doc: Document, path: Path, values: (string | number)[], keep = 0, single = false) {
-  if (!values.length) return remove(doc, path, keep)
+/** 设置列表；空列表默认删除，allowEmpty 为 true 时写入显式空列表 []。single：原来只写了一个值、现在也只有一项时保持一个值。 */
+export function setList(doc: Document, path: Path, values: (string | number)[], keep = 0, single = false, allowEmpty = false) {
+  if (!values.length) {
+    if (allowEmpty) return setEmptyList(doc, path)
+    return remove(doc, path, keep)
+  }
   const n = nodeAt(doc, path)
   if (single && values.length === 1 && isScalar(n)) return setScalar(doc, path, values[0])
   if (isSeq(n)) {
@@ -131,6 +142,22 @@ export function setList(doc: Document, path: Path, values: (string | number)[], 
   }
   unflow(doc, path.slice(0, -1))
   doc.setIn(path, newCollection(doc, values))
+}
+
+/** 写入显式空列表 []（如 service.archiveLogs: [] 表示禁用归档）。 */
+export function setEmptyList(doc: Document, path: Path) {
+  unflow(doc, path.slice(0, -1))
+  const seq = new YAMLSeq()
+  seq.flow = true
+  doc.setIn(path, seq)
+}
+
+/** 写入显式空对象 {}（如 artifact.verify.springBoot: {} 表示启用基本检查）。 */
+export function setEmptyMap(doc: Document, path: Path) {
+  unflow(doc, path.slice(0, -1))
+  const m = new YAMLMap()
+  m.flow = true
+  doc.setIn(path, m)
 }
 
 /** 设置映射（vars、env）：保留已有键的位置，删掉没有了的，新的加在后面；空 = 删除。 */

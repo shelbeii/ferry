@@ -310,6 +310,8 @@ export interface Task {
   /** 失败时的结构化信息（如 java-mismatch） */
   detail?: ErrorDetail
   data?: unknown
+  /** 用户已点击取消，等待后台收尾结束（保持停止中状态并冻结残余进度更新） */
+  canceling?: boolean
   kill?: () => Promise<void>
   /** 重新执行同一个任务 */
   retry?: () => void
@@ -365,6 +367,7 @@ export function startTask(title: string, args: string[], onDone?: (t: Task) => v
       const t = Date.now()
       task.lastAt = t
       if (l.kind === 'progress') {
+        if (task.canceling) return
         if (l.done === undefined || l.total === undefined || (!l.total && !migration) || (l.label === '' && l.done === l.total)) {
           task.progress = undefined
           sample = undefined
@@ -427,7 +430,17 @@ export function startTask(title: string, args: string[], onDone?: (t: Task) => v
     },
     args[0] === 'software' && args[1] === 'install' ? { FERRY_TASK_ID: hid, ...env } : env,
   )
-  task.kill = run.kill
+  task.kill = async () => {
+    if (task.canceling || task.status !== 'running') return
+    task.canceling = true
+    task.step = { text: '正在取消任务…', at: Date.now() }
+    try {
+      await run.kill()
+    } catch (e) {
+      if (task.status === 'running') task.canceling = false
+      throw e
+    }
+  }
   task.config = configOf(args)
   task.target = targetOf(args)
   if (!migration && !nativeMigration && !oneTimeAuthTask) {
@@ -442,6 +455,7 @@ export function startTask(title: string, args: string[], onDone?: (t: Task) => v
     task.data = r.data
     task.endedAt = Date.now()
     if (r.ok) task.progress = undefined
+    task.canceling = false
     task.kill = undefined
     saveTask(task)
     if (!r.ok && task.installId && !r.detail) void reconcileInstallTask(task)
@@ -892,6 +906,18 @@ export async function loadConnections() {
   const r = await call<{ path: string; connections: Connection[] }>(['connection', 'list'])
   connectionsPath.value = r.path
   connections.value = r.connections
+}
+
+/** 侧栏「连接」项的悬停提示：首行显示完整连接名称，避免侧栏截断后看不到全名。 */
+export function formatConnectionTip(
+  c: Pick<Connection, 'name' | 'title' | 'user' | 'host' | 'port'>,
+  s?: { open: number; connecting: number },
+): { title: string; detail: string } {
+  const state = !s ? '没有连接' : s.open ? `已连接（${s.open} 个终端）` : '正在连接…'
+  return {
+    title: c.title || c.name,
+    detail: `${c.user}@${c.host}:${c.port} · ${state}`,
+  }
 }
 
 // ---------------------------------------------------------------- 密码

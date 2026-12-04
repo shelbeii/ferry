@@ -2,7 +2,7 @@
 // 服务器告警（ferry monitor）：服务器上每隔几分钟检查一次，有问题时发到设置 → 通知里的地方。可以随时打开、关闭。
 import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
-import { call, NOTIFY_KINDS } from '../ferry'
+import { call, NOTIFY_KINDS, type MonitorEvent } from '../ferry'
 import { appSettings, settingsRequest } from '../state'
 import LoadingBlock from './LoadingBlock.vue'
 import GlassToggle from './glass/GlassToggle.vue'
@@ -25,6 +25,7 @@ interface Status {
   on: boolean
   intervalMin?: number
   diskPct?: number
+  inodePct?: number
   certDays?: number
   memPct?: number
   loadX?: number
@@ -32,7 +33,11 @@ interface Status {
   pingError?: string
   channels?: string[]
   lastRun?: string
+  silencedUntil?: string
+  silenceReason?: string
+  pendingCount?: number
   problems: Problem[]
+  recentEvents?: MonitorEvent[]
   sent?: Record<string, string>
 }
 
@@ -40,7 +45,8 @@ const status = ref<Status>()
 const error = ref('')
 const busy = ref('')
 const checked = ref<Problem[]>()
-const form = reactive({ channels: [] as string[], interval: 5, disk: 90, certDays: 14, mem: 90, load: 2, ping: '' })
+const silenceReason = ref('')
+const form = reactive({ channels: [] as string[], interval: 5, disk: 90, inode: 90, certDays: 14, mem: 90, load: 2, ping: '' })
 const channels = computed(() => (appSettings.value?.notify?.channels ?? []).filter((c) => !c.off))
 
 function setChannel(id: string, enabled: boolean) {
@@ -70,6 +76,7 @@ async function load() {
   if (s.on) {
     form.interval = s.intervalMin ?? 5
     form.disk = s.diskPct ?? 90
+    form.inode = s.inodePct ?? 90
     form.certDays = s.certDays ?? 14
     form.mem = s.memPct ?? 90
     form.load = s.loadX ?? 2
@@ -91,7 +98,7 @@ async function turnOn() {
     ElMessage.warning('心跳地址要以 http:// 或 https:// 开头')
     return
   }
-  const s = await run<Status>('on', ['--notify', form.channels.join(','), '--interval', String(form.interval), '--disk', String(form.disk), '--cert-days', String(form.certDays),
+  const s = await run<Status>('on', ['--notify', form.channels.join(','), '--interval', String(form.interval), '--disk', String(form.disk), '--inode', String(form.inode), '--cert-days', String(form.certDays),
     '--mem', String(form.mem), '--load', String(form.load), '--ping', ping])
   if (s) {
     ElMessage.success(status.value?.on ? '设置已保存' : '告警已打开')
@@ -109,6 +116,24 @@ async function turnOff() {
 async function checkNow() {
   const s = await run<Status>('check')
   if (s) checked.value = s.problems
+}
+
+async function silence(dur: string) {
+  const extra = [dur]
+  if (silenceReason.value.trim()) extra.push('--reason', silenceReason.value.trim())
+  const s = await run<Status>('silence', extra)
+  if (s) {
+    ElMessage.success(`已开启维护静默（${dur}）`)
+    silenceReason.value = ''
+    await load()
+  }
+}
+
+async function unsilence() {
+  if (await run<Status>('unsilence')) {
+    ElMessage.success('已解除维护静默')
+    await load()
+  }
 }
 
 async function test() {
@@ -138,10 +163,37 @@ const when = (t?: string) => (t ? new Date(t).toLocaleString('zh-CN', { month: '
         <span v-if="status.lastRun" class="muted small">· 上次检查 {{ when(status.lastRun) }}</span>
       </div>
       <el-alert v-if="status.on && status.pingError" type="warning" :closable="false" show-icon class="block" :title="`上次心跳没发出去：${status.pingError}`" />
+      <el-alert
+        v-if="status.on && status.silencedUntil"
+        type="info"
+        :closable="false"
+        show-icon
+        class="block"
+        :title="`维护静默中：至 ${when(status.silencedUntil)}${status.silenceReason ? '（' + status.silenceReason + '）' : ''}，期间仍采集指标但不外发群告警`"
+      >
+        <el-button size="small" link type="primary" :loading="busy === 'unsilence'" @click="unsilence">立即解除静默</el-button>
+      </el-alert>
+      <div v-if="status.on && !status.silencedUntil" class="silence-bar">
+        <span class="muted small">维护静默：</span>
+        <el-input v-model="silenceReason" size="small" placeholder="可选原因（如：升级内核）" style="width: 180px" />
+        <el-button size="small" plain :loading="busy === 'silence'" @click="silence('30m')">静默 30 分钟</el-button>
+        <el-button size="small" plain :loading="busy === 'silence'" @click="silence('2h')">静默 2 小时</el-button>
+      </div>
       <div v-if="status.on" class="problems">
+        <div v-if="status.pendingCount" class="warn small">有 {{ status.pendingCount }} 条发送失败的告警将在下次检查自动补发</div>
         <div v-if="!status.problems.length" class="ok small">现在没有问题</div>
         <div v-for="p in status.problems" :key="p.key" class="small" :class="p.level">{{ p.text }}<span class="muted">（{{ when(p.since) }} 起）</span></div>
       </div>
+      <details v-if="status.recentEvents?.length" class="events-box">
+        <summary class="small muted">最近告警历史（{{ status.recentEvents.length }} 条）</summary>
+        <div class="events-list">
+          <div v-for="(ev, i) in status.recentEvents" :key="i" class="event-row small">
+            <span class="muted">{{ when(ev.time) }}</span>
+            <el-tag size="small" :type="ev.action === 'recovered' ? 'success' : ev.silenced ? 'info' : 'danger'" effect="plain">{{ ev.action === 'recovered' ? '恢复' : ev.silenced ? '已静默' : '告警' }}</el-tag>
+            <span>{{ ev.lines.join('；') }}</span>
+          </div>
+        </div>
+      </details>
 
       <h4>设置</h4>
       <el-form label-width="96px">
@@ -160,7 +212,11 @@ const when = (t?: string) => (t ? new Date(t).toLocaleString('zh-CN', { month: '
         </el-form-item>
         <el-form-item label="磁盘">
           <el-input-number v-model="form.disk" :min="50" :max="99" size="small" class="num" />
-          <span class="muted small ml">%，用到这么多时告警</span>
+          <span class="muted small ml">%，全真实挂载点用到这么多时告警</span>
+        </el-form-item>
+        <el-form-item label="Inode">
+          <el-input-number v-model="form.inode" :min="50" :max="99" size="small" class="num" />
+          <span class="muted small ml">%，任意挂载点 inode 用到这么多时告警</span>
         </el-form-item>
         <el-form-item label="HTTPS 证书">
           <el-input-number v-model="form.certDays" :min="1" :max="60" size="small" class="num" />
@@ -238,5 +294,31 @@ const when = (t?: string) => (t ? new Date(t).toLocaleString('zh-CN', { month: '
 }
 .warn {
   color: var(--el-color-warning);
+}
+.silence-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 8px 0;
+}
+.events-box {
+  margin: 8px 0 10px;
+  border: 1px solid var(--ferry-stroke);
+  border-radius: 6px;
+  padding: 6px 10px;
+}
+.events-list {
+  margin-top: 6px;
+  max-height: 160px;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.event-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
 }
 </style>

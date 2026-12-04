@@ -18,12 +18,28 @@ const error = ref('')
 const rep = ref<LocalReport>()
 
 type Mode = 'yaml' | 'key' | 'default' | 'password'
-type TargetForm = { mode: Mode; key: string; vars: Record<string, string> }
+type TargetForm = {
+  mode: Mode
+  key: string
+  jump: string
+  jumpOrigText: string
+  jumpOrig?: LocalTarget['jump']
+  proxy: string
+  vars: Record<string, string>
+}
 // 全部服务器的都放在表单里（只显示当前这台），保存时别的服务器的设置原样带上
 const form = reactive<{ targets: Record<string, TargetForm>; vars: Record<string, string> }>({ targets: {}, vars: {} })
 
 const modeOf = (l: LocalTarget | null): Mode =>
   !l || (!l.auth && !l.identityFile) ? 'yaml' : l.auth === 'password' ? 'password' : l.identityFile ? 'key' : 'default'
+
+function jumpText(j?: LocalTarget['jump']): string {
+  if (!j) return ''
+  if (typeof j === 'string') return j
+  if (j.ref) return j.ref
+  if (j.host) return `${j.user || 'root'}@${j.host}${j.port && j.port !== 22 ? ':' + j.port : ''}`
+  return ''
+}
 
 async function load() {
   loading.value = true
@@ -38,7 +54,16 @@ async function load() {
     for (const t of r.targets) {
       const vars: Record<string, string> = {}
       for (const v of t.vars ?? []) vars[v.name] = v.local ?? ''
-      form.targets[t.name] = { mode: modeOf(t.local), key: t.local?.identityFile ?? '', vars }
+      const jt = jumpText(t.local?.jump)
+      form.targets[t.name] = {
+        mode: modeOf(t.local),
+        key: t.local?.identityFile ?? '',
+        jump: jt,
+        jumpOrigText: jt,
+        jumpOrig: t.local?.jump,
+        proxy: t.local?.proxy ?? '',
+        vars,
+      }
     }
     for (const v of r.vars) form.vars[v.name] = v.local ?? ''
   } catch (e) {
@@ -105,6 +130,13 @@ async function save() {
     if (t.mode === 'key') Object.assign(lt, { auth: 'key', identityFile: t.key.trim() })
     else if (t.mode === 'default') lt.auth = 'key'
     else if (t.mode === 'password') lt.auth = 'password'
+    const jumpTrim = t.jump.trim()
+    if (jumpTrim) {
+      // 原来是对象形式的跳板机配置且用户未改写输入框文本时，保留原对象（不丢失私钥、认证、代理等字段）
+      if (t.jumpOrig && typeof t.jumpOrig === 'object' && jumpTrim === t.jumpOrigText) lt.jump = t.jumpOrig
+      else lt.jump = jumpTrim
+    }
+    if (t.proxy.trim()) lt.proxy = t.proxy.trim()
     const vars: Record<string, string> = {}
     for (const [k, v] of Object.entries(t.vars)) if (v.trim()) vars[k] = v.trim()
     if (Object.keys(vars).length) lt.vars = vars
@@ -168,9 +200,17 @@ function keygen(name: string) {
           <el-button link type="primary" size="small" @click="keygen(current.name)">配置这台电脑的免密登录</el-button>
           （用密码登录一次，生成这台电脑自己的私钥并装到服务器上，自动记到本机设置）
         </div>
+        <div v-if="tf" class="key-line">
+          <span class="muted small" style="width: 68px; flex-shrink: 0;">跳板机</span>
+          <el-input :model-value="tf.jump" class="mono" size="small" placeholder="可选，覆盖本机跳板机（目标名或 user@host:port）" clearable @update:model-value="(v: string) => { if (tf) tf.jump = v }" />
+        </div>
+        <div v-if="tf" class="key-line">
+          <span class="muted small" style="width: 68px; flex-shrink: 0;">SSH 代理</span>
+          <el-input :model-value="tf.proxy" class="mono" size="small" placeholder="可选，如 socks5://127.0.0.1:1080 或 http://proxy:8080" clearable @update:model-value="(v: string) => { if (tf) tf.proxy = v }" />
+        </div>
       </div>
 
-      <template v-if="serverVars.length">
+      <template v-if="tf && serverVars.length">
         <h4>变量</h4>
         <p class="muted small">
           ferry.yaml 里的值在这台服务器上不对时（比如 JDK、脚本、密钥文件放的位置不一样）在这里改，只对 {{ displayName }} 生效。留空 = 按 ferry.yaml。
@@ -197,7 +237,7 @@ function keygen(name: string) {
           </div>
         </div>
       </template>
-      <p class="muted small file">保存在 <span class="mono">{{ rep.file }}</span></p>
+      <p class="muted small file">保存在 <span class="mono">{{ rep?.file }}</span></p>
     </template>
     <el-alert v-if="error" type="error" :title="error" :closable="false" show-icon class="mt" />
     <template #footer>

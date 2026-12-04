@@ -2,11 +2,15 @@
 import { computed } from 'vue'
 import { trendSegments, type ResourcePoint } from '../resourceTrend'
 import { percentText } from '../serverinfo'
-const props = defineProps<{ title: string; points: ResourcePoint[]; interval: number; accent?: string }>()
-const segments = computed(() => trendSegments(props.points, Math.max(props.interval, 1) * 120_000))
+const props = defineProps<{ title: string; points: ResourcePoint[]; interval: number; accent?: string; caption?: string; maxGapMs?: number }>()
+const segments = computed(() => trendSegments(props.points, props.maxGapMs ?? Math.max(props.interval, 1) * 120_000))
 const current = computed(() => props.points.at(-1)?.value)
 const valid = computed(() => props.points.filter((p) => p.value != null).length)
-const when = (at?: number) => at ? new Date(at).toLocaleTimeString('zh-CN', { hour12: false }) : '—'
+const when = (at?: number) => {
+  if (!at) return '—'
+  const d = new Date(at)
+  return props.caption ? d.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }) : d.toLocaleTimeString('zh-CN', { hour12: false })
+}
 </script>
 <template>
   <section class="resource-trend" :style="{ '--trend-accent': accent || 'var(--el-color-primary)' }">
@@ -18,7 +22,7 @@ const when = (at?: number) => at ? new Date(at).toLocaleTimeString('zh-CN', { ho
       </svg>
       <span v-if="!segments.length" class="awaiting">{{ valid ? '等待下一次采样生成趋势' : '暂无可用采样' }}</span>
     </div>
-    <div class="trend-caption"><span>{{ when(points[0]?.at) }} — {{ when(points.at(-1)?.at) }}</span><span>{{ valid }} 次有效采样 · 本次会话</span></div>
+    <div class="trend-caption"><span>{{ when(points[0]?.at) }} — {{ when(points.at(-1)?.at) }}</span><span>{{ valid }} 次有效采样 · {{ caption || '本次会话' }}</span></div>
   </section>
 </template>
 <style scoped>

@@ -11,10 +11,25 @@ const probes = reactive<Record<string, Record<number, PortProbe | 'running'>>>({
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { CopyDocument, Key, Lock, Plus, Refresh } from '@element-plus/icons-vue'
+import { CopyDocument, Document, Key, Lock, Plus, Refresh } from '@element-plus/icons-vue'
 import { call, FerryError, type FirewallChallenge, type FirewallKind, type FirewallTicket, type PortInfo } from '../ferry'
 import { secretRequest, startTask, trustRequest, trustedTick } from '../state'
-import { authMethodMeta, blockingInstalledFirewall, canInstallFirewall, defaultFirewallKind, firewallKindLabel, firewallOptions, uninstallableFirewalls } from '../firewallManage'
+import {
+  authMethodMeta,
+  blockingInstalledFirewall,
+  canInstallFirewall,
+  defaultFirewallKind,
+  firewallKindLabel,
+  firewallOptions,
+  isLocalOnlyPort,
+  portProbeTip,
+  portReach,
+  summarizePorts,
+  uninstallableFirewalls,
+  validatePortSpecInput,
+  validateSourceCidrInput,
+  type PortReach,
+} from '../firewallManage'
 import LoadingBlock from './LoadingBlock.vue'
 import GlassPane from './glass/GlassPane.vue'
 import { glass } from '../glass/runtime'
@@ -91,21 +106,9 @@ const guard = computed(() => report.value?.dockerGuard)
 
 // ---------------------------------------------------------------- 外部能不能连
 
-const isLocalHost = (h: string) => h.startsWith('127.') || h === '[::1]'
-const localOnly = (p: PortInfo) => !!p.listen?.length && p.listen.every(isLocalHost)
-
-type Reach = 'open' | 'blocked' | 'partial' | 'local' | 'internal' | 'docker' | 'guarded' | 'idle' | 'unknown'
-
-function reach(p: PortInfo): Reach {
-  if (!p.listen?.length) return 'idle'
-  if (localOnly(p)) return 'local'
-  if (p.internal) return 'internal'
-  if (p.docker) return p.guard ? 'guarded' : 'docker'
-  if (p.firewall === 'blocked') return 'blocked'
-  if (p.firewall === 'partial') return 'partial'
-  if (p.firewall === 'open' || !fw.value?.active) return 'open'
-  return 'unknown'
-}
+const localOnly = (p: PortInfo) => isLocalOnlyPort(p)
+type Reach = PortReach
+const reach = (p: PortInfo): Reach => portReach(p, fw.value)
 
 const reachText: Record<Reach, string> = {
   open: '对外开放',
@@ -119,6 +122,12 @@ const reachText: Record<Reach, string> = {
   unknown: '看不出来',
 }
 
+const guardIfaceLabel = computed(() => {
+  const g = guard.value
+  if (g?.ifaces?.length) return g.ifaces.join('、')
+  return g?.iface ?? '外网卡'
+})
+
 function reachTip(p: PortInfo): string {
   switch (reach(p)) {
     case 'open':
@@ -128,7 +137,9 @@ function reachTip(p: PortInfo): string {
     case 'blocked':
       return p.rule ? `防火墙拦着（${p.rule}）：其他机器连不上，服务器本机能连` : '防火墙没有放行它：其他机器连不上，服务器本机能连'
     case 'partial':
-      return `防火墙只对部分来源放行（${p.rule}）`
+      return p.sources?.length
+        ? `防火墙仅允许以下来源访问：${p.sources.join('、')}`
+        : `防火墙只对部分来源放行（${p.rule}）`
     case 'local':
       return `只监听本机（${p.listen!.join('、')}）：不管防火墙怎么设，其他机器都连不上。要对外提供，得改程序的监听地址`
     case 'internal':
@@ -136,12 +147,12 @@ function reachTip(p: PortInfo): string {
     case 'docker':
       return `Docker 把容器 ${p.container ?? ''} 的端口映射到了主机：不经过 firewalld / ufw 的规则，其他机器都能连。不想对外，点「关闭」在 Docker 的规则链里拦住外部访问，或者点「改映射」看怎么改成只映射到本机`
     case 'guarded':
-      return `Ferry 在 Docker 的 DOCKER-USER 规则链里拦住了从 ${guard.value?.iface ?? '外网卡'} 进来的连接：其他机器连不上，服务器本机和同一台服务器上的容器照常能连。开机、Docker 重启后自动加回`
+      return `Ferry 在 Docker 的 DOCKER-USER 规则链里拦住了从 ${guardIfaceLabel.value} 进来的连接：其他机器连不上，服务器本机和同一台服务器上的容器照常能连。开机、Docker 或防火墙启动后自动加回`
     case 'idle':
       if (p.guard) return '容器已经不在了，Ferry 拦它的规则还在：不需要了可以点「放行」去掉规则'
       return p.firewall === 'open' ? `防火墙放行了（${p.rule}），但现在没有程序在监听：不用了可以关掉` : '没有程序在监听'
     default:
-      return fw.value?.why || '看不出防火墙对它的设置'
+      return fw.value?.why || '看不出防火墙对它的设置（可点「查看规则」或「从本机测试」核对）'
   }
 }
 
@@ -184,7 +195,7 @@ const pkey = (p: PortInfo) => `${p.port}/${p.proto}`
 // Docker 映射的端口不经过防火墙：关闭、放行改的是 DOCKER-USER 里 Ferry 加的规则
 function canOpen(p: PortInfo): boolean {
   if (p.docker) return !!p.guard
-  return !!fw.value?.manage && (p.firewall === 'blocked' || p.firewall === 'partial') && !localOnly(p)
+  return !!fw.value?.manage && (p.firewall === 'blocked' || p.firewall === 'partial' || p.firewall === '') && !localOnly(p) && !p.internal
 }
 function canClose(p: PortInfo): boolean {
   if (p.docker) return !!guard.value?.ok && !p.guard && !!p.listen?.length && !localOnly(p)
@@ -206,17 +217,22 @@ async function setPort(p: PortInfo, action: 'open' | 'close') {
   const lines: string[] = []
   const w = who(p)
   if (p.docker) {
-    const iface = guard.value?.iface ?? '外网卡'
+    const iface = guardIfaceLabel.value
     if (action === 'close') {
       lines.push(`在 Docker 的 DOCKER-USER 规则链里拦住从 ${iface} 进来、访问 ${p.port} 的连接（${w.name}）。`)
       lines.push('其他机器连不上；服务器本机、同一台服务器上的容器照常能连。不用重建容器，也不停服务。')
-      lines.push('规则存在服务器上，开机、Docker 重启后由 ferry-docker-guard 服务自动加回。')
+      lines.push('规则存在服务器上，开机、Docker 或防火墙启动后由 ferry-docker-guard 服务自动加回。')
     } else {
       lines.push(`去掉 Ferry 在 DOCKER-USER 里拦 ${p.port} 的规则，之后其他机器又能连（${w.name}）。`)
       if (props.risky?.[p.port]) lines.push(`注意：${props.risky[p.port]}`)
     }
   } else if (action === 'open') {
-    lines.push(`放行后，任何地址都能连 ${p.port} 端口${w.name ? `（${w.name}）` : ''}。`)
+    if (p.firewall === 'partial') {
+      lines.push(`⚠️ 当前端口已限制仅允许 ${p.sources?.join('、') || p.rule} 访问。`)
+      lines.push(`继续全网放行后，任何地址都能连 ${p.port} 端口${w.name ? `（${w.name}）` : ''}；如只需追加某个 IP / 网段，请取消并使用「+ 放行端口」。`)
+    } else {
+      lines.push(`放行后，任何地址都能连 ${p.port} 端口${w.name ? `（${w.name}）` : ''}。`)
+    }
     if (props.risky?.[p.port]) lines.push(`注意：${props.risky[p.port]}`)
     if (localOnly(p)) lines.push('它只监听本机，放行了其他机器也连不上，要先改程序的监听地址。')
   } else {
@@ -228,10 +244,11 @@ async function setPort(p: PortInfo, action: 'open' | 'close') {
     // 不改防火墙
   } else if (fw.value?.kind === 'firewalld') lines.push(`改 firewalld 区域 ${fw.value.zone} 的运行时和永久配置，马上生效，重启后也保持。`)
   else if (fw.value?.kind === 'ufw') lines.push('改 ufw 的规则，马上生效，重启后也保持。')
+  else if (fw.value?.kind === 'iptables') lines.push(`改 iptables（FERRY-INPUT 链）规则，马上生效；${fw.value.persistHint || '若有持久化服务将自动写入配置'}。`)
   try {
     await ElMessageBox.confirm(lines.join('\n'), `${label} ${target} 的端口 ${what}`, {
-      type: action === 'close' ? 'warning' : 'info',
-      confirmButtonText: label,
+      type: action === 'close' || p.firewall === 'partial' ? 'warning' : 'info',
+      confirmButtonText: p.firewall === 'partial' && action === 'open' ? '确认全网放行' : label,
       customStyle: { whiteSpace: 'pre-line' },
     })
   } catch {
@@ -244,6 +261,100 @@ async function setPort(p: PortInfo, action: 'open' | 'close') {
     delete probes[k]?.[p.port]
   })
 }
+
+async function persistPort(p: PortInfo) {
+  const current = captureContext()
+  const target = props.target, config = props.config, k = key.value
+  const what = pkey(p)
+  try {
+    await ElMessageBox.confirm(
+      `将 ${what} 当前仅在运行时生效的放行规则直接写入永久配置，重启服务器或防火墙后继续保持，不会中断现有连接。`,
+      `写入永久配置：${what}`,
+      { type: 'info', confirmButtonText: '写入永久配置' },
+    )
+  } catch {
+    return
+  }
+  if (!current()) return
+  startTask(`持久化 ${target} 的端口 ${what}`, ['port', 'persist', target, what, '-y', '-c', config], (t) => {
+    if (t.status === 'ok' && t.data) {
+      cache[k] = t.data as PortReport
+      ElMessage.success(`${what} 已写入永久配置`)
+    } else if (current()) {
+      load()
+    }
+  })
+}
+
+async function closeSource(p: PortInfo, src: string) {
+  const current = captureContext()
+  const target = props.target, config = props.config, k = key.value
+  const what = pkey(p)
+  try {
+    await ElMessageBox.confirm(
+      `移除端口 ${what} 上仅允许 ${src} 访问的放行规则？移除后该来源将无法连接 ${what}。`,
+      `移除来源规则：${what}`,
+      { type: 'warning', confirmButtonText: '移除规则' },
+    )
+  } catch {
+    return
+  }
+  if (!current()) return
+  startTask(`移除 ${target} 端口 ${what} 的来源规则 ${src}`, ['port', 'close', target, what, '--source', src, '-y', '-c', config], (t) => {
+    if (t.status === 'ok' && t.data) cache[k] = t.data as PortReport
+    else if (current()) load()
+    delete probes[k]?.[p.port]
+  })
+}
+
+// ---------------------------------------------------------------- 手动放行端口（支持范围、UDP、来源白名单）
+
+const addPortOpen = ref(false)
+const addPortSpec = ref('')
+const addPortProto = ref<'tcp' | 'udp'>('tcp')
+const addPortScope = ref<'all' | 'source'>('all')
+const addPortSource = ref('')
+
+const addPortSpecCheck = computed(() => validatePortSpecInput(addPortSpec.value))
+const addPortSourceCheck = computed(() =>
+  addPortScope.value === 'source'
+    ? (addPortSource.value.trim() ? validateSourceCidrInput(addPortSource.value) : { ok: false, error: '请输入允许访问的来源 IP 或网段' })
+    : { ok: true, normalized: '' },
+)
+const canSubmitAddPort = computed(() => !!fw.value?.manage && addPortSpecCheck.value.ok && addPortSourceCheck.value.ok)
+
+function openAddPort(prefill?: { port?: number; proto?: 'tcp' | 'udp'; scope?: 'all' | 'source' }) {
+  addPortSpec.value = prefill?.port ? String(prefill.port) : ''
+  addPortProto.value = prefill?.proto ?? 'tcp'
+  addPortScope.value = prefill?.scope ?? 'all'
+  addPortSource.value = ''
+  addPortOpen.value = true
+}
+
+function doAddPort() {
+  if (!canSubmitAddPort.value || !addPortSpecCheck.value.spec) return
+  const current = captureContext()
+  const target = props.target, config = props.config, k = key.value
+  const spec = `${addPortSpecCheck.value.spec}/${addPortProto.value}`
+  const source = addPortScope.value === 'source' ? (addPortSourceCheck.value.normalized ?? '') : ''
+  const args = ['port', 'open', target, spec, '-y', '-c', config]
+  if (source) args.push('--source', source)
+  addPortOpen.value = false
+  const title = source ? `放行 ${target} 的端口 ${spec}（仅 ${source}）` : `放行 ${target} 的端口 ${spec}`
+  startTask(title, args, (t) => {
+    if (t.status === 'ok' && t.data) {
+      cache[k] = t.data as PortReport
+      ElMessage.success(`已放行 ${spec}${source ? `（仅 ${source}）` : ''}`)
+    } else if (current()) {
+      load()
+    }
+    delete probes[k]
+  })
+}
+
+// ---------------------------------------------------------------- 查看防火墙原始规则
+
+const rawRulesOpen = ref(false)
 
 // ---------------------------------------------------------------- 打开防火墙（装了没开）
 
@@ -403,6 +514,7 @@ function doInstall() {
 const uninstallOpen = ref(false)
 const uninstallKind = ref<string>('')
 const uninstallPurge = ref(false)
+const uninstallFlushRules = ref(true)
 const uninstallDocker = ref(true)
 const uninstallSecret = ref('')
 const uninstallConfirmText = ref('')
@@ -414,7 +526,12 @@ const uninstallAuthError = ref('')
 const uninstallAuthenticating = ref(false)
 
 const selectedUninstallItem = computed(() => uninstallable.value.find((i) => i.kind === uninstallKind.value))
-const uninstallNeedDocker = computed(() => !!fw.value?.docker && uninstallKind.value === 'firewalld' && !!selectedUninstallItem.value?.active)
+const uninstallNeedDocker = computed(
+  () => !!fw.value?.docker && (uninstallKind.value === 'firewalld' || uninstallKind.value === 'iptables') && !!selectedUninstallItem.value?.active,
+)
+const uninstallCanFlush = computed(
+  () => !!selectedUninstallItem.value?.active && (uninstallKind.value === 'iptables' || uninstallKind.value === 'nftables'),
+)
 const uninstallAuthMeta = computed(() => authMethodMeta(fw.value?.uninstallAuth, uninstallUsePassword.value))
 const needProductionConfirm = computed(() => !!fw.value?.uninstallAuth?.production)
 const canSubmitUninstall = computed(() => {
@@ -453,6 +570,7 @@ function openUninstall(preferredKind?: string) {
     || list[0].kind
   uninstallKind.value = pick
   uninstallPurge.value = false
+  uninstallFlushRules.value = true
   uninstallDocker.value = true
   uninstallSecret.value = ''
   uninstallConfirmText.value = ''
@@ -501,6 +619,7 @@ async function doUninstall() {
   const target = props.target, config = props.config, k = key.value
   const kind = uninstallKind.value
   const purge = uninstallPurge.value
+  const flushRules = uninstallCanFlush.value && uninstallFlushRules.value
   const restartDocker = uninstallNeedDocker.value && uninstallDocker.value
   const meta = uninstallAuthMeta.value
   const secretValue = uninstallSecret.value
@@ -526,6 +645,7 @@ async function doUninstall() {
 
     const args = ['port', 'uninstall', target, kind, '-y', '-c', config]
     if (purge) args.push('--purge')
+    if (flushRules) args.push('--flush-rules')
     if (restartDocker) args.push('--restart-docker')
     startTask(
       `卸载 ${target} 的防火墙（${kind}）`,
@@ -558,6 +678,8 @@ watch(key, () => {
   disableOpen.value = false
   installOpen.value = false
   uninstallOpen.value = false
+  addPortOpen.value = false
+  rawRulesOpen.value = false
   uninstallSecret.value = ''
   uninstallConfirmText.value = ''
   uninstallAuthError.value = ''
@@ -619,16 +741,7 @@ function probeOf(p: PortInfo): PortProbe | 'running' | undefined {
 }
 
 function probeTip(p: PortInfo, r: PortProbe): string {
-  const re = reach(p)
-  if (r.ok) {
-    if (re === 'blocked') return `能连上（${r.ms} ms）。防火墙显示拦着它，可能你和服务器在同一个内网、走了别的规则，或者有别的程序放行了`
-    return `从这台电脑能连上（${r.ms} ms）`
-  }
-  const how = r.why === 'refused' ? '服务器回绝了' : r.why === 'timeout' ? '一直没有回应' : r.msg ?? ''
-  if (re === 'blocked') return `连不上（${how}）：防火墙拦着，这是正常的`
-  if (re === 'idle' || !p.listen?.length) return `连不上（${how}）：没有程序在监听这个端口`
-  if (r.why === 'timeout') return `连不上（${how}）：服务器上已经放行了，多半是云服务商的安全组没放行，或者中间还有别的防火墙`
-  return `连不上（${how}）`
+  return portProbeTip(p, r, fw.value)
 }
 
 // ---------------------------------------------------------------- 概览、定位
@@ -636,33 +749,15 @@ function probeTip(p: PortInfo, r: PortProbe): string {
 // 概览的数字和点进去筛选用同一套判断
 const isOpen = (p: PortInfo) => !!p.listen?.length && ['open', 'docker', 'partial'].includes(reach(p))
 const isBlocked = (p: PortInfo) => !!p.listen?.length && (reach(p) === 'blocked' || reach(p) === 'guarded')
-const isRisky = (p: PortInfo) => isOpen(p) && !!props.risky?.[p.port]
+const isUnknown = (p: PortInfo) => !!p.listen?.length && reach(p) === 'unknown'
+const unknownPorts = computed(() => ports.value.filter(isUnknown))
+const isRisky = (p: PortInfo) => (isOpen(p) || isUnknown(p)) && !!props.risky?.[p.port]
 const isDockerOpen = (p: PortInfo) => isOpen(p) && !!p.docker
 const isIdle = (p: PortInfo) => !p.listen?.length && p.firewall === 'open'
 const needsAttention = (p: PortInfo) => isRisky(p) || isDockerOpen(p) || isIdle(p) || !!p.temp
 
 /** 项目页上方的概览用：还没读到时为 null */
-const counts = computed(() => {
-  const r = report.value
-  if (!r) return null
-  const listening = ports.value.filter((p) => p.listen?.length)
-  const open = ports.value.filter(isOpen)
-  const blocked = ports.value.filter(isBlocked)
-  const risky = ports.value.filter(isRisky).length
-  const docker = ports.value.filter(isDockerOpen).length
-  const idle = ports.value.filter(isIdle).length
-  const temp = ports.value.filter((p) => p.temp).length
-  const why = [
-    risky ? `${risky} 个不宜对外的端口开着` : '',
-    docker ? `${docker} 个 Docker 端口对外开放` : '',
-    idle ? `${idle} 个放行了没人用` : '',
-    temp ? `${temp} 个重启后失效` : '',
-  ]
-    .filter(Boolean)
-    .join('，')
-  // 一个端口可能同时占几条（不宜对外又是 Docker 的）：数字按端口算，和点进去看到的行数一样
-  return { fw: r.firewall, listening: listening.length, open: open.length, blocked: blocked.length, attention: ports.value.filter(needsAttention).length, why }
-})
+const counts = computed(() => summarizePorts(report.value, props.risky))
 
 // 项目页上方概览里点「对外开放 / 已拦住 / 需要留意」：只看这些
 const portFilter = defineModel<'all' | 'open' | 'blocked' | 'attention'>('filter', { default: 'all' })
@@ -713,10 +808,20 @@ const fwName = computed(() => {
         <el-button :loading="testing" :disabled="!report" @click="test(ports)">从本机测试</el-button>
       </el-tooltip>
       <template v-if="report && fw">
+        <el-button v-if="fw.manage" type="primary" plain :icon="Plus" @click="openAddPort()">放行端口</el-button>
+        <el-button v-if="fw.rawRules" plain :icon="Document" @click="rawRulesOpen = true">查看规则</el-button>
         <el-button v-if="fw.enable && !fw.active" type="primary" plain @click="openEnable">打开防火墙</el-button>
         <el-button v-if="fw.disable && fw.active" plain @click="openDisable">关闭防火墙</el-button>
-        <el-button v-if="hasPkgMgr" :type="canInstall ? 'primary' : 'default'" plain :icon="Plus" @click="openInstall">安装防火墙</el-button>
-        <el-tooltip v-else :show-after="HOVER_DELAY" content="服务器未检测到 dnf / yum / apt-get，不支持自动安装防火墙" placement="bottom">
+        <el-button v-if="canInstall" type="primary" plain :icon="Plus" @click="openInstall">安装防火墙</el-button>
+        <el-tooltip
+          v-else-if="hasPkgMgr && blockingFw"
+          :show-after="HOVER_DELAY"
+          :content="`服务器上已安装 ${firewallKindLabel(blockingFw.kind)}，如需切换请先卸载后再安装其他防火墙`"
+          placement="bottom"
+        >
+          <el-button plain disabled :icon="Plus">安装防火墙</el-button>
+        </el-tooltip>
+        <el-tooltip v-else-if="!hasPkgMgr" :show-after="HOVER_DELAY" content="服务器未检测到 dnf / yum / apt-get，不支持自动安装防火墙" placement="bottom">
           <el-button plain disabled :icon="Plus">安装防火墙</el-button>
         </el-tooltip>
         <el-tooltip v-if="uninstallable.length" :show-after="HOVER_DELAY" content="需通过实时身份认证后方可卸载防火墙" placement="bottom">
@@ -730,8 +835,15 @@ const fwName = computed(() => {
       <span class="spacer" />
       <template v-if="report && fw">
         <span class="fw-state" :class="fw.active ? 'on' : 'off'"><span class="dot" />{{ fw.active ? '防火墙在运行' : hasInstalledFw ? '防火墙没开' : '未安装防火墙' }}</span>
-        <el-tooltip :show-after="HOVER_DELAY" :disabled="!fw.rules?.length" placement="bottom">
-          <template #content>放行的规则：<br /><span v-for="r in fw.rules" :key="r" class="mono">{{ r }}<br /></span></template>
+        <el-tooltip :show-after="HOVER_DELAY" :disabled="!fw.rules?.length && !fw.persistHint && !fw.zones?.length" placement="bottom">
+          <template #content>
+            <div v-if="fw.persistHint">{{ fw.persistHint }}</div>
+            <div v-if="fw.zones?.length">活跃区域：{{ fw.zones.join(' / ') }}</div>
+            <template v-if="fw.rules?.length">
+              <div>已解析规则：</div>
+              <span v-for="r in fw.rules" :key="r" class="mono">{{ r }}<br /></span>
+            </template>
+          </template>
           <span class="fw-name" :title="fwName">{{ fwName }}</span>
         </el-tooltip>
       </template>
@@ -756,15 +868,17 @@ const fwName = computed(() => {
       class="pp-loading"
     />
     <template v-else-if="report && fw">
-      <div v-if="fw.why || report.notes?.length" class="fw-notes">
+      <div v-if="fw.why || (fw.persistHint && fw.persistHint.includes('未检测到')) || report.notes?.length" class="fw-notes">
         <div v-if="fw.why" class="fw-notice-row">
           <span class="fw-why">{{ fw.why }}</span>
           <span class="fw-notice-actions">
-            <el-button v-if="hasPkgMgr" :type="canInstall ? 'primary' : 'default'" size="small" plain :icon="Plus" @click="openInstall">安装防火墙</el-button>
-            <span v-else-if="!hasInstalledFw" class="muted small">当前系统无 dnf / yum / apt-get，不支持自动安装</span>
+            <el-button v-if="!fw.manage && fw.rawRules" type="primary" size="small" link :icon="Document" @click="rawRulesOpen = true">查看原始规则</el-button>
             <el-button v-if="fw.enable && !fw.active" type="primary" size="small" link @click="openEnable">打开防火墙</el-button>
-            <el-button v-if="uninstallable.length" type="danger" size="small" link :icon="Lock" @click="openUninstall()">卸载防火墙</el-button>
+            <span v-if="!hasPkgMgr && !hasInstalledFw" class="muted small">当前系统无 dnf / yum / apt-get，不支持自动安装</span>
           </span>
+        </div>
+        <div v-if="fw.persistHint && fw.persistHint.includes('未检测到')" class="fw-notice-row">
+          <span class="fw-why">{{ fw.persistHint }}</span>
         </div>
         <span v-for="n in report.notes ?? []" :key="n" class="fw-why">{{ n }}</span>
       </div>
@@ -794,15 +908,28 @@ const fwName = computed(() => {
               <span class="mono" :class="{ muted: localOnly(row) || !row.listen?.length }">{{ listenText(row) }}</span>
             </template>
           </el-table-column>
-          <el-table-column label="外部能不能连" min-width="190">
+          <el-table-column label="外部能不能连" min-width="210">
             <template #default="{ row }">
               <el-tooltip :show-after="HOVER_DELAY" :content="reachTip(row)" placement="top">
                 <span class="reach" :class="reach(row)"><span class="dot" />{{ reachText[reach(row)] }}</span>
               </el-tooltip>
-              <el-tooltip v-if="row.temp" :show-after="HOVER_DELAY" content="这条放行规则没写进永久配置：重启服务器或防火墙后会失效。在这里关掉再放行一次，就会写进永久配置" placement="top">
+              <el-tooltip v-if="row.temp" :show-after="HOVER_DELAY" content="这条放行规则没写进永久配置：重启服务器或防火墙后会失效。点右侧「转永久」即可无中断写入永久配置" placement="top">
                 <el-tag size="small" type="warning" class="ml">临时</el-tag>
               </el-tooltip>
-              <div v-if="ruleLine(row)" class="rule">{{ ruleLine(row) }}</div>
+              <div v-if="row.sources?.length" class="src-list">
+                <el-tag
+                  v-for="src in row.sources"
+                  :key="src"
+                  size="small"
+                  effect="plain"
+                  :closable="!!fw.manage && !row.ssh"
+                  class="mono src-tag"
+                  @close="closeSource(row, src)"
+                >
+                  {{ src }}
+                </el-tag>
+              </div>
+              <div v-else-if="ruleLine(row)" class="rule">{{ ruleLine(row) }}</div>
             </template>
           </el-table-column>
           <el-table-column label="从本机连" min-width="120">
@@ -815,9 +942,11 @@ const fwName = computed(() => {
               <span v-else class="muted">—</span>
             </template>
           </el-table-column>
-          <el-table-column label="操作" width="190" fixed="right">
+          <el-table-column label="操作" width="230" fixed="right">
             <template #default="{ row }">
-              <el-button v-if="canOpen(row)" link type="primary" @click="setPort(row, 'open')">放行</el-button>
+              <el-button v-if="row.temp && fw.manage && !row.docker" link type="warning" @click="persistPort(row)">转永久</el-button>
+              <el-button v-if="canOpen(row)" link type="primary" @click="setPort(row, 'open')">{{ row.firewall === 'partial' ? '全网放行' : '放行' }}</el-button>
+              <el-button v-if="fw.manage && !row.docker && (row.firewall === 'blocked' || row.firewall === 'partial' || row.firewall === '') && !localOnly(row) && !row.internal" link type="primary" @click="openAddPort({ port: row.port, proto: row.proto, scope: 'source' })">限来源</el-button>
               <el-button v-if="canClose(row)" link type="danger" @click="setPort(row, 'close')">关闭</el-button>
               <el-tooltip v-else-if="closeWhy(row)" :show-after="HOVER_DELAY" :content="closeWhy(row)" placement="left">
                 <span class="muted small">不能关</span>
@@ -830,7 +959,6 @@ const fwName = computed(() => {
           </el-table-column>
         </el-table>
       </div>
-      <p v-if="!fw.manage && fw.active" class="muted small">Ferry 只能查看这台服务器的防火墙：{{ fw.why }}</p>
     </template>
 
     <el-dialog v-if="enableOpen && fw" :model-value="true" append-to-body :title="`打开 ${target} 的防火墙（${fw.kind}）`" width="620px" @close="enableOpen = false">
@@ -849,7 +977,7 @@ const fwName = computed(() => {
       <p v-else class="muted small">除了 SSH，现在没有别的端口对外开放。</p>
       <div class="en-sec">其他要放行的端口（可以不填）：</div>
       <el-input v-model="enableExtra" placeholder="如 51820/udp, 9000" />
-      <p class="muted small">Ferry 只扫了 TCP 端口：用 UDP 的程序（WireGuard、DNS 等）要在这里加上。Docker 映射的端口不经过防火墙，不受影响。</p>
+      <p class="muted small">尚未启动的服务或需要预放行的端口（如 51820/udp、9000）可以在这里加上。Docker 映射的端口不经过防火墙，不受影响。</p>
       <p v-if="extraBad.length" class="bad-text">看不懂：{{ extraBad.join(' ') }}（写 9000、9000/tcp 或 53/udp）</p>
       <el-alert v-if="needDocker" type="warning" :closable="false" show-icon class="en-docker">
         <template #title>Docker 正在运行</template>
@@ -1045,15 +1173,23 @@ const fwName = computed(() => {
             </el-tooltip>
           </div>
         </div>
+        <el-alert v-else-if="unknownPorts.length || fw.uncertain" type="warning" :closable="false" show-icon class="en-docker">
+          当前有 {{ unknownPorts.length }} 个对外监听端口无法静态确定拦截状态；卸载并清空规则后，这些端口将全部对外可连，请确认风险或云安全组已做好隔离。
+        </el-alert>
         <p v-else class="muted small">没有：现在对外监听的端口防火墙都放行了。</p>
       </template>
 
       <el-alert v-if="uninstallNeedDocker" type="warning" :closable="false" show-icon class="en-docker">
         <template #title>Docker 正在运行</template>
-        卸载运行中的 firewalld 时可能清掉 Docker 的网络规则，容器的端口映射会失效，要重启 Docker 才能恢复。
+        卸载运行中的 {{ uninstallKind }} 时可能清掉 Docker 的网络规则，容器的端口映射会失效，要重启 Docker 才能恢复。
         <div><el-checkbox v-model="uninstallDocker">卸载后重启 Docker（所有容器会重启一次）</el-checkbox></div>
       </el-alert>
 
+      <div v-if="uninstallCanFlush" class="fw-purge-row">
+        <el-checkbox v-model="uninstallFlushRules">
+          同时清空当前内核过滤规则（将 INPUT 默认策略恢复为 ACCEPT，不动 Docker / NAT 链；不勾选则 Debian/Ubuntu 卸载后规则可能仍在内核中生效）
+        </el-checkbox>
+      </div>
       <div class="fw-purge-row">
         <el-checkbox v-model="uninstallPurge">同时清除防火墙配置文件（原有放行规则和自定义配置将一并删除，不可恢复）</el-checkbox>
       </div>
@@ -1151,6 +1287,51 @@ const fwName = computed(() => {
       <template #footer>
         <el-button v-if="canClose(remap)" @click="setPort(remap, 'close'); remap = null">先用「关闭」拦住</el-button>
         <el-button type="primary" @click="remap = null">知道了</el-button>
+      </template>
+    </el-dialog>
+
+    <el-dialog v-if="addPortOpen && fw" :model-value="true" append-to-body :title="`在 ${target} 上放行端口（${fw.kind}）`" width="540px" @close="addPortOpen = false">
+      <div class="en-sec" style="margin-top: 0">端口或端口范围：</div>
+      <div class="add-port-row">
+        <el-input v-model="addPortSpec" class="mono" placeholder="如 8080 或 8000-8100" @keyup.enter="doAddPort" />
+        <el-radio-group v-model="addPortProto">
+          <el-radio-button value="tcp">TCP</el-radio-button>
+          <el-radio-button value="udp">UDP</el-radio-button>
+        </el-radio-group>
+      </div>
+      <p v-if="addPortSpec.trim() && !addPortSpecCheck.ok" class="bad-text">{{ addPortSpecCheck.error }}</p>
+
+      <div class="en-sec">允许访问的来源：</div>
+      <el-radio-group v-model="addPortScope">
+        <el-radio value="all">所有地址（全部来源）</el-radio>
+        <el-radio value="source">仅限指定 IP / 网段</el-radio>
+      </el-radio-group>
+      <div v-if="addPortScope === 'source'" class="add-src-box">
+        <el-input v-model="addPortSource" class="mono" placeholder="如 10.0.0.0/8 或 192.168.1.5" @keyup.enter="doAddPort" />
+        <p v-if="addPortSource.trim() && !addPortSourceCheck.ok" class="bad-text">{{ addPortSourceCheck.error }}</p>
+        <p v-else class="muted small">仅允许该 IP 或 CIDR 网段访问，其他外部地址仍会被拦截（适合数据库、中间件或内部管理端口）。</p>
+      </div>
+
+      <p class="muted small" style="margin-top: 12px">
+        <template v-if="fw.kind === 'firewalld'">将写入 firewalld 区域 {{ fw.zone }} 的运行时和永久配置。</template>
+        <template v-else-if="fw.kind === 'ufw'">将写入 ufw 规则，立即并永久生效。</template>
+        <template v-else-if="fw.kind === 'iptables'">将通过 iptables 的 FERRY-INPUT 链放行；{{ fw.persistHint || '若有持久化服务将自动保存' }}。</template>
+      </p>
+      <template #footer>
+        <el-button @click="addPortOpen = false">取消</el-button>
+        <el-button type="primary" :disabled="!canSubmitAddPort" @click="doAddPort">确认放行</el-button>
+      </template>
+    </el-dialog>
+
+    <el-dialog v-if="rawRulesOpen && fw" :model-value="true" append-to-body :title="`${target} 防火墙原始规则（${fwName}）`" width="740px" @close="rawRulesOpen = false">
+      <div v-if="fw.persistHint || fw.zones?.length" class="raw-meta">
+        <span v-if="fw.persistHint" class="muted small">{{ fw.persistHint }}</span>
+        <span v-if="fw.zones?.length" class="muted small">活跃区域：{{ fw.zones.join(' · ') }}</span>
+      </div>
+      <pre class="mono raw-rules-pre">{{ fw.rawRules }}</pre>
+      <template #footer>
+        <el-button :icon="CopyDocument" @click="copy(fw.rawRules ?? '')">复制规则</el-button>
+        <el-button type="primary" @click="rawRulesOpen = false">关闭</el-button>
       </template>
     </el-dialog>
   </div>
@@ -1504,6 +1685,42 @@ const fwName = computed(() => {
   margin-top: 2px;
   font-size: 12px;
   color: var(--el-text-color-secondary);
+}
+.src-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}
+.src-tag {
+  max-width: 100%;
+}
+.add-port-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.add-src-box {
+  margin-top: 8px;
+}
+.raw-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  margin-bottom: 8px;
+}
+.raw-rules-pre {
+  margin: 0;
+  padding: 12px 14px;
+  max-height: 420px;
+  overflow: auto;
+  border-radius: 8px;
+  border: 1px solid var(--el-border-color-lighter);
+  background: var(--el-fill-color-lighter);
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-all;
 }
 .snippet {
   margin: 6px 0 10px;

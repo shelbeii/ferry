@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { addEntry, append, diffHunks, hasAlias, listAt, mapAt, parse, remove, renameKey, serialize, setList, setMap, setScalar, type Path } from './configDoc'
+import { addEntry, append, boolOrListAt, diffHunks, hasAlias, listAt, mapAt, parse, remove, renameKey, serialize, setEmptyList, setEmptyMap, setList, setMap, setScalar, type Path } from './configDoc'
 import type { Document } from 'yaml'
 import shop from '../../../examples/shop/ferry.yaml?raw'
 import e2e from '../../../test/e2e/ferry.yaml?raw'
@@ -112,6 +112,25 @@ describe('serialize', () => {
     expect(hasAlias(d, p('a'))).toBe(false)
     expect(hasAlias(d, p('c'))).toBe(true)
     expect(hasAlias(d, p('e'))).toBe(true)
+  })
+
+  it('boolOrListAt、显式空列表 [] 与显式空对象 {}', () => {
+    const t = 'hooks:\n  beforeSwitch:\n    - run: migrate\n      secrets: true\n    - run: seed\n      secrets: [DB_PWD]\n'
+    const d = parse(t)
+    expect(boolOrListAt(d, ['hooks', 'beforeSwitch', 0, 'secrets'])).toBe(true)
+    expect(boolOrListAt(d, ['hooks', 'beforeSwitch', 1, 'secrets'])).toEqual(['DB_PWD'])
+    expect(boolOrListAt(d, ['hooks', 'beforeSwitch', 0, 'missing'])).toBeUndefined()
+
+    const outEmptyList = edit(src, (doc) => setList(doc, ['apps', 0, 'service', 'archiveLogs'], [], 2, false, true))
+    expect(outEmptyList).toContain('      archiveLogs: []\n')
+    expect(listAt(parse(outEmptyList), ['apps', 0, 'service', 'archiveLogs'])).toEqual([])
+
+    const outSetEmpty = edit(src, (doc) => setEmptyList(doc, ['apps', 0, 'service', 'archiveLogs']))
+    expect(outSetEmpty).toContain('      archiveLogs: []\n')
+
+    const outEmptyMap = edit(src, (doc) => setEmptyMap(doc, ['apps', 0, 'artifact', 'verify', 'springBoot']))
+    expect(outEmptyMap).toContain('springBoot: {}')
+    expect(parse(outEmptyMap).toJS().apps[0].artifact.verify.springBoot).toEqual({})
   })
 })
 

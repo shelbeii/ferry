@@ -258,6 +258,18 @@ export interface Connection {
   auth: 'key' | 'password'
   identityFile: string
   hostKey: string
+  jump?: string | { ref?: string; host?: string; port?: number; user?: string; auth?: string; identityFile?: string; hostKey?: string; proxy?: string }
+  proxy?: string
+}
+
+export interface SSHConfigHost {
+  alias: string
+  hostName: string
+  port: number
+  user?: string
+  identityFile?: string
+  proxyJump?: string
+  ignoredProxyCommand?: boolean
 }
 
 /** 服务器上目录里的一项（ferry files ls） */
@@ -293,7 +305,7 @@ export interface FileAccess { identity: string; exists: boolean; read: boolean; 
 /** 按需统计的逻辑大小，目录内部符号链接不展开。 */
 export interface RemoteFileSize { path: string; bytes: number; dir: boolean }
 
-/** 只读文本预览（ferry files preview）；content 最多读取服务器文件的前 limit 字节。 */
+/** 只读文本或图片预览（ferry files preview）；文本 content 最多读取服务器文件的前 limit 字节。 */
 export interface FilePreview {
   identity?: string
   path: string
@@ -309,6 +321,40 @@ export interface FilePreview {
   lineEnding: 'LF' | 'CRLF' | 'CR'
   readOnly?: string
   backup?: boolean
+  imageMime?: string
+  imageData?: string
+}
+
+/** 远端文件搜索单条匹配（ferry files search） */
+export interface FileSearchMatch {
+  path: string
+  dir?: boolean
+  line?: number
+  preview?: string
+}
+
+/** 远端文件搜索结果（ferry files search） */
+export interface FileSearchResult {
+  dir: string
+  mode: 'name' | 'content'
+  query: string
+  matches: FileSearchMatch[]
+  truncated?: boolean
+  identity: string
+}
+
+/** SSH 端口转发隧道信息（ferry forward list / open / reverse / socks） */
+export interface ForwardInfo {
+  id?: string
+  kind?: 'local' | 'reverse' | 'socks'
+  local: number
+  remotePort?: number
+  target: string
+  to: string
+  server: string
+  config: string
+  since: string
+  active: number
 }
 
 export class FerryError extends Error {
@@ -336,7 +382,7 @@ export class FerryError extends Error {
 }
 
 export function isSecretKind(kind?: string): boolean {
-  return !!kind && /^(password|passphrase|sudo)-(required|rejected)$/.test(kind)
+  return !!kind && /^(password|passphrase|sudo|mfa)-(required|rejected)$/.test(kind)
 }
 
 /** 与 ferry 的 secret.PasswordEnv 一致：FERRY_PASSWORD_<目标名大写，非字母数字换成 _> */
@@ -384,6 +430,10 @@ export interface LocalTarget {
   auth?: 'key' | 'password'
   /** 私钥；auth 为 key 且没有私钥 = 用默认私钥、ssh-agent */
   identityFile?: string
+  /** 本机覆盖 SSH 代理地址（socks5:// / http://） */
+  proxy?: string
+  /** 本机覆盖跳板机（目标名、user@host:port 或对象） */
+  jump?: string | { ref?: string; host?: string; port?: number; user?: string; auth?: string; identityFile?: string; hostKey?: string; proxy?: string }
   /** 这台服务器上变量的值（只对这台） */
   vars?: Record<string, string>
 }
@@ -784,6 +834,24 @@ export interface ServerMount {
   temporary: boolean
 }
 
+/** ferry speedtest：本机与服务器之间的无落盘网络传输测速结果。 */
+export interface SpeedTestResult {
+  target: string
+  host: string
+  rttMinMs: number
+  rttAvgMs: number
+  rttMaxMs: number
+  jitterMs: number
+  uploadSingleBps: number
+  uploadMultiBps: number
+  streams: number
+  configuredStreams: number
+  multiGain: number
+  downloadBps: number
+  durationMs: number
+  advice?: string
+}
+
 /** ferry who：服务器上连着的 SSH */
 export interface SSHReport {
   priv: 'root' | 'sudo' | 'none'
@@ -805,7 +873,7 @@ export interface PortReport {
   firewall: Firewall
   ports: PortInfo[]
   /** 有 Docker 映射的端口时：能不能在 Docker 的 DOCKER-USER 规则链里拦外部访问 */
-  dockerGuard?: { ok: boolean; iface?: string; why?: string }
+  dockerGuard?: { ok: boolean; iface?: string; ifaces?: string[]; why?: string }
   notes?: string[]
 }
 
@@ -816,15 +884,23 @@ export interface Firewall {
   /** Ferry 能不能放行 / 关闭端口 */
   manage: boolean
   zone?: string
-  /** 不能改的原因 */
+  /** firewalld 活跃区域概览 */
+  zones?: string[]
+  /** 不能改或需注意的原因 */
   why?: string
   /** 放行的规则（给人看） */
   rules?: string[]
+  /** 防火墙原始规则原文（供只读查看） */
+  rawRules?: string
+  /** 持久化方式说明（主要用于 iptables） */
+  persistHint?: string
+  /** 规则中是否含自定义跳转链/集合等无法完全静态判定的内容 */
+  uncertain?: boolean
   /** 装了没开、Ferry 能打开 */
   enable?: boolean
   /** 在运行、Ferry 能关掉 */
   disable?: boolean
-  /** Docker 正在运行（打开、关闭、卸载 firewalld 后要重启它） */
+  /** Docker 正在运行（打开、关闭、卸载 firewalld / iptables 后要重启它） */
   docker?: boolean
   /** 服务器软件包管理器：dnf | yum | apt-get */
   pkgMgr?: string
@@ -890,6 +966,8 @@ export interface PortInfo {
   /** open 放行 | blocked 拦截 | partial 只放行部分来源；空 = 没有防火墙或看不出来 */
   firewall?: '' | 'open' | 'blocked' | 'partial'
   rule?: string
+  /** 只对部分来源放行时的来源 IP / CIDR 列表 */
+  sources?: string[]
   /** 放行只在这次开机有效 */
   temp?: boolean
   /** Docker 映射：容器里的端口 */
@@ -1493,7 +1571,7 @@ export interface AppSettings {
 export interface NotifyChannel {
   id: string
   name: string
-  kind: 'wecom' | 'dingtalk' | 'feishu' | 'webhook'
+  kind: 'wecom' | 'dingtalk' | 'feishu' | 'slack' | 'telegram' | 'email' | 'webhook'
   /** success、failure；空 = 都发 */
   on: string[] | null
   /** 只发这些项目（或「项目/目标」）的；空 = 全部 */
@@ -1502,7 +1580,45 @@ export interface NotifyChannel {
   off: boolean
 }
 
-export const NOTIFY_KINDS: Record<NotifyChannel['kind'], string> = { wecom: '企业微信', dingtalk: '钉钉', feishu: '飞书', webhook: '自定义接口' }
+export const NOTIFY_KINDS: Record<NotifyChannel['kind'], string> = {
+  wecom: '企业微信',
+  dingtalk: '钉钉',
+  feishu: '飞书',
+  slack: 'Slack',
+  telegram: 'Telegram',
+  email: '邮件 (SMTP)',
+  webhook: '自定义接口',
+}
+
+export interface MetricSample {
+  ts: number
+  cpuPct: number
+  memPct: number
+  load1: number
+  load5: number
+  load15: number
+  diskMaxPct: number
+  netRxBps?: number
+  netTxBps?: number
+  problemCount?: number
+}
+
+export interface MonitorEvent {
+  time: string
+  action: 'alert' | 'recovered' | string
+  project?: string
+  target?: string
+  lines: string[]
+  silenced?: boolean
+  delivered: boolean
+  error?: string
+}
+
+export interface MonitorMetricsResult {
+  range: string
+  samples: MetricSample[]
+  events?: MonitorEvent[]
+}
 
 export interface DataDirInfo {
   dir: string
@@ -1611,7 +1727,7 @@ export const AUDIT_GROUPS: { label: string; kinds: Record<string, string> }[] = 
       'software-control': '启停软件', 'software-config': '改软件配置',
     },
   },
-  { label: '防火墙、端口', kinds: { port: '放行 / 关闭端口', 'firewall-on': '打开防火墙', 'firewall-off': '关闭防火墙', 'firewall-install': '安装防火墙', 'firewall-uninstall': '卸载防火墙' } },
+  { label: '防火墙、端口', kinds: { port: '放行 / 关闭端口', 'firewall-on': '打开防火墙', 'firewall-off': '关闭防火墙', 'firewall-install': '安装防火墙', 'firewall-uninstall': '卸载防火墙', 'ssh-kick': '断开 SSH 连接' } },
   {
     label: '告警、备份',
     kinds: {

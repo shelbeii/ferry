@@ -1,13 +1,14 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { CopyDocument, Download, EditPen, Finished, Refresh, Search } from '@element-plus/icons-vue'
+import { CopyDocument, Download, EditPen, Finished, Picture, Refresh, Search } from '@element-plus/icons-vue'
 import { Compartment, EditorState } from '@codemirror/state'
 import { EditorView, drawSelection, highlightSpecialChars, keymap, lineNumbers } from '@codemirror/view'
 import { defaultKeymap, history, historyKeymap } from '@codemirror/commands'
 import { highlightSelectionMatches, openSearchPanel, search, searchKeymap } from '@codemirror/search'
 import { bytes, ferry, FerryError, isSecretKind, type FilePreview, type Running } from '../ferry'
 import { fileHighlightExtensions } from '../fileHighlight'
+import { diffHunks } from '../editor/configDoc'
 import { secretRequest, trustRequest, trustedTick } from '../state'
 import { readCall, ReadCanceled, useReadRequests } from '../readRequests'
 
@@ -44,11 +45,41 @@ const saving = ref(false)
 const auditing = ref(false)
 const saveError = ref('')
 const saved = ref(false)
-const canRead = computed(() => !!data.value && !data.value.unsupported && !loading.value)
+const isImage = computed(() => !!data.value?.imageMime && !!data.value?.imageData && !loading.value)
+const imageSrc = computed(() => (isImage.value ? `data:${data.value!.imageMime};base64,${data.value!.imageData}` : ''))
+const imageZoom = ref<'fit' | '100%' | '50%' | '150%'>('fit')
+const isSvg = computed(() => props.path.toLowerCase().endsWith('.svg'))
+const svgPreview = ref(false)
+const svgDataUrl = computed(() => {
+  if (!isSvg.value || !canRead.value) return ''
+  const src = editing.value ? draft.value : (data.value?.content ?? '')
+  try {
+    const bytes = new TextEncoder().encode(src)
+    let bin = ''
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i])
+    return `data:image/svg+xml;base64,${btoa(bin)}`
+  } catch {
+    return ''
+  }
+})
+const canRead = computed(() => !!data.value && !data.value.unsupported && !isImage.value && !loading.value)
 const canEdit = computed(() => canRead.value && !data.value!.truncated && !!data.value!.revision && !data.value!.readOnly)
 const comparing = ref(false)
+const compareMode = ref<'diff' | 'side'>('diff')
 const normalize = (text: string) => text.replace(/\r\n?/g, '\n')
 const dirty = computed(() => editing.value && draft.value !== normalize(data.value?.content ?? ''))
+const hunks = computed(() => (comparing.value ? diffHunks(normalize(data.value?.content ?? ''), draft.value) : []))
+const diffStats = computed(() => {
+  let added = 0
+  let removed = 0
+  for (const h of hunks.value) {
+    for (const l of h.lines) {
+      if (l.t === '+') added++
+      else if (l.t === '-') removed++
+    }
+  }
+  return { added, removed }
+})
 const wrapping = new Compartment()
 const editMode = new Compartment()
 const highlightMode = new Compartment()
@@ -77,6 +108,8 @@ function cancel() {
   draft.value = ''
   saved.value = false
   saveError.value = ''
+  svgPreview.value = false
+  imageZoom.value = 'fit'
 }
 
 async function load() {
@@ -303,12 +336,24 @@ onBeforeUnmount(() => {
     </div>
     <el-tag v-if="elevated" type="warning" size="small">此文件以 sudo 操作</el-tag>
     <div class="preview-toolbar">
-      <el-button size="small" :icon="EditPen" :disabled="!canEdit || saving" @click="toggleEdit">{{ editing ? '取消编辑' : '编辑' }}</el-button>
-      <el-button v-if="editing" size="small" type="primary" :icon="Finished" :loading="saving" :disabled="!dirty || saving" title="Ctrl+S / ⌘S" @click="save()">保存</el-button>
-      <el-button v-if="editing" size="small" :disabled="!dirty || saving" @click="comparing = true">对比改动</el-button>
-      <el-button size="small" :icon="Search" :disabled="!canRead" @click="find">查找</el-button>
-      <el-button size="small" :icon="CopyDocument" :disabled="!canRead" @click="copy">复制内容</el-button>
-      <el-checkbox v-model="wrap" :disabled="!canRead">自动换行</el-checkbox>
+      <template v-if="isImage">
+        <el-radio-group v-model="imageZoom" size="small">
+          <el-radio-button value="fit">自适应</el-radio-button>
+          <el-radio-button value="50%">50%</el-radio-button>
+          <el-radio-button value="100%">100%</el-radio-button>
+          <el-radio-button value="150%">150%</el-radio-button>
+        </el-radio-group>
+        <el-tag size="small" type="info">{{ data?.imageMime }}</el-tag>
+      </template>
+      <template v-else>
+        <el-button size="small" :icon="EditPen" :disabled="!canEdit || saving" @click="toggleEdit">{{ editing ? '取消编辑' : '编辑' }}</el-button>
+        <el-button v-if="editing" size="small" type="primary" :icon="Finished" :loading="saving" :disabled="!dirty || saving" title="Ctrl+S / ⌘S" @click="save()">保存</el-button>
+        <el-button v-if="editing" size="small" :disabled="!dirty || saving" @click="comparing = true">对比改动</el-button>
+        <el-button v-if="isSvg && canRead" size="small" :icon="Picture" :type="svgPreview ? 'primary' : undefined" @click="svgPreview = !svgPreview">{{ svgPreview ? '源码' : '预览 SVG' }}</el-button>
+        <el-button size="small" :icon="Search" :disabled="!canRead || svgPreview" @click="find">查找</el-button>
+        <el-button size="small" :icon="CopyDocument" :disabled="!canRead" @click="copy">复制内容</el-button>
+        <el-checkbox v-model="wrap" :disabled="!canRead || svgPreview">自动换行</el-checkbox>
+      </template>
       <span class="preview-spacer" />
       <el-button v-if="canTail && data?.truncated && !data.unsupported" size="small" :disabled="loading || saving" @click="toggleTail">{{ data.tail ? '查看开头' : '查看末尾' }}</el-button>
       <el-button size="small" :icon="Refresh" :loading="loading" :disabled="saving" @click="refresh">刷新</el-button>
@@ -324,7 +369,13 @@ onBeforeUnmount(() => {
     <div v-loading="loading" class="preview-body" element-loading-text="正在读取文件…">
       <div v-if="error" class="preview-message" role="alert"><el-alert :title="error" type="error" :closable="false" show-icon /><el-button v-if="canReadAsSudo" type="primary" @click="retryWithSudo">以 sudo 查看</el-button><el-button v-else @click="load">重试</el-button></div>
       <div v-else-if="data?.unsupported" class="preview-message"><el-empty description="暂不支持预览此文件"><p class="muted">{{ data.unsupported }}</p><el-button v-if="downloadable" :icon="Download" :disabled="!!transfer" @click="emit('download', !!elevated)">下载文件</el-button></el-empty></div>
-      <div v-else-if="canRead" ref="host" class="preview-editor" />
+      <div v-else-if="isImage" class="preview-image-wrap">
+        <img :src="imageSrc" :alt="name" class="preview-image" :class="{ fit: imageZoom === 'fit' }" :style="imageZoom !== 'fit' ? { width: imageZoom } : undefined" />
+      </div>
+      <div v-else-if="canRead && isSvg && svgPreview" class="preview-image-wrap">
+        <img :src="svgDataUrl" :alt="name" class="preview-image fit" />
+      </div>
+      <div v-show="canRead && !(isSvg && svgPreview)" ref="host" class="preview-editor" />
     </div>
     <div v-if="transfer" class="preview-xfer">
       <div class="preview-xfer-head">
@@ -335,10 +386,33 @@ onBeforeUnmount(() => {
       <div class="muted small mono">{{ transfer.file }} {{ transfer.total ? `${bytes(transfer.done)} / ${bytes(transfer.total)}` : '' }}</div>
     </div>
     <template #footer>
-      <div class="preview-footer"><span class="muted"><span :class="{ 'preview-dirty': dirty && !auditing }">{{ saving ? (auditing ? '文件已写入，正在记录审计…' : '正在保存…') : dirty ? '未保存' : saved ? '已保存' : editing ? '编辑中' : '只读' }}</span><span v-if="data"> · {{ bytes(data.size) }}<span v-if="data.encoding"> · {{ data.encoding }}</span><span v-if="data.truncated"> · {{ data.tail ? '末尾预览' : '开头预览' }}</span><span v-if="saved && data.identity"> · {{ data.identity }}</span><span v-if="canRead && !draft"> · 空文件</span></span></span><el-button :disabled="saving" @click="close">关闭</el-button></div>
+      <div class="preview-footer"><span class="muted"><span :class="{ 'preview-dirty': dirty && !auditing }">{{ saving ? (auditing ? '文件已写入，正在记录审计…' : '正在保存…') : dirty ? '未保存' : saved ? '已保存' : editing ? '编辑中' : isImage ? '图片预览' : '只读' }}</span><span v-if="data"> · {{ bytes(data.size) }}<span v-if="data.encoding"> · {{ data.encoding }}</span><span v-if="data.imageMime"> · {{ data.imageMime }}</span><span v-if="data.truncated"> · {{ data.tail ? '末尾预览' : '开头预览' }}</span><span v-if="saved && data.identity"> · {{ data.identity }}</span><span v-if="canRead && !draft"> · 空文件</span></span></span><el-button :disabled="saving" @click="close">关闭</el-button></div>
     </template>
   </el-dialog>
-  <el-dialog v-model="comparing" title="对比改动" width="min(1180px, 94vw)" append-to-body top="5vh"><div class="compare"><section><strong>服务器原内容</strong><pre>{{ normalize(data?.content ?? '') }}</pre></section><section><strong>当前编辑内容</strong><pre>{{ draft }}</pre></section></div></el-dialog>
+  <el-dialog v-model="comparing" title="对比改动" width="min(1180px, 94vw)" append-to-body top="5vh">
+    <div class="compare-head">
+      <div class="compare-stats">
+        <span class="diff-stat-add">+{{ diffStats.added }} 行</span>
+        <span class="diff-stat-del">-{{ diffStats.removed }} 行</span>
+      </div>
+      <el-radio-group v-model="compareMode" size="small">
+        <el-radio-button value="diff">差异高亮</el-radio-button>
+        <el-radio-button value="side">左右全文</el-radio-button>
+      </el-radio-group>
+    </div>
+    <div v-if="compareMode === 'diff'" class="diff-box">
+      <el-empty v-if="!hunks.length" description="没有内容变动" :image-size="50" />
+      <div v-for="(h, hi) in hunks" :key="hi" class="diff-hunk">
+        <div v-if="hi > 0" class="diff-sep">···</div>
+        <div v-for="(l, li) in h.lines" :key="li" class="diff-line" :class="l.t === '+' ? 'add' : l.t === '-' ? 'del' : 'ctx'">
+          <span class="diff-no">{{ l.no }}</span>
+          <span class="diff-mark">{{ l.t }}</span>
+          <span class="diff-text">{{ l.text }}</span>
+        </div>
+      </div>
+    </div>
+    <div v-else class="compare"><section><strong>服务器原内容</strong><pre>{{ normalize(data?.content ?? '') }}</pre></section><section><strong>当前编辑内容</strong><pre>{{ draft }}</pre></section></div>
+  </el-dialog>
 </template>
 
 <style scoped>
@@ -351,6 +425,23 @@ onBeforeUnmount(() => {
 .preview-notice { margin-bottom: 10px; }
 .preview-body { height: min(62vh, 680px); min-height: 220px; border: 1px solid var(--el-border-color); border-radius: 6px; overflow: hidden; }
 .preview-editor { height: 100%; }
+.preview-image-wrap {
+  height: 100%;
+  overflow: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  box-sizing: border-box;
+  background-image: linear-gradient(45deg, var(--el-fill-color-light) 25%, transparent 25%),
+    linear-gradient(-45deg, var(--el-fill-color-light) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, var(--el-fill-color-light) 75%),
+    linear-gradient(-45deg, transparent 75%, var(--el-fill-color-light) 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+}
+.preview-image { display: block; border-radius: 4px; box-shadow: 0 2px 12px rgba(0, 0, 0, 0.14); }
+.preview-image.fit { max-width: 100%; max-height: 100%; object-fit: contain; }
 .preview-message { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; box-sizing: border-box; padding: 24px; overflow-y: auto; }
 .preview-message p { max-width: 540px; line-height: 1.7; }
 .preview-message :deep(.el-alert__title) { overflow-wrap: anywhere; }
@@ -359,6 +450,20 @@ onBeforeUnmount(() => {
 .preview-footer { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 12px; font-size: 12px; }
 .preview-footer > span { flex-basis: 100%; text-align: center; }
 .preview-dirty { color: var(--el-color-warning); }
+.compare-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+.compare-stats { display: flex; gap: 12px; font-family: Consolas, monospace; font-size: 13px; font-weight: 600; }
+.diff-stat-add { color: var(--el-color-success); }
+.diff-stat-del { color: var(--el-color-danger); }
+.diff-box { max-height: 66vh; overflow: auto; border: 1px solid var(--el-border-color); border-radius: 6px; background: var(--el-bg-color); font: 12.5px/1.6 'SF Mono', Menlo, Consolas, monospace; }
+.diff-sep { padding: 2px 12px; background: var(--el-fill-color-light); color: var(--el-text-color-secondary); text-align: center; }
+.diff-line { display: flex; white-space: pre-wrap; word-break: break-all; padding: 0 8px; }
+.diff-line.add { background: color-mix(in srgb, var(--el-color-success) 16%, transparent); }
+.diff-line.del { background: color-mix(in srgb, var(--el-color-danger) 16%, transparent); }
+.diff-no { width: 44px; flex-shrink: 0; text-align: right; padding-right: 10px; color: var(--el-text-color-secondary); user-select: none; }
+.diff-mark { width: 16px; flex-shrink: 0; font-weight: 700; user-select: none; }
+.diff-line.add .diff-mark { color: var(--el-color-success); }
+.diff-line.del .diff-mark { color: var(--el-color-danger); }
+.diff-text { flex: 1; min-width: 0; }
 .compare { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
 .compare section { min-width: 0; }
 .compare pre { max-height: 65vh; overflow: auto; padding: 12px; background: var(--el-fill-color-light); font: 12px/1.6 Consolas, monospace; }

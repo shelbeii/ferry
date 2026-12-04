@@ -11,6 +11,7 @@ import ConfigFields from './ConfigFields.vue'
 import AddAppDialog from './AddAppDialog.vue'
 import AddTargetDialog from './AddTargetDialog.vue'
 import { applyAppSetup, type AppSetup, type DeploymentRequest } from '../../editor/appSetup'
+import type { ConfigWarning } from '../../editor/yamlEditor'
 import { formCtx } from './ctx'
 
 const props = defineProps<{
@@ -19,6 +20,8 @@ const props = defineProps<{
   target?: string
   /** ferry 校验的错误（没有问题时为空） */
   errors: string
+  /** ferry 校验的非阻断提示（如未设置环境变量、未生效字段） */
+  warnings?: ConfigWarning[]
 }>()
 const emit = defineEmits<{ 'update:text': [text: string]; deploy: [request: DeploymentRequest] }>()
 
@@ -40,10 +43,21 @@ function edit(fn: (d: Document) => void) {
 const names = computed(() => {
   const d = doc.value
   const apps = nodeAt(d, ['apps'])
+  const appList: string[] = []
+  const appTypes: Record<string, string> = {}
+  if (isSeq(apps)) {
+    apps.items.forEach((a, i) => {
+      const name = (isMap(a) ? String(a.get('name') ?? '') : '') || `第 ${i + 1} 个`
+      appList.push(name)
+      const t = isMap(a) ? String(a.get('type') ?? '') : ''
+      if (t) appTypes[name] = t
+    })
+  }
   return {
     builds: keysAt(d, ['builds']),
     targets: keysAt(d, ['targets']),
-    apps: isSeq(apps) ? apps.items.map((a, i) => (isMap(a) ? String(a.get('name') ?? '') : '') || `第 ${i + 1} 个`) : [],
+    apps: appList,
+    appTypes,
   }
 })
 
@@ -97,14 +111,22 @@ function itemsOf(s: Section): { key: string | number; title: string; sub: string
     const n = nodeAt(d, ['backups'])
     if (!isSeq(n)) return []
     return n.items.map((_, i) => {
-      const kind = ['mysql', 'postgres', 'paths', 'command'].find((k) => nodeAt(d, ['backups', i, k]) !== undefined)
+      const kind = ['mysql', 'postgres', 'redis', 'mongodb', 'sqlite', 'paths', 'command'].find((k) => nodeAt(d, ['backups', i, k]) !== undefined)
       return { key: i, title: String(scalarAt(d, ['backups', i, 'name']) ?? '') || `第 ${i + 1} 个`, sub: kind ? kindLabel[kind] : '' }
     })
   }
   return []
 }
 
-const kindLabel: Record<string, string> = { mysql: 'MySQL', postgres: 'PostgreSQL', paths: '目录或文件', command: '命令' }
+const kindLabel: Record<string, string> = {
+  mysql: 'MySQL',
+  postgres: 'PostgreSQL',
+  redis: 'Redis',
+  mongodb: 'MongoDB',
+  sqlite: 'SQLite',
+  paths: '目录或文件',
+  command: '命令',
+}
 
 // 选中的那项在文档里的路径和结构说明
 const current = computed<{ path: Path; node: SchemaNode; title: string; appType?: string } | null>(() => {
@@ -148,6 +170,25 @@ const selErrors = computed(() => errorsOf(sel.value.s, sel.value.key))
 // 服务器里报的跟应用有关的问题（如没有运行用户）也算在服务器上，这里只显示一次
 const otherErrors = computed(() => errorLines.value.length - selErrors.value.length)
 
+const warningList = computed(() => props.warnings ?? [])
+
+function warningsOf(s: Section, key?: string | number): string[] {
+  return warningList.value
+    .filter((w) => {
+      const p = w.path ?? ''
+      if (s === 'project') return !w.app && !/^(targets|builds|apps|backups)[.[]/.test(p)
+      if (s === 'builds' || s === 'targets') return p === `${s}.${key}` || p.startsWith(`${s}.${key}.`)
+      const i = key as number
+      const name = s === 'apps' ? names.value.apps[i] : String(scalarAt(doc.value, ['backups', i, 'name']) ?? '')
+      if (s === 'apps' && w.app && name && w.app.toLowerCase() === name.toLowerCase()) return true
+      return p.startsWith(`${s}[${i}]`) || (!!name && (p === `${s}.${name}` || p.startsWith(`${s}.${name}.`)))
+    })
+    .map((w) => (w.path ? `${w.path}：${w.text}` : w.text))
+}
+
+const selWarnings = computed(() => warningsOf(sel.value.s, sel.value.key))
+const otherWarnings = computed(() => Math.max(0, warningList.value.length - selWarnings.value.length))
+
 // ---------------------------------------------------------------- 新增、删除、改名、移动
 
 interface NewField {
@@ -185,9 +226,27 @@ const newFields: Record<Exclude<Section, 'project'>, NewField[]> = {
       placeholder: '如 db、uploads',
       check: (v) => (/^[a-z0-9][a-z0-9-]{0,31}$/.test(v) ? (itemsOf('backups').some((b) => b.title === v) ? `已经有叫 ${v} 的了` : '') : '只能用小写字母、数字、横线'),
     },
-    { key: 'kind', label: '备份什么', values: ['mysql', 'postgres', 'paths', 'command'] },
-    { key: 'value', label: '库名 / 目录 / 命令', placeholder: 'MySQL、PostgreSQL 填库名；目录填服务器上的绝对路径；命令填输出备份内容的命令' },
+    { key: 'kind', label: '备份什么', values: ['mysql', 'postgres', 'redis', 'mongodb', 'sqlite', 'paths', 'command'] },
+    { key: 'value', label: '库名 / 路径 / 命令', placeholder: 'MySQL、PostgreSQL 填库名；SQLite/目录填绝对路径；Redis/MongoDB 可留空使用默认' },
   ],
+}
+
+function backupValueMeta(kind: string): { label: string; placeholder: string; optional?: boolean } {
+  switch (kind) {
+    case 'mysql':
+    case 'postgres':
+      return { label: '库名', placeholder: '如 app_db，或 * 表示全部库' }
+    case 'mongodb':
+      return { label: '库名（可选）', placeholder: '留空或 * 表示全部库', optional: true }
+    case 'redis':
+      return { label: '地址（可选）', placeholder: '留空默认本机 127.0.0.1:6379', optional: true }
+    case 'sqlite':
+      return { label: '文件路径', placeholder: '服务器上的绝对路径，如 /opt/app/data/app.db' }
+    case 'paths':
+      return { label: '目录或文件', placeholder: '服务器上的绝对路径，如 /opt/app/data/uploads' }
+    default:
+      return { label: '备份命令', placeholder: '输出备份内容的命令，如 redis-cli --rdb -' }
+  }
 }
 
 function startAdd(s: Exclude<Section, 'project'>) {
@@ -203,9 +262,12 @@ function confirmAdd() {
   const f = adding.form
   for (const nf of adding.fields) {
     const v = (f[nf.key] ?? '').trim()
-    if (!v) return (adding.err = `要填${nf.label}`)
-    const e = nf.check?.(v)
-    if (e) return (adding.err = e)
+    const opt = adding.s === 'backups' && nf.key === 'value' && backupValueMeta(f.kind).optional
+    if (!v && !opt) return (adding.err = `要填${adding.s === 'backups' && nf.key === 'value' ? backupValueMeta(f.kind).label : nf.label}`)
+    if (v) {
+      const e = nf.check?.(v)
+      if (e) return (adding.err = e)
+    }
   }
   const s = adding.s
   let next: Sel = { s }
@@ -213,7 +275,13 @@ function confirmAdd() {
     if (s === 'builds') addEntry(d, ['builds'], f.name.trim(), { command: f.command.trim() })
     else {
       const v = f.value.trim()
-      const what = f.kind === 'mysql' || f.kind === 'postgres' ? { database: v } : f.kind === 'paths' ? [v] : v
+      let what: unknown
+      if (f.kind === 'mysql' || f.kind === 'postgres') what = { database: v }
+      else if (f.kind === 'mongodb') what = v ? { database: v } : {}
+      else if (f.kind === 'redis') what = v ? { host: v } : {}
+      else if (f.kind === 'sqlite') what = { path: v }
+      else if (f.kind === 'paths') what = [v]
+      else what = v
       next.key = append(d, ['backups'], { name: f.name.trim(), [f.kind]: what })
     }
   })
@@ -350,16 +418,31 @@ const projectExclude = computed(() => ['builds', 'targets', 'apps', 'backups', .
 
 // ---------------------------------------------------------------- 从项目页点进来：定位到字段
 
-/** 选中 path 所在的服务器 / 应用……，滚动到那个字段并闪一下。 */
+/** 选中 path 所在的服务器 / 应用 / 备份 / 项目字段，滚动到那个字段并闪一下。 */
 function focusPath(path: string[]) {
   const [s, key] = path
-  if (s === 'targets' || s === 'builds') sel.value = { s, key }
-  else if (s === 'apps') {
-    const i = names.value.apps.findIndex((a) => a === key)
-    if (i >= 0) sel.value = { s, key: i }
+  if (s === 'targets' || s === 'builds') {
+    folded.delete(s)
+    sel.value = { s, key }
+  } else if (s === 'apps') {
+    folded.delete('apps')
+    const i = /^\d+$/.test(key ?? '') ? Number(key) : names.value.apps.findIndex((a) => a.toLowerCase() === (key ?? '').toLowerCase())
+    if (i >= 0 && i < names.value.apps.length) sel.value = { s, key: i }
+  } else if (s === 'backups') {
+    folded.delete('backups')
+    const list = itemsOf('backups')
+    const i = /^\d+$/.test(key ?? '') ? Number(key) : list.findIndex((b) => b.title.toLowerCase() === (key ?? '').toLowerCase())
+    if (i >= 0 && i < list.length) sel.value = { s, key: i }
+  } else {
+    sel.value = { s: 'project' }
   }
   nextTick(() => {
-    const at = [s, s === 'apps' ? sel.value.key : key, ...path.slice(2)].join('.')
+    const at =
+      s === 'apps' || s === 'backups'
+        ? [s, sel.value.key, ...path.slice(2)].join('.')
+        : s === 'targets' || s === 'builds'
+          ? [s, key, ...path.slice(2)].join('.')
+          : path.join('.')
     const el = panel.value?.querySelector(`[data-path="${CSS.escape(at)}"]`)
     if (!el) return
     el.scrollIntoView({ block: 'center' })
@@ -385,6 +468,7 @@ function isSel(s: Section, key?: string | number) {
         <div class="nav-item" :class="{ on: isSel('project') }" @click="sel = { s: 'project' }">
           <span class="nav-title">项目</span>
           <span v-if="errorsOf('project').length" class="dot" />
+          <span v-else-if="warningsOf('project').length" class="dot warn" />
           <span class="nav-sub mono">{{ scalarAt(doc, ['project']) }}</span>
         </div>
         <template v-for="sec in sections" :key="sec.s">
@@ -400,6 +484,7 @@ function isSel(s: Section, key?: string | number) {
             <div v-for="it in itemsOf(sec.s)" :key="it.key" class="nav-item" :class="{ on: isSel(sec.s, it.key) }" @click="sel = { s: sec.s, key: it.key }">
               <span class="nav-title">{{ it.title }}</span>
               <span v-if="errorsOf(sec.s, it.key).length" class="dot" />
+              <span v-else-if="warningsOf(sec.s, it.key).length" class="dot warn" />
               <span class="nav-sub mono">{{ it.sub }}</span>
             </div>
             <div v-if="!listLen(sec.s)" class="nav-empty" @click="startAdd(sec.s)">还没有{{ sec.label }}，点这里{{ sec.add }}</div>
@@ -435,6 +520,10 @@ function isSel(s: Section, key?: string | number) {
               <div v-for="(e, i) in selErrors" :key="i" class="ev-error">{{ e }}</div>
             </div>
             <div v-if="otherErrors > 0" class="muted small other-errs">其他地方还有 {{ otherErrors }} 个问题（左边标了红点）</div>
+            <div v-if="selWarnings.length" class="warns">
+              <div v-for="(w, i) in selWarnings" :key="i" class="ev-warn">{{ w }}</div>
+            </div>
+            <div v-if="otherWarnings > 0" class="muted small other-errs">其他地方还有 {{ otherWarnings }} 条提示（左边标了黄点，不影响保存）</div>
             <!-- 项目页：服务器、构建、数据备份、应用在左边单独列，这里也列出来，没写的也看得到 -->
             <div v-if="sel.s === 'project'" class="overview">
               <div v-for="sec in sections" :key="sec.s" class="ov-card">
@@ -468,11 +557,20 @@ function isSel(s: Section, key?: string | number) {
     <AddTargetDialog v-else-if="adding.open && adding.s === 'targets'" :text="text" :config="config" @close="adding.open = false" @add="addTarget" />
     <el-dialog v-else v-model="adding.open" :title="sections.find((x) => x.s === adding.s)?.add" width="480px" append-to-body>
       <el-form label-width="120px" @submit.prevent="confirmAdd">
-        <el-form-item v-for="f in adding.fields" :key="f.key" :label="f.label">
+        <el-form-item
+          v-for="f in adding.fields"
+          :key="f.key"
+          :label="adding.s === 'backups' && f.key === 'value' ? backupValueMeta(adding.form.kind).label : f.label"
+        >
           <el-select v-if="f.values" v-model="adding.form[f.key]">
             <el-option v-for="v in f.values" :key="v" :label="adding.s === 'backups' ? kindLabel[v] : v" :value="v" />
           </el-select>
-          <el-input v-else v-model="adding.form[f.key]" :placeholder="f.placeholder" @keyup.enter="confirmAdd" />
+          <el-input
+            v-else
+            v-model="adding.form[f.key]"
+            :placeholder="adding.s === 'backups' && f.key === 'value' ? backupValueMeta(adding.form.kind).placeholder : f.placeholder"
+            @keyup.enter="confirmAdd"
+          />
         </el-form-item>
       </el-form>
       <p class="muted small">其他配置添加后在右边填写。</p>
@@ -598,6 +696,9 @@ function isSel(s: Section, key?: string | number) {
   background: var(--el-color-danger);
   flex: none;
 }
+.dot.warn {
+  background: var(--el-color-warning);
+}
 .panel {
   flex: 1;
   min-width: 0;
@@ -649,6 +750,14 @@ function isSel(s: Section, key?: string | number) {
   padding: 6px 10px;
   border-radius: 6px;
   background: var(--el-color-danger-light-9);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+.warns {
+  margin: 0 0 8px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: var(--el-color-warning-light-9);
   font-size: 12.5px;
   line-height: 1.6;
 }

@@ -4,10 +4,11 @@ import { ElMessage } from 'element-plus'
 import { Search, Close, Loading } from '@element-plus/icons-vue'
 import { bytes, ferryRaw, time, type LogRun, type LogSearch, type Running } from '../ferry'
 import { readCall, ReadCanceled, useReadRequests } from '../readRequests'
+import { buildLogAiPrompt, filterLogLines, type LogLevelFilter } from '../aiRunbooks'
 
 // release：打开时选中这个版本（从「版本/回滚」点进来）；不传 = 当前运行
-const props = defineProps<{ config: string; target: string; app: string; release?: string }>()
-const emit = defineEmits<{ close: [] }>()
+const props = defineProps<{ config: string; target: string; app: string; release?: string; composeServices?: string[] }>()
+const emit = defineEmits<{ close: []; askAi: [prompt: string] }>()
 
 const visible = ref(true)
 let disposed = false
@@ -26,6 +27,9 @@ let rateTimer: ReturnType<typeof setInterval> | undefined
 const stickBottom = ref(true) // 用户没往上翻时才自动滚到底
 const follow = ref(true)
 const file = ref(false)
+const composeService = ref('')
+const levelFilter = ref<LogLevelFilter>('all')
+const quickFilter = ref('')
 const path = ref('') // 日志文件：空 = diagLogs 指定的
 const count = ref(300)
 const error = ref('')
@@ -68,7 +72,24 @@ const loadingText = computed(() => {
   return `正在读取${run}${what}的最后 ${count.value} 行…`
 })
 
-const text = computed(() => lines.value.join('\n'))
+const filteredLines = computed(() => filterLogLines(lines.value, levelFilter.value, quickFilter.value))
+const text = computed(() => filteredLines.value.join('\n'))
+
+function downloadLog() {
+  const blob = new Blob([text.value], { type: 'text/plain;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  const suffix = composeService.value ? `-${composeService.value}` : ''
+  a.download = `${props.app}${suffix}-${props.target}.log`
+  a.click()
+  URL.revokeObjectURL(url)
+}
+
+function askAiAboutLogs() {
+  const src = file.value ? path.value || '文件' : '服务输出'
+  emit('askAi', buildLogAiPrompt(props.app, composeService.value, src, filteredLines.value))
+}
 
 function queue(l: string) {
   incoming.push(l)
@@ -156,6 +177,15 @@ function fileLabel(f: LogRun['files'][number]): string {
   return `${f.path}（${bytes(f.size)}${when}）`
 }
 
+const selectedRunTitle = computed(() => {
+  if (run.value) return runLabel(run.value)
+  return !props.release && !runs.value.some((r) => r.current) ? '当前运行' : ''
+})
+const selectedFileTitle = computed(() => {
+  const f = run.value?.files.find((x) => x.path === path.value)
+  return f ? fileLabel(f) : path.value
+})
+
 async function loadRuns() {
   try {
     const data = await reads.run('runs', s => readCall<LogRun[]>(['logs', props.target, props.app, '-c', props.config, '--runs'], s))
@@ -204,6 +234,7 @@ async function start() {
   if (!isCurrent.value && r) args.push('--release', r.release, '--run', r.id!)
   if (isCurrent.value && follow.value && !isAround) args.push('-f', '--loaded-mark')
   if (file.value) args.push(...(path.value ? ['--log', path.value] : ['--file']))
+  else if (composeService.value) args.push('--service', composeService.value)
   if (file.value && around.value) args.push('--line', String(around.value))
   if (file.value && aroundOffset.value) args.push('--offset', String(aroundOffset.value))
   let first = true
@@ -290,6 +321,8 @@ async function search() {
   if (file.value) {
     if (scope.value === 'all') args.push('--all-files')
     else args.push(...(path.value ? ['--log', path.value] : ['--file']))
+  } else if (composeService.value) {
+    args.push('--service', composeService.value)
   }
   if (matchCase) args.push('--case')
   if (searchAll.value) args.push('--grep-all')
@@ -315,7 +348,7 @@ function clearSearch() {
   result.value = null
   searchError.value = ''
 }
-watch([runKey, file, path, scope, caseSensitive, searchAll], clearSearch)
+watch([runKey, file, path, composeService, scope, caseSensitive, searchAll], clearSearch)
 
 /** 搜索结果点进去：打开那个文件的这一行/偏移附近 */
 function openMatch(m: LogSearch['matches'][number]) {
@@ -387,8 +420,10 @@ onBeforeUnmount(() => {
     <div class="log-context">
       <div class="log-summary">
         <span class="log-state"><i :class="{ live: isCurrent && follow && streaming && !paused }" />{{ loading ? '正在读取日志' : isCurrent && follow ? streaming ? paused ? '显示已暂停' : '持续接收日志' : '接收已结束' : '日志快照' }}</span>
-        <span class="muted">{{ lines.length }} 行已加载</span>
-        <el-button v-if="!result && lines.length" size="small" text @click="copyLog">复制日志</el-button>
+        <span class="muted">{{ filteredLines.length }}<template v-if="filteredLines.length !== lines.length"> / {{ lines.length }}</template> 行已加载</span>
+        <el-button v-if="!result && filteredLines.length" size="small" text @click="copyLog">复制日志</el-button>
+        <el-button v-if="!result && filteredLines.length" size="small" text @click="downloadLog">下载日志</el-button>
+        <el-button v-if="!result && filteredLines.length" size="small" text type="primary" @click="askAiAboutLogs">让 AI 看看</el-button>
         <el-button v-if="!result && !around && !aroundOffset && !stickBottom" size="small" text type="primary" @click="followLatest">回到最新输出</el-button>
       </div>
       <div class="log-notice">
@@ -399,13 +434,7 @@ onBeforeUnmount(() => {
       <el-button size="small" text class="expand-logs" @click="expandedLogs = !expandedLogs">{{ expandedLogs ? '还原宽度' : '展开工作区' }}</el-button>
     </div>
     <div class="bar">
-      <el-select v-model="runKey" size="small" class="run" :loading="!runsLoaded && !runsError" :disabled="noRuns" @change="onRunChange">
-        <el-option v-if="!release && !runs.some((r) => r.current)" value="current" label="当前运行" />
-        <el-option v-for="r in shownRuns" :key="keyOf(r)" :value="keyOf(r)" :label="runLabel(r)">
-          <span :class="{ cur: r.current }">{{ runLabel(r) }}</span>
-        </el-option>
-      </el-select>
-      <el-radio-group v-model="file" size="small" @change="(clearSearch(), reload())">
+      <el-radio-group v-model="file" size="small" class="log-mode" @change="(clearSearch(), reload())">
         <el-tooltip :show-after="HOVER_DELAY" placement="bottom">
           <template #content>
             程序打印到控制台的内容（标准输出 / 错误输出），以及启动、停止、崩溃等服务事件。<br />
@@ -418,12 +447,23 @@ onBeforeUnmount(() => {
           <el-radio-button :value="true">日志文件</el-radio-button>
         </el-tooltip>
       </el-radio-group>
-      <el-select v-if="file" v-model="path" size="small" class="file" placeholder="diagLogs 指定的文件" clearable @change="reload">
-        <el-option v-for="(f, i) in run?.files ?? []" :key="f.path" :value="f.path" :label="fileLabel(f)">
-          <span>{{ fileLabel(f) }}</span>
-          <el-tag v-if="i === 0" size="small" type="success" class="newest">最新</el-tag>
-        </el-option>
-      </el-select>
+      <div class="log-sources">
+        <el-select v-model="runKey" size="small" class="run" :title="selectedRunTitle" :loading="!runsLoaded && !runsError" :disabled="noRuns" @change="onRunChange">
+          <el-option v-if="!release && !runs.some((r) => r.current)" value="current" label="当前运行" />
+          <el-option v-for="r in shownRuns" :key="keyOf(r)" :value="keyOf(r)" :label="runLabel(r)">
+            <span :class="{ cur: r.current }">{{ runLabel(r) }}</span>
+          </el-option>
+        </el-select>
+        <el-select v-if="!file && composeServices?.length" v-model="composeService" size="small" class="svc-select" placeholder="全部 Compose 服务" clearable @change="reload">
+          <el-option v-for="svc in composeServices" :key="svc" :value="svc" :label="`服务：${svc}`" />
+        </el-select>
+        <el-select v-if="file" v-model="path" size="small" class="file" :title="selectedFileTitle" placeholder="diagLogs 指定的文件" clearable @change="reload">
+          <el-option v-for="(f, i) in run?.files ?? []" :key="f.path" :value="f.path" :label="fileLabel(f)">
+            <span>{{ fileLabel(f) }}</span>
+            <el-tag v-if="i === 0" size="small" type="success" class="newest">最新</el-tag>
+          </el-option>
+        </el-select>
+      </div>
       <div class="log-control-group">
       <el-tooltip :show-after="HOVER_DELAY" :disabled="isCurrent" content="以往的运行已经结束，没有新的输出" placement="top">
         <el-checkbox v-model="follow" :disabled="!isCurrent" @change="reload">持续输出</el-checkbox>
@@ -448,6 +488,12 @@ onBeforeUnmount(() => {
       <el-checkbox v-model="caseSensitive" size="small">区分大小写</el-checkbox>
       <el-checkbox v-model="searchAll" size="small" title="大文件默认只搜最近 128MB；勾选后搜完整文件，日志很大时会慢不少">搜索全部历史</el-checkbox>
       <el-button size="small" type="primary" :loading="searching" :disabled="!keyword.trim() || noRuns" @click="search">搜索</el-button>
+      <el-radio-group v-if="!result" v-model="levelFilter" size="small" aria-label="前端日志级别过滤">
+        <el-radio-button value="all">全部</el-radio-button>
+        <el-radio-button value="warn">WARN+</el-radio-button>
+        <el-radio-button value="error">ERROR</el-radio-button>
+      </el-radio-group>
+      <el-input v-if="!result" v-model="quickFilter" size="small" class="quick-filter" placeholder="当前页实时过滤" clearable />
       <span class="muted small">{{ scopeTip }}</span>
     </div>
     <div v-if="run && file && run.dir" class="hint muted">日志文件在服务器上的 <span class="mono">{{ run.dir }}</span> 下</div>
@@ -530,19 +576,38 @@ onBeforeUnmount(() => {
   margin-bottom: 6px;
   flex-wrap: wrap;
 }
+.log-mode {
+  flex-shrink: 0;
+}
+.log-sources {
+  flex: 1 1 280px;
+  min-width: 240px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
 .run {
-  flex: 1 1 300px;
-  min-width: 220px;
-  max-width: 100%;
+  flex: 1 1 0;
+  width: auto;
+  min-width: 0;
 }
 .log-control-group { display: flex; align-items: center; gap: 8px; flex-shrink: 0; white-space: nowrap; }
-.log-control-group .el-input-number { width: 100px; }
+.log-control-group .el-input-number { width: 112px; }
 .log-control-group .el-button { margin-left: 0; }
 .file {
-  width: 420px;
+  flex: 1.15 1 0;
+  width: auto;
+  min-width: 0;
+}
+.svc-select {
+  width: 170px;
+  flex-shrink: 0;
 }
 .kw {
   width: 260px;
+}
+.quick-filter {
+  width: 170px;
 }
 .newest {
   margin-left: 8px;
