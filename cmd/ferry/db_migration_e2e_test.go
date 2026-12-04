@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -358,17 +359,25 @@ func testDatabaseMigration(t *testing.T, name, addr string) {
 	defer autoConn.Close()
 	checkMigrationFixture(t, kind, autoConn)
 
-	// 断点续传（skip）：把 simple 清空，重跑 whole + skip，只补迁 simple，保留 parent 等已迁数据
-	migrationExec(t, autoConn, "DELETE FROM simple")
+	// 断点续传（skip）：在应跳过的表写入仅存在于目标库的哨兵值，再清空 simple 重跑 whole + skip，
+	// 验证：1) Skipped 明确包含非空表；2) 已迁表的目标哨兵值未被覆盖；3) 空表 simple 按主键精确补齐。
+	migrationExec(t, autoConn, "UPDATE a_child SET note = 'target-kept-sentinel' WHERE id = 1", "DELETE FROM simple")
 	skipOpts := dbx.MigrationOptions{TargetDB: autoDB, Whole: true, IfExists: "skip", Concurrency: 2}
 	wantOK(run(planSub, skipOpts))
 	skipRun := run(runSub, skipOpts)
 	wantOK(skipRun)
 	var skipRes dbx.MigrationResult
-	if err := json.Unmarshal(skipRun.Data, &skipRes); err != nil || len(skipRes.Skipped) == 0 {
-		t.Fatalf("skip 续传应跳过已有数据的表：%s %v", skipRun.Data, err)
+	hasSkippedChild := func(list []dbx.MigrationTable) bool {
+		return slices.ContainsFunc(list, func(mt dbx.MigrationTable) bool {
+			return mt.Name == "a_child"
+		})
 	}
-	checkMigrationValue(t, autoConn, "SELECT sum(n) FROM simple", "17")
+	if err := json.Unmarshal(skipRun.Data, &skipRes); err != nil || !hasSkippedChild(skipRes.Skipped) {
+		t.Fatalf("skip 续传应明确跳过 a_child 等已有数据表：%s %v", skipRun.Data, err)
+	}
+	checkMigrationValue(t, autoConn, "SELECT note FROM a_child WHERE id=1", "target-kept-sentinel")
+	checkMigrationValue(t, autoConn, "SELECT n FROM simple WHERE id=1", "7")
+	checkMigrationValue(t, autoConn, "SELECT n FROM simple WHERE id=2", "10")
 
 	// 覆盖模式（replace）：改坏 simple 数据，重跑 replace，应覆盖恢复为源数据
 	migrationExec(t, autoConn, "UPDATE simple SET n = 999")

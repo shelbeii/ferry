@@ -132,16 +132,18 @@ const usage = `ferry —— 后端 / 前端部署工具
   software start|stop|restart|remove|logs|password <目标> <名称>   Ferry 安装的软件
   software templates | template | latest | lib   软件模板、本机的安装包库
   port     <目标>               服务器上的端口（谁在用）和防火墙放行了哪些
-  port     open|close <目标> <端口>[/udp]   用服务器的防火墙（firewalld / ufw）放行 / 关闭端口
+  port     open|close <目标> <端口|起始-结束>[/udp] [--source IP/网段]   用服务器的防火墙（firewalld / ufw / iptables）放行 / 关闭端口
+  port     persist <目标> <端口>[/udp]   将临时放行规则写入永久配置（不中断流量）
   port     check <目标> <端口>… [--timeout 3]   从本机连服务器的端口，看能不能连上
   port     enable <目标> [--allow 8080,443/tcp] [--restart-docker]   打开装了没开的防火墙（先放行 SSH 端口，连不上自动恢复）
   port     disable <目标> [--restart-docker]   关闭正在运行的防火墙（开机不再启动，规则留着）
   port     install <目标> <类型> [--enable] [--allow 80,443/tcp] [--restart-docker] [--network auto|local|server]   安装防火墙（firewalld / ufw / nftables / iptables）
-  port     uninstall <目标> <类型> [--purge] [--restart-docker]   卸载防火墙（需实时身份认证后方可卸载）
+  port     uninstall <目标> <类型> [--purge] [--flush-rules] [--restart-docker]   卸载防火墙（需实时身份认证后方可卸载）
   forward  <目标> <端口> [--host 地址 | --container 名字]   这台电脑上开一个端口（127.0.0.1），经 SSH 转到服务器那边，
                                 服务器不用放行端口（打开控制台、管理面板用）；forward list | close [本机端口] | probe <目标> <端口>…
   who      <目标>               服务器上连着的 SSH：登录用户、来源 IP、连上的时间、在干什么
   server-info <目标>            服务器系统、CPU、内存、Swap、各挂载点容量与 inode、网卡地址（只读）
+  speedtest   <目标> [--streams N] [--duration 1.6s]  测试本机与服务器之间的延迟、抖动、单路/多路上传与下载速度（无落盘）
   who      kick <目标> <PID>…   断开这些 SSH 连接
   logs     <目标> <应用> [-n 200] [-f] [--file | --log <文件>]   当前运行的日志：journald（从这次运行开始），
                                 --file 看 diagLogs 的第一个文件，--log 指定 shared 下的日志文件
@@ -201,10 +203,12 @@ var valueFlags = map[string]bool{"pid": true, "c": true, "config": true, "to": t
 	"version": true, "channel": true, "component": true, "name": true, "dir": true, "port": true, "console-port": true, "memory": true, "grep": true, "context": true, "line": true, "unit": true, "container": true, "host": true, "vhost": true,
 	"variant": true, "package": true, "user": true, "java-dir": true, "in": true, "set": true, "cols": true, "rows": true, "kill": true, "conv": true, "scope": true, "mode": true, "decide": true, "approval": true, "days": true, "max-mb": true, "keep": true, "target": true, "network": true, "model": true, "effort": true, "rewind": true, "out": true, "create-user": true, "note": true, "timeout": true, "allow": true, "id": true, "notify": true, "interval": true, "disk": true, "cert-days": true, "mem": true, "load": true, "ping": true, "keep-files": true, "query": true,
 	"batch": true, "canary": true, "observe": true, "on-failure": true, "kind": true, "actor": true, "project": true, "action": true, "snapshot": true, "app": true,
-	"conf": true, "owner": true, "method": true, "challenge-id": true, "service": true, "spec": true}
+	"conf": true, "owner": true, "method": true, "challenge-id": true, "service": true, "spec": true, "var": true,
+	"range": true, "reason": true, "inode": true, "local-port": true, "depth": true, "source": true,
+	"streams": true, "duration": true}
 
 // repeatFlags 可以写几次的选项：值按行连起来
-var repeatFlags = map[string]bool{"conf": true}
+var repeatFlags = map[string]bool{"conf": true, "var": true}
 var boolFlags = map[string]bool{
 	"share-data":           true,
 	"auto-confirm-warning": true,
@@ -218,10 +222,10 @@ var boolFlags = map[string]bool{
 	"allow-public-perms":   true,
 	"template":             true,
 	"y":                    true, "yes": true, "v": true, "verbose": true, "json": true, "skip-build": true, "full": true,
-	"no-rollback": true, "accept-new-host-key": true, "units": true, "h": true, "help": true, "f": true, "follow": true, "file": true, "write": true, "move": true, "from-env": true, "runs": true, "dry-run": true, "check": true, "keep-perms": true,
-	"public": true, "purge": true, "overwrite": true, "lower-case-tables": true, "main-log": true, "latest": true, "case": true, "all-files": true, "grep-all": true, "all": true, "keep-choice": true, "interrupt": true, "changes": true, "restart-docker": true,
+	"no-rollback": true, "accept-new-host-key": true, "units": true, "h": true, "help": true, "f": true, "follow": true, "file": true, "write": true, "move": true, "from-env": true, "from-stdin": true, "include-direct-db": true, "runs": true, "dry-run": true, "check": true, "keep-perms": true,
+	"public": true, "purge": true, "flush-rules": true, "overwrite": true, "lower-case-tables": true, "main-log": true, "latest": true, "case": true, "all-files": true, "grep-all": true, "all": true, "keep-choice": true, "interrupt": true, "changes": true, "restart-docker": true,
 	"local": true, "fix-parents": true, "allow-changes": true, "major": true, "password": true, "default-key": true, "loaded-mark": true, "background": true, "sign": true, "force": true,
-	"ai": true, "restart": true, "tls": true, "page": true, "facets": true, "all-targets": true, "no-restart": true, "enable": true, "block": true, "parallel": true, "tail": true,
+	"ai": true, "restart": true, "tls": true, "page": true, "facets": true, "all-targets": true, "no-restart": true, "enable": true, "block": true, "parallel": true, "tail": true, "strict": true,
 }
 
 func parseArgs(argv []string) (*cli, error) {
@@ -276,6 +280,7 @@ func (c *cli) has(name string) bool { return c.flags[name] == "true" }
 // cliIO 一次命令的输入输出。命令行下就是本进程的；ferry serve 里每个请求一份。
 type cliIO struct {
 	ctx    context.Context
+	stdin  io.Reader
 	stdout io.Writer
 	stderr io.Writer
 	getenv func(string) string
@@ -447,6 +452,8 @@ func run(argv []string, cio *cliIO) int {
 		return probePrepareCmd(cio, js, fail)
 	case cmd == "connection":
 		return connectionCmd(c, cio, js, con, fail)
+	case cmd == "ssh-config":
+		return sshConfigCmd(c, cio, js, fail)
 	case cmd == "db":
 		return dbCmd(c, cio, js, con, st, fail)
 	case cmd == "forward" && len(c.pos) > 0 && (c.pos[0] == "list" || c.pos[0] == "close" || c.pos[0] == "reach"):
@@ -495,8 +502,28 @@ func run(argv []string, cio *cliIO) int {
 	}
 	var f *config.File
 	if cmd == "validate" && c.has("from-env") {
-		// 编辑器实时校验：内容来自环境变量，相对路径仍按 -c 指定的文件位置计算
+		// 编辑器实时校验：内容来自环境变量（ferry serve 内为内存 map，无 Windows 32KB 上限），相对路径仍按 -c 指定的文件位置计算
 		f, err = config.LoadContent([]byte(cio.getenv("FERRY_CONFIG_CONTENT")), path)
+		if err == nil && f.Kind != config.KindConnections {
+			if l, lerr := config.ReadLocal(f.Project, f.Path); lerr == nil {
+				f.ApplyLocal(l)
+			}
+		}
+	} else if cmd == "validate" && c.has("from-stdin") {
+		in := cio.stdin
+		if in == nil {
+			in = os.Stdin
+		}
+		raw, rerr := io.ReadAll(io.LimitReader(in, 4<<20))
+		if rerr != nil {
+			return fail(rerr)
+		}
+		f, err = config.LoadContent(raw, path)
+		if err == nil && f.Kind != config.KindConnections {
+			if l, lerr := config.ReadLocal(f.Project, f.Path); lerr == nil {
+				f.ApplyLocal(l)
+			}
+		}
 	} else if cmd == "probe" && c.has("from-env") {
 		f, err = config.LoadProbeContent([]byte(cio.getenv("FERRY_CONFIG_CONTENT")), path)
 	} else if serving {
@@ -505,6 +532,17 @@ func run(argv []string, cio *cliIO) int {
 		f, err = config.LoadWithLocal(path)
 	}
 	if err != nil {
+		return fail(err)
+	}
+	cliVars, err := config.ParseVarFlags(c.flags["var"])
+	if err != nil {
+		return fail(err)
+	}
+	var envVars map[string]string
+	if !serving {
+		envVars = config.EnvRuntimeVars(os.Environ())
+	}
+	if f, err = f.WithRuntimeVars(envVars, cliVars); err != nil {
 		return fail(err)
 	}
 	if f.Kind == config.KindConnections && !connCommands[cmd] {
@@ -611,15 +649,26 @@ func run(argv []string, cio *cliIO) int {
 		return aiCmd(e, c, cio, js, st, fail)
 
 	case "validate":
+		specErrs, specWarns := engine.ValidateSpecsDetailed(f)
+		if c.has("strict") {
+			for _, w := range specWarns {
+				specErrs = append(specErrs, errors.New(w.String()))
+			}
+			specWarns = nil
+		}
+		if len(specErrs) > 0 {
+			return fail(errors.Join(specErrs...))
+		}
+		allWarnings := append(append([]config.Warning(nil), f.Warnings...), specWarns...)
 		if js != nil {
 			out := map[string]any{"project": f.Project, "apps": f.AppNames(), "targets": f.TargetNames()}
-			if len(f.Warnings) > 0 {
-				out["warnings"] = f.Warnings
+			if len(allWarnings) > 0 {
+				out["warnings"] = allWarnings
 			}
 			return ok(out)
 		}
 		con.OK("%s：项目 %s，%d 个应用，%d 个目标", f.Path, f.Project, len(f.Apps), len(f.Targets))
-		for _, w := range f.Warnings {
+		for _, w := range allWarnings {
 			con.Warn("%s", w)
 		}
 		return 0
@@ -749,12 +798,19 @@ func run(argv []string, cio *cliIO) int {
 		if err != nil {
 			return fail(err)
 		}
+		if ts := splitTargets(t); len(ts) > 1 {
+			return multiPreflightCmd(e, ts, apps, cio, js, con)
+		}
 		p, err := e.Preflight(t, apps)
 		if err != nil {
 			return fail(err)
 		}
 		if js != nil {
-			return ok(p)
+			js.Result(true, p, nil)
+			if len(p.Problems) > 0 && !cio.served {
+				return 1
+			}
+			return 0
 		}
 		printPreflight(con, p)
 		if len(p.Problems) > 0 {
@@ -871,6 +927,9 @@ func run(argv []string, cio *cliIO) int {
 		if err != nil {
 			return fail(err)
 		}
+		if ts := splitTargets(t); len(ts) > 1 {
+			return multiStatusCmd(e, ts, apps, js, con)
+		}
 		st, err := e.Status(t, apps)
 		if err != nil {
 			return fail(err)
@@ -924,6 +983,9 @@ func run(argv []string, cio *cliIO) int {
 		t, apps, err := targetArgs()
 		if err != nil {
 			return fail(err)
+		}
+		if ts := splitTargets(t); len(ts) > 1 {
+			return multiControlCmd(e, ts, apps, cmd, js, con, fail)
 		}
 		out, err := e.Control(t, apps, cmd)
 		if js != nil {
@@ -1007,6 +1069,9 @@ func run(argv []string, cio *cliIO) int {
 		if err := need(2, "<目标> <应用> [--to <版本ID|legacy>]"); err != nil {
 			return fail(err)
 		}
+		if ts := splitTargets(c.pos[0]); len(ts) > 1 {
+			return multiRollbackCmd(e, ts, c.pos[1], c.flags["to"], js, con, fail)
+		}
 		if err := e.Rollback(c.pos[0], c.pos[1], c.flags["to"]); err != nil {
 			return fail(err)
 		}
@@ -1030,6 +1095,9 @@ func run(argv []string, cio *cliIO) int {
 
 	case "server-info":
 		return serverInfoCmd(c, cio, e, js, fail)
+
+	case "speedtest":
+		return speedTestCmd(c, cio, e, js, fail)
 
 	case "local":
 		return localCmd(c, cio, e, js, con, fail)
@@ -1065,11 +1133,11 @@ const logsLoadedMark = "\x00ferry:loaded"
 
 // connCommands 对「新建连接」保存的服务器能用的命令（它们只登录，不装 agent）。
 var connCommands = map[string]bool{"software": true, "terminal": true, "files": true, "trust": true, "hostkey": true, "secret": true,
-	"pool": true, "disconnect": true, "validate": true, "inspect": true, "ai": true, "probe": true, "who": true, "server-info": true, "forward": true}
+	"pool": true, "disconnect": true, "validate": true, "inspect": true, "ai": true, "probe": true, "who": true, "server-info": true, "speedtest": true, "forward": true}
 
-// filesCmd ferry files ls|size|preview|save|mkdir|mkfile|chmod|mv|rm|upload|download|compress|extract <目标> …
+// filesCmd ferry files ls|search|size|preview|save|mkdir|mkfile|chmod|mv|rm|upload|download|compress|extract <目标> …
 func filesCmd(e *engine.Engine, c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, fail func(error) int) int {
-	usage := errors.New("用法：ferry files ls|access|size|preview|save|mkdir|mkfile|chmod|mv|rm|upload|download|compress|extract <目标> …（ferry help 查看）")
+	usage := errors.New("用法：ferry files ls|search|access|size|preview|save|mkdir|mkfile|chmod|mv|rm|upload|download|compress|extract <目标> …（ferry help 查看）")
 	if len(c.pos) < 2 {
 		return fail(usage)
 	}
@@ -1100,6 +1168,60 @@ func filesCmd(e *engine.Engine, c *cli, cio *cliIO, js *ui.JSON, con *ui.Console
 			}
 		}
 		return done(l, "")
+	case "search":
+		dir := "/"
+		if len(rest) > 0 && strings.TrimSpace(rest[0]) != "" {
+			dir = rest[0]
+		}
+		q := strings.TrimSpace(c.flags["q"])
+		if q == "" {
+			q = strings.TrimSpace(c.flags["query"])
+		}
+		if q == "" && len(rest) > 1 {
+			q = strings.TrimSpace(rest[1])
+		}
+		if q == "" {
+			return fail(errors.New("用法：ferry files search <目标> <目录> --q <关键词> [--mode name|content] [--depth 6] [--limit 100]"))
+		}
+		mode := strings.TrimSpace(c.flags["mode"])
+		if mode == "" {
+			mode = "name"
+		}
+		depth := 0
+		if v := strings.TrimSpace(c.flags["depth"]); v != "" {
+			n, err := strconv.Atoi(v)
+			if err != nil || n <= 0 {
+				return fail(errors.New("--depth 必须是正整数"))
+			}
+			depth = n
+		}
+		limit := 0
+		if v := strings.TrimSpace(c.flags["limit"]); v != "" {
+			n, err := strconv.Atoi(v)
+			if err != nil || n <= 0 {
+				return fail(errors.New("--limit 必须是正整数"))
+			}
+			limit = n
+		}
+		res, err := e.SearchFiles(target, dir, q, mode, depth, limit)
+		if err != nil {
+			return fail(err)
+		}
+		if js == nil {
+			for _, m := range res.Matches {
+				if m.Line > 0 {
+					fmt.Fprintf(cio.stdout, "%s:%d: %s\n", m.Path, m.Line, m.Preview)
+				} else if m.Dir {
+					fmt.Fprintf(cio.stdout, "%s/\n", m.Path)
+				} else {
+					fmt.Fprintln(cio.stdout, m.Path)
+				}
+			}
+			if res.Truncated {
+				con.Warn("结果已截断，仅显示前 %d 条", len(res.Matches))
+			}
+		}
+		return done(res, "")
 	case "access":
 		if len(rest) != 1 {
 			return fail(usage)

@@ -46,7 +46,7 @@ func waitBgAudit(timeout time.Duration) {
 //	ferry db table|rows|count|apply|design|op|exec|query|export|dump|migrate-plan|migrate-run <连接> <库>
 //	ferry db redis-keys|redis-get|redis-edit|redis-cmd <连接> <库编号>（Redis）
 //	ferry db mongo-find|mongo-export <连接> <库>（MongoDB）
-//	ferry db routines|routine|routine-save|backup <连接> <库>（函数、存储过程；备份整个库）
+//	ferry db routines|routine|routine-save|triggers|trigger|trigger-save|backup <连接> <库>（函数、存储过程、触发器；备份整个库）
 //	ferry db queries|query-load|query-save|query-rename|query-delete|backups|backup-delete <连接> <库>（这台电脑上存的查询、备份）
 //
 // 其余参数（表名、条件、SQL、改动……）放在环境变量 FERRY_DB_REQ 里（JSON），连接本身（save、test）放在 FERRY_DB_CONN 里。
@@ -77,12 +77,13 @@ type dbReq struct {
 	Max     int          `json:"max"`
 	Stop    bool         `json:"stop"`
 	// Redis
-	Scan    *dbx.RedisScan       `json:"scan"`
-	Get     *dbx.RedisGet        `json:"get"`
-	Edit    *dbx.RedisEdit       `json:"edit"`
-	Line    string               `json:"line"`    // redis-cmd：一行命令
-	Confirm bool                 `json:"confirm"` // redis-cmd：用户已经确认了危险的命令
-	Mongo   dbx.MongoFindOptions `json:"mongo"`
+	Scan       *dbx.RedisScan       `json:"scan"`
+	Get        *dbx.RedisGet        `json:"get"`
+	Edit       *dbx.RedisEdit       `json:"edit"`
+	Line       string               `json:"line"`    // redis-cmd：一行命令
+	Confirm    bool                 `json:"confirm"` // redis-cmd：用户已经确认了危险的命令
+	Mongo      dbx.MongoFindOptions `json:"mongo"`
+	MongoWrite *dbx.MongoWriteReq   `json:"mongoWrite"`
 	// 导入
 	File         string         `json:"file"`         // import-sql：SQL 文件
 	Continue     bool           `json:"continue"`     // import-sql：出错后接着执行
@@ -112,8 +113,9 @@ type dbReq struct {
 	Via  *dbx.Via            `json:"via"`
 	Cred *engine.DBCredQuery `json:"cred"`
 
-	// 函数、存储过程
+	// 函数、存储过程、触发器
 	Routine *dbx.RoutineRef `json:"routine"`
+	Trigger *dbx.TriggerRef `json:"trigger"`
 	// 保存的查询：名称、原来的名称（改名）、覆盖同名的
 	Name      string `json:"name"`
 	Old       string `json:"old"`
@@ -890,8 +892,40 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 			return fail(err)
 		}
 		return out(r)
+	case "explain":
+		r, err := cl.Explain(ctx, db, req.SQL)
+		if err != nil {
+			return fail(err)
+		}
+		return out(r)
+	case "sqlite-refresh":
+		if cn.Kind != dbx.SQLite || cn.Via == nil {
+			return fail(errors.New("只有经 SSH 连接的远程 SQLite 支持刷新快照"))
+		}
+		if err := cl.RefreshSQLite(ctx); err != nil {
+			return fail(err)
+		}
+		return out(map[string]any{"version": cl.Version, "refreshed": true})
 	case "mongo-find":
 		r, err := cl.MongoDocuments(ctx, db, req.Table, req.Mongo)
+		if err != nil {
+			return fail(err)
+		}
+		return out(r)
+	case "mongo-indexes":
+		r, err := cl.MongoIndexes(ctx, db, req.Table)
+		if err != nil {
+			return fail(err)
+		}
+		return out(map[string]any{"indexes": r})
+	case "mongo-write":
+		if req.MongoWrite == nil {
+			return fail(errors.New("缺少 MongoDB 写操作参数"))
+		}
+		r, err := cl.MongoWrite(ctx, db, req.Table, *req.MongoWrite)
+		if b, merr := json.Marshal(req.MongoWrite); merr == nil {
+			auditDB(req.Table+": "+string(b), err)
+		}
 		if err != nil {
 			return fail(err)
 		}
@@ -902,6 +936,15 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 		}
 		r, err := cl.MongoExport(ctx, db, req.Table, req.Mongo.Filter, req.Out,
 			func(n int64) { rep.Info("已导出 %d 个文档", n) })
+		if err != nil {
+			return fail(err)
+		}
+		return out(r)
+	case "redis-stats":
+		if err := needRedis(); err != nil {
+			return fail(err)
+		}
+		r, err := cl.RedisStats(ctx, req.Limit)
 		if err != nil {
 			return fail(err)
 		}
@@ -1034,6 +1077,28 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 			return fail(err)
 		}
 		return out(map[string]any{})
+	case "triggers":
+		ts, err := cl.Triggers(ctx, db, req.Schema, req.Table)
+		if err != nil {
+			return fail(err)
+		}
+		return out(map[string]any{"triggers": ts})
+	case "trigger":
+		if req.Trigger == nil {
+			return fail(errors.New("没有指定触发器"))
+		}
+		def, err := cl.TriggerDef(ctx, db, *req.Trigger)
+		if err != nil {
+			return fail(err)
+		}
+		return out(map[string]any{"sql": def})
+	case "trigger-save": // trigger 为空是新建
+		err := cl.SaveTrigger(ctx, db, req.Trigger, req.SQL)
+		auditDB(req.SQL, err)
+		if err != nil {
+			return fail(err)
+		}
+		return out(map[string]any{})
 	case "backup": // 备份整个库：导出结构和数据到这台电脑上的备份目录
 		if err := needDB(); err != nil {
 			return fail(err)
@@ -1069,9 +1134,13 @@ func limitedDBCommand(cn *dbx.Conn, sub string) bool {
 	switch sub {
 	case "info", "databases", "tables", "ai-exec", "estimate":
 		return true
-	case "table", "rows", "query", "export":
+	case "table", "rows", "query", "export", "explain":
 		return cn.Kind != dbx.MongoDB
-	case "mongo-find", "mongo-export":
+	case "count":
+		return cn.Kind == dbx.Kingbase
+	case "sqlite-refresh":
+		return cn.Kind == dbx.SQLite
+	case "mongo-find", "mongo-export", "mongo-indexes", "mongo-write":
 		return cn.Kind == dbx.MongoDB
 	}
 	return false

@@ -27,14 +27,16 @@ type connFile struct {
 }
 
 type connTarget struct {
-	Title        string `yaml:"title,omitempty" json:"title"`
-	Host         string `yaml:"host" json:"host"`
-	Port         int    `yaml:"port,omitempty" json:"port"`
-	User         string `yaml:"user,omitempty" json:"user"`
-	Auth         string `yaml:"auth,omitempty" json:"auth"`
-	IdentityFile string `yaml:"identityFile,omitempty" json:"identityFile"`
-	SudoAuth     string `yaml:"sudoAuth,omitempty" json:"sudoAuth,omitempty"`
-	HostKey      string `yaml:"hostKey,omitempty" json:"hostKey"`
+	Title        string           `yaml:"title,omitempty" json:"title"`
+	Host         string           `yaml:"host" json:"host"`
+	Port         int              `yaml:"port,omitempty" json:"port"`
+	User         string           `yaml:"user,omitempty" json:"user"`
+	Auth         string           `yaml:"auth,omitempty" json:"auth"`
+	IdentityFile string           `yaml:"identityFile,omitempty" json:"identityFile"`
+	SudoAuth     string           `yaml:"sudoAuth,omitempty" json:"sudoAuth,omitempty"`
+	HostKey      string           `yaml:"hostKey,omitempty" json:"hostKey"`
+	Jump         *config.JumpSpec `yaml:"jump,omitempty" json:"jump,omitempty"`
+	Proxy        string           `yaml:"proxy,omitempty" json:"proxy,omitempty"`
 }
 
 type connEntry struct {
@@ -139,6 +141,10 @@ func connectionCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, fail func(e
 		}
 		t := in.connTarget
 		t.Host, t.User, t.Title = strings.TrimSpace(t.Host), strings.TrimSpace(t.User), strings.TrimSpace(t.Title)
+		t.Proxy = strings.TrimSpace(t.Proxy)
+		if t.Jump != nil && t.Jump.Empty() {
+			t.Jump = nil
+		}
 		if t.Host == "" {
 			return fail(errors.New("请填写主机"))
 		}

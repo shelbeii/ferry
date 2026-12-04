@@ -14,12 +14,17 @@ import (
 )
 
 var forwardUsage = errors.New(`用法：
-  ferry forward <目标> <端口> [--host 127.0.0.1] [--container 名字]
+  ferry forward <目标> <端口> [--host 127.0.0.1] [--container 名字] [--local-port 端口]
                                   这台电脑上开一个端口（只监听 127.0.0.1），经 SSH 转到服务器那边的地址；
+                                  --local-port：指定本机监听端口（默认自动分配）；
                                   --container：端口只在容器里、没映射到主机时，连容器的 IP。
                                   命令行下一直转发到按 Ctrl+C；桌面版里空闲 30 分钟后自动关掉
+  ferry forward reverse <目标> <远端端口> <本机地址:端口> [--host 127.0.0.1]
+                                  反向转发（-R）：在服务器监听端口，转到本机开发服务（如 127.0.0.1:3000）
+  ferry forward socks <目标> [--local-port 1080]
+                                  动态 SOCKS5 代理（-D）：经 SSH 访问服务器内网
   ferry forward list              开着的转发（桌面版）
-  ferry forward close [<本机端口>]  关掉转发（不写端口 = 全部）
+  ferry forward close [<本机端口|隧道ID>]  关掉转发（不写 = 全部）
   ferry forward probe <目标> <端口>…  从这台电脑直接连服务器的这些端口，看能不能连上
   ferry forward reach <域名> <端口>  这台电脑能不能解析这个域名、连上端口
   ferry forward <目标> <端口> --vhost <域名> [--tls]   按域名转发网站（nginx 一个端口上有几个网站时）：请求里的 Host 换成域名
@@ -27,29 +32,78 @@ var forwardUsage = errors.New(`用法：
 
 var reVHost = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$`)
 
-// forwardCmd ferry forward …（「软件」页「打开网页」经 SSH 转发用）。
+// forwardCmd ferry forward …（「软件」页「打开网页」与 SSH 隧道管理用）。
 func forwardCmd(c *cli, cio *cliIO, e *engine.Engine, js *ui.JSON, con *ui.Console, fail func(error) int) int {
 	ok := func(data any) int { return ok0(js, data) }
 	if len(c.pos) == 0 {
 		return fail(forwardUsage)
 	}
+	parseLocalPort := func() (int, error) {
+		if v := strings.TrimSpace(c.flags["local-port"]); v != "" {
+			p, err := strconv.Atoi(v)
+			if err != nil || p <= 0 || p > 65535 {
+				return 0, errors.New("--local-port 要写 1～65535 的端口")
+			}
+			return p, nil
+		}
+		return 0, nil
+	}
 	switch c.pos[0] {
 	case "list":
 		return ok(engine.Forwards())
 	case "close":
-		local := 0
+		n := 0
 		if len(c.pos) > 1 {
-			n, err := strconv.Atoi(c.pos[1])
-			if err != nil {
-				return fail(forwardUsage)
+			if p, err := strconv.Atoi(c.pos[1]); err == nil {
+				n = engine.CloseForwards(p)
+			} else {
+				n = engine.CloseForwardByID(c.pos[1])
 			}
-			local = n
+		} else {
+			n = engine.CloseForwards(0)
 		}
-		n := engine.CloseForwards(local)
 		if js == nil {
 			con.OK("关掉了 %d 个转发", n)
 		}
 		return ok(map[string]int{"closed": n})
+	case "reverse":
+		if len(c.pos) < 4 {
+			return fail(forwardUsage)
+		}
+		remotePort, err := strconv.Atoi(c.pos[2])
+		if err != nil {
+			return fail(errors.New("远端端口不对：" + c.pos[2]))
+		}
+		info, err := e.OpenReverseForward(c.pos[1], c.flags["host"], remotePort, c.pos[3])
+		if err != nil {
+			return fail(err)
+		}
+		if cio.served {
+			return ok(info)
+		}
+		con.OK("已开启反向转发：%s（经 %s），按 Ctrl+C 停止", info.To, info.Server)
+		<-cio.ctx.Done()
+		engine.CloseForwardByID(info.ID)
+		return 0
+	case "socks":
+		if len(c.pos) < 2 {
+			return fail(forwardUsage)
+		}
+		lp, err := parseLocalPort()
+		if err != nil {
+			return fail(err)
+		}
+		info, err := e.OpenSocksForward(c.pos[1], lp)
+		if err != nil {
+			return fail(err)
+		}
+		if cio.served {
+			return ok(info)
+		}
+		con.OK("已开启 SOCKS5 代理：socks5://127.0.0.1:%d（经 %s），按 Ctrl+C 停止", info.Local, info.Server)
+		<-cio.ctx.Done()
+		engine.CloseForwardByID(info.ID)
+		return 0
 	case "accounts", "save-account", "forget-account":
 		// 网页登录用的账号（带密码）：只给桌面版
 		if !cio.served {
@@ -122,7 +176,11 @@ func forwardCmd(c *cli, cio *cliIO, e *engine.Engine, js *ui.JSON, con *ui.Conso
 	if err != nil {
 		return fail(forwardUsage)
 	}
-	spec := engine.ForwardSpec{Target: c.pos[0], Host: c.flags["host"], Port: port, Container: c.flags["container"],
+	lp, err := parseLocalPort()
+	if err != nil {
+		return fail(err)
+	}
+	spec := engine.ForwardSpec{Target: c.pos[0], Host: c.flags["host"], Port: port, LocalPort: lp, Container: c.flags["container"],
 		VHost: strings.ToLower(strings.TrimSpace(c.flags["vhost"])), TLS: c.has("tls")}
 	if spec.VHost != "" && !reVHost.MatchString(spec.VHost) {
 		return fail(errors.New("--vhost 要写域名"))
@@ -140,6 +198,6 @@ func forwardCmd(c *cli, cio *cliIO, e *engine.Engine, js *ui.JSON, con *ui.Conso
 	// 命令行：一直转发到被打断
 	con.OK("已转发：127.0.0.1:%d → %s（经 %s），按 Ctrl+C 停止", info.Local, info.To, info.Server)
 	<-cio.ctx.Done()
-	engine.CloseForwards(info.Local)
+	engine.CloseForwardByID(info.ID)
 	return 0
 }

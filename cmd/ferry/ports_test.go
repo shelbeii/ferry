@@ -29,6 +29,27 @@ func TestPortInstallFlagParsing(t *testing.T) {
 	if c2.flags["method"] != "ssh-password" || c2.flags["challenge-id"] != "abc123" || !c2.has("json") {
 		t.Fatalf("uninstall-auth 参数解析异常：%v", c2.flags)
 	}
+	c3, err := parseArgs([]string{"port", "open", "prod", "8000-8100/udp", "--source", "10.0.0.0/8", "-y"})
+	if err != nil {
+		t.Fatalf("port open --source parseArgs 失败：%v", err)
+	}
+	if c3.flags["source"] != "10.0.0.0/8" || c3.pos[3] != "8000-8100/udp" {
+		t.Fatalf("port open 参数解析异常：%v %v", c3.pos, c3.flags)
+	}
+	c4, err := parseArgs([]string{"port", "uninstall", "prod", "iptables", "--flush-rules", "--purge"})
+	if err != nil {
+		t.Fatalf("port uninstall --flush-rules parseArgs 失败：%v", err)
+	}
+	if !c4.has("flush-rules") || !c4.has("purge") {
+		t.Fatalf("port uninstall 参数解析异常：%v", c4.flags)
+	}
+	lo, hi, pr, err := parsePortRangeArg("8000-8100/udp")
+	if err != nil || lo != 8000 || hi != 8100 || pr != "udp" {
+		t.Fatalf("parsePortRangeArg 异常：%d %d %s %v", lo, hi, pr, err)
+	}
+	if _, _, _, err := parsePortRangeArg("9000-8000/tcp"); err == nil {
+		t.Fatal("倒置端口范围应报错")
+	}
 }
 
 func TestPortUninstallJSONRequiresAuthToken(t *testing.T) {

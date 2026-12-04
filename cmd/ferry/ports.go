@@ -16,8 +16,10 @@ import (
 
 var portUsage = errors.New(`用法：
   ferry port <目标>                           服务器上的端口（谁在用、监听哪些地址）和防火墙放行了哪些
-  ferry port open|close <目标> <端口>[/udp]    用服务器的防火墙（firewalld / ufw）放行 / 关闭端口（运行时和永久配置一起改）；
+  ferry port open|close <目标> <端口|起始-结束>[/udp] [--source IP/网段]
+                                             用服务器的防火墙（firewalld / ufw / iptables）放行 / 关闭端口（运行时和永久配置一起改）；
                                              Docker 映射的端口在 Docker 的 DOCKER-USER 规则链里拦外部访问（开机自动加回）
+  ferry port persist <目标> <端口>[/udp]      将仅在运行时的临时放行规则直接写入永久配置（不中断流量）
   ferry port check <目标> <端口>… [--timeout 3]  从本机连服务器的这些端口，看能不能连上（不改动服务器）
   ferry port enable <目标> [--allow 8080,443/tcp] [--restart-docker]
                                              打开装了没开的防火墙：先放行 SSH 端口和 --allow 的端口；
@@ -26,8 +28,8 @@ var portUsage = errors.New(`用法：
   ferry port install <目标> <类型> [--enable] [--allow 80,443/tcp] [--restart-docker] [--network auto|local|server] [--allow-changes]
                                              安装防火墙（类型：firewalld | ufw | nftables | iptables）；
                                              默认仅安装不启用；加上 --enable 时安装后按防锁死流程立即打开（仅 firewalld / ufw）
-  ferry port uninstall <目标> <类型> [--purge] [--restart-docker]
-                                             卸载防火墙（必须实时身份认证后方可卸载）；--purge 同时清除配置文件`)
+  ferry port uninstall <目标> <类型> [--purge] [--flush-rules] [--restart-docker]
+                                             卸载防火墙（必须实时身份认证后方可卸载）；--purge 同时清除配置文件；--flush-rules 同步清空内核拦截规则`)
 
 // portCmd ferry port <目标> | open | close | check | enable | disable | install | uninstall | uninstall-challenge | uninstall-auth。
 func portCmd(c *cli, cio *cliIO, e *engine.Engine, js *ui.JSON, con *ui.Console, fail func(error) int) int {
@@ -161,6 +163,7 @@ func portCmd(c *cli, cio *cliIO, e *engine.Engine, js *ui.JSON, con *ui.Console,
 		rep, err := e.FirewallUninstall(target, engine.FirewallUninstallOptions{
 			Kind:          kind,
 			Purge:         c.has("purge"),
+			FlushRules:    c.has("flush-rules"),
 			RestartDocker: c.has("restart-docker"),
 			Token:         token,
 		})
@@ -173,22 +176,36 @@ func portCmd(c *cli, cio *cliIO, e *engine.Engine, js *ui.JSON, con *ui.Console,
 		con.OK("防火墙已卸载（%s）", kind)
 		return 0
 
-	case "open", "close":
+	case "open", "close", "persist":
 		if len(c.pos) < 3 {
 			return fail(portUsage)
 		}
-		port, pr, err := parsePortArg(c.pos[2])
+		port, end, pr, err := parsePortRangeArg(c.pos[2])
 		if err != nil {
 			return fail(err)
 		}
-		rep, err := e.PortSet(c.pos[1], port, pr, sub)
+		src := strings.TrimSpace(c.flags["source"])
+		rep, err := e.PortSetWithOptions(c.pos[1], engine.PortSetOptions{
+			Port:   port,
+			End:    end,
+			Proto:  pr,
+			Action: sub,
+			Source: src,
+		})
 		if err != nil {
 			return fail(err)
 		}
 		if js != nil {
 			return ok(rep)
 		}
-		con.OK("%s %d/%s 完成", map[string]string{"open": "放行", "close": "关闭"}[sub], port, pr)
+		what := fmt.Sprintf("%d/%s", port, pr)
+		if end > port {
+			what = fmt.Sprintf("%d-%d/%s", port, end, pr)
+		}
+		if src != "" {
+			what += "（来源 " + src + "）"
+		}
+		con.OK("%s %s 完成", map[string]string{"open": "放行", "close": "关闭", "persist": "持久化"}[sub], what)
 		return 0
 
 	case "check":
@@ -334,6 +351,27 @@ func parsePortArg(s string) (int, string, error) {
 	return n, pr, nil
 }
 
+// parsePortRangeArg 8080、8080/tcp、8000-8100/tcp、53/udp。
+func parsePortRangeArg(s string) (int, int, string, error) {
+	p, pr, _ := strings.Cut(strings.TrimSpace(s), "/")
+	if pr == "" {
+		pr = "tcp"
+	}
+	if pr != "tcp" && pr != "udp" {
+		return 0, 0, "", fmt.Errorf("端口无效：%s（协议只能是 tcp 或 udp）", s)
+	}
+	a, b, isRange := strings.Cut(p, "-")
+	lo, err1 := strconv.Atoi(a)
+	hi, err2 := lo, error(nil)
+	if isRange {
+		hi, err2 = strconv.Atoi(b)
+	}
+	if err1 != nil || err2 != nil || lo < 1 || hi > 65535 || lo > hi {
+		return 0, 0, "", fmt.Errorf("端口无效：%s（写 8080、8080/tcp、8000-8100/tcp 或 53/udp）", s)
+	}
+	return lo, hi, pr, nil
+}
+
 func printPorts(con *ui.Console, rep *proto.PortReport) {
 	fw := rep.Firewall
 	switch {
@@ -341,6 +379,9 @@ func printPorts(con *ui.Console, rep *proto.PortReport) {
 		con.Info("防火墙：firewalld（区域 %s）", fw.Zone)
 	case fw.Active:
 		con.Info("防火墙：%s", fw.Kind)
+	}
+	if fw.PersistHint != "" {
+		con.Info("%s", fw.PersistHint)
 	}
 	if fw.Why != "" {
 		con.Warn("%s", fw.Why)
@@ -364,7 +405,11 @@ func printPorts(con *ui.Console, rep *proto.PortReport) {
 		if p.SSH {
 			who = strings.TrimSpace(who + "（SSH）")
 		}
-		state := map[string]string{"open": "放行", "blocked": "拦截", "partial": "部分来源", "": "—"}[p.Firewall]
+		emptyState := "—"
+		if fw.Active {
+			emptyState = "看不出来"
+		}
+		state := map[string]string{"open": "放行", "blocked": "拦截", "partial": "部分来源", "": emptyState}[p.Firewall]
 		switch {
 		case localOnly(p.Listen):
 			state = "只监听本机" // 防火墙怎么设外部都连不上

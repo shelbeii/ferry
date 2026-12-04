@@ -297,7 +297,7 @@ func aiCmd(e *engine.Engine, c *cli, cio *cliIO, js *ui.JSON, st settings.Settin
 		reason = strings.TrimSpace(c.flags["reason"])
 	}
 	r, err := e.AIChat(c.pos[0], engine.AIOptions{Conv: c.flags["conv"], Message: msg, Images: images, Decide: decide, Reason: reason, Mode: c.flags["mode"],
-		ApprovalID: c.flags["approval"], ShareData: c.has("share-data"), Rewind: rewind, Secrets: secrets, Model: cfg, Emit: emit,
+		ApprovalID: c.flags["approval"], ShareData: c.has("share-data"), IncludeDirectDB: c.has("include-direct-db"), Rewind: rewind, Secrets: secrets, Model: cfg, Emit: emit,
 		AutoConfirmWarning: c.has("auto-confirm-warning"), AutoConfirmDanger: c.has("auto-confirm-danger")})
 	if err != nil {
 		if js != nil {

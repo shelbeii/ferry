@@ -11,9 +11,9 @@ import (
 	"github.com/captain/ferry/internal/ui"
 )
 
-const backupUsage = "用法：ferry backup <目标> [status | on | off | run [名字] | list [名字] | restore <名字> <文件> [--force] | delete <名字> <文件> | download <名字> <文件> [本机目录] | remote <名字> | fetch <名字> <文件>]"
+const backupUsage = "用法：ferry backup <目标> [status | on | off | run [名字] | list [名字] | verify [名字 [文件]] | retry-upload [名字] | restore <名字> <文件> [--force] | delete <名字> <文件> | download <名字> <文件> [本机目录] | remote <名字> | fetch <名字> <文件>]"
 
-// backupCmd 数据备份：配置里的 backups 在服务器上打开后按时备份；手动备份、恢复、下载到本机。
+// backupCmd 数据备份：配置里的 backups 在服务器上打开后按时备份；手动备份、校验、恢复、下载到本机。
 func backupCmd(c *cli, e *engine.Engine, js *ui.JSON, con *ui.Console, fail func(error) int) int {
 	if len(c.pos) == 0 {
 		return fail(errors.New(backupUsage))
@@ -34,8 +34,12 @@ func backupCmd(c *cli, e *engine.Engine, js *ui.JSON, con *ui.Console, fail func
 		if len(c.pos) > 2 {
 			return fail(errors.New(backupUsage))
 		}
-	case "run", "list":
+	case "run", "list", "retry-upload":
 		if len(c.pos) > 3 {
+			return fail(errors.New(backupUsage))
+		}
+	case "verify":
+		if len(c.pos) > 4 {
 			return fail(errors.New(backupUsage))
 		}
 	case "remote":
@@ -68,13 +72,21 @@ func backupCmd(c *cli, e *engine.Engine, js *ui.JSON, con *ui.Console, fail func
 	}
 	st, err := e.Backup(c.pos[0], action, o)
 	if err != nil {
-		if js == nil && len(st.Items) > 0 {
-			printBackup(con, st)
+		if js == nil {
+			if action == "verify" && len(st.Verified) > 0 {
+				printBackupVerify(con, st.Verified)
+			} else if len(st.Items) > 0 {
+				printBackup(con, st)
+			}
 		}
 		return fail(err)
 	}
 	if js != nil {
 		return ok0(js, st)
+	}
+	if action == "verify" {
+		printBackupVerify(con, st.Verified)
+		return 0
 	}
 	if action == "list" || action == "delete" || action == "remote" || action == "fetch" {
 		if action == "fetch" {
@@ -87,6 +99,24 @@ func backupCmd(c *cli, e *engine.Engine, js *ui.JSON, con *ui.Console, fail func
 	return 0
 }
 
+func printBackupVerify(con *ui.Console, list []proto.BackupVerifyResult) {
+	if len(list) == 0 {
+		fmt.Println("没有可校验的备份文件")
+		return
+	}
+	for _, r := range list {
+		sha := r.ActualSHA
+		if len(sha) > 12 {
+			sha = sha[:12]
+		}
+		if r.OK {
+			con.OK("%s/%s 校验通过（sha256:%s，gzip 完整）", r.Item, r.File, sha)
+		} else {
+			con.Error("%s/%s 校验失败：%s", r.Item, r.File, r.Error)
+		}
+	}
+}
+
 func printBackup(con *ui.Console, st proto.BackupStatus) {
 	if len(st.Items) == 0 {
 		fmt.Println("配置里没有 backups（要备份什么）：见 docs/config.md 的「数据备份」")
@@ -97,8 +127,19 @@ func printBackup(con *ui.Console, st proto.BackupStatus) {
 	} else {
 		fmt.Println("数据备份：没开（不定时备份、部署前也不备份；ferry backup <目标> on 打开。手动备份、恢复照样能用）")
 	}
+	if st.PendingUploads > 0 {
+		con.Warn("有 %d 份异地备份待补传：可运行 ferry backup <目标> retry-upload 立即补传", st.PendingUploads)
+	}
 	for _, it := range st.Items {
-		what := map[string]string{"mysql": "MySQL " + it.Database, "postgres": "PostgreSQL " + it.Database, "paths": strings.Join(it.Paths, "、"), "command": "命令"}[it.Kind]
+		what := map[string]string{
+			"mysql":    "MySQL " + it.Database,
+			"postgres": "PostgreSQL " + it.Database,
+			"redis":    "Redis",
+			"mongodb":  "MongoDB " + it.Database,
+			"sqlite":   "SQLite " + it.SQLitePath,
+			"paths":    strings.Join(it.Paths, "、"),
+			"command":  "命令",
+		}[it.Kind]
 		when := calendarText(it.OnCalendar)
 		if it.BeforeDeploy {
 			when += "、部署前"
@@ -108,7 +149,17 @@ func printBackup(con *ui.Console, st proto.BackupStatus) {
 			fmt.Printf("  下次：%s\n", it.Next)
 		}
 		if it.Upload != nil {
-			fmt.Printf("  异地：s3://%s/%s%s/（%s，留 %d 份）\n", it.Upload.Bucket, it.Upload.Prefix, it.Name, map[bool]string{true: "加密", false: "不加密"}[it.Upload.Encrypt], it.Upload.Keep)
+			enc := "不加密"
+			if len(it.Upload.Recipients) > 0 {
+				enc = "防勒索公钥加密"
+			} else if it.Upload.Encrypt {
+				enc = "口令加密"
+			}
+			keepText := fmt.Sprintf("留 %d 份", it.Upload.Keep)
+			if it.Upload.AppendOnly {
+				keepText = "仅追加不删远端"
+			}
+			fmt.Printf("  异地：s3://%s/%s%s/（%s，%s）\n", it.Upload.Bucket, it.Upload.Prefix, it.Name, enc, keepText)
 		}
 		if it.Last != nil {
 			r := it.Last
