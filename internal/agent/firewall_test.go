@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -314,7 +315,7 @@ func TestNoFirewall(t *testing.T) {
 		t.Fatalf("%+v", st.Firewall)
 	}
 	sc.run = fakeRun(map[string]string{"firewall-cmd": "none", "command -v ufw": "none", "iptables -S": "-P INPUT DROP\n"})
-	if st = sc.firewall(); st.Kind != "iptables" || !st.Active || st.Manage {
+	if st = sc.firewall(); st.Kind != "iptables" || !st.Active || !st.Manage || st.deflt != "blocked" {
 		t.Fatalf("%+v", st.Firewall)
 	}
 	if !iptablesFiltering("-P INPUT ACCEPT\n-A INPUT -j REJECT --reject-with icmp-host-prohibited\n") || iptablesFiltering("-A INPUT -s 1.2.3.4/32 -j DROP\n") {
@@ -421,5 +422,75 @@ func TestPortsReportViaSS(t *testing.T) {
 	}
 	if rep.Ports[2].Port != 8080 || strings.Join(rep.Ports[2].Listen, ",") != "127.0.0.1" {
 		t.Errorf("8080 端口：%+v", rep.Ports[2])
+	}
+}
+
+func TestSplitSSAddrWithIfaceAndUDPScan(t *testing.T) {
+	cases := []struct {
+		in       string
+		wantHost string
+		wantPort string
+		wantOK   bool
+	}{
+		{"127.0.0.53%lo:53", "127.0.0.53", "53", true},
+		{"0.0.0.0%eth0:80", "*", "80", true},
+		{"[fe80::1%eth0]:22", "[fe80::1]", "22", true},
+		{"[::]:51820", "*", "51820", true},
+	}
+	for _, c := range cases {
+		h, p, ok := splitPortSSAddr(c.in)
+		if ok != c.wantOK || h != c.wantHost || p != c.wantPort {
+			t.Errorf("splitPortSSAddr(%q) = (%q, %q, %v), want (%q, %q, %v)", c.in, h, p, ok, c.wantHost, c.wantPort, c.wantOK)
+		}
+	}
+
+	// ss -lntp + ss -lnup 同时扫出 TCP 与 UDP（含 %lo 后缀，跳过已连接 UDP）
+	proc := t.TempDir()
+	for _, p := range []struct{ pid, comm string }{
+		{"100", "sshd"},
+		{"200", "systemd-resolve"},
+		{"300", "wg-quick"},
+	} {
+		dir := filepath.Join(proc, p.pid)
+		os.MkdirAll(dir, 0o755)
+		os.WriteFile(filepath.Join(dir, "comm"), []byte(p.comm+"\n"), 0o644)
+	}
+	sc := &fwScan{proc: proc, run: fakeRun(map[string]string{
+		"firewall-cmd": "none", "command -v ufw": "none", "iptables -S": "", "nft list ruleset": "",
+		"ss -lntp": "State Recv-Q Send-Q Local Address:Port Peer Address:Port Process\n" +
+			"LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:((\"sshd\",pid=100,fd=3))\n",
+		"ss -lnup": "State Recv-Q Send-Q Local Address:Port Peer Address:Port Process\n" +
+			"UNCONN 0 0 127.0.0.53%lo:53 0.0.0.0:* users:((\"systemd-resolve\",pid=200,fd=12))\n" +
+			"UNCONN 0 0 0.0.0.0:51820 0.0.0.0:* users:((\"wg-quick\",pid=300,fd=7))\n" +
+			"UNCONN 0 0 10.0.0.2:44444 8.8.8.8:53 users:((\"client\",pid=400,fd=5))\n",
+	})}
+	rep, _ := sc.report()
+	byKey := map[string]struct {
+		host string
+		proc string
+	}{}
+	for _, p := range rep.Ports {
+		byKey[p.Proto+":"+strconv.Itoa(p.Port)] = struct{ host, proc string }{strings.Join(p.Listen, ","), p.Process}
+	}
+	if _, ok := byKey["udp:44444"]; ok {
+		t.Fatalf("已连接对端的 UDP socket 不应算作监听端口：%+v", rep.Ports)
+	}
+	if got := byKey["udp:53"]; got.host != "127.0.0.53" || got.proc != "systemd-resolve" {
+		t.Errorf("带 %%lo 后缀的 UDP 53 解析失败：%+v", got)
+	}
+	if got := byKey["udp:51820"]; got.host != "*" || got.proc != "wg-quick" {
+		t.Errorf("UDP 51820 解析失败：%+v", got)
+	}
+
+	// /proc/net/udp 兜底解析
+	proc2 := t.TempDir()
+	os.MkdirAll(filepath.Join(proc2, "net"), 0o755)
+	os.WriteFile(filepath.Join(proc2, "net", "udp"), []byte(`  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000:CA6C 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 9001 2 0000000000000000 0
+   1: 0100007F:9999 08080808:0035 07 00000000:00000000 00:00000000 00000000     0        0 9002 2 0000000000000000 0
+`), 0o644)
+	udpSocks := readListenUDP(proc2)
+	if len(udpSocks) != 1 || udpSocks[0].port != 0xCA6C || udpSocks[0].host != "*" {
+		t.Fatalf("/proc/net/udp 解析异常：%+v", udpSocks)
 	}
 }

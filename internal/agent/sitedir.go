@@ -16,6 +16,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -183,13 +184,7 @@ func syncSiteFiles(src, dst string, keep []proto.KeepItem) (int, error) {
 		if siteKeepNames[first] {
 			return true
 		}
-		for _, k := range keep {
-			p := strings.Trim(filepath.ToSlash(k.Path), "/")
-			if rel == p || strings.HasPrefix(rel, p+"/") {
-				return true
-			}
-		}
-		return false
+		return proto.KeepMatch(keep, rel)
 	}
 	type entry struct {
 		rel  string
@@ -298,8 +293,9 @@ func syncSiteFiles(src, dst string, keep []proto.KeepItem) (int, error) {
 			}
 		}
 	}
-	// 删掉这一版没有的（深的先删）
+	// 删掉这一版没有的（深的先删）；若目录自身不在本版但下层可能匹配 keep 通配符，下钻清理未保留项后再尝试删除空目录
 	var stale []string
+	var maybeEmptyDirs []string
 	filepath.WalkDir(dst, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
@@ -316,6 +312,10 @@ func syncSiteFiles(src, dst string, keep []proto.KeepItem) (int, error) {
 			return nil
 		}
 		if !want[rel] {
+			if d.IsDir() && keepMayContain(keep, rel) {
+				maybeEmptyDirs = append(maybeEmptyDirs, p)
+				return nil
+			}
 			stale = append(stale, p)
 			if d.IsDir() {
 				return filepath.SkipDir
@@ -329,7 +329,33 @@ func syncSiteFiles(src, dst string, keep []proto.KeepItem) (int, error) {
 			return placed, fmt.Errorf("删除 %s 失败：%v", p, err)
 		}
 	}
+	sort.Sort(sort.Reverse(sort.StringSlice(maybeEmptyDirs)))
+	for _, d := range maybeEmptyDirs {
+		_ = os.Remove(d)
+	}
 	return placed, nil
+}
+
+// keepMayContain 判断目录 dirRel 下层是否可能存在匹配 keep 规则（含通配符）的保留文件。
+func keepMayContain(keep []proto.KeepItem, dirRel string) bool {
+	if len(keep) == 0 || dirRel == "" || dirRel == "." {
+		return false
+	}
+	dirSegs := strings.Split(dirRel, "/")
+	for _, k := range keep {
+		p := strings.Trim(filepath.ToSlash(k.Path), "/")
+		if p == "" {
+			continue
+		}
+		kSegs := strings.Split(p, "/")
+		if len(kSegs) <= len(dirSegs) {
+			continue
+		}
+		if ok, _ := path.Match(strings.Join(kSegs[:len(dirSegs)], "/"), dirRel); ok {
+			return true
+		}
+	}
+	return false
 }
 
 // sameSiteFile 两个普通文件内容一样（大文件分块比）。

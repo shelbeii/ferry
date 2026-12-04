@@ -52,7 +52,7 @@ func (a *Agent) runHooks(s *proto.AppSpec, ph hookPhase, hooks []proto.Hook, rel
 		if len(hooks) == 1 {
 			what = ph.label
 		}
-		if err := a.runHook(s, h, ph, env, what); err != nil {
+		if err := a.runHook(s, h, ph, env, release, what); err != nil {
 			if h.Optional {
 				a.warn(proto.EvHook, s.Name, "%s失败（设了 optional，接着部署）：%v", what, err)
 				continue
@@ -63,7 +63,7 @@ func (a *Agent) runHooks(s *proto.AppSpec, ph hookPhase, hooks []proto.Hook, rel
 	return nil
 }
 
-func (a *Agent) runHook(s *proto.AppSpec, h proto.Hook, ph hookPhase, env []string, what string) error {
+func (a *Agent) runHook(s *proto.AppSpec, h proto.Hook, ph hookPhase, env []string, release, what string) error {
 	user := h.User
 	if user == "" {
 		user = s.User
@@ -88,14 +88,44 @@ func (a *Agent) runHook(s *proto.AppSpec, h proto.Hook, ph hookPhase, env []stri
 		x.UID, x.GID, x.Groups = uid, gid, groups
 		home = userHome(user)
 	}
-	x.Env = append([]string{"HOME=" + home, "USER=" + user, "LOGNAME=" + user}, env...)
-	a.info(proto.EvHook, s.Name, "%s（以 %s 执行，最多 %s）：%s", what, user, humanDur(x.Timeout), oneLineCmd(h.Run))
+	hookEnv := append([]string{"HOME=" + home, "USER=" + user, "LOGNAME=" + user}, env...)
+	var injected map[string]string
+	if h.SecretsAll || len(h.SecretNames) > 0 {
+		sec := a.loadAppSecrets(s, release)
+		if len(sec) > 0 {
+			injected = map[string]string{}
+			if h.SecretsAll {
+				for k, v := range sec {
+					injected[k] = v
+				}
+			} else {
+				for _, name := range h.SecretNames {
+					if v, ok := sec[name]; ok {
+						injected[name] = v
+					}
+				}
+			}
+			if len(injected) > 0 {
+				keys := make([]string, 0, len(injected))
+				for k := range injected {
+					keys = append(keys, k)
+				}
+				sort.Strings(keys)
+				for _, k := range keys {
+					hookEnv = setEnvVar(hookEnv, k, injected[k])
+				}
+			}
+		}
+	}
+	x.Env = hookEnv
+	red := a.appSecretRedactor(s, release)
+	a.info(proto.EvHook, s.Name, "%s（以 %s 执行，最多 %s）：%s", what, user, humanDur(x.Timeout), red.Redact(oneLineCmd(h.Run)))
 
 	var tail []string
 	n := 0
 	start := a.Sys.Now()
 	err := a.Sys.RunHook(x, func(l string) {
-		l = strings.TrimRight(l, "\r")
+		l = red.Redact(strings.TrimRight(l, "\r"))
 		if len(l) > hookLineMax {
 			l = l[:hookLineMax] + "…"
 		}
@@ -117,10 +147,27 @@ func (a *Agent) runHook(s *proto.AppSpec, h proto.Hook, ph hookPhase, env []stri
 				a.fail(proto.EvDiag, s.Name, "%s", l)
 			}
 		}
+		if red.Active() {
+			return fmt.Errorf("%s", red.Redact(err.Error()))
+		}
 		return err
 	}
 	a.info(proto.EvHook, s.Name, "%s完成（%ds）", what, int(a.Sys.Now().Sub(start).Seconds()))
 	return nil
+}
+
+// setEnvVar 设置或覆盖 env 切片中的 KEY=VALUE。
+func setEnvVar(env []string, key, val string) []string {
+	prefix := key + "="
+	for i, kv := range env {
+		if strings.HasPrefix(kv, prefix) {
+			out := make([]string, len(env))
+			copy(out, env)
+			out[i] = prefix + val
+			return out
+		}
+	}
+	return append(env, prefix+val)
 }
 
 // hookEnv 钩子的环境变量：PATH、服务的 env / envFile，再加上 FERRY_* 说明这次部署。

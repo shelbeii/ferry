@@ -167,12 +167,25 @@ func (a *Agent) enableFirewall(sc *fwScan, st *fwState) int {
 	a.info(proto.EvFirewall, "", "打开 %s 之前先放行：%s（SSH：%s）", st.Kind, strings.Join(list, " "), strings.Join(ssh, " "))
 	offline := false
 	zone := ""
+	ifc := defaultIface(sc.proc)
+	if !reSafe.MatchString(ifc) {
+		ifc = ""
+	}
 	if st.Kind == "firewalld" {
 		if _, err := a.Sys.Shell("command -v firewall-offline-cmd", 10*time.Second); err == nil {
 			offline = true
-			out, _ := a.Sys.Shell("LC_ALL=C firewall-offline-cmd --get-default-zone 2>/dev/null", 30*time.Second)
-			if zone = strings.TrimSpace(out); !reSafe.MatchString(zone) {
-				return a.result(proto.CodeFailed, "读不到 firewalld 的默认区域："+clipLine(zone), nil)
+			if ifc != "" {
+				if out, err := a.Sys.Shell("LC_ALL=C firewall-offline-cmd --get-zone-of-interface="+ifc+" 2>/dev/null", 30*time.Second); err == nil {
+					if z := strings.TrimSpace(out); reSafe.MatchString(z) {
+						zone = z
+					}
+				}
+			}
+			if zone == "" {
+				out, _ := a.Sys.Shell("LC_ALL=C firewall-offline-cmd --get-default-zone 2>/dev/null", 30*time.Second)
+				if zone = strings.TrimSpace(out); !reSafe.MatchString(zone) {
+					return a.result(proto.CodeFailed, "读不到 firewalld 的默认区域："+clipLine(zone), nil)
+				}
 			}
 			for _, p := range list {
 				if err := run("firewall-offline-cmd --zone=" + zone + " --add-port=" + p); err != nil {
@@ -210,8 +223,17 @@ func (a *Agent) enableFirewall(sc *fwScan, st *fwState) int {
 			return fail(err)
 		}
 		if !offline { // 没有 firewall-offline-cmd：启动后马上放行（已经建立的 SSH 连接不受影响）
-			out, _ := a.Sys.Shell("LC_ALL=C firewall-cmd --get-default-zone 2>/dev/null", 30*time.Second)
-			zone = strings.TrimSpace(out)
+			if ifc != "" {
+				if out, err := a.Sys.Shell("LC_ALL=C firewall-cmd --get-zone-of-interface="+ifc+" 2>/dev/null", 30*time.Second); err == nil {
+					if z := strings.TrimSpace(out); reSafe.MatchString(z) {
+						zone = z
+					}
+				}
+			}
+			if zone == "" {
+				out, _ := a.Sys.Shell("LC_ALL=C firewall-cmd --get-default-zone 2>/dev/null", 30*time.Second)
+				zone = strings.TrimSpace(out)
+			}
 			for _, p := range list {
 				if err := run("firewall-cmd --zone=" + zone + " --add-port=" + p + " && firewall-cmd --permanent --zone=" + zone + " --add-port=" + p); err != nil {
 					a.Sys.Shell(revert, time.Minute)
@@ -234,6 +256,7 @@ func (a *Agent) enableFirewall(sc *fwScan, st *fwState) int {
 			a.warn(proto.EvWarn, "", "重启 Docker 失败：%v", err)
 		}
 	}
+	a.reapplyDockerGuard()
 	a.Sys.Shell(fmt.Sprintf("logger -t ferry -- %s 2>/dev/null", shellQuote(fmt.Sprintf("%s 打开了防火墙 %s，放行 %s", a.req.Actor, st.Kind, strings.Join(list, " ")))), 10*time.Second)
 
 	// 4. 检查：SSH 端口要是放行的
@@ -292,6 +315,7 @@ func (a *Agent) fwdisable() int {
 			a.warn(proto.EvWarn, "", "重启 Docker 失败：%s", clipLine(strings.TrimSpace(out)))
 		}
 	}
+	a.reapplyDockerGuard()
 	a.Sys.Shell(fmt.Sprintf("logger -t ferry -- %s 2>/dev/null", shellQuote(fmt.Sprintf("%s 关闭了防火墙 %s", a.req.Actor, st.Kind))), 10*time.Second)
 
 	rep, st2 := sc.report()

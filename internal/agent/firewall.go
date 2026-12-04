@@ -13,37 +13,45 @@ import (
 	"github.com/captain/ferry/internal/proto"
 )
 
-// 端口与防火墙（ports 只读；portset 放行 / 关闭一个端口）：
-//   - 端口：/proc/net/tcp、tcp6 里正在监听的，按 socket 找到进程和它所在的 systemd 单元；
-//     加上 Docker 映射到主机的端口（关了 userland-proxy 时只有 iptables 规则，没有进程在监听），和防火墙放行了、没有程序在用的。
+// 端口与防火墙（ports 只读；portset 放行 / 关闭 / 持久化端口）：
+//   - 端口：监听中的 TCP 与 UDP 端口（优先 ss -lntp / ss -lnup，不可用时退回 /proc/net/tcp*、udp*），
+//     按 socket 找到进程和它所在的 systemd 单元；加上 Docker 映射到主机的端口，和防火墙放行了但没有程序在用的。
 //   - 防火墙：firewalld 在运行就看它（默认路由那张网卡所在的区域），否则看 ufw；
-//     都没开时看 INPUT 链里有没有别的拦截规则（iptables / nftables：只显示，不改）。
-//   - 只改 firewalld、ufw 的端口规则，运行时和永久配置一起改；SSH 端口不许关。
-//     端口范围、富规则、限制来源的规则不拆，让用户在终端处理。
+//     都没开时看 INPUT 链里的 iptables / ip6tables 与 nftables（解析规则与原始配置；iptables 拦截模式通过 FERRY-INPUT 托管链安全管理并自动持久化）。
+//   - firewalld、ufw、iptables 放行/关闭支持单端口、端口范围及可选来源 IP/CIDR，运行时与永久配置一起改；SSH 端口不许关；
+//     临时规则支持直接写入永久配置（不中断流量）。
 
 // fwRule 防火墙里的一条端口规则（展开成端口范围）。
 type fwRule struct {
 	lo, hi int
-	proto  string // tcp | udp；空 = 两种都算（ufw 不写协议时）
+	proto  string // tcp | udp；空 = 两种都算（ufw / iptables 不写协议时）
 	allow  bool   // 放行；false = 拦截
 	source string // 只对这些来源；空 = 全部
-	// kind port（单个端口）| service（firewalld 服务）| app（ufw 应用）| range | list（ufw 的 80,443/tcp）| rich | complex（ufw 带地址、网卡的）
-	kind  string
-	spec  string // 删除时用：firewalld 的 8080/tcp 或服务名；ufw 的 To 或应用名
-	verb  string // ufw：allow | limit
-	label string // 给人看
-	temp  bool   // 只在运行时（没写进永久配置）
+	// kind port（单个端口）| service（firewalld 服务）| app（ufw 应用）| range | list（多端口）| rich | complex
+	kind      string
+	chain     string // iptables：所在链名（INPUT / FERRY-INPUT / 自定义链）
+	spec      string // 删除时用：firewalld 的 8080/tcp 或服务名或富规则原文；ufw 的 To 或应用名；iptables 的规则参数原文
+	verb      string // ufw：allow | limit
+	label     string // 给人看
+	temp      bool   // 只在运行时（没写进永久配置）
+	managed   bool   // iptables：是否由 Ferry 托管链/标记创建
+	uncertain bool   // 占位哨兵：在此位置遇到了无法静态判定的跳转链或高级放行规则，之后未命中的端口不能硬判为 blocked
 }
 
 func (r *fwRule) covers(port int, pr string) bool {
 	return port >= r.lo && port <= r.hi && (r.proto == "" || r.proto == pr)
 }
 
+func (r *fwRule) isAllPorts() bool {
+	return r.lo == 1 && r.hi == 65535
+}
+
 // fwState 防火墙与它的端口规则。
 type fwState struct {
 	proto.Firewall
-	rules []fwRule // 按生效的顺序（ufw 先匹配的生效）
+	rules []fwRule // 按生效的顺序（ufw / iptables 先匹配的生效）
 	deflt string   // 没有规则匹配时：blocked | open；空 = 看不出来
+	ipt   *iptMeta // iptables 扩展元数据（兜底位置、持久化路径等）
 }
 
 // decide 端口在防火墙里的状态与起作用的规则。
@@ -52,9 +60,14 @@ func (st *fwState) decide(port int, pr string) (string, *fwRule) {
 		return "", nil
 	}
 	var partial *fwRule
+	uncertain := false
 	for i := range st.rules {
 		r := &st.rules[i]
 		if !r.covers(port, pr) {
+			continue
+		}
+		if r.uncertain {
+			uncertain = true
 			continue
 		}
 		if r.source != "" {
@@ -66,12 +79,84 @@ func (st *fwState) decide(port int, pr string) (string, *fwRule) {
 		if r.allow {
 			return "open", r
 		}
+		// 若此前已穿过无法静态判定的自定义链/高级放行规则，不能断言该端口被拦住
+		if uncertain {
+			return "", nil
+		}
 		return "blocked", r
 	}
 	if partial != nil {
+		if uncertain {
+			return "", nil
+		}
 		return "partial", partial
 	}
+	if uncertain && st.deflt == "blocked" {
+		return "", nil
+	}
 	return st.deflt, nil
+}
+
+// decideSources 返回端口上所有针对该端口的按来源放行列表（在遇到全网规则之前生效的；不含全端口通用来源规则，避免页面误展示单端口删除按钮）。
+func (st *fwState) decideSources(port int, pr string) []string {
+	if !st.Active {
+		return nil
+	}
+	var out []string
+	for i := range st.rules {
+		r := &st.rules[i]
+		if !r.covers(port, pr) || r.uncertain {
+			continue
+		}
+		if r.source == "" {
+			break
+		}
+		if r.isAllPorts() {
+			continue
+		}
+		if r.allow && !contains(out, r.source) {
+			out = append(out, r.source)
+		}
+	}
+	return out
+}
+
+// decideGlobalSources 返回覆盖所有端口的来源白名单列表（在遇到全网规则之前生效的）。
+func (st *fwState) decideGlobalSources(port int, pr string) []string {
+	if !st.Active {
+		return nil
+	}
+	var out []string
+	for i := range st.rules {
+		r := &st.rules[i]
+		if !r.covers(port, pr) || r.uncertain {
+			continue
+		}
+		if r.source == "" {
+			break
+		}
+		if r.allow && r.isAllPorts() && !contains(out, r.source) {
+			out = append(out, r.source)
+		}
+	}
+	return out
+}
+
+// findSourceRule 查找指定端口/范围和来源地址的放行规则（关闭特定来源白名单时使用）。
+func (st *fwState) findSourceRule(port, portEnd int, pr, source string) *fwRule {
+	if portEnd < port {
+		portEnd = port
+	}
+	for i := range st.rules {
+		r := &st.rules[i]
+		if !r.allow || r.source == "" || r.uncertain {
+			continue
+		}
+		if r.lo == port && r.hi == portEnd && (r.proto == "" || r.proto == pr) && sourcesEqual(r.source, source) {
+			return r
+		}
+	}
+	return nil
 }
 
 // fwScan 一次查看。依赖的系统操作都是字段，测试时换成假的。
@@ -177,32 +262,67 @@ func addPort(byKey map[string]*proto.PortInfo, port int, pr string) *proto.PortI
 	return p
 }
 
-// scanListen 1. 正在监听的 TCP 端口，和它的进程、systemd 单元、容器；记下 sshd 监听的端口。
-// 优先用一次 ss -lntp 读取监听地址与进程号（免去遍历全机 /proc/<pid>/fd）；不可用时退回读 /proc。
+// scanListen 1. 正在监听的 TCP 与 UDP 端口，和它的进程、systemd 单元、容器；记下 sshd 监听的端口。
+// 优先用 ss -lntp / ss -lnup 读取监听地址与进程号（免去遍历全机 /proc/<pid>/fd）；不可用时退回读 /proc。
 func (sc *fwScan) scanListen(byKey map[string]*proto.PortInfo) {
 	sc.ssh = map[int]bool{}
-	if entries := sc.ssListen(); len(entries) > 0 {
+	if entries := sc.ssListen("tcp"); len(entries) > 0 {
 		for _, e := range entries {
 			p := addPort(byKey, e.port, "tcp")
 			p.Listen = addHost(p.Listen, e.host)
-			sc.fillListenPID(p, e.port, e.pid)
+			sc.fillListenPID(p, e.port, "tcp", e.pid)
+		}
+		if udpEntries := sc.ssListen("udp"); len(udpEntries) > 0 {
+			for _, e := range udpEntries {
+				p := addPort(byKey, e.port, "udp")
+				p.Listen = addHost(p.Listen, e.host)
+				sc.fillListenPID(p, e.port, "udp", e.pid)
+			}
+		} else {
+			sc.scanProcUDP(byKey)
 		}
 		return
 	}
-	socks := readListen(sc.proc)
+	tcpSocks := readListen(sc.proc)
+	udpSocks := readListenUDP(sc.proc)
 	want := map[string]bool{}
-	for _, s := range socks {
+	for _, s := range tcpSocks {
+		want[s.inode] = true
+	}
+	for _, s := range udpSocks {
 		want[s.inode] = true
 	}
 	owners := socketPIDs(sc.proc, want)
-	for _, s := range socks {
+	for _, s := range tcpSocks {
 		p := addPort(byKey, s.port, "tcp")
 		p.Listen = addHost(p.Listen, s.host)
-		sc.fillListenPID(p, s.port, owners[s.inode])
+		sc.fillListenPID(p, s.port, "tcp", owners[s.inode])
+	}
+	for _, s := range udpSocks {
+		p := addPort(byKey, s.port, "udp")
+		p.Listen = addHost(p.Listen, s.host)
+		sc.fillListenPID(p, s.port, "udp", owners[s.inode])
 	}
 }
 
-func (sc *fwScan) fillListenPID(p *proto.PortInfo, port, pid int) {
+func (sc *fwScan) scanProcUDP(byKey map[string]*proto.PortInfo) {
+	udpSocks := readListenUDP(sc.proc)
+	if len(udpSocks) == 0 {
+		return
+	}
+	want := map[string]bool{}
+	for _, s := range udpSocks {
+		want[s.inode] = true
+	}
+	owners := socketPIDs(sc.proc, want)
+	for _, s := range udpSocks {
+		p := addPort(byKey, s.port, "udp")
+		p.Listen = addHost(p.Listen, s.host)
+		sc.fillListenPID(p, s.port, "udp", owners[s.inode])
+	}
+}
+
+func (sc *fwScan) fillListenPID(p *proto.PortInfo, port int, pr string, pid int) {
 	if pid <= 0 || (p.PID > 0 && p.PID < pid) {
 		return
 	}
@@ -215,7 +335,7 @@ func (sc *fwScan) fillListenPID(p *proto.PortInfo, port, pid int) {
 	}
 	p.Ferry = p.Unit != "" && sc.ferryUnit(p.Unit)
 	p.Docker = p.Process == "docker-proxy"
-	if p.Process == "sshd" {
+	if pr == "tcp" && p.Process == "sshd" {
 		sc.ssh[port] = true
 	}
 }
@@ -226,20 +346,47 @@ type ssListenEntry struct {
 	pid  int
 }
 
-// ssListen 一次 ss -lntp 读出宿主机全部监听 TCP 端口及最小进程号；没有 ss 或读不到进程号（非 root）时返回 nil。
-func (sc *fwScan) ssListen() []ssListenEntry {
-	out, err := sc.run("ss -lntp 2>/dev/null", 10*time.Second)
-	if err != nil || !strings.Contains(out, "LISTEN") {
+// splitPortSSAddr 解析 ss -lntp / ss -lnup 的本端地址，兼容带网卡后缀的监听（如 127.0.0.53%lo:53、0.0.0.0%eth0:80、[fe80::1%eth0]:22）。
+func splitPortSSAddr(addr string) (host, port string, ok bool) {
+	i := strings.LastIndexByte(addr, ':')
+	if i < 0 {
+		return "", "", false
+	}
+	h, p := addr[:i], addr[i+1:]
+	if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
+		h = h[1 : len(h)-1]
+	}
+	if pct := strings.IndexByte(h, '%'); pct >= 0 {
+		h = h[:pct]
+	}
+	return splitSSAddr(h + ":" + p)
+}
+
+// ssListen 用 ss -lntp / ss -lnup 读出宿主机全部监听端口及最小进程号；没有 ss 或读不到进程号（非 root）时返回 nil。
+func (sc *fwScan) ssListen(pr string) []ssListenEntry {
+	cmd, wantState := "ss -lntp 2>/dev/null", "LISTEN"
+	if pr == "udp" {
+		cmd, wantState = "ss -lnup 2>/dev/null", "UNCONN"
+	}
+	out, err := sc.run(cmd, 10*time.Second)
+	if err != nil || !strings.Contains(out, wantState) {
 		return nil
 	}
 	var entries []ssListenEntry
 	sawPID := false
 	for _, line := range splitLines(out) {
 		f := strings.Fields(line)
-		if len(f) < 4 || f[0] != "LISTEN" {
+		if len(f) < 5 || f[0] != wantState {
 			continue
 		}
-		host, portStr, ok := splitSSAddr(f[3])
+		if pr == "udp" {
+			// 只收未指定对端（监听态）的 UDP socket
+			peer := f[4]
+			if !strings.HasSuffix(peer, ":*") && !strings.HasSuffix(peer, ":0") {
+				continue
+			}
+		}
+		host, portStr, ok := splitPortSSAddr(f[3])
 		if !ok {
 			continue
 		}
@@ -281,6 +428,23 @@ func (sc *fwScan) finish(rep *proto.PortReport, st *fwState, byKey map[string]*p
 		p.Firewall = state
 		if rule != nil {
 			p.Rule, p.Temp = rule.label, rule.temp
+		}
+		if state == "partial" {
+			p.Sources = st.decideSources(p.Port, p.Proto)
+			if len(p.Sources) > 1 {
+				p.Rule = fmt.Sprintf("%d/%s 只允许 %s 等 %d 个来源", p.Port, p.Proto, p.Sources[0], len(p.Sources))
+			} else if len(p.Sources) == 0 {
+				if gsrcs := st.decideGlobalSources(p.Port, p.Proto); len(gsrcs) > 1 {
+					p.Rule = fmt.Sprintf("所有端口 只允许 %s 等 %d 个来源", gsrcs[0], len(gsrcs))
+				}
+			}
+		}
+		// 若仅 ip6tables（IPv6）在拦截而 IPv4（iptables）未拦截，对外监听 IPv4 地址（含 *）的端口经 IPv4 实际可直接连通，不能标为「防火墙拦着」。
+		if st.Kind == "iptables" && st.ipt != nil && !st.ipt.v4Active && st.ipt.v6Active && listensExternalIPv4(p.Listen) && p.Firewall != "open" {
+			p.Firewall = "open"
+			p.Sources = nil
+			p.Temp = false
+			p.Rule = "仅 IPv6 拦截（IPv4 未拦截）"
 		}
 		p.SSH = p.Proto == "tcp" && sc.protected(p.Port)
 		rep.Ports = append(rep.Ports, *p)
@@ -363,7 +527,37 @@ func readListen(proc string) []listenSock {
 				continue
 			}
 			port, err := strconv.ParseInt(portHex, 16, 32)
-			if err != nil {
+			if err != nil || port <= 0 {
+				continue
+			}
+			out = append(out, listenSock{port: int(port), host: hexHost(hostHex), inode: f[9]})
+		}
+	}
+	return out
+}
+
+// readListenUDP /proc/net/udp、udp6 里处于未绑定对端（监听）状态的 socket。
+func readListenUDP(proc string) []listenSock {
+	var out []listenSock
+	for _, name := range []string{"udp", "udp6"} {
+		b, err := os.ReadFile(filepath.Join(proc, "net", name))
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(b), "\n") {
+			f := strings.Fields(line)
+			if len(f) < 10 || f[3] != "07" { // 07 = UDP UNCONN / CLOSE (listening)
+				continue
+			}
+			if _, remPortHex, ok := strings.Cut(f[2], ":"); !ok || remPortHex != "0000" {
+				continue
+			}
+			hostHex, portHex, ok := strings.Cut(f[1], ":")
+			if !ok {
+				continue
+			}
+			port, err := strconv.ParseInt(portHex, 16, 32)
+			if err != nil || port <= 0 {
 				continue
 			}
 			out = append(out, listenSock{port: int(port), host: hexHost(hostHex), inode: f[9]})
@@ -530,12 +724,14 @@ func (sc *fwScan) firewall() *fwState {
 			kind = "ufw"
 		}
 	}
-	// 都没开：INPUT 链里有没有别的拦截规则
-	if out, err := sc.run("iptables -S INPUT 2>/dev/null", fwTimeout); err == nil && iptablesFiltering(out) {
-		return &fwState{Firewall: proto.Firewall{Kind: "iptables", Active: true, Why: "这台服务器用 iptables 规则拦截端口（不是 firewalld 或 ufw）：Ferry 只显示，不修改"}}
+	// 都没开：INPUT 链里有没有别的拦截规则（含多级自定义子链与 IPv6）
+	v4Out, v4Chains, v4Order, v4OK := sc.fetchIptablesFilter("iptables")
+	v6Out, v6Chains, v6Order, v6OK := sc.fetchIptablesFilter("ip6tables")
+	if (v4OK && iptablesFilteringWithChains(v4Out, v4Chains)) || (v6OK && iptablesFilteringWithChains(v6Out, v6Chains)) {
+		return sc.iptablesState(v4Out, v6Out, v4Chains, v6Chains, v4Order, v6Order)
 	}
 	if out, err := sc.run("nft list ruleset 2>/dev/null", fwTimeout); err == nil && nftFiltering(out) {
-		return &fwState{Firewall: proto.Firewall{Kind: "nftables", Active: true, Why: "这台服务器用 nftables 规则拦截端口（不是 firewalld 或 ufw）：Ferry 只显示，不修改"}}
+		return nftState(out)
 	}
 	why := "服务器上没有防火墙（firewalld 或 ufw）：所有端口都不拦"
 	switch kind {
@@ -547,30 +743,69 @@ func (sc *fwScan) firewall() *fwState {
 	return &fwState{Firewall: proto.Firewall{Kind: kind, Why: why, Enable: kind != ""}}
 }
 
-// iptablesFiltering iptables -S INPUT 里有没有拦截：默认策略是 DROP，或有不限来源的 DROP / REJECT。
-// fail2ban 之类只封某些地址的不算。
-func iptablesFiltering(out string) bool {
-	for _, l := range splitLines(out) {
-		f := strings.Fields(l)
-		if len(f) >= 3 && f[0] == "-P" && f[1] == "INPUT" && f[2] == "DROP" {
+// listensExternalIPv4 判断端口监听地址列表是否包含非回环 IPv4 地址（含通配 *）。
+func listensExternalIPv4(listen []string) bool {
+	for _, h := range listen {
+		if h == "*" {
 			return true
 		}
-		if strings.HasPrefix(l, "-A INPUT ") && !strings.Contains(l, " -s ") &&
-			(strings.HasSuffix(l, "-j DROP") || strings.Contains(l, "-j REJECT")) {
+		if strings.HasPrefix(h, "[") || strings.Contains(h, ":") {
+			continue
+		}
+		if !strings.HasPrefix(h, "127.") {
 			return true
 		}
 	}
 	return false
 }
 
-// nftFiltering nft list ruleset 里有没有默认丢弃的 input 链。
-func nftFiltering(out string) bool {
-	for _, l := range splitLines(out) {
-		if strings.Contains(l, "hook input") && strings.Contains(l, "policy drop") {
-			return true
+// fetchIptablesFilter 读取整个 filter 表规则：优先单次执行 `iptables -S` 一次性拿到 INPUT 与全部嵌套子链；
+// 若命令不可用或测试桩仅模拟 `iptables -S INPUT`，则自动退回 BFS 逐链递归拉取（最深支持多级子链）。
+func (sc *fwScan) fetchIptablesFilter(bin string) (inputOut string, chains map[string]string, order []string, ok bool) {
+	if fullOut, err := sc.run(bin+" -S 2>/dev/null", fwTimeout); err == nil && strings.TrimSpace(fullOut) != "" {
+		inOut, allChains := splitIptablesDump(fullOut)
+		if strings.TrimSpace(inOut) != "" {
+			ch, ord := reachableIptChains(inOut, allChains)
+			return inOut, ch, ord, true
 		}
 	}
-	return false
+	inOut, err := sc.run(bin+" -S INPUT 2>/dev/null", fwTimeout)
+	if err != nil || strings.TrimSpace(inOut) == "" {
+		return "", nil, nil, false
+	}
+	ch, ord := sc.fetchIptablesChainsBFS(bin, inOut)
+	return inOut, ch, ord, true
+}
+
+// fetchIptablesChainsBFS 按广度优先递归读取 INPUT 跳转到的所有自定义子链规则（最多 32 条链，跳过 fail2ban）。
+func (sc *fwScan) fetchIptablesChainsBFS(bin, inputOut string) (map[string]string, []string) {
+	queue := iptChainTargets(inputOut)
+	if len(queue) == 0 {
+		return nil, nil
+	}
+	out := map[string]string{}
+	var order []string
+	seen := map[string]bool{"INPUT": true}
+	for len(queue) > 0 && len(order) < 32 {
+		name := queue[0]
+		queue = queue[1:]
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		text, err := sc.run(bin+" -S "+shellQuote(name)+" 2>/dev/null", fwTimeout)
+		if err != nil || strings.TrimSpace(text) == "" {
+			continue
+		}
+		out[name] = text
+		order = append(order, name)
+		for _, sub := range iptChainTargets(text) {
+			if !seen[sub] {
+				queue = append(queue, sub)
+			}
+		}
+	}
+	return out, order
 }
 
 // ---------------------------------------------------------------- firewalld
@@ -629,6 +864,21 @@ func (sc *fwScan) firewalld() *fwState {
 		return st
 	}
 	st.Zone = zone
+	if len(zones) > 0 {
+		var znames []string
+		for name, ztext := range zones {
+			zp := parseZone(ztext)
+			if name == zone || len(zp.interfaces) > 0 || strings.Contains(strings.SplitN(ztext, "\n", 2)[0], "active") {
+				item := name
+				if len(zp.interfaces) > 0 {
+					item += " (" + strings.Join(zp.interfaces, ",") + ")"
+				}
+				znames = append(znames, item)
+			}
+		}
+		sort.Strings(znames)
+		st.Zones = znames
+	}
 	text, ok := zones[zone]
 	if !ok {
 		out, err := sc.run("LC_ALL=C firewall-cmd --zone="+zone+" --list-all 2>&1", fwTimeout)
@@ -638,6 +888,7 @@ func (sc *fwScan) firewalld() *fwState {
 		}
 		text = out
 	}
+	st.RawRules = clipRawRules(text)
 	z := parseZone(text)
 	var perm *fwZone // 永久配置：对比出只在运行时的规则
 	if p, ok := permZones[zone]; ok {
@@ -961,6 +1212,9 @@ func parseUFW(out string) (*fwState, []ufwLine) {
 	if !found {
 		return nil, nil
 	}
+	if st.Active {
+		st.RawRules = clipRawRules(out)
+	}
 	if st.deflt == "open" {
 		st.Why = "ufw 设成了默认放行所有入站连接，不需要逐个放行端口"
 	} else {
@@ -1055,28 +1309,47 @@ func (sc *fwScan) ufwApp(name string) []string {
 	return ports
 }
 
-// ---------------------------------------------------------------- 放行 / 关闭
+// ---------------------------------------------------------------- 放行 / 关闭 / 持久化
 
 func (a *Agent) portset() int {
-	port, pr, action := a.req.Port, a.req.PortProto, a.req.Action
+	port, portEnd, pr, action := a.req.Port, a.req.PortEnd, a.req.PortProto, a.req.Action
 	if pr == "" {
 		pr = "tcp"
+	}
+	if portEnd == 0 {
+		portEnd = port
 	}
 	switch {
 	case port < 1 || port > 65535:
 		return a.result(proto.CodeBadInput, fmt.Sprintf("端口无效：%d", port), nil)
+	case portEnd < port || portEnd > 65535:
+		return a.result(proto.CodeBadInput, fmt.Sprintf("端口范围无效：%d-%d", port, portEnd), nil)
 	case pr != "tcp" && pr != "udp":
 		return a.result(proto.CodeBadInput, "协议只能是 tcp 或 udp："+pr, nil)
-	case action != "open" && action != "close":
+	case action != "open" && action != "close" && action != "persist":
 		return a.result(proto.CodeBadInput, "未知操作："+action, nil)
 	}
+	source, srcFamily, err := normalizePortSource(a.req.PortSource)
+	if err != nil {
+		return a.result(proto.CodeBadInput, err.Error(), nil)
+	}
+	isRange := portEnd > port
+	what := fmt.Sprintf("%d/%s", port, pr)
+	if isRange {
+		what = fmt.Sprintf("%d-%d/%s", port, portEnd, pr)
+	}
+	if source != "" {
+		what += "（来源 " + source + "）"
+	}
+
 	sc := a.fwScanner()
 	rep, st := sc.report()
-	what := fmt.Sprintf("%d/%s", port, pr)
-	// Docker 映射的端口不经过防火墙：在 DOCKER-USER 里拦
-	for i := range rep.Ports {
-		if p := &rep.Ports[i]; p.Port == port && p.Proto == pr && p.Docker {
-			return a.dockerPortSet(sc, rep, p, action)
+	// Docker 映射的端口不经过防火墙：在 DOCKER-USER 里拦（单端口无来源时）
+	if !isRange && source == "" && action != "persist" {
+		for i := range rep.Ports {
+			if p := &rep.Ports[i]; p.Port == port && p.Proto == pr && p.Docker {
+				return a.dockerPortSet(sc, rep, p, action)
+			}
 		}
 	}
 	if !st.Manage {
@@ -1089,65 +1362,121 @@ func (a *Agent) portset() int {
 		}
 		return a.result(proto.CodeFailed, why, nil)
 	}
-	if action == "close" && pr == "tcp" && sc.protected(port) {
-		return a.result(proto.CodeBadInput, fmt.Sprintf("%d 是 SSH 端口（Ferry 用它连服务器），关掉就连不上了：不能关闭", port), nil)
+	if action == "close" && pr == "tcp" {
+		for p := port; p <= portEnd; p++ {
+			if sc.protected(p) {
+				return a.result(proto.CodeBadInput, fmt.Sprintf("%d 是 SSH 端口（Ferry 用它连服务器），关掉就连不上了：不能关闭", p), nil)
+			}
+		}
 	}
+
 	state, rule := st.decide(port, pr)
 	var cmds []string
-	label := map[string]string{"open": "放行", "close": "关闭"}[action]
-	if action == "open" {
-		switch {
-		case state == "open":
-			a.info(proto.EvFirewall, "", "%s 已经放行了", what)
+	label := map[string]string{"open": "放行", "close": "关闭", "persist": "持久化"}[action]
+
+	switch action {
+	case "persist":
+		if st.Kind == "iptables" {
+			pcmd := iptablesPersistCmd(st)
+			if pcmd == "" {
+				return a.result(proto.CodeFailed, "服务器未安装 iptables 持久化服务（iptables-services 或 iptables-persistent），无法写入永久配置", nil)
+			}
+			cmds = []string{pcmd}
+		} else if st.Kind == "firewalld" {
+			if rule == nil || !rule.temp {
+				a.info(proto.EvFirewall, "", "%s 已经在永久配置中", what)
+				return a.portDone(sc)
+			}
+			cmds = persistCmds(st, rule)
+			if len(cmds) == 0 {
+				return a.result(proto.CodeFailed, fmt.Sprintf("规则（%s）暂不支持自动写入永久配置，请在终端处理", rule.label), nil)
+			}
+		} else {
+			a.info(proto.EvFirewall, "", "%s 的规则本身即永久生效", st.Kind)
 			return a.portDone(sc)
-		case rule != nil && !rule.allow:
-			return a.result(proto.CodeFailed, fmt.Sprintf("有一条拦截 %s 的规则（%s）：Ferry 不改拦截规则，请在终端处理", what, rule.label), nil)
 		}
-		cmds = openCmds(st, port, pr)
-	} else {
-		switch {
-		case state == "blocked" || state == "":
-			a.info(proto.EvFirewall, "", "%s 本来就没有放行", what)
-			return a.portDone(sc)
-		case state == "partial":
-			return a.result(proto.CodeFailed, fmt.Sprintf("%s 只对部分来源放行（%s）：Ferry 不改这种规则，请在终端处理", what, rule.label), nil)
-		case rule == nil:
-			return a.result(proto.CodeFailed, "找不到放行 "+what+" 的规则", nil)
+
+	case "open":
+		if source == "" && !isRange {
+			switch {
+			case state == "open":
+				a.info(proto.EvFirewall, "", "%s 已经放行了", what)
+				return a.portDone(sc)
+			case rule != nil && !rule.allow:
+				return a.result(proto.CodeFailed, fmt.Sprintf("有一条拦截 %s 的规则（%s）：Ferry 不改拦截规则，请在终端处理", what, rule.label), nil)
+			}
+		} else if source != "" {
+			if st.findSourceRule(port, portEnd, pr, source) != nil {
+				a.info(proto.EvFirewall, "", "%s 已经放行了", what)
+				return a.portDone(sc)
+			}
+			if rule != nil && !rule.allow && rule.source == "" {
+				return a.result(proto.CodeFailed, fmt.Sprintf("有一条拦截 %d/%s 的规则（%s）：Ferry 不改拦截规则，请在终端处理", port, pr, rule.label), nil)
+			}
 		}
-		switch rule.kind {
-		case "port", "service", "app":
-		case "range":
-			return a.result(proto.CodeFailed, fmt.Sprintf("%d 在放行的端口范围里（%s）：Ferry 不拆分范围，请在终端处理", port, rule.label), nil)
-		case "list":
-			return a.result(proto.CodeFailed, fmt.Sprintf("%d 和别的端口写在同一条规则里（%s）：Ferry 不拆这种规则，请在终端处理", port, rule.label), nil)
-		default:
-			return a.result(proto.CodeFailed, fmt.Sprintf("放行 %s 的是一条复杂规则（%s）：Ferry 不改，请在终端处理", what, rule.label), nil)
-		}
-		// 服务、应用带着别的端口：一起关掉；其中有 SSH 端口时不许
-		if rule.kind != "port" {
-			var others []string
-			for _, r := range st.rules {
-				if r.kind != rule.kind || r.spec != rule.spec {
-					continue
+		cmds = openCmdsWithOpts(st, port, portEnd, pr, source, srcFamily)
+
+	case "close":
+		if source != "" {
+			srcRule := st.findSourceRule(port, portEnd, pr, source)
+			if srcRule == nil {
+				a.info(proto.EvFirewall, "", "%s 没有匹配的来源放行规则", what)
+				return a.portDone(sc)
+			}
+			if srcRule.kind == "complex" && st.Kind != "iptables" {
+				return a.result(proto.CodeFailed, fmt.Sprintf("放行 %s 的是一条复杂规则（%s）：Ferry 不改，请在终端处理", what, srcRule.label), nil)
+			}
+			cmds = closeCmds(st, srcRule)
+		} else {
+			switch {
+			case state == "blocked" || state == "":
+				a.info(proto.EvFirewall, "", "%s 本来就没有放行", what)
+				return a.portDone(sc)
+			case state == "partial":
+				return a.result(proto.CodeFailed, fmt.Sprintf("%s 只对部分来源放行（%s）：请指定具体来源关闭，或在终端处理", what, rule.label), nil)
+			case rule == nil:
+				return a.result(proto.CodeFailed, "找不到放行 "+what+" 的规则", nil)
+			}
+			switch rule.kind {
+			case "port", "service", "app":
+			case "range":
+				if isRange && rule.lo == port && rule.hi == portEnd {
+					// 整段范围精确匹配：允许关闭
+				} else {
+					return a.result(proto.CodeFailed, fmt.Sprintf("%d 在放行的端口范围里（%s）：Ferry 不拆分范围，请在终端处理", port, rule.label), nil)
 				}
-				for p := r.lo; p <= r.hi; p++ {
-					if (r.proto == "" || r.proto == "tcp") && sc.protected(p) {
-						return a.result(proto.CodeBadInput, fmt.Sprintf("放行 %s 的规则（%s）也放行了 SSH 端口 %d，关掉就连不上了：不能关闭", what, rule.label, p), nil)
+			case "list":
+				return a.result(proto.CodeFailed, fmt.Sprintf("%d 和别的端口写在同一条规则里（%s）：Ferry 不拆这种规则，请在终端处理", port, rule.label), nil)
+			default:
+				return a.result(proto.CodeFailed, fmt.Sprintf("放行 %s 的是一条复杂规则（%s）：Ferry 不改，请在终端处理", what, rule.label), nil)
+			}
+			// 服务、应用或范围带着别的端口：一起关掉；其中有 SSH 端口时不许
+			if rule.kind != "port" {
+				var others []string
+				for _, r := range st.rules {
+					if r.kind != rule.kind || r.spec != rule.spec {
+						continue
+					}
+					for p := r.lo; p <= r.hi; p++ {
+						if (r.proto == "" || r.proto == "tcp") && sc.protected(p) {
+							return a.result(proto.CodeBadInput, fmt.Sprintf("放行 %s 的规则（%s）也放行了 SSH 端口 %d，关掉就连不上了：不能关闭", what, rule.label, p), nil)
+						}
+					}
+					if r.lo != port || (r.proto != "" && r.proto != pr) {
+						others = append(others, portText(r))
 					}
 				}
-				if r.lo != port || (r.proto != "" && r.proto != pr) {
-					others = append(others, portText(r))
+				if len(others) > 0 {
+					a.warn(proto.EvFirewall, "", "%s 是「%s」放行的：这条规则带的 %s 也会一起关闭", what, rule.label, strings.Join(others, "、"))
 				}
 			}
-			if len(others) > 0 {
-				a.warn(proto.EvFirewall, "", "%s 是「%s」放行的：这条规则带的 %s 也会一起关闭", what, rule.label, strings.Join(others, "、"))
+			if rule.kind == "port" && rule.proto == "" {
+				a.warn(proto.EvFirewall, "", "放行 %s 的规则（%s）没写协议，tcp、udp 会一起关闭", what, rule.label)
 			}
+			cmds = closeCmds(st, rule)
 		}
-		if rule.kind == "port" && rule.proto == "" {
-			a.warn(proto.EvFirewall, "", "放行 %s 的规则（%s）没写协议，tcp、udp 会一起关闭", what, rule.label)
-		}
-		cmds = closeCmds(st, rule)
 	}
+
 	a.info(proto.EvFirewall, "", "%s %s（%s）", label, what, fwWhere(st))
 	for _, c := range cmds {
 		out, err := a.Sys.Shell(c+" 2>&1", 2*time.Minute)
@@ -1157,12 +1486,35 @@ func (a *Agent) portset() int {
 			return a.result(proto.CodeFailed, label+"失败："+clipLine(msg), nil)
 		}
 	}
+	// iptables 放行/关闭后自动写入持久化配置（若有持久化服务）
+	if st.Kind == "iptables" && action != "persist" {
+		if pcmd := iptablesPersistCmd(st); pcmd != "" {
+			if out, err := a.Sys.Shell(pcmd+" 2>&1", 30*time.Second); err != nil {
+				a.warn(proto.EvWarn, "", "运行时规则已生效，但写入持久化配置失败（%s）：重启后可能失效", clipLine(strings.TrimSpace(out)))
+			}
+		} else {
+			a.warn(proto.EvWarn, "", "运行时 iptables 规则已生效，但服务器未安装持久化服务（重启后可能恢复原样）")
+		}
+	}
 	a.Sys.Shell(fmt.Sprintf("logger -t ferry -- %s 2>/dev/null", shellQuote(fmt.Sprintf("%s 用防火墙%s %s", a.req.Actor, label, what))), 10*time.Second)
 	rep, st2 := sc.report()
-	if now, _ := st2.decide(port, pr); (action == "open") != (now == "open") {
-		a.warn(proto.EvWarn, "", "改完再看，%s 现在是 %s：可能还有别的规则在起作用", what, fwStateText(now))
-	} else {
-		a.info(proto.EvFirewall, "", "已%s %s", label, what)
+	switch action {
+	case "persist":
+		a.info(proto.EvFirewall, "", "已将 %s 写入永久配置", what)
+	case "open":
+		now, _ := st2.decide(port, pr)
+		if (source == "" && now != "open") || (source != "" && st2.findSourceRule(port, portEnd, pr, source) == nil && now != "open") {
+			a.warn(proto.EvWarn, "", "改完再看，%s 现在是 %s：可能还有别的规则在起作用", what, fwStateText(now))
+		} else {
+			a.info(proto.EvFirewall, "", "已%s %s", label, what)
+		}
+	case "close":
+		now, _ := st2.decide(port, pr)
+		if (source == "" && now == "open") || (source != "" && st2.findSourceRule(port, portEnd, pr, source) != nil) {
+			a.warn(proto.EvWarn, "", "改完再看，%s 现在是 %s：可能还有别的规则在起作用", what, fwStateText(now))
+		} else {
+			a.info(proto.EvFirewall, "", "已%s %s", label, what)
+		}
 	}
 	return a.result(proto.CodeOK, "", rep)
 }
@@ -1193,30 +1545,82 @@ func (a *Agent) portDone(sc *fwScan) int {
 }
 
 func fwWhere(st *fwState) string {
-	if st.Kind == "firewalld" {
+	switch st.Kind {
+	case "firewalld":
 		return "firewalld 区域 " + st.Zone + "，运行时和永久配置"
+	case "iptables":
+		if st.ipt != nil && st.ipt.persistKind != "" {
+			return "iptables（FERRY-INPUT 链，运行时和永久配置）"
+		}
+		return "iptables（FERRY-INPUT 链，仅运行时）"
+	default:
+		return st.Kind
 	}
-	return st.Kind
 }
 
-// openCmds 放行端口的命令（firewalld 运行时、永久配置各一条）。
+// openCmds 放行单个端口的命令（兼容旧调用）。
 func openCmds(st *fwState, port int, pr string) []string {
-	p := fmt.Sprintf("%d/%s", port, pr)
+	return openCmdsWithOpts(st, port, port, pr, "", "")
+}
+
+// openCmdsWithOpts 放行端口（支持单端口/范围、可选来源 IP/CIDR，支持 firewalld / ufw / iptables）。
+func openCmdsWithOpts(st *fwState, port, portEnd int, pr, source, sourceFamily string) []string {
+	if portEnd < port {
+		portEnd = port
+	}
+	if st.Kind == "iptables" {
+		return iptablesOpenCmds(st, port, portEnd, pr, source, sourceFamily)
+	}
 	if st.Kind == "firewalld" {
+		portSpec := strconv.Itoa(port)
+		if portEnd > port {
+			portSpec = fmt.Sprintf("%d-%d", port, portEnd)
+		}
+		if source != "" {
+			fam := sourceFamily
+			if fam == "" {
+				fam = "ipv4"
+				if strings.Contains(source, ":") {
+					fam = "ipv6"
+				}
+			}
+			rich := fmt.Sprintf(`rule family="%s" source address="%s" port port="%s" protocol="%s" accept`, fam, source, portSpec, pr)
+			return []string{
+				"firewall-cmd --zone=" + st.Zone + " --add-rich-rule=" + shellQuote(rich),
+				"firewall-cmd --permanent --zone=" + st.Zone + " --add-rich-rule=" + shellQuote(rich),
+			}
+		}
+		p := portSpec + "/" + pr
 		return []string{
 			"firewall-cmd --zone=" + st.Zone + " --add-port=" + p,
 			"firewall-cmd --permanent --zone=" + st.Zone + " --add-port=" + p,
 		}
 	}
-	return []string{"ufw allow " + p}
+	// ufw
+	portSpec := strconv.Itoa(port)
+	if portEnd > port {
+		portSpec = fmt.Sprintf("%d:%d", port, portEnd)
+	}
+	if source != "" {
+		return []string{fmt.Sprintf("ufw allow from %s to any port %s proto %s", shellQuote(source), portSpec, pr)}
+	}
+	return []string{"ufw allow " + portSpec + "/" + pr}
 }
 
 // closeCmds 去掉放行它的规则。只在永久配置（或只在运行时）里有的那一边，firewall-cmd 只报个 NOT_ENABLED，不算失败。
 func closeCmds(st *fwState, r *fwRule) []string {
+	if st.Kind == "iptables" {
+		return iptablesCloseCmds(st, r)
+	}
 	if st.Kind == "firewalld" {
-		opt := "--remove-port=" + r.spec
-		if r.kind == "service" {
+		var opt string
+		switch r.kind {
+		case "service":
 			opt = "--remove-service=" + r.spec
+		case "rich":
+			opt = "--remove-rich-rule=" + shellQuote(r.spec)
+		default:
+			opt = "--remove-port=" + r.spec
 		}
 		return []string{
 			"firewall-cmd --zone=" + st.Zone + " " + opt,
@@ -1227,5 +1631,31 @@ func closeCmds(st *fwState, r *fwRule) []string {
 	if verb != "limit" {
 		verb = "allow"
 	}
+	if r.source != "" {
+		portSpec := strconv.Itoa(r.lo)
+		if r.hi > r.lo {
+			portSpec = fmt.Sprintf("%d:%d", r.lo, r.hi)
+		}
+		if r.proto != "" {
+			return []string{fmt.Sprintf("ufw --force delete %s from %s to any port %s proto %s", verb, shellQuote(r.source), portSpec, r.proto)}
+		}
+		return []string{fmt.Sprintf("ufw --force delete %s from %s to any port %s", verb, shellQuote(r.source), portSpec)}
+	}
 	return []string{"ufw --force delete " + verb + " " + shellQuote(r.spec)}
+}
+
+// persistCmds 将 firewalld 中只在运行时生效的规则写入永久配置（零中断）。
+func persistCmds(st *fwState, r *fwRule) []string {
+	if st.Kind != "firewalld" || r == nil {
+		return nil
+	}
+	switch r.kind {
+	case "port", "range":
+		return []string{"firewall-cmd --permanent --zone=" + st.Zone + " --add-port=" + r.spec}
+	case "service":
+		return []string{"firewall-cmd --permanent --zone=" + st.Zone + " --add-service=" + r.spec}
+	case "rich":
+		return []string{"firewall-cmd --permanent --zone=" + st.Zone + " --add-rich-rule=" + shellQuote(r.spec)}
+	}
+	return nil
 }

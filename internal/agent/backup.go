@@ -56,8 +56,63 @@ func backupExt(kind string) string {
 		return ".sql.gz"
 	case "paths":
 		return ".tar.gz"
+	case "redis":
+		return ".rdb.gz"
+	case "mongodb":
+		return ".archive.gz"
+	case "sqlite":
+		return ".db.gz"
 	}
 	return ".gz"
+}
+
+type backupFileMeta struct {
+	Item          string    `json:"item"`
+	File          string    `json:"file"`
+	Kind          string    `json:"kind,omitempty"`
+	SHA256        string    `json:"sha256"`
+	Size          int64     `json:"size"`
+	EncryptedMode string    `json:"encryptedMode,omitempty"`
+	CreatedAt     time.Time `json:"createdAt"`
+}
+
+// backupMetaFile 返回备份校验侧车元数据的路径，放在 <root>/.ferry/backup/meta/<项>/<文件>.json，
+// 避免在 <root>/backups/<项>/ 归档目录中混入非备份文件。
+func backupMetaFile(filePath string) string {
+	itemDir := filepath.Dir(filePath)
+	backupsDir := filepath.Dir(itemDir)
+	if filepath.Base(backupsDir) == "backups" {
+		root := filepath.Dir(backupsDir)
+		return filepath.Join(backupMeta(root), "meta", filepath.Base(itemDir), filepath.Base(filePath)+".json")
+	}
+	return filepath.Join(itemDir, ".meta", filepath.Base(filePath)+".json")
+}
+
+func fileSHA256(p string) (string, error) {
+	f, err := os.Open(p)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func writeBackupMeta(filePath string, m backupFileMeta) {
+	_ = saveJSON0600(backupMetaFile(filePath), m)
+}
+
+func readBackupMeta(filePath string) (backupFileMeta, bool) {
+	var m backupFileMeta
+	if readJSON(backupMetaFile(filePath), &m) {
+		return m, true
+	}
+	// 兼容旧路径
+	ok := readJSON(filePath+".meta.json", &m)
+	return m, ok
 }
 
 func findItem(items []proto.BackupItem, name string) int {
@@ -91,7 +146,7 @@ func saveJSON0600(p string, v any) error {
 	return writeFileAtomic(p, b, 0o600)
 }
 
-var reBackupFile = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*-\d{8}-\d{6}(-[a-z-]+)?\.(sql\.gz|tar\.gz|gz)$`)
+var reBackupFile = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*-\d{8}-\d{6}(-[a-z-]+)?\.(sql\.gz|tar\.gz|rdb\.gz|archive\.gz|db\.gz|gz)$`)
 
 // backup 命令。
 func (a *Agent) backup() int {
@@ -190,6 +245,10 @@ func (a *Agent) backup() int {
 		if len(failed) > 0 {
 			return a.result(proto.CodeFailed, "备份失败："+strings.Join(failed, "、"), a.backupStatus(root, cfg, st, b.Items))
 		}
+	case "verify":
+		return a.backupVerify(root, cfg, st, b)
+	case "retry-upload":
+		return a.backupRetryUpload(root, cfg, b)
 	case "restore":
 		return a.backupRestore(root, cfg, b)
 	case "remote", "fetch":
@@ -203,7 +262,7 @@ func (a *Agent) backup() int {
 			if err != nil {
 				return a.result(proto.CodeFailed, "等别的备份结束超时："+err.Error(), nil)
 			}
-			_, err = a.fetchBackup(root, it, b.File)
+			_, err = a.fetchBackupWithIdentity(root, it, b.File, b.Identity)
 			unlock()
 			if err != nil {
 				return a.result(proto.CodeFailed, "取回失败："+err.Error(), nil)
@@ -216,7 +275,7 @@ func (a *Agent) backup() int {
 		if b.Action == "fetch" {
 			files = append(listBackupFiles(root, it.Name), files...) // 取回的那份在服务器上了
 		}
-		return a.result(proto.CodeOK, "", proto.BackupStatus{On: cfg.On, Dir: backupDir(root), Items: []proto.BackupItemStatus{}, Files: files})
+		return a.result(proto.CodeOK, "", proto.BackupStatus{On: cfg.On, Dir: backupDir(root), Items: []proto.BackupItemStatus{}, Files: files, PendingUploads: len(loadPendingUploads(root))})
 	case "delete":
 		p, err := backupFilePath(root, b.Name, b.File)
 		if err != nil {
@@ -225,8 +284,10 @@ func (a *Agent) backup() int {
 		if err := os.Remove(p); err != nil {
 			return a.result(proto.CodeFailed, err.Error(), nil)
 		}
+		_ = os.Remove(backupMetaFile(p))
+		removePendingUpload(root, b.Name, b.File)
 		a.info(proto.EvInfo, "", "已删除 %s", p)
-		return a.result(proto.CodeOK, "", proto.BackupStatus{On: cfg.On, Dir: backupDir(root), Items: []proto.BackupItemStatus{}, Files: listBackupFiles(root, b.Name)})
+		return a.result(proto.CodeOK, "", proto.BackupStatus{On: cfg.On, Dir: backupDir(root), Items: []proto.BackupItemStatus{}, Files: listBackupFiles(root, b.Name), PendingUploads: len(loadPendingUploads(root))})
 	default:
 		return a.result(proto.CodeBadInput, "未知的操作："+b.Action, nil)
 	}
@@ -328,7 +389,12 @@ func systemdQuote(s string) string {
 }
 
 func (a *Agent) backupStatus(root string, cfg backupConfig, st backupState, req []proto.BackupItem) proto.BackupStatus {
-	out := proto.BackupStatus{On: cfg.On, Dir: backupDir(root), Items: []proto.BackupItemStatus{}}
+	out := proto.BackupStatus{
+		On:             cfg.On,
+		Dir:            backupDir(root),
+		Items:          []proto.BackupItemStatus{},
+		PendingUploads: len(loadPendingUploads(root)),
+	}
 	items := req
 	if cfg.On {
 		items = cfg.Items
@@ -428,7 +494,13 @@ func listBackupFiles(root, name string) []proto.BackupFile {
 			if err != nil || !info.Mode().IsRegular() {
 				continue
 			}
-			out = append(out, proto.BackupFile{Item: d.Name(), Name: e.Name(), Path: filepath.ToSlash(filepath.Join(backupItemDir(root, d.Name()), e.Name())), Size: info.Size(), Time: info.ModTime()})
+			p := filepath.Join(backupItemDir(root, d.Name()), e.Name())
+			bf := proto.BackupFile{Item: d.Name(), Name: e.Name(), Path: filepath.ToSlash(p), Size: info.Size(), Time: info.ModTime()}
+			if m, ok := readBackupMeta(p); ok {
+				bf.SHA256 = m.SHA256
+				bf.EncryptedMode = m.EncryptedMode
+			}
+			out = append(out, bf)
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name > out[j].Name })
@@ -444,6 +516,91 @@ func backupFilePath(root, name, file string) (string, error) {
 		return "", fmt.Errorf("没有这份备份：%s", p)
 	}
 	return p, nil
+}
+
+// backupVerify 校验本地备份文件的 SHA-256 与 gzip 完整性（不触碰线上数据）。
+func (a *Agent) backupVerify(root string, cfg backupConfig, st backupState, b *proto.BackupSpec) int {
+	var targets []proto.BackupFile
+	if b.File != "" {
+		p, err := backupFilePath(root, b.Name, b.File)
+		if err != nil {
+			return a.result(proto.CodeBadInput, err.Error(), nil)
+		}
+		targets = []proto.BackupFile{{Item: b.Name, Name: b.File, Path: filepath.ToSlash(p)}}
+	} else {
+		targets = listBackupFiles(root, b.Name)
+	}
+	results := make([]proto.BackupVerifyResult, 0, len(targets))
+	failed := 0
+	for _, bf := range targets {
+		p := filepath.FromSlash(bf.Path)
+		res := proto.BackupVerifyResult{Item: bf.Item, File: bf.Name, OK: true}
+		if m, ok := readBackupMeta(p); ok {
+			res.ExpectedSHA = m.SHA256
+		}
+		sha, err := fileSHA256(p)
+		if err != nil {
+			res.OK = false
+			res.Error = "读取文件失败：" + err.Error()
+			failed++
+			results = append(results, res)
+			continue
+		}
+		res.ActualSHA = sha
+		if res.ExpectedSHA != "" && res.ExpectedSHA != sha {
+			res.OK = false
+			res.Error = fmt.Sprintf("SHA-256 校验和不匹配（期望 %s，实际 %s，文件可能已损坏或被篡改）", res.ExpectedSHA[:min(12, len(res.ExpectedSHA))], sha[:min(12, len(sha))])
+		}
+		if err := checkGzip(p); err != nil {
+			res.GzipOK = false
+			res.OK = false
+			if res.Error == "" {
+				res.Error = "gzip 完整性校验失败：" + err.Error()
+			} else {
+				res.Error += "；gzip 完整性校验失败：" + err.Error()
+			}
+		} else {
+			res.GzipOK = true
+		}
+		if !res.OK {
+			failed++
+			a.fail(proto.EvFail, "", "校验失败 %s/%s：%s", bf.Item, bf.Name, res.Error)
+		} else {
+			a.info(proto.EvInfo, "", "校验通过 %s/%s（sha256:%s）", bf.Item, bf.Name, sha[:min(12, len(sha))])
+		}
+		results = append(results, res)
+	}
+	out := a.backupStatus(root, cfg, st, b.Items)
+	out.Verified = results
+	if failed > 0 {
+		return a.result(proto.CodeFailed, fmt.Sprintf("校验发现 %d 份备份异常", failed), out)
+	}
+	return a.result(proto.CodeOK, "", out)
+}
+
+// backupRetryUpload 补传待重传队列中上次上传失败的异地备份。
+func (a *Agent) backupRetryUpload(root string, cfg backupConfig, b *proto.BackupSpec) int {
+	items := b.Items
+	if len(items) == 0 {
+		items = cfg.Items
+	}
+	unlock, err := lockBackup(a.Sys, root)
+	if err != nil {
+		return a.result(proto.CodeFailed, "等别的备份结束超时："+err.Error(), nil)
+	}
+	defer unlock()
+	retried, succeeded, lastErr := a.retryPendingUploads(root, items, b.Name)
+	_, st := loadBackup(root)
+	out := a.backupStatus(root, cfg, st, b.Items)
+	if retried == 0 {
+		a.info(proto.EvInfo, "", "没有待补传的异地备份")
+		return a.result(proto.CodeOK, "", out)
+	}
+	if lastErr != nil {
+		return a.result(proto.CodeFailed, fmt.Sprintf("补传完成：成功 %d/%d，仍有失败：%v", succeeded, retried, lastErr), out)
+	}
+	a.info(proto.EvInfo, "", "已全部补传 %d 份异地备份", succeeded)
+	return a.result(proto.CodeOK, "", out)
 }
 
 func (a *Agent) recordRun(root, name string, r proto.BackupRun) {
@@ -496,6 +653,8 @@ func (a *Agent) runBackup(root string, it proto.BackupItem, reason, suffix, prot
 	switch it.Kind {
 	case "paths":
 		err = writePathsTar(cw, it.Paths)
+	case "sqlite":
+		err = a.backupSQLite(dir, it, cw)
 	default:
 		var env []string
 		if env, err = backupEnv(it); err == nil {
@@ -524,11 +683,22 @@ func (a *Agent) runBackup(root string, it proto.BackupItem, reason, suffix, prot
 	if info, err := os.Stat(final); err == nil {
 		r.Size = info.Size()
 	}
+	if sha, serr := fileSHA256(final); serr == nil {
+		r.SHA256 = sha
+		writeBackupMeta(final, backupFileMeta{
+			Item:      it.Name,
+			File:      name,
+			Kind:      it.Kind,
+			SHA256:    sha,
+			Size:      r.Size,
+			CreatedAt: start,
+		})
+	}
 	r.OK, r.File = true, name
 	r.Sec = a.Sys.Now().Sub(start).Seconds()
 	pruneBackups(root, it.Name, max(it.Keep, 1), name, protect)
 	if uploadReasons[reason] {
-		a.uploadBackup(root, it, &r) // 传到异地（设了 upload 时）；没传上去不算备份失败
+		a.uploadBackup(root, it, &r) // 传到异地（设了 upload 时）；没传上去不算备份失败，加入待补传队列
 	}
 	return r
 }
@@ -546,7 +716,10 @@ func pruneBackups(root, name string, keep int, keepAlso, protect string) {
 			n++
 			continue
 		}
-		os.Remove(filepath.FromSlash(f.Path))
+		p := filepath.FromSlash(f.Path)
+		os.Remove(p)
+		os.Remove(backupMetaFile(p))
+		removePendingUpload(root, name, f.Name)
 	}
 }
 
@@ -586,6 +759,8 @@ func dumpCommand(it proto.BackupItem, env []string, restore bool) string {
 		flags := " -u " + q(user)
 		if it.Container == "" || it.Host != "" {
 			flags += " -h " + q(or(it.Host, "127.0.0.1")) + fmt.Sprintf(" -P %d", orInt(it.Port, 3306))
+		} else if it.Port > 0 {
+			flags += " -h 127.0.0.1" + fmt.Sprintf(" -P %d", it.Port)
 		}
 		db := " " + q(it.Database)
 		if it.Database == "*" { // 全部库
@@ -601,7 +776,8 @@ func dumpCommand(it proto.BackupItem, env []string, restore bool) string {
 		if restore {
 			inner = client + flags + db
 		} else {
-			inner = dump + " --single-transaction --quick --routines --triggers --events --hex-blob" + flags + db
+			gtid := `$(` + dump + ` --help 2>/dev/null | grep -q -- '--set-gtid-purged' && echo '--set-gtid-purged=OFF')`
+			inner = dump + " --single-transaction --quick --routines --triggers --events --hex-blob " + gtid + flags + db
 		}
 		pwVar, pwFallback = "MYSQL_PWD", "$MYSQL_ROOT_PASSWORD"
 		if user != "root" {
@@ -615,6 +791,8 @@ func dumpCommand(it proto.BackupItem, env []string, restore bool) string {
 		flags := " -U " + user
 		if it.Container == "" || it.Host != "" {
 			flags += " -h " + q(or(it.Host, "127.0.0.1")) + fmt.Sprintf(" -p %d", orInt(it.Port, 5432))
+		} else if it.Port > 0 {
+			flags += fmt.Sprintf(" -p %d", it.Port)
 		}
 		prog := func(n string) string { // 写了 bin 时用那个目录里的
 			if it.Bin == "" {
@@ -633,6 +811,75 @@ func dumpCommand(it proto.BackupItem, env []string, restore bool) string {
 			inner = prog("pg_dump") + " --clean --if-exists" + flags + " " + q(it.Database)
 		}
 		pwVar, pwFallback = "PGPASSWORD", "$POSTGRES_PASSWORD"
+	case "redis":
+		cli := "redis-cli"
+		if it.Bin != "" {
+			cli = q(it.Bin + "/redis-cli")
+		}
+		flags := ""
+		if it.Container == "" || it.Host != "" {
+			flags += " -h " + q(or(it.Host, "127.0.0.1")) + fmt.Sprintf(" -p %d", orInt(it.Port, 6379))
+		} else if it.Port > 0 {
+			flags += fmt.Sprintf(" -p %d", it.Port)
+		}
+		if it.User != "" {
+			flags += " --user " + q(it.User)
+		}
+		if restore {
+			dataDir := or(it.DataDir, "/data")
+			inner = "cat > " + q(filepath.ToSlash(filepath.Join(dataDir, "dump.rdb")))
+		} else {
+			inner = cli + flags + " --rdb -"
+		}
+		pwVar, pwFallback = "REDISCLI_AUTH", "$REDIS_PASSWORD"
+	case "mongodb":
+		prog := func(n string) string {
+			if it.Bin == "" {
+				return n
+			}
+			return q(it.Bin + "/" + n)
+		}
+		hasURI := false
+		hasPass := false
+		for _, kv := range env {
+			k, _, _ := strings.Cut(kv, "=")
+			if k == "MONGO_URI" {
+				hasURI = true
+			}
+			if k == "MONGO_PASSWORD" {
+				hasPass = true
+			}
+		}
+		flags := ""
+		if hasURI {
+			flags += ` --uri="$MONGO_URI"`
+		} else {
+			if it.Container == "" || it.Host != "" {
+				flags += " --host " + q(or(it.Host, "127.0.0.1")) + fmt.Sprintf(" --port %d", orInt(it.Port, 27017))
+			} else if it.Port > 0 {
+				flags += fmt.Sprintf(" --port %d", it.Port)
+			}
+			if it.User != "" {
+				flags += " --username " + q(it.User)
+				if hasPass || it.Container != "" {
+					flags += ` --password "$MONGO_PASSWORD"`
+				}
+				flags += " --authenticationDatabase " + q(or(it.AuthSource, "admin"))
+			}
+		}
+		if it.Database != "" && it.Database != "*" {
+			if restore {
+				flags += " --nsInclude=" + q(it.Database+".*")
+			} else {
+				flags += " --db " + q(it.Database)
+			}
+		}
+		if restore {
+			inner = prog("mongorestore") + " --archive --drop" + flags
+		} else {
+			inner = prog("mongodump") + " --archive" + flags
+		}
+		pwVar, pwFallback = "MONGO_PASSWORD", "$MONGO_INITDB_ROOT_PASSWORD"
 	}
 	if it.Container == "" {
 		return inner
@@ -645,6 +892,139 @@ func dumpCommand(it proto.BackupItem, env []string, restore bool) string {
 	}
 	script := fmt.Sprintf(`p="${%s:-%s}"; [ -n "$p" ] && export %s="$p"; exec %s`, pwVar, pwFallback, pwVar, inner)
 	return "docker exec -i" + es + " " + q(it.Container) + " sh -c " + q(script)
+}
+
+// backupSQLite 优先调用 sqlite3 ".backup" 生成在线一致性快照（兼容 WAL 模式），无 sqlite3 时退回纯 Go 安全拷贝。
+func (a *Agent) backupSQLite(workDir string, it proto.BackupItem, w io.Writer) error {
+	src := it.SQLitePath
+	if src == "" {
+		return errors.New("未配置 sqlite.path")
+	}
+	info, err := os.Stat(src)
+	if err != nil {
+		return fmt.Errorf("找不到 SQLite 文件 %s：%v", src, err)
+	}
+	if info.IsDir() {
+		return fmt.Errorf("sqlite.path 是目录不是文件：%s", src)
+	}
+	bin := "sqlite3"
+	if it.Bin != "" {
+		bin = filepath.Join(it.Bin, "sqlite3")
+	}
+	hasCLI := false
+	if _, serr := a.Sys.Shell("command -v "+shellQuote(bin)+" >/dev/null 2>&1", 10*time.Second); serr == nil {
+		// 假系统 Shell 返回空 err 时仍需确认本地真的存在或测试未注入
+		if it.Bin != "" {
+			if _, stErr := os.Stat(bin); stErr == nil {
+				hasCLI = true
+			}
+		} else if out, _ := a.Sys.Shell("command -v sqlite3 2>/dev/null", 10*time.Second); strings.TrimSpace(out) != "" {
+			hasCLI = true
+		}
+	}
+	readPath := src
+	if hasCLI {
+		snap := filepath.Join(workDir, fmt.Sprintf(".sqlite-snap-%d.db", a.Sys.Now().UnixNano()))
+		defer os.Remove(snap)
+		cmd := shellQuote(bin) + " " + shellQuote(src) + " " + shellQuote(".backup "+snap)
+		if _, err := a.Sys.Shell(cmd, 30*time.Minute); err != nil {
+			return fmt.Errorf("sqlite3 .backup 失败：%v", err)
+		}
+		readPath = snap
+	} else if exists(src + "-wal") {
+		a.warn(proto.EvWarn, "", "服务器未安装 sqlite3，检测到 %s-wal，已使用文件直拷（建议安装 sqlite3 以确保 WAL 模式在线快照一致）", src)
+	}
+	f, err := os.Open(readPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = io.Copy(w, f)
+	return err
+}
+
+// restoreSQLite 原子恢复 SQLite 数据库文件，并清理可能残留的 -wal / -shm 伴随文件。
+func restoreSQLite(r io.Reader, dst string, sys System) error {
+	if dst == "" {
+		return errors.New("未配置 sqlite.path")
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	mode := os.FileMode(0o640)
+	var oldOwner Ownership
+	hasOwner := false
+	if fi, err := os.Stat(dst); err == nil {
+		mode = fi.Mode().Perm()
+		if ow, oerr := sys.Ownership(dst); oerr == nil {
+			oldOwner, hasOwner = ow, true
+		}
+	}
+	tmp := filepath.Join(filepath.Dir(dst), ".ferry-sqlite-restore-"+filepath.Base(dst))
+	_ = os.Remove(tmp)
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err = io.Copy(f, r); err != nil {
+		f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err = f.Sync(); err != nil {
+		f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err = f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	_ = os.Chmod(tmp, mode)
+	if hasOwner {
+		_ = sys.Lchown(tmp, oldOwner.UID, oldOwner.GID)
+	}
+	_ = os.Remove(dst + "-wal")
+	_ = os.Remove(dst + "-shm")
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// restoreRedisHost 将解压后的 RDB 原子写入 dataDir/dump.rdb。
+func (a *Agent) restoreRedisHost(r io.Reader, dataDir string) error {
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		return err
+	}
+	dst := filepath.Join(dataDir, "dump.rdb")
+	tmp := filepath.Join(dataDir, ".ferry-dump.rdb.tmp")
+	_ = os.Remove(tmp)
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o640)
+	if err != nil {
+		return err
+	}
+	if _, err = io.Copy(f, r); err != nil {
+		f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err = f.Sync(); err != nil {
+		f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err = f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	a.info(proto.EvInfo, "", "已写入 %s（请重启 Redis 服务使新 RDB 生效）", dst)
+	return nil
 }
 
 func or(s, def string) string {
@@ -778,6 +1158,21 @@ func (a *Agent) backupRestore(root string, cfg backupConfig, b *proto.BackupSpec
 	switch it.Kind {
 	case "paths":
 		err = restorePathsTar(gz, a.Sys)
+	case "sqlite":
+		err = restoreSQLite(gz, it.SQLitePath, a.Sys)
+	case "redis":
+		if it.Container == "" {
+			if it.DataDir == "" {
+				err = errors.New("Redis 恢复需要配置 redis.dataDir（或 container）以写入 dump.rdb")
+			} else {
+				err = a.restoreRedisHost(gz, it.DataDir)
+			}
+		} else {
+			var env []string
+			if env, err = backupEnv(it); err == nil {
+				err = a.Sys.Pipe(dumpCommand(it, env, true), env, gz, io.Discard, 6*time.Hour)
+			}
+		}
 	default:
 		var env []string
 		if env, err = backupEnv(it); err == nil {
@@ -944,6 +1339,10 @@ func BackupRun(sys System, out io.Writer, root, name string) int {
 		return 1
 	}
 	fmt.Fprintf(out, "已备份 %s：%s（%s，%.1f 秒）\n", name, r.File, sizeText(r.Size), r.Sec)
+	// 自动补传之前失败的异地备份（不含刚失败的这一份）
+	if r.UploadError == "" {
+		a.retryPendingUploads(root, cfg.Items, name)
+	}
 	if r.UploadError != "" {
 		return 1 // 定时器记成失败，journalctl 里看得到；告警会提醒
 	}

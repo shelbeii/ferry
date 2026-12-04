@@ -41,8 +41,31 @@ type guardEntry struct {
 }
 
 type guardState struct {
-	Iface string       `json:"iface"`
-	Ports []guardEntry `json:"ports"`
+	Iface  string       `json:"iface"`
+	Ifaces []string     `json:"ifaces,omitempty"`
+	Ports  []guardEntry `json:"ports"`
+}
+
+// externalIfaces 收集服务器上所有外部网卡（排除 lo 与内部虚拟网桥），默认路由网卡排第一。
+func externalIfaces(proc string, ifaces map[string]string) []string {
+	var out []string
+	if def := defaultIface(proc); def != "" && reSafe.MatchString(def) {
+		out = append(out, def)
+	}
+	if len(ifaces) == 0 {
+		return out
+	}
+	var extra []string
+	for _, name := range ifaces {
+		if name == "" || name == "lo" || reInnerIface.MatchString(name) || !reSafe.MatchString(name) {
+			continue
+		}
+		if !contains(out, name) && !contains(extra, name) {
+			extra = append(extra, name)
+		}
+	}
+	sort.Strings(extra)
+	return append(out, extra...)
 }
 
 func guardFile(dir string) string   { return filepath.Join(dir, "docker-guard.json") }
@@ -86,7 +109,16 @@ func (sc *fwScan) dockerGuard(rep *proto.PortReport, ports map[string]*proto.Por
 	if !any {
 		return
 	}
-	g := &proto.DockerGuard{Iface: defaultIface(sc.proc)}
+	var ifaceMap map[string]string
+	if sc.ifaces != nil {
+		ifaceMap = sc.ifaces()
+	}
+	extIfaces := externalIfaces(sc.proc, ifaceMap)
+	primary := ""
+	if len(extIfaces) > 0 {
+		primary = extIfaces[0]
+	}
+	g := &proto.DockerGuard{Iface: primary, Ifaces: extIfaces}
 	rep.DockerGuard = g
 	out, err := sc.run("if command -v iptables >/dev/null 2>&1; then iptables -S DOCKER-USER 2>&1; else echo 'no iptables'; exit 3; fi", fwTimeout)
 	switch {
@@ -124,19 +156,30 @@ func (sc *fwScan) dockerGuard(rep *proto.PortReport, ports map[string]*proto.Por
 	}
 }
 
-// guardScriptText 加规则的脚本：先去掉 Ferry 加过的，再按列表加上。
+// guardScriptText 加规则的脚本（单网卡兼容入口）。
 func guardScriptText(iface string, entries []guardEntry) string {
+	return guardScriptTextMulti([]string{iface}, entries)
+}
+
+// guardScriptTextMulti 加规则的脚本：先去掉 Ferry 加过的，再对每张外网卡按列表加上（避免 eval 注入风险）。
+func guardScriptTextMulti(ifaces []string, entries []guardEntry) string {
 	var b strings.Builder
 	b.WriteString("#!/bin/sh\n" + ManagedMarker + "\n")
 	b.WriteString("# 拦住从外部访问这些 Docker 映射端口的连接（在 Ferry 的「端口」里关闭的）。\n")
-	b.WriteString("# 由 " + guardUnit + " 在 Docker 启动后执行；改动请在 Ferry 里做，这个文件会被重新生成。\n")
+	b.WriteString("# 由 " + guardUnit + " 在 Docker / 防火墙启动后执行；改动请在 Ferry 里做，这个文件会被重新生成。\n")
+	b.WriteString("set -f\n")
 	b.WriteString("for t in iptables ip6tables; do\n")
 	b.WriteString("  command -v $t >/dev/null 2>&1 || continue\n")
 	b.WriteString("  $t -S DOCKER-USER >/dev/null 2>&1 || continue\n")
-	b.WriteString("  $t -S DOCKER-USER | grep -- '--comment " + guardComment + "' | sed 's/^-A /-D /' | while read -r r; do eval \"$t $r\"; done\n")
-	for _, e := range entries {
-		fmt.Fprintf(&b, "  $t -I DOCKER-USER -i %s -p %s -m conntrack --ctorigdstport %d --ctdir ORIGINAL -m comment --comment %s -j DROP || exit 1\n",
-			iface, e.Proto, e.Port, guardComment)
+	b.WriteString("  $t -S DOCKER-USER | grep -- '--comment " + guardComment + "' | sed 's/^-A /-D /' | while read -r r; do $t $r; done\n")
+	for _, iface := range ifaces {
+		if !reSafe.MatchString(iface) {
+			continue
+		}
+		for _, e := range entries {
+			fmt.Fprintf(&b, "  $t -I DOCKER-USER -i %s -p %s -m conntrack --ctorigdstport %d --ctdir ORIGINAL -m comment --comment %s -j DROP || exit 1\n",
+				iface, e.Proto, e.Port, guardComment)
+		}
 	}
 	b.WriteString("done\n")
 	return b.String()
@@ -146,7 +189,7 @@ func guardUnitText(script string) string {
 	return ManagedMarker + `
 [Unit]
 Description=Ferry: block outside access to Docker ports closed in Ferry
-After=docker.service
+After=docker.service firewalld.service ufw.service iptables.service netfilter-persistent.service
 PartOf=docker.service
 
 [Service]
@@ -159,10 +202,34 @@ WantedBy=docker.service
 `
 }
 
+// reapplyDockerGuard 若服务器上存在 Ferry 的 Docker 端口防护脚本，防火墙状态变动后立即重放一次，避免防护规则被清空。
+func (a *Agent) reapplyDockerGuard() {
+	dir := a.ferryDir()
+	if dir == "" {
+		return
+	}
+	script := guardScript(dir)
+	if !fileExists(script) {
+		return
+	}
+	if out, err := a.Sys.Shell("/bin/sh "+shellQuote(script)+" 2>&1", 30*time.Second); err != nil {
+		a.warn(proto.EvWarn, "", "重放 Docker 端口防护规则失败（%s）：请在「端口」页检查关闭过的 Docker 端口", clipLine(strings.TrimSpace(out)))
+	}
+}
+
 // setGuard 拦（block）或不再拦一个 Docker 映射的端口：改列表，重新生成脚本并执行；没有要拦的端口了就去掉服务。
-func (a *Agent) setGuard(iface string, e guardEntry, block bool) error {
-	if !reSafe.MatchString(iface) {
-		return fmt.Errorf("网卡名无效：%q", iface)
+func (a *Agent) setGuard(ifaces []string, e guardEntry, block bool) error {
+	var cleanIfaces []string
+	for _, ifc := range ifaces {
+		if !reSafe.MatchString(ifc) {
+			return fmt.Errorf("网卡名无效：%q", ifc)
+		}
+		if !contains(cleanIfaces, ifc) {
+			cleanIfaces = append(cleanIfaces, ifc)
+		}
+	}
+	if len(cleanIfaces) == 0 {
+		return errors.New("未找到外部网卡")
 	}
 	dir := a.ferryDir()
 	if !filepath.IsAbs(dir) {
@@ -172,7 +239,8 @@ func (a *Agent) setGuard(iface string, e guardEntry, block bool) error {
 		return err
 	}
 	st := loadGuard(dir)
-	st.Iface = iface
+	st.Iface = cleanIfaces[0]
+	st.Ifaces = cleanIfaces
 	var keep []guardEntry
 	for _, x := range st.Ports {
 		if x.Port != e.Port || x.Proto != e.Proto {
@@ -186,7 +254,7 @@ func (a *Agent) setGuard(iface string, e guardEntry, block bool) error {
 	st.Ports = keep
 
 	script := guardScript(dir)
-	if err := writeFileAtomic(script, []byte(guardScriptText(iface, keep)), 0o700); err != nil {
+	if err := writeFileAtomic(script, []byte(guardScriptTextMulti(cleanIfaces, keep)), 0o700); err != nil {
 		return err
 	}
 	if out, err := a.Sys.Shell("/bin/sh "+shellQuote(script)+" 2>&1", time.Minute); err != nil {
@@ -251,6 +319,10 @@ func (a *Agent) dockerPortSet(sc *fwScan, rep *proto.PortReport, p *proto.PortIn
 	if ctr == "" {
 		ctr = "（容器已经不在了）"
 	}
+	guardIfaces := g.Ifaces
+	if len(guardIfaces) == 0 && g.Iface != "" {
+		guardIfaces = []string{g.Iface}
+	}
 	if action == "close" {
 		switch {
 		case p.Guard && saved:
@@ -260,7 +332,7 @@ func (a *Agent) dockerPortSet(sc *fwScan, rep *proto.PortReport, p *proto.PortIn
 			a.info(proto.EvFirewall, "", "%s 只映射到本机（%s），外部本来就连不上", what, strings.Join(p.Listen, " "))
 			return a.portDone(sc)
 		}
-		a.info(proto.EvFirewall, "", "关闭 %s（容器 %s）：在 Docker 的 DOCKER-USER 规则链里拦住从 %s 进来的连接，服务器本机和其他容器照常能连", what, ctr, g.Iface)
+		a.info(proto.EvFirewall, "", "关闭 %s（容器 %s）：在 Docker 的 DOCKER-USER 规则链里拦住从 %s 进来的连接，服务器本机和其他容器照常能连", what, ctr, strings.Join(guardIfaces, "、"))
 	} else {
 		if !p.Guard && !saved {
 			a.info(proto.EvFirewall, "", "%s 是 Docker 映射的端口，本来就对外开放", what)
@@ -269,7 +341,7 @@ func (a *Agent) dockerPortSet(sc *fwScan, rep *proto.PortReport, p *proto.PortIn
 		a.info(proto.EvFirewall, "", "放行 %s（容器 %s）：去掉 DOCKER-USER 里拦它的规则", what, ctr)
 	}
 	e := guardEntry{Port: p.Port, Proto: p.Proto, Container: p.Container, At: a.Sys.Now(), By: a.req.Actor}
-	if err := a.setGuard(g.Iface, e, action == "close"); err != nil {
+	if err := a.setGuard(guardIfaces, e, action == "close"); err != nil {
 		a.fail(proto.EvFail, "", "%v", err)
 		return a.result(proto.CodeFailed, err.Error(), nil)
 	}

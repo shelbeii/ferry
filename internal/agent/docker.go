@@ -806,6 +806,38 @@ func (a *Agent) dockerInspectImage(ref string) (dockerImageInspect, error) {
 	return info, nil
 }
 
+func dockerPullCmd(ref, platform string) string {
+	if platform != "" {
+		return "docker pull --platform " + shellQuote(platform) + " " + shellQuote(ref) + " 2>&1"
+	}
+	return "docker pull " + shellQuote(ref) + " 2>&1"
+}
+
+func dockerImageMatchesPlatform(img dockerImageInspect, platform string) bool {
+	wantOS, rest, ok := strings.Cut(strings.TrimSpace(platform), "/")
+	if !ok || wantOS == "" || rest == "" {
+		return true
+	}
+	wantArch, _, _ := strings.Cut(rest, "/")
+	norm := func(arch string) string {
+		switch strings.ToLower(strings.TrimSpace(arch)) {
+		case "x86_64", "amd64":
+			return "amd64"
+		case "aarch64", "arm64":
+			return "arm64"
+		default:
+			return strings.ToLower(strings.TrimSpace(arch))
+		}
+	}
+	if img.OS != "" && !strings.EqualFold(img.OS, wantOS) {
+		return false
+	}
+	if wantArch == "" {
+		return true
+	}
+	return img.Arch != "" && norm(img.Arch) == norm(wantArch)
+}
+
 // placeDockerRelease 获取或加载 Docker 镜像、打上锚定标签，并在版本目录写入 .ferry-image.env 和 image.json。
 func (a *Agent) placeDockerRelease(s *proto.AppSpec, rel proto.ReleaseSpec, stage, tmp, metaDir string) (*proto.ReleaseDockerMeta, error) {
 	dr := rel.Docker
@@ -829,18 +861,32 @@ func (a *Agent) placeDockerRelease(s *proto.AppSpec, rel proto.ReleaseSpec, stag
 		if pull == "" {
 			pull = proto.DockerPullAlways
 		}
+		pullPlatform := ""
+		if s.Docker != nil {
+			pullPlatform = strings.TrimSpace(s.Docker.Platform)
+		}
 		switch pull {
 		case proto.DockerPullAlways:
-			a.info(proto.EvInfo, s.Name, "拉取镜像 %s", ref)
-			if out, perr := a.Sys.Shell("docker pull "+shellQuote(ref)+" 2>&1", 10*time.Minute); perr != nil {
+			if pullPlatform != "" {
+				a.info(proto.EvInfo, s.Name, "拉取镜像 %s（%s）", ref, pullPlatform)
+			} else {
+				a.info(proto.EvInfo, s.Name, "拉取镜像 %s", ref)
+			}
+			if out, perr := a.Sys.Shell(dockerPullCmd(ref, pullPlatform), 10*time.Minute); perr != nil {
 				return nil, fmt.Errorf("拉取镜像 %s 失败：%s", ref, shortDockerErr(out, perr))
 			}
 			img, err = a.dockerInspectImage(ref)
 		case proto.DockerPullMissing:
 			img, err = a.dockerInspectImage(ref)
-			if err != nil {
-				a.info(proto.EvInfo, s.Name, "本地无此镜像，开始拉取 %s", ref)
-				if out, perr := a.Sys.Shell("docker pull "+shellQuote(ref)+" 2>&1", 10*time.Minute); perr != nil {
+			if err != nil || (pullPlatform != "" && !dockerImageMatchesPlatform(img, pullPlatform)) {
+				if err == nil {
+					a.info(proto.EvInfo, s.Name, "本地镜像平台（%s/%s）与目标平台 %s 不一致，重新拉取 %s", img.OS, img.Arch, pullPlatform, ref)
+				} else if pullPlatform != "" {
+					a.info(proto.EvInfo, s.Name, "本地无此镜像，开始拉取 %s（%s）", ref, pullPlatform)
+				} else {
+					a.info(proto.EvInfo, s.Name, "本地无此镜像，开始拉取 %s", ref)
+				}
+				if out, perr := a.Sys.Shell(dockerPullCmd(ref, pullPlatform), 10*time.Minute); perr != nil {
 					return nil, fmt.Errorf("拉取镜像 %s 失败：%s", ref, shortDockerErr(out, perr))
 				}
 				img, err = a.dockerInspectImage(ref)

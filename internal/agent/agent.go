@@ -322,6 +322,9 @@ func validateApp(s *proto.AppSpec) error {
 			if s.Docker.Transfer != proto.DockerTransferSave && s.Docker.Transfer != proto.DockerTransferRegistry {
 				return fmt.Errorf("%s：docker.transfer 无效 %q", s.Name, s.Docker.Transfer)
 			}
+			if p := strings.TrimSpace(s.Docker.Platform); p != "" && (!strings.HasPrefix(p, "linux/") || strings.ContainsAny(p, " \t\r\n'\";&|$`")) {
+				return fmt.Errorf("%s：docker.platform 无效 %q", s.Name, p)
+			}
 		}
 		if s.Type == proto.TypeCompose {
 			if s.Compose == nil || !reSafe.MatchString(s.Compose.Project) || len(s.Compose.Files) == 0 {

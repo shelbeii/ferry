@@ -403,3 +403,84 @@ func TestFirewallInstallAndUninstallFlow(t *testing.T) {
 		t.Fatal("单次令牌不能重放")
 	}
 }
+
+func TestFirewallUninstallIptablesFlushAndDocker(t *testing.T) {
+	f := newFake(t)
+	ferryDir := t.TempDir()
+	flushedInput := false
+	restartedDocker := false
+	installedIpt := true
+	iptActive := true
+
+	sys := &fwMockSys{
+		fakeSys: f,
+		handler: func(cmd string) (string, error) {
+			switch {
+			case strings.Contains(cmd, "pkg=\"\""):
+				if installedIpt {
+					return "pkg=apt-get\nipt_svc=active\npkg_iptables=1\n", nil
+				}
+				return "pkg=apt-get\n", nil
+			case strings.Contains(cmd, "systemctl is-active docker"):
+				return "active\n", nil
+			case strings.Contains(cmd, "firewall-cmd"):
+				return "none\n", nil
+			case strings.Contains(cmd, "command -v ufw"):
+				return "none\n", nil
+			case strings.Contains(cmd, "iptables -S INPUT"):
+				if iptActive {
+					return "-P INPUT DROP\n-A INPUT -p tcp --dport 22 -j ACCEPT\n", nil
+				}
+				return "-P INPUT ACCEPT\n", nil
+			case strings.Contains(cmd, "$t -P INPUT ACCEPT") && strings.Contains(cmd, "$t -F INPUT"):
+				flushedInput = true
+				iptActive = false
+				return "", nil
+			case strings.Contains(cmd, "dpkg-query -W") && strings.Contains(cmd, "iptables-persistent"):
+				if installedIpt {
+					return "install ok installed\n", nil
+				}
+				return "", errors.New("not installed")
+			case strings.Contains(cmd, "apt-get -s remove"):
+				return "NOTE: This is only a simulation!\nRemv iptables-persistent [1.0]\n", nil
+			case strings.Contains(cmd, "apt-get remove -y"), strings.Contains(cmd, "apt-get purge -y"):
+				installedIpt = false
+				return "", nil
+			case strings.Contains(cmd, "systemctl restart docker"):
+				restartedDocker = true
+				return "", nil
+			case strings.Contains(cmd, "ss -lntp"), strings.Contains(cmd, "ss -lnup"), strings.Contains(cmd, "docker ps"), strings.Contains(cmd, "ip6tables"), strings.Contains(cmd, "nft list ruleset"):
+				return "", nil
+			}
+			return "", nil
+		},
+	}
+
+	run := func(cmd string, req *proto.Request) (int, proto.Result) {
+		var buf bytes.Buffer
+		req.Proto = proto.Version
+		req.Root = f.root
+		req.FerryDir = ferryDir
+		req.Actor = "admin"
+		a := &Agent{Sys: sys, Out: &buf}
+		code := a.Run(cmd, req)
+		return code, decodeAgentResult(t, &buf)
+	}
+
+	_, res := run("fwauth-issue", &proto.Request{FirewallKind: "iptables", FirewallAuthMethod: "sudo-password"})
+	var ticket proto.FirewallTicket
+	json.Unmarshal(res.Data, &ticket)
+
+	// 1. Docker 运行中但未确认 RestartDocker：必须拒绝
+	if code, res := run("fwuninstall", &proto.Request{FirewallKind: "iptables", FirewallToken: ticket.Token, FlushRules: true}); code != proto.CodeFailed || !strings.Contains(res.Msg, "Docker") {
+		t.Fatalf("卸载活跃 iptables 且 Docker 运行中时应要求重启 Docker：code=%d msg=%q", code, res.Msg)
+	}
+
+	// 2. 确认 RestartDocker + FlushRules：成功清空 INPUT 规则、卸载包并重启 Docker
+	if code, res := run("fwuninstall", &proto.Request{FirewallKind: "iptables", FirewallToken: ticket.Token, FlushRules: true, RestartDocker: true}); code != proto.CodeOK {
+		t.Fatalf("卸载 iptables 失败：code=%d msg=%q", code, res.Msg)
+	}
+	if !flushedInput || !restartedDocker || installedIpt || iptActive {
+		t.Fatalf("状态异常：flushed=%v docker=%v pkg=%v active=%v", flushedInput, restartedDocker, installedIpt, iptActive)
+	}
+}

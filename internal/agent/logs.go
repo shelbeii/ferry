@@ -208,7 +208,11 @@ func (a *Agent) shelveRun(s *proto.AppSpec, id string, gid int) {
 
 // dataLogDirs data（shared）下要随版本归档的日志目录：archiveLogs；data/logs 不是 sharedDirs 时也算
 // （以前工作目录是 data，程序按相对路径写的 logs/…；以前的结构里服务写在 shared/logs）。
+// 显式配置 archiveLogs: []（ArchiveLogsSet == true 且列表为空）时禁止自动归档。
 func dataLogDirs(s *proto.AppSpec, old bool) []string {
+	if s.ArchiveLogsSet && len(s.ArchiveLogs) == 0 {
+		return nil
+	}
 	out := append([]string{}, s.ArchiveLogs...)
 	if (old || !contains(s.SharedDirs, "logs")) && !contains(out, "logs") {
 		out = append(out, "logs")

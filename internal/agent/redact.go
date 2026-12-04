@@ -1,0 +1,180 @@
+package agent
+
+import (
+	"bytes"
+	"encoding/base64"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+
+	"github.com/captain/ferry/internal/proto"
+)
+
+const minRedactLen = 4
+
+// secretRedactor 将已知应用密钥（原文、base64、URL 编码形式）精准替换为 ******。
+type secretRedactor struct {
+	replacer *strings.Replacer
+}
+
+// newSecretRedactor 根据密钥键值对构造最长优先匹配替换器。
+func newSecretRedactor(values map[string]string) *secretRedactor {
+	if len(values) == 0 {
+		return nil
+	}
+	seen := map[string]struct{}{}
+	add := func(s string) {
+		if len(s) >= minRedactLen {
+			seen[s] = struct{}{}
+		}
+	}
+	for _, v := range values {
+		if len(v) < minRedactLen {
+			continue
+		}
+		add(v)
+		add(base64.StdEncoding.EncodeToString([]byte(v)))
+		add(base64.RawStdEncoding.EncodeToString([]byte(v)))
+		add(url.QueryEscape(v))
+		add(url.PathEscape(v))
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	patterns := make([]string, 0, len(seen))
+	for p := range seen {
+		patterns = append(patterns, p)
+	}
+	sort.Slice(patterns, func(i, j int) bool {
+		if len(patterns[i]) != len(patterns[j]) {
+			return len(patterns[i]) > len(patterns[j])
+		}
+		return patterns[i] < patterns[j]
+	})
+	pairs := make([]string, 0, len(patterns)*2)
+	for _, p := range patterns {
+		pairs = append(pairs, p, "******")
+	}
+	return &secretRedactor{replacer: strings.NewReplacer(pairs...)}
+}
+
+// Active 是否存在需要脱敏的已知密钥。
+func (r *secretRedactor) Active() bool { return r != nil && r.replacer != nil }
+
+// Redact 将字符串中的已知密钥值替换为 ******。
+func (r *secretRedactor) Redact(s string) string {
+	if r == nil || r.replacer == nil || s == "" {
+		return s
+	}
+	return r.replacer.Replace(s)
+}
+
+var (
+	systemdEnvUnescape = strings.NewReplacer(`\\`, `\`, `\"`, `"`, `\$`, `$`, "\\`", "`")
+	composeEnvUnescape = strings.NewReplacer(`\\`, `\`, `\"`, `"`, `\$`, `$`)
+)
+
+// parseAppSecretsData 解析 Ferry 生成的 .ferry-secrets.env 或 .ferry-compose-runtime.env 内容。
+func parseAppSecretsData(data []byte, unescapeBacktick bool) map[string]string {
+	out := map[string]string{}
+	unesc := composeEnvUnescape
+	if unescapeBacktick {
+		unesc = systemdEnvUnescape
+	}
+	for _, raw := range bytes.Split(data, []byte("\n")) {
+		line := strings.TrimRight(string(raw), "\r")
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok || !proto.ValidAppSecretName(k) {
+			continue
+		}
+		if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
+			v = unesc.Replace(v[1 : len(v)-1])
+		}
+		out[k] = v
+	}
+	return out
+}
+
+func readSecretsFileForAgent(file string, unescapeBacktick bool) (map[string]string, bool) {
+	fi, err := os.Lstat(file)
+	if err != nil || !fi.Mode().IsRegular() {
+		return nil, false
+	}
+	if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
+		return nil, false
+	}
+	b, err := os.ReadFile(file)
+	if err != nil {
+		return nil, false
+	}
+	return parseAppSecretsData(b, unescapeBacktick), true
+}
+
+// loadAppSecrets 读取应用在指定版本（或当前运行版本）的 Ferry 应用密钥。
+func (a *Agent) loadAppSecrets(s *proto.AppSpec, release string) map[string]string {
+	if s == nil {
+		return nil
+	}
+	out := map[string]string{}
+	merge := func(m map[string]string) {
+		for k, v := range m {
+			out[k] = v
+		}
+	}
+	fileName := proto.AppSecretsFile
+	unescapeBacktick := true
+	if s.Type == proto.TypeCompose {
+		fileName = proto.ComposeRuntimeEnvFile
+		unescapeBacktick = false
+	}
+	var candidates []string
+	if release != "" && release != LegacyID {
+		candidates = append(candidates, filepath.Join(a.releaseDir(s.Name, release), fileName))
+	}
+	candidates = append(candidates, filepath.Join(a.runningDir(s.Name), fileName))
+	if s.ZD != nil {
+		candidates = append(candidates,
+			filepath.Join(a.slotDir(s.Name, "a"), fileName),
+			filepath.Join(a.slotDir(s.Name, "b"), fileName),
+		)
+	}
+	if s.Unit != "" {
+		if text, err := os.ReadFile(a.unitPath(s.Unit)); err == nil {
+			for _, f := range unitValues(string(text), "EnvironmentFile") {
+				f = strings.TrimPrefix(f, "-")
+				if proto.IsAppSecretsPath(f) {
+					candidates = append(candidates, filepath.FromSlash(f))
+				}
+			}
+		}
+	}
+	seen := map[string]bool{}
+	for _, p := range candidates {
+		clean := filepath.Clean(p)
+		if seen[clean] {
+			continue
+		}
+		seen[clean] = true
+		if m, ok := readSecretsFileForAgent(clean, unescapeBacktick); ok {
+			merge(m)
+			break
+		}
+	}
+	if s.Secrets != nil {
+		for k, v := range *s.Secrets {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// appSecretRedactor 为指定应用构造日志脱敏器。
+func (a *Agent) appSecretRedactor(s *proto.AppSpec, release string) *secretRedactor {
+	return newSecretRedactor(a.loadAppSecrets(s, release))
+}

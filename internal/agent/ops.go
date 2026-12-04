@@ -69,6 +69,25 @@ func (a *Agent) rollback() int {
 		}
 	}
 	a.info(proto.EvRollback, s.Name, "%s → %s", orNone(cur), to)
+	if s.Hooks != nil && len(s.Hooks.BeforeRollback) > 0 {
+		dir := a.appDir(s.Name)
+		if cur != "" && exists(a.runningDir(s.Name)) {
+			dir = a.runningDir(s.Name)
+		} else if to != LegacyID {
+			dir = a.releaseDir(s.Name, to)
+		}
+		ph := hookPhase{name: "beforeRollback", label: "回滚前的命令", dir: dir}
+		if err := a.runHooks(s, ph, s.Hooks.BeforeRollback, to, cur); err != nil {
+			meta := a.readMeta(s.Name, to)
+			a.addHistory(proto.HistoryEntry{
+				Action: "rollback", App: s.Name, Release: to, Result: "FAILED",
+				Commit: meta.Commit, SHA256: meta.SHA256,
+				Msg: "从 " + orNone(cur) + " 回滚：" + err.Error(),
+			})
+			a.fail(proto.EvFail, s.Name, "%v", err)
+			return a.result(proto.CodeFailed, err.Error(), nil)
+		}
+	}
 	if s.Type == proto.TypeStatic && to != LegacyID {
 		a.loadNginxRuntime(s, to)
 	}
@@ -109,6 +128,19 @@ func (a *Agent) rollback() int {
 			a.applyBackendHTTPS(&withoutHTTPS, 0)
 		} else {
 			a.rollbackBackendHTTPS(s, to)
+		}
+	}
+	if s.Hooks != nil && len(s.Hooks.AfterRollback) > 0 {
+		dir := a.appDir(s.Name)
+		if to != LegacyID && exists(a.runningDir(s.Name)) {
+			dir = a.runningDir(s.Name)
+		}
+		ph := hookPhase{name: "afterRollback", label: "回滚后的命令", dir: dir}
+		if err := a.runHooks(s, ph, s.Hooks.AfterRollback, to, cur); err != nil {
+			e.Result, e.Msg = "FAILED", e.Msg+"："+err.Error()
+			a.addHistory(e)
+			a.fail(proto.EvFail, s.Name, "%v", err)
+			return a.result(proto.CodeFailed, err.Error(), nil)
 		}
 	}
 	a.addHistory(e)

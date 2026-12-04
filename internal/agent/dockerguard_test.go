@@ -102,3 +102,34 @@ func TestPortsDockerGuard(t *testing.T) {
 		t.Fatalf("%+v", rep.DockerGuard)
 	}
 }
+
+func TestDockerGuardMultiIfaceAndSafeScript(t *testing.T) {
+	proc := t.TempDir()
+	os.MkdirAll(filepath.Join(proc, "net"), 0o755)
+	os.WriteFile(filepath.Join(proc, "net", "route"), []byte("Iface\tDestination\tGateway\neth0\t00000000\t0101A8C0\n"), 0o644)
+	ifaces := map[string]string{
+		"127.0.0.1":     "lo",
+		"192.168.1.10":  "eth0",
+		"10.10.0.5":     "eth1",
+		"172.17.0.1":    "docker0",
+		"192.168.122.1": "virbr0",
+		"172.18.0.1":    "br-123456",
+	}
+	got := externalIfaces(proc, ifaces)
+	if strings.Join(got, ",") != "eth0,eth1" {
+		t.Fatalf("externalIfaces 应仅返回外部物理网卡且默认路由在前，实际：%v", got)
+	}
+	script := guardScriptTextMulti(got, []guardEntry{{Port: 3306, Proto: "tcp"}})
+	if strings.Contains(script, "eval ") {
+		t.Fatalf("防护脚本不应包含 eval：\n%s", script)
+	}
+	if !strings.Contains(script, "-i eth0 ") || !strings.Contains(script, "-i eth1 ") {
+		t.Fatalf("多网卡防护脚本应同时拦截 eth0 与 eth1：\n%s", script)
+	}
+	unit := guardUnitText("/opt/ferry/docker-guard.sh")
+	for _, dep := range []string{"docker.service", "firewalld.service", "iptables.service", "netfilter-persistent.service"} {
+		if !strings.Contains(unit, dep) {
+			t.Errorf("guardUnitText 应包含 %s：\n%s", dep, unit)
+		}
+	}
+}

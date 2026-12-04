@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -51,15 +52,17 @@ func (a *Agent) placeDirApp(s *proto.AppSpec, src, release string, gid int) erro
 }
 
 // installDeps 装依赖（或复用上次装好的），把版本目录里的 .venv / node_modules 链接过去。
+// 应用配置了非 root 运行用户时，以降权后的 runAs 身份执行 pip / npm / pnpm / yarn，避免第三方包生命周期脚本具备 root 权限。
 func (a *Agent) installDeps(s *proto.AppSpec, release string, gid int) error {
 	d := s.Deps
 	var key []byte
 	var link, cmd, label string
-	env := append(os.Environ(), "PATH="+servicePath, "HOME=/root")
+	env := setEnvVar(os.Environ(), "PATH", servicePath)
+	env = setEnvVar(env, "HOME", "/root")
 	nodePath := servicePath
 	if d.Node != "" {
 		nodePath = filepath.Dir(d.Node) + ":" + servicePath
-		env = append(env, "PATH="+nodePath)
+		env = setEnvVar(env, "PATH", nodePath)
 	}
 	switch d.Kind {
 	case proto.TypePython:
@@ -93,7 +96,6 @@ func (a *Agent) installDeps(s *proto.AppSpec, release string, gid int) error {
 		if hasRequirements {
 			cmd += " && " + pip + " -r requirements.txt"
 		}
-		env = append(env, "PIP_ROOT_USER_ACTION=ignore")
 	case proto.TypeNode:
 		pj, err := os.ReadFile(filepath.Join(release, "package.json"))
 		if err != nil || exists(filepath.Join(release, "node_modules")) {
@@ -128,9 +130,10 @@ func (a *Agent) installDeps(s *proto.AppSpec, release string, gid int) error {
 		}
 		key = append(key, []byte(d.Node+ver+d.Registry)...)
 		link, label, cmd = "node_modules", "Node 依赖", mgr
-		env = append(env, "NODE_ENV=production", "npm_config_update_notifier=false")
+		env = setEnvVar(env, "NODE_ENV", "production")
+		env = setEnvVar(env, "npm_config_update_notifier", "false")
 		if d.Registry != "" {
-			env = append(env, "npm_config_registry="+d.Registry)
+			env = setEnvVar(env, "npm_config_registry", d.Registry)
 		}
 	default:
 		return nil
@@ -146,13 +149,73 @@ func (a *Agent) installDeps(s *proto.AppSpec, release string, gid int) error {
 		if err := os.MkdirAll(a.depsDir(s.Name), 0o750); err != nil {
 			return err
 		}
-		a.Sys.Lchown(a.depsDir(s.Name), 0, gid)
-		a.info(proto.EvInfo, s.Name, "依赖有变化，在服务器上装%s…", label)
+		if err := a.Sys.Lchown(a.depsDir(s.Name), 0, gid); err != nil {
+			return err
+		}
+		var runUID, runGID int
+		var runGroups []int
+		if s.User != "" && s.User != "root" {
+			uid, ugid, err := a.Sys.LookupUser(s.User)
+			if err != nil {
+				return err
+			}
+			_, groups, err := a.Sys.UserGroups(s.User)
+			if err != nil {
+				groups = []int{ugid}
+			}
+			runUID, runGID, runGroups = uid, ugid, groups
+			tmpHome, err := os.MkdirTemp(a.depsDir(s.Name), ".home-")
+			if err != nil {
+				return err
+			}
+			defer os.RemoveAll(tmpHome)
+			_ = os.Chmod(tmpHome, 0o700)
+			if err := a.Sys.Lchown(tmpHome, runUID, runGID); err != nil {
+				return err
+			}
+			env = setEnvVar(env, "HOME", tmpHome)
+			env = setEnvVar(env, "USER", s.User)
+			env = setEnvVar(env, "LOGNAME", s.User)
+			env = setEnvVar(env, "XDG_CACHE_HOME", filepath.Join(tmpHome, ".cache"))
+			env = setEnvVar(env, "PIP_CACHE_DIR", filepath.Join(tmpHome, ".pip"))
+			env = setEnvVar(env, "npm_config_cache", filepath.Join(tmpHome, ".npm"))
+			if err := os.MkdirAll(dir, 0o750); err != nil {
+				return err
+			}
+			if err := a.Sys.Lchown(dir, runUID, runGID); err != nil {
+				return err
+			}
+			if d.Kind == proto.TypeNode {
+				// npm/pnpm/yarn 需要在版本目录内写入 node_modules，装完立即改回 root:<gid>
+				if err := a.Sys.Lchown(release, runUID, runGID); err != nil {
+					return err
+				}
+				defer a.Sys.Lchown(release, 0, gid)
+			} else {
+				// 让 runAs 用户可进入版本目录读取 requirements.txt
+				_ = a.Sys.Lchown(release, 0, gid)
+			}
+		} else if d.Kind == proto.TypePython {
+			env = setEnvVar(env, "PIP_ROOT_USER_ACTION", "ignore")
+		}
+		if runUID != 0 {
+			a.info(proto.EvInfo, s.Name, "依赖有变化，以 %s 身份在服务器上装%s…", s.User, label)
+		} else {
+			a.info(proto.EvInfo, s.Name, "依赖有变化，在服务器上装%s…", label)
+		}
 		run := strings.ReplaceAll(cmd, "{venv}", shellQuote(dir))
 		var tail []string
 		n := 0
 		start := a.Sys.Now()
-		err := a.Sys.RunHook(HookExec{Cmd: run, Dir: release, Env: env, Timeout: depsTimeout}, func(l string) {
+		err := a.Sys.RunHook(HookExec{
+			Cmd:     run,
+			Dir:     release,
+			UID:     runUID,
+			GID:     runGID,
+			Groups:  runGroups,
+			Env:     env,
+			Timeout: depsTimeout,
+		}, func(l string) {
 			if n++; n <= depsMaxLines {
 				a.info(proto.EvInfo, s.Name, "  %s", l)
 			}
@@ -180,6 +243,13 @@ func (a *Agent) installDeps(s *proto.AppSpec, release string, gid int) error {
 		if err := os.WriteFile(filepath.Join(dir, depsReadyMark), nil, 0o644); err != nil {
 			return err
 		}
+		if runUID != 0 {
+			// 安装完成后将依赖目录改为 root:<gid> 只读布局，服务进程仅可读取执行、不可篡改
+			_ = os.Chmod(dir, 0o755)
+			if err := chownTree(a.Sys, dir, 0, gid); err != nil {
+				return err
+			}
+		}
 		a.info(proto.EvInfo, s.Name, "已装好%s（%.0f 秒）", label, a.Sys.Now().Sub(start).Seconds())
 	} else {
 		a.info(proto.EvInfo, s.Name, "%s没有变化：用上次装好的", label)
@@ -188,6 +258,16 @@ func (a *Agent) installDeps(s *proto.AppSpec, release string, gid int) error {
 		return err
 	}
 	return nil
+}
+
+// chownTree 递归把 root 下所有条目（不跟随符号链接）属主改为 uid:gid。
+func chownTree(sys System, root string, uid, gid int) error {
+	return filepath.WalkDir(root, func(p string, _ fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		return sys.Lchown(p, uid, gid)
+	})
 }
 
 // pruneDeps 去掉没有版本在用的依赖目录。

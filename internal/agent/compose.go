@@ -91,9 +91,18 @@ func composeOverrideYAML(s *proto.AppSpec, project, target string, serviceImages
 			svcSet[n] = true
 		}
 	}
-	for _, n := range s.Compose.SecretsServices {
-		if n != "" {
-			svcSet[n] = true
+	if len(s.Compose.AllServices) > 0 {
+		for _, n := range s.Compose.SecretsServices {
+			if n != "" && !svcSet[n] {
+				return nil, fmt.Errorf("%s：compose.secretsServices 中的服务 %q 不在 Compose 文件定义的服务列表中（可用：%s）",
+					s.Name, n, strings.Join(s.Compose.AllServices, "、"))
+			}
+		}
+	} else {
+		for _, n := range s.Compose.SecretsServices {
+			if n != "" {
+				svcSet[n] = true
+			}
 		}
 	}
 	svcNames := make([]string, 0, len(svcSet))
@@ -286,10 +295,30 @@ func (a *Agent) placeComposeRelease(s *proto.AppSpec, rel proto.ReleaseSpec, sta
 		}
 		switch pull {
 		case proto.DockerPullAlways:
-			cmd := buildComposeCommand(s.Compose, tmp) + " pull " + joinShellArgs(pureServices) + " 2>&1"
-			a.info(proto.EvInfo, s.Name, "拉取 Compose 服务镜像（%s）", strings.Join(pureServices, "、"))
-			if out, err := a.Sys.Shell(cmd, 10*time.Minute); err != nil {
-				return nil, fmt.Errorf("拉取 Compose 服务镜像失败：%s", shortDockerErr(out, err))
+			pullServices := pureServices
+			if len(s.Compose.Profiles) > 0 {
+				if activeOut, aerr := a.Sys.Shell(buildComposeCommand(s.Compose, tmp)+" config --services 2>&1", 30*time.Second); aerr == nil {
+					activeSet := map[string]bool{}
+					for _, line := range splitLines(activeOut) {
+						if name := strings.TrimSpace(line); name != "" {
+							activeSet[name] = true
+						}
+					}
+					var filtered []string
+					for _, svc := range pureServices {
+						if activeSet[svc] {
+							filtered = append(filtered, svc)
+						}
+					}
+					pullServices = filtered
+				}
+			}
+			if len(pullServices) > 0 {
+				cmd := buildComposeCommand(s.Compose, tmp) + " pull " + joinShellArgs(pullServices) + " 2>&1"
+				a.info(proto.EvInfo, s.Name, "拉取 Compose 服务镜像（%s）", strings.Join(pullServices, "、"))
+				if out, err := a.Sys.Shell(cmd, 10*time.Minute); err != nil {
+					return nil, fmt.Errorf("拉取 Compose 服务镜像失败：%s", shortDockerErr(out, err))
+				}
 			}
 		case proto.DockerPullNever:
 			cmd := buildComposeCommand(s.Compose, tmp) + " config --images 2>&1"

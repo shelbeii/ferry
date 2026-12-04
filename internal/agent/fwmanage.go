@@ -232,6 +232,7 @@ func (sc *fwScan) applyFirewallInventory(st *fwState, kv map[string]string) {
 		items = append(items, proto.FirewallItem{
 			Kind:      "iptables",
 			Active:    st.Kind == "iptables" && st.Active,
+			Manage:    st.Kind == "iptables" && st.Manage,
 			Uninstall: ok,
 			Why:       why,
 		})
@@ -765,10 +766,10 @@ func (a *Agent) fwuninstall() int {
 		return a.result(proto.CodeFailed, why, nil)
 	}
 
-	// Docker 正在运行且卸载运行中的 firewalld 时要求确认重启 Docker
-	docker := kind == "firewalld" && found.Active && st.Docker
+	// Docker 正在运行且卸载运行中的 firewalld 或 iptables 时要求确认重启 Docker（iptables.service 停止可能清掉 Docker 规则链）
+	docker := (kind == "firewalld" || kind == "iptables") && found.Active && st.Docker
 	if docker && !a.req.RestartDocker {
-		return a.result(proto.CodeFailed, "Docker 正在运行：卸载运行中的 firewalld 可能清掉 Docker 的网络规则，容器的端口映射会失效，要同时重启 Docker（容器会重启一次）", nil)
+		return a.result(proto.CodeFailed, fmt.Sprintf("Docker 正在运行：卸载运行中的 %s 可能清掉 Docker 的网络规则，容器的端口映射会失效，要同时重启 Docker（容器会重启一次）", kind), nil)
 	}
 
 	pkgs := spec.packages(mgr)
@@ -800,6 +801,23 @@ func (a *Agent) fwuninstall() int {
 		a.Sys.Shell("systemctl stop "+revertUnit+".timer "+revertUnit+".service 2>/dev/null; systemctl reset-failed "+revertUnit+".service 2>/dev/null", 15*time.Second)
 	}
 	a.ensureFirewallStopped(kind)
+	// Debian/Ubuntu 的 netfilter-persistent stop 默认不清空内核规则；用户显式确认清空时安全清理 INPUT 过滤链（不动 nat/DOCKER 链）
+	if a.req.FlushRules {
+		switch kind {
+		case "iptables":
+			a.info(proto.EvFirewall, "", "清空当前内核 iptables INPUT 拦截规则并将默认策略恢复为 ACCEPT")
+			a.Sys.Shell("for t in iptables ip6tables; do "+
+				"command -v $t >/dev/null 2>&1 || continue; "+
+				"$t -P INPUT ACCEPT 2>/dev/null || true; "+
+				"$t -F INPUT 2>/dev/null || true; "+
+				"$t -F "+ferryInputChain+" 2>/dev/null || true; "+
+				"$t -X "+ferryInputChain+" 2>/dev/null || true; "+
+				"done", 30*time.Second)
+		case "nftables":
+			a.info(proto.EvFirewall, "", "清空当前内核 nftables 规则集")
+			a.Sys.Shell("if command -v nft >/dev/null 2>&1; then nft flush ruleset 2>/dev/null || true; fi", 30*time.Second)
+		}
+	}
 
 	// 5. 调用系统包管理器卸载软件包
 	a.installPhase("firewall-remove-"+kind, fmt.Sprintf("卸载 %s 软件包（%s）", kind, mgr))
@@ -841,13 +859,18 @@ func (a *Agent) fwuninstall() int {
 			a.warn(proto.EvWarn, "", "重启 Docker 失败：%s", clipLine(strings.TrimSpace(out)))
 		}
 	}
+	a.reapplyDockerGuard()
 
 	writeManagedFirewall(a.ferryDir(), kind, false)
 	a.Sys.Shell("systemctl daemon-reload >/dev/null 2>&1 || true", 15*time.Second)
-	a.Sys.Shell(fmt.Sprintf("logger -t ferry -- %s 2>/dev/null", shellQuote(fmt.Sprintf("%s 卸载了防火墙 %s（purge=%v）", a.req.Actor, kind, a.req.Purge))), 10*time.Second)
+	a.Sys.Shell(fmt.Sprintf("logger -t ferry -- %s 2>/dev/null", shellQuote(fmt.Sprintf("%s 卸载了防火墙 %s（purge=%v，flush=%v）", a.req.Actor, kind, a.req.Purge, a.req.FlushRules))), 10*time.Second)
 	a.info(proto.EvFirewall, "", "已卸载防火墙 %s", kind)
 
-	return a.portDone(sc)
+	rep, st2 := sc.report()
+	if (kind == "iptables" || kind == "nftables") && st2.Active && st2.Kind == kind {
+		a.warn(proto.EvWarn, "", "%s 软件包已卸载，但当前内核中仍有生效的拦截规则（重启后失效，或可在终端手动清空规则）", kind)
+	}
+	return a.result(proto.CodeOK, "", rep)
 }
 
 // pkgRemoveCheck 卸载演练：确保卸载防火墙不会连带删除依赖它的其他服务或关键系统包。

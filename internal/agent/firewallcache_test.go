@@ -64,12 +64,14 @@ func TestFirewallCacheCrossProcessInvalidation(t *testing.T) {
 	// 4. 并发未命中时 singleflight 合并为单次扫描
 	release := make(chan struct{})
 	started := make(chan struct{}, 1)
+	var entered atomic.Int32
 	var wg sync.WaitGroup
 	results := make([]*fwState, 5)
 	for i := range results {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			entered.Add(1)
 			results[i] = cache.scanShared(context.Background(), false, gen1, func() *fwState {
 				scans.Add(1)
 				select {
@@ -82,7 +84,10 @@ func TestFirewallCacheCrossProcessInvalidation(t *testing.T) {
 		}()
 	}
 	<-started
-	time.Sleep(20 * time.Millisecond)
+	for deadline := time.Now().Add(time.Second); entered.Load() < 5 && time.Now().Before(deadline); {
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(30 * time.Millisecond)
 	close(release)
 	wg.Wait()
 	if scans.Load() != 1 {

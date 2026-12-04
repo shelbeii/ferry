@@ -34,11 +34,19 @@ const monitorUnit = "ferry-monitor"
 
 type monitorEntry struct {
 	proto.MonitorSpec
-	Root string `json:"root"`
+	Root          string    `json:"root"`
+	SilenceUntil  time.Time `json:"silenceUntil,omitzero"`
+	SilenceReason string    `json:"silenceReason,omitempty"`
 }
 
 type monitorConfig struct {
 	Entries []monitorEntry `json:"entries"`
+}
+
+type pendingNotice struct {
+	Action string    `json:"action"` // alert | recovered
+	Lines  []string  `json:"lines"`
+	At     time.Time `json:"at"`
 }
 
 type monitorState struct {
@@ -49,6 +57,13 @@ type monitorState struct {
 	FwActive  *bool                           `json:"fwActive,omitempty"`
 	// PingErrors 上次访问各心跳地址的结果（地址 → 错误；成功的不记）
 	PingErrors map[string]string `json:"pingErrors,omitempty"`
+	// Pending 发送失败待重试的通知（按 <项目>/<目标> 分组，绝不静默丢告警）
+	Pending map[string][]pendingNotice `json:"pending,omitempty"`
+	// 上次采样的 CPU 与网卡累计字节基线（计算区间 CPU% 与网络吞吐）
+	PrevCPU      []string  `json:"prevCpu,omitempty"`
+	PrevNetRx    uint64    `json:"prevNetRx,omitempty"`
+	PrevNetTx    uint64    `json:"prevNetTx,omitempty"`
+	PrevSampleAt time.Time `json:"prevSampleAt,omitzero"`
 }
 
 func (a *Agent) monitorDir() string { return filepath.Join(a.ferryDir(), "monitor") }
@@ -112,10 +127,14 @@ func (a *Agent) monitor() int {
 		e.Action = ""
 		e.IntervalMin = clamp(e.IntervalMin, 5, 1, 1440)
 		e.DiskPct = clamp(e.DiskPct, 90, 50, 99)
+		e.InodePct = clamp(e.InodePct, 90, 50, 99)
 		e.CertDays = clamp(e.CertDays, 14, 1, 60)
 		e.MemPct = clamp(e.MemPct, 90, 50, 99)
 		e.LoadX = clamp(e.LoadX, 2, 1, 100)
 		if idx >= 0 {
+			// 更新设置时保留正在生效的维护静默窗口
+			e.SilenceUntil = cfg.Entries[idx].SilenceUntil
+			e.SilenceReason = cfg.Entries[idx].SilenceReason
 			cfg.Entries[idx] = e
 		} else {
 			cfg.Entries = append(cfg.Entries, e)
@@ -151,7 +170,7 @@ func (a *Agent) monitor() int {
 				e.Apps = m.Apps // 项目里最新的健康检查
 			}
 		}
-		e.DiskPct, e.CertDays = clamp(e.DiskPct, 90, 50, 99), clamp(e.CertDays, 14, 1, 60)
+		e.DiskPct, e.InodePct, e.CertDays = clamp(e.DiskPct, 90, 50, 99), clamp(e.InodePct, 90, 50, 99), clamp(e.CertDays, 14, 1, 60)
 		probs, _ := a.monitorCheck([]monitorEntry{e}, &monitorState{UnitSince: map[string]string{}})
 		out := proto.MonitorStatus{On: idx >= 0, Problems: []proto.MonitorProblem{}}
 		for _, p := range probs {
@@ -167,6 +186,42 @@ func (a *Agent) monitor() int {
 			Lines: []string{"这是一条测试告警：服务器上的 Ferry 能把告警发到这里。"}}
 		out := proto.MonitorStatus{On: true, Problems: []proto.MonitorProblem{}, Sent: a.sendAlert(e.Channels, ev)}
 		return a.result(proto.CodeOK, "", out)
+	case "metrics":
+		rng := m.Range
+		if rng != "7d" {
+			rng = "24h"
+		}
+		res := proto.MonitorMetricsResult{
+			Range:   rng,
+			Samples: readMetricSamples(a.monitorDir(), rng, a.Sys.Now()),
+			Events:  readMonitorEvents(a.monitorDir(), m.Project, m.Target, 50),
+		}
+		return a.result(proto.CodeOK, "", res)
+	case "silence":
+		if idx < 0 {
+			return a.result(proto.CodeBadInput, "这台服务器上还没打开监控", nil)
+		}
+		mins := m.SilenceMinutes
+		if mins <= 0 || mins > 30*24*60 {
+			return a.result(proto.CodeBadInput, "静默时长需在 1 分钟到 30 天之间", nil)
+		}
+		until := a.Sys.Now().Add(time.Duration(mins) * time.Minute)
+		cfg.Entries[idx].SilenceUntil = until
+		cfg.Entries[idx].SilenceReason = strings.TrimSpace(m.SilenceReason)
+		if err := a.saveMonitor(&cfg, nil); err != nil {
+			return a.result(proto.CodeFailed, err.Error(), nil)
+		}
+		a.info(proto.EvInfo, "", "告警已静默至 %s", until.Local().Format("2006-01-02 15:04"))
+	case "unsilence":
+		if idx < 0 {
+			return a.result(proto.CodeBadInput, "这台服务器上还没打开监控", nil)
+		}
+		cfg.Entries[idx].SilenceUntil = time.Time{}
+		cfg.Entries[idx].SilenceReason = ""
+		if err := a.saveMonitor(&cfg, nil); err != nil {
+			return a.result(proto.CodeFailed, err.Error(), nil)
+		}
+		a.info(proto.EvInfo, "", "已解除告警静默")
 	}
 	return a.result(proto.CodeOK, "", a.monitorStatus(cfg, st, key))
 }
@@ -187,19 +242,29 @@ func channelNames(cs []proto.MonitorChannel) string {
 }
 
 func (a *Agent) monitorStatus(cfg monitorConfig, st monitorState, key string) proto.MonitorStatus {
+	now := a.Sys.Now()
 	out := proto.MonitorStatus{Problems: []proto.MonitorProblem{}, LastRun: st.LastRun}
+	project, target, _ := strings.Cut(key, "/")
 	for _, e := range cfg.Entries {
 		if entryKey(e.Project, e.Target) == key {
 			out.On, out.IntervalMin, out.DiskPct, out.CertDays = true, e.IntervalMin, e.DiskPct, e.CertDays
+			out.InodePct = clamp(e.InodePct, 90, 50, 99)
+			out.AllMounts = e.AllMounts
 			out.MemPct, out.LoadX, out.PingURL = clamp(e.MemPct, 90, 50, 99), clamp(e.LoadX, 2, 1, 100), e.PingURL
 			if e.PingURL != "" {
 				out.PingError = st.PingErrors[e.PingURL]
+			}
+			if !e.SilenceUntil.IsZero() && now.Before(e.SilenceUntil) {
+				out.SilencedUntil = e.SilenceUntil
+				out.SilenceReason = e.SilenceReason
 			}
 			for _, c := range e.Channels {
 				out.Channels = append(out.Channels, c.Name)
 			}
 		}
 	}
+	out.PendingCount = len(st.Pending[key])
+	out.RecentEvents = readMonitorEvents(a.monitorDir(), project, target, 20)
 	keys := make([]string, 0, len(st.Problems))
 	for k := range st.Problems {
 		if strings.HasPrefix(k, key+"|") {
@@ -384,6 +449,11 @@ func plannedSince(root, app string, since time.Time) bool {
 }
 
 func (a *Agent) monitorCheck(entries []monitorEntry, st *monitorState) ([]finding, map[string]string) {
+	out, since, _ := a.monitorCheckFull(entries, st)
+	return out, since
+}
+
+func (a *Agent) monitorCheckFull(entries []monitorEntry, st *monitorState) ([]finding, map[string]string, int) {
 	var out []finding
 	now := a.Sys.Now()
 	byProject := map[string]monitorEntry{}
@@ -504,24 +574,9 @@ func (a *Agent) monitorCheck(entries []monitorEntry, st *monitorState) ([]findin
 	}
 	// 1b. Ferry 装的软件（复用已批量查询的 a.props）
 	out = append(out, a.swMonitorInstances(instances)...)
-	// 2. 磁盘
-	paths := []string{"/"}
-	maxPct := 99
-	for _, e := range entries {
-		paths = append(paths, e.Root)
-		maxPct = min(maxPct, e.DiskPct)
-	}
-	seen := map[string]bool{}
-	for _, p := range paths {
-		mount, pct, free, err := diskUsage(p)
-		if err != nil || seen[mount] {
-			continue
-		}
-		seen[mount] = true
-		if pct >= maxPct {
-			out = append(out, finding{proto.MonitorProblem{Key: "disk:" + mount, Level: "bad", Text: fmt.Sprintf("磁盘 %s 用了 %d%%，只剩 %s", mount, pct, sizeText(int64(free)))}, ""})
-		}
-	}
+	// 2. 磁盘（默认扫描全部真实挂载点容量 + inode 使用率）
+	diskFindings, diskMaxPct := a.diskAndInodeFindings(entries, now)
+	out = append(out, diskFindings...)
 	// 2b. 内存、负载、OOM
 	out = append(out, a.resourceFindings(entries, st.LastRun)...)
 	// 3. 证书
@@ -610,7 +665,7 @@ func (a *Agent) monitorCheck(entries []monitorEntry, st *monitorState) ([]findin
 		}
 		st.Ports = open
 	}
-	return out, since
+	return out, since, diskMaxPct
 }
 
 // exposed 外部能连上的端口：监听的不只是本机、不是只在内部网卡上，防火墙没拦（Docker 映射的端口 Ferry 没拦）。
@@ -659,7 +714,7 @@ func MonitorRun(sys System, out io.Writer) int {
 	return a.monitorRun(a.sendAlert)
 }
 
-// monitorRun 检查一次，新出现的问题、恢复了的问题各发一次通知（send），记下这次的状态。
+// monitorRun 检查一次，采集轻量指标，新出现/恢复的问题带可靠重试投递并写入事件历史，静默期抑制外部通知。
 func (a *Agent) monitorRun(send func([]proto.MonitorChannel, notify.Event) map[string]string) int {
 	out := a.Out
 	cfg, st := a.loadMonitor()
@@ -667,7 +722,7 @@ func (a *Agent) monitorRun(send func([]proto.MonitorChannel, notify.Event) map[s
 		return 0
 	}
 	a.req.Root = cfg.Entries[0].Root
-	found, since := a.monitorCheck(cfg.Entries, &st)
+	found, since, diskMaxPct := a.monitorCheckFull(cfg.Entries, &st)
 	sys := a.Sys
 	now := sys.Now()
 	// 按「项目 / 目标」分：新出现的问题、恢复了的问题、一次性的事
@@ -700,21 +755,95 @@ func (a *Agent) monitorRun(send func([]proto.MonitorChannel, notify.Event) map[s
 			goneBy[ek] = append(goneBy[ek], "已恢复："+p.Text)
 		}
 	}
+
+	deliver := func(e monitorEntry, ek, action string, lines []string, evTime time.Time) (delivered bool, errText string) {
+		ev := notify.Event{Action: action, Project: e.Project, Target: e.Target, Host: e.Host, Time: evTime, Lines: lines}
+		res := send(e.Channels, ev)
+		var errs []string
+		okCount := 0
+		for name, err := range res {
+			if err != "" {
+				fmt.Fprintf(out, "%s：告警没有发到「%s」：%s\n", ek, name, err)
+				errs = append(errs, name+"："+err)
+			} else {
+				okCount++
+			}
+		}
+		if len(res) == 0 {
+			return true, ""
+		}
+		return okCount > 0, strings.Join(errs, "；")
+	}
+
+	nextPending := map[string][]pendingNotice{}
 	for _, e := range cfg.Entries {
 		ek := entryKey(e.Project, e.Target)
-		for action, lines := range map[string][]string{"alert": newBy[ek], "recovered": goneBy[ek]} {
+		silenced := !e.SilenceUntil.IsZero() && now.Before(e.SilenceUntil)
+
+		// 1. 先重试之前发送失败、仍在 24 小时内的待发通知
+		if !silenced {
+			for _, pn := range st.Pending[ek] {
+				if now.Sub(pn.At) > 24*time.Hour {
+					continue
+				}
+				ok, errText := deliver(e, ek, pn.Action, pn.Lines, pn.At)
+				if !ok {
+					nextPending[ek] = append(nextPending[ek], pn)
+				} else {
+					_ = appendMonitorEvent(a.monitorDir(), proto.MonitorEvent{
+						Time: now, Action: pn.Action, Project: e.Project, Target: e.Target,
+						Lines: pn.Lines, Delivered: true, Error: errText,
+					})
+					fmt.Fprintf(out, "%s 补发%s成功：%s\n", ek, map[string]string{"alert": "告警", "recovered": "恢复"}[pn.Action], strings.Join(pn.Lines, "；"))
+				}
+			}
+		} else if len(st.Pending[ek]) > 0 {
+			nextPending[ek] = append(nextPending[ek], st.Pending[ek]...)
+		}
+
+		// 2. 处理本轮新告警与恢复
+		for _, action := range []string{"alert", "recovered"} {
+			lines := newBy[ek]
+			if action == "recovered" {
+				lines = goneBy[ek]
+			}
 			if len(lines) == 0 {
 				continue
 			}
-			ev := notify.Event{Action: action, Project: e.Project, Target: e.Target, Host: e.Host, Time: now, Lines: lines}
-			for name, err := range send(e.Channels, ev) {
-				if err != "" {
-					fmt.Fprintf(out, "%s：告警没有发到「%s」：%s\n", ek, name, err)
+			if silenced {
+				_ = appendMonitorEvent(a.monitorDir(), proto.MonitorEvent{
+					Time: now, Action: action, Project: e.Project, Target: e.Target,
+					Lines: lines, Silenced: true, Delivered: false,
+				})
+				fmt.Fprintf(out, "%s 静默期抑制%s：%s\n", ek, map[string]string{"alert": "告警", "recovered": "恢复"}[action], strings.Join(lines, "；"))
+				continue
+			}
+			ok, errText := deliver(e, ek, action, lines, now)
+			_ = appendMonitorEvent(a.monitorDir(), proto.MonitorEvent{
+				Time: now, Action: action, Project: e.Project, Target: e.Target,
+				Lines: lines, Delivered: ok, Error: errText,
+			})
+			if !ok && len(e.Channels) > 0 {
+				list := append(nextPending[ek], pendingNotice{Action: action, Lines: lines, At: now})
+				if len(list) > 20 {
+					list = list[len(list)-20:]
 				}
+				nextPending[ek] = list
 			}
 			fmt.Fprintf(out, "%s %s：%s\n", ek, map[string]string{"alert": "告警", "recovered": "恢复"}[action], strings.Join(lines, "；"))
 		}
 	}
+	if len(nextPending) == 0 {
+		st.Pending = nil
+	} else {
+		st.Pending = nextPending
+	}
+
+	// 采集并持久化轻量时序指标（metrics.jsonl）
+	sample, curCPU, curRx, curTx := collectMetricSample(procDir, &st, now, diskMaxPct, len(current))
+	_ = appendMetricSample(a.monitorDir(), sample, now)
+	st.PrevCPU, st.PrevNetRx, st.PrevNetTx, st.PrevSampleAt = curCPU, curRx, curTx, now
+
 	st.Problems, st.UnitSince, st.LastRun = current, since, now
 	// 心跳：检查做完了，告诉外面的监控「我还活着」；服务器宕机、断网时那边收不到，由那边告警
 	st.PingErrors = nil

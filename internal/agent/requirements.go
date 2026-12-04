@@ -56,6 +56,11 @@ func (a *Agent) checkServiceRequirements(spec *proto.AppSpec, report *proto.Pref
 				}
 			}
 		}
+		if spec.Compose != nil {
+			for key, value := range spec.Compose.Env {
+				env[key] = value != ""
+			}
+		}
 		for _, key := range required.AvailableSecretEnv {
 			env[key] = true
 		}

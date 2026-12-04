@@ -1268,16 +1268,38 @@ func (a *Agent) waitProbe(s *proto.AppSpec) error {
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
+	stable := time.Duration(s.Health.StableSec) * time.Second
+	if stable < 0 {
+		stable = 0
+	}
 	deadline := a.Sys.Now().Add(timeout)
+	var okSince time.Time
+	var lastErr error
 	round := 0
 	for {
 		err := a.Sys.Probe(s.Health)
+		now := a.Sys.Now()
 		if err == nil {
-			a.info(proto.EvReady, s.Name, "健康检查通过")
-			return nil
+			if okSince.IsZero() {
+				okSince = now
+			}
+			if now.Sub(okSince) >= stable {
+				if stable > 0 {
+					a.info(proto.EvReady, s.Name, "健康检查通过并稳定 %ds", int(stable.Seconds()))
+				} else {
+					a.info(proto.EvReady, s.Name, "健康检查通过")
+				}
+				return nil
+			}
+		} else {
+			lastErr = err
+			okSince = time.Time{}
 		}
-		if !a.Sys.Now().Before(deadline) {
-			return fmt.Errorf("健康检查未通过：%v", err)
+		if !now.Before(deadline) {
+			if lastErr != nil {
+				return fmt.Errorf("健康检查未通过：%v", lastErr)
+			}
+			return fmt.Errorf("健康检查未在 %ds 内稳定满 %ds", int(timeout.Seconds()), int(stable.Seconds()))
 		}
 		a.Sys.Sleep(waitBackoff(round))
 		round++
@@ -1285,10 +1307,11 @@ func (a *Agent) waitProbe(s *proto.AppSpec) error {
 }
 
 // diag 合并本次启动的 systemd 输出和应用日志，把具体的根因放在尾部日志前面。
+// 使用应用密钥时不再屏蔽日志，而是对已知密钥值做精准脱敏。
 func (a *Agent) diag(s *proto.AppSpec, unit string) {
-	if a.hasAppSecrets(s, unit) {
-		a.info(proto.EvDiag, s.Name, "此服务使用应用密钥，部署诊断省略进程日志。查看完整日志：journalctl -u %s", unit)
-		return
+	red := a.appSecretRedactor(s, "")
+	if red.Active() || a.hasAppSecrets(s, unit) {
+		a.info(proto.EvDiag, s.Name, "此服务使用应用密钥，诊断日志已自动脱敏")
 	}
 	var lines []string
 	for _, p := range s.DiagLogs {
@@ -1336,6 +1359,7 @@ func (a *Agent) diag(s *proto.AppSpec, unit string) {
 	display = append(display, a.dockerDiagHints(s)...)
 	seen := map[string]bool{}
 	for _, l := range display {
+		l = red.Redact(l)
 		if seen[l] {
 			continue
 		}
