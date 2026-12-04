@@ -536,3 +536,125 @@ func TestUploadParallelAdaptiveRampStopsOnSaturatedLink(t *testing.T) {
 	t.Logf("90ms RTT + 4 MB/s 共享限速：10 MB 耗时 %v（均速 %.2f MB/s，额外建连 %d 条，最高 %d 路）",
 		dur.Round(time.Millisecond), mbps, dialed.Load(), maxAct.Load())
 }
+
+func TestUploadParallelCancelOnSlowLinkUnblocksAndNeverJumpsProgress(t *testing.T) {
+	// 慢速高延迟链路：128 KB/s 共享上限 + 50 ms RTT。
+	// 若取消时不主动关闭主连接 SFTP 会话，仅主连接 21 个在途 32 KB 包排空就需要 5 秒以上；
+	// 同时 18 MB 文件按 4 MB 切片，传到几百 KB 时已完成整片 st.Done()==0，验证不会回退归零后再从 0 涨起。
+	srv := startTestSFTPServer(t, 25*time.Millisecond, 128<<10)
+	primary, err := srv.dial(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer primary.Close()
+
+	var extras []*Client
+	for range 5 {
+		c, err := srv.dial(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		extras = append(extras, c)
+	}
+
+	const size = 18 << 20
+	local, _ := writeRandomFile(t, t.TempDir(), "big.bin", size)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var (
+		mu             sync.Mutex
+		prevDone       int64
+		canceled       atomic.Bool
+		cancelAt       time.Time
+		afterCancelCnt atomic.Int32
+	)
+
+	err = UploadParallelWithOptions(ctx, primary, UploadOptions{
+		Extra:      extras,
+		MaxStreams: 12,
+		DialExtra:  srv.dial,
+		OnExtraDone: func(c *Client, _ bool) {
+			c.Close()
+		},
+	}, []UploadItem{{Local: local, Remote: "big.bin", Mode: 0o644, Size: size}}, nil, func(done int64, _ string) {
+		mu.Lock()
+		if done < prevDone {
+			t.Errorf("取消前后进度严禁回退：%d < %d", done, prevDone)
+		}
+		prevDone = done
+		mu.Unlock()
+
+		if canceled.Load() {
+			afterCancelCnt.Add(1)
+		}
+		if done >= 256<<10 && canceled.CompareAndSwap(false, true) {
+			cancelAt = time.Now()
+			cancel()
+		}
+	})
+	if !canceled.Load() {
+		t.Fatalf("未触发中途取消（err=%v）", err)
+	}
+	cancelElapsed := time.Since(cancelAt)
+	if !errors.Is(err, ErrCanceled) {
+		t.Fatalf("取消上传应返回 ErrCanceled，实际：%v", err)
+	}
+	if cancelElapsed > 2*time.Second {
+		t.Fatalf("慢速链路上取消并行上传耗时过长（%v），主连接在途 SFTP 未及时中断", cancelElapsed)
+	}
+	if n := afterCancelCnt.Load(); n > 1 {
+		t.Fatalf("取消后不应继续推进进度，实际收到 %d 次回调", n)
+	}
+	if !primary.Alive() {
+		t.Fatal("取消上传不应断开底层共享主 SSH 连接")
+	}
+
+	// 验证共享主连接在取消后能自动重建新 SFTP 会话正常执行后续文件操作
+	smallLocal, wantSHA := writeRandomFile(t, t.TempDir(), "after.bin", 8<<10)
+	if err := primary.UploadStageContext(context.Background(), smallLocal, "after.bin", 0o640, nil); err != nil {
+		t.Fatalf("取消后复用主连接重开 SFTP 上传失败：%v", err)
+	}
+	if gotSHA := fileSHA256(t, filepath.Join(srv.dir, "after.bin")); gotSHA != wantSHA {
+		t.Fatalf("取消后复用主连接上传文件 SHA256 不一致：got=%s want=%s", gotSHA, wantSHA)
+	}
+}
+
+func TestUploadStageContextCancelOnSlowLinkUnblocksImmediately(t *testing.T) {
+	srv := startTestSFTPServer(t, 25*time.Millisecond, 128<<10)
+	primary, err := srv.dial(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer primary.Close()
+
+	const size = 4 << 20
+	local, _ := writeRandomFile(t, t.TempDir(), "stage.bin", size)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var (
+		canceled atomic.Bool
+		cancelAt time.Time
+	)
+	err = primary.UploadStageContext(ctx, local, "stage.bin", 0o640, func(done, _ int64) {
+		if done >= 128<<10 && canceled.CompareAndSwap(false, true) {
+			cancelAt = time.Now()
+			cancel()
+		}
+	})
+	if !canceled.Load() {
+		t.Fatalf("未触发单文件上传取消（err=%v）", err)
+	}
+	if !errors.Is(err, ErrCanceled) {
+		t.Fatalf("单文件上传取消应返回 ErrCanceled，实际：%v", err)
+	}
+	if d := time.Since(cancelAt); d > 2*time.Second {
+		t.Fatalf("慢速链路上取消单文件上传耗时过长：%v", d)
+	}
+	if !primary.Alive() {
+		t.Fatal("取消单文件上传不应断开底层共享 SSH 连接")
+	}
+}

@@ -174,11 +174,11 @@ func (st *UploadState) reset(item int) {
 
 // ConnLost 错误是连接断了、卡住了（重新连接后可以接着传），而不是没权限、磁盘满这类换个连接也没用的问题。
 func ConnLost(err error) bool {
-	if err == nil {
+	if err == nil || errors.Is(err, ErrCanceled) {
 		return false
 	}
 	if errors.Is(err, ErrStalled) || errors.Is(err, sftp.ErrSSHFxConnectionLost) || errors.Is(err, io.EOF) ||
-		errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) {
+		errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.ErrClosedPipe) || errors.Is(err, net.ErrClosed) {
 		return true
 	}
 	var ne net.Error
@@ -186,7 +186,7 @@ func ConnLost(err error) bool {
 		return true
 	}
 	msg := strings.ToLower(err.Error())
-	for _, s := range []string{"connection lost", "connection reset", "broken pipe", "closed network connection", "timed out", "timeout", "eof", "连接已断开"} {
+	for _, s := range []string{"connection lost", "connection reset", "broken pipe", "closed network connection", "timed out", "timeout", "eof", "连接已断开", "连接中断"} {
 		if strings.Contains(msg, s) {
 			return true
 		}
@@ -361,6 +361,9 @@ func UploadParallelWithOptions(ctx context.Context, primary *Client, opts Upload
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if ctx.Err() != nil {
+		return ErrCanceled
+	}
 	if st == nil {
 		st = &UploadState{}
 	}
@@ -369,8 +372,31 @@ func UploadParallelWithOptions(ctx context.Context, primary *Client, opts Upload
 	st.mu.Unlock()
 	ps, err := primary.sftpClient()
 	if err != nil {
+		if ctx.Err() != nil {
+			return ErrCanceled
+		}
 		return err
 	}
+	// 外层取消时先标记失败并关闭额外连接，再关闭主连接当前 SFTP 会话（保留底层共享 SSH 连接供后续重开 SFTP），
+	// 让主连接上已阻塞的预分配、在途 WriteAt 或收尾改名都能立即解阻塞退出。
+	var (
+		cancelMu     sync.Mutex
+		onCancelFail func()
+	)
+	abortPrimarySFTP := func() {
+		primary.AbortSFTP()
+	}
+	stopPrimary := context.AfterFunc(ctx, func() {
+		cancelMu.Lock()
+		fn := onCancelFail
+		cancelMu.Unlock()
+		if fn != nil {
+			fn()
+		}
+		abortPrimarySFTP()
+	})
+	defer stopPrimary()
+
 	// 1. 建好临时文件并预设长度；接着传时确认上次的还在（主连接顺手保留已打开的句柄，省去 Close + 再 Open 的 2 次 RTT）
 	preopened := map[int]*sftp.File{}
 	closePreopened := func() {
@@ -381,6 +407,9 @@ func UploadParallelWithOptions(ctx context.Context, primary *Client, opts Upload
 	}
 	defer closePreopened()
 	for i, it := range items {
+		if ctx.Err() != nil {
+			return ErrCanceled
+		}
 		st.mu.Lock()
 		created, renamed := st.created[i], st.renamed[i]
 		st.mu.Unlock()
@@ -390,6 +419,8 @@ func UploadParallelWithOptions(ctx context.Context, primary *Client, opts Upload
 		if created {
 			if fi, err := ps.Lstat(it.Remote + ".part"); err == nil && fi.Size() == it.Size {
 				continue
+			} else if ctx.Err() != nil {
+				return ErrCanceled
 			} else if err != nil && ConnLost(err) {
 				return err
 			}
@@ -397,11 +428,17 @@ func UploadParallelWithOptions(ctx context.Context, primary *Client, opts Upload
 		}
 		f, err := ps.OpenFile(it.Remote+".part", os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
 		if err != nil {
+			if ctx.Err() != nil {
+				return ErrCanceled
+			}
 			return fmt.Errorf("创建远程文件 %s：%w", it.Remote, err)
 		}
 		if it.Size > 0 {
 			if err := f.Truncate(it.Size); err != nil {
 				f.Close()
+				if ctx.Err() != nil {
+					return ErrCanceled
+				}
 				return fmt.Errorf("预分配 %s：%w", it.Remote, err)
 			}
 		}
@@ -475,7 +512,7 @@ func UploadParallelWithOptions(ctx context.Context, primary *Client, opts Upload
 		extraMu.Unlock()
 		for _, te := range list {
 			te.healthy = false
-			te.c.Close()
+			te.c.Abort()
 		}
 	}
 	finishExtras := func() {
@@ -499,6 +536,7 @@ func UploadParallelWithOptions(ctx context.Context, primary *Client, opts Upload
 
 		var (
 			done          atomic.Int64
+			maxReported   atomic.Int64
 			failed        atomic.Bool
 			stopRamp      atomic.Bool
 			activeWorkers atomic.Int32
@@ -508,6 +546,7 @@ func UploadParallelWithOptions(ctx context.Context, primary *Client, opts Upload
 			dialWG        sync.WaitGroup
 		)
 		done.Store(st.Done())
+		maxReported.Store(st.Done())
 		fail := func(err error) {
 			errOnce.Do(func() { first = err })
 			failed.Store(true)
@@ -516,12 +555,31 @@ func UploadParallelWithOptions(ctx context.Context, primary *Client, opts Upload
 			cancelUpload()
 			closeAllExtras()
 		}
+		reportProgress := func(cur int64, remotePath string) {
+			if progress == nil || failed.Load() || uploadCtx.Err() != nil || ctx.Err() != nil {
+				return
+			}
+			for {
+				prev := maxReported.Load()
+				if cur < prev {
+					return
+				}
+				if maxReported.CompareAndSwap(prev, cur) {
+					progress(cur, remotePath)
+					return
+				}
+			}
+		}
 
-		// 外层取消时立即中止队列并关闭额外连接（不动共享主连接），让阻塞中的协程马上退出。
-		stopWatch := context.AfterFunc(ctx, func() {
+		// 绑定取消钩子：确保 ctx 取消时先置位 ErrCanceled 与 failed，再由外层 stopPrimary 关闭主连接 SFTP。
+		cancelMu.Lock()
+		onCancelFail = func() { fail(ErrCanceled) }
+		alreadyCanceled := ctx.Err() != nil
+		cancelMu.Unlock()
+		if alreadyCanceled {
 			fail(ErrCanceled)
-		})
-		defer stopWatch()
+			abortPrimarySFTP()
+		}
 
 		// 单条连接的工作协程：固定槽位连续流水线，切片之间无缝衔接不排空。
 		startWorker := func(c *Client, isPrimary bool, te *trackedExtra, initHandles map[int]*sftp.File) {
@@ -554,7 +612,18 @@ func UploadParallelWithOptions(ctx context.Context, primary *Client, opts Upload
 				}()
 				defer safe.Recover("并行上传", &perr)
 
-				s, err := c.sftpClient()
+				if failed.Load() || uploadCtx.Err() != nil {
+					return
+				}
+				var (
+					s   *sftp.Client
+					err error
+				)
+				if isPrimary {
+					s = ps
+				} else {
+					s, err = c.sftpClient()
+				}
 				if err != nil {
 					if te != nil {
 						te.healthy = false
@@ -659,9 +728,7 @@ func UploadParallelWithOptions(ctx context.Context, primary *Client, opts Upload
 							}
 							job.ct.wrote.Add(job.n)
 							total := done.Add(job.n)
-							if progress != nil {
-								progress(total, items[job.ct.task.item].Remote)
-							}
+							reportProgress(total, items[job.ct.task.item].Remote)
 							if testDropAfter > 0 && total >= testDropAfter && testDropped.CompareAndSwap(false, true) {
 								primary.Close()
 							}
@@ -761,9 +828,7 @@ func UploadParallelWithOptions(ctx context.Context, primary *Client, opts Upload
 				}
 				if rollbackBytes > 0 {
 					remDone := done.Add(-rollbackBytes)
-					if progress != nil && !failed.Load() {
-						progress(max(remDone, st.Done()), items[unfinished[0].item].Remote)
-					}
+					reportProgress(max(remDone, st.Done()), items[unfinished[0].item].Remote)
 				}
 
 				connErrMu.Lock()
@@ -929,11 +994,14 @@ func UploadParallelWithOptions(ctx context.Context, primary *Client, opts Upload
 		cancelUpload()
 		dialWG.Wait()
 		wg.Wait()
+		cancelMu.Lock()
+		onCancelFail = nil
+		cancelMu.Unlock()
 		finishExtras()
 
-		if first != nil {
-			if progress != nil && len(items) > 0 {
-				progress(st.Done(), items[0].Remote)
+		if first != nil || ctx.Err() != nil {
+			if ctx.Err() != nil {
+				first = ErrCanceled
 			}
 			cleanup(first)
 			return first
@@ -945,6 +1013,9 @@ func UploadParallelWithOptions(ctx context.Context, primary *Client, opts Upload
 
 	// 5. 全部写完：设权限、改名
 	for i, it := range items {
+		if ctx.Err() != nil {
+			return ErrCanceled
+		}
 		st.mu.Lock()
 		renamed := st.renamed[i]
 		st.mu.Unlock()
@@ -952,10 +1023,16 @@ func UploadParallelWithOptions(ctx context.Context, primary *Client, opts Upload
 			continue
 		}
 		if err := ps.Chmod(it.Remote+".part", it.Mode); err != nil {
+			if ctx.Err() != nil {
+				return ErrCanceled
+			}
 			cleanup(err)
 			return err
 		}
 		if err := ps.PosixRename(it.Remote+".part", it.Remote); err != nil {
+			if ctx.Err() != nil {
+				return ErrCanceled
+			}
 			cleanup(err)
 			return err
 		}

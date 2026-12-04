@@ -71,6 +71,21 @@ func readSFTPPreview(ctx context.Context, s *sftp.Client, p, target string, tail
 		return nil, nil, fileErr("读取", p, err)
 	}
 	var out *FilePreview
+	if !tail && filetext.ImageExtMime(p) != "" {
+		imgDoc, matched, imgErr := filetext.DecodeImage(p, src, st.Size())
+		if ctx.Err() != nil {
+			return nil, nil, ErrCanceled
+		}
+		if imgErr != nil {
+			return nil, nil, fileErr("读取", p, imgErr)
+		}
+		if matched {
+			return imgDoc, st, nil
+		}
+		if _, err := src.Seek(0, io.SeekStart); err != nil {
+			return nil, nil, fileErr("读取", p, err)
+		}
+	}
 	if tail {
 		out, err = filetext.DecodeTail(src, st.Size())
 	} else {

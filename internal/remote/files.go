@@ -24,6 +24,12 @@ import (
 type FileClient struct {
 	sftpClient func() (*sftp.Client, error)
 	run        func(context.Context, string, []byte, func(string)) (RunResult, error)
+	alive      func() bool
+}
+
+// Alive 底层 SFTP 会话是否仍存活（未设置探测器时默认返回 true）。
+func (c *FileClient) Alive() bool {
+	return c != nil && (c.alive == nil || c.alive())
 }
 
 // FileEntry 远程目录里的一项。
@@ -45,7 +51,7 @@ type FileEntry struct {
 // WithCommands 返回共享同一底层 SFTP 会话、但绑定到新命令执行通道的 FileClient 副本。
 // 常驻提权 SFTP 复用时使用，避免多个请求互相覆写或串用各自的 session/context。
 func (c *FileClient) WithCommands(run FileCommand) *FileClient {
-	return &FileClient{sftpClient: c.sftpClient, run: run}
+	return &FileClient{sftpClient: c.sftpClient, run: run, alive: c.alive}
 }
 
 // linkTargetsBatchMin 目录下符号链接达到此数量时启用单条 find -L 批量探测；
@@ -266,10 +272,26 @@ func (c *FileClient) ExistsRemote(paths []string) ([]string, error) {
 		return nil, err
 	}
 	found := make([]bool, len(paths))
+	var firstErr error
+	var errMu sync.Mutex
 	eachLimit(len(paths), 32, func(i int) {
-		_, err := s.Lstat(paths[i])
-		found[i] = err == nil
+		_, lerr := s.Lstat(paths[i])
+		if lerr == nil {
+			found[i] = true
+			return
+		}
+		// 连接断开等传输层故障不能静默当成「文件不存在」
+		if !errors.Is(lerr, os.ErrNotExist) && !errors.Is(lerr, os.ErrPermission) {
+			errMu.Lock()
+			if firstErr == nil {
+				firstErr = fileErr("检查文件", paths[i], lerr)
+			}
+			errMu.Unlock()
+		}
 	})
+	if firstErr != nil {
+		return nil, firstErr
+	}
 	var out []string
 	for i, p := range paths {
 		if found[i] {

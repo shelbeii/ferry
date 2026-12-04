@@ -47,6 +47,15 @@ type Options struct {
 	// KeyData 私钥的内容（CI 里从环境变量来）：设置后只用它，不用 IdentityFile、默认私钥和 ssh-agent；KeyName 是它的来源（说明、取密码用）
 	KeyData []byte
 	KeyName string
+
+	// Jump 可选跳板机（支持最多 3 跳链式跳转，每跳独立校验主机公钥与凭据）
+	Jump *Options
+	// JumpLabel 若本 Options 本身是跳板机，标明跳板机名称/标识以便错误提示区分目标机与跳板机
+	JumpLabel string
+	// ProxyURL 可选 SOCKS5 / HTTP(S) CONNECT 代理地址（用于直连目标或第一跳跳板机）
+	ProxyURL string
+	// Challenge 交互式 MFA / TOTP 键盘交互验证回调（不落盘）
+	Challenge func(name, instruction string, questions []string, echos []bool) ([]string, error)
 }
 
 // ErrNoKey 用私钥登录，但这台电脑上一个私钥也没有（没有指定私钥、~/.ssh 下没有默认私钥、没有 ssh-agent）。
@@ -57,21 +66,33 @@ type UnknownHostError struct {
 	Addr        string
 	Fingerprint string
 	KeyType     string
+	JumpLabel   string // 非空表示这是跳板机的未知主机公钥
 }
 
 // JSONDetail --json 输出的附加信息。
 func (e *UnknownHostError) JSONDetail() map[string]any {
-	return map[string]any{"kind": "unknown-host", "addr": e.Addr, "fingerprint": e.Fingerprint}
+	d := map[string]any{"kind": "unknown-host", "addr": e.Addr, "fingerprint": e.Fingerprint}
+	if e.JumpLabel != "" {
+		d["jump"] = e.JumpLabel
+	}
+	return d
 }
 
 func (e *UnknownHostError) Error() string {
+	if e.JumpLabel != "" {
+		return fmt.Sprintf("跳板机 %s（%s）的主机公钥未知（%s %s）：先核对并信任该跳板机的主机公钥", e.JumpLabel, e.Addr, e.KeyType, e.Fingerprint)
+	}
 	return fmt.Sprintf("未知主机 %s（%s %s）：先执行 ferry trust <目标> 核对并记录主机公钥", e.Addr, e.KeyType, e.Fingerprint)
 }
 
 // Client 一条 SSH 连接（以及按需创建的 SFTP 会话）。
 type Client struct {
+	rawConn         net.Conn
 	ssh             *ssh.Client
+	jump            *Client // 通过跳板机建连时持有上级跳板连接，Close 时级联释放
 	sftp            *sftp.Client
+	sftpDead        *atomic.Bool
+	sftpAbort       func()
 	Addr            string
 	HostFingerprint string // SHA-256 of the verified SSH host key
 
@@ -80,23 +101,65 @@ type Client struct {
 	rtt    atomic.Int64 // 最近一次量的往返时间（纳秒），见 Latency
 	rttAt  atomic.Int64 // 量的时间（UnixNano）；0 = 还没量过
 	okAt   atomic.Int64 // 最近一次确认连接通的时间（UnixNano）：保活、量延迟、远程命令正常结束
+	rxAt   atomic.Int64 // 最近一次底层传输读到对端字节的时间（UnixNano）：含 SFTP ACK、终端、转发等
 
-	probeMu   sync.Mutex   // 保护 probe
+	probeMu   sync.Mutex   // 保护 probe 与 ping
 	probe     *rttProbe    // 正在进行的测延迟（见 Latency）
+	ping      *rttProbe    // 正在进行的连通性探活（见 PingContext）
 	probeSend func() error // 测试用钩子：替代真实 SSH keepalive 发送
 
-	opts    Options       // 建这条连接用的参数：会话数到了服务器的上限时，用它再建连接
-	extraMu sync.Mutex    // 保护 extra
-	extra   []*ssh.Client // 会话数到了上限后另建的连接（见 overflow.go）
+	opts    Options    // 建这条连接用的参数：会话数到了服务器的上限时，用它再建连接
+	extraMu sync.Mutex // 保护 extra
+	extra   []*Client  // 会话数到了上限后另建的连接（见 overflow.go，级联释放各自的 jump）
+}
+
+// activityConn 包装底层 net.Conn，在真实读到服务器字节时记录最近入站时间戳，
+// 供探活区分“慢速链路拥塞排队”与“半开黑洞完全无回包”，防止大文件慢速上传时误杀共享连接。
+type activityConn struct {
+	net.Conn
+	rxAt *atomic.Int64
+}
+
+func (a *activityConn) Read(p []byte) (int, error) {
+	n, err := a.Conn.Read(p)
+	if n > 0 && a.rxAt != nil {
+		a.rxAt.Store(time.Now().UnixNano())
+	}
+	return n, err
 }
 
 // markOK 刚和服务器一来一回过：连接是通的。
 func (c *Client) markOK() { c.okAt.Store(time.Now().UnixNano()) }
 
-// OKWithin 最近 d 以内确认过连接是通的（复用前不用再专门确认一次）。
-func (c *Client) OKWithin(d time.Duration) bool {
-	at := c.okAt.Load()
+// MarkOK 记录刚刚收到来自服务器的有效响应（供常驻管道等上层读取循环更新连通时间）。
+func (c *Client) MarkOK() {
+	if c != nil {
+		c.markOK()
+	}
+}
+
+// RxWithin 最近 d 以内底层传输收到过来自服务器的任意字节（含 SFTP ACK、终端回显、端口转发数据等）。
+func (c *Client) RxWithin(d time.Duration) bool {
+	if c == nil || d <= 0 {
+		return false
+	}
+	at := c.rxAt.Load()
 	return at != 0 && time.Since(time.Unix(0, at)) < d
+}
+
+// OKWithin 最近 d 以内确认过连接是通的（保活、测延迟、命令正常结束，或底层传输刚收到服务器字节）。
+func (c *Client) OKWithin(d time.Duration) bool {
+	if c == nil || d <= 0 {
+		return false
+	}
+	now := time.Now()
+	if at := c.okAt.Load(); at != 0 && now.Sub(time.Unix(0, at)) < d {
+		return true
+	}
+	if at := c.rxAt.Load(); at != 0 && now.Sub(time.Unix(0, at)) < d {
+		return true
+	}
+	return false
 }
 
 // KnownHostsFile ferry 自己记录主机公钥的文件（同时也读 ~/.ssh/known_hosts）。
@@ -123,13 +186,20 @@ func DialContext(ctx context.Context, o Options) (*Client, error) {
 	}
 	addr := net.JoinHostPort(o.Host, strconv.Itoa(o.Port))
 	// 握手（含登录）限时；等用户输入密码时不计时
-	hd := &handshakeDeadline{d: handshakeTimeout}
+	hd := &handshakeDeadline{d: effectiveHandshakeTimeout(o.Timeout)}
 	ao := o
 	if o.Password != nil {
 		ao.Password = func() (string, error) {
 			hd.pause()
 			defer hd.resume()
 			return o.Password()
+		}
+	}
+	if o.Challenge != nil {
+		ao.Challenge = func(name, instruction string, questions []string, echos []bool) ([]string, error) {
+			hd.pause()
+			defer hd.resume()
+			return o.Challenge(name, instruction, questions, echos)
 		}
 	}
 	auth, err := authMethods(ao)
@@ -143,14 +213,31 @@ func DialContext(ctx context.Context, o Options) (*Client, error) {
 	var fingerprint string
 	verified := func(host string, addr net.Addr, key ssh.PublicKey) error {
 		if err := hk(host, addr, key); err != nil {
+			var uh *UnknownHostError
+			if errors.As(err, &uh) && o.JumpLabel != "" && uh.JumpLabel == "" {
+				uh.JumpLabel = o.JumpLabel
+			}
 			return err
 		}
 		fingerprint = ssh.FingerprintSHA256(key)
 		return nil
 	}
 	cfg := &ssh.ClientConfig{User: o.User, Auth: auth, HostKeyCallback: verified, HostKeyAlgorithms: algos, Timeout: o.Timeout}
-	c, err := dialSSHContext(ctx, addr, cfg, hd)
+
+	var jumpClient *Client
+	if o.Jump != nil {
+		jumpClient, err = DialContext(ctx, *o.Jump)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	cl := &Client{jump: jumpClient, Addr: addr, opts: o}
+	nc, c, err := dialSSHTransport(ctx, addr, cfg, hd, jumpClient, o.ProxyURL, &cl.rxAt)
 	if err != nil {
+		if jumpClient != nil {
+			_ = jumpClient.Close()
+		}
 		if ctx.Err() != nil {
 			return nil, ErrCanceled
 		}
@@ -158,7 +245,7 @@ func DialContext(ctx context.Context, o Options) (*Client, error) {
 		if errors.As(err, &uh) {
 			return nil, uh
 		}
-		// 回调里返回的错误（需要密码、私钥密码不对）原样往上传
+		// 回调里返回的错误（需要密码、私钥密码不对、MFA 验证）原样往上传
 		var need interface{ JSONDetail() map[string]any }
 		if errors.As(err, &need) {
 			return nil, err
@@ -168,19 +255,28 @@ func DialContext(ctx context.Context, o Options) (*Client, error) {
 		}
 		return nil, dialError("连接 "+o.User+"@"+addr+" 失败", err)
 	}
-	cl := &Client{ssh: c, Addr: addr, HostFingerprint: fingerprint, opts: o}
+	cl.rawConn = nc
+	cl.ssh = c
+	cl.HostFingerprint = fingerprint
 	cl.opts.OnNewHostKey = nil // 再建连接（会话数到了上限）时：主机公钥这次已经核对过
 	cl.markOK()
-	// 保活：长时间等待服务启动时不被中间设备断开；失败说明连接已断，标记后复用前会重连
+	// 保活：长时间等待服务启动时不被中间设备断开；带超时探活，半开黑洞连接超时后立即判死并关闭底层传输。
 	safe.Go("保活", func() {
-		t := time.NewTicker(30 * time.Second)
+		t := time.NewTicker(keepaliveInterval)
 		defer t.Stop()
 		for range t.C {
-			if _, _, err := c.SendRequest("keepalive@openssh.com", true, nil); err != nil {
-				cl.dead.Store(true)
+			if cl.dead.Load() {
 				return
 			}
-			cl.markOK()
+			if cl.OKWithin(keepaliveInterval / 2) {
+				continue
+			}
+			if err := cl.Ping(keepaliveTimeout); err != nil {
+				if errors.Is(err, ErrSlow) {
+					continue
+				}
+				return
+			}
 		}
 	})
 	safe.Go("连接监视", func() {
@@ -190,10 +286,33 @@ func DialContext(ctx context.Context, o Options) (*Client, error) {
 	return cl, nil
 }
 
+// keepaliveInterval / keepaliveTimeout 后台保活周期与单次探活超时（测试可缩短）。
+var (
+	keepaliveInterval = 25 * time.Second
+	keepaliveTimeout  = 10 * time.Second
+)
+
 // handshakeTimeout TCP 连上以后，SSH 握手和登录最多等多久。ssh.ClientConfig.Timeout 只管 TCP 连接：
 // 服务器接受了 TCP 却不回 SSH 的问候、握手到一半不动了（sshd 卡住、中间设备丢包）时，没有它会一直等下去，
 // 连接池里等这台服务器的请求也都跟着等。
-var handshakeTimeout = 30 * time.Second
+const defaultHandshakeTimeout = 30 * time.Second
+
+var handshakeTimeout = defaultHandshakeTimeout
+
+// effectiveHandshakeTimeout 对齐用户配置的连接超时：
+// 测试显式缩短 handshakeTimeout 时按较小值生效；正常情况下直接跟随拨号超时（默认 15s，用户调短或调长均生效）。
+func effectiveHandshakeTimeout(dialTimeout time.Duration) time.Duration {
+	if handshakeTimeout != defaultHandshakeTimeout {
+		if dialTimeout > 0 && dialTimeout < handshakeTimeout {
+			return dialTimeout
+		}
+		return handshakeTimeout
+	}
+	if dialTimeout > 0 {
+		return dialTimeout
+	}
+	return handshakeTimeout
+}
 
 // handshakeDeadline 握手期间给 TCP 连接设的期限；等用户输入密码时暂停。
 type handshakeDeadline struct {
@@ -237,29 +356,59 @@ func (h *handshakeDeadline) done() {
 
 // dialSSH 同 ssh.Dial，但握手和登录限时（见 handshakeTimeout）。
 func dialSSH(addr string, cfg *ssh.ClientConfig, hd *handshakeDeadline) (*ssh.Client, error) {
-	return dialSSHContext(context.Background(), addr, cfg, hd)
+	_, c, err := dialSSHTransport(context.Background(), addr, cfg, hd, nil, "", nil)
+	return c, err
 }
 
 func dialSSHContext(ctx context.Context, addr string, cfg *ssh.ClientConfig, hd *handshakeDeadline) (*ssh.Client, error) {
-	d := net.Dialer{Timeout: cfg.Timeout}
-	nc, err := d.DialContext(ctx, "tcp", addr)
-	if err != nil {
-		return nil, err
-	}
-	stop := context.AfterFunc(ctx, func() { nc.Close() })
-	defer stop()
-	hd.start(nc)
-	sc, chans, reqs, err := ssh.NewClientConn(nc, addr, cfg)
-	if err != nil {
-		nc.Close()
-		return nil, err
-	}
-	hd.done()
-	return ssh.NewClient(sc, chans, reqs), nil
+	_, c, err := dialSSHTransport(ctx, addr, cfg, hd, nil, "", nil)
+	return c, err
 }
 
-// Alive 连接是否还可用（已知断开时为 false）。
-func (c *Client) Alive() bool { return !c.dead.Load() }
+func dialSSHTransport(ctx context.Context, addr string, cfg *ssh.ClientConfig, hd *handshakeDeadline, jump *Client, proxyURL string, rxAt *atomic.Int64) (net.Conn, *ssh.Client, error) {
+	var nc net.Conn
+	var err error
+	switch {
+	case jump != nil:
+		dialCtx, cancel := context.WithTimeout(ctx, cfg.Timeout)
+		nc, err = jump.DialTCP(dialCtx, addr)
+		cancel()
+	case strings.TrimSpace(proxyURL) != "":
+		nc, err = DialViaProxy(ctx, proxyURL, addr, cfg.Timeout)
+	default:
+		d := net.Dialer{Timeout: cfg.Timeout}
+		nc, err = d.DialContext(ctx, "tcp", addr)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	stop := context.AfterFunc(ctx, func() { _ = nc.Close() })
+	defer stop()
+	hd.start(nc)
+	transport := nc
+	if rxAt != nil {
+		transport = &activityConn{Conn: nc, rxAt: rxAt}
+	}
+	sc, chans, reqs, err := ssh.NewClientConn(transport, addr, cfg)
+	if err != nil {
+		_ = nc.Close()
+		return nil, nil, err
+	}
+	hd.done()
+	return nc, ssh.NewClient(sc, chans, reqs), nil
+}
+
+// Alive 连接是否还可用（已知断开或上级跳板机断开时为 false）。
+func (c *Client) Alive() bool {
+	if c == nil || c.dead.Load() {
+		return false
+	}
+	if c.jump != nil && !c.jump.Alive() {
+		c.dead.Store(true)
+		return false
+	}
+	return true
+}
 
 // LocalPort 本机侧主 SSH TCP 连接的源端口；不可用时返回 0。
 func (c *Client) LocalPort() int {
@@ -289,10 +438,10 @@ func (c *Client) ExtraLocalPorts() []int {
 	}
 	out := make([]int, 0, len(c.extra))
 	for _, e := range c.extra {
-		if e == nil {
+		if e == nil || e.ssh == nil {
 			continue
 		}
-		if p := tcpAddrPort(e.LocalAddr()); p > 0 {
+		if p := tcpAddrPort(e.ssh.LocalAddr()); p > 0 {
 			out = append(out, p)
 		}
 	}
@@ -342,33 +491,135 @@ func (c *Client) DialTCP(ctx context.Context, addr string) (net.Conn, error) {
 // ResetSFTP 丢掉缓存的 SFTP 会话（它断了而 SSH 连接还在时），下次用时重新打开。
 func (c *Client) ResetSFTP() {
 	c.sftpMu.Lock()
-	defer c.sftpMu.Unlock()
-	if c.sftp != nil {
-		c.sftp.Close()
-		c.sftp = nil
+	abort := c.sftpAbort
+	s := c.sftp
+	c.sftp = nil
+	c.sftpDead = nil
+	c.sftpAbort = nil
+	c.sftpMu.Unlock()
+	if abort != nil {
+		abort()
 	}
+	if s != nil {
+		_ = s.Close()
+	}
+}
+
+// AbortSFTP 立即在本机侧切断当前 SFTP 会话的读写管道（无需等待慢速链路排空 SSH_MSG_CHANNEL_CLOSE 往返），
+// 让阻塞在 WriteAt / Close / OpenFile 上的协程毫秒级退出，同时保留底层共享 SSH 连接供后续重新打开 SFTP。
+func (c *Client) AbortSFTP() {
+	if c == nil {
+		return
+	}
+	c.sftpMu.Lock()
+	abort := c.sftpAbort
+	s := c.sftp
+	if c.ssh != nil {
+		c.sftp = nil
+		c.sftpDead = nil
+		c.sftpAbort = nil
+	}
+	c.sftpMu.Unlock()
+	if abort != nil {
+		abort()
+	} else if s != nil && c.ssh != nil {
+		safe.Go("关闭已取消的 SFTP 会话", func() { _ = s.Close() })
+	}
+}
+
+// Abort 立即丢弃内核发送缓冲区尚未发出的字节并关闭额外连接（避免取消后数 MB 残余包继续占满慢速上行链路）。
+func (c *Client) Abort() {
+	if c == nil {
+		return
+	}
+	c.dead.Store(true)
+	if c.rawConn != nil {
+		if tc, ok := c.rawConn.(*net.TCPConn); ok {
+			_ = tc.SetLinger(0)
+		}
+		_ = c.rawConn.Close()
+	}
+	c.Close()
 }
 
 // Ping 发一次保活请求确认连接可用（VPN 重连后旧连接常常已失效，但要发包才知道）。
 func (c *Client) Ping(timeout time.Duration) error {
-	if c.dead.Load() {
+	return c.PingContext(context.Background(), timeout)
+}
+
+// PingContext 同 Ping，但支持外层 ctx 取消：调用方主动取消时返回 ErrCanceled 且不误判连接断开；
+// 若等待窗口内底层传输持续收到服务器字节（如慢速大文件上传期间的 SFTP ACK / 终端回显），返回 ErrSlow 而不误杀共享连接；
+// 仅在探活窗口内完全无回包或发送出错时才立即标记连接已死并异步中断底层半开套接字，唤醒所有挂起的读取协程。
+func (c *Client) PingContext(ctx context.Context, timeout time.Duration) error {
+	if c == nil || c.dead.Load() {
 		return errors.New("连接已断开")
 	}
-	done := make(chan error, 1)
-	safe.Go("确认连接", func() {
-		_, _, err := c.ssh.SendRequest("keepalive@openssh.com", true, nil)
-		done <- err
-	})
-	select {
-	case err := <-done:
-		if err != nil {
-			c.dead.Store(true)
-		} else {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return ErrCanceled
+	}
+	rxBefore := c.rxAt.Load()
+	okBefore := c.okAt.Load()
+
+	c.probeMu.Lock()
+	p := c.ping
+	if p == nil {
+		p = &rttProbe{done: make(chan struct{})}
+		c.ping = p
+		safe.Go("确认连接", func() {
+			defer func() {
+				c.probeMu.Lock()
+				c.ping = nil
+				c.probeMu.Unlock()
+				close(p.done)
+			}()
+			send := c.probeSend
+			if send == nil {
+				if c.ssh == nil {
+					p.err = errors.New("连接未初始化")
+					return
+				}
+				send = func() error {
+					_, _, err := c.ssh.SendRequest("keepalive@openssh.com", true, nil)
+					return err
+				}
+			}
+			t0 := time.Now()
+			if err := send(); err != nil {
+				p.err = err
+				c.dead.Store(true)
+				safe.Go("关闭失联连接", func() { c.Abort() })
+				return
+			}
+			p.d = time.Since(t0)
+			c.rtt.Store(int64(p.d))
+			c.rttAt.Store(time.Now().UnixNano())
 			c.markOK()
+		})
+	}
+	c.probeMu.Unlock()
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-p.done:
+		return p.err
+	case <-ctx.Done():
+		return ErrCanceled
+	case <-timer.C:
+		select {
+		case <-p.done:
+			return p.err
+		default:
 		}
-		return err
-	case <-time.After(timeout):
+		// 探活期间底层确实收到了服务器字节（例如大文件慢速上传排队导致保活响应滞后）：连接仍活着，仅链路拥塞。
+		if c.rxAt.Load() > rxBefore || c.okAt.Load() > okBefore {
+			return ErrSlow
+		}
 		c.dead.Store(true)
+		safe.Go("关闭超时半开连接", func() { c.Abort() })
 		return errors.New("连接无响应")
 	}
 }
@@ -445,19 +696,50 @@ func (c *Client) runProbe(p *rttProbe) {
 // ErrSlow 量往返时间时超时（网络很慢或卡住了）。
 var ErrSlow = errors.New("超时")
 
-// Close 关闭连接。
+// Close 关闭连接（如经跳板机连接，同时级联关闭跳板机连接）。
 func (c *Client) Close() error {
-	c.dead.Store(true)
-	c.sftpMu.Lock()
-	if c.sftp != nil {
-		c.sftp.Close()
-	}
-	c.sftpMu.Unlock()
-	c.closeExtra()
-	if c.ssh == nil {
+	if c == nil {
 		return nil
 	}
-	return c.ssh.Close()
+	c.dead.Store(true)
+	c.sftpMu.Lock()
+	abort := c.sftpAbort
+	s := c.sftp
+	c.sftp = nil
+	c.sftpDead = nil
+	c.sftpAbort = nil
+	c.sftpMu.Unlock()
+	// 先在本地切断 SFTP 桥接管道，避免半开连接上同步 s.Close() 阻塞等待远端 SSH_MSG_CHANNEL_CLOSE。
+	if abort != nil {
+		abort()
+	}
+	c.closeExtra()
+	var err error
+	if c.ssh != nil {
+		err = c.ssh.Close()
+	}
+	if s != nil {
+		if abort != nil || c.ssh != nil {
+			safe.Go("关闭 SFTP 会话", func() { _ = s.Close() })
+		} else {
+			_ = s.Close()
+		}
+	}
+	if c.jump != nil {
+		_ = c.jump.Close()
+	}
+	return err
+}
+
+// isMFAPrompt 判断 keyboard-interactive 提问是否属于一次性 MFA / OTP 验证码挑战。
+func isMFAPrompt(q string) bool {
+	s := strings.ToLower(strings.TrimSpace(q))
+	for _, kw := range []string{"verification", "otp", "totp", "authenticator", "passcode", "token", "duo", "2fa", "mfa", "one-time", "code", "验证码", "动态码", "令牌", "二次验证"} {
+		if strings.Contains(s, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 func authMethods(o Options) ([]ssh.AuthMethod, error) {
@@ -480,8 +762,22 @@ func authMethods(o Options) ([]ssh.AuthMethod, error) {
 		}
 		return []ssh.AuthMethod{
 			ssh.PasswordCallback(get),
-			// 不少服务器只开了 keyboard-interactive（PAM）：对所有不回显的提问回答密码
-			ssh.KeyboardInteractive(func(_, _ string, questions []string, echos []bool) ([]string, error) {
+			// 不少服务器开启 keyboard-interactive（PAM 或密码+MFA 二次验证）：
+			// 普通非回显密码提问回填登录密码；遇到 OTP/验证码/回显挑战时交给 Challenge 回调处理。
+			ssh.KeyboardInteractive(func(name, instruction string, questions []string, echos []bool) ([]string, error) {
+				if len(questions) == 0 {
+					return nil, nil
+				}
+				needsChallenge := false
+				for i, q := range questions {
+					if echos[i] || isMFAPrompt(q) {
+						needsChallenge = true
+						break
+					}
+				}
+				if needsChallenge && o.Challenge != nil {
+					return o.Challenge(name, instruction, questions, echos)
+				}
 				answers := make([]string, len(questions))
 				for i := range questions {
 					if echos[i] {
@@ -502,7 +798,11 @@ func authMethods(o Options) ([]ssh.AuthMethod, error) {
 		if err != nil {
 			return nil, err
 		}
-		return []ssh.AuthMethod{ssh.PublicKeys(s)}, nil
+		methods := []ssh.AuthMethod{ssh.PublicKeys(s)}
+		if o.Challenge != nil {
+			methods = append(methods, ssh.KeyboardInteractive(o.Challenge))
+		}
+		return methods, nil
 	}
 	var signers []ssh.Signer
 	var files []string
@@ -537,6 +837,10 @@ func authMethods(o Options) ([]ssh.AuthMethod, error) {
 	}
 	if len(methods) == 0 {
 		return nil, ErrNoKey
+	}
+	// OpenSSH 开启 publickey,keyboard-interactive 双因素认证时需要同时提供 keyboard-interactive 回调
+	if o.Challenge != nil {
+		methods = append(methods, ssh.KeyboardInteractive(o.Challenge))
 	}
 	return methods, nil
 }
@@ -693,22 +997,45 @@ func hostKeyCallback(o Options) (ssh.HostKeyCallback, []string, error) {
 
 // ScanHostKey 只握手取主机公钥（用于 ferry trust）。
 func ScanHostKey(host string, port int) (ssh.PublicKey, error) {
-	addr := net.JoinHostPort(host, strconv.Itoa(port))
+	return ScanHostKeyWithOptions(context.Background(), Options{Host: host, Port: port})
+}
+
+// ScanHostKeyWithOptions 支持经跳板机或代理扫描目标主机公钥。
+func ScanHostKeyWithOptions(ctx context.Context, o Options) (ssh.PublicKey, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if o.Port == 0 {
+		o.Port = 22
+	}
+	if o.Timeout == 0 {
+		o.Timeout = 15 * time.Second
+	}
+	addr := net.JoinHostPort(o.Host, strconv.Itoa(o.Port))
 	var got ssh.PublicKey
 	// 与实际连接用同一算法顺序：已记录过就取记录的类型，否则 ED25519 优先
 	db, _, _ := knownHostsDB()
-	algos := knownAlgorithms(db, host, port)
+	algos := knownAlgorithms(db, o.Host, o.Port)
 	if len(algos) == 0 {
 		algos = DefaultHostKeyAlgorithms
 	}
 	cfg := &ssh.ClientConfig{
-		User: "ferry-scan", Timeout: 15 * time.Second, HostKeyAlgorithms: algos,
+		User: "ferry-scan", Timeout: o.Timeout, HostKeyAlgorithms: algos,
 		HostKeyCallback: func(_ string, _ net.Addr, key ssh.PublicKey) error {
 			got = key
 			return errors.New("scan")
 		},
 	}
-	_, err := dialSSH(addr, cfg, &handshakeDeadline{d: handshakeTimeout})
+	var jumpClient *Client
+	if o.Jump != nil {
+		var err error
+		jumpClient, err = DialContext(ctx, *o.Jump)
+		if err != nil {
+			return nil, err
+		}
+		defer jumpClient.Close()
+	}
+	_, _, err := dialSSHTransport(ctx, addr, cfg, &handshakeDeadline{d: effectiveHandshakeTimeout(o.Timeout)}, jumpClient, o.ProxyURL, nil)
 	if got != nil {
 		return got, nil
 	}
@@ -764,6 +1091,12 @@ type RunResult struct {
 // runLineLimit 读命令输出时一行的上限（测试里改小，用来验证读不完时会报错而不是悄悄少半截）。
 var runLineLimit = 16 << 20
 
+// runReadProbeAfter / runReadProbeTimeout 命令执行期间长时间无任何回包时发起底层探活的等待阈值与超时（测试可缩短）。
+var (
+	runReadProbeAfter   = 5 * time.Second
+	runReadProbeTimeout = 3 * time.Second
+)
+
 // Run 执行命令；stdout 逐行回调，stderr 收集。退出码非 0 不算 error（看 Code）。
 func (c *Client) Run(cmd string, stdin []byte, onLine func(string)) (RunResult, error) {
 	return c.RunContext(context.Background(), cmd, stdin, onLine)
@@ -771,6 +1104,9 @@ func (c *Client) Run(cmd string, stdin []byte, onLine func(string)) (RunResult, 
 
 // RunContext 同 Run；ctx 取消时关闭这个通道（不影响同一连接上的其他操作）。
 func (c *Client) RunContext(ctx context.Context, cmd string, stdin []byte, onLine func(string)) (RunResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	s, err := c.newSessionCtx(ctx)
 	if err != nil {
 		return RunResult{}, err
@@ -787,12 +1123,46 @@ func (c *Client) RunContext(ctx context.Context, cmd string, stdin []byte, onLin
 	if err != nil {
 		return RunResult{}, err
 	}
+	var readActivity atomic.Int64
+	readActivity.Store(time.Now().UnixNano())
+	watchDone := make(chan struct{})
+	if runReadProbeAfter > 0 && c.ssh != nil {
+		safe.Go("命令执行探活", func() {
+			t := time.NewTicker(runReadProbeAfter)
+			defer t.Stop()
+			for {
+				select {
+				case <-watchDone:
+					return
+				case <-ctx.Done():
+					return
+				case <-t.C:
+					if c.dead.Load() {
+						return
+					}
+					if time.Since(time.Unix(0, readActivity.Load())) < runReadProbeAfter || c.OKWithin(runReadProbeAfter) {
+						continue
+					}
+					perr := c.PingContext(ctx, runReadProbeTimeout)
+					if perr != nil && !errors.Is(perr, ErrSlow) && !errors.Is(perr, ErrCanceled) {
+						_ = s.Close()
+						return
+					}
+				}
+			}
+		})
+	}
+	defer close(watchDone)
 	if err := s.Start(cmd); err != nil {
+		if ctx.Err() != nil {
+			return RunResult{}, ErrCanceled
+		}
 		return RunResult{}, err
 	}
 	sc := bufio.NewScanner(out)
 	sc.Buffer(make([]byte, min(64<<10, runLineLimit)), runLineLimit)
 	for sc.Scan() {
+		readActivity.Store(time.Now().UnixNano())
 		if onLine != nil {
 			onLine(sc.Text())
 		}
@@ -839,6 +1209,7 @@ type Pipe struct {
 	markers []string
 	done    chan struct{}
 	err     error
+	closeFn func() error
 }
 
 // StartPipe 启动 cmd，不等它结束。用完 Close。
@@ -885,6 +1256,9 @@ func (p *Pipe) Wait() error {
 		<-p.done
 		return p.err
 	}
+	if p.s == nil {
+		return nil
+	}
 	return p.s.Wait()
 }
 
@@ -898,7 +1272,18 @@ func (p *Pipe) Stderr() string {
 }
 
 // Close 关掉会话（远程命令的输入随之结束）。
-func (p *Pipe) Close() error { return p.s.Close() }
+func (p *Pipe) Close() error {
+	if p.closeFn != nil {
+		return p.closeFn()
+	}
+	if p.s == nil {
+		if p.In != nil {
+			return p.In.Close()
+		}
+		return nil
+	}
+	return p.s.Close()
+}
 
 type limitedBuffer struct {
 	buf *bytes.Buffer
@@ -932,12 +1317,30 @@ func (c *Client) Files() *FileClient {
 }
 
 // FilesOverPipe starts the SFTP protocol after the remote command is ready.
+// 一次性会话（非连接池复用）使用：ctx 取消后宽限 3 秒关闭管道。
 func FilesOverPipe(ctx context.Context, p *Pipe) (*FileClient, func(), error) {
-	openCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	stopOpen := context.AfterFunc(openCtx, func() { p.Close() })
+	return filesOverPipe(ctx, ctx, p)
+}
+
+// FilesOverPipePooled 为跨请求复用的提权 SFTP 会话建立协议：
+// openCtx 仅控制建连握手取消与超时，握手成功后生命周期由调用方的 close/空闲 TTL 管理，
+// 避免首个请求结束时 cancel(reqCtx) 在 3 秒后静默杀掉连接池里缓存的提权 SFTP 管道。
+func FilesOverPipePooled(openCtx context.Context, p *Pipe) (*FileClient, func(), error) {
+	return filesOverPipe(openCtx, nil, p)
+}
+
+// pipeCancelGrace 一次性管道在 ctx 取消后允许清理暂存文件的宽限期（测试可缩短）。
+var pipeCancelGrace = 3 * time.Second
+
+func filesOverPipe(openCtx, lifeCtx context.Context, p *Pipe) (*FileClient, func(), error) {
+	if openCtx == nil {
+		openCtx = context.Background()
+	}
+	hCtx, cancel := context.WithTimeout(openCtx, 15*time.Second)
+	stopOpen := context.AfterFunc(hCtx, func() { p.Close() })
 	s, err := sftp.NewClientPipe(p.Out, p.In, sftp.UseConcurrentWrites(true), sftp.MaxConcurrentRequestsPerFile(64), sftp.MaxPacket(sftpPacketSize))
 	stopOpen()
-	openErr := openCtx.Err()
+	openErr := hCtx.Err()
 	cancel()
 	if err == nil && openErr != nil {
 		p.Close()
@@ -947,7 +1350,7 @@ func FilesOverPipe(ctx context.Context, p *Pipe) (*FileClient, func(), error) {
 	if err != nil {
 		p.Close()
 		p.Wait()
-		if ctx.Err() != nil {
+		if openCtx.Err() != nil {
 			return nil, nil, ErrCanceled
 		}
 		if errors.Is(openErr, context.DeadlineExceeded) {
@@ -961,42 +1364,139 @@ func FilesOverPipe(ctx context.Context, p *Pipe) (*FileClient, func(), error) {
 		}
 		return nil, nil, fmt.Errorf("打开提权文件会话：%w", err)
 	}
+	var dead atomic.Bool
+	go func() {
+		_ = s.Wait()
+		dead.Store(true)
+	}()
 	closed := make(chan struct{})
-	stop := context.AfterFunc(ctx, func() {
-		// Allow a canceled operation to remove its staging files first.
-		timer := time.NewTimer(3 * time.Second)
-		defer timer.Stop()
-		select {
-		case <-closed:
-		case <-timer.C:
-			p.Close()
-		}
-	})
-	return &FileClient{sftpClient: func() (*sftp.Client, error) { return s, nil }}, func() {
-		stop()
-		close(closed)
-		p.Close()
-		s.Close()
-		p.Wait()
-	}, nil
+	stop := func() bool { return true }
+	if lifeCtx != nil {
+		stop = context.AfterFunc(lifeCtx, func() {
+			// Allow a canceled operation to remove its staging files first.
+			timer := time.NewTimer(pipeCancelGrace)
+			defer timer.Stop()
+			select {
+			case <-closed:
+			case <-timer.C:
+				dead.Store(true)
+				p.Close()
+			}
+		})
+	}
+	var closeOnce sync.Once
+	return &FileClient{
+			sftpClient: func() (*sftp.Client, error) { return s, nil },
+			alive:      func() bool { return !dead.Load() },
+		}, func() {
+			closeOnce.Do(func() {
+				dead.Store(true)
+				stop()
+				close(closed)
+				p.Close()
+				s.Close()
+				p.Wait()
+			})
+		}, nil
 }
 
 func (c *Client) sftpClient() (*sftp.Client, error) {
 	c.sftpMu.Lock() // 连接被多个请求复用时可能同时调用
 	defer c.sftpMu.Unlock()
 	if c.sftp != nil {
-		return c.sftp, nil
+		if c.sftpDead == nil || !c.sftpDead.Load() {
+			return c.sftp, nil
+		}
+		if c.sftpAbort != nil {
+			c.sftpAbort()
+		}
+		_ = c.sftp.Close()
+		c.sftp = nil
+		c.sftpDead = nil
+		c.sftpAbort = nil
 	}
-	var s *sftp.Client
+	var (
+		s     *sftp.Client
+		dead  *atomic.Bool
+		abort func()
+	)
 	err := c.onSessionConn(func(conn *ssh.Client) (err error) {
-		s, err = sftp.NewClient(conn, sftp.UseConcurrentWrites(true), sftp.MaxConcurrentRequestsPerFile(64), sftp.MaxPacket(sftpPacketSize))
+		s, dead, abort, err = openAbortableSFTP(conn)
 		return err
 	})
 	if err != nil {
 		return nil, fmt.Errorf("打开 SFTP：%w", err)
 	}
 	c.sftp = s
+	c.sftpDead = dead
+	c.sftpAbort = abort
 	return s, nil
+}
+
+// openAbortableSFTP 通过内存管道桥接 SFTP 子系统通道：正常传输保持完整并发吞吐；
+// 调用 abort 时立即在本地关闭读写管道唤醒所有阻塞中的 SFTP 请求，并将远端通道关闭放到后台，不阻塞调用方等待网络排空。
+func openAbortableSFTP(conn *ssh.Client) (*sftp.Client, *atomic.Bool, func(), error) {
+	sess, err := conn.NewSession()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	sshIn, err := sess.StdinPipe()
+	if err != nil {
+		_ = sess.Close()
+		return nil, nil, nil, err
+	}
+	sshOut, err := sess.StdoutPipe()
+	if err != nil {
+		_ = sess.Close()
+		return nil, nil, nil, err
+	}
+	if err := sess.RequestSubsystem("sftp"); err != nil {
+		_ = sess.Close()
+		return nil, nil, nil, err
+	}
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	dead := &atomic.Bool{}
+	var abortOnce sync.Once
+	abort := func() {
+		abortOnce.Do(func() {
+			dead.Store(true)
+			_ = inR.CloseWithError(ErrCanceled)
+			_ = inW.CloseWithError(ErrCanceled)
+			_ = outR.CloseWithError(ErrCanceled)
+			_ = outW.CloseWithError(ErrCanceled)
+			safe.Go("关闭已中止的 SFTP 通道", func() {
+				_ = sshIn.Close()
+				_ = sess.Close()
+			})
+		})
+	}
+	safe.Go("SFTP 读取转发", func() {
+		_, err := io.Copy(inW, sshOut)
+		if err == nil {
+			err = io.EOF
+		}
+		_ = inW.CloseWithError(err)
+	})
+	safe.Go("SFTP 写入转发", func() {
+		_, err := io.Copy(sshIn, outR)
+		if err == nil {
+			err = io.EOF
+		}
+		_ = outR.CloseWithError(err)
+		_ = sshIn.Close()
+		_ = sess.Close()
+	})
+	sc, err := sftp.NewClientPipe(inR, outW, sftp.UseConcurrentWrites(true), sftp.MaxConcurrentRequestsPerFile(64), sftp.MaxPacket(sftpPacketSize))
+	if err != nil {
+		abort()
+		return nil, nil, nil, err
+	}
+	safe.Go("SFTP 会话监视", func() {
+		_ = sc.Wait()
+		dead.Store(true)
+	})
+	return sc, dead, abort, nil
 }
 
 // Progress 上传进度回调：本文件已传字节、本文件总字节。
@@ -1009,20 +1509,37 @@ func (c *Client) Upload(local, remotePath string, mode os.FileMode, progress Pro
 
 // UploadContext 同 Upload，ctx 取消时中止。
 func (c *Client) UploadContext(ctx context.Context, local, remotePath string, mode os.FileMode, progress Progress) error {
-	s, err := c.sftpClient()
-	if err != nil {
-		return err
-	}
-	return uploadFile(ctx, s, local, remotePath, mode, true, false, progress)
+	return c.uploadWithCancel(ctx, local, remotePath, mode, false, progress)
 }
 
 // UploadStageContext 上传到已具备 0700 权限的私有暂存目录：省去写入前冗余的 Chmod(0600) 往返。
 func (c *Client) UploadStageContext(ctx context.Context, local, remotePath string, mode os.FileMode, progress Progress) error {
+	return c.uploadWithCancel(ctx, local, remotePath, mode, true, progress)
+}
+
+func (c *Client) uploadWithCancel(ctx context.Context, local, remotePath string, mode os.FileMode, privateDir bool, progress Progress) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return ErrCanceled
+	}
 	s, err := c.sftpClient()
 	if err != nil {
+		if ctx.Err() != nil {
+			return ErrCanceled
+		}
 		return err
 	}
-	return uploadFile(ctx, s, local, remotePath, mode, true, true, progress)
+	stopCancel := context.AfterFunc(ctx, func() {
+		c.AbortSFTP()
+	})
+	defer stopCancel()
+	err = uploadFile(ctx, s, local, remotePath, mode, true, privateDir, progress)
+	if ctx.Err() != nil {
+		return ErrCanceled
+	}
+	return err
 }
 
 func uploadFile(ctx context.Context, s *sftp.Client, local, remotePath string, mode os.FileMode, overwrite, privateDir bool, progress Progress) error {
@@ -1145,6 +1662,9 @@ func (c *countingReader) Read(p []byte) (int, error) {
 		return 0, ErrCanceled
 	}
 	n, err := c.r.Read(p)
+	if c.ctx != nil && c.ctx.Err() != nil {
+		return 0, ErrCanceled
+	}
 	if n > 0 {
 		d := c.done.Add(int64(n))
 		if c.progress != nil && (time.Since(c.last) > 200*time.Millisecond || d == c.size) {

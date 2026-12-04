@@ -3,6 +3,7 @@ package remote
 import (
 	"context"
 	"errors"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 
@@ -33,8 +34,14 @@ func (c *Client) newSession() (*ssh.Session, error) {
 	return s, err
 }
 
-// newSessionCtx 同 newSession，ctx 取消时不再等：服务器不回应开会话的请求（卡住了）时，取消也能马上返回。
-// 取消以后才开好的会话随即关掉。
+// sessionOpenProbeAfter / sessionOpenProbeTimeout 打开新 SSH 会话迟迟未收到确认时发起连接探活的等待阈值与超时（测试可缩短）。
+var (
+	sessionOpenProbeAfter   = 3 * time.Second
+	sessionOpenProbeTimeout = 3 * time.Second
+)
+
+// newSessionCtx 同 newSession，ctx 取消时不再等：服务器不回应开会话的请求（卡住了）时，取消也能马上返回；
+// 若超过 sessionOpenProbeAfter 仍未打开会话，自动对底层连接做一次快速探活，半开黑洞时立即关闭连接快速失败供上层重连。
 func (c *Client) newSessionCtx(ctx context.Context) (*ssh.Session, error) {
 	if ctx.Done() == nil {
 		return c.newSession()
@@ -51,16 +58,45 @@ func (c *Client) newSessionCtx(ctx context.Context) (*ssh.Session, error) {
 		s, err := c.newSession()
 		ch <- opened{s, err}
 	})
-	select {
-	case o := <-ch:
-		return o.s, o.err
-	case <-ctx.Done():
-		safe.Go("关掉取消后才开好的会话", func() {
-			if o := <-ch; o.s != nil {
-				o.s.Close()
+
+	var probeC <-chan time.Time
+	var probeTimer *time.Timer
+	if sessionOpenProbeAfter > 0 && c.ssh != nil {
+		probeTimer = time.NewTimer(sessionOpenProbeAfter)
+		defer probeTimer.Stop()
+		probeC = probeTimer.C
+	}
+	var pingCh <-chan error
+
+	for {
+		select {
+		case o := <-ch:
+			if o.err != nil && ctx.Err() != nil {
+				return nil, ErrCanceled
 			}
-		})
-		return nil, ErrCanceled
+			return o.s, o.err
+		case <-probeC:
+			probeC = nil
+			pCh := make(chan error, 1)
+			pingCh = pCh
+			safe.Go("开会话探活", func() {
+				pCh <- c.PingContext(ctx, sessionOpenProbeTimeout)
+			})
+		case perr := <-pingCh:
+			pingCh = nil
+			// 链路拥塞慢速（ErrSlow）或探活正常（nil）时继续等待并下一周期复检；真断死时 PingContext 已触发 Abort，ch 会立即返回错误
+			if (perr == nil || errors.Is(perr, ErrSlow)) && probeTimer != nil {
+				probeTimer.Reset(sessionOpenProbeAfter)
+				probeC = probeTimer.C
+			}
+		case <-ctx.Done():
+			safe.Go("关掉取消后才开好的会话", func() {
+				if o := <-ch; o.s != nil {
+					o.s.Close()
+				}
+			})
+			return nil, ErrCanceled
+		}
 	}
 }
 
@@ -74,7 +110,7 @@ func (c *Client) onSessionConn(open func(conn *ssh.Client) error) error {
 	defer c.extraMu.Unlock()
 	for i := 0; i < len(c.extra); i++ {
 		e := c.extra[i]
-		err2 := open(e)
+		err2 := open(e.ssh)
 		if err2 == nil {
 			return nil
 		}
@@ -91,7 +127,7 @@ func (c *Client) onSessionConn(open func(conn *ssh.Client) error) error {
 	if derr != nil {
 		return err // 再建连接也失败：报原来「会话数到了上限」的错，比连接错误好懂
 	}
-	if err2 := open(e); err2 != nil {
+	if err2 := open(e.ssh); err2 != nil {
 		e.Close()
 		return err2
 	}
@@ -100,12 +136,8 @@ func (c *Client) onSessionConn(open func(conn *ssh.Client) error) error {
 }
 
 // dialExtra 用同样的参数再建一条连接。保活和 Dial 里的一样，连接关闭后自己结束。
-func dialExtra(o Options) (*ssh.Client, error) {
-	extra, err := Dial(o)
-	if err != nil {
-		return nil, err
-	}
-	return extra.ssh, nil
+func dialExtra(o Options) (*Client, error) {
+	return Dial(o)
 }
 
 // closeExtra 关闭另建的连接（主连接关闭时）。
