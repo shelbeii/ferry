@@ -2,20 +2,26 @@
 // 设计表：新建表，或改已有的表（列、主键、索引、说明）。保存时由 ferry 算出要执行的语句，给用户看过再执行。
 import { computed, onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Plus, Delete, Top, Bottom, Check, Refresh, View } from '@element-plus/icons-vue'
-import { dbCall, confirmSql, type DbConn, type DbDesign, type DbColumnDef, type DbIndexDef, type DbTableInfo, type DbResult } from '../../db'
+import { Plus, Delete, Top, Bottom, Check, Refresh, View, EditPen, SwitchButton } from '@element-plus/icons-vue'
+import { dbCall, confirmSql, type DbConn, type DbDesign, type DbColumnDef, type DbIndexDef, type DbTableInfo, type DbResult, type DbTrigger } from '../../db'
 
 const props = defineProps<{ conn: DbConn; db: string; schema?: string; table?: string }>()
-const emit = defineEmits<{ saved: [name: string, schema?: string] }>()
+const emit = defineEmits<{
+  saved: [name: string, schema?: string]
+  openTrigger: [tr: DbTrigger]
+  newTrigger: [opts: { table: string; schema?: string }]
+  triggersChanged: []
+}>()
 
 interface Col extends DbColumnDef { key: number; pk: boolean; generated?: boolean; hasDefault: boolean; defaultText: string }
 interface Idx extends DbIndexDef { key: number; kind: 'index' | 'unique' | 'fulltext' }
 
 const mysql = computed(() => props.conn.kind === 'mysql')
+const ro = computed(() => !!props.conn.readOnly)
 const loading = ref(false)
 const saving = ref(false)
 const error = ref('')
-const tab = ref<'columns' | 'indexes' | 'options' | 'sql'>('columns')
+const tab = ref<'columns' | 'indexes' | 'triggers' | 'options' | 'sql'>('columns')
 const name = ref('')
 const schemaName = ref(props.schema || (mysql.value ? '' : 'public'))
 const comment = ref('')
@@ -24,6 +30,11 @@ const charset = ref('')
 const collation = ref('')
 const cols = ref<Col[]>([])
 const idxs = ref<Idx[]>([])
+const triggers = ref<DbTrigger[]>([])
+const triggersLoading = ref(false)
+const selectedTrigger = ref('')
+const triggerDef = ref('')
+const triggerDefLoading = ref(false)
 const preview = ref<string[]>([])
 const orig = ref<DbTableInfo | null>(null)
 let seq = 0
@@ -54,6 +65,9 @@ async function load() {
     const id: Col = { ...newCol(), name: 'id', type: mysql.value ? 'bigint' : 'bigint', nullable: false, auto: true, pk: true }
     cols.value = [id, newCol()]
     idxs.value = []
+    triggers.value = []
+    selectedTrigger.value = ''
+    triggerDef.value = ''
     orig.value = null
     return
   }
@@ -74,10 +88,109 @@ async function load() {
       key: ++seq, name: i.name, orig: i.name, columns: [...i.columns], unique: i.unique, method: i.method, def: i.def,
       kind: i.unique ? 'unique' : (i.method ?? '').toUpperCase() === 'FULLTEXT' ? 'fulltext' : 'index',
     }))
+    triggers.value = ti.triggers ?? []
+    syncTriggerSelection()
   } catch (e) {
     error.value = (e as Error).message
   } finally {
     loading.value = false
+  }
+}
+
+function syncTriggerSelection() {
+  if (!triggers.value.length) {
+    selectedTrigger.value = ''
+    triggerDef.value = ''
+    return
+  }
+  const cur = triggers.value.find((t) => t.name === selectedTrigger.value) ?? triggers.value[0]
+  if (cur) void selectTrigger(cur)
+}
+
+async function reloadTriggers() {
+  if (!props.table) return
+  triggersLoading.value = true
+  error.value = ''
+  try {
+    const r = await dbCall<{ triggers: DbTrigger[] }>(props.conn, 'triggers', props.db, {
+      schema: mysql.value ? undefined : props.schema || schemaName.value || 'public',
+      table: props.table,
+    })
+    triggers.value = r.triggers ?? []
+    syncTriggerSelection()
+  } catch (e) {
+    error.value = (e as Error).message
+  } finally {
+    triggersLoading.value = false
+  }
+}
+
+async function selectTrigger(tr: DbTrigger) {
+  selectedTrigger.value = tr.name
+  if (tr.def) {
+    triggerDef.value = tr.def
+    return
+  }
+  triggerDefLoading.value = true
+  try {
+    const r = await dbCall<{ sql: string }>(props.conn, 'trigger', props.db, {
+      trigger: { schema: tr.schema, table: tr.table, name: tr.name },
+    })
+    if (selectedTrigger.value === tr.name) triggerDef.value = r.sql
+  } catch (e) {
+    if (selectedTrigger.value === tr.name) triggerDef.value = `-- 读取定义失败：${(e as Error).message}`
+  } finally {
+    if (selectedTrigger.value === tr.name) triggerDefLoading.value = false
+  }
+}
+
+async function toggleTrigger(tr: DbTrigger) {
+  if (mysql.value || ro.value) return
+  const enable = tr.enabled === false
+  const op = enable ? 'enable-trigger' : 'disable-trigger'
+  const label = enable ? '启用触发器' : '禁用触发器'
+  try {
+    const plan = await dbCall<{ sql: string[] }>(props.conn, 'op', props.db, {
+      op,
+      args: [tr.name, tr.table],
+      schema: tr.schema || props.schema,
+    })
+    if (!(await confirmSql(props.conn, `${label} ${tr.name}`, plan.sql, { okText: enable ? '启用' : '禁用' }))) return
+    const r = await dbCall<{ results: DbResult[] }>(props.conn, 'exec', props.db, { stmts: plan.sql })
+    const bad = r.results.find((x) => x.error)
+    if (bad) {
+      void ElMessageBox.alert(bad.error, '没有成功', { type: 'error' })
+      return
+    }
+    ElMessage.success(enable ? '已启用' : '已禁用')
+    await reloadTriggers()
+    emit('triggersChanged')
+  } catch (e) {
+    void ElMessageBox.alert((e as Error).message, '没有成功', { type: 'error' })
+  }
+}
+
+async function dropTrigger(tr: DbTrigger) {
+  if (ro.value) return
+  try {
+    const args = mysql.value ? [tr.name] : [tr.name, tr.table]
+    const plan = await dbCall<{ sql: string[] }>(props.conn, 'op', props.db, {
+      op: 'drop-trigger',
+      args,
+      schema: tr.schema || props.schema,
+    })
+    if (!(await confirmSql(props.conn, `删除触发器 ${tr.name}`, plan.sql, { okText: '删除' }))) return
+    const r = await dbCall<{ results: DbResult[] }>(props.conn, 'exec', props.db, { stmts: plan.sql })
+    const bad = r.results.find((x) => x.error)
+    if (bad) {
+      void ElMessageBox.alert(bad.error, '没有成功', { type: 'error' })
+      return
+    }
+    ElMessage.success('已删除')
+    await reloadTriggers()
+    emit('triggersChanged')
+  } catch (e) {
+    void ElMessageBox.alert((e as Error).message, '没有成功', { type: 'error' })
   }
 }
 
@@ -174,8 +287,13 @@ async function save() {
   }
 }
 
+function openSelectedTrigger() {
+  const cur = triggers.value.find((x) => x.name === selectedTrigger.value)
+  if (cur) emit('openTrigger', cur)
+}
+
 onMounted(load)
-defineExpose({ reload: load })
+defineExpose({ reload: load, reloadTriggers })
 </script>
 
 <template>
@@ -190,6 +308,7 @@ defineExpose({ reload: load })
       <el-radio-group v-model="tab" size="small">
         <el-radio-button value="columns">列（{{ cols.length }}）</el-radio-button>
         <el-radio-button value="indexes">索引（{{ idxs.length }}）</el-radio-button>
+        <el-radio-button value="triggers">触发器（{{ triggers.length }}）</el-radio-button>
         <el-radio-button value="options">表选项</el-radio-button>
         <el-radio-button value="sql" @click="showSQL">SQL 预览</el-radio-button>
       </el-radio-group>
@@ -282,6 +401,63 @@ defineExpose({ reload: load })
       </table>
       <el-button size="small" :icon="Plus" class="add" @click="addIndex">加一个索引</el-button>
       <div class="help">主键在「列」里勾选。</div>
+    </div>
+
+    <div v-else-if="tab === 'triggers'" class="pane">
+      <div v-if="!table" class="help">请先保存并创建表，再为该表添加触发器。</div>
+      <template v-else>
+        <div class="trg-bar">
+          <el-button size="small" type="primary" :icon="Plus" :disabled="ro" @click="emit('newTrigger', { table, schema: mysql ? undefined : schemaName || schema || 'public' })">新建触发器</el-button>
+          <el-button size="small" :icon="Refresh" :loading="triggersLoading" @click="reloadTriggers">刷新</el-button>
+          <span class="trg-hint">触发器独立保存，不影响当前表结构修改。</span>
+        </div>
+        <div v-if="!triggersLoading && !triggers.length" class="help">这张表还没有触发器。点「新建触发器」打开编辑器创建。</div>
+        <table v-else v-loading="triggersLoading" class="cols trg-table">
+          <thead>
+            <tr>
+              <th>触发器名</th>
+              <th class="w-trg-sm">时机</th>
+              <th class="w-trg-md">事件</th>
+              <th class="w-trg-sm">级别</th>
+              <th v-if="!mysql" class="w-trg-sm">状态</th>
+              <th v-else class="w-trg-time">创建时间</th>
+              <th>定义摘要</th>
+              <th class="w-trg-op">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr
+              v-for="tr in triggers"
+              :key="`${tr.schema ?? ''}.${tr.name}`"
+              :class="{ sel: selectedTrigger === tr.name }"
+              @click="selectTrigger(tr)"
+              @dblclick="emit('openTrigger', tr)"
+            >
+              <td class="mono">{{ tr.name }}</td>
+              <td>{{ tr.timing || '—' }}</td>
+              <td>{{ tr.event || '—' }}</td>
+              <td>{{ tr.orientation || 'ROW' }}</td>
+              <td v-if="!mysql">
+                <el-tag size="small" :type="tr.enabled === false ? 'info' : 'success'">{{ tr.enabled === false ? '已禁用' : '已启用' }}</el-tag>
+              </td>
+              <td v-else class="muted">{{ tr.created || '—' }}</td>
+              <td class="mono stmt" :title="tr.statement || tr.def || ''">{{ (tr.statement || tr.def || '').replace(/\s+/g, ' ').trim() || '—' }}</td>
+              <td class="w-trg-op" @click.stop>
+                <el-button link size="small" type="primary" :icon="EditPen" @click="emit('openTrigger', tr)">编辑</el-button>
+                <el-button v-if="!mysql" link size="small" :icon="SwitchButton" :disabled="ro" @click="toggleTrigger(tr)">{{ tr.enabled === false ? '启用' : '禁用' }}</el-button>
+                <el-button link size="small" type="danger" :icon="Delete" :disabled="ro" @click="dropTrigger(tr)">删除</el-button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+        <div v-if="selectedTrigger" class="trg-preview">
+          <div class="trg-preview-head">
+            <span>定义预览：<code>{{ selectedTrigger }}</code></span>
+            <el-button link size="small" type="primary" :icon="EditPen" @click="openSelectedTrigger">在编辑器中打开</el-button>
+          </div>
+          <pre v-loading="triggerDefLoading" class="sql">{{ triggerDef || '（无定义内容）' }}</pre>
+        </div>
+      </template>
     </div>
 
     <div v-else-if="tab === 'options'" class="pane opts">
@@ -411,6 +587,71 @@ defineExpose({ reload: load })
 }
 .opts {
   max-width: 560px;
+}
+.trg-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+  flex-wrap: wrap;
+}
+.trg-bar .el-button + .el-button {
+  margin-left: 0;
+}
+.trg-hint {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+.trg-table tbody tr {
+  cursor: pointer;
+}
+.trg-table tbody tr:hover td {
+  background: var(--el-fill-color-lighter);
+}
+.trg-table tbody tr.sel td {
+  background: var(--el-color-primary-light-9);
+}
+.w-trg-sm {
+  width: 96px;
+  white-space: nowrap;
+}
+.w-trg-md {
+  width: 140px;
+  white-space: nowrap;
+}
+.w-trg-time {
+  width: 150px;
+  white-space: nowrap;
+}
+.w-trg-op {
+  width: 170px;
+  white-space: nowrap;
+}
+.stmt {
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.muted {
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+}
+.trg-preview {
+  margin-top: 12px;
+}
+.trg-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+  font-size: 12.5px;
+  color: var(--el-text-color-secondary);
+}
+.trg-preview-head code {
+  background: var(--el-fill-color-light);
+  padding: 0 4px;
+  border-radius: 3px;
 }
 .sql {
   margin: 0;

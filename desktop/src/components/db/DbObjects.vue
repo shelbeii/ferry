@@ -3,9 +3,9 @@
 // 单击选中、双击打开；上面的按钮和右键菜单对选中的那个操作（具体做法交给 DbDrawer）。
 import { computed, nextTick, onMounted, ref, watch, type Component } from 'vue'
 import {
-  Refresh, Search, Grid, View, Plus, Delete, EditPen, Upload, Download, FolderOpened, ArrowDown, ArrowUp, VideoPlay, Document, Box, RefreshLeft, Folder,
+  Refresh, Search, Grid, View, Plus, Delete, EditPen, Upload, Download, FolderOpened, ArrowDown, ArrowUp, VideoPlay, Document, Box, RefreshLeft, Folder, SwitchButton,
 } from '@element-plus/icons-vue'
-import { dbCall, fetchDbTables, dbCapabilities, humanSize, exportLabels, type DbConn, type DbTable, type DbRoutine, type DbFileItem, type DbObjItem, type DbObjWhat } from '../../db'
+import { dbCall, fetchDbTables, dbCapabilities, humanSize, exportLabels, type DbConn, type DbTable, type DbRoutine, type DbTrigger, type DbFileItem, type DbObjItem, type DbObjWhat } from '../../db'
 
 const props = defineProps<{ conn: DbConn; db: string; schema?: string; what: DbObjWhat }>()
 const emit = defineEmits<{
@@ -45,6 +45,9 @@ async function load(force = false) {
     } else if (props.what === 'func') {
       const r = await dbCall<{ routines: DbRoutine[] }>(props.conn, 'routines', props.db)
       items = r.routines.filter((x) => inSchema(x.schema)).map((x) => ({ kind: 'func', key: `${x.schema ?? ''}.${x.name}.${x.type}.${x.oid ?? ''}`, name: x.name, r: x }))
+    } else if (props.what === 'trigger') {
+      const r = await dbCall<{ triggers: DbTrigger[] }>(props.conn, 'triggers', props.db)
+      items = (r.triggers ?? []).filter((x) => inSchema(x.schema)).map((x) => ({ kind: 'trigger', key: `${x.schema ?? ''}.${x.table}.${x.name}`, name: x.name, tr: x }))
     } else {
       const r = await dbCall<{ items: DbFileItem[] }>(props.conn, props.what === 'query' ? 'queries' : 'backups', props.db)
       items = r.items.map((f) => ({ kind: props.what as 'query' | 'backup', key: f.name, name: f.name, f }))
@@ -73,7 +76,7 @@ onMounted(() => {
 
 /** PostgreSQL 点的是库、里面有好几个模式时多一列「模式」 */
 const showSchema = computed(() => !props.schema && (props.conn.kind === 'sqlserver' || props.conn.kind === 'dm' || props.conn.kind === 'kingbase'
-  || isPg.value && new Set(all.value.map((x) => x.t?.schema || x.r?.schema || 'public')).size > 1))
+  || isPg.value && new Set(all.value.map((x) => x.t?.schema || x.r?.schema || x.tr?.schema || 'public')).size > 1))
 
 interface Col { k: string; t: string; w: number; num?: boolean; tip?: string }
 const cols = computed<Col[]>(() => {
@@ -88,6 +91,16 @@ const cols = computed<Col[]>(() => {
         { k: 'returns', t: '返回', w: 120 },
         ...(isPg.value ? [{ k: 'language', t: '语言', w: 80 }] : [{ k: 'updated', t: '修改日期', w: 150 }]),
         { k: 'comment', t: '注释', w: 160 },
+      ]
+    case 'trigger':
+      return [
+        { k: 'name', t: '名', w: 200 },
+        ...schemaCol,
+        { k: 'table', t: '所属表', w: 160 },
+        { k: 'timing', t: '时机', w: 96 },
+        { k: 'event', t: '事件', w: 130 },
+        ...(isPg.value ? [{ k: 'status', t: '状态', w: 80 }] : [{ k: 'created', t: '创建日期', w: 150 }]),
+        { k: 'statement', t: '定义', w: 280 },
       ]
     case 'query':
       return [
@@ -128,16 +141,22 @@ const cols = computed<Col[]>(() => {
 
 /** 一行里某一列的原始值（排序用） */
 function raw(it: DbObjItem, k: string): string | number | undefined {
-  const src = (it.t ?? it.r ?? it.f) as unknown as Record<string, string | number | undefined>
+  const src = (it.t ?? it.r ?? it.tr ?? it.f) as unknown as Record<string, string | number | undefined>
   if (k === 'name') return it.name
-  if (k === 'schema') return it.t?.schema || it.r?.schema || 'public'
+  if (k === 'schema') return it.t?.schema || it.r?.schema || it.tr?.schema || 'public'
+  if (k === 'status' && it.tr) return it.tr.enabled === false ? '已禁用' : '已启用'
+  if (k === 'statement' && it.tr) return (it.tr.statement || it.tr.def || '').replace(/\s+/g, ' ').trim()
   return src?.[k]
 }
 
 const list = computed(() => {
   const f = filter.value.trim().toLowerCase()
   const rows = f
-    ? all.value.filter((x) => x.name.toLowerCase().includes(f) || String(x.t?.comment ?? x.r?.comment ?? x.f?.preview ?? '').toLowerCase().includes(f))
+    ? all.value.filter((x) =>
+        x.name.toLowerCase().includes(f) ||
+        String(x.t?.comment ?? x.r?.comment ?? x.tr?.table ?? x.f?.preview ?? '').toLowerCase().includes(f) ||
+        String(x.tr?.statement ?? x.tr?.def ?? '').toLowerCase().includes(f),
+      )
     : [...all.value]
   const { col, desc } = sort.value
   const empty = (v: unknown) => v === undefined || v === null || v === ''
@@ -165,6 +184,7 @@ const countText = computed(() => {
       const p = all.value.filter((x) => x.r?.type === 'procedure').length
       return `${n - p} 个函数${p ? `，${p} 个存储过程` : ''}`
     }
+    case 'trigger': return `${n} 个触发器`
     case 'query': return `${n} 个保存的查询`
     case 'backup': return `${n} 个备份，共 ${humanSize(all.value.reduce((s, x) => s + (x.f?.size ?? 0), 0))}`
     default: {
@@ -177,7 +197,7 @@ const emptyText = computed(() => {
   if (filter.value) return '没有对得上的'
   if (isMongo.value && props.what !== 'view') return '这个库里没有集合'
   return {
-    all: '这个库里还没有表', table: '还没有表', view: '还没有视图', func: '还没有函数和存储过程',
+    all: '这个库里还没有表', table: '还没有表', view: '还没有视图', func: '还没有函数和存储过程', trigger: '还没有触发器',
     query: '还没有保存的查询：在查询窗口里点「保存」（Ctrl+S）就会出现在这里',
     backup: '还没有备份：点上面的「新建备份」，把整个库（结构和数据）存到这台电脑上',
   }[props.what]
@@ -207,11 +227,12 @@ function cellTip(it: DbObjItem, k: string): string {
   }
   if (t && k === 'name') return [t.type === 'view' ? '视图' : isMongo.value ? '集合' : '表', t.created ? `建于 ${t.created}` : '', t.collation ? `排序规则 ${t.collation}` : ''].filter(Boolean).join(' · ')
   if (it.r && k === 'name') return [it.r.created ? `建于 ${it.r.created}` : '', it.r.updated ? `改于 ${it.r.updated}` : ''].filter(Boolean).join(' · ')
+  if (it.tr && k === 'name') return [it.tr.table ? `表 ${it.tr.table}` : '', it.tr.timing, it.tr.event, it.tr.orientation ? `FOR EACH ${it.tr.orientation}` : ''].filter(Boolean).join(' · ')
   if (it.f && k === 'name') return it.f.path
-  if (k === 'comment' || k === 'args' || k === 'preview' || k === 'returns') return cell(it, k)
+  if (k === 'comment' || k === 'args' || k === 'preview' || k === 'returns' || k === 'statement') return cell(it, k)
   return ''
 }
-const icons: Record<DbObjItem['kind'], Component> = { table: Grid, view: View, func: Grid, query: Document, backup: Box }
+const icons: Record<DbObjItem['kind'], Component> = { table: Grid, view: View, func: Grid, trigger: Grid, query: Document, backup: Box }
 
 function pick(it: DbObjItem) {
   selected.value = it.key
@@ -290,6 +311,12 @@ defineExpose({ reload: () => load(true) })
         <el-button size="small" :icon="Plus" :disabled="ro" @click="emit('action', 'new-proc', null)">新建存储过程</el-button>
         <el-button size="small" :icon="Delete" :disabled="!current || ro" @click="act('drop-routine')">删除</el-button>
       </template>
+      <template v-else-if="what === 'trigger'">
+        <el-button size="small" :icon="FolderOpened" :disabled="!current" @click="current && emit('open', current)">打开</el-button>
+        <el-button size="small" :icon="Plus" :disabled="ro" @click="emit('action', 'new-trigger', null)">新建触发器</el-button>
+        <el-button v-if="isPg" size="small" :icon="SwitchButton" :disabled="!current || ro" @click="act(current?.tr?.enabled === false ? 'enable-trigger' : 'disable-trigger')">{{ current?.tr?.enabled === false ? '启用' : '禁用' }}</el-button>
+        <el-button size="small" :icon="Delete" :disabled="!current || ro" @click="act('drop-trigger')">删除</el-button>
+      </template>
       <template v-else-if="what === 'query'">
         <el-button size="small" :icon="FolderOpened" :disabled="!current" @click="current && emit('open', current)">打开</el-button>
         <el-button size="small" :icon="Plus" @click="emit('action', 'query', null)">新建查询</el-button>
@@ -305,7 +332,7 @@ defineExpose({ reload: () => load(true) })
       </template>
       <el-button size="small" :icon="Refresh" :loading="loading" @click="load(true)">刷新</el-button>
       <span class="grow" />
-      <el-input v-model="filter" size="small" :prefix-icon="Search" :placeholder="what === 'query' ? '按名称、内容筛选' : what === 'backup' ? '按名称筛选' : '按名称、注释筛选'" clearable class="filter" />
+      <el-input v-model="filter" size="small" :prefix-icon="Search" :placeholder="what === 'query' ? '按名称、内容筛选' : what === 'backup' ? '按名称筛选' : what === 'trigger' ? '按名称、表名或定义筛选' : '按名称、注释筛选'" clearable class="filter" />
     </div>
     <el-alert v-if="error" type="error" :closable="false" :title="error" class="err" />
     <div ref="body" v-loading="loading && !all.length" class="box" tabindex="0" @keydown="onKey">
@@ -331,9 +358,10 @@ defineExpose({ reload: () => load(true) })
             @dblclick="emit('open', it)"
             @contextmenu.prevent="onContext($event, it)"
           >
-            <td v-for="c in cols" :key="c.k" :class="{ num: c.num, muted: c.k === 'updated' || c.k === 'owner' || c.k === 'modified' || c.k === 'preview', mono: c.k === 'preview' || c.k === 'args' }" :title="cellTip(it, c.k)">
+            <td v-for="c in cols" :key="c.k" :class="{ num: c.num, muted: c.k === 'updated' || c.k === 'owner' || c.k === 'modified' || c.k === 'preview' || c.k === 'created', mono: c.k === 'preview' || c.k === 'args' || c.k === 'statement' }" :title="cellTip(it, c.k)">
               <template v-if="c.k === 'name'">
                 <span v-if="it.kind === 'func'" class="ti fx">ƒ</span>
+                <span v-else-if="it.kind === 'trigger'" class="ti trg">⚡</span>
                 <el-icon v-else class="ti"><component :is="icons[it.kind]" /></el-icon>{{ it.name }}
               </template>
               <template v-else>{{ cell(it, c.k) }}</template>
@@ -348,7 +376,7 @@ defineExpose({ reload: () => load(true) })
       <span>{{ conn.name }} / {{ db }}{{ schema ? ' / ' + schema : '' }}</span>
       <span class="muted">{{ countText }}{{ filter ? `，筛出 ${list.length} 个` : '' }}</span>
       <span class="grow" />
-      <span v-if="current" class="muted">选中 {{ current.name }}{{ current.t?.comment || current.r?.comment ? '（' + (current.t?.comment || current.r?.comment) + '）' : '' }}{{ what === 'backup' ? '' : ' · 双击打开' }}</span>
+      <span v-if="current" class="muted">选中 {{ current.name }}{{ current.t?.comment || current.r?.comment ? '（' + (current.t?.comment || current.r?.comment) + '）' : current.tr ? `（表 ${current.tr.table} · ${current.tr.timing} ${current.tr.event}）` : '' }}{{ what === 'backup' ? '' : ' · 双击打开' }}</span>
     </div>
   </div>
 </template>
@@ -466,6 +494,14 @@ td.mono {
   font-weight: 600;
   font-family: Georgia, 'Times New Roman', serif;
   vertical-align: 0;
+}
+.ti.trg {
+  display: inline-block;
+  width: 1em;
+  text-align: center;
+  font-size: 12px;
+  vertical-align: 0;
+  color: var(--el-color-warning);
 }
 tr.view .ti {
   color: var(--el-color-warning);

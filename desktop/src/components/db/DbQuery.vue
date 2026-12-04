@@ -3,10 +3,13 @@
 // 同一个窗口里的语句用同一条连接（USE、SET、BEGIN … COMMIT 都有效）。
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { ElMessage } from 'element-plus'
-import { CaretRight, VideoPlay, CircleClose, Clock, Download, Delete, DocumentChecked } from '@element-plus/icons-vue'
+import { CaretRight, VideoPlay, CircleClose, Clock, Download, Delete, DocumentChecked, DataAnalysis, Refresh } from '@element-plus/icons-vue'
 import DbGrid from './DbGrid.vue'
 import { createSqlEditor, type SqlEditor } from '../../editor/sqlEditor'
-import { dbCall, dbRun, confirmSql, sqlDangers, closeDbSession, dbCapabilities, type DbConn, type DbResult, type DbDatabase, type DbTable } from '../../db'
+import {
+  dbCall, dbRun, confirmSql, sqlDangers, closeDbSession, dbCapabilities,
+  type DbConn, type DbResult, type DbDatabase, type DbTable, type DbTableInfo, type DbExplainResult,
+} from '../../db'
 import { startTask } from '../../state'
 import { pickSaveFile, reveal } from '../../platform'
 
@@ -24,10 +27,15 @@ const host = ref<HTMLDivElement>()
 let editor: SqlEditor | null = null
 const dbName = ref(props.db)
 const limitedSQL = computed(() => dbCapabilities[props.conn.kind].limitedDesktop)
+const isRemoteSQLite = computed(() => props.conn.kind === 'sqlite' && !!props.conn.via)
 const resultDb = ref(props.db)
 const databases = ref<DbDatabase[]>([])
 const running = ref(false)
+const explaining = ref(false)
+const refreshingSnap = ref(false)
 const results = shallowRef<DbResult[]>([])
+const explainResult = shallowRef<DbExplainResult | null>(null)
+const showExplainRaw = ref(false)
 const active = ref('0')
 const error = ref('')
 const totalMs = ref(0)
@@ -53,16 +61,45 @@ function clearHistory() {
   localStorage.removeItem(histKey.value)
 }
 
+// 表与列名补全缓存：先立即喂表名，随后在后台按小批次拉取前 30 张表的列名更新 CodeMirror SQL 补全
+const columnCache = new Map<string, string[]>()
+let completionSeq = 0
+
 async function loadCompletion() {
-  if (!dbName.value && props.conn.kind === 'mysql') return editor?.setSchema(undefined)
+  const seq = ++completionSeq
+  const db = dbName.value
+  if (!db && props.conn.kind === 'mysql') return editor?.setSchema(undefined)
   try {
-    const r = await dbCall<{ tables: DbTable[] }>(props.conn, 'tables', dbName.value)
+    const r = await dbCall<{ tables: DbTable[] }>(props.conn, 'tables', db)
+    if (seq !== completionSeq) return
     const ns: Record<string, string[]> = {}
+    const targets: DbTable[] = []
     for (const t of r.tables) {
-      ns[t.name] = []
-      if (t.schema && t.schema !== 'public') ns[`${t.schema}.${t.name}`] = []
+      const ck = `${props.conn.id}\0${db}\0${t.schema ?? ''}\0${t.name}`
+      const cols = columnCache.get(ck) ?? []
+      ns[t.name] = cols
+      if (t.schema && t.schema !== 'public') ns[`${t.schema}.${t.name}`] = cols
+      if (!columnCache.has(ck) && targets.length < 30) targets.push(t)
     }
-    editor?.setSchema(ns)
+    editor?.setSchema({ ...ns })
+    // 后台并发拉取列名（每批 4 张表，避免突发占满连接池）
+    for (let i = 0; i < targets.length; i += 4) {
+      if (seq !== completionSeq) return
+      const chunk = targets.slice(i, i + 4)
+      await Promise.all(chunk.map(async (t) => {
+        try {
+          const ti = await dbCall<DbTableInfo>(props.conn, 'table', db, { schema: t.schema, table: t.name })
+          const cols = (ti.columns ?? []).map((c) => c.name)
+          const ck = `${props.conn.id}\0${db}\0${t.schema ?? ''}\0${t.name}`
+          columnCache.set(ck, cols)
+          ns[t.name] = cols
+          if (t.schema && t.schema !== 'public') ns[`${t.schema}.${t.name}`] = cols
+        } catch {
+          // 单张表无权限或已删除时跳过
+        }
+      }))
+      if (seq === completionSeq) editor?.setSchema({ ...ns })
+    }
   } catch { /* 补全不是必须的 */ }
 }
 
@@ -80,7 +117,7 @@ watch(dbName, (v) => {
 
 async function run(text: string) {
   const sql = text.trim()
-  if (!sql || running.value) return
+  if (!sql || running.value || explaining.value) return
   if (!props.conn.readOnly) {
     let dangers: string[]
     try {
@@ -106,8 +143,11 @@ async function run(text: string) {
     const firstErr = out.results.findIndex((x) => x.error)
     active.value = firstErr >= 0 ? 'msg' : firstRows >= 0 ? String(firstRows) : 'msg'
     pushHistory({ sql, db, at: Date.now(), ok: firstErr < 0, ms: totalMs.value })
-    // 改了结构：刷新补全
-    if (out.results.some((x) => /^\s*(CREATE|DROP|ALTER|RENAME)\b/i.test(x.sql))) void loadCompletion()
+    // 改了结构：清空对应缓存并刷新补全
+    if (out.results.some((x) => /^\s*(CREATE|DROP|ALTER|RENAME)\b/i.test(x.sql))) {
+      columnCache.clear()
+      void loadCompletion()
+    }
   } catch (e) {
     error.value = (e as Error).message
     results.value = []
@@ -117,9 +157,47 @@ async function run(text: string) {
   }
 }
 
+async function runExplain() {
+  if (!editor || running.value || explaining.value) return
+  const sql = (editor.selection() || editor.current()).trim()
+  if (!sql) {
+    ElMessage.warning('请先输入或选中要分析的 SELECT 语句')
+    return
+  }
+  explaining.value = true
+  error.value = ''
+  const db = dbName.value
+  const r = dbRun<DbExplainResult>(props.conn, 'explain', db, { sql })
+  cancel = r.cancel
+  try {
+    explainResult.value = await r.done
+    showExplainRaw.value = false
+    active.value = 'explain'
+  } catch (e) {
+    error.value = (e as Error).message
+  } finally {
+    explaining.value = false
+    cancel = null
+  }
+}
+
+async function refreshRemoteSnapshot() {
+  if (!isRemoteSQLite.value || refreshingSnap.value) return
+  refreshingSnap.value = true
+  try {
+    await dbCall(props.conn, 'sqlite-refresh', 'main')
+    columnCache.clear()
+    ElMessage.success('已从服务器拉取最新 SQLite 快照')
+    void loadCompletion()
+  } catch (e) {
+    ElMessage.error((e as Error).message)
+  } finally {
+    refreshingSnap.value = false
+  }
+}
+
 function runCurrent() {
   if (!editor) return
-  if (limitedSQL.value) return runAll()
   void run(editor.selection() || editor.current())
 }
 function runAll() {
@@ -137,6 +215,7 @@ function useHistory(h: Hist) {
 }
 
 const rowResults = computed(() => results.value.map((r, i) => ({ r, i })).filter((x) => x.r.columns?.length))
+const hasAnyOutput = computed(() => results.value.length > 0 || !!explainResult.value)
 
 async function exportResult(r: DbResult, format: 'csv' | 'sql') {
   const db = resultDb.value
@@ -195,6 +274,7 @@ onMounted(() => {
   editor.focus()
 })
 onBeforeUnmount(() => {
+  completionSeq++
   observer?.disconnect()
   editor?.view.destroy()
   cancel?.()
@@ -211,12 +291,15 @@ defineExpose({ focus: () => editor?.focus(), insert: (s: string) => { if (editor
         <el-option v-if="dbName && !databases.some((d) => d.name === dbName)" :value="dbName" :label="dbName" />
         <el-option v-for="d in databases" :key="d.name" :value="d.name" :label="d.name" />
       </el-select>
-      <el-button size="small" type="primary" :icon="CaretRight" :loading="running" @click="runCurrent">{{ limitedSQL ? '执行 SQL' : '执行当前句' }}</el-button>
-      <el-button v-if="!limitedSQL" size="small" :icon="VideoPlay" :disabled="running" @click="runAll">全部执行</el-button>
-      <el-button v-if="running" size="small" type="danger" :icon="CircleClose" @click="stop">停止</el-button>
-      <span class="keys">{{ limitedSQL ? 'Ctrl+Enter 执行选中或全部 SQL' : 'Ctrl+Enter 执行光标所在的一条（或选中的），F9 执行全部' }}</span>
+      <el-button size="small" type="primary" :icon="CaretRight" :loading="running" :disabled="explaining" @click="runCurrent">执行当前句</el-button>
+      <el-button size="small" :icon="VideoPlay" :disabled="running || explaining" @click="runAll">全部执行</el-button>
+      <el-button size="small" :icon="DataAnalysis" :loading="explaining" :disabled="running" title="只读分析当前 SELECT 语句的执行计划与索引命中" @click="runExplain">执行计划</el-button>
+      <el-button v-if="running || explaining" size="small" type="danger" :icon="CircleClose" @click="stop">停止</el-button>
+      <el-button v-if="isRemoteSQLite" size="small" :icon="Refresh" :loading="refreshingSnap" @click="refreshRemoteSnapshot">刷新远端快照</el-button>
+      <span class="keys">Ctrl+Enter 执行光标所在语句（或选区），F9 执行全部</span>
       <span class="grow" />
-      <el-tag v-if="conn.readOnly" size="small" type="info">只读</el-tag>
+      <el-tag v-if="isRemoteSQLite" size="small" type="warning">远端只读快照</el-tag>
+      <el-tag v-else-if="conn.readOnly" size="small" type="info">只读</el-tag>
       <el-dropdown v-if="saved" split-button size="small" trigger="click" @click="emit('save', false)" @command="emit('save', true)">
         <el-icon class="save-ic"><DocumentChecked /></el-icon>保存{{ dirty ? '' : '（没改）' }}
         <template #dropdown>
@@ -250,7 +333,7 @@ defineExpose({ focus: () => editor?.focus(), insert: (s: string) => { if (editor
       <div class="splitter" @mousedown="startSplit" />
       <div class="results">
         <el-alert v-if="error" type="error" :closable="false" :title="error" class="err" />
-        <div v-else-if="!results.length" class="hint">{{ running ? '正在执行…' : '执行结果显示在这里' }}</div>
+        <div v-else-if="!hasAnyOutput" class="hint">{{ running ? '正在执行…' : explaining ? '正在分析执行计划…' : '执行结果显示在这里' }}</div>
         <el-tabs v-else v-model="active" type="card" class="rtabs">
           <el-tab-pane v-for="x in rowResults" :key="x.i" :name="String(x.i)" :label="resultLabel(x.r, x.i)">
             <div class="rpane">
@@ -270,7 +353,56 @@ defineExpose({ focus: () => editor?.focus(), insert: (s: string) => { if (editor
               <div class="rgrid"><DbGrid :columns="x.r.columns ?? []" :rows="x.r.rows ?? []" /></div>
             </div>
           </el-tab-pane>
-          <el-tab-pane name="msg" :label="`消息（${results.length} 条，${totalMs} 毫秒）`">
+          <el-tab-pane v-if="explainResult" name="explain" :label="`执行计划（${explainResult.ms} 毫秒）`">
+            <div class="explain-pane">
+              <div class="rbar">
+                <code class="rsql" :title="explainResult.sql">{{ shortSql(explainResult.sql) }}</code>
+                <el-tag v-if="explainResult.warnings?.length" size="small" type="warning">{{ explainResult.warnings.length }} 项性能提醒</el-tag>
+                <el-tag v-else size="small" type="success">未发现全表扫描</el-tag>
+                <el-button v-if="explainResult.raw || explainResult.rows?.length" link size="small" @click="showExplainRaw = !showExplainRaw">
+                  {{ showExplainRaw ? '结构化视图' : '原始输出' }}
+                </el-button>
+              </div>
+              <el-alert
+                v-if="explainResult.warnings?.length"
+                type="warning"
+                :closable="false"
+                show-icon
+                :title="explainResult.warnings.join('；')"
+                class="explain-warn"
+              />
+              <div v-if="showExplainRaw" class="explain-raw">
+                <pre v-if="explainResult.raw" class="mono">{{ explainResult.raw }}</pre>
+                <DbGrid v-else :columns="explainResult.columns ?? []" :rows="explainResult.rows ?? []" />
+              </div>
+              <el-table v-else :data="explainResult.steps" size="small" border height="100%" class="explain-table">
+                <el-table-column prop="id" label="#" width="52" />
+                <el-table-column prop="node" label="节点 / 阶段" min-width="180">
+                  <template #default="{ row }"><span class="mono">{{ row.node }}</span></template>
+                </el-table-column>
+                <el-table-column prop="relation" label="表" min-width="120" />
+                <el-table-column prop="access" label="访问方式" width="120">
+                  <template #default="{ row }">
+                    <el-tag v-if="row.access" size="small" :type="row.warning ? 'danger' : 'info'">{{ row.access }}</el-tag>
+                  </template>
+                </el-table-column>
+                <el-table-column prop="index" label="命中索引" min-width="140">
+                  <template #default="{ row }"><span class="mono">{{ row.index || '—' }}</span></template>
+                </el-table-column>
+                <el-table-column prop="rows" label="估算行数" width="96">
+                  <template #default="{ row }">{{ row.rows !== undefined ? row.rows.toLocaleString() : '—' }}</template>
+                </el-table-column>
+                <el-table-column prop="cost" label="成本" width="84" />
+                <el-table-column prop="detail" label="条件 / 详情" min-width="220" show-overflow-tooltip />
+                <el-table-column prop="warning" label="提醒" min-width="180">
+                  <template #default="{ row }">
+                    <span v-if="row.warning" class="warn-text">{{ row.warning }}</span>
+                  </template>
+                </el-table-column>
+              </el-table>
+            </div>
+          </el-tab-pane>
+          <el-tab-pane v-if="results.length" name="msg" :label="`消息（${results.length} 条，${totalMs} 毫秒）`">
             <div class="msgs">
               <div v-for="(r, i) in results" :key="i" class="msg" :class="{ bad: r.error }">
                 <code>{{ shortSql(r.sql) }}</code>
@@ -303,6 +435,9 @@ defineExpose({ focus: () => editor?.focus(), insert: (s: string) => { if (editor
   gap: 8px;
   padding: 6px 10px;
   border-bottom: 1px solid var(--el-border-color-lighter);
+}
+.bar :deep(.el-button + .el-button) {
+  margin-left: 0;
 }
 .dbsel {
   width: 180px;
@@ -372,16 +507,17 @@ defineExpose({ focus: () => editor?.focus(), insert: (s: string) => { if (editor
 .rtabs :deep(.el-tab-pane) {
   height: 100%;
 }
-.rpane {
+.rpane, .explain-pane {
   height: 100%;
   display: flex;
   flex-direction: column;
+  min-height: 0;
 }
 .rbar {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 3px 10px;
+  padding: 4px 10px;
   font-size: 12px;
 }
 .rsql {
@@ -400,6 +536,30 @@ defineExpose({ focus: () => editor?.focus(), insert: (s: string) => { if (editor
 .rgrid {
   flex: 1;
   min-height: 0;
+}
+.explain-warn {
+  margin: 0 10px 6px;
+  width: auto;
+}
+.explain-table {
+  flex: 1;
+  min-height: 0;
+}
+.explain-raw {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 8px 12px;
+}
+.explain-raw pre {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+}
+.warn-text {
+  color: var(--el-color-warning);
+  font-size: 12px;
 }
 .msgs {
   height: 100%;

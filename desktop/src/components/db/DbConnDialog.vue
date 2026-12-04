@@ -293,24 +293,34 @@ watch(() => f.via, (v, old) => {
 })
 
 const autoName = computed(() => {
-  if (isSQLite.value) return f.file.split(/[\\/]/).pop() || 'SQLite'
+  if (isSQLite.value) {
+    const base = f.file.split(/[\\/]/).pop() || 'SQLite'
+    return f.via && serverTitle.value ? `${base} · ${serverTitle.value}` : base
+  }
   const where = f.container ? `容器 ${f.container}` : `${f.host || '127.0.0.1'}:${f.port}`
   const who = f.user ? `${f.user}@` : `${kindLabel[f.kind]} `
   return f.via && serverTitle.value ? `${who}${where} · ${serverTitle.value}` : `${who}${where}`
 })
 
 function payload(): Partial<DbConn> {
+  const remoteSQLite = isSQLite.value && f.via
   const common = {
     id: props.conn?.id,
     name: f.name.trim() || autoName.value,
     kind: f.kind,
     color: props.conn?.color,
-    readOnly: f.readOnly,
+    readOnly: remoteSQLite ? true : f.readOnly,
     ai: f.ai,
-    aiWrite: f.ai && !f.readOnly && f.aiWrite,
+    aiWrite: f.ai && !f.readOnly && !remoteSQLite && f.aiWrite,
   }
-  if (isSQLite.value) return { ...common, file: f.file }
   const [config, target] = f.server.split('\n')
+  if (isSQLite.value) {
+    return {
+      ...common,
+      file: f.file.trim(),
+      via: f.via && f.server ? { config, target, title: serverTitle.value } : null,
+    }
+  }
   return {
     ...common,
     host: f.container ? '' : f.host.trim(),
@@ -329,7 +339,14 @@ function payload(): Partial<DbConn> {
 }
 
 function check(): string {
-  if (isSQLite.value) return f.file.trim() ? '' : '请选择 SQLite 文件'
+  if (isSQLite.value) {
+    if (f.via) {
+      if (!f.server) return '请选 SQLite 文件所在的服务器'
+      if (!f.file.trim().startsWith('/')) return '请填写服务器上的 SQLite 绝对路径（以 / 开头）'
+      return ''
+    }
+    return f.file.trim() ? '' : '请选择 SQLite 文件'
+  }
   if (f.via && !f.server) return '请选经哪台服务器连'
   if (!f.container && !f.host.trim()) return '请填地址'
   if (!f.user.trim() && !isRedis.value && (!isMongo.value || f.password)) return '请填用户名'
@@ -394,12 +411,31 @@ async function save() {
           <el-option v-for="(l, k) in kindLabel" :key="k" :value="k" :label="l" />
         </el-select>
       </el-form-item>
-      <el-form-item v-if="isSQLite" label="数据库文件">
-        <div class="row">
-          <el-input v-model="f.file" class="grow" placeholder="选择现有的本机 SQLite 文件，或填写绝对路径" />
-          <el-button @click="chooseSQLiteFile">选择文件…</el-button>
-        </div>
-      </el-form-item>
+      <template v-if="isSQLite">
+        <el-form-item label="位置">
+          <el-radio-group v-model="f.via">
+            <el-radio :value="false">本机文件</el-radio>
+            <el-radio :value="true">服务器上的文件（经 SSH 只读快照）</el-radio>
+          </el-radio-group>
+          <div v-if="f.via" class="note">连接时经 SSH 在服务器安全创建 WAL 一致性只读快照拉回本地查看（不修改线上文件），支持随时一键刷新快照。</div>
+        </el-form-item>
+        <el-form-item v-if="f.via" label="服务器">
+          <el-select v-model="f.server" filterable :loading="loadingServers" placeholder="选项目里的服务器或「新建连接」" class="grow">
+            <el-option-group v-for="g in groups" :key="g.label" :label="g.label">
+              <el-option v-for="o in g.options" :key="o.value" :value="o.value" :label="o.label">
+                <span>{{ o.label }}</span>
+                <el-tag v-if="o.production" size="small" type="danger" class="prod">生产</el-tag>
+              </el-option>
+            </el-option-group>
+          </el-select>
+        </el-form-item>
+        <el-form-item :label="f.via ? '远端路径' : '数据库文件'">
+          <div class="row">
+            <el-input v-model="f.file" class="grow" :placeholder="f.via ? '服务器上的绝对路径，例如 /opt/pocketbase/pb_data/data.db' : '选择现有的本机 SQLite 文件，或填写绝对路径'" />
+            <el-button v-if="!f.via" @click="chooseSQLiteFile">选择文件…</el-button>
+          </div>
+        </el-form-item>
+      </template>
       <template v-else>
       <el-form-item label="怎么连">
         <el-radio-group v-model="f.via">
@@ -503,8 +539,8 @@ async function save() {
       </el-form-item>
       </template>
       <el-form-item label="只读">
-        <GlassToggle v-model="f.readOnly">{{ isRedis ? '只许看，不许改键和值（命令行里也只能执行只读的命令）' : isMongo ? '只许查，不许改文档和集合' : '只许查，不许改数据和表结构' }}</GlassToggle>
-        <span v-if="serverOpt?.production" class="hint">（生产服务器，默认只读）</span>
+        <GlassToggle :model-value="(isSQLite && f.via) || f.readOnly" :disabled="isSQLite && f.via" @update:model-value="f.readOnly = $event">{{ isSQLite && f.via ? '远程 SQLite 经只读快照查看，固定只读' : isRedis ? '只许看，不许改键和值（命令行里也只能执行只读的命令）' : isMongo ? '只许查，不许改文档和集合' : '只许查，不许改数据和表结构' }}</GlassToggle>
+        <span v-if="serverOpt?.production && !(isSQLite && f.via)" class="hint">（生产服务器，默认只读）</span>
       </el-form-item>
       <el-form-item label="AI">
         <GlassToggle v-model="f.ai">允许 AI 查询（编程软件经 MCP、Ferry 的 AI 助手）</GlassToggle>

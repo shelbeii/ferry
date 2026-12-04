@@ -4,12 +4,51 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } 
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Refresh, Plus, Search, Monitor, Folder, Key, Delete } from '@element-plus/icons-vue'
 import DbRedisKey from './DbRedisKey.vue'
-import { closeOnOutside, dbCall, dbRun, redisTypes, rstr, type DbConn, type RedisEdit, type RedisKey, type RedisKeys } from '../../db'
+import { closeOnOutside, dbCall, dbRun, redisTypes, rstr, type DbConn, type RedisEdit, type RedisKey, type RedisKeys, type RedisServerStats } from '../../db'
 
 const props = defineProps<{ conn: DbConn; db: string }>()
 const emit = defineEmits<{ console: []; changed: [] }>()
 
 const ro = computed(() => !!props.conn.readOnly)
+const view = ref<'keys' | 'overview' | 'slowlog' | 'clients'>('keys')
+const stats = ref<RedisServerStats | null>(null)
+const statsLoading = ref(false)
+const statsError = ref('')
+const clientFilter = ref('')
+
+const filteredClients = computed(() => {
+  const list = stats.value?.clients ?? []
+  const q = clientFilter.value.trim().toLowerCase()
+  if (!q) return list
+  return list.filter((c) => `${c.id} ${c.addr} ${c.name ?? ''} ${c.cmd ?? ''} ${c.flags ?? ''}`.toLowerCase().includes(q))
+})
+
+async function loadStats() {
+  statsLoading.value = true
+  statsError.value = ''
+  try {
+    stats.value = await dbCall<RedisServerStats>(props.conn, 'redis-stats', props.db, { limit: 50 })
+  } catch (e) {
+    statsError.value = (e as Error).message
+  } finally {
+    statsLoading.value = false
+  }
+}
+
+function switchView(next: 'keys' | 'overview' | 'slowlog' | 'clients') {
+  view.value = next
+  if (next !== 'keys' && !stats.value && !statsLoading.value) void loadStats()
+}
+
+function formatUptime(sec: number): string {
+  if (!sec || sec < 0) return '0 秒'
+  const d = Math.floor(sec / 86400)
+  const h = Math.floor((sec % 86400) / 3600)
+  const m = Math.floor((sec % 3600) / 60)
+  if (d > 0) return `${d} 天 ${h} 小时`
+  if (h > 0) return `${h} 小时 ${m} 分`
+  return `${m} 分 ${sec % 60} 秒`
+}
 
 // ---------------------------------------------------------------- 列键
 const pattern = ref('')
@@ -287,18 +326,31 @@ defineExpose({
 <template>
   <div class="rv">
     <div class="bar">
-      <el-input v-model="pattern" size="small" :prefix-icon="Search" clearable class="pat" placeholder="筛选键：如 user:*（不带 * 时按包含查找）" />
-      <el-select v-model="type" size="small" class="type" placeholder="全部类型" clearable>
-        <el-option v-for="(l, k) in redisTypes" :key="k" :value="k" :label="l" />
-      </el-select>
-      <el-tooltip content="按这个符号把键分组（空 = 不分组）" placement="bottom" :show-after="400">
-        <el-input v-model="sep" size="small" class="sep"><template #prefix>分组</template></el-input>
-      </el-tooltip>
-      <el-button size="small" :icon="Refresh" :loading="loading" @click="load()">刷新</el-button>
-      <el-button size="small" :icon="Plus" :disabled="ro" @click="openNew()">新建键</el-button>
+      <el-radio-group :model-value="view" size="small" @update:model-value="(v: string | number | boolean | undefined) => switchView(v as 'keys' | 'overview' | 'slowlog' | 'clients')">
+        <el-radio-button value="keys">键浏览</el-radio-button>
+        <el-radio-button value="overview">服务概览</el-radio-button>
+        <el-radio-button value="slowlog">慢日志</el-radio-button>
+        <el-radio-button value="clients">客户端</el-radio-button>
+      </el-radio-group>
+      <template v-if="view === 'keys'">
+        <el-input v-model="pattern" size="small" :prefix-icon="Search" clearable class="pat" placeholder="筛选键：如 user:*（不带 * 时按包含查找）" />
+        <el-select v-model="type" size="small" class="type" placeholder="全部类型" clearable>
+          <el-option v-for="(l, k) in redisTypes" :key="k" :value="k" :label="l" />
+        </el-select>
+        <el-tooltip content="按这个符号把键分组（空 = 不分组）" placement="bottom" :show-after="400">
+          <el-input v-model="sep" size="small" class="sep"><template #prefix>分组</template></el-input>
+        </el-tooltip>
+        <el-button size="small" :icon="Refresh" :loading="loading" @click="load()">刷新</el-button>
+        <el-button size="small" :icon="Plus" :disabled="ro" @click="openNew()">新建键</el-button>
+      </template>
+      <template v-else>
+        <el-button size="small" :icon="Refresh" :loading="statsLoading" @click="loadStats">刷新状态</el-button>
+        <el-input v-if="view === 'clients'" v-model="clientFilter" size="small" :prefix-icon="Search" clearable placeholder="筛选地址、名称、命令…" style="width: 220px" />
+      </template>
       <el-button size="small" :icon="Monitor" @click="emit('console')">命令行</el-button>
     </div>
-    <div class="body">
+
+    <div v-if="view === 'keys'" class="body">
       <aside class="keys">
         <div class="stat">
           <span>{{ cursor === '0' ? `${keys.length.toLocaleString()} 个键` : `已列出 ${keys.length.toLocaleString()} 个` }}<template v-if="pattern || type">（筛选后）</template> · 库里一共 {{ total.toLocaleString() }} 个</span>
@@ -342,6 +394,55 @@ defineExpose({
           <p>左边点一个键看它的值</p>
         </div>
       </section>
+    </div>
+
+    <div v-else-if="view === 'overview'" v-loading="statsLoading" class="stats-pane">
+      <el-alert v-if="statsError" type="error" :closable="false" :title="statsError" />
+      <template v-else-if="stats">
+        <div class="kpi-grid">
+          <div class="kpi"><span class="klab">版本 / 模式</span><strong class="kval">{{ stats.version || 'Redis' }}</strong><span class="ksub">{{ stats.mode || 'standalone' }} · {{ stats.role || 'master' }}</span></div>
+          <div class="kpi"><span class="klab">运行时长</span><strong class="kval">{{ formatUptime(stats.uptimeSec) }}</strong><span class="ksub">从节点 {{ stats.connectedSlaves }}</span></div>
+          <div class="kpi"><span class="klab">内存占用</span><strong class="kval">{{ stats.usedMemoryHuman || '—' }}</strong><span class="ksub">峰值 {{ stats.usedMemoryPeakHuman || '—' }} · 碎片率 {{ stats.memFragmentation.toFixed(2) }}</span></div>
+          <div class="kpi"><span class="klab">实时吞吐</span><strong class="kval">{{ stats.opsPerSec.toLocaleString() }} ops/s</strong><span class="ksub">累计 {{ stats.totalCommands.toLocaleString() }} 命令</span></div>
+          <div class="kpi"><span class="klab">缓存命中率</span><strong class="kval">{{ stats.hitRate.toFixed(1) }}%</strong><span class="ksub">命中 {{ stats.keyspaceHits.toLocaleString() }} / 未中 {{ stats.keyspaceMisses.toLocaleString() }}</span></div>
+          <div class="kpi"><span class="klab">活跃客户端</span><strong class="kval">{{ stats.connectedClients }}</strong><span class="ksub">阻塞 {{ stats.blockedClients }} · 淘汰 {{ stats.evictedKeys }} 键</span></div>
+        </div>
+        <div v-if="stats.keyspace && Object.keys(stats.keyspace).length" class="ks-box">
+          <h4>库空间统计 (Keyspace)</h4>
+          <div class="ks-list">
+            <div v-for="(val, k) in stats.keyspace" :key="k" class="ks-row mono"><b>{{ k }}</b><span>{{ val }}</span></div>
+          </div>
+        </div>
+      </template>
+    </div>
+
+    <div v-else-if="view === 'slowlog'" v-loading="statsLoading" class="stats-pane">
+      <el-alert v-if="statsError || stats?.slowLogError" type="warning" :closable="false" :title="statsError || stats?.slowLogError" />
+      <el-table v-else :data="stats?.slowLog ?? []" size="small" border height="100%">
+        <el-table-column prop="id" label="ID" width="76" />
+        <el-table-column prop="time" label="时间" width="180" />
+        <el-table-column label="耗时" width="110">
+          <template #default="{ row }">{{ row.durationUs >= 1000 ? `${(row.durationUs / 1000).toFixed(2)} ms` : `${row.durationUs} µs` }}</template>
+        </el-table-column>
+        <el-table-column label="命令" min-width="260">
+          <template #default="{ row }"><span class="mono">{{ (row.command ?? []).join(' ') }}</span></template>
+        </el-table-column>
+        <el-table-column prop="clientAddr" label="客户端" width="160" />
+      </el-table>
+    </div>
+
+    <div v-else v-loading="statsLoading" class="stats-pane">
+      <el-alert v-if="statsError || stats?.clientsError" type="warning" :closable="false" :title="statsError || stats?.clientsError" />
+      <el-table v-else :data="filteredClients" size="small" border height="100%">
+        <el-table-column prop="id" label="ID" width="76" />
+        <el-table-column prop="addr" label="地址" min-width="160"><template #default="{ row }"><span class="mono">{{ row.addr }}</span></template></el-table-column>
+        <el-table-column prop="name" label="名称" width="120" />
+        <el-table-column prop="db" label="DB" width="60" />
+        <el-table-column prop="age" label="连接(s)" width="84" />
+        <el-table-column prop="idle" label="空闲(s)" width="84" />
+        <el-table-column prop="flags" label="Flags" width="84" />
+        <el-table-column prop="cmd" label="最近命令" min-width="120"><template #default="{ row }"><span class="mono">{{ row.cmd }}</span></template></el-table-column>
+      </el-table>
     </div>
 
     <teleport to="body">
@@ -556,5 +657,57 @@ defineExpose({
   display: flex;
   gap: 6px;
   align-items: center;
+}
+.stats-pane {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 10px;
+}
+.kpi {
+  padding: 12px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--el-border-color-lighter);
+  background: var(--el-fill-color-extra-light);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.klab {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+.kval {
+  font-size: 18px;
+  line-height: 1.25;
+}
+.ksub {
+  font-size: 11.5px;
+  color: var(--el-text-color-secondary);
+}
+.ks-box h4 {
+  margin: 0 0 8px;
+  font-size: 13px;
+}
+.ks-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ks-row {
+  display: flex;
+  gap: 12px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: var(--el-fill-color-lighter);
+  font-size: 12.5px;
 }
 </style>

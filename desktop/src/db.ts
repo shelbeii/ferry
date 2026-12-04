@@ -112,18 +112,38 @@ export interface DbRoutine {
   comment?: string
   oid?: number
 }
+/** 表（或视图）上的触发器 */
+export interface DbTrigger {
+  schema?: string
+  table: string
+  name: string
+  timing?: string
+  event?: string
+  orientation?: string
+  /** PostgreSQL：true 启用 / false 禁用 */
+  enabled?: boolean
+  created?: string
+  statement?: string
+  def?: string
+}
+export interface DbTriggerRef {
+  schema?: string
+  table?: string
+  name: string
+}
 /** 这台电脑上保存的查询或备份文件 */
 export interface DbFileItem { name: string; path: string; size: number; modified: string; preview?: string }
 
 /** 「对象」列表显示什么：all = 库（模式）里的表和视图 */
-export type DbObjWhat = 'all' | 'table' | 'view' | 'func' | 'query' | 'backup'
+export type DbObjWhat = 'all' | 'table' | 'view' | 'func' | 'trigger' | 'query' | 'backup'
 /** 「对象」列表里的一行 */
 export interface DbObjItem {
-  kind: 'table' | 'view' | 'func' | 'query' | 'backup'
+  kind: 'table' | 'view' | 'func' | 'trigger' | 'query' | 'backup'
   key: string
   name: string
   t?: DbTable
   r?: DbRoutine
+  tr?: DbTrigger
   f?: DbFileItem
 }
 
@@ -144,6 +164,74 @@ export function parseRoutineHead(sql: string): { type: 'function' | 'procedure';
   if (!m) return null
   const parts = m[2].split(/\s*\.\s*/).map((x) => x.replace(/^[`"]|[`"]$/g, ''))
   return { type: m[1].toLowerCase() as 'function' | 'procedure', schema: parts.length > 1 ? parts[0] : undefined, name: parts[parts.length - 1] }
+}
+
+/** 去掉开头的 SQL 注释（-- 和 /* *\/），方便解析语句头 */
+function stripLeadingSqlComments(sql: string): string {
+  let s = sql.trimStart()
+  while (true) {
+    if (s.startsWith('--')) {
+      const nl = s.indexOf('\n')
+      s = nl < 0 ? '' : s.slice(nl + 1).trimStart()
+    } else if (s.startsWith('/*')) {
+      const end = s.indexOf('*/')
+      if (end < 0) return ''
+      s = s.slice(end + 2).trimStart()
+    } else {
+      return s
+    }
+  }
+}
+
+/** 从 CREATE TRIGGER 语句里取出触发器名、所属表及可选模式 */
+export function parseTriggerHead(sql: string): { name: string; schema?: string; table?: string } | null {
+  const s = stripLeadingSqlComments(sql)
+  const head = /^CREATE\s+(?:OR\s+REPLACE\s+)?(?:DEFINER\s*=\s*\S+\s+)?(?:CONSTRAINT\s+)?TRIGGER\s+((?:`(?:[^`]|``)+`|"(?:[^"]|"")+"|[\w$]+)(?:\s*\.\s*(?:`(?:[^`]|``)+`|"(?:[^"]|"")+"|[\w$]+))?)/i.exec(s)
+  if (!head) return null
+  const unquote = (raw: string) => {
+    const t = raw.trim()
+    if (t.startsWith('`') && t.endsWith('`')) return t.slice(1, -1).replace(/``/g, '`')
+    if (t.startsWith('"') && t.endsWith('"')) return t.slice(1, -1).replace(/""/g, '"')
+    return t
+  }
+  const nameParts = head[1].split(/\s*\.\s*/).map(unquote)
+  const name = nameParts[nameParts.length - 1]
+  const rest = s.slice(head[0].length)
+  const onMatch = /\bON\s+((?:`(?:[^`]|``)+`|"(?:[^"]|"")+"|[\w$]+)(?:\s*\.\s*(?:`(?:[^`]|``)+`|"(?:[^"]|"")+"|[\w$]+))?)/i.exec(rest)
+  if (!onMatch) return { name }
+  const tblParts = onMatch[1].split(/\s*\.\s*/).map(unquote)
+  return {
+    name,
+    schema: tblParts.length > 1 ? tblParts[0] : undefined,
+    table: tblParts[tblParts.length - 1],
+  }
+}
+
+/** 生成新建触发器模板（MySQL / PostgreSQL） */
+export function buildTriggerTemplate(
+  kind: 'mysql' | 'postgres',
+  opts: { name: string; schema?: string; table: string; timing?: string; event?: string; orientation?: string; funcName?: string },
+): string {
+  const timing = (opts.timing || 'BEFORE').toUpperCase()
+  const event = (opts.event || 'INSERT').toUpperCase()
+  const orientation = (opts.orientation || 'ROW').toUpperCase()
+  const name = opts.name.trim() || `trg_${opts.table || 'table'}_${event.split(/\s+/)[0].toLowerCase()}`
+  const table = opts.table.trim() || 'your_table'
+  if (kind === 'mysql') {
+    const q = (s: string) => '`' + s.replace(/`/g, '``') + '`'
+    let body = '  -- 在这里写触发逻辑（可用 NEW.col / OLD.col）\n  SET @last_id = NEW.id;'
+    if (event.includes('DELETE')) {
+      body = '  -- 在这里写触发逻辑（DELETE 触发器可用 OLD.col）\n  SET @deleted_id = OLD.id;'
+    } else if (timing === 'BEFORE') {
+      body = '  -- 在这里写触发逻辑（BEFORE 触发器可直接修改 NEW.col）\n  SET NEW.updated_at = NOW();'
+    }
+    return `CREATE TRIGGER ${q(name)}\n${timing} ${event} ON ${q(table)}\nFOR EACH ROW\nBEGIN\n${body}\nEND`
+  }
+  const q = (s: string) => '"' + s.replace(/"/g, '""') + '"'
+  const sch = opts.schema || 'public'
+  const tblRef = `${q(sch)}.${q(table)}`
+  const fnName = opts.funcName?.trim() || `${name}_fn`
+  return `-- PostgreSQL 触发器调用返回 TRIGGER 类型的函数（如尚未建函数，可先在「函数」里创建）\nCREATE TRIGGER ${q(name)}\n${timing} ${event} ON ${tblRef}\nFOR EACH ${orientation}\nEXECUTE FUNCTION ${q(sch)}.${q(fnName)}()`
 }
 
 export interface DbColumnInfo {
@@ -168,6 +256,7 @@ export interface DbTableInfo {
   foreign: { name: string; def: string }[]
   primaryKey: string[]
   key: string[]
+  triggers?: DbTrigger[]
   comment?: string
   engine?: string
   collation?: string
@@ -257,10 +346,111 @@ export const filterOps: { value: string; label: string; noValue?: boolean; two?:
   { value: 'not-between', label: '不介于', two: true },
 ]
 
+export interface DbExplainStep {
+  id?: string
+  node: string
+  relation?: string
+  access?: string
+  index?: string
+  rows?: number
+  cost?: string
+  detail?: string
+  warning?: string
+}
+
+export interface DbExplainResult {
+  sql: string
+  dialect: string
+  format: 'json' | 'table'
+  steps: DbExplainStep[]
+  warnings?: string[]
+  raw?: string
+  columns?: DbColumn[]
+  rows?: DbCell[][]
+  ms: number
+}
+
+export interface MongoIndexInfo {
+  name: string
+  keys: string
+  unique?: boolean
+  sparse?: boolean
+  ttl?: number
+}
+
+export interface MongoWriteReq {
+  op: 'insert' | 'replace' | 'update' | 'delete' | 'create-index' | 'drop-index'
+  document?: string
+  filter?: string
+  update?: string
+  indexKeys?: string
+  indexName?: string
+  unique?: boolean
+}
+
+export interface MongoWriteResult {
+  op: string
+  matched?: number
+  modified?: number
+  deleted?: number
+  insertedId?: string
+  indexName?: string
+}
+
+export interface RedisSlowLogEntry {
+  id: number
+  time: string
+  durationUs: number
+  command: string[]
+  clientAddr?: string
+  clientName?: string
+}
+
+export interface RedisClientInfo {
+  id: string
+  addr: string
+  name?: string
+  db: string
+  age: number
+  idle: number
+  flags?: string
+  cmd?: string
+}
+
+export interface RedisServerStats {
+  version: string
+  mode: string
+  uptimeSec: number
+  connectedClients: number
+  blockedClients: number
+  usedMemory: number
+  usedMemoryHuman: string
+  usedMemoryPeakHuman: string
+  maxMemory: number
+  maxMemoryHuman: string
+  memFragmentation: number
+  opsPerSec: number
+  totalCommands: number
+  keyspaceHits: number
+  keyspaceMisses: number
+  hitRate: number
+  evictedKeys: number
+  expiredKeys: number
+  role: string
+  connectedSlaves: number
+  keyspace?: Record<string, string>
+  sections?: Record<string, Record<string, string>>
+  slowLog: RedisSlowLogEntry[]
+  clients: RedisClientInfo[]
+  slowLogError?: string
+  clientsError?: string
+}
+
 export interface DbReq {
   migration?: DbMigrationOptions
   nativeMigration?: DbNativeMigrationOptions
-  mongo?: { filter?: string; skip?: number; limit?: number }
+  mongo?: { filter?: string; sort?: string; projection?: string; skip?: number; limit?: number }
+  mongoWrite?: MongoWriteReq
   schema?: string
   table?: string
   where?: string
@@ -272,6 +462,8 @@ export interface DbReq {
   detail?: boolean
   /** 函数、存储过程（routine、routine-save；新建时为空） */
   routine?: { schema?: string; name: string; type: string; args?: string; oid?: number } | null
+  /** 触发器（trigger、trigger-save；新建时为空） */
+  trigger?: DbTriggerRef | null
   /** 保存的查询：名称、原来的名称、覆盖同名的；备份的名称 */
   name?: string
   old?: string
@@ -446,6 +638,18 @@ function clickHouseEndpoint(sw: Software): Endpoint {
 /** 与 dbx.PasswordEnv 一致 */
 export function passwordEnv(id: string): string {
   return 'FERRY_DB_PASSWORD_' + id.toUpperCase().replace(/[^A-Z0-9]/g, '_')
+}
+
+/** 数据库连接树节点悬停提示：首行显示完整连接名称，避免侧栏截断后看不到全名。 */
+export function formatDbConnTitle(conn: DbConn, opened: boolean): string {
+  const status = opened ? '已连接（10 分钟没用自动断开）' : '没有连接：展开时连接'
+  if (conn.kind === 'sqlite') {
+    const viaText = conn.via ? ` · 经 ${conn.via.title || conn.via.target}` : ''
+    const file = conn.file && conn.file !== conn.name ? `\n${kindLabel.sqlite} · ${conn.file}${viaText}` : viaText ? `\n${kindLabel.sqlite}${viaText}` : ''
+    return `${conn.name}${file}\n${status}`
+  }
+  const where = `${kindLabel[conn.kind]} · ${conn.user ? conn.user + '@' : ''}${conn.container ? '容器 ' + conn.container : conn.host + ':' + conn.port}${conn.via ? ' · 经 ' + (conn.via.title || conn.via.target) : ''}`
+  return `${conn.name}\n${where}\n${status}`
 }
 
 export const dbOpen = ref(false)

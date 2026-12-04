@@ -1,8 +1,8 @@
 <script setup lang="ts">
-// 「数据库」抽屉：左边是连接 → 库 →（模式）→ 表 / 视图 / 函数 / 查询 / 备份 的树，右边是标签页（对象列表、表数据、查询、设计表、函数）。
+// 「数据库」抽屉：左边是连接 → 库 →（模式）→ 表 / 视图 / 函数 / 触发器 / 查询 / 备份 的树，右边是标签页（对象列表、表数据、查询、设计表、函数、触发器）。
 import { computed, h, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElCheckbox, ElMessage, ElMessageBox } from 'element-plus'
-import { Plus, Refresh, Close, Search, Coin, Document, Grid, View, Folder, Connection, Lock, Key, Monitor, List, Box, EditPen, FolderOpened } from '@element-plus/icons-vue'
+import { Plus, Refresh, Close, Search, Coin, Document, Grid, View, Folder, Connection, Lock, Key, Monitor, List, Box, EditPen, FolderOpened, ArrowLeft, ArrowRight } from '@element-plus/icons-vue'
 import type Node from 'element-plus/es/components/tree/src/model/node'
 import DbTableView from './DbTableView.vue'
 import DbBrowseTable from './DbBrowseTable.vue'
@@ -10,6 +10,7 @@ import DbMongoDocuments from './DbMongoDocuments.vue'
 import DbObjects from './DbObjects.vue'
 import DbQuery from './DbQuery.vue'
 import DbRoutineEditor from './DbRoutine.vue'
+import DbTriggerEditor from './DbTrigger.vue'
 import DbDesign from './DbDesign.vue'
 import DbRedis from './DbRedis.vue'
 import DbRedisConsole from './DbRedisConsole.vue'
@@ -20,9 +21,10 @@ import DbMigrate from './DbMigrate.vue'
 import DbNativeMigration from './DbNativeMigration.vue'
 import {
   dbOpen, dbConns, closeOnOutside, dbOpened, isDbOpened, markDbOpened, refreshDbOpened, dbRequest, dbPasswordRequest, loadDbConns, dbCall, fetchDbTables, invalidateDbTables, saveDbConn, removeDbConn, closeDbConn, confirmSql, passwordEnv,
-  humanSize, kindLabel, dbCapabilities, exportTo, routineCallSql, nextQueryTitle, type ExportKind, type DbConn, type DbDatabase, type DbTable, type DbResult, type DbFrom,
-  type DbRoutine, type DbFileItem, type DbObjItem, type DbObjWhat, type DbMigrationTable,
+  humanSize, kindLabel, formatDbConnTitle, dbCapabilities, exportTo, routineCallSql, buildTriggerTemplate, nextQueryTitle, type ExportKind, type DbConn, type DbDatabase, type DbTable, type DbResult, type DbFrom,
+  type DbRoutine, type DbTrigger, type DbFileItem, type DbObjItem, type DbObjWhat, type DbMigrationTable,
 } from '../../db'
+import { edgeScrollSpeed, moveTab, resolveTabDropIndex } from '../../dbTabs'
 import { sessionEnv } from '../../ferry'
 import { pickFile, reveal } from '../../platform'
 import { startTask } from '../../state'
@@ -31,24 +33,25 @@ const props = defineProps<{ side: number }>()
 
 // ---------------------------------------------------------------- 树
 
-/** 库（模式）下面的分组，像 Navicat：表、视图、函数、查询（这台电脑上保存的）、备份（这台电脑上的） */
-type GroupKind = 'tables' | 'views' | 'funcs' | 'queries' | 'backups'
-const groupLabel: Record<GroupKind, string> = { tables: '表', views: '视图', funcs: '函数', queries: '查询', backups: '备份' }
-const groupWhat: Record<GroupKind, DbObjWhat> = { tables: 'table', views: 'view', funcs: 'func', queries: 'query', backups: 'backup' }
-const whatGroup: Partial<Record<DbObjWhat, GroupKind>> = { table: 'tables', view: 'views', func: 'funcs', query: 'queries', backup: 'backups' }
+/** 库（模式）下面的分组，像 Navicat：表、视图、函数、触发器、查询（这台电脑上保存的）、备份（这台电脑上的） */
+type GroupKind = 'tables' | 'views' | 'funcs' | 'triggers' | 'queries' | 'backups'
+const groupLabel: Record<GroupKind, string> = { tables: '表', views: '视图', funcs: '函数', triggers: '触发器', queries: '查询', backups: '备份' }
+const groupWhat: Record<GroupKind, DbObjWhat> = { tables: 'table', views: 'view', funcs: 'func', triggers: 'trigger', queries: 'query', backups: 'backup' }
+const whatGroup: Partial<Record<DbObjWhat, GroupKind>> = { table: 'tables', view: 'views', func: 'funcs', trigger: 'triggers', query: 'queries', backup: 'backups' }
 /** 查询、备份是按库存的（PostgreSQL 也不分模式） */
 const perDb = (g: GroupKind) => g === 'queries' || g === 'backups'
 
 interface TreeData {
   id: string
   label: string
-  type: 'conn' | 'db' | 'schema' | 'grp' | 'table' | 'view' | 'func' | 'savedq' | 'backup' | 'rdb' | 'none'
+  type: 'conn' | 'db' | 'schema' | 'grp' | 'table' | 'view' | 'func' | 'trigger' | 'savedq' | 'backup' | 'rdb' | 'none'
   conn: DbConn
   db?: string
   schema?: string
   name?: string
   group?: GroupKind
   routine?: DbRoutine
+  trigger?: DbTrigger
   file?: DbFileItem
   system?: boolean
   hint?: string
@@ -86,6 +89,12 @@ function funcLeaf(conn: DbConn, db: string, r: DbRoutine, label = r.name): TreeD
     hint: [r.type === 'procedure' ? '存储过程' : '函数', r.args ? `参数：${r.args}` : '', r.returns ? `返回 ${r.returns}` : '', r.comment ?? ''].filter(Boolean).join(' · '),
   }
 }
+function triggerLeaf(conn: DbConn, db: string, tr: DbTrigger): TreeData {
+  return {
+    id: `tr:${conn.id}:${db}:${tr.schema ?? ''}:${tr.table}:${tr.name}`, label: tr.name, type: 'trigger', conn, db, schema: tr.schema || undefined, name: tr.name, trigger: tr, leaf: true,
+    hint: [tr.table ? `表 ${tr.table}` : '', tr.timing, tr.event, tr.enabled === false ? '已禁用' : ''].filter(Boolean).join(' · '),
+  }
+}
 function fileLeaf(conn: DbConn, db: string, kind: 'savedq' | 'backup', f: DbFileItem): TreeData {
   return {
     id: `${kind === 'savedq' ? 'sq' : 'b'}:${conn.id}:${db}:${f.name}`, label: f.name, type: kind, conn, db, name: f.name, file: f, leaf: true,
@@ -110,7 +119,7 @@ async function loadNode(node: Node, resolve: (d: TreeData[]) => void, reject: ()
       resolve(dbs.length ? dbs.map((x) => ({ id: `d:${d.conn.id}:${x.name}`, label: x.name, type: 'db', conn: d.conn, db: x.name, system: x.system })) : [none(d, '（没有库）')])
     } else if (d.type === 'db') {
       const kind = d.conn.kind
-      const groups: GroupKind[] = kind === 'mongodb' ? ['tables', 'views'] : dbCapabilities[kind].limitedDesktop ? ['tables', 'views', 'queries'] : ['tables', 'views', 'funcs', 'queries', 'backups']
+      const groups: GroupKind[] = kind === 'mongodb' ? ['tables', 'views'] : dbCapabilities[kind].limitedDesktop ? ['tables', 'views', 'queries'] : ['tables', 'views', 'funcs', 'triggers', 'queries', 'backups']
       // 有非默认模式时先列模式，保存的查询和备份按库。
       if (kind === 'postgres' || kind === 'sqlserver' || kind === 'kingbase' || kind === 'dm') {
         const defaultSchema = kind === 'sqlserver' ? 'dbo' : kind === 'dm' ? d.conn.user : 'public'
@@ -127,7 +136,7 @@ async function loadNode(node: Node, resolve: (d: TreeData[]) => void, reject: ()
       markDbOpened(d.conn.id, d.db!)
       resolve(groups.map((g) => groupNode(d.conn, d.db!, g)))
     } else if (d.type === 'schema') {
-      const groups: GroupKind[] = dbCapabilities[d.conn.kind].limitedDesktop ? ['tables', 'views'] : ['tables', 'views', 'funcs']
+      const groups: GroupKind[] = dbCapabilities[d.conn.kind].limitedDesktop ? ['tables', 'views'] : ['tables', 'views', 'funcs', 'triggers']
       resolve(groups.map((g) => groupNode(d.conn, d.db!, g, d.schema)))
     } else if (d.type === 'grp') {
       const inSchema = (s?: string) => !d.schema || (s || 'public') === d.schema
@@ -143,6 +152,10 @@ async function loadNode(node: Node, resolve: (d: TreeData[]) => void, reject: ()
         const n: Record<string, number> = {}
         for (const x of rs) n[x.name] = (n[x.name] ?? 0) + 1
         resolve(rs.length ? rs.map((x) => funcLeaf(d.conn, d.db!, x, n[x.name] > 1 ? `${x.name}(${x.args ?? ''})` : x.name)) : [none(d, '（没有函数）')])
+      } else if (d.group === 'triggers') {
+        const r = await dbCall<{ triggers: DbTrigger[] }>(d.conn, 'triggers', d.db)
+        const trs = (r.triggers ?? []).filter((x) => inSchema(x.schema))
+        resolve(trs.length ? trs.map((x) => triggerLeaf(d.conn, d.db!, x)) : [none(d, '（没有触发器）')])
       } else {
         const q = d.group === 'queries'
         const r = await dbCall<{ items: DbFileItem[] }>(d.conn, q ? 'queries' : 'backups', d.db)
@@ -214,6 +227,7 @@ function onNodeClick(d: TreeData, node: Node) {
   if (d.type === 'table' || d.type === 'view') openTable(d)
   else if (d.type === 'rdb') openRedis(d.conn, d.db!)
   else if (d.type === 'func') openRoutine(d.conn, d.db!, d.routine!)
+  else if (d.type === 'trigger') openTrigger(d.conn, d.db!, d.trigger!)
   else if (d.type === 'savedq') void openSavedQuery(d.conn, d.db!, d.name!)
   else if (d.type === 'backup') openObjects({ ...d, schema: undefined }, 'backup')
   else if (d.type !== 'none' && !node.expanded && !node.isLeaf) node.expand()
@@ -225,7 +239,7 @@ function onNodeClick(d: TreeData, node: Node) {
 
 interface Tab {
   key: string
-  kind: 'table' | 'query' | 'design' | 'redis' | 'rcmd' | 'objects' | 'routine'
+  kind: 'table' | 'query' | 'design' | 'redis' | 'rcmd' | 'objects' | 'routine' | 'trigger'
   title: string
   conn: DbConn
   db: string
@@ -242,11 +256,14 @@ interface Tab {
   savedSql?: string
   /** 函数、存储过程（新建时为空，template 是模板） */
   routine?: DbRoutine
+  /** 触发器（新建时为空，template 是模板） */
+  trigger?: DbTrigger
   template?: string
 }
 const tabs = ref<Tab[]>([])
 const active = ref('')
-const refs = reactive<Record<string, { hasChanges?: () => boolean; reload?: () => void; newKey?: () => void } | null>>({})
+const loadedTabs = reactive(new Set<string>())
+const refs = reactive<Record<string, { hasChanges?: () => boolean; reload?: () => void; reloadTriggers?: () => void; newKey?: () => void } | null>>({})
 let qn = 0 // 只用来让标签的 sid 不重复；查询的名字见 nextQueryTitle
 
 function openTable(d: { conn: DbConn; db?: string; schema?: string; name?: string; type: string }) {
@@ -281,6 +298,7 @@ function objNode(o: Tab, it: DbObjItem | null): TreeData {
       : { id: `d:${o.conn.id}:${o.db}`, label: o.db, type: 'db', conn: o.conn, db: o.db }
   }
   if (it.r) return funcLeaf(o.conn, o.db, it.r)
+  if (it.tr) return triggerLeaf(o.conn, o.db, it.tr)
   if (it.f) return fileLeaf(o.conn, o.db, it.kind === 'query' ? 'savedq' : 'backup', it.f)
   return tableLeaf({ id: '', label: '', type: 'db', conn: o.conn, db: o.db }, it.t!)
 }
@@ -288,6 +306,7 @@ function openObjItem(o: Tab, it: DbObjItem) {
   const d = objNode(o, it)
   if (d.type === 'table' || d.type === 'view') openTable(d)
   else if (d.type === 'func') openRoutine(d.conn, d.db!, d.routine!)
+  else if (d.type === 'trigger') openTrigger(d.conn, d.db!, d.trigger!)
   else if (d.type === 'savedq') void openSavedQuery(d.conn, d.db!, d.name!)
 }
 function openQuery(conn: DbConn, db = '', sql = '') {
@@ -356,6 +375,61 @@ function onRoutineSaved(t: Tab, r: DbRoutine | null) {
     t.template = undefined
   }
   refreshGroup(t.conn, t.db, 'funcs', r?.schema ?? t.schema)
+}
+
+// ---- 触发器
+
+function triggerKey(conn: DbConn, db: string, tr: DbTrigger) {
+  return `trg:${conn.id}:${db}:${tr.schema ?? ''}:${tr.table}:${tr.name}`
+}
+function openTrigger(conn: DbConn, db: string, tr: DbTrigger) {
+  const key = triggerKey(conn, db, tr)
+  if (!tabs.value.some((t) => t.key === key)) {
+    tabs.value.push({ key, kind: 'trigger', title: tr.name, conn, db, schema: tr.schema, table: tr.table, trigger: tr })
+  }
+  active.value = key
+}
+function refreshDesignTriggers(conn: DbConn, db: string, schema?: string, table?: string) {
+  for (const x of tabs.value) {
+    if (x.kind !== 'design' || x.conn.id !== conn.id || x.db !== db || !x.table) continue
+    if (table && x.table !== table) continue
+    if (conn.kind === 'postgres' && schema && (x.schema || 'public') !== schema) continue
+    refs[x.key]?.reloadTriggers?.()
+  }
+}
+async function newTrigger(d: { conn: DbConn; db?: string; schema?: string; name?: string; type?: string }, presetTable?: string) {
+  const table = presetTable ?? (d.type === 'table' ? d.name : undefined)
+  const name = await askName('新建触发器', table ? `为表 ${table} 新建触发器，请填写名称` : '触发器名', table ? `trg_${table}_before_insert` : '')
+  if (!name) return
+  const sql = buildTriggerTemplate(d.conn.kind === 'postgres' ? 'postgres' : 'mysql', {
+    name,
+    schema: d.schema,
+    table: table || 'your_table',
+    timing: 'BEFORE',
+    event: 'INSERT',
+    orientation: 'ROW',
+  })
+  const key = `trg:new:${Date.now().toString(36)}`
+  tabs.value.push({ key, kind: 'trigger', title: `新建触发器 ${name}`, conn: d.conn, db: d.db!, schema: d.schema, table, template: sql })
+  active.value = key
+}
+function onTriggerSaved(t: Tab, tr: DbTrigger | null) {
+  const prevSchema = t.trigger?.schema ?? t.schema
+  const prevTable = t.trigger?.table ?? t.table
+  if (tr) {
+    t.trigger = tr
+    t.schema = tr.schema
+    t.table = tr.table
+    t.title = tr.name
+    t.template = undefined
+  }
+  refreshGroup(t.conn, t.db, 'triggers', tr?.schema ?? prevSchema)
+  refreshDesignTriggers(t.conn, t.db, tr?.schema ?? prevSchema, tr?.table ?? prevTable)
+}
+function onTriggerToggled(t: Tab, tr: DbTrigger) {
+  t.trigger = tr
+  refreshGroup(t.conn, t.db, 'triggers', tr.schema ?? t.schema)
+  refreshDesignTriggers(t.conn, t.db, tr.schema ?? t.schema, tr.table ?? t.table)
 }
 
 // ---- 保存的查询（这台电脑上，按连接和库）
@@ -515,24 +589,364 @@ async function closeTabs(keys: string[]) {
   }
   const before = tabs.value.findIndex((t) => t.key === active.value)
   tabs.value = tabs.value.filter((t) => !keys.includes(t.key))
-  for (const k of keys) delete refs[k]
+  for (const k of keys) {
+    delete refs[k]
+    loadedTabs.delete(k)
+  }
   if (!tabs.value.some((t) => t.key === active.value)) active.value = tabs.value[Math.min(Math.max(before, 0), tabs.value.length - 1)]?.key ?? ''
   saveTabs()
 }
 
-function onTabsWheel(e: WheelEvent) {
-  if (e.deltaX || !e.deltaY || e.shiftKey || e.ctrlKey || e.metaKey || !(e.target instanceof Element)) return
-  const header = e.target.closest('.el-tabs__header')
-  if (!header || header.parentElement !== e.currentTarget) return
-  const nav = header.querySelector('.el-tabs__nav-wrap.is-scrollable [role="tablist"]')
-  if (!nav) return
+// ---------------------------------------------------------------- 标签栏滚动与拖拽排序
 
-  const scale = e.deltaMode === WheelEvent.DOM_DELTA_LINE ? 16
-    : e.deltaMode === WheelEvent.DOM_DELTA_PAGE ? (nav.parentElement?.clientWidth ?? 1) : 1
-  // 复用 Element Plus 的横向滚动，让滚轮和两端箭头共用同一个偏移量。
-  const scrolled = !nav.dispatchEvent(new WheelEvent('wheel', { deltaX: e.deltaY * scale, cancelable: true }))
-  if (scrolled) e.preventDefault()
+const tabsScrollEl = ref<HTMLElement>()
+const tabsNavEl = ref<HTMLElement>()
+const tabEls = new Map<string, HTMLElement>()
+const tabScrollState = reactive({ overflow: false, canPrev: false, canNext: false })
+let tabsResizeObs: ResizeObserver | null = null
+
+function setTabEl(key: string, el: HTMLElement | null) {
+  if (el) tabEls.set(key, el)
+  else tabEls.delete(key)
 }
+
+function updateTabsScroll() {
+  const el = tabsScrollEl.value
+  if (!el) {
+    tabScrollState.overflow = false
+    tabScrollState.canPrev = false
+    tabScrollState.canNext = false
+    return
+  }
+  const maxScroll = Math.max(0, el.scrollWidth - el.clientWidth)
+  tabScrollState.overflow = maxScroll > 1
+  tabScrollState.canPrev = el.scrollLeft > 1
+  tabScrollState.canNext = el.scrollLeft < maxScroll - 1
+}
+
+function scrollTabsBy(direction: -1 | 1) {
+  const el = tabsScrollEl.value
+  if (!el) return
+  const step = Math.max(120, Math.floor(el.clientWidth * 0.75))
+  el.scrollTo({ left: el.scrollLeft + direction * step, behavior: 'smooth' })
+}
+
+async function scrollActiveTabIntoView() {
+  await nextTick()
+  const scrollEl = tabsScrollEl.value
+  const tabEl = active.value ? tabEls.get(active.value) : undefined
+  if (!scrollEl || !tabEl) return
+  const borderLeft = tabsNavEl.value?.clientLeft ?? 0
+  const left = tabEl.offsetLeft + borderLeft
+  const right = left + tabEl.offsetWidth
+  if (left < scrollEl.scrollLeft) {
+    scrollEl.scrollLeft = Math.max(0, left - 4)
+  } else if (right > scrollEl.scrollLeft + scrollEl.clientWidth) {
+    scrollEl.scrollLeft = right - scrollEl.clientWidth + 4
+  }
+  updateTabsScroll()
+}
+
+function onTabsWheel(e: WheelEvent) {
+  const el = tabsScrollEl.value
+  if (!el || el.scrollWidth <= el.clientWidth + 1) return
+  if (e.ctrlKey || e.metaKey) return
+  const raw = e.deltaX !== 0 ? e.deltaX : e.deltaY
+  if (!raw) return
+  const scale = e.deltaMode === WheelEvent.DOM_DELTA_LINE ? 16
+    : e.deltaMode === WheelEvent.DOM_DELTA_PAGE ? el.clientWidth : 1
+  const prev = el.scrollLeft
+  el.scrollLeft += raw * scale
+  if (el.scrollLeft !== prev || !e.deltaX) e.preventDefault()
+  updateTabsScroll()
+}
+
+const DRAG_THRESHOLD = 5
+const dragState = reactive<{ key: string | null; offsetX: number }>({ key: null, offsetX: 0 })
+let dragPending: {
+  key: string
+  pointerId: number
+  startClientX: number
+  lastClientX: number
+  grabOffsetX: number
+  draggedWidth: number
+  originalOrder: string[]
+  moved: boolean
+  active: boolean
+} | null = null
+let dragAutoScrollRaf = 0
+let dragReorderPending = false
+const flipCleanups = new Map<HTMLElement, number>()
+
+function clearSiblingFlip(el?: HTMLElement) {
+  if (el) {
+    const timer = flipCleanups.get(el)
+    if (timer !== undefined) {
+      window.clearTimeout(timer)
+      flipCleanups.delete(el)
+    }
+    el.style.transition = ''
+    el.style.transform = ''
+    return
+  }
+  for (const [node, timer] of flipCleanups) {
+    window.clearTimeout(timer)
+    node.style.transition = ''
+    node.style.transform = ''
+  }
+  flipCleanups.clear()
+}
+
+function animateSiblingFlip(draggedKey: string, beforeLeft: Map<string, number>) {
+  const movedEls: { el: HTMLElement; delta: number }[] = []
+  for (const t of tabs.value) {
+    if (t.key === draggedKey) continue
+    const el = tabEls.get(t.key)
+    const oldLeft = beforeLeft.get(t.key)
+    if (!el || oldLeft === undefined) continue
+    const delta = oldLeft - el.offsetLeft
+    if (Math.abs(delta) < 0.5) continue
+    clearSiblingFlip(el)
+    el.style.transition = 'none'
+    el.style.transform = `translateX(${delta}px)`
+    movedEls.push({ el, delta })
+  }
+  if (!movedEls.length) return
+  // 触发一次同步回流，使下一帧 transition 生效
+  void movedEls[0].el.offsetWidth
+  for (const { el } of movedEls) {
+    el.style.transition = 'transform 160ms cubic-bezier(0.2, 0, 0, 1)'
+    el.style.transform = ''
+    const timer = window.setTimeout(() => clearSiblingFlip(el), 200)
+    flipCleanups.set(el, timer)
+  }
+}
+
+function stopDragAutoScroll() {
+  if (dragAutoScrollRaf) {
+    cancelAnimationFrame(dragAutoScrollRaf)
+    dragAutoScrollRaf = 0
+  }
+}
+
+function stepDragAutoScroll() {
+  dragAutoScrollRaf = 0
+  if (!dragPending?.active) return
+  const scrollEl = tabsScrollEl.value
+  if (!scrollEl || scrollEl.scrollWidth <= scrollEl.clientWidth + 1) return
+  const sr = scrollEl.getBoundingClientRect()
+  const speed = edgeScrollSpeed(dragPending.lastClientX, sr.left, sr.right)
+  if (!speed) return
+  const prev = scrollEl.scrollLeft
+  scrollEl.scrollLeft += speed
+  if (scrollEl.scrollLeft !== prev) {
+    updateTabsScroll()
+    updateTabDragPosition()
+  }
+  dragAutoScrollRaf = requestAnimationFrame(stepDragAutoScroll)
+}
+
+function ensureDragAutoScroll() {
+  if (dragAutoScrollRaf || !dragPending?.active) return
+  const scrollEl = tabsScrollEl.value
+  if (!scrollEl || scrollEl.scrollWidth <= scrollEl.clientWidth + 1) return
+  const sr = scrollEl.getBoundingClientRect()
+  if (edgeScrollSpeed(dragPending.lastClientX, sr.left, sr.right) !== 0) {
+    dragAutoScrollRaf = requestAnimationFrame(stepDragAutoScroll)
+  }
+}
+
+function computeDraggedLeft(clientX: number, grabOffsetX: number, draggedWidth: number): number | null {
+  const navEl = tabsNavEl.value
+  if (!navEl) return null
+  const navRect = navEl.getBoundingClientRect()
+  const contentX = clientX - navRect.left - navEl.clientLeft
+  const maxLeft = Math.max(0, navEl.clientWidth - draggedWidth)
+  return Math.max(0, Math.min(maxLeft, contentX - grabOffsetX))
+}
+
+function updateTabDragPosition() {
+  if (!dragPending?.active) return
+  const tabEl = tabEls.get(dragPending.key)
+  if (!tabEl) return
+
+  const draggedWidth = tabEl.offsetWidth || dragPending.draggedWidth
+  const grabOffsetX = Math.min(dragPending.grabOffsetX, draggedWidth)
+  const draggedLeft = computeDraggedLeft(dragPending.lastClientX, grabOffsetX, draggedWidth)
+  if (draggedLeft === null) return
+  dragState.offsetX = draggedLeft - tabEl.offsetLeft
+
+  if (dragReorderPending) return
+  const fromIndex = tabs.value.findIndex((t) => t.key === dragPending!.key)
+  if (fromIndex < 0) return
+
+  const spans = tabs.value.map((t) => {
+    const el = tabEls.get(t.key)
+    return { left: el?.offsetLeft ?? 0, width: el?.offsetWidth ?? 0 }
+  })
+  const toIndex = resolveTabDropIndex(spans, fromIndex, draggedLeft, draggedWidth)
+  if (toIndex === fromIndex) return
+
+  const beforeLeft = new Map<string, number>()
+  for (const t of tabs.value) {
+    const el = tabEls.get(t.key)
+    if (el) beforeLeft.set(t.key, el.offsetLeft)
+  }
+
+  const draggedKey = dragPending.key
+  dragPending.moved = true
+  dragReorderPending = true
+  tabs.value = moveTab(tabs.value, fromIndex, toIndex)
+
+  void nextTick(() => {
+    dragReorderPending = false
+    if (dragPending?.active && dragPending.key === draggedKey) {
+      const nextTabEl = tabEls.get(draggedKey)
+      const nextWidth = nextTabEl?.offsetWidth || dragPending.draggedWidth
+      const nextGrab = Math.min(dragPending.grabOffsetX, nextWidth)
+      const nextDraggedLeft = computeDraggedLeft(dragPending.lastClientX, nextGrab, nextWidth)
+      if (nextTabEl && nextDraggedLeft !== null) {
+        dragState.offsetX = nextDraggedLeft - nextTabEl.offsetLeft
+      }
+      animateSiblingFlip(draggedKey, beforeLeft)
+    }
+  })
+}
+
+function onTabDragMove(ev: PointerEvent) {
+  if (!dragPending || ev.pointerId !== dragPending.pointerId) return
+  dragPending.lastClientX = ev.clientX
+  if (!dragPending.active) {
+    if (Math.abs(ev.clientX - dragPending.startClientX) < DRAG_THRESHOLD) return
+    const tabEl = tabEls.get(dragPending.key)
+    if (!tabEl) {
+      finishTabDrag(false)
+      return
+    }
+    const rect = tabEl.getBoundingClientRect()
+    dragPending.active = true
+    dragPending.grabOffsetX = Math.max(0, Math.min(rect.width, dragPending.startClientX - rect.left))
+    dragPending.draggedWidth = rect.width
+    dragState.key = dragPending.key
+    document.body.style.userSelect = 'none'
+  }
+  ev.preventDefault()
+  updateTabDragPosition()
+  ensureDragAutoScroll()
+}
+
+function onTabDragUp(ev: PointerEvent) {
+  if (!dragPending || ev.pointerId !== dragPending.pointerId) return
+  finishTabDrag(false)
+}
+
+function onTabDragKeydown(ev: KeyboardEvent) {
+  if (ev.key === 'Escape' && dragPending?.active) {
+    ev.preventDefault()
+    ev.stopPropagation()
+    finishTabDrag(true)
+  }
+}
+
+function onTabDragBlur() {
+  finishTabDrag(false)
+}
+
+function finishTabDrag(cancel: boolean) {
+  stopDragAutoScroll()
+  window.removeEventListener('pointermove', onTabDragMove)
+  window.removeEventListener('pointerup', onTabDragUp)
+  window.removeEventListener('pointercancel', onTabDragUp)
+  window.removeEventListener('blur', onTabDragBlur)
+  window.removeEventListener('keydown', onTabDragKeydown, true)
+  document.body.style.userSelect = ''
+  clearSiblingFlip()
+
+  const cur = dragPending
+  dragPending = null
+  dragReorderPending = false
+  dragState.key = null
+  dragState.offsetX = 0
+  if (!cur) return
+
+  if (cancel && cur.moved) {
+    const byKey = new Map(tabs.value.map((t) => [t.key, t]))
+    const restored = cur.originalOrder.map((k) => byKey.get(k)).filter((t): t is Tab => !!t)
+    for (const t of tabs.value) {
+      if (!cur.originalOrder.includes(t.key)) restored.push(t)
+    }
+    tabs.value = restored
+  } else if (cur.moved) {
+    saveTabs()
+  }
+  if (cur.active) {
+    void nextTick(() => {
+      updateTabsScroll()
+      void scrollActiveTabIntoView()
+    })
+  }
+}
+
+function onTabPointerDown(e: PointerEvent, key: string) {
+  if (e.button !== 0) return
+  if ((e.target as HTMLElement | null)?.closest('.tab-close')) return
+  tabMenu.value = null
+  offTabMenu?.()
+  active.value = key
+  if (tabs.value.length <= 1) return
+
+  finishTabDrag(false)
+  dragPending = {
+    key,
+    pointerId: e.pointerId,
+    startClientX: e.clientX,
+    lastClientX: e.clientX,
+    grabOffsetX: 0,
+    draggedWidth: 0,
+    originalOrder: tabs.value.map((t) => t.key),
+    moved: false,
+    active: false,
+  }
+  window.addEventListener('pointermove', onTabDragMove)
+  window.addEventListener('pointerup', onTabDragUp)
+  window.addEventListener('pointercancel', onTabDragUp)
+  window.addEventListener('blur', onTabDragBlur)
+  window.addEventListener('keydown', onTabDragKeydown, true)
+}
+
+function onTabKeydown(e: KeyboardEvent, index: number, key: string) {
+  if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+    e.preventDefault()
+    const n = tabs.value.length
+    if (!n) return
+    const nextIdx = (index + (e.key === 'ArrowLeft' ? -1 : 1) + n) % n
+    const nextKey = tabs.value[nextIdx].key
+    active.value = nextKey
+    void nextTick(() => tabEls.get(nextKey)?.focus({ preventScroll: true }))
+  } else if (e.key === 'Delete' || e.key === 'Backspace') {
+    e.preventDefault()
+    void closeTab(key)
+  }
+}
+
+watch(active, (key) => {
+  if (key) loadedTabs.add(key)
+  if (!dragState.key) void scrollActiveTabIntoView()
+}, { immediate: true })
+
+watch(() => tabs.value.map((t) => `${t.key}:${tabLabel(t)}`).join('|'), () => {
+  void nextTick(updateTabsScroll)
+})
+
+watch([tabsScrollEl, tabsNavEl], ([scrollEl, navEl]) => {
+  tabsResizeObs?.disconnect()
+  tabsResizeObs = null
+  if (!scrollEl || typeof ResizeObserver === 'undefined') return
+  tabsResizeObs = new ResizeObserver(() => updateTabsScroll())
+  tabsResizeObs.observe(scrollEl)
+  if (navEl) tabsResizeObs.observe(navEl)
+  void nextTick(updateTabsScroll)
+})
 
 // 标签上的右键菜单
 const tabMenu = ref<{ x: number; y: number; key: string } | null>(null)
@@ -549,11 +963,10 @@ async function fitTabMenu() {
   m.x = Math.max(4, Math.min(m.x, window.innerWidth - w - 4))
   m.y = Math.max(4, Math.min(m.y, window.innerHeight - h - 4))
 }
-function onTabsContext(e: MouseEvent) {
-  const item = (e.target as HTMLElement).closest('.el-tabs__item')
-  const key = item?.id?.replace(/^tab-/, '')
-  if (!key || !tabs.value.some((t) => t.key === key)) return
+function openTabMenu(e: MouseEvent, key: string) {
+  if (!tabs.value.some((t) => t.key === key)) return
   e.preventDefault()
+  finishTabDrag(false)
   offTabMenu?.()
   tabMenu.value = { x: e.clientX, y: e.clientY, key }
   offTabMenu = closeOnOutside((t) => !!tabMenuEl.value?.contains(t), () => { tabMenu.value = null })
@@ -582,7 +995,7 @@ function tabMenuDo(k: string) {
   const pick = { close: [m.key], others: keys.filter((k) => k !== m.key), left: keys.slice(0, i), right: keys.slice(i + 1), all: keys }[k] ?? []
   void closeTabs(pick)
 }
-const whatLabel: Record<DbObjWhat, string> = { all: '对象', table: '表', view: '视图', func: '函数', query: '查询', backup: '备份' }
+const whatLabel: Record<DbObjWhat, string> = { all: '对象', table: '表', view: '视图', func: '函数', trigger: '触发器', query: '查询', backup: '备份' }
 function tabLabel(t: Tab) {
   if (t.kind === 'objects') return `${whatLabel[t.what ?? 'all']} · ${t.db}${t.schema ? '.' + t.schema : ''}`
   if (t.kind === 'redis' || t.kind === 'rcmd') return `${t.title} · ${t.conn.name}`
@@ -645,7 +1058,13 @@ async function fitMenu() {
   m.x = Math.max(4, Math.min(m.x, window.innerWidth - w - 4))
   m.y = Math.max(4, Math.min(m.y, window.innerHeight - h - 4))
 }
-onBeforeUnmount(() => { offMenu?.(); offTabMenu?.() })
+onBeforeUnmount(() => {
+  offMenu?.()
+  offTabMenu?.()
+  finishTabDrag(false)
+  tabsResizeObs?.disconnect()
+  tabsResizeObs = null
+})
 
 const menu = ref<{ x: number; y: number; d: TreeData } | null>(null)
 function onContext(e: MouseEvent, d: TreeData) {
@@ -721,6 +1140,7 @@ const menuItems = computed<{ k: string; t: string; sep?: boolean; off?: boolean;
         case 'tables': return [{ k: 'new-table', t: '新建表…', off: ro }, { k: 'refresh', t: '刷新' }]
         case 'views': return [{ k: 'new-view', t: '新建视图…', off: ro }, { k: 'refresh', t: '刷新' }]
         case 'funcs': return [{ k: 'new-func', t: '新建函数…', off: ro }, { k: 'new-proc', t: '新建存储过程…', off: ro }, { k: 'refresh', t: '刷新' }]
+        case 'triggers': return [{ k: 'new-trigger', t: '新建触发器…', off: ro }, { k: 'refresh', t: '刷新' }]
         case 'queries': return [{ k: 'query', t: '新建查询' }, { k: 'refresh', t: '刷新' }, { k: 'reveal', t: '打开所在文件夹', sep: true }]
         default: return [{ k: 'backup', t: '新建备份' }, { k: 'refresh', t: '刷新' }, { k: 'reveal', t: '打开所在文件夹', sep: true }]
       }
@@ -728,6 +1148,16 @@ const menuItems = computed<{ k: string; t: string; sep?: boolean; off?: boolean;
       return [
         { k: 'open', t: '打开' }, { k: 'run', t: '运行（在查询窗口里）' }, { k: 'copy-name', t: '复制名称', sep: true },
         { k: 'drop-routine', t: d.routine?.type === 'procedure' ? '删除存储过程…' : '删除函数…', danger: true, off: ro, sep: true },
+      ]
+    case 'trigger':
+      return [
+        { k: 'open', t: '打开' },
+        ...(d.trigger?.table ? [{ k: 'open-trigger-table', t: `设计所属表（${d.trigger.table}）`, off: ro }] : []),
+        ...(d.conn.kind === 'postgres'
+          ? [{ k: d.trigger?.enabled === false ? 'enable-trigger' : 'disable-trigger', t: d.trigger?.enabled === false ? '启用触发器…' : '禁用触发器…', off: ro, sep: true }]
+          : []),
+        { k: 'copy-name', t: '复制名称', sep: d.conn.kind !== 'postgres' },
+        { k: 'drop-trigger', t: '删除触发器…', danger: true, off: ro, sep: true },
       ]
     case 'savedq':
       return [
@@ -741,7 +1171,7 @@ const menuItems = computed<{ k: string; t: string; sep?: boolean; off?: boolean;
       ]
     default:
       return [
-        { k: 'open', t: '打开' }, ...(d.type === 'table' ? [{ k: 'design', t: '设计表', off: ro }] : []), { k: 'select', t: '新建查询（SELECT）' },
+        { k: 'open', t: '打开' }, ...(d.type === 'table' ? [{ k: 'design', t: '设计表', off: ro }, { k: 'new-trigger', t: '新建触发器…', off: ro }] : []), { k: 'select', t: '新建查询（SELECT）' },
         { k: 'rename', t: '重命名…', off: ro, sep: true }, { k: 'copy-name', t: '复制名称' },
         ...(d.type === 'table' ? [{ k: 'migrate', t: '数据库迁移…', sep: true }] : []),
         ...(d.type === 'table' ? [{ k: 'export-struct', t: '导出结构', sep: true }, { k: 'export-dump', t: '导出结构和数据' }] : [{ k: 'export-struct', t: '导出视图定义', sep: true }]),
@@ -933,11 +1363,16 @@ async function doAction(d: TreeData, k: string) {
     }
     case 'new-func': return newRoutine(d, 'function')
     case 'new-proc': return newRoutine(d, 'procedure')
+    case 'new-trigger': return newTrigger(d)
     case 'open':
       if (d.type === 'rdb') return openRedis(d.conn, d.db!)
       if (d.type === 'func') return openRoutine(d.conn, d.db!, d.routine!)
+      if (d.type === 'trigger') return openTrigger(d.conn, d.db!, d.trigger!)
       if (d.type === 'savedq') return openSavedQuery(d.conn, d.db!, d.name!)
       return openTable(d)
+    case 'open-trigger-table':
+      if (d.trigger?.table) return openDesign(d.conn, d.db!, d.trigger.schema || d.schema, d.trigger.table)
+      return
     case 'run': return openQuery(d.conn, d.db, routineCallSql(d.conn.kind, d.routine!))
     case 'drop-routine': {
       const r = d.routine!
@@ -945,6 +1380,43 @@ async function doAction(d: TreeData, k: string) {
       if (ok) {
         const key = routineKey(d.conn, d.db!, r)
         if (tabs.value.some((t) => t.key === key)) await closeTab(key)
+      }
+      return
+    }
+    case 'enable-trigger':
+    case 'disable-trigger': {
+      const tr = d.trigger!
+      const enable = k === 'enable-trigger'
+      const ok = await runOp(
+        { ...d, schema: tr.schema || d.schema },
+        k,
+        [tr.name, tr.table],
+        `${enable ? '启用' : '禁用'}触发器 ${tr.name}`,
+        parentId(d),
+      )
+      if (ok) {
+        const key = triggerKey(d.conn, d.db!, tr)
+        const open = tabs.value.find((t) => t.key === key)
+        if (open?.trigger) open.trigger = { ...open.trigger, enabled: enable }
+        refs[key]?.reload?.()
+        refreshDesignTriggers(d.conn, d.db!, tr.schema || d.schema, tr.table)
+      }
+      return
+    }
+    case 'drop-trigger': {
+      const tr = d.trigger!
+      const args = d.conn.kind === 'mysql' ? [tr.name] : [tr.name, tr.table]
+      const ok = await runOp(
+        { ...d, schema: tr.schema || d.schema },
+        'drop-trigger',
+        args,
+        `删除触发器 ${tr.name}`,
+        parentId(d),
+      )
+      if (ok) {
+        const key = triggerKey(d.conn, d.db!, tr)
+        if (tabs.value.some((t) => t.key === key)) await closeTab(key)
+        refreshDesignTriggers(d.conn, d.db!, tr.schema || d.schema, tr.table)
       }
       return
     }
@@ -971,7 +1443,11 @@ async function doAction(d: TreeData, k: string) {
       await navigator.clipboard.writeText(d.name ?? d.schema ?? d.db ?? '')
       return void ElMessage.success({ message: '已复制', duration: 1200 })
     case 'truncate': return runOp(d, 'truncate', [d.name!], `清空表 ${d.name}`, parentId(d))
-    case 'drop-table': return runOp(d, 'drop-table', [d.name!], `删除表 ${d.name}`, parentId(d))
+    case 'drop-table': {
+      const ok = await runOp(d, 'drop-table', [d.name!], `删除表 ${d.name}`, parentId(d))
+      if (ok) refreshGroup(d.conn, d.db!, 'triggers', d.schema)
+      return
+    }
     case 'drop-view': return runOp(d, 'drop-view', [d.name!], `删除视图 ${d.name}`, parentId(d))
   }
 }
@@ -980,7 +1456,7 @@ function parentId(d: TreeData) {
   const n = tree.value?.getNode(d.id) as Node | undefined
   const p = (n?.parent?.data as TreeData | undefined)?.id
   if (p) return p
-  const byType: Record<string, GroupKind> = { table: 'tables', view: 'views', func: 'funcs', savedq: 'queries', backup: 'backups' }
+  const byType: Record<string, GroupKind> = { table: 'tables', view: 'views', func: 'funcs', trigger: 'triggers', savedq: 'queries', backup: 'backups' }
   const g = byType[d.type]
   return g ? groupNodeId(d.conn, d.db!, g, d.schema) : `d:${d.conn.id}:${d.db}`
 }
@@ -1061,6 +1537,12 @@ watch(dbOpen, (open) => {
   if (open) {
     void refreshDbOpened().catch(() => {})
     pollTimer = window.setInterval(() => void refreshDbOpened().catch(() => {}), 20000)
+    void nextTick(() => {
+      updateTabsScroll()
+      void scrollActiveTabIntoView()
+    })
+  } else {
+    finishTabDrag(false)
   }
 }, { immediate: true })
 onBeforeUnmount(() => clearInterval(pollTimer))
@@ -1076,11 +1558,7 @@ function isLive(d: TreeData) {
   return false
 }
 function nodeTitle(d: TreeData) {
-  if (d.type === 'conn') {
-    if (d.conn.kind === 'sqlite') return d.conn.file ?? d.conn.name
-    const where = `${kindLabel[d.conn.kind]} · ${d.conn.user ? d.conn.user + '@' : ''}${d.conn.container ? '容器 ' + d.conn.container : d.conn.host + ':' + d.conn.port}${d.conn.via ? ' · 经 ' + (d.conn.via.title || d.conn.via.target) : ''}`
-    return `${where}\n${dbOpened[d.conn.id] ? '已连接（10 分钟没用自动断开）' : '没有连接：展开时连接'}`
-  }
+  if (d.type === 'conn') return formatDbConnTitle(d.conn, !!dbOpened[d.conn.id])
   if (d.type === 'db') return isDbOpened(d.conn.id, d.db!) ? '已打开' : '没有打开：展开时打开'
   return d.hint ?? ''
 }
@@ -1096,9 +1574,9 @@ onMounted(async () => {
 })
 
 function nodeIcon(d: TreeData) {
-  if (d.type === 'grp') return { tables: Grid, views: View, funcs: Grid, queries: Document, backups: Box }[d.group!]
+  if (d.type === 'grp') return { tables: Grid, views: View, funcs: Grid, triggers: Grid, queries: Document, backups: Box }[d.group!]
   if (d.type === 'db' && isLive(d)) return FolderOpened
-  return { conn: Coin, db: Folder, schema: Folder, grp: Folder, table: Grid, view: View, func: Grid, savedq: Document, backup: Box, rdb: Folder, none: Document }[d.type]
+  return { conn: Coin, db: Folder, schema: Folder, grp: Folder, table: Grid, view: View, func: Grid, trigger: Grid, savedq: Document, backup: Box, rdb: Folder, none: Document }[d.type]
 }
 </script>
 
@@ -1139,6 +1617,7 @@ function nodeIcon(d: TreeData) {
             <template #default="{ data }">
               <span class="node" :class="[data.type, { system: data.system, live: isLive(data) }]" :title="nodeTitle(data)">
                 <span v-if="data.type === 'func' || (data.type === 'grp' && data.group === 'funcs')" class="ni fx">ƒ</span>
+                <span v-else-if="data.type === 'trigger' || (data.type === 'grp' && data.group === 'triggers')" class="ni trg">⚡</span>
                 <el-icon v-else class="ni"><component :is="nodeIcon(data)" /></el-icon>
                 <span class="nl">{{ data.label }}</span>
                 <span v-if="data.type === 'conn' && dbOpened[data.conn.id]" class="dot" />
@@ -1155,88 +1634,180 @@ function nodeIcon(d: TreeData) {
       <main class="main">
         <div v-if="!tabs.length" class="welcome">
           <h3>数据库</h3>
-          <p>左边点一个库列出里面的表，库下面还有视图、函数、保存的查询和备份；点一张表看数据；右键连接、库、表有更多操作（新建查询、新建表、导出……）。Redis 点一个库看里面的键，右键有命令行。</p>
+          <p>左边点一个库列出里面的表，库下面还有视图、函数、触发器、保存的查询和备份；点一张表看数据；右键连接、库、表有更多操作（新建查询、新建表、新建触发器、导出……）。Redis 点一个库看里面的键，右键有命令行。</p>
           <p>经服务器连的数据库走 SSH 转发，不用在防火墙上开放数据库端口。</p>
           <div class="welcome-btns">
             <el-button type="primary" :icon="Plus" @click="connDialog = { kind: 'mysql', savePassword: true }">新建连接</el-button>
             <el-button v-if="defaultSQLConn" @click="openQuery(defaultSQLConn)">打开查询窗口</el-button>
           </div>
         </div>
-        <el-tabs v-else v-model="active" type="card" closable class="tabs" @tab-remove="closeTab" @contextmenu="onTabsContext" @wheel="onTabsWheel">
-          <el-tab-pane v-for="t in tabs" :key="t.key" :name="t.key" lazy>
-            <template #label>
-              <span :title="tabTip(t)" class="tl">
-                <el-icon><List v-if="t.kind === 'objects'" /><EditPen v-else-if="t.kind === 'routine'" /><Grid v-else-if="t.kind === 'table'" /><Document v-else-if="t.kind === 'query'" /><Key v-else-if="t.kind === 'redis'" /><Monitor v-else-if="t.kind === 'rcmd'" /><Folder v-else /></el-icon>
-                {{ tabLabel(t) }}
-              </span>
-            </template>
-            <DbObjects
-              v-if="t.kind === 'objects'"
-              :ref="(el) => (refs[t.key] = el as never)"
-              :conn="t.conn"
-              :db="t.db"
-              :schema="t.schema"
-              :what="t.what ?? 'all'"
-              @open="(x: DbObjItem) => openObjItem(t, x)"
-              @action="(k: string, x: DbObjItem | null) => doAction(objNode(t, x), k)"
-              @context="(e: MouseEvent, x: DbObjItem) => onContext(e, objNode(t, x))"
-            />
-            <DbBrowseTable
-              v-else-if="t.kind === 'table' && dbCapabilities[t.conn.kind].sql && dbCapabilities[t.conn.kind].limitedDesktop"
-              :ref="(el) => (refs[t.key] = el as never)"
-              :conn="t.conn" :db="t.db" :schema="t.schema" :table="t.table!"
-              @query="(sql: string) => openQuery(t.conn, t.db, sql + ';\n')"
-            />
-            <DbMongoDocuments
-              v-else-if="t.kind === 'table' && t.conn.kind === 'mongodb'"
-              :ref="(el) => (refs[t.key] = el as never)"
-              :conn="t.conn" :db="t.db" :collection="t.table!"
-            />
-            <DbTableView
-              v-else-if="t.kind === 'table'"
-              :ref="(el) => (refs[t.key] = el as never)"
-              :conn="t.conn"
-              :db="t.db"
-              :schema="t.schema"
-              :table="t.table!"
-              :view="t.view"
-              @design="openDesign(t.conn, t.db, t.schema, t.table)"
-              @query="(sql: string) => openQuery(t.conn, t.db, sql + ';\n')"
-            />
-            <DbQuery
-              v-else-if="t.kind === 'query'"
-              :conn="t.conn"
-              :db="t.db"
-              :sql="t.sql ?? ''"
-              :sid="t.sid!"
-              :saved="t.saved"
-              :dirty="queryDirty(t)"
-              @save="(as: boolean) => saveQueryTab(t, as)"
-              @update:sql="(s: string) => { t.sql = s; saveTabs() }"
-              @update:db="(d: string) => { t.db = d; saveTabs() }"
-            />
-            <DbRedis
-              v-else-if="t.kind === 'redis'"
-              :ref="(el) => (refs[t.key] = el as never)"
-              :conn="t.conn"
-              :db="t.db"
-              @console="openRedisConsole(t.conn, t.db)"
-              @changed="redisChanged(t)"
-            />
-            <DbRedisConsole v-else-if="t.kind === 'rcmd'" :conn="t.conn" :db="t.db" :sid="t.sid!" @update:db="(d: string) => (t.db = d)" />
-            <DbRoutineEditor
-              v-else-if="t.kind === 'routine'"
-              :ref="(el) => (refs[t.key] = el as never)"
-              :conn="t.conn"
-              :db="t.db"
-              :routine="t.routine"
-              :template="t.template"
-              @saved="(r: DbRoutine | null) => onRoutineSaved(t, r)"
-              @run="(r: DbRoutine) => openQuery(t.conn, t.db, routineCallSql(t.conn.kind, r))"
-            />
-            <DbDesign v-else :conn="t.conn" :db="t.db" :schema="t.schema" :table="t.table" @saved="(n: string, s?: string) => onDesignSaved(t, n, s)" />
-          </el-tab-pane>
-        </el-tabs>
+        <div v-else class="tabs">
+          <div class="tabs-header" :class="{ 'is-dragging': !!dragState.key }" @wheel="onTabsWheel">
+            <div class="tabs-nav-wrap" :class="{ 'is-scrollable': tabScrollState.overflow }">
+              <button
+                v-if="tabScrollState.overflow"
+                type="button"
+                class="tabs-nav-btn tabs-nav-prev"
+                :class="{ 'is-disabled': !tabScrollState.canPrev }"
+                :disabled="!tabScrollState.canPrev"
+                aria-label="向左滚动标签"
+                @click="scrollTabsBy(-1)"
+              >
+                <el-icon><ArrowLeft /></el-icon>
+              </button>
+              <div ref="tabsScrollEl" class="tabs-scroll" @scroll.passive="updateTabsScroll">
+                <div ref="tabsNavEl" class="tabs-nav" role="tablist">
+                  <div
+                    v-for="(t, i) in tabs"
+                    :key="t.key"
+                    :ref="(el) => setTabEl(t.key, el as HTMLElement | null)"
+                    :id="`tab-${t.key}`"
+                    class="tab-item"
+                    :class="{ 'is-active': t.key === active, 'is-dragging': dragState.key === t.key }"
+                    :style="dragState.key === t.key ? { transform: `translateX(${dragState.offsetX}px)` } : undefined"
+                    role="tab"
+                    :aria-selected="t.key === active"
+                    :aria-controls="`pane-${t.key}`"
+                    :tabindex="t.key === active ? 0 : -1"
+                    @pointerdown="onTabPointerDown($event, t.key)"
+                    @mousedown.middle.prevent="closeTab(t.key)"
+                    @contextmenu="openTabMenu($event, t.key)"
+                    @keydown="onTabKeydown($event, i, t.key)"
+                  >
+                    <span :title="tabTip(t)" class="tl">
+                      <span v-if="t.kind === 'trigger'" class="tl-trg">⚡</span>
+                      <el-icon v-else><List v-if="t.kind === 'objects'" /><EditPen v-else-if="t.kind === 'routine'" /><Grid v-else-if="t.kind === 'table'" /><Document v-else-if="t.kind === 'query'" /><Key v-else-if="t.kind === 'redis'" /><Monitor v-else-if="t.kind === 'rcmd'" /><Folder v-else /></el-icon>
+                      {{ tabLabel(t) }}
+                    </span>
+                    <button
+                      type="button"
+                      class="tab-close"
+                      aria-label="关闭标签"
+                      @pointerdown.stop
+                      @click.stop="closeTab(t.key)"
+                    >
+                      <el-icon><Close /></el-icon>
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <button
+                v-if="tabScrollState.overflow"
+                type="button"
+                class="tabs-nav-btn tabs-nav-next"
+                :class="{ 'is-disabled': !tabScrollState.canNext }"
+                :disabled="!tabScrollState.canNext"
+                aria-label="向右滚动标签"
+                @click="scrollTabsBy(1)"
+              >
+                <el-icon><ArrowRight /></el-icon>
+              </button>
+            </div>
+          </div>
+          <div class="tabs-content">
+            <div
+              v-for="t in tabs"
+              :key="t.key"
+              v-show="t.key === active"
+              :id="`pane-${t.key}`"
+              class="tab-pane"
+              role="tabpanel"
+              :aria-labelledby="`tab-${t.key}`"
+              :aria-hidden="t.key !== active"
+            >
+              <template v-if="loadedTabs.has(t.key)">
+                <DbObjects
+                  v-if="t.kind === 'objects'"
+                  :ref="(el) => (refs[t.key] = el as never)"
+                  :conn="t.conn"
+                  :db="t.db"
+                  :schema="t.schema"
+                  :what="t.what ?? 'all'"
+                  @open="(x: DbObjItem) => openObjItem(t, x)"
+                  @action="(k: string, x: DbObjItem | null) => doAction(objNode(t, x), k)"
+                  @context="(e: MouseEvent, x: DbObjItem) => onContext(e, objNode(t, x))"
+                />
+                <DbBrowseTable
+                  v-else-if="t.kind === 'table' && dbCapabilities[t.conn.kind].sql && dbCapabilities[t.conn.kind].limitedDesktop"
+                  :ref="(el) => (refs[t.key] = el as never)"
+                  :conn="t.conn" :db="t.db" :schema="t.schema" :table="t.table!"
+                  @query="(sql: string) => openQuery(t.conn, t.db, sql + ';\n')"
+                />
+                <DbMongoDocuments
+                  v-else-if="t.kind === 'table' && t.conn.kind === 'mongodb'"
+                  :ref="(el) => (refs[t.key] = el as never)"
+                  :conn="t.conn" :db="t.db" :collection="t.table!"
+                />
+                <DbTableView
+                  v-else-if="t.kind === 'table'"
+                  :ref="(el) => (refs[t.key] = el as never)"
+                  :conn="t.conn"
+                  :db="t.db"
+                  :schema="t.schema"
+                  :table="t.table!"
+                  :view="t.view"
+                  @design="openDesign(t.conn, t.db, t.schema, t.table)"
+                  @query="(sql: string) => openQuery(t.conn, t.db, sql + ';\n')"
+                />
+                <DbQuery
+                  v-else-if="t.kind === 'query'"
+                  :conn="t.conn"
+                  :db="t.db"
+                  :sql="t.sql ?? ''"
+                  :sid="t.sid!"
+                  :saved="t.saved"
+                  :dirty="queryDirty(t)"
+                  @save="(as: boolean) => saveQueryTab(t, as)"
+                  @update:sql="(s: string) => { t.sql = s; saveTabs() }"
+                  @update:db="(d: string) => { t.db = d; saveTabs() }"
+                />
+                <DbRedis
+                  v-else-if="t.kind === 'redis'"
+                  :ref="(el) => (refs[t.key] = el as never)"
+                  :conn="t.conn"
+                  :db="t.db"
+                  @console="openRedisConsole(t.conn, t.db)"
+                  @changed="redisChanged(t)"
+                />
+                <DbRedisConsole v-else-if="t.kind === 'rcmd'" :conn="t.conn" :db="t.db" :sid="t.sid!" @update:db="(d: string) => (t.db = d)" />
+                <DbRoutineEditor
+                  v-else-if="t.kind === 'routine'"
+                  :ref="(el) => (refs[t.key] = el as never)"
+                  :conn="t.conn"
+                  :db="t.db"
+                  :routine="t.routine"
+                  :template="t.template"
+                  @saved="(r: DbRoutine | null) => onRoutineSaved(t, r)"
+                  @run="(r: DbRoutine) => openQuery(t.conn, t.db, routineCallSql(t.conn.kind, r))"
+                />
+                <DbTriggerEditor
+                  v-else-if="t.kind === 'trigger'"
+                  :ref="(el) => (refs[t.key] = el as never)"
+                  :conn="t.conn"
+                  :db="t.db"
+                  :schema="t.schema"
+                  :table="t.table"
+                  :trigger="t.trigger"
+                  :template="t.template"
+                  @saved="(tr: DbTrigger | null) => onTriggerSaved(t, tr)"
+                  @toggled="(tr: DbTrigger) => onTriggerToggled(t, tr)"
+                />
+                <DbDesign
+                  v-else
+                  :ref="(el) => (refs[t.key] = el as never)"
+                  :conn="t.conn"
+                  :db="t.db"
+                  :schema="t.schema"
+                  :table="t.table"
+                  @saved="(n: string, s?: string) => onDesignSaved(t, n, s)"
+                  @open-trigger="(tr: DbTrigger) => openTrigger(t.conn, t.db, tr)"
+                  @new-trigger="(o: { table: string; schema?: string }) => newTrigger({ conn: t.conn, db: t.db, schema: o.schema ?? t.schema }, o.table)"
+                  @triggers-changed="refreshGroup(t.conn, t.db, 'triggers', t.schema)"
+                />
+              </template>
+            </div>
+          </div>
+        </div>
         <el-button class="close" link :icon="Close" title="关闭（数据库连接留着，10 分钟没用自动断开）" @click="dbOpen = false" />
       </main>
     </div>
@@ -1396,6 +1967,17 @@ html .db-drawer.el-drawer {
   font-family: Georgia, 'Times New Roman', serif;
   color: var(--el-color-primary);
 }
+.ni.trg {
+  width: 1em;
+  text-align: center;
+  font-size: 12px;
+  color: var(--el-color-warning);
+}
+.tl-trg {
+  font-size: 12px;
+  line-height: 1;
+  color: var(--el-color-warning);
+}
 .node.system .nl {
   color: var(--el-text-color-secondary);
 }
@@ -1463,19 +2045,181 @@ html .db-drawer.el-drawer {
   margin-top: 14px;
 }
 .tabs {
+  --db-tabs-header-height: 39px;
   height: 100%;
   display: flex;
   flex-direction: column;
 }
-.tabs :deep(.el-tabs__header) {
+.tabs-header {
   margin: 0;
   padding: 4px 44px 0 6px;
+  border-bottom: 1px solid var(--el-border-color-light);
+  box-sizing: border-box;
+  flex-shrink: 0;
 }
-.tabs :deep(.el-tabs__content) {
+.tabs-header.is-dragging {
+  cursor: grabbing;
+  user-select: none;
+}
+.tabs-nav-wrap {
+  position: relative;
+  margin-bottom: -1px;
+  display: flex;
+  align-items: stretch;
+  min-width: 0;
+}
+.tabs-nav-wrap.is-scrollable {
+  padding: 0 20px;
+}
+.tabs-nav-btn {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 20px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  z-index: 4;
+}
+.tabs-nav-btn:hover:not(.is-disabled) {
+  color: var(--el-color-primary);
+}
+.tabs-nav-btn.is-disabled {
+  color: var(--el-text-color-disabled);
+  cursor: not-allowed;
+}
+.tabs-nav-prev {
+  left: 0;
+}
+.tabs-nav-next {
+  right: 0;
+}
+.tabs-scroll {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+.tabs-scroll::-webkit-scrollbar {
+  display: none;
+}
+.tabs-nav {
+  display: flex;
+  flex-shrink: 0;
+  align-items: stretch;
+  position: relative;
+  border: 1px solid var(--el-border-color-light);
+  border-bottom: none;
+  border-radius: 4px 4px 0 0;
+  box-sizing: border-box;
+  white-space: nowrap;
+}
+.tab-item {
+  height: var(--db-tabs-header-height);
+  box-sizing: border-box;
+  padding: 0 20px;
+  font-size: var(--el-font-size-base, 14px);
+  font-weight: 500;
+  color: var(--el-text-color-primary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  position: relative;
+  cursor: pointer;
+  user-select: none;
+  border-bottom: 1px solid transparent;
+  transition: color 0.2s cubic-bezier(0.645, 0.045, 0.355, 1), padding 0.2s cubic-bezier(0.645, 0.045, 0.355, 1);
+}
+.tab-item + .tab-item::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 1px;
+  width: 1px;
+  background: var(--el-border-color-light);
+  pointer-events: none;
+}
+.tab-item:focus,
+.tab-item:focus:active {
+  outline: none;
+}
+.tab-item:focus-visible {
+  box-shadow: 0 0 2px 2px var(--el-color-primary) inset;
+  border-radius: 3px;
+}
+.tab-item:hover {
+  color: var(--el-color-primary);
+}
+.tabs-header:not(.is-dragging) .tab-item:not(.is-active):hover {
+  padding-left: 13px;
+  padding-right: 13px;
+}
+.tab-item.is-active {
+  color: var(--el-color-primary);
+  border-bottom-color: var(--el-bg-color);
+}
+.tab-item.is-dragging {
+  z-index: 3;
+  cursor: grabbing;
+  background: var(--el-bg-color);
+  border-bottom-color: var(--el-bg-color);
+  border-radius: 4px 4px 0 0;
+  box-shadow: inset 1px 0 0 var(--el-border-color), inset -1px 0 0 var(--el-border-color), inset 0 1px 0 var(--el-border-color), 0 2px 8px rgba(0, 0, 0, 0.12);
+  transition: none !important;
+}
+.tab-item.is-dragging::before {
+  display: none;
+}
+.tab-item.is-dragging .tab-close {
+  transition: none !important;
+}
+.tab-close {
+  width: 0;
+  height: 14px;
+  padding: 0;
+  margin-left: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  opacity: 0;
+  cursor: pointer;
+  position: relative;
+  right: -2px;
+  transition: width 0.2s cubic-bezier(0.645, 0.045, 0.355, 1), opacity 0.2s, margin-left 0.2s, background-color 0.15s, color 0.15s;
+}
+.tab-item.is-active .tab-close,
+.tabs-header:not(.is-dragging) .tab-item:hover .tab-close {
+  width: 14px;
+  margin-left: 5px;
+  opacity: 1;
+}
+.tab-close:hover {
+  background-color: var(--el-text-color-placeholder);
+  color: #fff;
+}
+.tabs-content {
   flex: 1;
   min-height: 0;
+  position: relative;
+  overflow: hidden;
 }
-.tabs :deep(.el-tab-pane) {
+.tab-pane {
   height: 100%;
 }
 .tl {

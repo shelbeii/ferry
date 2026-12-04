@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { connFromSoftware, dbRequestFromSoftware, formatReply, isDbSoftware, nextQueryTitle, passwordEnv, ttlText } from './db'
+import { buildTriggerTemplate, connFromSoftware, dbRequestFromSoftware, formatDbConnTitle, formatReply, isDbSoftware, nextQueryTitle, parseTriggerHead, passwordEnv, ttlText, type DbConn } from './db'
 import { statementAt } from './editor/sqlEditor'
 import type { Software } from './ferry'
 
@@ -101,5 +101,83 @@ describe('nextQueryTitle', () => {
   })
   it('存过名字的、表、命令行不占编号', () => {
     expect(nextQueryTitle(['users', '命令行', '查询 10 备份', '慢查询'])).toBe('查询 1')
+  })
+})
+
+describe('formatDbConnTitle', () => {
+  it('在首行显示完整连接名称并保留连接地址与状态', () => {
+    const conn: DbConn = {
+      id: 'c1',
+      name: '162.168.1.10-中原-郑-分-站-临时',
+      kind: 'mysql',
+      host: '127.0.0.1',
+      port: 3306,
+      user: 'root',
+      via: { config: 'D:/ferry.yaml', target: 'tunnel-162', title: '162.168.1.10-三门峡' },
+    }
+    expect(formatDbConnTitle(conn, true)).toBe(
+      '162.168.1.10-中原-郑-分-站-临时\nMySQL / MariaDB · root@127.0.0.1:3306 · 经 162.168.1.10-三门峡\n已连接（10 分钟没用自动断开）',
+    )
+    expect(formatDbConnTitle(conn, false)).toContain('没有连接：展开时连接')
+  })
+
+  it('SQLite 连接同时显示完整名称、文件路径与状态', () => {
+    const conn: DbConn = { id: 's1', name: '本地业务库（完整名称）', kind: 'sqlite', host: '', port: 0, user: '', file: '/data/app.db' }
+    expect(formatDbConnTitle(conn, false)).toBe('本地业务库（完整名称）\nSQLite · /data/app.db\n没有连接：展开时连接')
+
+    const remote: DbConn = {
+      id: 's2', name: '线上 PocketBase', kind: 'sqlite', host: '', port: 0, user: '',
+      file: '/opt/pb/data.db', via: { config: 'D:/ferry.yaml', target: 'prod', title: '生产机' }, readOnly: true,
+    }
+    expect(formatDbConnTitle(remote, true)).toBe('线上 PocketBase\nSQLite · /opt/pb/data.db · 经 生产机\n已连接（10 分钟没用自动断开）')
+  })
+})
+
+describe('parseTriggerHead & buildTriggerTemplate', () => {
+  it('解析 MySQL 与 PostgreSQL 触发器头部（含 DEFINER、注释、模式与引号）', () => {
+    expect(parseTriggerHead('CREATE TRIGGER `trg_u_ins` BEFORE INSERT ON `users` FOR EACH ROW BEGIN SET NEW.a = 1; END')).toEqual({
+      name: 'trg_u_ins',
+      table: 'users',
+      schema: undefined,
+    })
+    expect(parseTriggerHead('-- 注释\n/* 块注释 */\nCREATE DEFINER=`root`@`%` TRIGGER `shop`.`trg_orders` AFTER UPDATE ON `shop`.`orders` FOR EACH ROW SET @x = 1')).toEqual({
+      name: 'trg_orders',
+      table: 'orders',
+      schema: 'shop',
+    })
+    expect(parseTriggerHead('CREATE OR REPLACE TRIGGER "trg_audit" AFTER INSERT OR UPDATE ON "audit"."orders" FOR EACH ROW EXECUTE FUNCTION audit.fn()')).toEqual({
+      name: 'trg_audit',
+      table: 'orders',
+      schema: 'audit',
+    })
+    expect(parseTriggerHead('CREATE CONSTRAINT TRIGGER trg_c AFTER DELETE ON public.items FOR EACH ROW EXECUTE PROCEDURE fn()')).toEqual({
+      name: 'trg_c',
+      table: 'items',
+      schema: 'public',
+    })
+    expect(parseTriggerHead('SELECT * FROM users')).toBeNull()
+    expect(parseTriggerHead('CREATE TABLE t (id INT)')).toBeNull()
+  })
+
+  it('生成 MySQL 与 PostgreSQL 触发器模板并能被 parseTriggerHead 正确解析', () => {
+    const mySql = buildTriggerTemplate('mysql', { name: 'trg_orders_ins', table: 'orders', timing: 'BEFORE', event: 'INSERT' })
+    expect(mySql).toContain('CREATE TRIGGER `trg_orders_ins`')
+    expect(mySql).toContain('BEFORE INSERT ON `orders`')
+    expect(mySql).toContain('FOR EACH ROW')
+    expect(parseTriggerHead(mySql)).toEqual({ name: 'trg_orders_ins', table: 'orders', schema: undefined })
+
+    const pgSql = buildTriggerTemplate('postgres', {
+      name: 'trg_orders_del',
+      schema: 'audit',
+      table: 'orders',
+      timing: 'AFTER',
+      event: 'DELETE',
+      orientation: 'STATEMENT',
+    })
+    expect(pgSql).toContain('CREATE TRIGGER "trg_orders_del"')
+    expect(pgSql).toContain('AFTER DELETE ON "audit"."orders"')
+    expect(pgSql).toContain('FOR EACH STATEMENT')
+    expect(pgSql).toContain('EXECUTE FUNCTION')
+    expect(parseTriggerHead(pgSql)).toEqual({ name: 'trg_orders_del', table: 'orders', schema: 'audit' })
   })
 })
