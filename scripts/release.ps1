@@ -83,7 +83,7 @@ $branch = (Invoke-Git -GitArgs @('rev-parse', '--abbrev-ref', 'HEAD')).Trim()
 if ($branch -ne 'main') { Fail "现在在 $branch 分支：请切到 main 再发布" }
 $dirty = @(Invoke-Git -GitArgs @('status', '--porcelain', '--untracked-files=no'))
 if ($dirty) { Fail "有还没提交的修改，先提交（发布的是已提交的代码）：`n$($dirty -join "`n")" }
-$untracked = @(Invoke-Git -GitArgs @('ls-files', '--others', '--exclude-standard') | Where-Object { $_ -notlike '.claude/*' })
+$untracked = @(Invoke-Git -GitArgs @('ls-files', '--others', '--exclude-standard') | Where-Object { $_ -notlike '.claude/*' -and $_ -notlike '.agents/*' })
 if ($untracked) { Fail "有尚未加入提交的文件：`n$($untracked -join "`n")`n请提交需要发布的文件，或将本地文件加入忽略规则" }
 
 # ---- 和 GitHub 上的比较

@@ -136,8 +136,9 @@ try {
     Assert (-not (Test-Git -GitArgs @('-C', $f.Repo, 'ls-remote', '--tags', 'origin', 'refs/tags/v1.2.3'))) 'DryRun does not push a tag'
 
     Write-TestFile (Join-Path $f.Repo '.claude\local.txt') 'Local tool state'
+    Write-TestFile (Join-Path $f.Repo '.agents\hooks.json') '{}'
     Run-Release $f @('-DryRun') 0
-    Assert $true 'Local .claude files do not block release'
+    Assert $true 'Local .claude and .agents files do not block release'
     Write-TestFile (Join-Path $f.Repo 'new.go') 'package main'
     Run-Release $f @('-DryRun') 1
     Remove-Item -LiteralPath (Join-Path $f.Repo 'new.go')
