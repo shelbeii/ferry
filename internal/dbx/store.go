@@ -296,10 +296,12 @@ func Save(c Conn, password, aiPassword *string) (*Conn, error) {
 		}
 	}
 	found := false
+	var prev Conn
 	usesCredentials := c.Kind != SQLite
 	if c.ID != "" {
 		for i := range cs {
 			if cs[i].ID == c.ID {
+				prev = cs[i]
 				c.Created = cs[i].Created
 				usesCredentials = usesCredentials || cs[i].Kind != SQLite
 				cs[i] = c
@@ -317,8 +319,10 @@ func Save(c Conn, password, aiPassword *string) (*Conn, error) {
 	if usesCredentials {
 		switch {
 		case !c.SavePassword:
-			if err := secret.Delete(PasswordAccount(c.ID)); err != nil {
-				return nil, err
+			if found && prev.Kind != SQLite && prev.SavePassword {
+				if err := secret.Delete(PasswordAccount(c.ID)); err != nil {
+					return nil, err
+				}
 			}
 		case password != nil && *password != "":
 			if err := secret.SetLabeled(PasswordAccount(c.ID), *password, c.Name); err != nil {
@@ -327,8 +331,10 @@ func Save(c Conn, password, aiPassword *string) (*Conn, error) {
 		}
 		switch {
 		case c.AIUser == "":
-			if err := secret.Delete(AIPasswordAccount(c.ID)); err != nil {
-				return nil, err
+			if found && prev.Kind != SQLite && prev.AIUser != "" {
+				if err := secret.Delete(AIPasswordAccount(c.ID)); err != nil {
+					return nil, err
+				}
 			}
 		case aiPassword != nil:
 			if err := secret.SetLabeled(AIPasswordAccount(c.ID), *aiPassword, c.Name+"（AI）"); err != nil {
@@ -351,12 +357,12 @@ func Remove(id string) error {
 		return err
 	}
 	out := cs[:0]
-	kind := ""
+	var removed Conn
 	found := false
 	for _, c := range cs {
 		if c.ID == id {
 			found = true
-			kind = c.Kind
+			removed = c
 			continue
 		}
 		out = append(out, c)
@@ -367,11 +373,16 @@ func Remove(id string) error {
 	if err := write(out); err != nil {
 		return err
 	}
-	if kind == SQLite {
+	if removed.Kind == SQLite {
 		return nil
 	}
-	secret.Delete(AIPasswordAccount(id))
-	return secret.Delete(PasswordAccount(id))
+	if removed.AIUser != "" {
+		_ = secret.Delete(AIPasswordAccount(id))
+	}
+	if removed.SavePassword {
+		return secret.Delete(PasswordAccount(id))
+	}
+	return nil
 }
 
 func newID() string {
