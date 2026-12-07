@@ -10,6 +10,7 @@ package secret
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -170,6 +171,50 @@ func Get(account string) (string, bool, error) {
 	return get(account)
 }
 
+// encodedSecretPrefix 用于在 Linux Secret Service（特别是自动登录 / 无密码解锁时的
+// gnome-keyring 明文 GKeyFile 后端 gkm-secret-textual）中安全保存包含反斜杠、首尾空白、
+// 控制字符或非 ASCII 字节的凭据值，避免被 GLib GKeyFile 误解析为转义序列而读出空串或丢空格。
+const encodedSecretPrefix = "ferry-b64v1:"
+
+func encodeKeyringValue(v string) string {
+	return encodeKeyringValueForOS(runtime.GOOS, v)
+}
+
+func encodeKeyringValueForOS(goos, v string) string {
+	if goos != "linux" || !needsKeyringEncode(v) {
+		return v
+	}
+	return encodedSecretPrefix + base64.RawStdEncoding.EncodeToString([]byte(v))
+}
+
+func decodeKeyringValue(v string) string {
+	if raw, ok := strings.CutPrefix(v, encodedSecretPrefix); ok {
+		if b, err := base64.RawStdEncoding.DecodeString(raw); err == nil {
+			return string(b)
+		}
+	}
+	return v
+}
+
+func needsKeyringEncode(v string) bool {
+	if v == "" {
+		return false
+	}
+	if strings.HasPrefix(v, encodedSecretPrefix) {
+		return true
+	}
+	if v[0] == ' ' || v[0] == '\t' || v[len(v)-1] == ' ' || v[len(v)-1] == '\t' {
+		return true
+	}
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if c == '\\' || c < 0x20 || c >= 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
 func get(account string) (string, bool, error) {
 	v, err := keyring.Get(service(), account)
 	if errors.Is(err, keyring.ErrNotFound) {
@@ -178,7 +223,7 @@ func get(account string) (string, bool, error) {
 	if err != nil {
 		return "", false, fmt.Errorf("读取系统凭据库失败：%w", err)
 	}
-	return v, true, nil
+	return decodeKeyringValue(v), true, nil
 }
 
 // Set 写凭据库。
@@ -192,7 +237,7 @@ func set(account, value string) error {
 	if value == "" {
 		return errors.New("不能保存空值")
 	}
-	if err := keyring.Set(service(), account, value); err != nil {
+	if err := keyring.Set(service(), account, encodeKeyringValue(value)); err != nil {
 		return fmt.Errorf("写入系统凭据库失败：%w", err)
 	}
 	indexAdd(account, "")

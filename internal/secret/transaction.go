@@ -29,7 +29,9 @@ type vaultStore interface {
 type systemVault struct{}
 
 func (systemVault) Get(account string) (string, bool, error) { return get(account) }
-func (systemVault) Set(account, value string) error          { return keyring.Set(service(), account, value) }
+func (systemVault) Set(account, value string) error {
+	return keyring.Set(service(), account, encodeKeyringValue(value))
+}
 func (systemVault) Delete(account string) error {
 	err := keyring.Delete(service(), account)
 	if errors.Is(err, keyring.ErrNotFound) {

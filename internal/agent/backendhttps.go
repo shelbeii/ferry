@@ -311,7 +311,7 @@ func (a *Agent) installBackendProxy(s *proto.AppSpec, conf string, text []byte, 
 		if err := a.checkHostingNginx(hosted); err != nil {
 			return revert(err)
 		}
-		if err := a.Sys.Systemctl("reload", hosted.Unit); err != nil {
+		if err := a.reloadUnitAndWait(hosted.Unit); err != nil {
 			return revert(err)
 		}
 		return nil
@@ -366,11 +366,11 @@ func (a *Agent) installBackendProxy(s *proto.AppSpec, conf string, text []byte, 
 	if err := a.installUnit(s.Name, h.Unit, []byte(h.UnitText)); err != nil {
 		return restoreUnit(err)
 	}
-	action := "start"
 	if isRunning(a.unitProps(h.Unit)) {
-		action = "reload"
-	}
-	if err := a.Sys.Systemctl(action, h.Unit); err != nil {
+		if err := a.reloadUnitAndWait(h.Unit); err != nil {
+			return restoreUnit(err)
+		}
+	} else if err := a.Sys.Systemctl("start", h.Unit); err != nil {
 		return restoreUnit(err)
 	}
 	if err := a.Sys.Systemctl("enable", h.Unit); err != nil {

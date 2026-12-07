@@ -231,11 +231,53 @@ func (a *Agent) ensureCert(rec acmeRecord, force bool) error {
 	if err := a.issueCert(ctx, rec.App, &rec.TLS, cred, dir, gid); err != nil {
 		return err
 	}
-	if err := a.Sys.Systemctl("reload", rec.Unit); err != nil {
+	if err := a.reloadUnitAndWait(rec.Unit); err != nil {
 		return fmt.Errorf("证书已经申请到，重新加载 nginx 失败：%v", err)
 	}
 	if c, err := certInfo(dir); err == nil {
 		a.info(proto.EvCert, rec.App, "证书已换上：%s，有效到 %s（%s）", strings.Join(c.DNSNames, "、"), c.NotAfter.Local().Format("2006-01-02"), c.Issuer.CommonName)
+	}
+	return nil
+}
+
+// reloadUnitAndWait 重新加载 nginx，并等待新 worker 拉起、旧 worker 退出，
+// 避免 ExecReload（kill -HUP）异步返回后，紧接着的请求仍命中尚未退出的旧 worker 或临时证书。
+func (a *Agent) reloadUnitAndWait(unit string) error {
+	masterPID := a.Sys.UnitProps(unit).PID
+	oldWorkers := map[int]bool{}
+	if masterPID > 0 {
+		for _, p := range a.Sys.Processes(masterPID) {
+			if p.PID > 0 && p.PID != masterPID {
+				oldWorkers[p.PID] = true
+			}
+		}
+	}
+	if err := a.Sys.Systemctl("reload", unit); err != nil {
+		return err
+	}
+	if masterPID <= 0 || len(oldWorkers) == 0 {
+		return nil
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if a.Sys.UnitProps(unit).PID != masterPID {
+			return nil
+		}
+		hasNew, hasOld := false, false
+		for _, p := range a.Sys.Processes(masterPID) {
+			if p.PID <= 0 || p.PID == masterPID {
+				continue
+			}
+			if oldWorkers[p.PID] {
+				hasOld = true
+			} else {
+				hasNew = true
+			}
+		}
+		if hasNew && !hasOld {
+			return nil
+		}
+		time.Sleep(40 * time.Millisecond)
 	}
 	return nil
 }

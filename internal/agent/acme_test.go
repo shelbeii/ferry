@@ -190,3 +190,47 @@ func TestDNSCredSaved(t *testing.T) {
 		t.Fatal(c, err)
 	}
 }
+
+type reloadWaitFake struct {
+	*fakeSys
+	pid   int
+	step  int
+	steps [][]ProcessSnapshot
+}
+
+func (r *reloadWaitFake) UnitProps(unit string) UnitProps {
+	p := r.fakeSys.UnitProps(unit)
+	p.PID = r.pid
+	return p
+}
+
+func (r *reloadWaitFake) Processes(pid int) []ProcessSnapshot {
+	if pid != r.pid || len(r.steps) == 0 {
+		return nil
+	}
+	idx := r.step
+	if idx >= len(r.steps) {
+		idx = len(r.steps) - 1
+	}
+	r.step++
+	return r.steps[idx]
+}
+
+func TestReloadUnitAndWait(t *testing.T) {
+	f := &reloadWaitFake{
+		fakeSys: newFake(t),
+		pid:     100,
+		steps: [][]ProcessSnapshot{
+			{{PID: 100}, {PID: 101}},             // reload 前：旧 worker 101
+			{{PID: 100}, {PID: 101}, {PID: 102}}, // reload 中：新 worker 102 已起，旧 worker 101 尚未退出
+			{{PID: 100}, {PID: 102}},             // reload 完成：仅剩新 worker 102
+		},
+	}
+	a := &Agent{Sys: f, Out: io.Discard, req: &proto.Request{Root: f.root}}
+	if err := a.reloadUnitAndWait("nginx.service"); err != nil {
+		t.Fatalf("reloadUnitAndWait 失败：%v", err)
+	}
+	if f.step != 3 {
+		t.Fatalf("应等到旧 worker 退出且新 worker 就绪，期望轮询 3 次，实际 %d", f.step)
+	}
+}
