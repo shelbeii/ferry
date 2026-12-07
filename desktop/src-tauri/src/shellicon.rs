@@ -916,7 +916,12 @@ mod windows_shell {
                     link.GetWorkingDirectory(&mut buffer).unwrap();
                     assert_eq!(from_wide(&buffer), exe.parent().unwrap());
                     link.GetPath(&mut buffer, std::ptr::null_mut(), 0).unwrap();
-                    assert_eq!(path_key(&from_wide(&buffer)), path_key(&exe));
+                    assert!(
+                        exec_id.matches(&from_wide(&buffer)),
+                        "shortcut target {:?} should match {:?}",
+                        from_wide(&buffer),
+                        exe
+                    );
                 }
                 let store: IPropertyStore = link.cast().unwrap();
                 assert_eq!(property(&store, &APP_ID), "ferry.test.identity");

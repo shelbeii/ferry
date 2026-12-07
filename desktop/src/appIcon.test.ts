@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-const { setIcon, isVisible, fetchIcon, syncShell, refreshShell } = vi.hoisted(() => ({
+const { setIcon, isVisible, fetchIcon, syncShell, refreshShell, osState } = vi.hoisted(() => ({
   setIcon: vi.fn(), isVisible: vi.fn(), fetchIcon: vi.fn(), syncShell: vi.fn(), refreshShell: vi.fn(),
+  osState: { isMac: false },
 }))
 vi.mock('./platform', () => ({ isTauri: true }))
+vi.mock('./os', () => ({ get isMac() { return osState.isMac } }))
 vi.mock('@tauri-apps/api/window', () => ({ getCurrentWindow: () => ({ setIcon, isVisible }) }))
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: (command: string, args: unknown) => command === 'sync_shell_icon' ? syncShell(args) : refreshShell(args),
@@ -21,6 +23,7 @@ let favicon: { href: string }
 beforeEach(() => {
   vi.resetModules()
   vi.useFakeTimers()
+  osState.isMac = false
   setIcon.mockReset().mockResolvedValue(undefined)
   isVisible.mockReset().mockResolvedValue(true)
   fetchIcon.mockReset().mockImplementation(async (path: string) => ({
@@ -43,6 +46,17 @@ afterEach(() => {
 })
 
 describe('主题图标', () => {
+  it('macOS 仅更新 favicon，跳过图标拉取与原生窗口/快捷方式调用', async () => {
+    osState.isMac = true
+    const { syncAppIcon } = await import('./appIcon')
+    await syncAppIcon('warm-dusk')
+    expect(favicon.href).toBe('/branding/ferry-warm-dusk.png')
+    expect(fetchIcon).not.toHaveBeenCalled()
+    expect(setIcon).not.toHaveBeenCalled()
+    expect(syncShell).not.toHaveBeenCalled()
+    expect(refreshShell).not.toHaveBeenCalled()
+  })
+
   it('较慢的旧主题下载不会覆盖新主题，favicon 立即更新', async () => {
     let finishDark!: (value: unknown) => void
     fetchIcon.mockImplementationOnce(() => new Promise(resolve => { finishDark = resolve }))

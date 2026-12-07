@@ -53,7 +53,8 @@ function Test-FerrySidecar([string]$exePath, [string]$expectedVer) {
             $verObj = $verRaw | ConvertFrom-Json
             Assert-True ($verObj.ok -eq $true) "version --json ok=true"
             if ($expectedVer) {
-                Assert-True ($verObj.data.version -eq $expectedVer) "ferry.exe 版本号匹配 $expectedVer（实际 $($verObj.data.version)）"
+                $verOk = ($verObj.data.version -eq $expectedVer) -or ($verObj.data.version.StartsWith("$expectedVer+"))
+                Assert-True $verOk "ferry.exe 版本号匹配 $expectedVer（实际 $($verObj.data.version)）"
             }
             $archs = @($verObj.data.agents | ForEach-Object { $_.arch })
             Assert-True ($archs -contains 'amd64' -and $archs -contains 'arm64') "内嵌 linux/amd64 与 linux/arm64 双架构 agent"
@@ -145,9 +146,9 @@ try {
     Assert-True ($p1.ExitCode -eq 0) "首次 NSIS 静默安装退出码为 0"
 
     $installedFerry = Join-Path $tempInstDir 'ferry.exe'
-    $installedGui = Join-Path $tempInstDir 'Ferry.exe'
+    $installedGui = Join-Path $tempInstDir 'ferry-desktop.exe'
     Assert-PEHeader $installedFerry '安装后的 ferry.exe'
-    Assert-PEHeader $installedGui '安装后的 Ferry.exe'
+    Assert-PEHeader $installedGui '安装后的 ferry-desktop.exe'
 
     # 写入用户数据哨兵，验证升级绝不抹除 data 目录
     $dataDir = Join-Path $tempInstDir 'data'
