@@ -23,7 +23,9 @@ import GlassButton from './glass/GlassButton.vue'
 import SecretForm, { type SecretField, type SecretValue } from './SecretForm.vue'
 import AiMarkdownView from './AiMarkdownView.vue'
 import AiThinkingView from './AiThinkingView.vue'
-import { createStreamPacer, effectUsesCanvas, normalizeAiStreamEffect } from '../aiStreamEffect'
+import { effectUsesCanvas, normalizeAiStreamEffect } from '../aiStreamEffect'
+import { createAiStreamSession } from '../aiStreamSession'
+import { createAutoFollowController, type ScrollMetrics } from '../aiScrollFollow'
 import { AiStreamFx } from '../aiStreamFx'
 import '../aiStreamStyles.css'
 
@@ -125,8 +127,8 @@ function onStreamElement(el: Element) {
   if (!effectUsesCanvas(streamEffect.value)) return
   streamFx?.triggerAtElement(streamEffect.value, el)
 }
+const scrollFollow = createAutoFollowController()
 const following = ref(true)
-const userScrolledAway = ref(false)
 const stopping = ref(false)
 const loadingConversation = ref(true)
 const statusText = ref('')
@@ -347,7 +349,7 @@ onMounted(async () => {
   )
   if (disposed) unlisten?.()
 })
-onBeforeUnmount(() => { disposed = true; clearStreamTimer(); stopElapsedTimer(); streamFx?.destroy(); streamFx = undefined; liveEls.clear(); queuedMsg.value = null; unlisten?.(); conversationSeq++; historySeq++; kill?.(); layoutObserver?.disconnect() })
+onBeforeUnmount(() => { disposed = true; clearStreamTimer(); stopElapsedTimer(); detachScrollbarUp(); streamFx?.destroy(); streamFx = undefined; liveEls.clear(); queuedMsg.value = null; unlisten?.(); conversationSeq++; historySeq++; kill?.(); layoutObserver?.disconnect() })
 
 // 液态玻璃打开时，标题栏（和等待确认的提示条）浮在对话上方、输入框浮在下方，对话从它们下面滚过。
 // 量出它们的高度写到抽屉上，对话上下各留出这么多，最早和最新的内容不会被挡住。
@@ -414,28 +416,114 @@ const examples = computed(() => {
     : ['各应用现在运行得怎么样，有没有问题', '看看最近的错误日志，分析一下原因', '磁盘、内存够不够用']
 })
 
-function onUserScrollIntent() {
-  userScrolledAway.value = true
+function scrollMetrics(el: HTMLElement): ScrollMetrics {
+  return { scrollTop: el.scrollTop, scrollHeight: el.scrollHeight, clientHeight: el.clientHeight }
 }
+
+/** 内部可滚动区（如展开的命令输出、已展开的思考框）若还能沿当前方向继续滚动，就不把滚轮意图算到外层对话区头上。 */
+function canInnerScroll(target: EventTarget | null, root: HTMLElement, deltaY: number): boolean {
+  if (!deltaY || !(target instanceof Element)) return false
+  let node: Element | null = target
+  while (node && node !== root) {
+    if (node instanceof HTMLElement && node.scrollHeight > node.clientHeight + 1) {
+      const oy = getComputedStyle(node).overflowY
+      if (oy === 'auto' || oy === 'scroll' || oy === 'overlay') {
+        if (deltaY < 0 && node.scrollTop > 0.5) return true
+        if (deltaY > 0 && node.scrollHeight - node.scrollTop - node.clientHeight > 1) return true
+      }
+    }
+    node = node.parentElement
+  }
+  return false
+}
+
+function isScrollbarHit(el: HTMLElement, e: PointerEvent): boolean {
+  if (e.target !== el || el.scrollHeight <= el.clientHeight + 1) return false
+  const rect = el.getBoundingClientRect()
+  return e.clientX >= Math.min(rect.left + el.clientWidth, rect.right - 16)
+}
+
+function detachScrollbarUp() {
+  window.removeEventListener('pointerup', onScrollbarPointerUp)
+  window.removeEventListener('pointercancel', onScrollbarPointerUp)
+}
+
+function onScrollbarPointerUp() {
+  detachScrollbarUp()
+  const el = box.value
+  if (!el) return
+  following.value = scrollFollow.onScrollbarPointerUp(scrollMetrics(el))
+}
+
+function onConversationWheel(e: WheelEvent) {
+  const el = box.value
+  if (!el || !e.deltaY) return
+  const inner = canInnerScroll(e.target, el, e.deltaY)
+  following.value = scrollFollow.onWheel(e.deltaY, scrollMetrics(el), inner)
+}
+
+function onConversationPointerDown(e: PointerEvent) {
+  const el = box.value
+  if (!el || !isScrollbarHit(el, e)) return
+  following.value = scrollFollow.onScrollbarPointerDown(scrollMetrics(el))
+  detachScrollbarUp()
+  window.addEventListener('pointerup', onScrollbarPointerUp)
+  window.addEventListener('pointercancel', onScrollbarPointerUp)
+}
+
+function onConversationTouchStart(e: TouchEvent) {
+  const t = e.touches[0]
+  if (t) scrollFollow.onTouchStart(t.clientY)
+}
+
+function onConversationTouchMove(e: TouchEvent) {
+  const el = box.value
+  const t = e.touches[0]
+  if (!el || !t) return
+  following.value = scrollFollow.onTouchMove(t.clientY, scrollMetrics(el))
+}
+
+function onConversationTouchEnd() {
+  scrollFollow.onTouchEnd()
+}
+
+function onConversationKeyDown(e: KeyboardEvent) {
+  const el = box.value
+  if (!el) return
+  const target = e.target as HTMLElement | null
+  if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)) return
+  following.value = scrollFollow.onKeyDown(e.key, e.shiftKey, scrollMetrics(el))
+}
+
 function onConversationScroll() {
   const el = box.value
   if (!el) return
   streamFx?.resetAnchor()
-  const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 48
-  if (atBottom) {
-    following.value = true
-    userScrolledAway.value = false
-  } else if (userScrolledAway.value) {
-    following.value = false
-  }
+  following.value = scrollFollow.onScroll(scrollMetrics(el))
 }
-async function scroll(force = false) {
-  await nextTick()
+
+let scrollScheduled = false
+let scrollForcePending = false
+function scroll(force = false) {
   if (force) {
-    following.value = true
-    userScrolledAway.value = false
+    scrollForcePending = true
+    following.value = scrollFollow.forceFollow()
   }
-  if (box.value && following.value) box.value.scrollTop = box.value.scrollHeight
+  if (scrollScheduled) return
+  scrollScheduled = true
+  void nextTick(() => {
+    scrollScheduled = false
+    const forced = scrollForcePending
+    scrollForcePending = false
+    const el = box.value
+    if (!el) return
+    if (forced) following.value = scrollFollow.forceFollow()
+    const { apply, targetTop } = scrollFollow.shouldApplyAutoScroll(scrollMetrics(el))
+    if (apply) {
+      el.scrollTop = targetTop
+      scrollFollow.syncScrollTop(el.scrollTop)
+    }
+  })
 }
 function showApproval() {
   box.value?.querySelector('.tool.ask')?.scrollIntoView({ block: 'center' })
@@ -450,90 +538,31 @@ const LIVE_MAX = 200_000
 // 自适应变速流式缓冲：
 // - 开启流式动效时，通过 60fps 比例追赶算法把慢速抖动、高速 Flash 和中转攒包统一转化为丝滑逐字呈现；
 // - 关闭动画或系统开启减少动态效果时，回退 50ms 合并刷新，零额外动效开销。
-let streamKind: 'text' | 'thinking' | '' = ''
-let streamBuf = ''
-let streamTimer: ReturnType<typeof setTimeout> | undefined
-
-function applyStreamDelta(kind: 'text' | 'thinking', chunk: string, staggerMs: number) {
-  if (!chunk) return
-  streamStaggerMs.value = staggerMs
-  const last = items.value[items.value.length - 1]
-  if (last?.kind === kind && last.streaming) {
-    last.text = (last.text ?? '') + chunk
-  } else {
-    if (kind === 'text') finishStreaming()
-    streamFx?.resetAnchor()
-    items.value.push({ kind, text: chunk, streaming: true, startedAt: Date.now(), fresh: true })
-  }
-  scroll()
-}
-
-const streamPacer = createStreamPacer((delta, staggerMs) => {
-  if (!streamKind) return
-  applyStreamDelta(streamKind, delta, staggerMs)
+const streamSession = createAiStreamSession<Item>({
+  getItems: () => items.value,
+  setItems: (next) => { items.value = next },
+  usePacer: () => streamEffect.value !== 'none' && !reducedMotion(),
+  onStagger: (ms) => { streamStaggerMs.value = ms },
+  onResetAnchor: () => { streamFx?.resetAnchor() },
+  onUpdated: () => { scroll() },
+  createItem: (kind, text, streaming, startedAt) => ({ kind, text, streaming, startedAt, fresh: true }),
 })
 
 function clearStreamTimer() {
-  if (streamTimer !== undefined) {
-    clearTimeout(streamTimer)
-    streamTimer = undefined
-  }
-  streamPacer.reset()
-  streamKind = ''
-  streamBuf = ''
-  streamStaggerMs.value = 0
+  streamSession.reset()
 }
 
 function flushStream() {
-  if (streamTimer !== undefined) {
-    clearTimeout(streamTimer)
-    streamTimer = undefined
-  }
-  if (streamPacer.pending > 0) {
-    streamPacer.flush()
-  }
-  if (!streamBuf || !streamKind) {
-    streamKind = ''
-    streamBuf = ''
-    return
-  }
-  const kind = streamKind
-  const chunk = streamBuf
-  streamKind = ''
-  streamBuf = ''
-  applyStreamDelta(kind, chunk, 0)
+  streamSession.flush()
 }
 
 function enqueueStream(kind: 'text' | 'thinking', chunk: string) {
-  if (!chunk) return
-  if (streamKind && streamKind !== kind) {
-    flushStream()
-    streamFx?.resetAnchor()
-  }
-  streamKind = kind
-  if (streamEffect.value === 'none' || reducedMotion()) {
-    streamBuf += chunk
-    if (streamTimer === undefined) {
-      streamTimer = setTimeout(flushStream, 50)
-    }
-    return
-  }
-  streamPacer.push(chunk)
+  streamSession.enqueue(kind, chunk)
 }
 
 // 正在生成的回答、思考都结束了
 function finishStreaming() {
-  flushStream()
-  const now = Date.now()
-  for (const it of items.value) {
-    if (it.streaming) {
-      it.streaming = false
-      if (it.kind === 'thinking' && it.startedAt) it.durationMs = now - it.startedAt
-      // 只剩空白的半段回答不留
-      if (it.kind === 'text' && !it.text?.trim()) it.text = ''
-    }
-  }
-  items.value = items.value.filter((it) => !(it.kind === 'text' && !it.text))
+  streamSession.finish()
 }
 
 function onLine(l: FerryLine) {
@@ -564,15 +593,9 @@ function onLine(l: FerryLine) {
     enqueueStream('thinking', ev.text)
     return
   }
-  flushStream()
-  const last = items.value[items.value.length - 1]
   if (ev.type === 'text' && ev.text) {
-    // 完整的回答：替换逐段拼起来的那段（以它为准）
-    if (last?.kind === 'text' && last.streaming) {
-      last.text = ev.text
-      last.streaming = false
-    } else items.value.push({ kind: 'text', text: ev.text, fresh: true })
-    finishStreaming()
+    // 完整的回答：冲刷缓冲后替换逐段拼起来的那段（以它为准）
+    streamSession.commitText(ev.text)
   } else if (ev.type === 'usage' && ev.usage) {
     turnUsage = addUsage(turnUsage, ev.usage)
     turnModel = ev.model ?? turnModel
@@ -594,6 +617,7 @@ function onLine(l: FerryLine) {
       })
     }
   } else if (ev.type === 'confirm' && ev.call) {
+    flushStream()
     statusText.value = ''
     const it = findTool(ev.call.id)
     if (it) {
@@ -601,6 +625,7 @@ function onLine(l: FerryLine) {
       it.waiting = true
     }
   } else if (ev.type === 'output' && ev.call) {
+    flushStream()
     const it = findTool(ev.call.id)
     if (it) {
       const liveEl = liveEls.get(ev.call.id)
@@ -617,6 +642,7 @@ function onLine(l: FerryLine) {
       }
     }
   } else if (ev.type === 'result' && ev.call) {
+    flushStream()
     const it = findTool(ev.call.id)
     if (it) {
       it.result = ev.result
@@ -628,6 +654,8 @@ function onLine(l: FerryLine) {
       // 改动的结果默认展开（看得到执行了什么），查看的出错才展开
       it.expanded = !!ev.isError || (!!it.approval && it.decision !== 'reject')
     }
+  } else {
+    flushStream()
   }
   scroll()
 }
@@ -752,7 +780,7 @@ async function send(text = input.value, retry = false, images = attachments.valu
     input.value = ''
     attachments.value = []
   }
-  following.value = true
+  following.value = scrollFollow.forceFollow()
   const conversation = conversationSeq
   const res = await run(text, undefined, () => {
     if (disposed || conversation !== conversationSeq) return
@@ -878,6 +906,8 @@ function newConv() {
   loadingConversation.value = false
   clearStreamTimer()
   streamFx?.clear()
+  detachScrollbarUp()
+  scrollFollow.reset()
   following.value = true
   items.value = []
   conv.value = ''
@@ -959,6 +989,8 @@ async function openConv(id: string, closeHistory = true) {
   const seq = ++conversationSeq
   clearStreamTimer()
   streamFx?.clear()
+  detachScrollbarUp()
+  scrollFollow.reset()
   loadingConversation.value = true
   try {
     const r = await call<{ id: string; items: Item[]; usage?: Record<string, Usage> }>(['ai-history', 'show', id])
@@ -1016,6 +1048,7 @@ function onOpened() {
 function onClose() {
   moving.value = true
   historyOpen.value = false
+  detachScrollbarUp()
   streamFx?.clear()
   layoutObserver?.disconnect()
 }
@@ -1409,7 +1442,7 @@ function copy(text: string) {
 
     <div v-if="waitingItem" class="pending-banner" role="status"><el-icon><WarningFilled /></el-icon><span>有一项操作等待确认 · {{ waitingItem.approval?.title }}</span><el-button size="small" text type="warning" @click="showApproval">查看操作</el-button></div>
     <div ref="bodyWrap" class="ai-body-wrap">
-    <div ref="box" class="ai-body ai-stream-scope" :class="'ai-stream-' + streamEffect" role="region" aria-label="对话内容" tabindex="0" @scroll.passive="onConversationScroll" @wheel.passive="onUserScrollIntent" @pointerdown.passive="onUserScrollIntent" @touchmove.passive="onUserScrollIntent">
+    <div ref="box" class="ai-body ai-stream-scope" :class="'ai-stream-' + streamEffect" role="region" aria-label="对话内容" tabindex="0" @scroll.passive="onConversationScroll" @wheel.passive="onConversationWheel" @pointerdown.passive="onConversationPointerDown" @touchstart.passive="onConversationTouchStart" @touchmove.passive="onConversationTouchMove" @touchend.passive="onConversationTouchEnd" @touchcancel.passive="onConversationTouchEnd" @keydown="onConversationKeyDown">
       <div v-if="loadingConversation" class="ai-empty muted" role="status"><el-icon class="is-loading"><Loading /></el-icon> 正在读取对话…</div>
       <div v-else-if="!items.length" class="ai-empty">
         <div class="muted">
