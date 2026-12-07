@@ -5,15 +5,21 @@ RUN dnf install -y systemd openssh-server procps-ng iproute iptables-nft shadow-
  && systemctl enable sshd \
  && useradd -r -m -s /sbin/nologin demo \
  && useradd -m deployer \
- && usermod -p '*' root \
- && echo 'deployer ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/deployer && chmod 440 /etc/sudoers.d/deployer \
- && mkdir -p /root/.ssh /home/deployer/.ssh && chmod 700 /root/.ssh /home/deployer/.ssh \
- && chown deployer: /home/deployer/.ssh \
+ && echo 'root:ferry-e2e-root-pw' | chpasswd \
  && echo 'deployer:ferry-e2e-pw' | chpasswd \
- && printf 'PasswordAuthentication yes\nKbdInteractiveAuthentication yes\nPermitRootLogin prohibit-password\nPubkeyAuthentication yes\n' > /etc/ssh/sshd_config.d/10-e2e.conf
+ && echo 'deployer ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/deployer && chmod 440 /etc/sudoers.d/deployer \
+ && mkdir -p /root/.ssh /home/deployer/.ssh && chmod 700 /root /root/.ssh /home/deployer/.ssh \
+ && chown root:root /root /root/.ssh && chown deployer: /home/deployer/.ssh \
+ && rm -f /etc/ssh/sshd_config.d/01-permitrootlogin.conf \
+ && printf 'PasswordAuthentication yes\nKbdInteractiveAuthentication yes\nPermitRootLogin prohibit-password\nPubkeyAuthentication yes\nAuthorizedKeysFile .ssh/authorized_keys\nLogLevel VERBOSE\n' > /etc/ssh/sshd_config.d/00-e2e.conf
 # The host reaches the test containers through one address. Several cases intentionally fail authentication.
-RUN if /usr/sbin/sshd -G 2>/dev/null | grep -q '^persourcepenalties '; then \
-      printf 'PerSourcePenalties no\n' >> /etc/ssh/sshd_config.d/10-e2e.conf; \
+RUN set -e; if /usr/sbin/sshd -G >/tmp/sshd-g.out 2>/dev/null; then \
+      if grep -q '^persourcepenalties ' /tmp/sshd-g.out; then \
+        printf 'PerSourcePenalties no\n' >> /etc/ssh/sshd_config.d/00-e2e.conf; \
+      fi; \
+      grep -Eq '^permitrootlogin (prohibit-password|without-password|yes)$' /tmp/sshd-g.out; \
+      grep -Fx 'pubkeyauthentication yes' /tmp/sshd-g.out; \
+      rm -f /tmp/sshd-g.out; \
     fi
 # 测试用的「java」：-version 报 /etc/fakejava-version 里的版本（默认 17），其他情况启动测试服务
 COPY fakejava.sh /usr/local/bin/fakejava

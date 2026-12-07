@@ -90,7 +90,8 @@ jobs:
           fi
           mkdir -p /tmp/arm64-proj /tmp/arm64-home
           ssh-keygen -t ed25519 -N '' -f /tmp/arm64-proj/id_test -q
-          docker exec -i ferry-arm64-smoke sh -c 'mkdir -p /root/.ssh && chmod 700 /root/.ssh && cat > /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys' < /tmp/arm64-proj/id_test.pub
+          PUB=$(cat /tmp/arm64-proj/id_test.pub)
+          docker exec ferry-arm64-smoke sh -c "mkdir -p /root/.ssh && chmod 700 /root /root/.ssh && printf '%s\n' '$PUB' > /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys && chown -R root:root /root/.ssh && test -s /root/.ssh/authorized_keys"
           cp /tmp/demo-arm64-v1 /tmp/arm64-proj/app
           cat > /tmp/arm64-proj/ferry.yaml <<'EOF'
           version: 1
@@ -115,7 +116,11 @@ jobs:
           if ! pf=$(FERRY_HOME=/tmp/arm64-home ./dist/ferry -c /tmp/arm64-proj/ferry.yaml preflight armhost --json 2>&1); then
             echo "=== preflight armhost 失败输出 ==="
             printf '%s\n' "$pf"
-            docker exec ferry-arm64-smoke journalctl -u sshd -n 30 --no-pager 2>&1 || true
+            echo "=== ssh -vvv 诊断 ==="
+            ssh -vvv -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -i /tmp/arm64-proj/id_test -p 2249 root@127.0.0.1 id 2>&1 || true
+            echo "=== 容器内 sshd 有效配置与文件状态 ==="
+            docker exec ferry-arm64-smoke sh -c 'sshd -T | grep -iE "^(permitrootlogin|pubkey|authorizedkeys|strictmodes|usepam|allowusers|denyusers)"; ls -la /etc/ssh/sshd_config.d /root /root/.ssh; grep "^root:" /etc/shadow; wc -c /root/.ssh/authorized_keys' 2>&1 || true
+            docker exec ferry-arm64-smoke journalctl -u sshd -n 50 --no-pager 2>&1 || true
             exit 1
           fi
           printf '%s\n' "$pf"

@@ -11,6 +11,7 @@ OUT=$E2E/out/docker-e2e
 LOG=$OUT/e2e.log
 export MSYS_NO_PATHCONV=1
 export FERRY_KEYRING_SERVICE=ferry-e2e-docker-test
+export FERRY_AGENT_DIR="$OUT/agents"
 IMAGE=ferry-e2e:docker
 CTR=ferry-e2e-docker-host
 SSH_PORT=2229
@@ -165,7 +166,7 @@ dx "printf '%s\n' '$PUB' > /home/deployer/.ssh/authorized_keys && chown deployer
 # 将纯离线基础镜像灌入目标 DinD，不依赖任何外网仓库
 docker save --platform linux/amd64 ferry-e2e-base:local | docker exec -i "$CTR" docker load >> "$LOG" 2>&1 || die "预加载 ferry-e2e-base:local 到目标容器失败"
 # 启动一个无关的第三方容器，确保 software 页仍能发现它，但绝不泄露 Ferry 托管容器
-dx "docker run -d --name thirdparty-demo ferry-e2e-base:local --sleep >/dev/null 2>&1 || true"
+dx "docker run -d --name thirdparty-demo ferry-e2e-base:local --sleep >/dev/null" || die "启动第三方测试容器 thirdparty-demo 失败"
 
 cat > "$OUT/ferry.yaml" <<EOF
 version: 1
@@ -289,7 +290,7 @@ dx "docker run -d --name port-occupier -p 127.0.0.1:18699:8080 ferry-e2e-base:lo
 sed 's/18601/18699/g' "$OUT/ferry.yaml" > "$OUT/ferry-conflict.yaml"
 t "其他容器占用目标端口时 changes 预览（portcheck）准确报出容器占用冲突" ok '端口 18699 已被 Docker 容器' -- env FERRY_HOME="$OUT/home" FERRY_AGENT_DIR="$OUT/agents" "$FERRY" -c "$OUT/ferry-conflict.yaml" changes dhost api --json
 dx "docker rm -f port-occupier >/dev/null 2>&1 || true"
-t "software 列表保留第三方容器且不泄露 Ferry 托管容器" ok '' -- bash -c 'out=$(FERRY_HOME="'"$OUT/home"'" "'"$FERRY"'" -c "'"$OUT/ferry.yaml"'" software dhost --json); [[ "$out" == *"thirdparty-demo"* && "$out" != *"e2edock-api"* ]]'
+t_lacks "software 列表保留第三方容器且不泄露 Ferry 托管容器" '"thirdparty-demo"' 'e2edock-api' -- F software dhost --json
 t "部署 transfer: registry（pull: never）纯镜像应用" ok '部署完成' -- F deploy dhost regapp -y
 t "registry 应用日志正常输出" ok 'registry-ok' -- F logs dhost regapp -n 20
 

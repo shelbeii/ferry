@@ -98,12 +98,14 @@ docker info >/dev/null 2>&1 || die "docker 没有运行"
   # 收通知的小程序：本机收部署通知，服务器上收告警
   go build -o "$OUT/recv$EXE" ./test/e2e/recv || exit 1
   CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o "$OUT/recv-linux" ./test/e2e/recv || exit 1
-  # 以前的版本（旧的目录结构），测试迁移
-  mkdir -p "$OUT/old/src" "$OUT/old/agents"
-  git archive "$OLD_REF" | tar -x -C "$OUT/old/src" || exit 1
-  cd "$OUT/old/src" || exit 1
-  CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o "$OUT/old/agents/ferry-agent-linux-amd64" ./cmd/ferry-agent || exit 1
-  go build -o "$OUT/old/ferry$EXE" ./cmd/ferry || exit 1
+  # 以前的版本（旧的目录结构），测试迁移；公开仓库不含历史提交时在迁移用例中直接构造 0.12.13 遗留结构夹具
+  if git rev-parse --verify "${OLD_REF}^{commit}" >/dev/null 2>&1; then
+    mkdir -p "$OUT/old/src" "$OUT/old/agents"
+    git archive "$OLD_REF" | tar -x -C "$OUT/old/src" || exit 1
+    cd "$OUT/old/src" || exit 1
+    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o "$OUT/old/agents/ferry-agent-linux-amd64" ./cmd/ferry-agent || exit 1
+    go build -o "$OUT/old/ferry$EXE" ./cmd/ferry || exit 1
+  fi
 ) || die "构建失败"
 FERRY=$OUT/ferry$(go env GOEXE)
 export FERRY_AGENT_DIR=$OUT/agents
@@ -2117,10 +2119,211 @@ EOF
 sed -e 's#"${shared}/logs/mig.log"#"${logs}/mig.log"#' -e '/sharedDirs: \[logs\]/d' -e 's#diagLogs: \[logs/mig.log\]#diagLogs: ["${logs}/mig.log"]#' "$OUT/mig-old.yaml" > "$OUT/mig-new.yaml"
 OF() { FERRY_HOME="$OUT/home" FERRY_AGENT_DIR="$OUT/old/agents" "$OUT/old/ferry$(go env GOEXE)" -c "$OUT/mig-old.yaml" "$@"; }
 MF() { FERRY_HOME="$OUT/home" "$FERRY" -c "$OUT/mig-new.yaml" "$@"; }
-cp "$OUT/demo-v1" "$OUT/mig"; echo '<h1>mig v1</h1>' > "$OUT/migsite/index.html"
-t "旧版 Ferry（$OLD_REF）部署 v1" ok "部署完成" -- OF deploy e2e-a mig,migsite --skip-build
-cp "$OUT/demo-v2" "$OUT/mig"; echo '<h1>mig v2</h1>' > "$OUT/migsite/index.html"
-t "旧版 Ferry 部署 v2" ok "部署完成" -- OF deploy e2e-a mig,migsite --skip-build
+seed_legacy_mig_layout() {
+  local mv1="20200101-120001-leg1"
+  local mv2="20200101-120002-leg2"
+  rm -rf "$OUT/mig-old-log"
+  mkdir -p "$OUT/mig-old-log/logs"
+  printf 'started v1 pid 1001\n' > "$OUT/mig-old-log/logs/mig.log"
+  tar -czf "$OUT/mig-v1-log.tar.gz" -C "$OUT/mig-old-log" logs/mig.log || return 1
+  local lsz tsz
+  lsz=$(wc -c < "$OUT/mig-old-log/logs/mig.log" | tr -d ' ')
+  tsz=$(wc -c < "$OUT/mig-v1-log.tar.gz" | tr -d ' ')
+  docker cp "$OUT/demo-v1" "$containerPrefix-a:/tmp/mig-v1" >/dev/null || return 1
+  docker cp "$OUT/demo-v2" "$containerPrefix-a:/tmp/mig-v2" >/dev/null || return 1
+  docker cp "$OUT/mig-v1-log.tar.gz" "$containerPrefix-a:/tmp/mig-v1-log.tar.gz" >/dev/null || return 1
+  docker exec -i "$containerPrefix-a" sh -s "$mv1" "$mv2" "$lsz" "$tsz" <<'LEGACY_EOF'
+set -eu
+mv1=$1
+mv2=$2
+lsz=$3
+tsz=$4
+
+systemctl disable --now e2e-mig e2e-migsite >/dev/null 2>&1 || true
+rm -rf /opt/e2e/apps/mig /opt/e2e/apps/migsite /opt/e2e/.ferry/apps/mig /opt/e2e/.ferry/apps/migsite
+
+# 1. mig（binary，0.12.13 旧目录结构：releases/、shared/、current -> releases/$mv2、.run.json）
+mkdir -p "/opt/e2e/apps/mig/releases/$mv1/logs" "/opt/e2e/apps/mig/releases/$mv2" "/opt/e2e/apps/mig/shared/logs"
+mv /tmp/mig-v1 "/opt/e2e/apps/mig/releases/$mv1/mig"
+mv /tmp/mig-v2 "/opt/e2e/apps/mig/releases/$mv2/mig"
+chmod 755 "/opt/e2e/apps/mig/releases/$mv1/mig" "/opt/e2e/apps/mig/releases/$mv2/mig"
+cat > "/opt/e2e/apps/mig/releases/$mv1/release.json" <<EOF
+{
+  "id": "$mv1",
+  "app": "mig",
+  "project": "e2e",
+  "target": "e2e-a",
+  "file": "mig",
+  "deployedAt": "2020-01-01T12:00:01Z"
+}
+EOF
+cat > "/opt/e2e/apps/mig/releases/$mv2/release.json" <<EOF
+{
+  "id": "$mv2",
+  "app": "mig",
+  "project": "e2e",
+  "target": "e2e-a",
+  "file": "mig",
+  "deployedAt": "2020-01-01T12:00:02Z"
+}
+EOF
+cat > /etc/systemd/system/e2e-mig.service <<'EOF'
+# managed by ferry — 由 ferry 生成，手工修改会在下次部署时被覆盖
+# project=e2e app=mig target=e2e-a
+[Unit]
+Description=e2e mig
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=demo
+WorkingDirectory=/opt/e2e/apps/mig/shared
+Environment="LOG_FILE=/opt/e2e/apps/mig/shared/logs/mig.log"
+Environment="PORT=18095"
+ExecStart=/opt/e2e/apps/mig/current/mig
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=45
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+EOF
+cp /etc/systemd/system/e2e-mig.service "/opt/e2e/apps/mig/releases/$mv1/unit.service"
+cp /etc/systemd/system/e2e-mig.service "/opt/e2e/apps/mig/releases/$mv2/unit.service"
+mv /tmp/mig-v1-log.tar.gz "/opt/e2e/apps/mig/releases/$mv1/logs/20200101-120002.tar.gz"
+cat > "/opt/e2e/apps/mig/releases/$mv1/logs/20200101-120002.json" <<EOF
+{"release":"$mv1","id":"20200101-120002","start":"2020-01-01T12:00:01Z","end":"2020-01-01T12:00:02Z","size":$tsz,"files":[{"path":"logs/mig.log","size":$lsz}]}
+EOF
+ln -sfn "releases/$mv2" /opt/e2e/apps/mig/current
+printf '{"release":"%s","start":"2020-01-01T12:00:02Z"}\n' "$mv2" > /opt/e2e/apps/mig/.run.json
+chown -R root:demo "/opt/e2e/apps/mig/releases/$mv1" "/opt/e2e/apps/mig/releases/$mv2"
+chmod 750 "/opt/e2e/apps/mig/releases/$mv1/logs"
+chmod 640 "/opt/e2e/apps/mig/releases/$mv1/logs/20200101-120002.tar.gz" "/opt/e2e/apps/mig/releases/$mv1/logs/20200101-120002.json"
+chown -R demo:demo /opt/e2e/apps/mig/shared
+chmod 750 /opt/e2e/apps/mig/shared /opt/e2e/apps/mig/shared/logs
+
+# 2. migsite（static，0.12.13 旧目录结构：站点文件与 nginx.conf、unit.service 放在 releases/<id>/）
+mkdir -p "/opt/e2e/apps/migsite/releases/$mv1" "/opt/e2e/apps/migsite/releases/$mv2" \
+  /opt/e2e/apps/migsite/shared/logs /opt/e2e/apps/migsite/shared/run /opt/e2e/apps/migsite/shared/tmp
+printf '<h1>mig v1</h1>\n' > "/opt/e2e/apps/migsite/releases/$mv1/index.html"
+printf '<h1>mig v2</h1>\n' > "/opt/e2e/apps/migsite/releases/$mv2/index.html"
+cat > "/opt/e2e/apps/migsite/releases/$mv1/release.json" <<EOF
+{
+  "id": "$mv1",
+  "app": "migsite",
+  "project": "e2e",
+  "target": "e2e-a",
+  "deployedAt": "2020-01-01T12:00:01Z"
+}
+EOF
+cat > "/opt/e2e/apps/migsite/releases/$mv2/release.json" <<EOF
+{
+  "id": "$mv2",
+  "app": "migsite",
+  "project": "e2e",
+  "target": "e2e-a",
+  "deployedAt": "2020-01-01T12:00:02Z"
+}
+EOF
+cat > "/opt/e2e/apps/migsite/releases/$mv2/nginx.conf" <<'EOF'
+# 由 ferry 生成（project=e2e app=migsite target=e2e-a），手工修改会在下次部署时被覆盖
+daemon off;
+worker_processes auto;
+pid /opt/e2e/apps/migsite/shared/run/nginx.pid;
+error_log /opt/e2e/apps/migsite/shared/logs/error.log warn;
+events { worker_connections 4096; }
+http {
+    types {
+        text/html html htm shtml;
+        text/css css;
+        text/plain txt;
+        application/javascript js mjs;
+        application/json json map;
+    }
+    default_type application/octet-stream;
+    charset utf-8;
+    server_tokens off;
+    sendfile on;
+    tcp_nopush on;
+    keepalive_timeout 65;
+    client_max_body_size 100m;
+    access_log /opt/e2e/apps/migsite/shared/logs/access.log;
+    client_body_temp_path /opt/e2e/apps/migsite/shared/tmp/client_body;
+    proxy_temp_path /opt/e2e/apps/migsite/shared/tmp/proxy;
+    fastcgi_temp_path /opt/e2e/apps/migsite/shared/tmp/fastcgi;
+    uwsgi_temp_path /opt/e2e/apps/migsite/shared/tmp/uwsgi;
+    scgi_temp_path /opt/e2e/apps/migsite/shared/tmp/scgi;
+    server {
+        listen 18096;
+        server_name _;
+        root /opt/e2e/apps/migsite/current;
+        index index.html;
+        location = /release.json { return 404; }
+        location = /nginx.conf { return 404; }
+        location = /unit.service { return 404; }
+        location / { try_files $uri $uri/ /index.html; }
+        location = /index.html { add_header Cache-Control "no-cache"; }
+    }
+}
+EOF
+cp "/opt/e2e/apps/migsite/releases/$mv2/nginx.conf" "/opt/e2e/apps/migsite/releases/$mv1/nginx.conf"
+cat > /etc/systemd/system/e2e-migsite.service <<'EOF'
+# managed by ferry — 由 ferry 生成，手工修改会在下次部署时被覆盖
+# project=e2e app=migsite target=e2e-a
+[Unit]
+Description=e2e migsite（nginx）
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=demo
+WorkingDirectory=/opt/e2e/apps/migsite/shared
+ExecStartPre=/opt/e2e/runtimes/nginx/nginx -t -q -e stderr -p /opt/e2e/apps/migsite/shared/ -c /opt/e2e/apps/migsite/current/nginx.conf
+ExecStart=/opt/e2e/runtimes/nginx/nginx -e stderr -p /opt/e2e/apps/migsite/shared/ -c /opt/e2e/apps/migsite/current/nginx.conf
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+EOF
+cp /etc/systemd/system/e2e-migsite.service "/opt/e2e/apps/migsite/releases/$mv1/unit.service"
+cp /etc/systemd/system/e2e-migsite.service "/opt/e2e/apps/migsite/releases/$mv2/unit.service"
+ln -sfn "releases/$mv2" /opt/e2e/apps/migsite/current
+printf '{"release":"%s","start":"2020-01-01T12:00:02Z"}\n' "$mv2" > /opt/e2e/apps/migsite/.run.json
+chown -R root:demo "/opt/e2e/apps/migsite/releases/$mv1" "/opt/e2e/apps/migsite/releases/$mv2"
+chown -R demo:demo /opt/e2e/apps/migsite/shared
+chmod 750 /opt/e2e/apps/migsite/shared /opt/e2e/apps/migsite/shared/logs /opt/e2e/apps/migsite/shared/run /opt/e2e/apps/migsite/shared/tmp
+
+systemctl daemon-reload
+systemctl enable --now e2e-mig e2e-migsite
+
+for _ in $(seq 1 30); do
+  if curl -fsS http://127.0.0.1:18095/health 2>/dev/null | grep -q "UP v2" \
+    && curl -fsS http://127.0.0.1:18096/ 2>/dev/null | grep -q "mig v2" \
+    && test -s /opt/e2e/apps/mig/shared/logs/mig.log; then
+    echo "legacy-fixture-ready UP v2"
+    exit 0
+  fi
+  sleep 0.5
+done
+systemctl status e2e-mig e2e-migsite --no-pager || true
+exit 1
+LEGACY_EOF
+}
+if [[ -x "$OUT/old/ferry$(go env GOEXE)" ]]; then
+  cp "$OUT/demo-v1" "$OUT/mig"; echo '<h1>mig v1</h1>' > "$OUT/migsite/index.html"
+  t "旧版 Ferry（$OLD_REF）部署 v1" ok "部署完成" -- OF deploy e2e-a mig,migsite --skip-build
+  cp "$OUT/demo-v2" "$OUT/mig"; echo '<h1>mig v2</h1>' > "$OUT/migsite/index.html"
+  t "旧版 Ferry 部署 v2" ok "部署完成" -- OF deploy e2e-a mig,migsite --skip-build
+else
+  t "构造 0.12.13 旧目录结构夹具（mig + migsite，v1 归档日志 + v2 运行中）" ok "legacy-fixture-ready UP v2" -- seed_legacy_mig_layout
+fi
 t "以前的结构：releases、shared、.run.json" ok "releases" -- dx a 'ls -A /opt/e2e/apps/mig'
 mv1=$(dx a 'ls /opt/e2e/apps/mig/releases | sort | head -1')
 mv2=$(dx a 'ls /opt/e2e/apps/mig/releases | sort | tail -1')
