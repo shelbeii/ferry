@@ -1258,7 +1258,9 @@ mkdir -p "$OUT/mv/a" "$OUT/mv/b" "$OUT/home-mv"
 cp "$E2E/ferry.yaml" "$OUT/mv/a/ferry.yaml"
 cp "$E2E/ferry.yaml" "$OUT/mv/a/taken.yaml"
 FMV() { FERRY_HOME="$OUT/home-mv" "$FERRY" "$@"; }
-printf '{"desktop":{"projects":[{"path":"%s","name":"e2e"}],"current":"%s"}}\n' "$(cygpath -m "$OUT/mv/a/ferry.yaml")" "$(cygpath -m "$OUT/mv/a/ferry.yaml")" > "$OUT/home-mv/settings.json"
+mv_cfg="$OUT/mv/a/ferry.yaml"
+if command -v cygpath >/dev/null 2>&1; then mv_cfg=$(cygpath -m "$mv_cfg"); fi
+printf '{"desktop":{"projects":[{"path":"%s","name":"e2e"}],"current":"%s"}}\n' "$mv_cfg" "$mv_cfg" > "$OUT/home-mv/settings.json"
 FMV local var bigDisk /data/mv -c "$OUT/mv/a/ferry.yaml" >/dev/null 2>&1
 echo '{"mv":"history"}' > "$(ls -d "$OUT"/home-mv/projects/e2e-*)/history.jsonl"
 t "配置里有按所在文件夹写的路径：换文件夹时先拦下" fail "identityFile：out/id_test" -- FMV move-config "$OUT/mv/b" -c "$OUT/mv/a/ferry.yaml"
@@ -1325,7 +1327,7 @@ srun() {
   done
   return "$rc"
 }
-accepted() { dx "$1" "journalctl -u sshd --no-pager -o cat | grep -c '^Accepted'"; }
+accepted() { dx "$1" "journalctl -u sshd --no-pager -o cat | grep -Ec '^Accepted (publickey|password|keyboard-interactive)'"; }
 cp "$E2E/ferry.yaml" "$OUT/pool.yaml"
 sed -i 's#: out/#: #' "$OUT/pool.yaml"
 P="$OUT/pool.yaml"

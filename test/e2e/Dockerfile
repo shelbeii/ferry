@@ -11,7 +11,7 @@ RUN dnf install -y systemd openssh-server procps-ng iproute iptables-nft shadow-
  && mkdir -p /root/.ssh /home/deployer/.ssh && chmod 700 /root /root/.ssh /home/deployer/.ssh \
  && chown root:root /root /root/.ssh && chown deployer: /home/deployer/.ssh \
  && rm -f /etc/ssh/sshd_config.d/01-permitrootlogin.conf \
- && printf 'PasswordAuthentication yes\nKbdInteractiveAuthentication yes\nPermitRootLogin prohibit-password\nPubkeyAuthentication yes\nAuthorizedKeysFile .ssh/authorized_keys\nLogLevel VERBOSE\n' > /etc/ssh/sshd_config.d/00-e2e.conf
+ && printf 'PasswordAuthentication yes\nKbdInteractiveAuthentication yes\nPermitRootLogin prohibit-password\nPubkeyAuthentication yes\nAuthorizedKeysFile .ssh/authorized_keys\n' > /etc/ssh/sshd_config.d/00-e2e.conf
 # The host reaches the test containers through one address. Several cases intentionally fail authentication.
 RUN set -e; if /usr/sbin/sshd -G >/tmp/sshd-g.out 2>/dev/null; then \
       if grep -q '^persourcepenalties ' /tmp/sshd-g.out; then \

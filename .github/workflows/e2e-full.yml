@@ -91,6 +91,9 @@ jobs:
           mkdir -p /tmp/arm64-proj /tmp/arm64-home
           ssh-keygen -t ed25519 -N '' -f /tmp/arm64-proj/id_test -q
           PUB=$(cat /tmp/arm64-proj/id_test.pub)
+          # Ubuntu 24.04 ARM64 宿主机的 AppArmor unix-chkpwd 策略会拦截容器内 pam_unix 读 /etc/shadow，
+          # 该冒烟任务仅使用 root 公钥登录，关闭容器内 sshd 的 PAM 账户检查避免受宿主机 AppArmor 干扰。
+          docker exec ferry-arm64-smoke sh -c "printf 'UsePAM no\n' > /etc/ssh/sshd_config.d/00-arm64-nopam.conf && systemctl reload sshd && sshd -T | grep -Fx 'usepam no' >/dev/null"
           docker exec ferry-arm64-smoke sh -c "mkdir -p /root/.ssh && chmod 700 /root /root/.ssh && printf '%s\n' '$PUB' > /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys && chown -R root:root /root/.ssh && test -s /root/.ssh/authorized_keys"
           cp /tmp/demo-arm64-v1 /tmp/arm64-proj/app
           cat > /tmp/arm64-proj/ferry.yaml <<'EOF'
