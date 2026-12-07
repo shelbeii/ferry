@@ -143,6 +143,7 @@ const usage = `ferry —— 后端 / 前端部署工具
                                 服务器不用放行端口（打开控制台、管理面板用）；forward list | close [本机端口] | probe <目标> <端口>…
   who      <目标>               服务器上连着的 SSH：登录用户、来源 IP、连上的时间、在干什么
   server-info <目标>            服务器系统、CPU、内存、Swap、各挂载点容量与 inode、网卡地址（只读）
+  server-time <目标> [sync]     查看服务器时间与本机时差，或使用本机时间校准
   speedtest   <目标> [--streams N] [--duration 1.6s]  测试本机与服务器之间的延迟、抖动、单路/多路上传与下载速度（无落盘）
   who      kick <目标> <PID>…   断开这些 SSH 连接
   logs     <目标> <应用> [-n 200] [-f] [--file | --log <文件>]   当前运行的日志：journald（从这次运行开始），
@@ -1095,6 +1096,8 @@ func run(argv []string, cio *cliIO) int {
 
 	case "server-info":
 		return serverInfoCmd(c, cio, e, js, fail)
+	case "server-time":
+		return serverTimeCmd(c, cio, e, js, fail)
 
 	case "speedtest":
 		return speedTestCmd(c, cio, e, js, fail)
@@ -1133,7 +1136,7 @@ const logsLoadedMark = "\x00ferry:loaded"
 
 // connCommands 对「新建连接」保存的服务器能用的命令（它们只登录，不装 agent）。
 var connCommands = map[string]bool{"software": true, "terminal": true, "files": true, "trust": true, "hostkey": true, "secret": true,
-	"pool": true, "disconnect": true, "validate": true, "inspect": true, "ai": true, "probe": true, "who": true, "server-info": true, "speedtest": true, "forward": true}
+	"pool": true, "disconnect": true, "validate": true, "inspect": true, "ai": true, "probe": true, "who": true, "server-info": true, "server-time": true, "speedtest": true, "forward": true}
 
 // filesCmd ferry files ls|search|size|preview|save|mkdir|mkfile|chmod|mv|rm|upload|download|compress|extract <目标> …
 func filesCmd(e *engine.Engine, c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, fail func(error) int) int {

@@ -1717,7 +1717,7 @@ export interface AuditEntry {
 /** 审计记录的类型，按组（筛选用）；和 internal/proto/audit.go 的 AuditKinds 一致 */
 export const AUDIT_GROUPS: { label: string; kinds: Record<string, string> }[] = [
   { label: '部署、启停', kinds: { deploy: '部署', rollback: '回滚', control: '启停应用', runjob: '运行定时任务', runtime: '安装 JDK', 'runtime-remove': '卸载 JDK', 'runtime-install': '安装运行环境', 'runtime-uninstall': '卸载运行环境', 'https-renew': '续期 HTTPS 证书', secretset: '更新应用密钥' } },
-  { label: '终端', kinds: { 'terminal-open': '打开终端', 'terminal-close': '关闭终端' } },
+  { label: '终端、服务器', kinds: { 'terminal-open': '打开终端', 'terminal-close': '关闭终端', 'server-time-sync': '校准服务器时间' } },
   { label: '文件', kinds: { 'file-save': '保存文件', 'file-rename': '改名', 'file-remove': '删除文件', 'file-upload': '上传文件', 'file-mkdir': '新建文件夹', 'file-compress': '压缩文件', 'file-extract': '解压文件' } },
   { label: '数据库', kinds: { 'db-exec': '执行 SQL', 'redis-exec': '执行 Redis 命令' } },
   {

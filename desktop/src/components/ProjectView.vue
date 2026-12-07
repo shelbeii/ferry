@@ -19,6 +19,7 @@ import PortPanel from './PortPanel.vue'
 import SshPanel from './SshPanel.vue'
 import { sessionFilterLabel, type SessionFilter } from '../sshSessions'
 import ServerInfoPanel from './ServerInfoPanel.vue'
+import ServerClock from './ServerClock.vue'
 import SpeedTestCard from './SpeedTestCard.vue'
 import { activeSpeedTarget, speedTestDialog } from '../speedtest'
 import { serverInfoCards } from '../serverinfo'
@@ -1518,6 +1519,7 @@ async function onSaved(deployment?: DeploymentRequest) {
             <el-button :icon="Refresh" :loading="serverPanel?.loading || serverPanel?.refreshing" circle aria-label="刷新服务器信息" @click="serverPanel?.refresh()" />
           </el-tooltip>
           <span class="spacer" />
+          <ServerClock v-if="activeTarget" :config="project.path" :target="activeTarget" :connected="!!conn?.connected" :sample-at="serverPanel?.readAt" />
           <span class="muted small">{{ serverPanel?.readTime ? `上次采样 ${serverPanel.readTime} · ` : '' }}{{ serverPanel?.autoTip }}</span>
         </template>
         <template v-else-if="view === 'ssh'">

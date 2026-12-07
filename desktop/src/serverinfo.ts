@@ -18,6 +18,17 @@ export function uptimeText(seconds: number): string {
   return days ? `${days} 天 ${hours} 小时` : hours ? `${hours} 小时 ${minutes} 分钟` : `${minutes} 分钟`
 }
 
+export function serverClockText(unixMillis: number, offsetMinutes: number): string {
+  const clock = new Date(unixMillis + offsetMinutes * 60_000)
+  return Number.isNaN(clock.getTime()) ? '—' : clock.toISOString().slice(0, -5).replace('T', ' ')
+}
+
+export function clockSkewText(millis: number): string {
+  if (Math.abs(millis) < 1000) return '时差 < 1 秒'
+  const seconds = Math.round(Math.abs(millis) / 1000)
+  return `比本机${millis > 0 ? '快' : '慢'} ${seconds < 60 ? `${seconds} 秒` : uptimeText(seconds)}`
+}
+
 export function visibleMounts(mounts: ServerMount[], temporary: boolean): ServerMount[] {
   return mounts.filter((m) => temporary || !m.temporary || m.path === '/')
 }

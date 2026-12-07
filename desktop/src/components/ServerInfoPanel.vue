@@ -20,6 +20,7 @@ import { appSettings, secretRequest, trustRequest, trustedTick } from '../state'
 import { capacity, percentText, serverInfoCards, uptimeText, usageClass, usagePercent, visibleMounts } from '../serverinfo'
 import LoadingBlock from './LoadingBlock.vue'
 import ResourceTrend from './ResourceTrend.vue'
+import ServerClock from './ServerClock.vue'
 import SpeedTestCard from './SpeedTestCard.vue'
 
 const props = defineProps<{ config: string; target: string; connected: boolean; active: boolean; bar?: boolean; canEditStreams?: boolean }>()
@@ -76,7 +77,8 @@ watch([trendMode, key], ([m]) => {
 const memoryUsage = computed(() => report.value ? usagePercent(report.value.memory.used, report.value.memory.total) : undefined)
 const swapUsage = computed(() => report.value ? usagePercent(report.value.swap.used, report.value.swap.total) : undefined)
 const interval = computed(() => appSettings.value?.connect.statusMinutes ?? 1)
-const readTime = computed(() => cache[key.value] ? new Date(cache[key.value].at).toLocaleTimeString('zh-CN', { hour12: false }) : '')
+const readAt = computed(() => cache[key.value]?.at)
+const readTime = computed(() => readAt.value === undefined ? '' : new Date(readAt.value).toLocaleTimeString('zh-CN', { hour12: false }))
 const autoTip = computed(() => interval.value < 0 ? '自动刷新已关闭' : !props.connected ? '连接已断开，自动刷新已暂停' : `每 ${interval.value} 分钟自动刷新`)
 const serverTime = computed(() => report.value?.now ? new Date(report.value.now * 1000).toISOString().replace('T', ' ').replace('.000Z', ' UTC') : '—')
 
@@ -131,14 +133,17 @@ onBeforeUnmount(() => {
 const manual = useManualRefresh(() => key.value)
 const refreshing = manual.refreshing
 const refresh = () => manual.run('服务器信息', () => load(), () => !error.value)
-defineExpose({ load, refresh, refreshing, loading, error, report, cards, readTime, autoTip })
+defineExpose({ load, refresh, refreshing, loading, error, report, cards, readAt, readTime, autoTip })
 </script>
 
 <template>
   <div class="server-info" :class="{ refreshing }">
     <div v-if="bar" class="panel-bar">
       <el-tooltip :show-after="HOVER_DELAY" content="只重新读这一页的服务器信息" placement="bottom"><el-button :icon="Refresh" :loading="loading || refreshing" circle aria-label="刷新服务器信息" @click="refresh()" /></el-tooltip>
-      <span class="muted small">{{ readTime ? `上次采样 ${readTime} · ` : '' }}{{ autoTip }}</span>
+      <div class="panel-status">
+        <ServerClock :config="config" :target="target" :connected="connected" :active="active" :sample-at="readAt" />
+        <span class="muted small">{{ readTime ? `上次采样 ${readTime} · ` : '' }}{{ autoTip }}</span>
+      </div>
     </div>
     <el-alert v-if="error" type="error" :closable="false" show-icon>
       <template #title>{{ error.unknownHost ? '还没有核对这台服务器的主机公钥' : '读取服务器信息失败' }}</template>
@@ -184,7 +189,7 @@ defineExpose({ load, refresh, refreshing, loading, error, report, cards, readTim
           <div class="detail cpu-model"><span>CPU 型号</span><b>{{ report.cpu.model || '未读取到型号' }}</b></div>
           <div class="detail"><span>逻辑 CPU</span><b>{{ report.cpu.cores || '—' }}</b></div>
           <div class="detail"><span>虚拟化</span><b>{{ report.virtualization === 'none' ? '物理机' : report.virtualization || '未识别' }}</b></div>
-          <div class="detail"><span>服务器时间</span><b class="mono">{{ serverTime }}</b></div>
+          <div class="detail"><span>采样时的服务器时间</span><b class="mono">{{ serverTime }}</b></div>
           <div class="detail"><span>服务器时区</span><b class="mono">{{ report.timezone || '—' }}</b></div>
         </div>
         <div class="load-row">
@@ -276,6 +281,7 @@ defineExpose({ load, refresh, refreshing, loading, error, report, cards, readTim
 .disk-tools .el-input { max-width: 300px; }
 @container (max-width: 680px) { .resource-charts, .memory-grid, .system-grid { grid-template-columns: minmax(0, 1fr) !important; } .section-head, .disk-tools, .system-details summary { flex-wrap: wrap; } }
 .panel-bar, .section-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.panel-status { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 6px 12px; }
 .section, .overview-card { background: var(--ferry-surface); border: 1px solid var(--ferry-stroke); border-radius: var(--ferry-card-radius); box-shadow: var(--ferry-shadow); padding: 20px; min-width: 0; }
 .section-head { margin-bottom: 18px; }
 h3 { font-size: 15px; font-weight: 600; margin: 0; }

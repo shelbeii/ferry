@@ -55,3 +55,29 @@ func serverPercentText(n *float64) string {
 	}
 	return fmt.Sprintf("%.1f%%", *n)
 }
+
+func serverTimeCmd(c *cli, cio *cliIO, e *engine.Engine, js *ui.JSON, fail func(error) int) int {
+	if len(c.pos) == 2 && c.pos[1] == "sync" && !c.has("background") {
+		if err := e.SyncServerTime(c.pos[0]); err != nil {
+			return fail(err)
+		}
+		if js != nil {
+			return ok0(js, nil)
+		}
+		fmt.Fprintln(cio.stdout, "已使用本机时间校准服务器时钟")
+		return 0
+	}
+	if len(c.pos) != 1 {
+		return fail(errors.New("用法：ferry server-time <目标> [sync]"))
+	}
+	clock, err := e.ServerTime(c.pos[0])
+	if err != nil {
+		return fail(err)
+	}
+	if js != nil {
+		return ok0(js, clock)
+	}
+	zone := time.FixedZone("", clock.UTCOffsetMinutes*60)
+	fmt.Fprintf(cio.stdout, "服务器时间 %s，与本机时差 %+.3f 秒\n", time.UnixMilli(clock.UnixMillis).In(zone).Format("2006-01-02 15:04:05 -07:00"), float64(clock.UnixMillis-clock.ClientUnixMillis)/1000)
+	return 0
+}

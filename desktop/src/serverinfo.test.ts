@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { ServerInfo, ServerMount } from './ferry'
-import { capacity, percentText, serverInfoCards, uptimeText, usagePercent, visibleMounts } from './serverinfo'
+import { capacity, clockSkewText, percentText, serverClockText, serverInfoCards, uptimeText, usagePercent, visibleMounts } from './serverinfo'
 
 const mount = (path: string, temporary: boolean, usage = 50): ServerMount => ({ path, temporary, usage, device: '/dev/vda1', fsType: temporary ? 'tmpfs' : 'xfs', total: 100, used: 50, available: 50, inodes: 1000, inodesUsed: 100, inodesUsage: 10 })
 
@@ -31,5 +31,19 @@ describe('服务器资源展示', () => {
     expect(capacity(2 ** 40)).toBe('1.00 TiB')
     expect(capacity(2 ** 30)).toBe('1.00 GiB')
     expect(uptimeText(90061)).toBe('1 天 1 小时')
+  })
+})
+
+describe('服务器时间展示', () => {
+  it('使用服务器时区，跨日结果不受本机时区影响', () => {
+    const unixMillis = Date.UTC(2026, 11, 7, 18, 25, 38)
+    expect(serverClockText(unixMillis, 480)).toBe('2026-12-08 02:25:38')
+    expect(serverClockText(unixMillis, -330)).toBe('2026-12-07 12:55:38')
+  })
+
+  it('按绝对时钟比较快慢，并明确标记一秒以内的时差', () => {
+    expect(clockSkewText(900)).toBe('时差 < 1 秒')
+    expect(clockSkewText(14_230)).toBe('比本机快 14 秒')
+    expect(clockSkewText(-86_460_000)).toBe('比本机慢 1 天 0 小时')
   })
 })

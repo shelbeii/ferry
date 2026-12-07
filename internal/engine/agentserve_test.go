@@ -28,9 +28,14 @@ type serveSSHD struct {
 	mu    sync.Mutex
 	chs   []ssh.Channel
 	execs []string
+	exec  func(string, ssh.Channel) uint32
 }
 
 func newServeSSHD(t *testing.T) *serveSSHD {
+	return newServeSSHDWithExec(t, nil)
+}
+
+func newServeSSHDWithExec(t *testing.T, exec func(string, ssh.Channel) uint32) *serveSSHD {
 	t.Helper()
 	_, priv, _ := ed25519.GenerateKey(rand.Reader)
 	signer, _ := ssh.NewSignerFromKey(priv)
@@ -41,7 +46,7 @@ func newServeSSHD(t *testing.T) *serveSSHD {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { ln.Close() })
-	d := &serveSSHD{port: ln.Addr().(*net.TCPAddr).Port, key: signer.PublicKey()}
+	d := &serveSSHD{port: ln.Addr().(*net.TCPAddr).Port, key: signer.PublicKey(), exec: exec}
 	go func() {
 		for {
 			nc, err := ln.Accept()
@@ -86,6 +91,8 @@ func (d *serveSSHD) session(ch ssh.Channel, reqs <-chan *ssh.Request) {
 				d.chs = append(d.chs, ch)
 				d.mu.Unlock()
 				code = uint32(agent.Serve(agent.NewSystem(), ch, ch))
+			} else if d.exec != nil {
+				code = d.exec(p.Cmd, ch)
 			}
 			ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{code}))
 			ch.Close()
