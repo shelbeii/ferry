@@ -13,7 +13,8 @@ e2e_enable_finish_trap
 OUT=$E2E/out/backup-db-ops
 LOG=$OUT/e2e.log
 IMAGE=${E2E_IMAGE:-ferry-e2e:ol9}
-MINIO_IMG=${E2E_MINIO_IMAGE:-minio/minio:RELEASE.2024-05-28T17-19-04Z}
+MINIO_IMG=${E2E_MINIO_IMAGE:-}
+S3_LOCAL_IMG=ferry-e2e-s3:local
 PG_IMG=${E2E_PG_IMAGE:-postgres:17}
 
 NET=ferry-e2e-bkp-net
@@ -40,6 +41,10 @@ MKAGE=$OUT/mkage$EXE
 MCPCALL=$OUT/mcpcall$EXE
 
 step "构建 ferry、双架构 agent、servedrv、mkage 与 mcpcall"
+DOCKER_GOARCH=amd64
+case "$(docker info -f '{{.Architecture}}' 2>/dev/null || uname -m)" in
+  aarch64|arm64) DOCKER_GOARCH=arm64 ;;
+esac
 (
   cd "$ROOT" || exit 1
   CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags "-s -w" -o "$OUT/agents/ferry-agent-linux-amd64" ./cmd/ferry-agent &&
@@ -50,12 +55,13 @@ step "构建 ferry、双架构 agent、servedrv、mkage 与 mcpcall"
     go build -o "$FERRY" ./cmd/ferry &&
     go build -o "$SERVEDRV" ./test/e2e/servedrv &&
     go build -o "$MKAGE" ./test/e2e/mkage &&
+    CGO_ENABLED=0 GOOS=linux GOARCH="$DOCKER_GOARCH" go build -ldflags "-s -w" -o "$OUT/mkage-linux" ./test/e2e/mkage &&
     go build -o "$MCPCALL" ./test/e2e/mcpcall &&
     CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags "-X main.version=v1" -o "$OUT/demo-v1" ./test/e2e/demo
 ) >> "$LOG" 2>&1 || die "构建备份与数据库 E2E 二进制失败（见 $LOG）"
 
-step "启动目标服务器、MinIO S3 对象存储与纯内网 PostgreSQL 17 容器"
-for img in "$IMAGE" "$MINIO_IMG" "$PG_IMG"; do
+step "启动目标服务器、S3 对象存储与纯内网 PostgreSQL 17 容器"
+for img in "$IMAGE" "$PG_IMG"; do
   if ! docker image inspect "$img" >/dev/null 2>&1; then
     if [[ $img == "$IMAGE" ]]; then
       docker build -t "$IMAGE" "$E2E" >> "$LOG" 2>&1 || die "构建 $IMAGE 失败"
@@ -64,13 +70,34 @@ for img in "$IMAGE" "$MINIO_IMG" "$PG_IMG"; do
     fi
   fi
 done
+if [[ -n $MINIO_IMG ]]; then
+  if ! docker image inspect "$MINIO_IMG" >/dev/null 2>&1; then
+    docker pull "$MINIO_IMG" >> "$LOG" 2>&1 || die "拉取 $MINIO_IMG 失败"
+  fi
+else
+  mkdir -p "$OUT/s3img"
+  cp "$OUT/mkage-linux" "$OUT/s3img/mkage"
+  cat > "$OUT/s3img/Dockerfile" <<'EOF'
+FROM scratch
+COPY mkage /mkage
+EXPOSE 9000
+ENTRYPOINT ["/mkage"]
+EOF
+  docker build -t "$S3_LOCAL_IMG" "$OUT/s3img" >> "$LOG" 2>&1 || die "构建离线 SigV4 S3 测试镜像 $S3_LOCAL_IMG 失败"
+fi
 
 docker network create "$NET" >/dev/null || die "创建网络 $NET 失败"
 
-MSYS_NO_PATHCONV=1 docker run -d --name "$CTR_MINIO" --network "$NET" \
-  -p "127.0.0.1:${MINIO_PORT}:9000" \
-  -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadminpass \
-  "$MINIO_IMG" server /data >/dev/null 2>&1 < /dev/null || die "启动 MinIO 失败"
+if [[ -n $MINIO_IMG ]]; then
+  MSYS_NO_PATHCONV=1 docker run -d --name "$CTR_MINIO" --network "$NET" \
+    -p "127.0.0.1:${MINIO_PORT}:9000" \
+    -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadminpass \
+    "$MINIO_IMG" server /data >/dev/null 2>&1 < /dev/null || die "启动 MinIO 失败"
+else
+  MSYS_NO_PATHCONV=1 docker run -d --name "$CTR_MINIO" --network "$NET" \
+    -p "127.0.0.1:${MINIO_PORT}:9000" \
+    "$S3_LOCAL_IMG" serve-s3 :9000 minioadmin minioadminpass >/dev/null 2>&1 < /dev/null || die "启动离线 SigV4 S3 服务失败"
+fi
 
 # PostgreSQL 仅挂载在容器网络内，不暴露宿主机端口，强制后续日常客户端经 SSH 隧道访问
 MSYS_NO_PATHCONV=1 docker run -d --name "$CTR_PG" --network "$NET" \

@@ -112,8 +112,12 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - run: bash test/e2e/database-migration.sh
-      - run: bash test/e2e/database-native-migration.sh
+      - name: 安装无头 Linux 系统凭据服务（D-Bus + gnome-keyring）
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gnome-keyring dbus-x11 libsecret-tools
+      - run: bash test/e2e/with-keyring.sh bash test/e2e/database-migration.sh
+      - run: bash test/e2e/with-keyring.sh bash test/e2e/database-native-migration.sh
 
   e2e-fast:
     name: 核心与自更新 E2E 快速门禁
@@ -124,4 +128,8 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - run: bash test/e2e/run-all.sh --fast
+      - name: 安装无头 Linux 系统凭据服务（D-Bus + gnome-keyring）
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gnome-keyring dbus-x11 libsecret-tools
+      - run: bash test/e2e/with-keyring.sh bash test/e2e/run-all.sh --fast

@@ -139,6 +139,9 @@ docker build --platform linux/amd64 -t ferry-e2e-base:local "$OUT/baseimg" >> "$
 
 step "准备 systemd + Docker Engine 目标容器"
 if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+  if ! docker image inspect ferry-e2e:ol9 >/dev/null 2>&1; then
+    docker build -t ferry-e2e:ol9 "$E2E" >> "$LOG" 2>&1 || die "构建基础镜像 ferry-e2e:ol9 失败（见 $LOG）"
+  fi
   docker build -f "$E2E/Dockerfile.docker" -t "$IMAGE" "$E2E" >> "$LOG" 2>&1 || die "构建 $IMAGE 失败（见 $LOG）"
 fi
 docker rm -f "$CTR" >/dev/null 2>&1 || true

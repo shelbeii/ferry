@@ -30,6 +30,8 @@ jobs:
             args: --suite database-migration --suite database-native --suite backup-db-ops
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
@@ -37,8 +39,12 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+      - name: 安装无头 Linux 系统凭据服务（D-Bus + gnome-keyring）
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gnome-keyring dbus-x11 libsecret-tools
       - name: 运行分片 E2E (${{ matrix.shard }})
-        run: bash test/e2e/run-all.sh ${{ matrix.args }}
+        run: bash test/e2e/with-keyring.sh bash test/e2e/run-all.sh ${{ matrix.args }}
       - name: 上传失败现场日志
         if: failure()
         uses: actions/upload-artifact@v7
@@ -61,6 +67,7 @@ jobs:
       - name: 构建双架构 agent 与原生 ARM64 ferry
         run: |
           bash scripts/build.sh
+          ./dist/ferry version
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags "-X main.version=v1" -o /tmp/demo-arm64-v1 ./test/e2e/demo
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags "-X main.version=v2" -o /tmp/demo-arm64-v2 ./test/e2e/demo
       - name: 启动原生 ARM64 systemd 容器并验证部署与回滚
@@ -75,9 +82,15 @@ jobs:
             [ "$(docker exec ferry-arm64-smoke systemctl is-active sshd 2>/dev/null || true)" = "active" ] && break
             sleep 1
           done
+          if [ "$(docker exec ferry-arm64-smoke systemctl is-active sshd 2>/dev/null || true)" != "active" ]; then
+            echo "=== ARM64 容器内 sshd 未就绪 ==="
+            docker exec ferry-arm64-smoke systemctl status sshd --no-pager 2>&1 || true
+            docker logs ferry-arm64-smoke 2>&1 || true
+            exit 1
+          fi
           mkdir -p /tmp/arm64-proj /tmp/arm64-home
           ssh-keygen -t ed25519 -N '' -f /tmp/arm64-proj/id_test -q
-          docker exec -i ferry-arm64-smoke sh -c 'cat > /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys' < /tmp/arm64-proj/id_test.pub
+          docker exec -i ferry-arm64-smoke sh -c 'mkdir -p /root/.ssh && chmod 700 /root/.ssh && cat > /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys' < /tmp/arm64-proj/id_test.pub
           cp /tmp/demo-arm64-v1 /tmp/arm64-proj/app
           cat > /tmp/arm64-proj/ferry.yaml <<'EOF'
           version: 1
@@ -99,12 +112,24 @@ jobs:
                 health: {http: "http://127.0.0.1:18901/health", contains: UP, timeout: 20s}
           EOF
           FERRY_HOME=/tmp/arm64-home ./dist/ferry -c /tmp/arm64-proj/ferry.yaml trust armhost --yes
-          pf=$(FERRY_HOME=/tmp/arm64-home ./dist/ferry -c /tmp/arm64-proj/ferry.yaml preflight armhost --json)
-          echo "$pf" | grep -q '"arch":"arm64"'
+          if ! pf=$(FERRY_HOME=/tmp/arm64-home ./dist/ferry -c /tmp/arm64-proj/ferry.yaml preflight armhost --json 2>&1); then
+            echo "=== preflight armhost 失败输出 ==="
+            printf '%s\n' "$pf"
+            docker exec ferry-arm64-smoke journalctl -u sshd -n 30 --no-pager 2>&1 || true
+            exit 1
+          fi
+          printf '%s\n' "$pf"
+          grep -q '"arch":"arm64"' <<<"$pf" || {
+            echo "=== preflight 输出中未包含 \"arch\":\"arm64\" ==="
+            exit 1
+          }
           FERRY_HOME=/tmp/arm64-home ./dist/ferry -c /tmp/arm64-proj/ferry.yaml deploy armhost app --skip-build -y
-          [ "$(docker exec ferry-arm64-smoke curl -fsS http://127.0.0.1:18901/health)" = "UP v1" ]
+          got=$(docker exec ferry-arm64-smoke curl -fsS http://127.0.0.1:18901/health)
+          [ "$got" = "UP v1" ] || { echo "v1 健康检查期望 UP v1，实际：$got"; exit 1; }
           cp /tmp/demo-arm64-v2 /tmp/arm64-proj/app
           FERRY_HOME=/tmp/arm64-home ./dist/ferry -c /tmp/arm64-proj/ferry.yaml deploy armhost app --skip-build -y
-          [ "$(docker exec ferry-arm64-smoke curl -fsS http://127.0.0.1:18901/health)" = "UP v2" ]
+          got=$(docker exec ferry-arm64-smoke curl -fsS http://127.0.0.1:18901/health)
+          [ "$got" = "UP v2" ] || { echo "v2 健康检查期望 UP v2，实际：$got"; exit 1; }
           FERRY_HOME=/tmp/arm64-home ./dist/ferry -c /tmp/arm64-proj/ferry.yaml rollback armhost app -y
-          [ "$(docker exec ferry-arm64-smoke curl -fsS http://127.0.0.1:18901/health)" = "UP v1" ]
+          got=$(docker exec ferry-arm64-smoke curl -fsS http://127.0.0.1:18901/health)
+          [ "$got" = "UP v1" ] || { echo "回滚健康检查期望 UP v1，实际：$got"; exit 1; }

@@ -9,7 +9,7 @@ RUN dnf install -y systemd openssh-server procps-ng iproute iptables-nft shadow-
  && mkdir -p /root/.ssh /home/deployer/.ssh && chmod 700 /root/.ssh /home/deployer/.ssh \
  && chown deployer: /home/deployer/.ssh \
  && echo 'deployer:ferry-e2e-pw' | chpasswd \
- && printf 'PasswordAuthentication yes\nKbdInteractiveAuthentication yes\n' > /etc/ssh/sshd_config.d/10-e2e.conf
+ && printf 'PasswordAuthentication yes\nKbdInteractiveAuthentication yes\nPermitRootLogin prohibit-password\nPubkeyAuthentication yes\n' > /etc/ssh/sshd_config.d/10-e2e.conf
 # The host reaches the test containers through one address. Several cases intentionally fail authentication.
 RUN if /usr/sbin/sshd -G 2>/dev/null | grep -q '^persourcepenalties '; then \
       printf 'PerSourcePenalties no\n' >> /etc/ssh/sshd_config.d/10-e2e.conf; \

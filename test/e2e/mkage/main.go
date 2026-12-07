@@ -1,4 +1,4 @@
-// mkage 为异地备份 E2E 提供 age X25519 密钥对生成、MinIO S3 建桶（SigV4 PUT）与远端桶对象枚举。
+// mkage 为异地备份 E2E 提供 age X25519 密钥对生成、S3 建桶（SigV4 PUT）、远端桶对象枚举及内置 SigV4 S3 服务。
 package main
 
 import (
@@ -77,7 +77,7 @@ func makeBucket(endpoint, bucket, ak, sk string) error {
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: mkage genkey | mkbucket <endpoint> <bucket> <ak> <sk> | list <endpoint> <bucket> <prefix> <ak> <sk>")
+		fmt.Fprintln(os.Stderr, "usage: mkage genkey | mkbucket <endpoint> <bucket> <ak> <sk> | list <endpoint> <bucket> <prefix> <ak> <sk> | serve-s3 <addr> <ak> <sk>")
 		os.Exit(2)
 	}
 	switch os.Args[1] {
@@ -112,6 +112,14 @@ func main() {
 		}
 		for _, o := range objs {
 			fmt.Printf("%s\t%d\n", o.Key, o.Size)
+		}
+	case "serve-s3":
+		if len(os.Args) < 5 {
+			os.Exit(2)
+		}
+		if err := http.ListenAndServe(os.Args[2], newSigV4S3(os.Args[3], os.Args[4])); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
 		}
 	default:
 		os.Exit(2)
