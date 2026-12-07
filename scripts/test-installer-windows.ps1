@@ -150,6 +150,9 @@ try {
     Assert-PEHeader $installedFerry '安装后的 ferry.exe'
     Assert-PEHeader $installedGui '安装后的 ferry-desktop.exe'
 
+    # 验证首次安装后的 ferry.exe 基本可用
+    Test-FerrySidecar $installedFerry $expectVersion
+
     # 写入用户数据哨兵，验证升级绝不抹除 data 目录
     $dataDir = Join-Path $tempInstDir 'data'
     New-Item -ItemType Directory -Force $dataDir | Out-Null
@@ -157,26 +160,41 @@ try {
     $sentinelJson = '{"ui":{"theme":"dark"},"team":{"name":"nsis-upgrade-sentinel"}}'
     [IO.File]::WriteAllText($sentinelPath, $sentinelJson, (New-Object System.Text.UTF8Encoding($false)))
 
-    # 启动一个真实占用 ferry.exe 的后台进程（模拟编程软件持有 ferry mcp）
-    $mcpPsi = New-Object System.Diagnostics.ProcessStartInfo
-    $mcpPsi.FileName = $installedFerry
-    $mcpPsi.Arguments = 'mcp'
-    $mcpPsi.RedirectStandardInput = $true
-    $mcpPsi.RedirectStandardOutput = $true
-    $mcpPsi.RedirectStandardError = $true
-    $mcpPsi.UseShellExecute = $false
-    $mcpPsi.CreateNoWindow = $true
-    $mcpPsi.EnvironmentVariables['FERRY_HOME'] = $dataDir
-    $lockedProc = [System.Diagnostics.Process]::Start($mcpPsi)
-    Start-Sleep -Milliseconds 600
-    Assert-True (-not $lockedProc.HasExited) "模拟外部 IDE 占用的 ferry.exe mcp 正在运行 (PID=$($lockedProc.Id))"
+    # 启动一个真实占用 ferry.exe 的后台进程（ferry serve 同步握手 ready=true 并保持 stdin 打开，
+    # 复现外部进程长期持有 ferry.exe 句柄时的 NSIS 热升级改名路径）
+    $lockPsi = New-Object System.Diagnostics.ProcessStartInfo
+    $lockPsi.FileName = $installedFerry
+    $lockPsi.Arguments = 'serve'
+    $lockPsi.RedirectStandardInput = $true
+    $lockPsi.RedirectStandardOutput = $true
+    $lockPsi.RedirectStandardError = $true
+    $lockPsi.UseShellExecute = $false
+    $lockPsi.CreateNoWindow = $true
+    $lockPsi.EnvironmentVariables['FERRY_HOME'] = $dataDir
+    $lockedProc = [System.Diagnostics.Process]::Start($lockPsi)
+    $lockedStdin = $lockedProc.StandardInput
+    $lockReady = $lockedProc.StandardOutput.ReadLine()
+    if ($lockedProc.HasExited -or -not ($lockReady -match '"ready":true')) {
+        $errOut = ''
+        try { $errOut = $lockedProc.StandardError.ReadToEnd() } catch {}
+        $exitCode = if ($lockedProc.HasExited) { $lockedProc.ExitCode } else { 'running' }
+        throw "FAIL: 占用进程 ferry.exe serve 启动失败 (exit=$exitCode ready='$lockReady' stderr='$errOut')"
+    }
+    Assert-True (-not $lockedProc.HasExited) "模拟外部占用的 ferry.exe serve 正在运行 (PID=$($lockedProc.Id))"
 
     # 执行静默覆盖升级（/S /UPDATE /D=...）
     $p2 = Start-Process -FilePath $InstallerPath -ArgumentList "/S /UPDATE /D=$tempInstDir" -Wait -PassThru
     Assert-True ($p2.ExitCode -eq 0) "占用状态下 NSIS 静默升级退出码为 0"
-    Assert-True (-not $lockedProc.HasExited) "升级期间外部占用的旧 ferry mcp 未被粗暴杀死"
+    Assert-True (-not $lockedProc.HasExited) "升级期间外部占用的旧 ferry.exe 未被粗暴杀死"
 
     $oldBins = @(Get-ChildItem -LiteralPath $tempInstDir -Filter 'ferry.exe.old-*')
+    if ($oldBins.Count -lt 1) {
+        $installLog = Join-Path ([IO.Path]::GetTempPath()) 'ferry-install.log'
+        if (Test-Path -LiteralPath $installLog) {
+            Write-Host "=== ferry-install.log ===" -ForegroundColor Yellow
+            Get-Content -LiteralPath $installLog | ForEach-Object { Write-Host $_ }
+        }
+    }
     Assert-True ($oldBins.Count -ge 1) "被占用的旧 ferry.exe 已自动改名为 ferry.exe.old-*"
     Assert-PEHeader $installedFerry '升级后新写入的 ferry.exe'
     Assert-True (Test-Path -LiteralPath $sentinelPath) "升级后 data\settings.json 依然存在"
@@ -185,6 +203,12 @@ try {
 
     # 验证新装入的 ferry.exe 版本、内嵌双架构 agent 与 serve 握手
     Test-FerrySidecar $installedFerry $expectVersion
+
+    # 优雅退出已被改名为 ferry.exe.old-* 的旧进程，确认升级期间它始终健康可响应
+    $lockedStdin.WriteLine('{"id":"q2","op":"quit"}')
+    $lockedStdin.Close()
+    Assert-True ($lockedProc.WaitForExit(10000)) "改名后的旧 ferry.exe 收到 quit 后 10 秒内优雅退出"
+    Assert-True ($lockedProc.ExitCode -eq 0) "改名后的旧 ferry.exe 退出码为 0"
 } finally {
     if ($lockedProc -and -not $lockedProc.HasExited) {
         $lockedProc.Kill()

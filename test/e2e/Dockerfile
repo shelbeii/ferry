@@ -5,6 +5,7 @@ RUN dnf install -y systemd openssh-server procps-ng iproute iptables-nft shadow-
  && systemctl enable sshd \
  && useradd -r -m -s /sbin/nologin demo \
  && useradd -m deployer \
+ && usermod -p '*' root \
  && echo 'deployer ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/deployer && chmod 440 /etc/sudoers.d/deployer \
  && mkdir -p /root/.ssh /home/deployer/.ssh && chmod 700 /root/.ssh /home/deployer/.ssh \
  && chown deployer: /home/deployer/.ssh \
