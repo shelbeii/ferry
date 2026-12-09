@@ -1,7 +1,7 @@
 # 发版级全量端到端测试门禁：
 # - 4 个 Linux x64 分片并行覆盖全部 10 大 E2E 套件（约 12-15 分钟跑完）
 # - 1 个原生 ARM64 runner（ubuntu-24.04-arm）真实启动 systemd + sshd 目标容器，验证 linux/arm64 agent 部署与回滚
-# 由 release.yml 在打 v* 标签发布前强制调用（任一分片失败则阻断创建 GitHub Release），也可在 Actions 页面手动触发。
+# 由 release.yml 按本次发布的选择调用（执行时任一分片失败则阻断创建 GitHub Release），也可在 Actions 页面手动触发。
 name: 全量 E2E 发版门禁
 
 on:

@@ -35,11 +35,13 @@ npm run tauri dev             # 开发
 npm run tauri build           # Windows 安装包：src-tauri/target/release/bundle/nsis/
 ```
 
-发布前先提交需要发布的代码。在 Windows 上运行 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release.ps1 -DryRun` 预览版本号，再双击 `scripts/release.cmd`，输入 `y` 确认。
+发布前先提交需要发布的代码。在 Windows 上运行 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release.ps1 -DryRun` 预览版本号，再双击 `scripts/release.cmd`。全量 E2E 的提示中输入 `y` 或直接回车会运行，输入 `n` 会跳过。选好后输入 `y` 确认发布。
 
-版本已经发布且 main 上有新提交时，脚本会按本地打包的规则递增版本号，同步 npm、Tauri 和 Cargo 的版本记录，生成版本提交并一起推送 main 和标签。已手动升到新版本时，脚本使用该版本。同一提交已有远程发布标签时，可以到 Actions 重跑失败的工作流。仅本地打好标签而推送失败时，可重新运行发布脚本。
+版本已经发布且 main 上有新提交时，脚本会按本地打包的规则递增版本号，同步 npm、Tauri 和 Cargo 的版本记录，生成版本提交并一起推送 main 和标签。已手动升到新版本时，脚本使用该版本。同一提交已有远程发布标签时，可以到 Actions 重跑失败的工作流。仅本地打好标签而推送失败时，可重新运行发布脚本，沿用标签记录的 E2E 选择。
 
-GitHub Actions 的发布工作流（`.github/workflows/release.yml`）会并行执行 Linux 双架构构建、Windows NSIS 安装包构建与占用热升级冒烟、macOS 双芯片 `.dmg` 构建以及全量分片 E2E 门禁（`.github/workflows/e2e-full.yml`，含原生 `linux/arm64` 容器部署与回滚冒烟），全部通过后才使用 `-version` 版本绑定签名生成 `SHA256SUMS.txt.sig` 并创建 Release。脚本集成检查可运行 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-release.ps1`，测试中的推送都指向临时本地仓库。仅构建 macOS 安装包或手动运行全量 E2E 门禁时，可在 Actions 对应工作流中选择 Run workflow。桌面调试见 [desktop/README.md](../desktop/README.md)。
+自动发布用 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release.ps1 -Yes -NoOpen`，追加 `-SkipE2E` 可跳过全量 E2E。直接推送普通版本标签默认会运行全量 E2E。
+
+GitHub Actions 的发布工作流（`.github/workflows/release.yml`）会并行执行 Linux 双架构构建、Windows NSIS 安装包构建与占用热升级冒烟、macOS 双芯片 `.dmg` 构建，以及本次选择启用的全量 E2E（含原生 `linux/arm64` 容器部署与回滚冒烟）。本次运行的门禁全部通过后，才使用 `-version` 绑定版本签名并创建 Release。脚本集成检查可运行 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-release.ps1`，测试中的推送都指向临时本地仓库。仅构建 macOS 安装包或手动运行全量 E2E 时，可在 Actions 对应工作流中选择 Run workflow。桌面调试见 [desktop/README.md](../desktop/README.md)。
 
 版本号写在 `desktop/package.json`、`desktop/src-tauri/tauri.conf.json`、`desktop/src-tauri/Cargo.toml`（以及 `desktop/package-lock.json`）里，四处要一起改。用打包脚本可以一步完成改版本号和打包：
 

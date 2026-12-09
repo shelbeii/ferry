@@ -1,16 +1,18 @@
 ﻿# 在 GitHub 上发布当前 main。已有发布之后新增了提交时，会在确认后同步递增版本号。
 # GitHub 上的「发布」工作流（.github/workflows/release.yml）随后构建 Windows、macOS、Linux 的安装包，建好 Release。
 #   双击 scripts\release.cmd
-#   powershell -File scripts\release.ps1            # 和双击一样，发布前会问一次
+#   powershell -File scripts\release.ps1            # 和双击一样，先选是否运行全量 E2E，再确认发布
 #   powershell -File scripts\release.ps1 -DryRun    # 预览版本与提交，不写版本文件、不推送
 #   powershell -File scripts\release.ps1 -Yes       # 不问，直接发布
+#   powershell -File scripts\release.ps1 -Yes -SkipE2E  # 自动发布，跳过 GitHub 全量 E2E
 #   powershell -File scripts\release.ps1 -Yes -NoOpen  # 自动发布，不打开浏览器
 #
 # 发布前要求在 main 分支、工作区干净、本地包含远程 main 的全部提交。
 param(
     [switch]$DryRun,
     [switch]$Yes,
-    [switch]$NoOpen
+    [switch]$NoOpen,
+    [switch]$SkipE2E
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -143,6 +145,21 @@ $log | Select-Object -First 30 | ForEach-Object { Write-Host "  $_" }
 if (@($log).Count -gt 30) { Write-Host "  ……" }
 if ($ahead -gt 0) { Write-Host "`n本地有 $ahead 个提交还没推送到 GitHub，发布时会将 main 和标签一起推送。" -ForegroundColor Yellow }
 
+$skipReleaseE2E = [bool]$SkipE2E
+if ($localTag) {
+    $tagDetails = (Invoke-Git -GitArgs @('for-each-ref', '--format=%(objecttype) %(trailers:key=Ferry-Release-E2E,valueonly,unfold)', "refs/tags/$tag")) -join "`n"
+    $skipReleaseE2E = $tagDetails.Trim() -ceq 'tag skip'
+    if ($SkipE2E -and -not $skipReleaseE2E) { Fail "本地标签 $tag 已选择运行全量 E2E，请去掉 -SkipE2E 后重试" }
+    Write-Host "沿用本地标签 $tag 的 E2E 选择。"
+} elseif (-not $DryRun -and -not $Yes -and -not $SkipE2E) {
+    do {
+        $answer = (Read-Host '运行 GitHub 全量 E2E 发版门禁？（y 运行，n 跳过，直接回车运行）').Trim()
+    } until ($answer -in '', 'y', 'n')
+    $skipReleaseE2E = $answer -eq 'n'
+}
+if ($skipReleaseE2E) { Write-Host 'GitHub 全量 E2E 发版门禁：跳过' }
+else { Write-Host 'GitHub 全量 E2E 发版门禁：运行' }
+
 if ($DryRun) {
     Write-Host "`n（只检查：-DryRun，未修改版本文件、未提交、未推送）" -ForegroundColor Green
     exit 0
@@ -177,7 +194,9 @@ if ($bump) {
 }
 if (-not $localTag) {
     Step "打标签 $tag"
-    Invoke-Git -GitArgs @('tag', '-a', $tag, $head, '-m', "Ferry $version")
+    $tagArgs = @('tag', '-a', $tag, $head, '-m', "Ferry $version")
+    if ($skipReleaseE2E) { $tagArgs += @('-m', 'Ferry-Release-E2E: skip') }
+    Invoke-Git -GitArgs $tagArgs
 }
 Step "推送 main 和标签 $tag"
 Git-Retry '推送发布' push --atomic --no-follow-tags --quiet origin "${head}:refs/heads/main" "refs/tags/${tag}:refs/tags/$tag"

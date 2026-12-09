@@ -51,7 +51,11 @@ function New-Fixture([string]$name) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'desktop-version.ps1') -Destination (Join-Path $repo 'scripts\desktop-version.ps1')
     # get-url expands insteadOf, so emulate only its displayed URL; all real Git I/O stays local.
     $bootstrap = @'
-param([switch]$DryRun, [switch]$Yes, [switch]$NoOpen)
+param([switch]$DryRun, [switch]$Yes, [switch]$NoOpen, [switch]$SkipE2E)
+if ($env:FERRY_RELEASE_TEST_ANSWERS) {
+    $answers = [System.Collections.Generic.Queue[string]]::new([string[]]($env:FERRY_RELEASE_TEST_ANSWERS -split ','))
+    function Read-Host([string]$Prompt) { return $answers.Dequeue() }
+}
 function git {
     $queryArgs = $args
     if ($args.Count -ge 3 -and $args[0] -eq '-c' -and $args[1] -eq 'i18n.logOutputEncoding=utf-8') {
@@ -165,12 +169,31 @@ try {
     Test-Git -GitArgs @('-C', $f.Repo, 'tag', '-a', 'v1.2.3', '-m', 'Previously failed push') | Out-Null
     Run-Release $f @('-DryRun') 0
     Assert $true 'A local tag at HEAD can be retried'
+    Run-Release $f @('-Yes', '-NoOpen', '-SkipE2E') 1
+    Assert (-not (Test-Git -GitArgs @('-C', $f.Repo, 'ls-remote', '--tags', 'origin', 'refs/tags/v1.2.3'))) 'A retry cannot override an existing tag that runs E2E'
     Run-Release $f @('-Yes', '-NoOpen') 0
     $head = Test-Git -GitArgs @('-C', $f.Repo, 'rev-parse', 'HEAD')
     $tagCommit = Test-Git -GitArgs @('--git-dir', $f.Bare, 'rev-parse', 'refs/tags/v1.2.3^{}')
     Assert ($head -eq $tagCommit) 'Release pushes the annotated tag at HEAD'
     Run-Release $f @('-Yes', '-NoOpen') 0
     Assert $true 'An existing remote tag is handled without recreating it'
+
+    $skip = New-Fixture 'skip-e2e'
+    $e2eFormat = '--format=%(objecttype) %(trailers:key=Ferry-Release-E2E,valueonly,unfold)'
+    Run-Release $skip @('-DryRun', '-SkipE2E') 0
+    Assert (-not (Test-Git -GitArgs @('-C', $skip.Repo, 'tag', '--list', 'v1.2.3'))) 'Previewing a release with E2E skipped does not create a tag'
+    Run-Release $skip @('-Yes', '-NoOpen', '-SkipE2E') 0
+    $tagDetails = (Test-Git -GitArgs @('--git-dir', $skip.Bare, 'for-each-ref', $e2eFormat, 'refs/tags/v1.2.3')) -join "`n"
+    Assert ($tagDetails.Trim() -ceq 'tag skip') '-SkipE2E stores the choice in the pushed annotated tag'
+
+    $interactive = New-Fixture 'interactive-e2e'
+    $savedAnswers = $env:FERRY_RELEASE_TEST_ANSWERS
+    try {
+        $env:FERRY_RELEASE_TEST_ANSWERS = 'n,y'
+        Run-Release $interactive @('-NoOpen') 0
+    } finally { $env:FERRY_RELEASE_TEST_ANSWERS = $savedAnswers }
+    $tagDetails = (Test-Git -GitArgs @('--git-dir', $interactive.Bare, 'for-each-ref', $e2eFormat, 'refs/tags/v1.2.3')) -join "`n"
+    Assert ($tagDetails.Trim() -ceq 'tag skip') 'Answering n to the interactive E2E prompt skips E2E after release confirmation'
 
     $bump = New-Fixture 'bump'
     Publish-Previous $bump 'v1.2.3'
