@@ -78,6 +78,13 @@ body {
   margin-left: auto;
   flex-shrink: 0;
 }
+.compact-actions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
 .head {
   display: flex;
   flex-wrap: wrap;
@@ -88,6 +95,7 @@ body {
 .badge {
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
   padding: 2px 8px;
   border-radius: 6px;
   font-size: 12px;
@@ -280,8 +288,13 @@ body {
   background: var(--color-background-tertiary, rgba(128,128,128,0.08));
 }
 .btn.sm { padding: 3px 9px; font-size: 11.5px; font-weight: 500; }
-.status-head-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.status-head-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .status-head { font-weight: 600; font-size: 12.5px; }
+.status-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.notify-hint { font-size: 11.5px; white-space: nowrap; }
+.notify-hint.warn { color: var(--color-text-warning, #b45309); font-weight: 500; }
+.notify-hint.ok { color: var(--color-text-success, #059669); font-weight: 500; }
+.notify-hint.fail { color: var(--color-text-danger, #dc2626); }
 .status-msg { font-size: 12px; white-space: pre-wrap; word-break: break-word; }
 `
 

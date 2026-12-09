@@ -553,6 +553,7 @@ func opSnapshot(o *op) map[string]any {
 		"title":          title,
 		"elapsed":        time.Since(o.started).Round(time.Second).String(),
 		"modelListening": o.isModelListeningLocked(),
+		"modelDelivered": o.modelDelivered,
 	}
 	switch o.state {
 	case "waiting":

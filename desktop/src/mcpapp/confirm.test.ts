@@ -1,12 +1,16 @@
 import { describe, expect, it } from 'vitest'
 import {
+  UNLISTENED_HINT_DELAY_MS,
   actionTone,
+  canNotifyOutcome,
   classifyCodeLine,
   extractStructuredData,
   formatCountdown,
   formatDbTargetLine,
   formatOutcomeMessage,
   isTerminalState,
+  manualNotifyLabel,
+  resolveManualNotifyState,
   shouldIgnoreToolResult,
   shouldStartCompact,
   snapshotSignature,
@@ -51,7 +55,7 @@ describe('MCP App 确认卡片辅助逻辑', () => {
     expect(extractStructuredData(null)).toBeNull()
   })
 
-  it('按执行结果生成发回给模型的自动续接消息', () => {
+  it('按执行结果生成手动发回给模型的精简续接消息', () => {
     const card: ConfirmCardData = {
       kind: 'ferry-confirm-card',
       approvalId: 'app-1',
@@ -68,6 +72,35 @@ describe('MCP App 确认卡片辅助逻辑', () => {
     expect(doneMsg).toContain('同意执行「重启 File（tunnel）」')
     expect(doneMsg).toContain('op-123')
     expect(doneMsg).toContain('"status":"ok"')
+    expect(doneMsg).not.toContain('task_status(')
+
+    const batchCard: ConfirmCardData = {
+      ...card,
+      opId: 'ee94e2d4d92c',
+      title: '批量改数据库 6 个库（6 条语句）',
+      action: 'db-exec',
+    }
+    const batchMsg = formatOutcomeMessage(batchCard, {
+      state: 'done',
+      result: {
+        batch: true,
+        total: 6,
+        succeeded: 6,
+        failed: 0,
+        skipped: 0,
+        results: [{ sql: 'UPDATE t SET id = 1'.repeat(60) }],
+      },
+    })
+    expect(batchMsg).toContain('结果摘要：共 6 个目标，成功 6，失败 0')
+    expect(batchMsg).toContain('task_status(id="ee94e2d4d92c")')
+    expect(batchMsg).not.toContain('UPDATE t SET')
+
+    const largeMsg = formatOutcomeMessage(card, {
+      state: 'done',
+      result: { payload: 'x'.repeat(600) },
+    })
+    expect(largeMsg).toContain('task_status(id="op-123")')
+    expect(largeMsg).not.toContain('x'.repeat(200))
 
     const rejMsg = formatOutcomeMessage(card, { state: 'rejected', message: '已拒绝，未执行任何改动' })
     expect(rejMsg).toContain('拒绝执行「重启 File（tunnel）」')
@@ -83,6 +116,79 @@ describe('MCP App 确认卡片辅助逻辑', () => {
     })
     expect(errMsg).toContain('执行失败：systemd 启动超时')
     expect(errMsg).toContain('line1\nline2')
+    expect(errMsg).toContain('task_status(id="op-123")')
+  })
+
+  it('手动续接状态机：绝不自动发送，按 modelDelivered / modelListening / 静默时长准确切换', () => {
+    // 非终态、过期、持久化旧记录、已投递给模型、宿主无通知能力 -> 全部隐藏
+    expect(canNotifyOutcome(null, true)).toBe(false)
+    expect(canNotifyOutcome({ state: 'running' }, true)).toBe(false)
+    expect(canNotifyOutcome({ state: 'expired' }, true)).toBe(false)
+    expect(canNotifyOutcome({ state: 'done', persisted: true }, true)).toBe(false)
+    expect(canNotifyOutcome({ state: 'done', modelDelivered: true }, true)).toBe(false)
+    expect(canNotifyOutcome({ state: 'done', modelDelivered: false }, false)).toBe(false)
+    expect(canNotifyOutcome({ state: 'done', modelDelivered: false }, true)).toBe(true)
+
+    // 模型正在 task_status 阻塞等待或宽限期内：静默 waiting，不展示按钮避免闪烁
+    expect(
+      resolveManualNotifyState({ state: 'done', modelListening: true, modelDelivered: false }, true, 30_000, 'hidden'),
+    ).toBe('waiting')
+    expect(manualNotifyLabel('waiting').showBtn).toBe(false)
+
+    // 模型尚未监听且未满 15s：提供低调的手动「继续对话」入口
+    expect(
+      resolveManualNotifyState(
+        { state: 'done', modelListening: false, modelDelivered: false },
+        true,
+        UNLISTENED_HINT_DELAY_MS - 1,
+        'hidden',
+      ),
+    ).toBe('ready')
+    expect(manualNotifyLabel('ready')).toMatchObject({ showBtn: true, btnText: '继续对话', highlighted: false })
+
+    // 超过 15s 模型仍未读取结果：高亮提示「AI 尚未读取结果」+「通知 AI 继续」
+    expect(
+      resolveManualNotifyState(
+        { state: 'done', modelListening: false, modelDelivered: false },
+        true,
+        UNLISTENED_HINT_DELAY_MS,
+        'ready',
+      ),
+    ).toBe('highlighted')
+    expect(manualNotifyLabel('highlighted')).toMatchObject({
+      showBtn: true,
+      btnText: '通知 AI 继续',
+      hintText: 'AI 尚未读取结果',
+      hintTone: 'warn',
+      highlighted: true,
+    })
+
+    // 模型随后通过 task_status 读走终态：按钮自动消失
+    expect(
+      resolveManualNotifyState(
+        { state: 'done', modelListening: true, modelDelivered: true },
+        true,
+        20_000,
+        'highlighted',
+      ),
+    ).toBe('hidden')
+
+    // 用户已点击发送 / 已完成反馈状态具有粘性，不被后台轮询覆盖
+    expect(
+      resolveManualNotifyState({ state: 'done', modelListening: false, modelDelivered: false }, true, 20_000, 'sent'),
+    ).toBe('sent')
+    expect(
+      resolveManualNotifyState(
+        { state: 'done', modelListening: true, modelDelivered: true },
+        true,
+        20_000,
+        'delivered',
+      ),
+    ).toBe('delivered')
+    expect(manualNotifyLabel('sent')).toMatchObject({ showBtn: false, hintText: '已通知 AI', hintTone: 'ok' })
+    expect(manualNotifyLabel('context')).toMatchObject({ showBtn: false, hintText: '已附加到下条消息', hintTone: 'ok' })
+    expect(manualNotifyLabel('delivered')).toMatchObject({ showBtn: false, hintText: 'AI 已读取结果', hintTone: 'ok' })
+    expect(manualNotifyLabel('error')).toMatchObject({ showBtn: true, btnText: '重试通知 AI', hintTone: 'fail' })
   })
 
   it('格式化批量数据库目标行（SQL / Redis / 本机直连 / 经服务器）', () => {

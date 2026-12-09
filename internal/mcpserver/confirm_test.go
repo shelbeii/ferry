@@ -780,7 +780,7 @@ func TestMCPAppActiveWaitAndAutoResumeFlag(t *testing.T) {
 		t.Fatal("task_status 未在拒绝后及时唤醒")
 	}
 
-	// 3. 轨道 B（模型未等待）：模型没有调 task_status 就结束了回复，用户点同意 → modelListening=false，卡片可据此用 sendMessage 自动唤醒模型
+	// 3. 模型尚未调 task_status：用户点同意 → modelListening=false 且 modelDelivered=false（卡片绝不自动 sendMessage，只提供手动续接）
 	r3, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "app_control", Arguments: restart})
 	if err != nil || r3.IsError {
 		t.Fatalf("第 3 次 app_control 失败：%v %+v", err, r3)
@@ -799,10 +799,10 @@ func TestMCPAppActiveWaitAndAutoResumeFlag(t *testing.T) {
 		t.Fatalf("第 3 次 mcp_app_decide 失败：%v %+v", err, dec3)
 	}
 	dec3Map := dec3.StructuredContent.(map[string]any)
-	if dec3Map["state"] != "done" || dec3Map["modelListening"] != false {
-		t.Fatalf("模型未调 task_status 时 modelListening 应为 false（由卡片自动 sendMessage 唤醒）：%#v", dec3Map)
+	if dec3Map["state"] != "done" || dec3Map["modelListening"] != false || dec3Map["modelDelivered"] != false {
+		t.Fatalf("模型未调 task_status 时应返回 modelListening=false 且 modelDelivered=false：%#v", dec3Map)
 	}
-	// 如果之后模型补调了一次 task_status，modelDelivered 变为 true，再查 mcp_app_status 时 modelListening 变为 true
+	// 如果之后模型补调了一次 task_status，modelDelivered 变为 true，再查 mcp_app_status 时 modelListening 与 modelDelivered 均为 true
 	if out, isErr := callText(t, cs, "task_status", map[string]any{"id": sc3["opId"], "wait": 1}); isErr || !strings.Contains(out, `"state": "完成"`) {
 		t.Fatalf("补调 task_status 应直接拿到完成结果：%v %s", isErr, out)
 	}
@@ -813,8 +813,88 @@ func TestMCPAppActiveWaitAndAutoResumeFlag(t *testing.T) {
 	if err != nil || st3.IsError {
 		t.Fatalf("mcp_app_status 失败：%v %+v", err, st3)
 	}
-	if st3.StructuredContent.(map[string]any)["modelListening"] != true {
-		t.Fatalf("模型通过 task_status 拿到终态结果后 modelListening 应为 true：%#v", st3.StructuredContent)
+	st3Map := st3.StructuredContent.(map[string]any)
+	if st3Map["modelListening"] != true || st3Map["modelDelivered"] != true {
+		t.Fatalf("模型通过 task_status 拿到终态结果后 modelListening/modelDelivered 应均为 true：%#v", st3Map)
+	}
+
+	// 4. 两轮 task_status 轮询间隙宽限期：上一轮 task_status 超时返回后宽限期内仍视作 modelListening=true（modelDelivered=false），超时后降为 false
+	oldGrace := modelWaitGrace
+	modelWaitGrace = 250 * time.Millisecond
+	t.Cleanup(func() { modelWaitGrace = oldGrace })
+
+	r4, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "app_control", Arguments: restart})
+	if err != nil || r4.IsError {
+		t.Fatalf("第 4 次 app_control 失败：%v %+v", err, r4)
+	}
+	sc4 := r4.StructuredContent.(map[string]any)
+	// 先模拟上一轮 task_status 正常超时返回（未结束态）
+	oldCap := waitCap
+	waitCap = 40 * time.Millisecond
+	out4, isErr4 := callText(t, cs, "task_status", map[string]any{"id": sc4["opId"], "wait": 1})
+	waitCap = oldCap
+	if isErr4 || !strings.Contains(out4, "等用户在确认卡片里操作") {
+		t.Fatalf("首轮 task_status 超时应返回等待状态：%v %s", isErr4, out4)
+	}
+	go func() {
+		r := <-reqs
+		hub.Decide(r.ID, approve.Decision{Approve: true, Note: r.ConfirmNote})
+		hub.Done(r.ID, approve.Outcome{OK: true, Data: json.RawMessage(`{"grace":true}`)})
+	}()
+	dec4, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "mcp_app_decide",
+		Arguments: map[string]any{"approvalId": sc4["approvalId"], "appToken": sc4["appToken"], "decision": "approve"},
+	})
+	if err != nil || dec4.IsError {
+		t.Fatalf("第 4 次 mcp_app_decide 失败：%v %+v", err, dec4)
+	}
+	dec4Map := dec4.StructuredContent.(map[string]any)
+	if dec4Map["state"] != "done" || dec4Map["modelListening"] != true || dec4Map["modelDelivered"] != false {
+		t.Fatalf("轮询宽限期内执行完成应返回 modelListening=true 且 modelDelivered=false：%#v", dec4Map)
+	}
+	// 等待宽限期过期：模型没回来，modelListening 应降为 false，卡片据此提示手动续接
+	time.Sleep(300 * time.Millisecond)
+	st4, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "mcp_app_status",
+		Arguments: map[string]any{"approvalId": sc4["approvalId"], "appToken": sc4["appToken"]},
+	})
+	if err != nil || st4.IsError {
+		t.Fatalf("第 4 次 mcp_app_status 失败：%v %+v", err, st4)
+	}
+	st4Map := st4.StructuredContent.(map[string]any)
+	if st4Map["modelListening"] != false || st4Map["modelDelivered"] != false {
+		t.Fatalf("超过宽限期仍未回查时 modelListening 与 modelDelivered 均应为 false：%#v", st4Map)
+	}
+
+	// 5. 被客户端主动取消的 task_status 不应误置宽限期或 modelDelivered
+	r5, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "app_control", Arguments: restart})
+	if err != nil || r5.IsError {
+		t.Fatalf("第 5 次 app_control 失败：%v %+v", err, r5)
+	}
+	sc5 := r5.StructuredContent.(map[string]any)
+	cancelCtx, cancel := context.WithTimeout(ctx, 40*time.Millisecond)
+	_, _ = cs.CallTool(cancelCtx, &mcp.CallToolParams{
+		Name:      "task_status",
+		Arguments: map[string]any{"id": sc5["opId"], "wait": 10},
+	})
+	cancel()
+	// 给服务端短暂时间处理取消后的 defer waiters--
+	time.Sleep(40 * time.Millisecond)
+	go func() {
+		r := <-reqs
+		hub.Decide(r.ID, approve.Decision{Approve: true, Note: r.ConfirmNote})
+		hub.Done(r.ID, approve.Outcome{OK: true, Data: json.RawMessage(`{"canceled_wait":true}`)})
+	}()
+	dec5, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "mcp_app_decide",
+		Arguments: map[string]any{"approvalId": sc5["approvalId"], "appToken": sc5["appToken"], "decision": "approve"},
+	})
+	if err != nil || dec5.IsError {
+		t.Fatalf("第 5 次 mcp_app_decide 失败：%v %+v", err, dec5)
+	}
+	dec5Map := dec5.StructuredContent.(map[string]any)
+	if dec5Map["state"] != "done" || dec5Map["modelListening"] != false || dec5Map["modelDelivered"] != false {
+		t.Fatalf("被取消的 task_status 不应触发宽限期或 modelDelivered：%#v", dec5Map)
 	}
 }
 

@@ -735,16 +735,21 @@ func errOr(err error, s string) string {
 	return s
 }
 
+// modelWaitGrace 两轮 task_status 轮询之间的宽限期：模型上一轮 task_status 超时返回后，
+// 经过一次 LLM 推理再发起下一轮通常需要 6~15 秒，宽限期内仍视作模型正在跟踪该任务。
+var modelWaitGrace = 20 * time.Second
+
 // op 一个交给桌面版或本地直接执行的改动：等确认、执行中、结束。ferry mcp 退出时就没了（桌面版那边照样执行完）。
 type op struct {
 	req     approve.Request
 	started time.Time
 
 	mu             sync.Mutex
-	state          string // waiting | running | done
-	waitState      string // waiting 态展示文案（空 = 默认「等用户在 Ferry 里确认」）
-	waiters        int    // 当前正在阻塞等待结果的 task_status 调用数
-	modelDelivered bool   // 终态结果已通过 task_status / 原工具返回给模型
+	state          string    // waiting | running | done
+	waitState      string    // waiting 态展示文案（空 = 默认「等用户在 Ferry 里确认」）
+	waiters        int       // 当前正在阻塞等待结果的 task_status 调用数
+	lastWaitEnd    time.Time // 最近一次 task_status 正常超时返回（未结束态）的时间
+	modelDelivered bool      // 终态结果已通过 task_status / 原工具返回给模型
 	finishedAt     time.Time
 	decision       *approve.Decision
 	outcome        *approve.Outcome
@@ -764,7 +769,10 @@ func (o *op) closeDone() {
 }
 
 func (o *op) isModelListeningLocked() bool {
-	return o.waiters > 0 || o.modelDelivered
+	if o.waiters > 0 || o.modelDelivered {
+		return true
+	}
+	return !o.lastWaitEnd.IsZero() && modelWaitGrace > 0 && time.Since(o.lastWaitEnd) < modelWaitGrace
 }
 
 const (
@@ -966,10 +974,18 @@ func (o *op) wait(ctx context.Context, req *mcp.CallToolRequest, d time.Duration
 	}
 	select {
 	case <-o.done:
+		return o.view()
 	case <-time.After(d):
+		v, err := o.view()
+		o.mu.Lock()
+		if !o.modelDelivered {
+			o.lastWaitEnd = time.Now()
+		}
+		o.mu.Unlock()
+		return v, err
 	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
-	return o.view()
 }
 
 func (o *op) view() (any, error) {
