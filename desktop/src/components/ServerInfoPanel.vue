@@ -159,6 +159,26 @@ defineExpose({ load, refresh, refreshing, loading, error, report, cards, readAt,
       min-height="280px"
     />
     <template v-if="report">
+      <details class="section system-details" open>
+        <summary><span><strong>{{ report.hostname || '系统与硬件' }}</strong><span class="muted small">{{ report.os }} · {{ report.arch }}</span></span><span class="muted small">已运行 {{ uptimeText(report.uptime) }} · 系统详情</span></summary>
+        <div class="system-grid">
+          <div class="detail"><span>主机名</span><b class="mono">{{ report.hostname || '—' }}</b></div>
+          <div class="detail"><span>操作系统</span><b>{{ report.os || 'Linux（发行版未识别）' }}</b></div>
+          <div class="detail"><span>内核版本</span><b class="mono">{{ report.kernel }}</b></div>
+          <div class="detail"><span>处理器架构</span><b class="mono">{{ report.arch || '—' }}</b></div>
+          <div class="detail cpu-model"><span>CPU 型号</span><b>{{ report.cpu.model || '未读取到型号' }}</b></div>
+          <div class="detail"><span>逻辑 CPU</span><b>{{ report.cpu.cores || '—' }}</b></div>
+          <div class="detail"><span>虚拟化</span><b>{{ report.virtualization === 'none' ? '物理机' : report.virtualization || '未识别' }}</b></div>
+          <div class="detail"><span>采样时的服务器时间</span><b class="mono">{{ serverTime }}</b></div>
+          <div class="detail"><span>服务器时区</span><b class="mono">{{ report.timezone || '—' }}</b></div>
+        </div>
+        <div class="load-row">
+          <span class="muted small">平均负载</span>
+          <span v-for="(label, i) in ['1 分钟', '5 分钟', '15 分钟']" :key="label" class="load-chip"><span class="muted small">{{ label }}</span><b>{{ report.cpu.load?.[i]?.toFixed(2) ?? '—' }}</b></span>
+          <span class="muted small load-note">负载包含正在运行或等待资源的任务，需结合 {{ report.cpu.cores || '可用' }} 个逻辑 CPU 判断。</span>
+        </div>
+      </details>
+
       <div v-if="bar" class="overview">
         <div v-for="c in cards" :key="c.label" class="overview-card">
           <span class="muted small">{{ c.label }}</span>
@@ -179,25 +199,6 @@ defineExpose({ load, refresh, refreshing, loading, error, report, cards, readAt,
         <span v-else-if="trendMode !== 'live' && !(historyMetrics?.samples?.length)" class="muted small">暂无服务端历史数据（在「告警」里开启服务器监控后自动留存）</span>
       </div>
       <div class="resource-charts"><ResourceTrend title="CPU 使用趋势" :points="shownCpuPoints" :interval="interval" :caption="trendCaption" :max-gap-ms="trendGapMs" /><ResourceTrend title="内存使用趋势" :points="shownMemPoints" :interval="interval" accent="var(--el-color-success)" :caption="trendCaption" :max-gap-ms="trendGapMs" /></div>
-      <details class="section system-details">
-        <summary><span><strong>{{ report.hostname || '系统与硬件' }}</strong><span class="muted small">{{ report.os }} · {{ report.arch }}</span></span><span class="muted small">已运行 {{ uptimeText(report.uptime) }} · 系统详情</span></summary>
-        <div class="system-grid">
-          <div class="detail"><span>主机名</span><b class="mono">{{ report.hostname || '—' }}</b></div>
-          <div class="detail"><span>操作系统</span><b>{{ report.os || 'Linux（发行版未识别）' }}</b></div>
-          <div class="detail"><span>内核版本</span><b class="mono">{{ report.kernel }}</b></div>
-          <div class="detail"><span>处理器架构</span><b class="mono">{{ report.arch || '—' }}</b></div>
-          <div class="detail cpu-model"><span>CPU 型号</span><b>{{ report.cpu.model || '未读取到型号' }}</b></div>
-          <div class="detail"><span>逻辑 CPU</span><b>{{ report.cpu.cores || '—' }}</b></div>
-          <div class="detail"><span>虚拟化</span><b>{{ report.virtualization === 'none' ? '物理机' : report.virtualization || '未识别' }}</b></div>
-          <div class="detail"><span>采样时的服务器时间</span><b class="mono">{{ serverTime }}</b></div>
-          <div class="detail"><span>服务器时区</span><b class="mono">{{ report.timezone || '—' }}</b></div>
-        </div>
-        <div class="load-row">
-          <span class="muted small">平均负载</span>
-          <span v-for="(label, i) in ['1 分钟', '5 分钟', '15 分钟']" :key="label" class="load-chip"><span class="muted small">{{ label }}</span><b>{{ report.cpu.load?.[i]?.toFixed(2) ?? '—' }}</b></span>
-          <span class="muted small load-note">负载包含正在运行或等待资源的任务，需结合 {{ report.cpu.cores || '可用' }} 个逻辑 CPU 判断。</span>
-        </div>
-      </details>
 
       <div class="memory-grid">
         <section class="section">

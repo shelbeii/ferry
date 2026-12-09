@@ -13,9 +13,11 @@ interface ClockSample {
   utcOffsetMinutes: number
 }
 
-const props = defineProps<{ config: string; target: string; connected: boolean; sampleAt?: number; active?: boolean }>()
+const props = withDefaults(defineProps<{ config: string; target: string; connected: boolean; sampleAt?: number; active?: boolean }>(), {
+  active: true,
+})
 const shown = ref(true)
-const visible = computed(() => shown.value && props.active !== false)
+const visible = computed(() => shown.value && props.active)
 const key = computed(() => JSON.stringify([props.config, props.target]))
 const capture = useInteractionScope(() => [key.value, visible.value])
 const reads = useReadRequests()
