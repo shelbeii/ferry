@@ -27,7 +27,7 @@ This example uses Java installed on the server. The [runnable project](../../exa
 
 ## Variables
 
-Use `${name}` in string fields. Ferry resolves built-ins first, then `apps[].vars`, `targets.<name>.vars`, and the top-level `vars`. `${env:NAME}` reads a required local environment variable. In a build command, `${each:name}` joins the unique values from the apps that use that build with commas. Use `$${` to keep a literal `${`.
+Use `${name}` in string fields. Ferry resolves built-ins first, then CLI `--var name=value` flags and `FERRY_VAR_<NAME>` environment variables, then `apps[].vars`, `targets.<name>.vars`, and the top-level `vars`. `${env:NAME}` reads a required local environment variable. In a build command, `${each:name}` joins the unique values from the apps that use that build with commas. Use `$${` to keep a literal `${`.
 
 | Built-in | Value |
 | --- | --- |
@@ -38,6 +38,8 @@ Use `${name}` in string fields. Ferry resolves built-ins first, then `apps[].var
 | `artifact` | Remote artifact under `running`. For directory-based apps this is the directory. |
 | `user`, `host`, `java` | Service account, target host, and Java command. |
 | `configDir` | Local directory containing `ferry.yaml`. Available in local paths and build commands. |
+| `release` | Current deployment release ID (such as `20261213-101500`), available when rendering during deployment. |
+| `git.sha`, `git.short`, `git.branch`, `git.tag` | Full/short Git commit SHA, branch, and tag of the build repository. |
 | `port`, `slot` | Active port and slot for [zero-downtime deployments](#zero-downtime). |
 
 Quote variable references in inline YAML, for example `args: ["--profile=${profile}"]`. YAML anchors and merge keys are supported. Maps such as `env` use a shallow merge, so overriding the map replaces its contents.
@@ -81,6 +83,8 @@ Ferry runs a build once per deployment even when several apps use it. Build logs
 | `sudoAuth` | `nopasswd` | `nopasswd` uses non-interactive sudo, `password` uses a separate sudo credential, and `disabled` disables elevation. |
 | `auth` | `key` | `key` uses a private key or SSH agent. `password` also supports keyboard-interactive. |
 | `identityFile` | Default SSH identities | Private key on the local machine, for example `~/.ssh/id_ed25519`. |
+| `jump` | | SSH jump host (`ProxyJump`): another target name under `targets`, a `user@host:port` string, or an inline `{host, port, user, auth, identityFile, hostKey, proxy}` object (supports multi-hop chains). |
+| `proxy` | | Proxy used for the SSH connection: `socks5://`, `http://`, or `https://`. |
 | `hostKey` | Known-hosts records | Pin an SSH fingerprint such as `SHA256:…`. Use `ferry hostkey prod` to read the presented fingerprint and verify it independently. |
 | `root` | `/opt/<project>` | Deployment root. This directory and its parents must be root-owned and writable only to root. |
 | `runAs` | Set a non-root account | Default runtime user. Ferry can create it during deployment. |
@@ -97,7 +101,7 @@ Ferry runs a build once per deployment even when several apps use it. Build logs
 
 ### SSH credentials
 
-Store passwords and passphrases in the system credential store or supply them to a CI job. Ferry first checks `FERRY_PASSWORD_<TARGET>` or `FERRY_PASSPHRASE_<12-HEX-CHARS>`, then the system credential store, and can prompt in an interactive terminal. Normalize the target to uppercase with punctuation replaced by underscores, as in `FERRY_PASSWORD_PROD_1` for `prod-1`. The passphrase suffix is the first 12 hexadecimal characters of the SHA-256 of the absolute identity path. Ferry's JSON error includes the exact variable name. Use `ferry secret set prod` or `ferry secret set --passphrase ~/.ssh/id_ed25519` to save credentials.
+Store passwords and passphrases in the system credential store or supply them to a CI job. Ferry first checks `FERRY_PASSWORD_<TARGET>`, `FERRY_SUDO_PASSWORD_<TARGET>` (for `sudoAuth: password`), or `FERRY_PASSPHRASE_<12-HEX-CHARS>`, then the system credential store, and can prompt in an interactive terminal. Normalize the target to uppercase with punctuation replaced by underscores, as in `FERRY_PASSWORD_PROD_1` for `prod-1`. The passphrase suffix is the first 12 hexadecimal characters of the SHA-256 of the absolute identity path. Ferry's JSON error includes the exact variable name. Use `ferry secret set prod`, `ferry secret set --sudo prod`, or `ferry secret set --passphrase ~/.ssh/id_ed25519` to save credentials.
 
 Use `ferry trust prod` to record a verified host key. `ferry keygen prod --local` can install a public key using a one-time password login and save the private key reference in this computer's settings. Use `--write` when you intend to write the reference to the shared configuration. In CI, pin `hostKey` and use `FERRY_SSH_KEY` or a target-specific `FERRY_SSH_KEY_<TARGET>`. [CI variables and examples](../ci.md) (Chinese)
 
@@ -125,9 +129,9 @@ Python builds can export `requirements.txt` and run an entry point such as `${ru
 
 ### Deployment hooks
 
-Use `hooks.beforeSwitch` for commands that need the new release on disk before the old service stops. Use `hooks.afterSwitch` for commands that need the new service to be healthy. Each item is a shell command or `{run, user, timeout, optional}`. The default user is the service account, with `root` available explicitly. The timeout defaults to `5m` and accepts up to `2h`. Set `optional: true` to continue after an error.
+Use `hooks.beforeSwitch` for commands that need the new release on disk before the old service stops, `hooks.afterSwitch` for commands that need the new service to be healthy, and `hooks.beforeRollback` / `hooks.afterRollback` for manual rollback lifecycle actions. Each item is a shell command or `{run, user, timeout, optional, once, secrets}`. The default user is the service account, with `root` available explicitly. The timeout defaults to `5m` and accepts up to `2h`. Set `optional: true` to continue after an error, `once: true` to run only on the first target during a multi-target deployment, and `secrets: true` (or a list of secret names) to inject `service.secrets` with automatic stdout/stderr redaction.
 
-A required failure before the switch leaves the current release running. A required failure after the switch triggers rollback. Hooks receive `service.env`, `service.envFile`, and metadata such as `FERRY_RELEASE`, `FERRY_PREVIOUS`, `FERRY_PHASE`, and `FERRY_DATA_DIR`. Manual rollback and ordinary start or stop operations omit deployment hooks. Plan database migrations so that the previous app can still run after a rollback.
+A required failure before the switch leaves the current release running. A required failure after the switch triggers rollback. Hooks receive `service.env`, `service.envFile`, and metadata such as `FERRY_RELEASE`, `FERRY_PREVIOUS`, `FERRY_PHASE`, and `FERRY_DATA_DIR`. Ordinary start or stop operations omit deployment hooks. Plan database migrations so that the previous app can still run after a rollback.
 
 ## Services
 
@@ -252,9 +256,10 @@ Default HTTP validation requires public ports 80 and 443. Use `ferry https-renew
 | `batch` | Targets switched concurrently per batch, from 1 to 50. Default 1. |
 | `canary` | Number of initial targets in command order. Default 0. Ferry can ask for confirmation after the canary. |
 | `observe` | Health observation period for the canary, up to 1 hour. |
-| `onFailure` | `stop` leaves already switched targets at the new version. `rollback` restores those targets to the versions they ran before the rollout when those versions exist. |
+| `onFailure` | `stop` (default) leaves already switched targets at the new version. `rollback` restores switched targets to their pre-rollout versions when available. `continue` proceeds to remaining non-canary targets and reports overall failure at the end. |
+| `drain` | Traffic drain and recovery hooks (`{host, before, wait, after, timeout}`) executed around single- or multi-target switching. `wait` drains active connections (up to `10m`); `after` runs only after the target's version and health checks are verified. |
 
-Override the policy for one run with `ferry deploy a,b,c --batch 2 --canary 1 --observe 2m --on-failure rollback`. A first deployment may have no previous version to restore.
+Override the policy for one run with `ferry deploy a,b,c --batch 2 --canary 1 --observe 2m --on-failure rollback` (or `--parallel` / `--batch all`). A first deployment may have no previous version to restore.
 
 ## Scheduled jobs
 
@@ -276,18 +281,19 @@ Define entries under `backups` and enable their timers with `ferry backup prod o
 | Field | Purpose |
 | --- | --- |
 | `name`, `targets` | Name and optional list of targets. |
-| `mysql`, `postgres` | `database` (required, `*` for all databases), `host`, `port`, `user`, `container`, and `bin`. Set `container` to run the database tool inside the appropriate container. |
-| `paths` | Absolute server paths for a compressed file backup. |
+| `mysql`, `postgres` | `database` (required, `*` for all databases), `host`, `port`, `user`, `container`, and `bin`. Set `container` to run the database tool inside the appropriate container. MySQL auto-detects GTID safely. |
+| `redis`, `mongodb`, `sqlite` | Native engine backups: Redis (`host`, `port`, `container`, `dataDir`, `bin`, `REDISCLI_AUTH`), MongoDB (`database`, `host`, `port`, `user`, `authSource`, `container`, `bin`, `MONGODB_PASSWORD`), and SQLite (`path`, online `.backup` snapshot). |
+| `paths` | Absolute server paths for a compressed file backup (multi-path restore stages atomically with rollback journal). |
 | `command`, `restore` | Commands run as root. Backup data goes to stdout and enters the restore command on stdin. |
 | `envFile` | Server-side environment file for credentials such as `MYSQL_PWD` or `PGPASSWORD`. |
 | `schedule`, `keep` | Schedule and retention. Defaults to daily at 03:00 and seven backups. |
 | `beforeDeploy` | If enabled, make a successful backup before deployment. |
 | `upload` | Off-site storage for scheduled and manual backups. |
 
-`upload.s3` accepts `endpoint`, `bucket`, `region`, `prefix`, and `pathStyle`. Use `upload.keep` for remote retention. Encryption defaults to enabled and uses age with `FERRY_BACKUP_PASSWORD`. Keep the password and credentials `S3_ACCESS_KEY_ID` and `S3_SECRET_ACCESS_KEY` in the server's backup environment file. An upload error preserves the local backup. Use `ferry backup prod remote db` to list off-site copies and `ferry backup prod fetch db <file>` to retrieve one before restoring it. [Backup examples](../config.md#数据备份backups) (Chinese)
+`upload.s3` accepts `endpoint`, `bucket`, `region`, `prefix`, and `pathStyle`. Use `upload.keep` for remote retention, or set `upload.appendOnly: true` to skip remote pruning (pair with bucket versioning / Object Lock on your storage provider for ransomware protection). Encryption defaults to enabled using age: either passphrase mode (`FERRY_BACKUP_PASSWORD` in `envFile`) or public-key mode (`upload.publicKey` / `upload.recipients` with `age1…` keys, decrypted locally via your age private key on fetch so private keys never live on the server). Keep S3 credentials `S3_ACCESS_KEY_ID` and `S3_SECRET_ACCESS_KEY` in the server's backup environment file. Failed uploads stay queued locally for retry (`ferry backup prod retry-upload`) without being pruned. Use `ferry backup prod verify` to verify SHA-256 checksums and gzip integrity, `ferry backup prod remote db` to list off-site copies, and `ferry backup prod fetch db <file>` to retrieve one before restoring it. [Backup examples](../config.md#数据备份backups) (Chinese)
 
 ## Server monitoring and teams
 
-Set up a notification channel in **设置 → 通知 (Settings → Notifications)**. Run `ferry monitor prod on` or open **服务器告警 (Server alerts)** to enable checks for service health, memory, load, OOM events, disk space, certificates, firewall changes, exposed ports, and backup failures. Supply `--ping URL` to report heartbeat checks to an external monitor. Use `ferry monitor prod check` for an immediate check. [Alert settings](../config.md#服务器告警ferry-monitor) (Chinese)
+Set up notification channels (WeCom, DingTalk, Feishu, Slack, Telegram, SMTP email, or custom Webhook) in **设置 → 通知 (Settings → Notifications)**. Run `ferry monitor prod on` or open **服务器告警 (Server alerts)** to enable checks for service health, memory, load, OOM events, disk space & inode usage (`--inode`), certificates, firewall changes, exposed ports, and backup failures/upload backlogs. Failed alerts retry with exponential backoff; maintenance windows can be muted with `ferry monitor prod silence 2h`. Monitor retains 7 days of local metric samples viewable via `ferry monitor prod metrics --range 7d` or the desktop Server Info chart. Supply `--ping URL` to report heartbeat checks to an external monitor. Use `ferry monitor prod check` for an immediate check. [Alert settings](../config.md#服务器告警ferry-monitor) (Chinese)
 
 Use **设置 → 部署 → 你的名字 (Settings → Deployment → Your name)** or `FERRY_ACTOR` to label deployment records. Each target's `production` and `deployers` settings govern interaction and approvals. Server-side deployment history is available to the team through **部署历史 (Deployment history)** or `ferry history prod api`. [Team guide](../guides/team.md) (Chinese)

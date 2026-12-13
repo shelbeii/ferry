@@ -2,7 +2,7 @@
 
 ## 目标
 
-把「配置一次、一条命令部署」做成通用工具：后端（JAR、原生程序、Python、Node 服务端、.NET）、前端静态站点，部署到 Linux（systemd）。
+把「配置一次、一条命令部署」做成通用工具：后端（JAR、原生程序、Python、Node 服务端、.NET）、前端静态站点、Docker 单容器 / Compose 栈与定时任务，部署到 Linux（systemd），并提供一体化的桌面端运维工作台、数据库客户端、AI 助手与 MCP 服务。
 来源是商城项目 `cmd/linux-server` 那套 PowerShell + bash 脚本里已经验证过的做法（产物检查、增量上传、逐个部署、崩溃检测、自动回滚、互斥），去掉项目相关的部分并补上通用化需要的东西。
 
 ## 架构
@@ -43,8 +43,8 @@
   桌面版（xterm.js）积压超过 512 KB 时发 `{"id","op":"flow","pause":true}`，serve 停止读这个通道，SSH 流控让服务器上的程序也停下，显示完再继续。关闭终端 = cancel：关闭通道，shell 收到 SIGHUP 退出。
 - 文件：`files ls|mkdir|mv|rm|upload|download <目标> …` 用同一条连接上的 SFTP，以登录用户的身份操作。上传先写 `.part` 再改名（覆盖时保留原来的权限），下载也先写 `.part`；
   同名的先报 `files-exist`，界面问过后带 `--overwrite` 重试。进度按 `kind=progress`（当前文件、全部已传 / 全部字节）输出，取消即中止。
-- 新建连接：桌面版「添加 → 新建连接」把服务器存进数据目录的 `connections.yaml`（`kind: connections`，只有 targets，`ferry connection list|save|remove` 读写）。
-  这些目标只登录：不要求 root / sudo，不装 agent（连接池里与项目目标的连接分开），只能用终端、文件、核对主机公钥、保存密码。密码不写进文件：记住的在系统凭据库，否则只在桌面版这次运行的内存里。
+- 新建连接：桌面版「添加 → 新建连接」把服务器存进数据目录的 `connections.yaml`（`kind: connections`，只有 targets，`ferry connection list|save|remove|import-ssh` 读写，支持跳板机 `jump`、代理 `proxy` 与交互式 MFA）。
+  这些目标默认只登录，不要求 root / sudo 即可使用终端、文件浏览、SSH 隧道、网络测速与只读状态查看；具备 root / sudo 权限时同样可以使用软件管理、运行环境、端口/防火墙、登录用户、服务器信息与 AI / MCP 工具。密码不写进文件：记住的在系统凭据库，否则只在桌面版这次运行的内存里。
 - 桌面版退出时 stdin 关闭，serve 断开全部连接后退出；serve 意外退出时进行中的操作按失败结束，下一次操作自动重新启动它。
 
 ### 协议（internal/proto）
@@ -73,7 +73,7 @@
 ### 安全
 
 - 主机公钥：未知主机默认拒绝（`ferry trust` 核对后记录，或 `hostKey` 固定，或显式 `--accept-new-host-key`）；公钥变化直接中止。
-- 不支持密码登录、配置里没有任何密码；服务的密码放 `envFile`（由 systemd 以 root 读取）。
+- 配置里从不保存明文密码：支持私钥 / ssh-agent、密码登录（`auth: password`）、独立 sudo 密码（`sudoAuth: password`）以及 `service.secrets` 应用密钥（本机系统凭据库或 `age` X25519 团队共享加密文件）；服务密码也可放服务器上的 `envFile`（由 systemd 以 root 读取）。
 - agent 以 root 运行，所以：
   - agent 本身放在 root 所有的 `/usr/local/lib/ferry`，不放在部署目录里。
   - 部署根目录及其所有上级必须归 root 且其他用户不可写，否则 preflight 拒绝。服务用户能改名或替换的目录里，root 写文件可能被符号链接劫持。
@@ -101,14 +101,11 @@
 | 阶段 | 内容 | 状态 |
 | --- | --- | --- |
 | 0 | 引擎 + CLI：java / binary / static，增量上传，回滚，接管，preflight，多目标，日志，`--json` | 完成 |
-| 1 | 桌面 GUI（Tauri 2 + 常驻 ferry sidecar，`desktop/`）：项目列表、状态面板、部署（多目标）、启停、版本与回滚、日志、历史、主机公钥核对、配置编辑、连接复用 | 基本完成；待做：系统密钥库保存私钥密码、表单式配置编辑、自动更新 |
-| 2 | 部署钩子、部署通知、不停机发布、HTTPS 证书、部署对比、服务器告警、数据备份、Python / Node 服务端 / .NET 应用 | 完成；待做：Docker / Compose 应用、多实例滚动 |
-| 3 | 多人协作：部署记录在服务器上、「谁正在部署」、`deployers` 名单 | 基本完成；待做：审批、Windows 服务器 |
+| 1 | 桌面 GUI（Tauri 2 + 常驻 ferry sidecar，`desktop/`）：项目列表、状态面板、部署（多目标）、启停、版本与回滚、日志、历史、主机公钥核对、系统凭据库、表单 + YAML 双模式配置编辑、自动更新（Ed25519 验签）、连接复用 | 完成 |
+| 2 | 部署钩子、部署通知、不停机发布、前后端自动 HTTPS、部署对比、服务器告警与历史曲线、多引擎加密异地备份、Python / Node 服务端 / .NET / Docker / Compose 应用、定时任务、多机灰度与摘流滚动（`rollout.drain`） | 完成 |
+| 3 | 多人协作与工作台：服务器部署历史与审计、`deployers` 名单、`age` 团队应用密钥、跳板机与代理、全局总览 / 命令面板 / SSH 隧道 / 内置浏览器、多引擎数据库客户端、AI 助手与 MCP（含 MCP Apps 内嵌审批） | 完成；历史规划见 [docs/plans/README.md](plans/README.md) |
 
 ## 测试
 
-- 单元测试：`go test ./...`。agent 用假 System 覆盖首次部署、崩溃回滚、失败后跳过、校验失败不动服务、接管与回到接管前、冲突单元、增量拼装与缓存损坏、版本清理、手动回滚失败切回、启停、锁、静态 reload 失败切回、请求校验、tar 越界。
-- 端到端：`test/e2e/run.sh`。两个带 systemd + sshd + sudo 的 Oracle Linux 9 容器（`--privileged --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw`），e2e-a 用 root 登录，e2e-b 用普通用户 + `sudo -n`；
-  测试服务是 Go 写的小 HTTP 服务（正常 / 启动即退出两种版本），Java 应用用 `test/e2e/mkjar` 生成的与 Spring Boot fat jar 同结构的包（依赖不变、业务类随版本变化）。
-  155 项检查覆盖：未核对主机公钥拒绝连接、trust、sudo 下的 preflight、两台同时部署、版本目录与 shared 的属主权限、静态链接、增量上传、缓存损坏自动删除并全量重试、
-  崩溃诊断与回滚、失败后跳过后续应用和目标、手动回滚、启停（跳过没部署过的应用）、运行日志按版本归档（新的运行从空日志开始、归档的文件与 journald 时间窗、部署失败版本的日志、`--runs`）、status/history 的 JSON、journald 日志、接管现有单元与 `--to legacy`、密码登录（缺密码 / 密码错误 / 环境变量 / 凭据库）与 keygen（安装、写回配置、重复执行不重复安装）、数据目录与设置、应用单独的部署目录（tmpfs 模拟另一个分区、按目标变量、挂载点公共可写时拒绝、跨分区部署与回滚）、Ferry 提供的 JDK（导入、首次部署上传安装、java-N 链接、目录内符号链接、第二次不再上传、自定义 ferryDir、ferryDir 不安全时拒绝、runtime use 改写配置）、部署时自动修正权限（ACL 合并、只补一位、不放宽给其他用户、部署目录改回 root 755、单独预检不修改）、java 版本不够时上传前停下并列出已有 JDK、预检以运行用户身份检查包装脚本（目录进不去 / 文件不可读时拒绝部署且不动服务器）、`ferry serve` 的连接复用（数 sshd 的登录次数）、通过 serve 部署（多路上传的临时连接）、服务器断开后自动重连、配置变化后换新连接、手动断开、取消 `logs -f`、空闲断开、stdin 关闭后退出、真实 flock 互斥与被拒部署的上传目录清理。
+- 单元测试：`go vet ./...`、`go test -count=1 ./...`、`npx vue-tsc --noEmit`、`npx vitest run`。agent 用假 System 隔离 systemd、符号链接、用户、锁与健康检查，跨平台可跑。
+- 发版级全量端到端（`bash test/e2e/run-all.sh`）：10 大隔离套件覆盖 `selfcheck`、`core`（双节点 systemd + sshd + sudo、增量上传、双槽位与并发排空、崩溃回滚、接管、nginx、应用密钥、Pebble ACME HTTPS、防火墙、AI/MCP 审批）、`runtimes`（JDK / Node / Python / .NET 与真实 JVM JAR 增量拼装）、`software-custom`、`docker-apps`（Docker / Compose 镜像层增量传输与双槽切换）、`network-fleet`（`ProxyJump`、`-L`/`-R`/`-D` 隧道、`hooks.once`/`rollout.drain`）、`backup-db-ops`（MinIO S3 + `age` 防勒索加密备份、经 SSH 管理数据库、`patch_file`）、`database-migration` / `database-native` 与 `update`（Ed25519 签名与重放防护）。详见 [开发与测试](development.md)。

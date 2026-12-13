@@ -12,10 +12,10 @@ ferry plan prod-a -c examples/shop/ferry.yaml system,gateway
 
 | 项目 | 现在（cmd/linux-server） | ferry |
 | --- | --- | --- |
-| 程序 | `/home/shop/app/jar/<jar>` | `/opt/shop/apps/<服务>/releases/<id>/<jar>`，`current` 指向当前版本 |
-| 备份 / 回滚 | `backup/<服务>/backup-<时间>/` 复制 | 保留的版本目录，回滚是切链接 |
-| 日志 | `/home/shop/app/jar/logs/<目录>` | `/opt/shop/apps/<服务>/shared/logs/<目录>` |
-| 依赖缓存 | `/home/shop/app/cache/lib` | `/opt/shop/.ferry/cache/lib`（首次部署从当前版本抽取） |
+| 程序 | `/home/shop/app/jar/<jar>` | `/opt/shop/apps/<服务>/running/<jar>`（历史版本在 `versions/<id>/`） |
+| 备份 / 回滚 | `backup/<服务>/backup-<时间>/` 复制 | 保留的 `versions/<id>/` 目录，切换与回滚是原子改名 |
+| 日志 | `/home/shop/app/jar/logs/<目录>` | `/opt/shop/apps/<服务>/running/logs/<目录>`（随版本归档） |
+| 依赖缓存 | `/home/shop/app/cache/lib` | `/opt/shop/.ferry/cache/<id>/lib`（按任务隔离，从现有版本提取，用完即删） |
 | 部署历史 | `/home/shop/app/deploy-history.log` | `/opt/shop/.ferry/history.jsonl` |
 | 数据、Nacos 快照、密钥、JDK | `/home/shop/...` | 不变 |
 | 包装脚本 | `shop-with-env.sh`（每次部署上传） | 继续使用服务器上已有的那份（`vars.withEnv`） |
@@ -24,10 +24,10 @@ ferry plan prod-a -c examples/shop/ferry.yaml system,gateway
 
 ## 迁移步骤（需要人工确认后执行，示例本身不会动服务器）
 
-1. `ferry trust prod-b`，核对指纹（可在服务器上 `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`）。
+1. `ferry trust prod-b`，核对指纹（可在服务器上 `ssh-keygen -l -E sha256 -f /etc/ssh/ssh_host_ed25519_key.pub`）。
 2. `ferry preflight prod-b`：确认 `/opt` 归 root、shop 用户存在、各 `shop-*.service` 显示为 foreign（将被接管）。
 3. 先部署一个不重要的服务试水：`ferry deploy prod-b monitor`。
-   接管时原单元文件保存到 `/opt/shop/apps/Monitor/legacy/`；启动失败会自动恢复成原来的单元并拉起旧 jar。
+   接管时原单元文件保存到 `/opt/shop/.ferry/apps/Monitor/legacy/`；启动失败会自动恢复成原来的单元并拉起旧 jar。
 4. 确认无误后再逐步部署其他服务；随时可以 `ferry rollback prod-b <服务> --to legacy` 回到现有脚本的部署方式。
 5. 全部迁移后，`cmd/linux-server` 的部署脚本与 ferry 不要混用：两者管理同名单元，后部署的一方会覆盖单元文件。
 

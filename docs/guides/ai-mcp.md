@@ -2,6 +2,8 @@
 
 ## AI 助手
 
+![Ferry AI 助手结合应用日志与只读数据库查询定位线上故障](../images/ai-assistant.png)
+
 - 在项目或连接里用大模型查看、排查服务器。可以在「设置 → AI」里配置多个模型：Anthropic，或者 DeepSeek、通义千问、内网模型等 OpenAI 兼容接口，各自的 API Key 存在系统凭据库里。
 - 对话时可以换模型、选思考强度；回答边生成边显示，显示 token 用量和估算费用；可以改某句话重新发，可以导出成 Markdown。
 - 能看图片的模型（Claude、通义千问 VL、GPT-4o 等）可以附图片：直接粘贴截图、点图片按钮选文件，或把图片拖进输入框，大图会先缩小。按模型名认不准时，在模型设置的「图片」里改。
@@ -20,7 +22,7 @@
 `ferry mcp` 让 Claude Code、Cursor、VS Code、Codex 等编程软件查看 Ferry 里的项目，以及服务器上应用的状态、日志、版本、部署记录、已装的软件、端口、登录用户、告警和数据备份。
 
 - 查看的工具，直接执行：
-  - `list_projects`（含这台电脑上缺的私钥、源码目录）、`app_status`（含「谁正在部署」）、`app_logs`、`app_releases`、`deploy_history`（谁做的、启动用了几秒）、`server_software`、`server_ports`（端口谁在用、防火墙放行了哪些）、`server_info`（CPU、内存、挂载点）、`app_info`（实际运行环境与部署位置）、`app_log_runs`（历史运行日志）、`files_list`/`files_preview`/`files_size`/`files_access`/`files_download`（目录、文件内容、大小、权限、下载到本机）、`keep_scan`（部署时保留的文件）。
+  - `list_projects`（含这台电脑上缺的私钥、源码目录与定时任务计划）、`app_status`（含「谁正在部署」与定时任务状态）、`app_logs`、`app_releases`、`app_secrets`（各应用密钥的供值状态，不含密文）、`deploy_history`（谁做的、启动用了几秒）、`audit_log`（按类型、操作人、时间范围查看服务器审计记录）、`server_software`、`server_ports`（端口谁在用、防火墙放行了哪些）、`server_info`（CPU、内存、挂载点）、`app_info`（实际运行环境与部署位置）、`app_log_runs`（历史运行日志）、`files_list`/`files_preview`/`files_size`/`files_access`/`files_download`（目录、文件内容、大小、权限、下载到本机）、`keep_scan`（部署时保留的文件）。
   - `deploy_changes`：部署前看这次会带上线的提交、改了的文件、systemd 单元和附带文件的变化；线上有本地没有的提交时提醒。
   - `monitor_status`：服务器告警开没开、上次检查发现的问题；`check` 时现在检查一次（不发告警）。`backup_status`：数据备份开没开、各项上次的结果、有哪些备份文件。
   - `server_check`：能不能连上、网络延迟（连不上时说明原因）；`port_check`：从这台电脑测服务器的端口实际能不能连上；`ssh_sessions`：谁连着服务器（登录用户、来源 IP、在干什么）。这三个「新建连接」的服务器也能用。
@@ -40,21 +42,21 @@
   - 改完先校验，不通过不交给你确认，直接把问题告诉编程软件让它改。确认框里是差异和改到了哪些项；改了部署时执行的命令（hooks、构建命令、启动命令、备份命令）、服务器的登录方式和部署位置、删掉了应用 / 服务器时标红。
   - 你同意时文件又被改过了就不写。生产服务器、`aiChanges: false` 的服务器的配置，以及 `production`、`aiChanges`、`deployers` 这几项，只能你在 Ferry 里改。
   - 命令行：`ferry config-schema [<路径>] [--query <关键字>]`、`ferry config-get [<路径>] [--local]`、`ferry config-edit [--local] [--dry-run]`（修改在环境变量 `FERRY_CONFIG_EDIT` 里）。
-- 改动的工具：`deploy`（先在本机构建）、`app_control`（启动 / 停止 / 重启）、`rollback`。默认关闭，在「设置 → 命令行与 MCP」里打开「允许编程软件请求部署、启停、回滚等改动」后才能用，可以只允许勾选的服务器：
+- 改动的工具：`deploy`（先在本机构建，支持多台目标与灰度/分批参数）、`app_control`（启动 / 停止 / 重启，对定时任务为开关定时器）、`run_job`（立即运行一次定时任务）、`rollback`。默认关闭，在「设置 → 命令行与 MCP」里打开「允许编程软件请求部署、启停、回滚等改动」后才能用，可以只允许勾选的服务器：
   - 每次都在 Ferry 桌面版里弹出确认：哪个编程软件、项目、服务器、它给的理由，部署时还有代码的分支和提交（有没有没提交的改动）、构建命令、线上现在的版本；回滚时是从哪个版本回到哪个版本。
     点「同意执行」才做；5 分钟没确认、或 Ferry 没打开时一律不做。
   - 同意后由桌面版当作普通任务执行：任务面板里看得到过程、可以停止；结果（失败时含构建输出的最后几十行）交回编程软件。部署记录里的操作人标成「iron@电脑（经 Claude Code · MCP）」。
   - 拒绝时可以选「这次连接不再接受改动请求」。刚拒绝过的同样请求 2 分钟内再来直接拒绝。
-  - 这几个工具一次最多等 40 秒：没结束时返回 id 和进展，编程软件用 `task_status` 接着查（编程软件对一次调用有超时，等确认、构建都可能比它久）。
+  - 这几个工具一次最多等 40 秒：没结束时返回 id 和进展，编程软件用 `task_status` 接着查、用 `task_cancel` 取消正在执行的任务（编程软件对一次调用有超时，等确认、构建都可能比它久）。
   - 生产服务器（`production: true`）和 `aiChanges: false` 的服务器始终不允许。
   - 确认默认在桌面版里做：桌面版的 `ferry serve` 在 127.0.0.1 的随机端口上收请求，端口和令牌写在数据目录的 `mcp/approver.json`。编程软件通过此连接提交请求和接收进展。
     要执行的命令由桌面版按请求里的操作、服务器、应用自己拼。桌面版收到请求时也按设置和配置再检查一遍。
-- `software_control`：启动 / 停止 / 重启 Ferry 在服务器上装的软件，和部署一样要打开开关、每次确认。
+- `software_control` / `software_upgrade` / `software_backup` / `software_restore`：启停、升级、备份与恢复 Ferry 在服务器上装的软件，和部署一样要打开开关、每次确认。
 - `port_control`：用防火墙放行 / 关闭端口，和部署一样要打开开关、每次确认（不能勾「不再询问」）。
 - `firewall_enable`：打开装了没开的防火墙（先放行 SSH 端口和指定的端口；确认框里列出打开后外部连不上的端口）；`ssh_disconnect`：断开服务器上的 SSH 连接（确认框里列出是谁、从哪里来、在干什么）。都要打开开关、每次确认（不能勾「不再询问」），只能用于项目里的服务器。
-- `backup_run`：现在备份一次（一项或全部），和部署一样要打开开关、每次确认。打开 / 关闭告警和数据备份、恢复、删掉备份只能在 Ferry 里做，编程软件做不了。
+- `backup_run` / `backup_fetch`：现在备份一次（一项或全部），或将异地 S3 的一份备份取回服务器；和部署一样要打开开关、每次确认。打开 / 关闭告警和数据备份、恢复、删掉备份只能在 Ferry 里做，编程软件做不了。
 - 和 AI 助手同一套的改动工具，都要打开开关、每次确认（不能勾「不再询问」），确认框里的内容由桌面版按参数算（危险命令标红、写文件显示和原文件的差异）：
-  - `run_change_command`：执行改动服务器的命令（固定诊断命令可直接执行）；`write_file`：写完整文件，先核对预览时的版本并备份原文件；`patch_file`：按 `oldText` / `newText` 局部精准替换大文件片段（避免整文件重写）；`software_config_get` / `software_config_edit`：读取与按版本校验编辑软件配置文件；`software_install`：用软件模板装软件；`save_software_template`：保存软件模板。
+  - `run_change_command`：执行改动服务器的命令（固定诊断命令可直接执行）；`write_file`：写完整文件，先核对预览时的版本并备份原文件；`patch_file`：按 `oldText` / `newText` 局部精准替换大文件片段（避免整文件重写）；`files_upload`：将本机文件上传到服务器指定目录；`software_config_get` / `software_config_edit`：读取与按版本校验编辑软件配置文件；`software_install`：用软件模板装软件；`save_software_template`：保存软件模板。
   - **独立连接（`connections.yaml`）对等**：`server_check`、`server_info`、`server_software`、`server_ports`、`software_logs`、`files_*`、`write_file`、`patch_file`、`run_command`、`run_change_command`、`port_control`、`firewall_enable`、`ssh_disconnect` 等服务器级工具同样适用于「新建连接」保存的独立服务器。
   - **Compose 日志与直连数据库**：`app_logs` 支持指定 Docker Compose 的子服务名（`service`）；`db_connections` 支持按需包含直连数据库（`includeDirectDb`）。
   - `ask_secret`：要你提供密码、账号时，Ferry 弹出输入框让你填，编程软件只拿到代号 `{{secret:名字}}`，在命令里用环境变量 `FERRY_SECRET_<名字>`、在文件内容和装软件的参数里写代号，执行时由桌面版换成你填的内容，交回编程软件的输出里遮住。填的内容只记在这次打开的 Ferry 里，按编程软件的这次连接分开。

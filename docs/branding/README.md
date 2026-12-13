@@ -1,15 +1,19 @@
 # Ferry 主题图标
 
-定稿为 FE 船舱、rry 水波和细线挡风玻璃的组合。两套配色保持同一构图，琥珀黄烟囱保留。
+定稿为 FE 船舱、rry 水波和细线挡风玻璃的组合。六套桌面主题保持同一构图，琥珀黄或主题主色烟囱随配色适配。
 
-| 主题 | 底色 | 图形 | 母版 |
+| 主题 | 名称 | 风格 | 桌面端图标（256px） |
 | --- | --- | --- | --- |
-| 浅色 | 米白 | 深蓝 | `ferry-light.png` |
-| 深色 | 深蓝 | 米白 | `ferry-dark.png` |
+| `light` | 浅色 | 冷雾白底 · 靛蓝 | `desktop/public/branding/ferry-light.png` |
+| `dark` | 深色 | 午夜深蓝 · 靛蓝 | `desktop/public/branding/ferry-dark.png` |
+| `warm-paper` | 暖纸护眼 | 羊皮暖白 · 陶土琥珀 | `desktop/public/branding/ferry-warm-paper.png` |
+| `warm-dusk` | 夜航琥珀 | 暖炭暗夜 · 航标金 | `desktop/public/branding/ferry-warm-dusk.png` |
+| `dimmed-sage` | 雾岚森绿 | 中暗青灰 · 鼠尾草绿 | `desktop/public/branding/ferry-dimmed-sage.png` |
+| `obsidian` | 极夜黑 | 纯黑高对比 · 冰川青 | `desktop/public/branding/ferry-obsidian.png` |
 
-母版为 1024 × 1024 PNG，外侧圆角透明，底色内部不透明；`theme-preview.png` 是并排预览，`ferry-approved.png` 保留用户确认的原稿。设计通过内置 image_gen 编辑完成，最终使用的提示词在 `generation.json` 中。
+基础深浅母版（`ferry-light.png` / `ferry-dark.png`）为 1024 × 1024 PNG，外侧圆角透明，底色内部不透明；`theme-preview.png` 是并排预览，`ferry-approved.png` 保留用户确认的原稿。设计通过内置 image_gen 编辑完成，最终使用的提示词在 `generation.json` 中。
 
-界面使用 `desktop/public/branding/` 下的 256px 版本。`FerryLogo.vue` 复用于主导航和关于页，直接跟随根元素的 `dark` 状态，切换时不需要重新加载图片。`theme-init.js` 在首次绘制前读取上次主题并同步 favicon，`applyTheme` 负责手动切换、设置预览及跟随系统。原生窗口图标由 `appIcon.ts` 同步更新，下载结果缓存，窗口更新串行执行，避免快速切换时出现旧主题覆盖新主题。
+界面使用 `desktop/public/branding/` 下的 256px 版本。`FerryLogo.vue` 复用于主导航和关于页，跟随 `html[data-theme]` 与 `dark` 状态实时切换；`theme-init.js` 在首次绘制前读取上次主题并同步 favicon，`applyTheme` 负责手动切换、设置预览及跟随系统。原生窗口图标由 `appIcon.ts` 同步更新，下载结果缓存，窗口更新串行执行，避免快速切换时出现旧主题覆盖新主题。
 
 `desktop/app-icon.png` 是默认深色图标源，`src-tauri/icons/` 的 Windows/macOS 安装资源由 Tauri icon 命令生成。`icons/themes/` 下的两套 ICO 编译进 Windows 程序，运行时按主题导出到 `%LOCALAPPDATA%/Ferry/icons/<应用标识>/`；文件名包含资源指纹，深浅主题和后续设计修订不会覆盖同一个缓存路径。安装程序自身仍使用默认图标。
 

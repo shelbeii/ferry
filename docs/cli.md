@@ -7,10 +7,13 @@
 | 命令 | 说明 |
 | --- | --- |
 | `init` | 在当前目录生成 `ferry.yaml` 模板 |
-| `validate [--from-env]` | 校验配置（未知字段、变量、路径、重名都会报错）；`--from-env` 校验 `FERRY_CONFIG_CONTENT` 里的内容（编辑器边写边校验用） |
+| `validate [--from-env \| --from-stdin] [--target <目标>]` | 校验配置（未知字段、变量、路径、重名都会报错）；`--from-env` / `--from-stdin` 从环境变量或标准输入校验草稿（编辑器边写边校验用） |
+| `config-schema [<路径>] [--query <关键字>]` | 查看配置项说明（类型、可选值、默认值与用途，与桌面表单和 AI 共用同一份 schema） |
+| `config-get [<路径>] [--local]` | 查看当前配置原文与展开值（`--local` 看这台电脑的本机设置） |
+| `config-edit [--local] [--dry-run]` | 按路径精确改写配置（修改由 `FERRY_CONFIG_EDIT` JSON 传入），只改目标行并保留注释，校验通过才写 |
 | `plan <目标> [应用…] [--units]` | 不连接服务器，列出构建、产物、systemd 单元、健康检查 |
 | `inspect` | 规范化后的配置（配合 `--json`） |
-| `detect <目录>` / `create -c <路径> [--dry-run]` | 新建项目向导用：识别目录里的应用；按 `FERRY_CREATE_VALUE` 里的 JSON 生成 ferry.yaml（先校验，不覆盖已有文件） |
+| `detect <目录> [--ai [--model <模型 ID>]]` / `create -c <路径> [--dry-run \| --check]` | 新建项目向导用：识别目录里的应用（`--ai` 结合大模型补充）；按 `FERRY_CREATE_VALUE` 里的 JSON 生成 ferry.yaml（先校验，不覆盖已有文件） |
 | `probe prepare` / `probe <目标> -c <临时配置> [--create-user <用户>]` | 新建项目向导的「测试连接」：只登录、不改动服务器，检查权限、运行用户、端口、磁盘、java；可以创建运行用户 |
 | `runtime use <应用> --java N` | 让应用改用 Ferry 提供的 JDK（改写 ferry.yaml，保留注释） |
 
@@ -27,18 +30,23 @@
 | `move-config <新位置> -c <ferry.yaml> [--force]` | 移动配置文件：这台电脑上的本机设置、部署历史、构建日志、项目列表、AI 对话和任务记录跟着改过去；配置里有按它所在文件夹写的相对路径时先拦下 |
 | `secret set\|delete\|status <目标>` | 服务器登录密码存到系统凭据库（值从终端输入或 `FERRY_SECRET_VALUE`） |
 | `secret set\|delete\|status --passphrase <私钥>` | 私钥密码 |
+| `secret set\|delete\|status --sudo <目标>` | 目标的独立 sudo 密码（`sudoAuth: password`） |
 | `secret list` / `secret delete --account <账户>` | 已保存的凭据（只列账户，不含值） |
+| `dns-key [list] \| set <服务商> [--id <ID>] \| delete <服务商>` | 自动 HTTPS 的 DNS 验证密钥（支持 `aliyun` / `dnspod` / `cloudflare` / `huaweicloud` / `route53`） |
 | `secrets <目标> list\|set\|unset\|push` | 查询应用密钥供值状态、填写或删除值、更新正在运行的版本。[应用密钥配置](config.md#应用密钥) |
 | `secrets <目标> keygen` / `secrets <目标> team [status\|init\|add\|remove]` | 生成团队共享公钥、初始化团队文件、添加或移除成员。[团队共享](config.md#团队共享) |
 | `connection list\|save\|remove <名称> \| import-ssh` | 桌面版「新建连接」保存的服务器（数据目录的 `connections.yaml`）；`import-ssh` 解析 `~/.ssh/config` 批量导入 |
+| `ssh-config list [<路径>]` | 只读解析 `~/.ssh/config` 主机清单（不执行 `ProxyCommand`） |
 
 ## 部署与运维
 
 | 命令 | 说明 |
 | --- | --- |
 | `preflight <目标>[,<目标>…] [应用…]` | 检查系统、架构、systemd 版本、SELinux、运行用户、剩余空间、已有单元、部署目录安全性；以运行用户的身份检查单元里用到的程序、脚本、目录能否访问（访问不了时指出卡在哪一级目录）；java 版本和服务器上已有的 JDK；支持逗号分隔多目标并发预检 |
-| `deploy <目标>[,<目标>…] [应用…]` | 部署。`--skip-build` 用现有产物；`--full` 全量上传；`--no-rollback` 失败时保留失败版本；`--keep-perms` 不自动修正权限；`-y` 不确认；`--var k=v` 传入动态变量。部署到多台时：`--batch N` 一次同时切换几台、`--canary N` 先切换几台后确认、`--observe 2m` 先切换的观察多久、`--on-failure stop\|rollback`（默认用 `rollout`） |
+| `deploy <目标>[,<目标>…] [应用…]` | 部署。`--skip-build` 用现有产物；`--full` 全量上传；`--no-rollback` 失败时保留失败版本；`--keep-perms` 不自动修正权限；`--keep-files <JSON>` 覆盖本次保留项；`-y` 不确认；`--var k=v` 传入动态变量。部署到多台时：`--parallel` 或 `--batch N\|all` 控制并行、`--canary N` 先切换几台后确认、`--observe 2m` 先切换的观察多久、`--on-failure stop\|rollback\|continue`（默认用 `rollout`） |
 | `status <目标>[,<目标>…] [应用…]` | 运行状态、健康、端口、当前版本与提交（支持逗号分隔多目标并发查询） |
+| `app-info <目标> <应用>` / `app-runtimes <目标> <应用>` | 查看应用实际运行环境、进程与部署位置；列出服务器上可切换的运行环境 |
+| `keep scan <目标> <应用> [--dir <目录>]` / `keep set\|set-many` | 检查服务器上 `artifact.keep` 文件状态，或将保留项写回 `ferry.yaml` |
 | `start` / `stop` / `restart <目标>[,<目标>…] [应用…]` | 启动按顺序、停止按逆序；支持逗号分隔多目标并发操作；还没通过 Ferry 部署过的应用跳过；等别的操作最多 5 分钟 |
 | `releases <目标> [应用…]` | 各版本（`*` 当前，标出失败的版本） |
 | `changes <目标> [应用…]` | 这次部署会带上线的改动：线上运行的版本、本地的提交、中间新增的提交（不改动服务器） |
@@ -46,6 +54,8 @@
 | `run-job <目标> <应用>` | 现在运行一次定时任务（写了 `job` 的应用），实时显示已脱敏的输出、等它结束 |
 | `history <目标> [应用…] [--limit N] [--offset N]` | 服务器上的部署历史。支持 `--since`、`--until`（如 `7d` 或 `2026-11-01`）、`--actor`、`--action`、`--result`、`--q`；操作和结果可用逗号分隔多个值。加 `--json --page` 返回记录、总条数和快照，翻页时可用 `--snapshot` 固定查询范围。 |
 | `https-renew <目标> <应用>` | 重新申请后端应用的 HTTPS 证书并重新加载 nginx。 |
+| `server-info <目标>` / `server-time <目标> [sync]` | 只读查看系统、CPU、内存、Swap、挂载点容量与 inode、网卡地址；读取服务器时间与本机时差或一键校准 |
+| `speedtest <目标> [--streams N] [--duration 1.6s]` | 无落盘测试本机与服务器间的延迟、抖动、单路与多路上传/下载带宽 |
 | `audit <目标> [--kind 类型] [--actor 人] [--since 24h\|7d\|2026-11-01] [--limit N] [--local] [--out 文件.csv]` | 审计记录：谁什么时候做了什么改动（终端、文件、数据库、部署、软件……），新的在前；`--kind file-` 按前缀筛；`--local` 只看这台电脑上记的；`ferry audit --local` 看这台电脑上记的全部 |
 | `monitor <目标> [status \| on \| off \| check \| test \| metrics [--range 24h\|7d] \| silence <时长\|off>]` | 服务器告警：服务器上定时检查，支持历史趋势曲线、告警静默、全分区磁盘与 inode 监控（`on` 可加 `--mem 90 --load 2 --inode 90 --ping URL`） |
 | `backup <目标> [status \| on \| off \| run \| list \| restore \| delete \| download \| remote \| fetch \| verify \| retry-upload]` | 数据备份：支持 MySQL / PostgreSQL / Redis / MongoDB / SQLite / 目录 / 自定义命令、SHA-256 完整性校验、防勒索公钥加密与异地失败上传重试 |
@@ -55,7 +65,7 @@
 
 | 命令 | 说明 |
 | --- | --- |
-| `logs <目标> <应用> [-n 200] [-f]` | 当前运行的 journald 输出（从这次运行开始）；`-f` 持续输出，Ctrl-C 结束 |
+| `logs <目标> <应用> [-n 200] [-f] [--service <子服务>]` | 当前运行的 journald 或容器输出（从这次运行开始）；`-f` 持续输出，Ctrl-C 结束；`type: compose` 可用 `--service` 指定子服务 |
 | `logs <目标> <应用> --file` / `--log <文件>` | `diagLogs` 的第一个文件 / 日志目录下指定的文件（可以用通配符，如 `logs/app-*.log`） |
 | `logs <目标> <应用> --grep <关键字> [--file \| --log <文件> \| --all-files] [--case] [--grep-all] [--context 2]` | 搜索：默认搜服务输出，`--all-files` 搜这次运行的全部日志文件；大文件默认只搜最近 128 MiB，`--grep-all` 搜完整文件 |
 | `logs <目标> <应用> --log <文件> --line N` | 看日志文件第 N 行附近 |
@@ -81,10 +91,12 @@
 | `software config list\|read\|save\|restore\|apply\|associate <目标> [名称]` | 软件配置；非 Ferry 实例用 `--unit` / `--container`，文件用 `--id` 选择，见 [配置管理](software-config.md) |
 | `software latest <模板>` / `software lib …` | 查最新版本；本机的安装包库 |
 | `port <目标>` | 端口谁在用、防火墙放行了哪些 |
-| `port open\|close <目标> <端口>[/udp]` | 用防火墙（firewalld / ufw）放行 / 关闭端口 |
+| `port open\|close <目标> <端口\|起始-结束>[/udp] [--source IP/网段]` | 用防火墙（firewalld / ufw / iptables）放行 / 关闭端口或端口范围，支持限制来源 IP / 网段 |
+| `port persist <目标> <端口>[/udp]` | 将临时放行规则写入永久配置（不中断流量） |
 | `port check <目标> <端口>…` | 从本机连服务器的端口，看能不能连上 |
 | `port enable <目标> [--allow 8080,443/tcp] [--restart-docker]` | 打开装了没开的防火墙（先放行 SSH 端口，连不上自动恢复） |
 | `port disable <目标> [--restart-docker]` | 关闭正在运行的防火墙（开机不再启动，放行规则留着） |
+| `port install\|uninstall <目标> <firewalld\|ufw\|nftables\|iptables> [选项]` | 安装或卸载服务器防火墙（支持 `--enable`、`--allow`、`--purge`、`--flush-rules`、`--restart-docker`） |
 | `who <目标>` | 服务器上连着的 SSH：登录用户、来源 IP、连上的时间、在干什么 |
 | `who kick <目标> <PID>…` | 断开 SSH 连接（本机 Ferry 自己的不能断） |
 
@@ -92,17 +104,19 @@
 
 | 命令 | 说明 |
 | --- | --- |
-| `files ls <目标> [目录]` / `mkdir` / `mv` / `rm` | 服务器上的文件（SFTP，以登录用户的身份） |
+| `files ls <目标> [目录]` / `mkdir` / `mkfile` / `chmod` / `mv` / `rm` | 服务器上的文件（SFTP，支持 `--as-sudo` 提权会话；`mkdir --owner login\|run-as` 指定目录属主） |
+| `files access <目标> <路径> [--as-sudo]` | 按实际执行身份检查读、写、执行或进入权限 |
 | `files search <目标> <目录> --q <关键词> [--mode name\|content] [--depth N] [--limit N]` | 在服务器指定目录下递归搜索文件名或文件内容（支持 `--as-sudo`） |
 | `files preview <目标> <文件> [--tail]` | 只读预览文本（UTF-8 / UTF-16 / GB18030，前/后 1 MiB）或二进制图片（PNG/JPEG/GIF/WebP，4 MiB 内） |
 | `files size <目标> <路径>` | 按需查看文件或目录逻辑大小；目录递归包含目录项，内部符号链接不展开，硬链接按路径累计；最多统计 2 分钟，只提供 SFTP 的连接也可使用 |
-| `files save <目标> <文件>` | 保存完整文本（最大 1 MiB）；`FERRY_FILE_VALUE` 传入 JSON：`revision` 为预览返回的版本、`content` 为新内容；保留原编码、BOM、换行、权限和所有者，保存前检查远程文件是否变化 |
+| `files save <目标> <文件> [--sudo-if-needed]` | 保存完整文本（最大 1 MiB）；`FERRY_FILE_VALUE` 传入 JSON：`revision` 为预览返回的版本、`content` 为新内容；保留原编码、BOM、换行、权限和所有者，保存前检查远程文件是否变化 |
+| `files compress <目标> --to <远程ZIP> <远程路径…>` / `extract <目标> --to <目录> <压缩包>` | 在服务器端压缩或解压归档文件 |
 | `files upload <目标> --dir <远程目录> [--overwrite] <本机文件…>` | 上传 |
 | `files download <目标> --to <本机目录> [--overwrite] <远程路径…>` | 下载 |
-| `forward <目标> <端口> [--host 127.0.0.1] [--local-port 端口]` | 本地端口转发（`-L`），可指定本机监听端口 |
+| `forward <目标> <端口> [--host 127.0.0.1 \| --container <容器>] [--local-port 端口]` | 本地端口转发（`-L`），可指定本机监听端口或转发到容器端口 |
 | `forward reverse <目标> <远端端口> <本机地址:端口> [--host 127.0.0.1]` | 反向端口转发（`-R`），将服务器端口转到本机开发服务 |
 | `forward socks <目标> [--local-port 1080]` | 动态 SOCKS5 代理（`-D`），经 SSH 访问服务器内网 |
-| `forward list` / `forward close [<本机端口\|隧道ID>]` | 查看或关闭当前活跃的 SSH 隧道 |
+| `forward list` / `forward close [<本机端口\|隧道ID>]` / `forward probe <目标> <端口>…` | 查看、关闭当前活跃的 SSH 隧道，或经服务器探测内网端口可达性 |
 | `terminal <目标>` | 交互式终端（只在 `serve` 里，桌面版使用） |
 
 ## AI 助手
@@ -125,6 +139,8 @@
 | `datadir [set <目录> \| reset] [--move]` | 查看 / 更改数据目录，`--move` 同时搬数据 |
 | `runtime list \| download --java N [--arch x64\|aarch64] \| import <压缩包> \| remove <ID>` | 本机的 JDK 库（下载源在设置里改）；`import --nginx <程序>` 导入 nginx |
 | `path [status] \| add \| remove` | 把 ferry 所在目录加进 / 移出当前用户的 PATH（Windows） |
+| `update [check] \| download \| install [--restart]` | 检查 GitHub 新版本、验签下载（Ed25519 + SHA-256）并安装更新 |
+| `task-history list [--interrupt] \| show <任务> \| delete <任务…> \| clean [--all]` | 查看或清理桌面版任务面板的历史记录 |
 | `version` | 版本 |
 
 ## 给其他程序用的

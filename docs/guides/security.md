@@ -10,8 +10,9 @@
 
 ## 登录与凭据
 
-- 登录方式：私钥 / ssh-agent，或者密码（`auth: password`）。
-- 密码和私钥密码从不写进配置，需要时依次从环境变量、系统凭据库（Windows 凭据管理器 / macOS 钥匙串 / Linux Secret Service）、终端询问中取。桌面版在需要时弹框，可以选择记住。
+- 登录方式：私钥 / ssh-agent，或者密码（`auth: password`），并支持 SSH 跳板机（`jump`）、代理（`proxy`）与交互式二次验证（MFA / TOTP）；非 root 账号提权可配置免密 sudo 或独立密码 sudo（`sudoAuth: password`）。
+- 密码、sudo 密码和私钥密码从不写进配置，需要时依次从环境变量、系统凭据库（Windows 凭据管理器 / macOS 钥匙串 / Linux Secret Service）、终端询问中取。桌面版在需要时弹框，可以选择记住。
+- 应用密钥（`service.secrets`）支持本机凭据库与团队 `age` X25519 公钥加密文件（`secretsFrom: file:…`）；异地数据备份支持 `age` 公钥防勒索加密，取回时在可信本机用本机私钥解密，私钥从不落盘到业务服务器。
 - 设置 → 凭据：可以单独查看已保存的密码、API Key 等内容，默认隐藏，点击「显示」查看明文；关闭对话框即清空本次查看的内容，不写进任务记录。
 - `ferry keygen <目标> --local | --write`：生成密钥对，用密码登录一次把公钥装到服务器，验证免密登录后把私钥记到这台电脑的本机设置（`--local`），或把 `identityFile` 写回配置（`--write`）。密码只用这一次，不保存。
 
@@ -34,11 +35,14 @@
 ├── keys/                  ferry keygen 生成的密钥（位置可在设置里改）
 ├── locks/                 构建锁
 ├── secrets-index.json     已保存到系统凭据库的账户（只有账户名，没有密码）
+├── audit.jsonl            本机操作审计副本
+├── db/                    数据库客户端保存的连接配置（connections.json）与查询/备份记录（不含明文密码）
 ├── projects/<项目>-<hash>/ 各项目的构建日志 logs/、本机部署历史 history.jsonl、本机设置 local.json
-├── runtimes/              Ferry 提供的 JDK、nginx（位置可在设置里改）
+├── runtimes/              Ferry 提供的 JDK、nginx、Node.js、Python、.NET 缓存（位置可在设置里改）
 ├── software-templates/    自己的软件模板（含 AI 助手保存的）
 ├── ai/                    AI 助手的历史对话（按「设置 → AI」的保留天数、最大占用清理）与改动记录 audit.jsonl
-├── mcp/                   编程软件通过 MCP 的调用记录 calls.jsonl（按「设置 → 存储」的保留天数、最多占用清理）；桌面版开着时的 approver.json
+├── mcp/                   编程软件通过 MCP 的调用记录 calls.jsonl（按「设置 → 存储」的保留天数、最多占用清理）、卡片状态与桌面版 approver.json
+├── downloads/             通过 AI / MCP 下载到本地的文件缓存
 ├── webview/               桌面版的界面缓存
 └── tmp/                   部署时的临时文件
 ```

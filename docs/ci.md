@@ -16,10 +16,10 @@
 
    不固定的话要加 `--accept-new-host-key`（第一次连接时直接记下，不核对，不推荐）。
 3. **给 CI 一把单独的私钥**：`ssh-keygen -t ed25519 -f ci_key -N ""`，公钥加到服务器的 `authorized_keys`，私钥的内容放进 CI 的密钥变量 `FERRY_SSH_KEY`。
-4. **下载 ferry**（Linux 命令行，一个文件）：从 [Releases](https://github.com/shelbeii/ferry/releases) 下载，建议固定版本号：
+4. **下载 ferry**（Linux 命令行，一个文件）：从 [Releases](https://github.com/shelbeii/ferry/releases) 下载，建议固定版本号（示例为 `v0.21.7`，发布新版本后可替换为最新标签）：
 
    ```bash
-   curl -fsSL -o /usr/local/bin/ferry https://github.com/shelbeii/ferry/releases/download/v0.13.20/ferry-linux-amd64
+   curl -fsSL -o /usr/local/bin/ferry https://github.com/shelbeii/ferry/releases/download/v0.21.7/ferry-linux-amd64
    chmod +x /usr/local/bin/ferry
    ferry version
    ```
@@ -37,9 +37,12 @@
 | `FERRY_SSH_KEY_<目标>` | 某个目标单独用的私钥（目标名大写，`-` 等换成 `_`，如 `FERRY_SSH_KEY_PROD_A`），优先于 `FERRY_SSH_KEY` |
 | `FERRY_SSH_KEY_PASSPHRASE` | 私钥的密码（有的话；按目标的写 `FERRY_SSH_KEY_<目标>_PASSPHRASE`） |
 | `FERRY_PASSWORD_<目标>` | 用密码登录的目标（`auth: password`）的密码 |
+| `FERRY_SUDO_PASSWORD_<目标>` | 密码 sudo 目标（`sudo: true`、`sudoAuth: password`）的 sudo 密码 |
+| `FERRY_VAR_<变量>` | 动态覆盖配置里的变量（与 `--var 名字=值` 配合使用，优先级高于 `ferry.yaml` 中的 `vars`） |
 | `FERRY_SECRET_<应用>_<变量>` | 应用在 `service.secrets` 声明的变量值，优先于系统凭据库和团队加密文件 |
-| `FERRY_AGE_IDENTITY` | 解密团队 `.age` 文件的单行 X25519 私钥，优先于系统凭据库中的 age 身份 |
-| `FERRY_NOTIFY` | 部署通知：`dingtalk:https://…`（方式写 `wecom`、`dingtalk`、`feishu`、`webhook`，多个用空格分开）；加签密钥放 `FERRY_NOTIFY_SECRET` |
+| `FERRY_AGE_IDENTITY` | 解密团队 `.age` 文件或公钥加密异地备份的单行 X25519 私钥，优先于系统凭据库中的 age 身份 |
+| `FERRY_DNS_<服务商>_*` | 自动 HTTPS 的 DNS 验证凭据（如 `FERRY_DNS_ALIYUN_ID` / `FERRY_DNS_ALIYUN_SECRET`、`FERRY_DNS_CLOUDFLARE_TOKEN`） |
+| `FERRY_NOTIFY` | 部署通知：`dingtalk:https://…`（方式支持 `wecom`、`dingtalk`、`feishu`、`slack`、`telegram`、`email`、`webhook`，多个用空格分开）；加签密钥或密码放 `FERRY_NOTIFY_SECRET` |
 | `FERRY_ACTOR` | 部署记录、通知里的「谁」，如 `张三`。不设时 GitHub Actions 用 `github:<触发的人>`（`GITHUB_ACTOR`），GitLab CI 用 `gitlab:<触发的人>`（`GITLAB_USER_LOGIN`）；目标写了 `deployers` 时按它核对 |
 | `FERRY_VIA` | 部署记录里操作人后面附上的说明，如 `GitLab CI #1234`，记成「runner@host（经 GitLab CI #1234）」 |
 | `FERRY_HOME` | 数据目录（JDK、nginx 的下载缓存、构建日志、部署记录）。指到 CI 能缓存的目录，下次不用重新下载 JDK |
@@ -51,9 +54,11 @@
 ## 命令
 
 ```bash
-ferry deploy prod --yes                 # --yes：不询问确认（生产服务器也是）
-ferry deploy prod api,gateway --yes     # 只部署部分应用
-ferry deploy prod --yes --json          # 每行一个 JSON 事件，最后一行是结果（给程序看）
+ferry deploy prod --yes                                  # --yes：不询问确认（生产服务器也是）
+ferry deploy prod api,gateway --yes                      # 只部署部分应用
+ferry deploy prod --var image_tag=v1.2.3 --yes           # 传入 CI 动态变量
+ferry deploy prod-a,prod-b --batch 1 --canary 1 --yes    # 多台滚动发布
+ferry deploy prod --yes --json                           # 每行一个 JSON 事件，最后一行是结果（给程序看）
 ```
 
 退出码：`0` 成功，`1` 失败（失败的应用已经自动回滚），`2` 用法或配置错误。
@@ -74,7 +79,7 @@ deploy:
     key: ferry
     paths: [.ferry-home/runtimes]
   script:
-    - curl -fsSL -o /usr/local/bin/ferry https://github.com/shelbeii/ferry/releases/download/v0.13.20/ferry-linux-amd64
+    - curl -fsSL -o /usr/local/bin/ferry https://github.com/shelbeii/ferry/releases/download/v0.21.7/ferry-linux-amd64
     - chmod +x /usr/local/bin/ferry
     - ferry deploy prod --yes      # FERRY_SSH_KEY、FERRY_NOTIFY 在 设置 → CI/CD → 变量 里添加（勾「隐藏」）
 ```
@@ -96,7 +101,7 @@ jobs:
       - uses: actions/cache@v4
         with: {path: .ferry-home/runtimes, key: ferry-runtimes}
       - run: |
-          curl -fsSL -o "$RUNNER_TEMP/ferry" https://github.com/shelbeii/ferry/releases/download/v0.13.20/ferry-linux-amd64
+          curl -fsSL -o "$RUNNER_TEMP/ferry" https://github.com/shelbeii/ferry/releases/download/v0.21.7/ferry-linux-amd64
           chmod +x "$RUNNER_TEMP/ferry"
           "$RUNNER_TEMP/ferry" deploy prod --yes
         env:

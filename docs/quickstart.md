@@ -18,7 +18,7 @@
 
 ## 2. 核对服务器指纹
 
-点「核对并记录主机公钥」。从服务器控制台运行 `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`，把结果与 Ferry 显示的指纹比较。Ferry 显示其他公钥类型时，用对应的 `ssh_host_*_key.pub`。一致后点「指纹一致，记录」。
+点「核对并记录主机公钥」。从服务器控制台运行 `ssh-keygen -l -E sha256 -f /etc/ssh/ssh_host_ed25519_key.pub`，把结果与 Ferry 显示的指纹比较。Ferry 显示其他公钥类型时，用对应的 `ssh-keygen -l -E sha256 -f /etc/ssh/ssh_host_*_key.pub`。一致后点「指纹一致，记录」。
 
 ![首次连接时核对 prod 的主机公钥](images/quickstart-trust.png)
 

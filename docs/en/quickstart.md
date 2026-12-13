@@ -18,7 +18,7 @@ In Ferry, click **添加已有项目 (Add existing project)** and select the YAM
 
 ## 2. Verify the SSH host key
 
-Click **核对并记录主机公钥 (Verify and save host key)**. From the server console, run `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` and compare its fingerprint with the one in Ferry. If the dialog shows a different key type, use the corresponding `ssh_host_*_key.pub` file. When the fingerprints match, click **指纹一致，记录 (Save matching fingerprint)**.
+Click **核对并记录主机公钥 (Verify and save host key)**. From the server console, run `ssh-keygen -l -E sha256 -f /etc/ssh/ssh_host_ed25519_key.pub` and compare its fingerprint with the one in Ferry. If the dialog shows a different key type, use the corresponding `ssh_host_*_key.pub` file. When the fingerprints match, click **指纹一致，记录 (Save matching fingerprint)**.
 
 ![Host key verification for prod](../images/quickstart-trust.png)
 

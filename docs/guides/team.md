@@ -20,11 +20,16 @@
 
 ## 部署通知
 
-- 在桌面版「设置 → 通知」里添加企业微信、钉钉、飞书的群机器人，或自己的接口（POST JSON）。部署、回滚结束后发一条：项目、服务器、各应用的结果、版本、提交、操作人、用时，失败时附上原因。
-- 每个可以选只发成功的 / 失败的、只发某些项目的、只发生产服务器的；可以暂停。钉钉的「加签」、飞书的签名校验都支持。
+- 在桌面版「设置 → 通知」里添加企业微信、钉钉、飞书、**Slack、Telegram、SMTP 邮件**或自定义 Webhook（POST JSON）。部署、回滚结束后发一条：项目、服务器、各应用的结果、版本、提交、操作人、用时，失败时附上原因；同样的通知渠道也供[服务器告警](monitor-backup.md#服务器告警)使用。
+- 每个可以选只发成功的 / 失败的、只发某些项目的、只发生产服务器的；可以暂停。钉钉的「加签」、飞书的签名校验与自定义 Webhook 的 HMAC 签名都支持。
 - 命令行、桌面版、编程软件经 MCP 的部署都会发。构建失败、上传失败（服务器没有改动）、取消的不发。发不出去只提示，不影响部署。
-- 机器人地址里有令牌，和加签密钥一起存在系统凭据库（`ferry notify save <ID>`），不写进设置文件。
-- CI 里用环境变量：`FERRY_NOTIFY="dingtalk:https://…"`，见 [docs/ci.md](../ci.md)。
+- 机器人地址里有令牌，和加签密钥、SMTP 密码一起存在系统凭据库（`ferry notify save <ID>`），不写进设置文件。
+- CI 里用环境变量：`FERRY_NOTIFY="dingtalk:https://…"`（支持 `wecom` / `dingtalk` / `feishu` / `slack` / `telegram` / `email` / `webhook`），见 [docs/ci.md](../ci.md)。
+
+## 应用密钥与团队共享
+
+- 在应用配置里用 `service.secrets` 声明敏感变量名（如数据库密码、第三方 API 密钥），避免把明文写进 `ferry.yaml`。
+- 目标设置 `secretsFrom: file:secrets/prod.age` 后，可将加密后的密钥文件提交进代码仓库；每位成员通过 `ferry secrets <目标> keygen` 生成各自的 X25519 公钥（私钥留在各自电脑的系统凭据库），由已有权限的成员通过 `ferry secrets <目标> team add <公钥>` 授权或 `remove` 撤销，部署或热推送（`ferry secrets <目标> push`）时自动解密并注入运行环境。详见 [团队共享配置](../config.md#团队共享)。
 
 ## 在 CI 里部署
 
