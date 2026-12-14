@@ -20,9 +20,10 @@ import (
 
 // AppChange 一个应用这次部署会带上线的改动：线上运行的版本、本地的提交、中间的提交。
 type AppChange struct {
-	App    string             `json:"app"`
-	Online *proto.ReleaseMeta `json:"online,omitempty"` // 线上运行的版本；没部署过为空
-	Local  gitinfo.Info       `json:"local"`
+	RollbackPoints []string           `json:"rollbackPoints"`
+	App            string             `json:"app"`
+	Online         *proto.ReleaseMeta `json:"online,omitempty"` // 线上运行的版本；没部署过为空
+	Local          gitinfo.Info       `json:"local"`
 	gitinfo.Range
 	Note string `json:"note,omitempty"` // 给人看的说明（第一次部署、看不到提交、线上比本地新……）
 	Warn bool   `json:"warn,omitempty"` // Note 是要留意的（线上有本地没有的提交）
@@ -136,6 +137,19 @@ const maxChangeCommits = 20
 // betweenCommits 两个提交之间的差距（测试里换掉，用来数调用次数）。
 var betweenCommits = gitinfo.Between
 
+func availableRollbackPoints(r proto.AppReleases) []string {
+	points := []string{}
+	for _, x := range r.Releases {
+		if !x.Failed && x.ID != "" {
+			points = append(points, x.ID)
+		}
+	}
+	if r.Legacy {
+		points = append(points, "接管前")
+	}
+	return points
+}
+
 // changesFrom 按各应用线上的版本算出改动：每个应用和它自己代码所在的仓库比。local 是这次要部署的单元文件、附带文件（可以为 nil）。
 func changesFrom(gits DeployGit, rels []proto.AppReleases, local map[string]localApp) []AppChange {
 	var out []AppChange
@@ -144,7 +158,7 @@ func changesFrom(gits DeployGit, rels []proto.AppReleases, local map[string]loca
 	ranges := map[rangeKey]gitinfo.Range{}
 	for _, r := range rels {
 		git := gits[r.App]
-		c := AppChange{App: r.App, Local: git}
+		c := AppChange{App: r.App, Local: git, RollbackPoints: availableRollbackPoints(r)}
 		for _, x := range r.Releases {
 			if x.Current {
 				m := x.ReleaseMeta

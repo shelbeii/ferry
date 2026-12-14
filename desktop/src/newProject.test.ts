@@ -28,6 +28,7 @@ function makeTarget(overrides: Partial<TargetForm> = {}): TargetForm {
     probeSession: 's1',
     probePath: '',
     name: 'prod',
+    environment: 'other',
     host: '10.0.0.1',
     port: 22,
     user: 'root',
@@ -219,6 +220,12 @@ describe('validateWizardStep', () => {
       apps: [web], targets: [tOffline], isProbeStale: () => false,
     })
     expect(r2.error).toBe('')
+    tOffline.environment = ''
+    const unclassified = validateWizardStep(2, {
+      aiRunning: false, detected: sampleDetected, dir: '/work/demo', project: 'demo', configPath: '/work/demo/ferry.yaml', configExists: false,
+      apps: [web], targets: [tOffline], isProbeStale: () => false,
+    })
+    expect(unclassified.error).toContain('环境类型')
   })
 
   it('容器应用启用 HTTPS 与 standalone 静态站均需要 runAs', () => {
@@ -257,6 +264,7 @@ describe('buildCreateSpec & probe helpers', () => {
     const t2 = makeTarget({
       id: 't2',
       name: 'prod2',
+      environment: 'production',
       siteDirs: { w1: '/opt/1panel/www/site2' },
       probe: {
         os: 'Ubuntu', arch: 'amd64', kernel: '6.8', priv: 'root', memMB: 4096, freeMB: 20480, javas: null, nginx: '1.24',
@@ -274,6 +282,7 @@ describe('buildCreateSpec & probe helpers', () => {
     })
 
     expect(spec.targets[0].identityFile).toBe('')
+    expect(spec.targets.map(t => t.production)).toEqual([false, true])
     expect(spec.targets[0].localIdentityFile).toBe('C:/Users/me/.ferry/keys/prod1.pem')
     expect(spec.targets[0].vars).toEqual({ siteDir_web: '/var/www/site1' })
     expect(spec.targets[1].vars).toEqual({ siteDir_web: '/opt/1panel/www/site2' })

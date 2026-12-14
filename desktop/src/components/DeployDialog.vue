@@ -249,7 +249,7 @@ async function start() {
     <div class="deploy-summary">
       <div><span>目标服务器</span><strong>{{ targets.length }} <small>台</small></strong></div>
       <div><span>本次应用</span><strong>{{ appList.length }} <small>个</small></strong></div>
-      <div><span>执行顺序</span><b>预检 → 构建 → 上传 → 切换</b><b v-if="targets.length > 1" class="muted">{{ modeSummary }}</b></div>
+      <div><span>执行顺序</span><b>预检 → 服务器准备 → 构建 → 上传 → 切换</b><b v-if="targets.length > 1" class="muted">{{ modeSummary }}</b></div>
     </div>
     <el-form label-width="84px" class="review-form" :disabled="starting">
       <el-form-item label="目标">
@@ -274,12 +274,22 @@ async function start() {
           </div>
           <div class="plan-grid">
             <template v-for="p in plans" :key="p.target.name">
-              <b>{{ p.target.name }}</b>
-              <span class="mono muted">{{ p.target.user }}@{{ p.target.host }}:{{ p.target.port }}</span>
+              <b>{{ p.target.name }} · {{ p.target.production ? '生产' : '非生产' }}</b>
+              <span class="mono muted">{{ p.target.user }}@{{ p.target.host }}:{{ p.target.port }}{{ p.target.sudo ? '（sudo）' : '' }}</span>
               <span>{{ p.apps.join('、') || '没有可部署应用' }}<span v-if="p.unavailable.length" class="invalid">　不允许部署：{{ p.unavailable.join('、') }}</span></span>
             </template>
           </div>
           <div v-if="conflicts.length" class="invalid small">请调整目标选择：所选应用必须在每台目标的允许列表中。</div>
+          <div class="small warn">确认后，构建前可能先修正服务器权限、安装 JDK 或 Nginx。构建失败不会撤销这些变更。</div>
+          <div v-for="p in plans" :key="'points-' + p.target.name" class="small">
+            {{ p.target.name }} 可回滚版本 ·
+            <span v-if="reviews[p.target.name]?.loading">读取中…</span>
+            <span v-else-if="!reviews[p.target.name]?.data?.length">未能确认</span>
+            <span v-for="c in reviews[p.target.name]?.data" :key="c.app" class="tag">
+              {{ c.app }} {{ c.rollbackPoints?.join('、') || (c.rollbackPoints ? '暂无' : '未能确认') }}
+            </span>
+          </div>
+          <div class="muted small">版本列表供预览，自动回滚以切换时核实的前序版本为准。数据库和共享文件需单独恢复。</div>
           <div class="muted small">{{ appOrderHint }}</div>
         </div>
       </el-form-item>

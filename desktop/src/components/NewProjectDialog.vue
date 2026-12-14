@@ -390,6 +390,7 @@ function newTarget(): TargetForm {
     id,
     probeSession: id,
     probePath: '',
+    environment: '',
     name: targets.value.length ? `server-${targets.value.length + 1}` : 'prod',
     host: '',
     port: 22,
@@ -445,6 +446,7 @@ const connOf = (name: string) => connections.value.find((c) => c.name === name)
 function fillFromConnection(t: TargetForm, name: string) {
   const c = connOf(name)
   t.connection = name
+  t.environment = ''
   if (!c) return
   t.host = c.host
   t.port = c.port || 22
@@ -1406,6 +1408,13 @@ const levelIcon = { ok: CircleCheckFilled, warn: WarningFilled, error: CircleClo
                   <span class="muted small mono ml">{{ c.user }}@{{ c.host }}:{{ c.port }}</span>
                 </el-option>
               </el-select>
+            </el-form-item>
+            <el-form-item label="环境类型" required>
+              <el-radio-group v-model="t.environment">
+                <el-radio value="other">非生产</el-radio>
+                <el-radio value="production">生产（开启生产保护）</el-radio>
+              </el-radio-group>
+              <span class="muted small ml">名称不会自动开启生产保护</span>
             </el-form-item>
             <div class="grid3">
               <el-form-item label="名称"><el-input v-model="t.name" class="mono" placeholder="如 prod、test" /></el-form-item>

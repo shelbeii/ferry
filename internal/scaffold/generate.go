@@ -22,6 +22,7 @@ type Spec struct {
 
 // TargetSpec 一台服务器。
 type TargetSpec struct {
+	Production        bool              `json:"production"`
 	Name              string            `json:"name"`
 	Host              string            `json:"host"`
 	Port              int               `json:"port"`
@@ -172,6 +173,7 @@ func Generate(s Spec, configPath string) (string, error) {
 	for _, t := range s.Targets {
 		w(1, "%s:", qKey(t.Name))
 		w(2, "host: %s", q(t.Host))
+		w(2, "production: %t", t.Production)
 		if t.Port != 0 && t.Port != 22 {
 			w(2, "port: %d", t.Port)
 		}

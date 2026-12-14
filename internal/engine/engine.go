@@ -360,6 +360,7 @@ func (e *Engine) deploy(targets []string, names []string, o DeployOptions) ([]*D
 			list = append(list, a.Name)
 		}
 		q := fmt.Sprintf("部署 %s 到 %s（版本 %s，提交 %s）？", strings.Join(list, ", "), strings.Join(tnames, "、"), id, git.Short())
+		q = deploymentPreview(active, rp, o.NoRollback) + "\n" + q
 		if !e.confirmProduction(q, prod) {
 			return nil, ErrCanceled
 		}
@@ -1771,4 +1772,49 @@ func (e *Engine) localHistory(r *DeployReport) {
 		})
 		fh.Write(append(b, '\n'))
 	}
+}
+
+// deploymentPreview 只展示预检时读到的状态。前序版本仍由切换时的 agent 确认。
+func deploymentPreview(plans []*targetPlan, r rolloutPlan, noRollback bool) string {
+	var b strings.Builder
+	b.WriteString("确认后、构建前可能修正权限或安装 JDK、Nginx。构建失败不会撤销已完成的服务器变更。")
+	for _, p := range plans {
+		env := "非生产"
+		if p.t.Production {
+			env = "生产"
+		}
+		fmt.Fprintf(&b, "\n%s（%s） %s@%s:%d", p.t.Name, env, p.t.User, p.t.Host, p.t.Port)
+		if p.t.Sudo {
+			b.WriteString(" · sudo")
+		}
+		b.WriteString(" · 部署前回滚点 ")
+		for i, app := range p.apps {
+			if i > 0 {
+				b.WriteString("、")
+			}
+			id, ok := p.before[app.Name]
+			switch {
+			case !ok:
+				id = "未能确认"
+			case id == "":
+				id = "暂无"
+			case id == "legacy":
+				id = "接管前"
+			}
+			fmt.Fprintf(&b, "%s=%s", app.Name, id)
+		}
+	}
+	if len(plans) > 1 {
+		fmt.Fprintf(&b, "\n每批最多 %d 台", min(len(plans), r.effectiveBatch(len(plans))))
+		if r.canary > 0 && r.canary < len(plans) {
+			fmt.Fprintf(&b, "，首批灰度 %d 台，观察 %s", r.canary, r.observe)
+		}
+		fmt.Fprintf(&b, "，跨机失败策略 %s", r.onFailure)
+	}
+	if noRollback {
+		b.WriteString("\n单机失败保留失败版本")
+	} else {
+		b.WriteString("\n单机失败时尝试回到切换前的版本，共享数据需单独恢复")
+	}
+	return b.String()
 }

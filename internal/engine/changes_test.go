@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/captain/ferry/internal/config"
 	"github.com/captain/ferry/internal/gitinfo"
 	"github.com/captain/ferry/internal/proto"
 )
@@ -89,5 +90,26 @@ func TestChangesFrom(t *testing.T) {
 	cs = changesFrom(DeployGit{"api": gitinfo.Read(dir)}, []proto.AppReleases{rel("api", hashes[2])}, nil)
 	if c := cs[0]; !c.Warn || c.Behind != 1 || !strings.Contains(c.Note, "会把它们去掉") {
 		t.Fatalf("%+v", c)
+	}
+}
+
+func TestDeploymentReviewRollbackPoints(t *testing.T) {
+	rel := proto.AppReleases{App: "api", Legacy: true, Releases: []proto.ReleaseInfo{
+		{ReleaseMeta: proto.ReleaseMeta{ID: "failed"}, Failed: true},
+		{ReleaseMeta: proto.ReleaseMeta{ID: "v2"}, Current: true},
+		{ReleaseMeta: proto.ReleaseMeta{ID: "v1"}},
+	}}
+	if got := strings.Join(changesFrom(nil, []proto.AppReleases{rel}, nil)[0].RollbackPoints, ","); got != "v2,v1,接管前" {
+		t.Fatal(got)
+	}
+	plans := []*targetPlan{
+		{t: &config.Target{Name: "prod", User: "alice", Host: "example.org", Port: 2222, Sudo: true}, apps: []*config.App{{Name: "api"}}, before: map[string]string{"api": "v2"}},
+		{t: &config.Target{Name: "other", Production: true}, apps: []*config.App{{Name: "api"}}},
+	}
+	text := deploymentPreview(plans, rolloutPlan{batch: 1, onFailure: "stop"}, false)
+	for _, part := range []string{"prod（非生产）", "other（生产）", "alice@example.org:2222", "构建前", "每批最多 1 台", "stop", "api=v2", "未能确认"} {
+		if !strings.Contains(text, part) {
+			t.Fatal(text)
+		}
 	}
 }

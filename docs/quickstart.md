@@ -12,6 +12,12 @@
 
 复制 [examples/quickstart](../examples/quickstart/) 到本机可写的目录。只有 Ferry 安装包时，可从 GitHub 仓库的「Code → Download ZIP」获取示例。编辑示例中的 [ferry.yaml](../examples/quickstart/ferry.yaml)，把 `targets.prod.host` 和 `user` 换成实际的服务器地址和 SSH 用户。按需修改 `port` 和 `identityFile`。如果以 root 登录，设置 `user: root` 并去掉 `sudo: true`，保留 `runAs: shop`。
 
+**复制示例到生产环境前**
+
+- 示例的 `prod` 只是目标名。请先在测试机试跑。正式服务器要在对应目标下显式写 `production: true`，保留确认并核对允许的部署人。
+- 核对 SSH 用户、主机、端口、主机公钥、sudo 和服务运行用户。确认后可能先修正权限、安装 JDK 或 Nginx，本机构建失败也可能已改变服务器。
+- 核对首批服务器、每批数量和失败策略。用 `ferry releases prod api` 检查当前版本与可回退版本。首次部署没有旧版本时先做备份，数据库迁移与共享文件另行准备恢复方案。
+
 打开 Ferry，点「添加已有项目」，选择刚改好的 `ferry.yaml`。已有其他项目时，从左侧的「+」菜单添加。
 
 ![Ferry 欢迎页上的「添加已有项目」](images/quickstart-home.png)

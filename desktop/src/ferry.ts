@@ -1315,6 +1315,7 @@ export interface AppOutcome {
 
 /** 部署会带上线的改动（ferry changes） */
 export interface AppChange {
+  rollbackPoints?: string[]
   app: string
   online?: Pick<ReleaseMeta, 'id' | 'commit' | 'branch' | 'deployedAt' | 'deployedBy' | 'kept'>
   local: { commit: string; branch: string; dirty: boolean }

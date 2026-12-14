@@ -3,6 +3,7 @@ project: shop
 
 targets:
   prod:
+    production: false  # prod 只是示例名称。正式环境请显式设为 true
     host: 192.0.2.10
     user: deployer
     sudo: true

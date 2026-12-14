@@ -81,7 +81,7 @@ func TestGenerateValid(t *testing.T) {
 	spec := Spec{ProjectDir: dir, Project: d.Project,
 		Targets: []TargetSpec{
 			{Name: "prod", Host: "10.0.0.5", User: "root", Root: "/data/shop", RunAs: "shop", HostKey: "SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG"},
-			{Name: "test", Host: "10.0.0.6", Port: 2222, User: "deploy", Sudo: true, Auth: "password", RunAs: "shop"},
+			{Name: "test", Production: true, Host: "10.0.0.6", Port: 2222, User: "deploy", Sudo: true, Auth: "password", RunAs: "shop"},
 		}}
 	for _, a := range d.Apps {
 		spec.Apps = append(spec.Apps, AppSpec{Name: a.Name, Type: a.Type, Workdir: a.Workdir, Command: a.Command, Env: a.Env,
@@ -102,6 +102,9 @@ func TestGenerateValid(t *testing.T) {
 	text, err := Generate(spec, path)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !strings.Contains(text, "production: true") || !strings.Contains(text, "production: false") {
+		t.Fatal("missing explicit classification")
 	}
 	f, err := config.LoadContent([]byte(text), path)
 	if err != nil {

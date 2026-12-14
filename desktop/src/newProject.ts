@@ -115,6 +115,7 @@ export interface CreateResult {
 }
 
 export interface TargetForm {
+  environment: '' | 'production' | 'other'
   id: string
   /** 独立的 probe prepare 会话标识（写入 temp/probe-<session>.yaml，避免多台服务器并发覆盖） */
   probeSession: string
@@ -974,6 +975,7 @@ export function validateWizardStep(step: number, ctx: WizardValidationContext): 
     const names = new Set<string>()
 
     for (const t of ctx.targets) {
+      if (!t.environment) return { error: '请明确选择服务器「' + t.name + '」的环境类型', badTargetId: t.id }
       const name = t.name.trim()
       if (!reName.test(name)) return { error: `服务器名称「${t.name}」只能包含字母、数字和 . _ -`, badTargetId: t.id }
       if (names.has(name.toLowerCase())) return { error: `服务器名称「${name}」重复`, badTargetId: t.id }
@@ -1136,6 +1138,7 @@ export function buildCreateSpec(opts: BuildSpecOptions) {
       const useLocalKey = t.auth !== 'password' && !t.identityFile.trim() && !!t.localIdentityFile.trim()
       return {
         name: t.name.trim(),
+        production: t.environment === 'production',
         host: t.host.trim(),
         port: t.port,
         user,

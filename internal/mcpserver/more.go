@@ -56,6 +56,7 @@ type createSpec struct {
 }
 
 type createTarget struct {
+	Production    bool              `json:"production,omitempty" jsonschema:"是否为生产环境，须由用户明确指定，不能根据名称推断"`
 	Name          string            `json:"name" jsonschema:"目标名，如 test、prod"`
 	Host          string            `json:"host" jsonschema:"服务器地址"`
 	Port          int               `json:"port,omitempty" jsonschema:"SSH 端口，默认 22"`

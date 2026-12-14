@@ -12,6 +12,12 @@ If the server needs Java, replace `java: /usr/bin/java` with `runtime: {java: 21
 
 Copy [examples/quickstart](../../examples/quickstart/) to a writable folder. If you only have the installer, use **Code → Download ZIP** on the GitHub repository to get the example. Open [ferry.yaml](../../examples/quickstart/ferry.yaml) and set `targets.prod.host` and `user` to your server address and SSH user. Adjust `port` and `identityFile` if needed. If you sign in as root, set `user: root`, remove `sudo: true`, and keep `runAs: shop`.
 
+**Before using this example in production**
+
+- `prod` is a name. The example explicitly sets `production: false`. Set `production: true` for a production target and verify the allowed operators.
+- Confirm the SSH user, host, port, host key, sudo access and service account. Permission fixes and JDK or Nginx installation may take place before the local build. A failed build can leave those changes in place.
+- Check the first batch, batch size and failure policy. Use `ferry releases prod api` to review rollback points. Prepare backups and separate recovery steps for shared data and database migrations.
+
 In Ferry, click **添加已有项目 (Add existing project)** and select the YAML file. If Ferry already has projects, open the **+** menu on the left.
 
 ![Ferry's welcome screen with Add existing project](../images/quickstart-home.png)
