@@ -334,14 +334,16 @@ type MetricSample struct {
 
 // MonitorEvent 一次告警触发或恢复的历史事件记录。
 type MonitorEvent struct {
-	Time      time.Time `json:"time"`
-	Action    string    `json:"action"` // alert | recovered
-	Project   string    `json:"project,omitempty"`
-	Target    string    `json:"target,omitempty"`
-	Lines     []string  `json:"lines"`
-	Silenced  bool      `json:"silenced,omitempty"`
-	Delivered bool      `json:"delivered"`
-	Error     string    `json:"error,omitempty"`
+	EventTime time.Time         `json:"eventTime,omitzero"` // 补发仍指向原事件
+	Channels  map[string]string `json:"channels,omitempty"` // 各渠道本次结果，空字符串为成功
+	Time      time.Time         `json:"time"`
+	Action    string            `json:"action"` // alert | recovered
+	Project   string            `json:"project,omitempty"`
+	Target    string            `json:"target,omitempty"`
+	Lines     []string          `json:"lines"`
+	Silenced  bool              `json:"silenced,omitempty"`
+	Delivered bool              `json:"delivered"`
+	Error     string            `json:"error,omitempty"`
 }
 
 // MonitorMetricsResult action=metrics 返回的轻量历史时序指标与告警事件。
@@ -360,6 +362,7 @@ type MonitorApp struct {
 
 // MonitorChannel 告警发到哪（地址、加签密钥存在服务器上，只有 root 能读）。
 type MonitorChannel struct {
+	ID   string `json:"id,omitempty"`
 	Name string `json:"name"`
 	Kind string `json:"kind"`
 	URL  string `json:"url,omitempty"`

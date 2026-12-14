@@ -88,7 +88,7 @@ func (e *Engine) monitorChannels(want []string) ([]proto.MonitorChannel, error) 
 			continue
 		}
 		sign, _, _ := secret.Lookup(e.getenv, "", secret.NotifySignAccount(ch.ID))
-		out = append(out, proto.MonitorChannel{Name: ch.Name, Kind: ch.Kind, URL: u, Sign: sign})
+		out = append(out, proto.MonitorChannel{ID: ch.ID, Name: ch.Name, Kind: ch.Kind, URL: u, Sign: sign})
 	}
 	// 环境变量 FERRY_NOTIFY 里的（CI 里用；没选具体的时候也算上）
 	if env, err := notify.EnvTargets(e.getenv); err == nil && len(want) == 0 {

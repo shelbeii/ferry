@@ -180,7 +180,7 @@ const when = (t?: string) => (t ? new Date(t).toLocaleString('zh-CN', { month: '
         <el-button size="small" plain :loading="busy === 'silence'" @click="silence('2h')">静默 2 小时</el-button>
       </div>
       <div v-if="status.on" class="problems">
-        <div v-if="status.pendingCount" class="warn small">有 {{ status.pendingCount }} 条发送失败的告警将在下次检查自动补发</div>
+        <div v-if="status.pendingCount" class="warn small">有 {{ status.pendingCount }} 条通知未全部送达，失败渠道将在 24 小时内按退避间隔补发</div>
         <div v-if="!status.problems.length" class="ok small">现在没有问题</div>
         <div v-for="p in status.problems" :key="p.key" class="small" :class="p.level">{{ p.text }}<span class="muted">（{{ when(p.since) }} 起）</span></div>
       </div>
@@ -191,6 +191,7 @@ const when = (t?: string) => (t ? new Date(t).toLocaleString('zh-CN', { month: '
             <span class="muted">{{ when(ev.time) }}</span>
             <el-tag size="small" :type="ev.action === 'recovered' ? 'success' : ev.silenced ? 'info' : 'danger'" effect="plain">{{ ev.action === 'recovered' ? '恢复' : ev.silenced ? '已静默' : '告警' }}</el-tag>
             <span>{{ ev.lines.join('；') }}</span>
+            <span v-if="ev.error" class="warn">{{ ev.error }}</span>
           </div>
         </div>
       </details>

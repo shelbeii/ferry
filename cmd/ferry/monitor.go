@@ -138,6 +138,14 @@ func printMonitor(con *ui.Console, action string, st proto.MonitorStatus) {
 	if !st.LastRun.IsZero() {
 		fmt.Printf("上次检查：%s\n", st.LastRun.Local().Format("2006-01-02 15:04"))
 	}
+	if st.PendingCount > 0 {
+		con.Warn("%d 条通知尚未全部送达，失败渠道将在 24 小时内重试", st.PendingCount)
+	}
+	for _, ev := range st.RecentEvents {
+		if ev.Error != "" {
+			con.Warn("%s 投递记录：%s", ev.Time.Local().Format("01-02 15:04"), ev.Error)
+		}
+	}
 	if len(st.Problems) == 0 {
 		con.OK("现在没有问题")
 	}
