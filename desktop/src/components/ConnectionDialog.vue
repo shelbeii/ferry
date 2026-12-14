@@ -1,23 +1,23 @@
 <script setup lang="ts">
 // 新建 / 修改连接：填主机、端口、用户和登录方式。保存后它出现在项目列表里，选中后右边显示终端，文件点「文件」打开。
 // 保存在数据目录的 connections.yaml 里；密码不写进文件：勾选「记住」时存系统凭据库，否则只在这次打开 Ferry 期间记住。
-import { reactive, ref } from 'vue'
+import { computed, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
+import {
+  describeJumpInput,
+  filterJumpSuggestions,
+  jumpToString,
+  resolveJumpPayload,
+  type JumpSuggestion,
+} from '../connectionJump'
 import { call, clearSessionCredential, setSessionCredential, type Connection, type SSHConfigHost } from '../ferry'
 import { pickMany } from '../platform'
-import { CONN_PREFIX, loadConnections, selectProject } from '../state'
+import { CONN_PREFIX, connections, loadConnections, selectProject } from '../state'
 
 const props = defineProps<{ conn?: Connection }>()
 const emit = defineEmits<{ close: [] }>()
 
-function jumpToString(j?: Connection['jump']): string {
-  if (!j) return ''
-  if (typeof j === 'string') return j
-  if (j.ref) return j.ref
-  if (j.host) return `${j.user || 'root'}@${j.host}${j.port && j.port !== 22 ? ':' + j.port : ''}`
-  return ''
-}
-
+const initialJumpText = jumpToString(props.conn?.jump)
 const visible = ref(true)
 const saving = ref(false)
 const error = ref('')
@@ -27,6 +27,7 @@ const savedName = ref(props.conn?.name ?? '')
 const sshHosts = ref<SSHConfigHost[]>([])
 const sshConfigLoading = ref(false)
 const sshConfigOpen = ref(false)
+if (!connections.value.length) void loadConnections().catch(() => {})
 const form = reactive({
   title: props.conn?.title ?? '',
   host: props.conn?.host ?? '',
@@ -36,11 +37,27 @@ const form = reactive({
   sudoAuth: props.conn?.sudoAuth ?? (editing ? '' : 'disabled'),
   sudoPassword: '',
   identityFile: props.conn?.identityFile ?? '',
-  jump: jumpToString(props.conn?.jump),
+  jump: initialJumpText,
   proxy: props.conn?.proxy ?? '',
   password: '',
   remember: true,
 })
+
+const jumpSummary = computed(() => describeJumpInput(form.jump, connections.value, savedName.value || undefined))
+
+function fetchJumpSuggestions(query: string, cb: (items: JumpSuggestion[]) => void) {
+  cb(filterJumpSuggestions(connections.value, query, savedName.value || undefined))
+}
+
+async function copySavedName() {
+  if (!savedName.value) return
+  try {
+    await navigator.clipboard.writeText(savedName.value)
+    ElMessage.success('已复制连接内部名')
+  } catch {
+    ElMessage.error('复制失败，请手动复制')
+  }
+}
 
 async function loadSshConfig() {
   sshConfigLoading.value = true
@@ -102,7 +119,7 @@ async function save(connect: boolean) {
       auth: form.auth,
       sudoAuth: form.user.trim() === 'root' ? '' : form.sudoAuth,
       identityFile: form.auth === 'key' ? form.identityFile.trim() : '',
-      jump: form.jump.trim() || undefined,
+      jump: resolveJumpPayload(form.jump, props.conn?.jump, initialJumpText),
       proxy: form.proxy.trim() || undefined,
     }
     const r = await call<{ name: string; path: string; passwordEnv: string }>(['connection', 'save'], { FERRY_CONNECTION_VALUE: JSON.stringify(value) })
@@ -193,8 +210,35 @@ async function save(connect: boolean) {
       <el-form-item label="名称">
         <el-input v-model="form.title" :placeholder="`${form.user || 'root'}@${form.host || '主机'}`" />
       </el-form-item>
+      <el-form-item v-if="editing && savedName" label="内部名">
+        <div class="row">
+          <code class="conn-id mono grow">{{ savedName }}</code>
+          <el-button size="small" plain @click="copySavedName">复制</el-button>
+        </div>
+        <div class="muted small">用作跳板机引用名或命令行连接名（不可修改）。</div>
+      </el-form-item>
       <el-form-item label="跳板机">
-        <el-input v-model="form.jump" placeholder="可选：user@bastion:22（多跳用逗号分隔）" clearable />
+        <div class="jump-field">
+          <el-autocomplete
+            v-model="form.jump"
+            :fetch-suggestions="fetchJumpSuggestions"
+            :trigger-on-focus="true"
+            placeholder="选择已保存连接，或填 user@bastion:22（多跳用逗号分隔）"
+            clearable
+            class="jump-input"
+          >
+            <template #default="{ item }">
+              <div class="jump-option">
+                <div class="jump-option-top">
+                  <span class="jump-option-title">{{ item.title }}</span>
+                  <span class="jump-option-auth">{{ item.authLabel }}</span>
+                </div>
+                <div class="jump-option-sub mono">{{ item.name }} · {{ item.endpoint }}</div>
+              </div>
+            </template>
+          </el-autocomplete>
+          <div :class="['small', jumpSummary.kind === 'saved' ? 'jump-hint-ok' : 'muted']">{{ jumpSummary.text }}</div>
+        </div>
       </el-form-item>
       <el-form-item label="SSH 代理">
         <el-input v-model="form.proxy" placeholder="可选：socks5://127.0.0.1:1080 或 http://proxy:8080" clearable />
@@ -269,5 +313,65 @@ async function save(connect: boolean) {
 .ssh-host-alias {
   font-weight: 600;
   font-size: 13px;
+}
+.conn-id {
+  padding: 2px 8px;
+  border-radius: 5px;
+  background: var(--el-fill-color-light);
+  color: var(--el-text-color-regular);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.jump-field {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.jump-input {
+  width: 100%;
+}
+.jump-field :deep(.el-autocomplete) {
+  width: 100%;
+}
+.jump-option {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 3px 0;
+  line-height: 1.35;
+}
+.jump-option-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.jump-option-title {
+  font-weight: 600;
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.jump-option-auth {
+  font-size: 11px;
+  padding: 0 6px;
+  border-radius: 4px;
+  background: var(--el-fill-color);
+  color: var(--el-text-color-secondary);
+  flex-shrink: 0;
+}
+.jump-option-sub {
+  font-size: 11.5px;
+  color: var(--el-text-color-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.jump-hint-ok {
+  color: var(--el-color-success);
 }
 </style>
