@@ -81,6 +81,7 @@ func mergePendingLogs() (int, error) {
 		}
 	}
 	if merged > 0 {
+		os.Remove(LogFile() + ".idx")
 		if err := appdir.WriteFileAtomic(LogFile(), b, 0600); err != nil {
 			return 0, err
 		}

@@ -245,44 +245,17 @@ type CallPage struct {
 
 // Calls 符合筛选的调用记录，新的在前：跳过 offset 条后最多 limit 条。
 func Calls(f CallFilter, offset, limit int) CallPage {
-	var all [][]byte
 	page := CallPage{Items: []json.RawMessage{}, Clients: []string{}, Tools: []string{}}
 	err := lockedCalls(&page.logStats, func() {
-		all, page.Err = readLog()
-		page.Count = len(all)
-		for _, p := range []string{oldLogFile(), LogFile()} {
-			if fi, err := os.Stat(p); err == nil {
-				page.Bytes += fi.Size()
+		clients, tools := map[string]bool{}, map[string]bool{}
+		for _, path := range []string{LogFile(), oldLogFile()} {
+			if page.Err = page.readSegment(path, f, offset, limit, clients, tools); page.Err != nil {
+				return
 			}
 		}
 	})
 	if err != nil {
 		page.Err = err
-	}
-	if page.Err != nil {
-		return page
-	}
-	clients, tools := map[string]bool{}, map[string]bool{}
-	for i := len(all) - 1; i >= 0; i-- {
-		var e callEntry
-		if json.Unmarshal(all[i], &e) != nil {
-			continue
-		}
-		if e.Client != "" && !clients[e.Client] {
-			clients[e.Client] = true
-			page.Clients = append(page.Clients, e.Client)
-		}
-		if k := toolKey(e.Tool); !tools[k] {
-			tools[k] = true
-			page.Tools = append(page.Tools, k)
-		}
-		if !f.match(&e) {
-			continue
-		}
-		if page.Total >= max(offset, 0) && len(page.Items) < limit {
-			page.Items = append(page.Items, json.RawMessage(all[i]))
-		}
-		page.Total++
 	}
 	sort.Strings(page.Clients)
 	sort.Strings(page.Tools)
@@ -319,7 +292,7 @@ func TryCleanLog(days int, maxBytes int64, all bool) (int, error) {
 		if opErr != nil {
 			return
 		}
-		for _, p := range []string{LogFile(), oldLogFile()} {
+		for _, p := range []string{LogFile(), oldLogFile(), LogFile() + ".idx", oldLogFile() + ".idx"} {
 			if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
 				opErr = err
 				return
@@ -370,6 +343,8 @@ func cleanLocked(days int, maxBytes int64) (int, error) {
 	if err := appdir.WriteFileAtomic(LogFile(), buf.Bytes(), 0o600); err != nil {
 		return 0, err
 	}
+	os.Remove(LogFile() + ".idx")
+	os.Remove(oldLogFile() + ".idx")
 	if err := os.Remove(oldLogFile()); err != nil && !os.IsNotExist(err) {
 		return 0, err
 	}
