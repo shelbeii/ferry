@@ -15,7 +15,7 @@ import { pickSaveFile, reveal } from '../../platform'
 import { clearQueryHistory, queryHistory, recordQuery, setDrafts, setHistoryPolicy, sweepQueryHistory, type Hist, type HistoryPolicy } from '../../dbQueryHistory'
 
 const props = defineProps<{ conn: DbConn; db: string; sql: string; sid: string; /** 保存过的查询的名称 */ saved?: string; dirty?: boolean }>()
-const emit = defineEmits<{ 'update:sql': [sql: string]; 'update:db': [db: string]; drafts: []; /** 保存（Ctrl+S）：as 为 true 是「另存为」 */ save: [as: boolean] }>()
+const emit = defineEmits<{ 'update:sql': [sql: string]; 'update:db': [db: string]; drafts: []; importSql: []; /** 保存（Ctrl+S）：as 为 true 是「另存为」 */ save: [as: boolean] }>()
 
 function onKey(e: KeyboardEvent) {
   if ((e.ctrlKey || e.metaKey) && (e.key === 's' || e.key === 'S')) {
@@ -400,7 +400,9 @@ defineExpose({ focus: () => editor?.focus(), insert: (s: string) => { if (editor
       <div class="editor" :style="{ height: split + '%' }"><div ref="host" class="cm" /></div>
       <div class="splitter" @mousedown="startSplit" />
       <div class="results">
-        <el-alert v-if="error" type="error" :closable="false" :title="error" class="err" />
+        <el-alert v-if="error" type="error" :closable="false" :title="error" class="err">
+          <el-button v-if="!conn.readOnly && error.includes('请求超过 32 MiB')" size="small" @click="emit('importSql')">执行 SQL 文件…</el-button>
+        </el-alert>
         <div v-else-if="!hasAnyOutput" class="hint">
           <span v-if="running || explaining">{{ running ? '正在执行…' : '正在分析执行计划…' }}</span>
           <span v-else>执行结果显示在这里{{ history.drafts ? '' : '。退出后不保留草稿，按 Ctrl+S 保存查询。' }}</span>

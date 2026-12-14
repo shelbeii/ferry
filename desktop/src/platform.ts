@@ -1,3 +1,4 @@
+import { serveFrame } from './serveFrame'
 // 运行环境适配：Tauri 桌面版用 sidecar / 插件；在普通浏览器里调试时走开发桥接（scripts/dev-bridge.mjs）。
 import { Command } from '@tauri-apps/plugin-shell'
 import { invoke } from '@tauri-apps/api/core'
@@ -51,7 +52,7 @@ export function spawnFerry(
       await Promise.race([done, new Promise((r) => setTimeout(r, 5000))])
     },
     post: (op, fields) => {
-      if (pending.has(id)) srv.send({ ...fields, id, op }).catch(() => undefined)
+      if (pending.has(id)) srv.send({ ...fields, id, op }).catch((e) => onErr(String(e)))
     },
   }
 }
@@ -108,10 +109,10 @@ function lost(srv: Server, why: string) {
 }
 
 /** 一个接一个地发：终端的键盘输入不能乱序（Tauri 的异步命令、同时发出的 fetch 都不保证先后） */
-function inOrder(send: (msg: unknown) => Promise<void>): (msg: unknown) => Promise<void> {
+function inOrder(send: (msg: string) => Promise<void>): (msg: unknown) => Promise<void> {
   let last: Promise<unknown> = Promise.resolve()
   return (msg) => {
-    const p = last.then(() => send(msg))
+    const p = last.then(() => send(serveFrame(msg)))
     last = p.catch(() => undefined)
     return p
   }
@@ -130,7 +131,7 @@ function tauriServer(): Server {
   const srv: Server = {
     send: inOrder(async (msg) => {
       const c = await child
-      await c.write(JSON.stringify(msg) + '\n')
+      await c.write(msg + '\n')
     }),
   }
   const gone = (why: string) => {
@@ -182,7 +183,7 @@ function bridgeServer(): Server {
   const srv: Server = {
     send: inOrder(async (msg) => {
       await ready
-      await bridge('/send', msg)
+      await bridge('/send', msg, true)
     }),
   }
   let opened!: () => void
@@ -215,11 +216,11 @@ function bridgeServer(): Server {
   return srv
 }
 
-async function bridge(path: string, body: unknown): Promise<Response> {
+async function bridge(path: string, body: unknown, encoded = false): Promise<Response> {
   const res = await fetch(BRIDGE + path, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-bridge-token': __BRIDGE_TOKEN__ },
-    body: JSON.stringify(body),
+    body: encoded ? body as string : JSON.stringify(body),
   })
   if (!res.ok) throw new Error(await res.text())
   return res

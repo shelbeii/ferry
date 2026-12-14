@@ -1225,7 +1225,7 @@ async function askName(title: string, label: string, value = ''): Promise<string
 }
 
 // 执行 SQL 文件：边读边执行（支持 .sql / .sql.gz，文件可以很大），任务面板里看进度、可以停止
-async function importSql(d: TreeData) {
+async function importSql(d: Pick<TreeData, 'conn' | 'db'> & { id?: string }) {
   const file = await pickFile('选择要执行的 SQL 文件', 'SQL 文件', ['sql', 'gz', 'txt'])
   if (!file) return
   const cont = ref(false)
@@ -1258,7 +1258,7 @@ async function importSql(d: TreeData) {
   const startOffset = !isGz && /^\d+$/.test(offsetText.value) ? Number(offsetText.value) : 0
   startTask(`执行 SQL 文件：${d.conn.name} / ${d.db}`, ['db', 'import-sql', d.conn.id, d.db ?? ''], (t) => {
     if (t.status === 'ok') ElMessage.success({ message: '执行完了', duration: 3000 })
-    refreshNode(d.id)
+    if (d.id) refreshNode(d.id)
   }, { FERRY_DB_REQ: JSON.stringify({ file, continue: cont.value, batchInserts: batch.value, startOffset }) })
 }
 
@@ -1762,6 +1762,7 @@ function nodeIcon(d: TreeData) {
                   :dirty="queryDirty(t)"
                   @save="(as: boolean) => saveQueryTab(t, as)"
                   @drafts="saveTabs"
+                  @import-sql="importSql(t)"
                   @update:sql="(s: string) => { t.sql = s; saveTabs() }"
                   @update:db="(d: string) => { t.db = d; saveTabs() }"
                 />

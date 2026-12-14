@@ -20,6 +20,55 @@ import (
 	"github.com/captain/ferry/internal/settings"
 )
 
+const maxRequestBytes = 32 << 20
+
+// 一次只消费一帧。超限后丢弃到换行，保留有限的前缀以便向发送方报错。
+func readFrame(r *bufio.Reader, limit int) ([]byte, string, error) {
+	var line []byte
+	for {
+		part, err := r.ReadSlice('\n')
+		if err == nil {
+			part = part[:len(part)-1]
+		}
+		if len(line) < limit+2 {
+			line = append(line, part[:min(len(part), limit+2-len(line))]...)
+		}
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		if err != nil && err != io.EOF {
+			return nil, "", err
+		}
+		if err == io.EOF && len(line) == 0 {
+			return nil, "", io.EOF
+		}
+		line = bytes.TrimSuffix(line, []byte{'\r'})
+		if len(line) > limit {
+			return line, "请求超过 32 MiB，请使用文件导入", nil
+		}
+		if err == io.EOF {
+			return line, "请求不完整，缺少换行", nil
+		}
+		return line, "", nil
+	}
+}
+
+// 桌面端把 id 放在第一项，不从用户输入或嵌套的 JSON 猜测请求编号。
+func frameID(line []byte) string {
+	dec := json.NewDecoder(bytes.NewReader(line[:min(len(line), 1024)]))
+	if token, _ := dec.Token(); token != json.Delim('{') {
+		return ""
+	}
+	if key, _ := dec.Token(); key != "id" {
+		return ""
+	}
+	var id string
+	if dec.Decode(&id) != nil {
+		return ""
+	}
+	return id
+}
+
 // serve 常驻模式（桌面版用）：从 stdin 逐行读请求，并发执行，到服务器的连接在请求之间复用。
 //
 //	请求 {"id":"1","op":"run","args":["status","prod","--json"],"env":{"FERRY_PASSWORD_PROD":"…"}}
@@ -75,9 +124,15 @@ func serve(in io.Reader, out io.Writer) int {
 		defer reqMu.Unlock()
 		return reqs[id]
 	}
-	sc := bufio.NewScanner(in)
-	sc.Buffer(make([]byte, 64<<10), 32<<20)
-	for sc.Scan() {
+	reader := bufio.NewReaderSize(in, 64<<10)
+	for {
+		line, problem, readErr := readFrame(reader, maxRequestBytes)
+		if readErr != nil {
+			if readErr != io.EOF {
+				fmt.Fprintln(os.Stderr, "ferry serve: 读取请求失败", readErr)
+			}
+			break
+		}
 		var req struct {
 			ID    string            `json:"id"`
 			Op    string            `json:"op"`
@@ -89,9 +144,19 @@ func serve(in io.Reader, out io.Writer) int {
 			Rows  int               `json:"rows"`
 			Pause bool              `json:"pause"`
 		}
-		if err := json.Unmarshal(sc.Bytes(), &req); err != nil || req.ID == "" {
-			// 不原样打印：终端输入里可能有密码
-			fmt.Fprintf(os.Stderr, "ferry serve: 无法解析的请求（%d 字节）\n", len(sc.Bytes()))
+		if problem == "" && (json.Unmarshal(line, &req) != nil || req.ID == "") {
+			problem = "无法解析的请求"
+		}
+		if problem != "" {
+			if id := frameID(line); id != "" {
+				reply := map[string]any{"id": id, "err": problem}
+				if find(id) == nil {
+					reply["exit"] = 2
+				}
+				send(reply)
+			} else {
+				fmt.Fprintln(os.Stderr, "ferry serve:", problem)
+			}
 			continue
 		}
 		switch req.Op {

@@ -1,9 +1,13 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -45,5 +49,57 @@ func TestServeQuitExitsWhileStdinOpen(t *testing.T) {
 	}
 	if ack.ID != "stop-1" || ack.Exit == nil || *ack.Exit != 0 {
 		t.Fatalf("回执不对：%+v", ack)
+	}
+}
+
+func TestFrameBoundaries(t *testing.T) {
+	r := bufio.NewReaderSize(strings.NewReader("中文\r\n"+strings.Repeat("x", 100)+"\nok\nbad"), 16)
+	for i, want := range []string{"中文", "", "ok", ""} {
+		b, problem, err := readFrame(r, 6)
+		if err != nil || (problem == "") != (want != "") || want != "" && string(b) != want {
+			t.Fatalf("%d %q %s %v", i, b, problem, err)
+		}
+	}
+	if _, _, err := readFrame(r, 6); err != io.EOF {
+		t.Fatal(err)
+	}
+	if frameID([]byte(`{"x":{"id":"fake"}}`)) != "" {
+		t.Fatal("nested id")
+	}
+}
+
+func TestServeFrameIsolation(t *testing.T) {
+	if os.Getenv("FERRY_FRAME_TEST") == "child" {
+		os.Exit(serve(os.Stdin, os.Stdout))
+	}
+	t.Setenv("FERRY_HOME", t.TempDir())
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestServeFrameIsolation$")
+	cmd.Env = append(os.Environ(), "FERRY_FRAME_TEST=child")
+	var input, stderr bytes.Buffer
+	input.WriteString(`{"id":"a","op":"run","args":["version"]}` + "\n")
+	input.WriteString(`{"id":"big","op":"run","args":["private`)
+	input.WriteString(strings.Repeat("x", maxRequestBytes))
+	input.WriteString("\"]}\n" + `{"id":"bad","op":private}` + "\n")
+	input.WriteString(`{"id":"b","op":"run","args":["version"]}` + "\n")
+	cmd.Stdin = &input
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil || bytes.Contains(out, []byte("private")) || strings.Contains(stderr.String(), "private") {
+		t.Fatalf("serve: %v", err)
+	}
+	exits := map[string]int{}
+	for _, b := range bytes.Split(out, []byte("\n")) {
+		var r struct {
+			ID   string
+			Exit *int
+		}
+		if json.Unmarshal(b, &r) == nil && r.Exit != nil {
+			exits[r.ID] = *r.Exit
+		}
+	}
+	if len(exits) != 4 || exits["big"] != 2 || exits["bad"] != 2 || exits["a"] != 0 || exits["b"] != 0 {
+		t.Fatalf("unexpected exits %v", exits)
 	}
 }
