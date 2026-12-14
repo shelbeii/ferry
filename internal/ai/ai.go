@@ -402,7 +402,14 @@ func (c *Conversation) Save(dir string) error {
 	if err := os.WriteFile(tmp, b, 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, filepath.Join(dir, c.ID+".json"))
+	path := filepath.Join(dir, c.ID+".json")
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	if fi, err := os.Stat(path); err == nil {
+		saveSummary(dir, c.ID, c, fi)
+	}
+	return nil
 }
 
 // MaxSteps 一句话里模型最多连续调用几轮工具。

@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/captain/ferry/internal/appdir"
 	"github.com/captain/ferry/internal/flock"
 )
 
@@ -38,6 +39,43 @@ type Summary struct {
 	Pending  bool      `json:"pending,omitempty"`
 }
 
+// 只存列表需要的字段；与正文的大小和修改时间绑定，旧记录可按需重建。
+type summaryIndex struct {
+	Stamp   int64
+	Empty   bool
+	Summary Summary
+}
+
+func summaryPath(dir, id string) string { return filepath.Join(dir, id+".summary") }
+
+func conversationSummary(id string, c *Conversation, fi os.FileInfo) Summary {
+	s := Summary{ID: id, Config: c.Config, Target: c.Target, Created: c.Created, Updated: c.Updated, Bytes: fi.Size(), Pending: c.Pending != nil}
+	if s.Updated.IsZero() {
+		s.Updated = fi.ModTime()
+	}
+	for _, m := range c.Messages {
+		if m.Role == "user" {
+			if s.Title == "" {
+				s.Title = shorten(m.Text, 60)
+				if s.Title == "" && len(m.Images) > 0 {
+					s.Title = "（图片）"
+				}
+			}
+			s.Messages++
+		}
+	}
+
+	return s
+}
+
+func saveSummary(dir, id string, c *Conversation, fi os.FileInfo) {
+	s := conversationSummary(id, c, fi)
+	b, err := json.Marshal(summaryIndex{fi.ModTime().UnixNano(), len(c.Messages) == 0, s})
+	if err == nil {
+		_ = appdir.WriteFileAtomic(summaryPath(dir, id), b, 0600)
+	}
+}
+
 // List 列出对话（最近的在前）。读不了的文件跳过。
 func List(dir string) ([]Summary, error) {
 	ents, err := os.ReadDir(dir)
@@ -57,25 +95,28 @@ func List(dir string) ([]Summary, error) {
 		if err != nil {
 			continue
 		}
+		var idx summaryIndex
+		b, err := os.ReadFile(summaryPath(dir, id))
+		if err == nil && json.Unmarshal(b, &idx) == nil && idx.Stamp == fi.ModTime().UnixNano() && idx.Summary.Bytes == fi.Size() && idx.Summary.ID == id {
+			if !idx.Empty {
+				out = append(out, idx.Summary)
+			}
+			continue
+		}
 		c, err := Load(dir, id)
 		if err != nil || len(c.Messages) == 0 {
 			continue
 		}
-		s := Summary{ID: id, Config: c.Config, Target: c.Target, Created: c.Created, Updated: c.Updated, Bytes: fi.Size(), Pending: c.Pending != nil}
-		if s.Updated.IsZero() {
-			s.Updated = fi.ModTime()
-		}
-		for _, m := range c.Messages {
-			if m.Role == "user" {
-				if s.Title == "" {
-					s.Title = shorten(m.Text, 60)
-					if s.Title == "" && len(m.Images) > 0 {
-						s.Title = "（图片）"
-					}
-				}
-				s.Messages++
+		// 重建不能覆盖同时保存的新摘要，也不能让已删除的摘要复活。
+		unlock, lockErr := LockConversation(dir, id)
+		if lockErr == nil {
+			latest, err := os.Stat(filepath.Join(dir, e.Name()))
+			if err == nil && latest.Size() == fi.Size() && latest.ModTime().Equal(fi.ModTime()) {
+				saveSummary(dir, id, c, fi)
 			}
+			unlock()
 		}
+		s := conversationSummary(id, c, fi)
 		out = append(out, s)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Updated.After(out[j].Updated) })
@@ -113,6 +154,11 @@ func Delete(dir, id string) error {
 	}
 	defer unlock()
 	err = os.Remove(filepath.Join(dir, id+".json"))
+	if err == nil || errors.Is(err, os.ErrNotExist) {
+		if e := os.Remove(summaryPath(dir, id)); e != nil && !errors.Is(e, os.ErrNotExist) {
+			return e
+		}
+	}
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
