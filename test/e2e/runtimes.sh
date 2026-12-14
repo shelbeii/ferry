@@ -20,7 +20,21 @@ t "核对运行环境测试容器 b 的 SSH 主机" ok '已记录' -- RR trust j
 t "拒绝同时指定版本系列和完整版本" fail '单独指定完整版本' -- RR software runtime install jdk-a node --channel 24 --version "$nodeVersion"
 t "离线包要求完整版本" fail '完整版本' -- RR software runtime install jdk-a python --channel 3.14 --package missing.tar.gz
 t "安装前提示缺少 .NET 系统库" fail '缺少系统库' -- RR software runtime install jdk-a dotnet --version "$netVersion"
-dx a 'dnf -q -y --disablerepo="*" --enablerepo=ol9_baseos_latest install libicu' || die "无法安装测试容器的 libicu"
+# 优先使用本地缓存的官方 OL9 libicu RPM（约 10 MB），避免每次 dnf 拉取 ~190 MB ol9_baseos_latest 元数据；失败时自动回退 dnf。
+libicuRpm="$E2E/.cache/libicu-ol9-x86_64.rpm"
+if [[ ! -s $libicuRpm ]]; then
+  mkdir -p "$E2E/.cache"
+  if curl -fsSL --max-time 180 -o "$libicuRpm.tmp" https://yum.oracle.com/repo/OracleLinux/OL9/baseos/latest/x86_64/getPackage/libicu-67.1-9.el9.x86_64.rpm; then
+    mv "$libicuRpm.tmp" "$libicuRpm"
+  else
+    rm -f "$libicuRpm.tmp"
+  fi
+fi
+if [[ -s $libicuRpm ]] && MSYS_NO_PATHCONV=1 docker cp "$libicuRpm" "$containerPrefix-a:/tmp/libicu.rpm" >/dev/null && dx a 'dnf -q -y --disablerepo="*" install /tmp/libicu.rpm && rm -f /tmp/libicu.rpm'; then
+  :
+else
+  dx a 'rm -f /tmp/libicu.rpm; dnf -q -y --disablerepo="*" --enablerepo=ol9_baseos_latest install libicu' || die "无法安装测试容器的 libicu"
+fi
 
 t "使用 Node.js 官方包安装精确版本" ok "$node" -- RR software runtime install jdk-a node --version "$nodeVersion"
 t "安装的 Node.js 可由应用用户运行" ok "v$nodeVersion" -- dx a "runuser -u demo -- '$node' --version"

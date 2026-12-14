@@ -3,6 +3,8 @@
 # 验证生产构建拒绝环境变量注入测试公钥、Ed25519 签名校验、缺签名/篡改校验和/篡改二进制/旧版本签名重放降级拦截，
 # 以及在真实 Linux 容器中原子替换正在运行的 /usr/local/bin/ferry（0.20.8 -> 0.20.9）与非 root 权限拒绝提示。
 set -u -o pipefail
+# Windows Git Bash（MSYS2）会把以 "/" 开头的环境变量值当路径改写，随机生成的 base64 密钥有约 3% 概率以 "/" 开头。
+export MSYS2_ENV_CONV_EXCL='FERRY_UPDATE_TESTKEY;FERRY_SIGN_KEY'
 
 winpwd() { pwd -W 2>/dev/null || pwd; }
 E2E=$(cd "$(dirname "$0")" && winpwd)
