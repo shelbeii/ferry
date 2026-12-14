@@ -173,6 +173,14 @@ func TestCutBytes(t *testing.T) {
 	}
 }
 
+func TestTargetPartialRecoverySummary(t *testing.T) {
+	s := TargetSummary{Target: "a", Error: "部分恢复，需处理 1 项：web 版本冲突", RecoveryIssues: []string{"web 版本冲突"},
+		Apps: []App{{Name: "api", Result: "REVERTED"}, {Name: "web", Result: "ROLLBACK_FAILED"}}}
+	if got := targetFailSummary(s); got != s.Error {
+		t.Fatalf("partial recovery shown as %s", got)
+	}
+}
+
 func TestMultiTargetMarkdown(t *testing.T) {
 	allOK := Event{
 		Action: "deploy", OK: true, Project: "gztunnel", Target: "s1 等 3 台", Production: true,
@@ -203,6 +211,10 @@ func TestMultiTargetMarkdown(t *testing.T) {
 		},
 	}
 	pmd := partial.Markdown()
+	partial.Targets[2].Error = "s3 观察期间出了问题"
+	if got := partial.Markdown(); !strings.Contains(got, "↩️ s3：已回滚到部署前的版本（s3 观察期间出了问题）") {
+		t.Errorf("missing original observation issue: %s", got)
+	}
 	for _, want := range []string{
 		"### ❌ gztunnel 部署失败 · 4 台服务器（成功 1 / 失败 1 / 已回滚 1 / 未部署 1）",
 		"❌ s2：api：失败，已回滚到原来的版本（健康检查超时）",

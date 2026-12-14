@@ -549,7 +549,7 @@ export interface Inspect {
   /** 这台电脑上缺的东西 */
   problems?: MachineProblem[]
   /** 部署到多台时怎么切换（ferry.yaml 的 rollout） */
-  rollout?: { batch?: number; canary?: number; observeSec?: number; onFailure?: '' | 'stop' | 'rollback' | 'continue' }
+  rollout?: { batch?: number; canary?: number; observeSec?: number; onFailure?: '' | 'stop' | 'rollback' | 'continue'; drain?: string }
 }
 
 export interface ReleaseMeta {
@@ -1349,6 +1349,8 @@ export interface DeployReport {
   error?: string
   /** 别的服务器失败后，这台这次部署的已回滚到部署前的版本 */
   reverted?: boolean
+  traffic?: 'unknown' | 'drained' | 'restored'
+  recoveryIssues?: string[]
 }
 
 export interface KeyGenResult {

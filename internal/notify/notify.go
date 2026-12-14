@@ -50,15 +50,17 @@ type Event struct {
 
 // TargetSummary 多台服务器一次部署中单台的汇总结果。
 type TargetSummary struct {
-	Target     string `json:"target"`
-	Host       string `json:"host,omitempty"`
-	Production bool   `json:"production,omitempty"`
-	OK         bool   `json:"ok"`
-	Reverted   bool   `json:"reverted,omitempty"`
-	Skipped    bool   `json:"skipped,omitempty"`
-	Apps       []App  `json:"apps,omitempty"`
-	Error      string `json:"error,omitempty"`
-	ElapsedSec int    `json:"elapsedSec,omitempty"`
+	Target         string   `json:"target"`
+	Host           string   `json:"host,omitempty"`
+	Production     bool     `json:"production,omitempty"`
+	OK             bool     `json:"ok"`
+	Reverted       bool     `json:"reverted,omitempty"`
+	Traffic        string   `json:"traffic,omitempty"`
+	RecoveryIssues []string `json:"recoveryIssues,omitempty"`
+	Skipped        bool     `json:"skipped,omitempty"`
+	Apps           []App    `json:"apps,omitempty"`
+	Error          string   `json:"error,omitempty"`
+	ElapsedSec     int      `json:"elapsedSec,omitempty"`
 }
 
 // App 一个应用的结果。Result：OK | ROLLED_BACK | FAILED | ROLLBACK_FAILED | SKIPPED | REVERTED
@@ -163,6 +165,9 @@ func formatTargetList(names []string, limit int) string {
 }
 
 func targetFailSummary(t TargetSummary) string {
+	if t.Error != "" && len(t.RecoveryIssues) > 0 {
+		return cut(oneLine(t.Error), 200)
+	}
 	var bad []string
 	for _, a := range t.Apps {
 		if a.Result == "OK" || a.Result == "SKIPPED" {
@@ -223,7 +228,11 @@ func (ev Event) lines() []string {
 			}
 			for _, t := range ev.Targets {
 				if t.Reverted {
-					out = append(out, fmt.Sprintf("↩️ %s：已回滚到部署前的版本（受其他服务器失败影响）", t.Target))
+					line := fmt.Sprintf("↩️ %s：已回滚到部署前的版本", t.Target)
+					if t.Error != "" {
+						line += "（" + cut(oneLine(t.Error), 200) + "）"
+					}
+					out = append(out, line)
 				}
 			}
 			for _, t := range ev.Targets {

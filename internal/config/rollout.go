@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"strings"
 	"time"
 )
@@ -47,6 +48,26 @@ func (d *RolloutDrain) TimeoutOr() time.Duration {
 		return time.Minute
 	}
 	return d.Timeout.Std()
+}
+
+// Summary 计划和审阅页共用，只展示执行条件，不输出命令中的凭据。
+func (d *RolloutDrain) Summary(target string) string {
+	if d == nil {
+		return ""
+	}
+	if d.Host != "" {
+		target = d.Host
+	}
+	steps := []string{fmt.Sprintf("在 %s 执行，单条命令超时 %g 秒", target, d.TimeoutOr().Seconds())}
+	if strings.TrimSpace(d.Before) != "" {
+		steps = append(steps, fmt.Sprintf("切换前摘流并等待 %g 秒", d.WaitOr().Seconds()))
+	}
+	if strings.TrimSpace(d.After) != "" {
+		steps = append(steps, "核实版本、运行状态及健康检查后恢复流量")
+	} else {
+		steps = append(steps, "未配置自动恢复流量")
+	}
+	return strings.Join(steps, "，")
 }
 
 // 失败时的做法

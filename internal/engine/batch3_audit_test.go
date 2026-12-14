@@ -131,6 +131,16 @@ apps:
 }
 
 func TestRolloutOnceBeforeSwitchSerializesCanaryGt1AndDrainsOnRevert(t *testing.T) {
+	origStatus := drainStatus
+	t.Cleanup(func() { drainStatus = origStatus })
+	var reverted sync.Map
+	drainStatus = func(p *targetPlan, _ []proto.AppSpec) ([]proto.AppStatus, error) {
+		id := "r1"
+		if _, ok := reverted.Load(p); ok {
+			id = "r0"
+		}
+		return []proto.AppStatus{{Name: "api", Active: "active", Current: &proto.ReleaseMeta{ID: id}}}, nil
+	}
 	origSwitch, origHealth, origRevert, origDrain, origWait := switchOne, healthOf, revertOne, drainExec, drainWait
 	t.Cleanup(func() {
 		switchOne, healthOf, revertOne, drainExec, drainWait = origSwitch, origHealth, origRevert, origDrain, origWait
@@ -152,11 +162,11 @@ func TestRolloutOnceBeforeSwitchSerializesCanaryGt1AndDrainsOnRevert(t *testing.
 		return &DeployReport{
 			Target:  p.t.Name,
 			Release: id,
-			Apps:    []proto.AppOutcome{{App: "api", Result: "OK"}},
+			Apps:    []proto.AppOutcome{{App: "api", Result: "OK", Release: id, BeforeOnce: "completed"}},
 		}, nil
 	}
 	var observed []string
-	healthOf = func(_ *Engine, p *targetPlan) string {
+	healthOf = func(_ *Engine, p *targetPlan, _ string) string {
 		mu.Lock()
 		observed = append(observed, p.t.Name)
 		mu.Unlock()
@@ -164,6 +174,8 @@ func TestRolloutOnceBeforeSwitchSerializesCanaryGt1AndDrainsOnRevert(t *testing.
 	}
 	revertOne = func(_ *Engine, p *targetPlan, r *DeployReport, _ Reporter) []string {
 		record("revert:" + p.t.Name)
+		reverted.Store(p, true)
+		r.Apps[0].Result = "REVERTED"
 		r.Reverted = true
 		return nil
 	}
@@ -178,6 +190,7 @@ func TestRolloutOnceBeforeSwitchSerializesCanaryGt1AndDrainsOnRevert(t *testing.
 			t:      &config.Target{Name: name, Host: "10.0.0." + name[1:]},
 			s:      &session{},
 			before: map[string]string{"api": "r0"},
+			items:  drainItems(),
 		}
 	}
 	plans := []*targetPlan{mkPlan("t1"), mkPlan("t2"), mkPlan("t3")}

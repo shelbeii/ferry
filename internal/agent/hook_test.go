@@ -12,6 +12,33 @@ import (
 	"github.com/captain/ferry/internal/proto"
 )
 
+func TestRequiredOnceOutcomeAndHistory(t *testing.T) {
+	for _, tc := range []struct{ fail, want string }{
+		{"prep", "not-started"}, {"migrate", "failed"}, {"local", "completed"}, {"", "completed"},
+	} {
+		t.Run(tc.want+"-"+tc.fail, func(t *testing.T) {
+			f := newFake(t)
+			s := javaApp("Api")
+			s.Hooks = &proto.Hooks{BeforeSwitch: []proto.Hook{
+				{Run: "prep", User: "svc", TimeoutSec: 60},
+				{Run: "migrate", User: "svc", TimeoutSec: 60, Once: true},
+				{Run: "local", User: "svc", TimeoutSec: 60},
+			}}
+			f.hookFail = map[string]bool{tc.fail: true}
+			r := exec1(t, f, "deploy", f.stage(t, []proto.AppSpec{s}, id1, map[string][]byte{"Api": []byte("v1")}))
+			var out proto.DeployOutcome
+			if json.Unmarshal(r.result.Data, &out) != nil || len(out.Apps) != 1 || out.Apps[0].BeforeOnce != tc.want {
+				t.Fatalf("incorrect response: %s", r.dump())
+			}
+			h := exec1(t, f, "history", &proto.Request{HistoryQuery: &proto.HistoryQuery{Apps: []string{"Api"}, Text: id1, Action: []string{"deploy"}, Limit: 1}})
+			var page proto.HistoryPage
+			if json.Unmarshal(h.result.Data, &page) != nil || len(page.Items) != 1 || page.Items[0].BeforeOnce != tc.want {
+				t.Fatalf("incorrect history: %s", h.dump())
+			}
+		})
+	}
+}
+
 func TestHookBeforeSwitchFailureKeepsOldVersion(t *testing.T) {
 	f := newFake(t)
 	sys := javaApp("System")

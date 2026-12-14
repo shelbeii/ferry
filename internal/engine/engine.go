@@ -145,7 +145,9 @@ type DeployReport struct {
 	// Error 这台失败的原因（部署到多台时看是哪台）
 	Error string `json:"error,omitempty"`
 	// Reverted 别的服务器失败后，这台这次部署成功的应用已回滚到部署前的版本（rollout.onFailure: rollback）
-	Reverted bool `json:"reverted,omitempty"`
+	Reverted       bool     `json:"reverted,omitempty"`
+	RecoveryIssues []string `json:"recoveryIssues,omitempty"`
+	Traffic        string   `json:"traffic,omitempty"` // drained | restored | unknown
 }
 
 // ErrCanceled 用户取消。
@@ -328,12 +330,17 @@ func (e *Engine) deploy(targets []string, names []string, o DeployOptions) ([]*D
 		return nil, err
 	}
 
-	// 要上线的改动：并行读取各目标线上版本并按顺序展示（读不到不影响部署）
+	// 预览时检查回滚能力。切换成功后以 agent 持锁返回的前序版本为准。
 	e.fetchReleasesAll(plans, git)
 
 	confirm := false
 	var tnames, prod []string
 	active := healthyPlans(plans)
+	if rp.rollback() && len(active) > 1 {
+		if err := requireBaselines(active); err != nil {
+			return nil, err
+		}
+	}
 	if len(active) == 0 {
 		return nil, errors.New("没有可部署的目标服务器")
 	}
@@ -410,12 +417,18 @@ func (e *Engine) deploy(targets []string, names []string, o DeployOptions) ([]*D
 		for _, p := range failedUpload {
 			names = append(names, p.t.Name)
 		}
-		e.Rep.Warn("%s 应用产物上传失败，按配置忽略失败，继续切换其余 %d 台服务器", strings.Join(names, "、"), len(switchPlans))
+		e.Rep.Warn("%s 应用产物上传失败，其余 %d 台服务器已上传", strings.Join(names, "、"), len(switchPlans))
 	}
 	// 3. 切换：按 rollout 策略（串行 / 全部并行 / 分批 / 灰度）切换
-	switched, switchErr := e.switchAll(switchPlans, switchUps, id, git, tmp, o)
-	if len(switched) == 0 {
-		return switched, switchErr
+	var switched []*DeployReport
+	switchErr := e.checkPreparedRollout(plans, rp, &o.Rollout)
+	if switchErr != nil {
+		e.dropStages(switchPlans, switchUps)
+	} else {
+		switched, switchErr = e.switchAll(switchPlans, switchUps, id, git, tmp, o)
+	}
+	for _, r := range switched {
+		e.localHistory(r)
 	}
 	// 将切换前因 onFailure: continue 跳过的失败目标按原始目标顺序合入最终报告与错误摘要。
 	byName := make(map[string]*DeployReport, len(switched))
@@ -611,12 +624,21 @@ func (e *Engine) switchTarget(p *targetPlan, u uploaded, id string, git DeployGi
 			continue
 		}
 		var out proto.DeployOutcome
-		if len(r.Data) > 0 {
-			json.Unmarshal(r.Data, &out)
+		if len(r.Data) > 0 || r.RC == proto.CodeOK {
+			if err := json.Unmarshal(r.Data, &out); err != nil {
+				return nil, fmt.Errorf("无法确认部署结果：%w", err)
+			}
 		}
 		rep.Apps = out.Apps
 		rep.Elapsed = time.Since(started)
-		e.localHistory(rep)
+		for _, app := range out.Apps {
+			if app.Previous != nil {
+				if p.before == nil {
+					p.before = map[string]string{}
+				}
+				p.before[app.App] = *app.Previous
+			}
+		}
 		switch r.RC {
 		case proto.CodeOK:
 			return rep, nil
@@ -1735,6 +1757,7 @@ func (e *Engine) localHistory(r *DeployReport) {
 		b, _ := json.Marshal(map[string]any{
 			"time": time.Now().Format(time.RFC3339), "target": r.Target, "app": a.App, "release": r.Release,
 			"result": a.Result, "commit": r.AppGit[a.App].Commit, "dirty": r.AppGit[a.App].Dirty, "actor": e.actor(), "msg": a.Msg,
+			"error": r.Error, "beforeOnce": a.BeforeOnce, "traffic": r.Traffic, "recoveryIssues": r.RecoveryIssues,
 		})
 		fh.Write(append(b, '\n'))
 	}

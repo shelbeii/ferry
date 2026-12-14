@@ -118,6 +118,7 @@ func backendHTTPSSpec(f *config.File, t *config.Target, a *config.App, sc *confi
 		if s.ZD != nil && s.ZD.ProxyUnit == "" {
 			// 同一个单元和配置路径，切换时只更新正在运行的槽位。
 			s.ZD.ProxyUnit = p.Unit
+			s.ZD.ProxyTCP = "127.0.0.1:" + strconv.Itoa(p.Port)
 			s.ZD.ProxyUnitText = p.UnitText
 			s.ZD.ProxyConf = "# HTTPS 由后端代理配置生成\n# " + proto.ProxyPort
 		}

@@ -55,7 +55,7 @@ func TestRolloutOf(t *testing.T) {
 	if pr.effectiveBatch(7) != 7 || !pr.cont() {
 		t.Fatalf("并行+continue 配置解析异常：%+v", pr)
 	}
-	if d := pr.describe(7); d != "全部 7 台同时切换；有一台失败时忽略失败，继续部署其余服务器" {
+	if d := pr.describe(7); !strings.Contains(d, "全部 7 台同时切换") || !strings.Contains(d, "普通节点失败后继续") || !strings.Contains(d, "灰度异常须确认") || !strings.Contains(d, "一次性前置任务未确认成功时停止") {
 		t.Errorf("并行+continue 说明：%s", d)
 	}
 	// 设置里的默认值在项目 rollout 与命令行都没指定时生效；ferry.yaml 与命令行可覆盖之
@@ -152,7 +152,7 @@ func (f *fakeFleet) install(t *testing.T) {
 		}
 		return rep, nil
 	}
-	healthOf = func(e *Engine, p *targetPlan) string {
+	healthOf = func(e *Engine, p *targetPlan, id string) string {
 		if f.unhealthy[p.t.Name] {
 			return "api 健康检查不通过"
 		}
@@ -272,7 +272,7 @@ func TestSwitchAll(t *testing.T) {
 	}
 	f = &fakeFleet{}
 	rep = &logRep{}
-	if rs, err = run(f, &config.Rollout{Canary: 1, Observe: &obs}, rep, true, "a", "b"); err != nil || !strings.Contains(rep.text(), "a 观察结束，观察了 0 秒，一直正常") {
+	if rs, err = run(f, &config.Rollout{Canary: 1, Observe: &obs}, rep, true, "a", "b"); err != nil || !strings.Contains(rep.text(), "a 观察结束，观察了 0.03 秒，一直正常") {
 		t.Fatalf("观察正常：%v\n%s", err, rep.text())
 	}
 

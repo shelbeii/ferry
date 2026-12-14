@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"path/filepath"
 	"reflect"
@@ -14,6 +15,8 @@ import (
 )
 
 func TestPlan15RolloutDrainOrderAndFailureRecovery(t *testing.T) {
+	origStatus := drainStatus
+	t.Cleanup(func() { drainStatus = origStatus })
 	origSwitch, origDrain, origWait := switchOne, drainExec, drainWait
 	t.Cleanup(func() { switchOne, drainExec, drainWait = origSwitch, origDrain, origWait })
 
@@ -21,6 +24,13 @@ func TestPlan15RolloutDrainOrderAndFailureRecovery(t *testing.T) {
 	var events []string
 	var failSwitch map[string]string
 	var failBefore string
+	drainStatus = func(p *targetPlan, _ []proto.AppSpec) ([]proto.AppStatus, error) {
+		id := "r1"
+		if failSwitch[p.t.Name] == "ROLLED_BACK" {
+			id = "r0"
+		}
+		return []proto.AppStatus{{Name: "api", Current: &proto.ReleaseMeta{ID: id}, Active: "active"}}, nil
+	}
 
 	drainExec = func(_ *Engine, host string, p *targetPlan, cmd string, _ time.Duration) error {
 		mu.Lock()
@@ -64,8 +74,8 @@ func TestPlan15RolloutDrainOrderAndFailureRecovery(t *testing.T) {
 	}
 	makePlans := func() []*targetPlan {
 		return []*targetPlan{
-			{t: &config.Target{Name: "web1", Host: "10.0.0.1"}, s: &session{}},
-			{t: &config.Target{Name: "web2", Host: "10.0.0.2"}, s: &session{}},
+			{t: &config.Target{Name: "web1", Host: "10.0.0.1"}, s: &session{}, items: drainItems(), before: map[string]string{"api": "r0"}},
+			{t: &config.Target{Name: "web2", Host: "10.0.0.2"}, s: &session{}, items: drainItems(), before: map[string]string{"api": "r0"}},
 		}
 	}
 
@@ -146,6 +156,94 @@ func TestPlan15RolloutDrainOrderAndFailureRecovery(t *testing.T) {
 	}
 }
 
+func drainItems() []*item {
+	return []*item{{app: &config.App{Name: "api"}, spec: proto.AppSpec{Name: "api", Unit: "api.service"}}}
+}
+
+func TestDrainRequiresConfirmedRecovery(t *testing.T) {
+	osw, ost, ode, ow := switchOne, drainStatus, drainExec, drainWait
+	t.Cleanup(func() { switchOne, drainStatus, drainExec, drainWait = osw, ost, ode, ow })
+	for _, mode := range []string{"lost", "timeout", "first", "empty", "failed", "unhealthy", "unreachable", "stale", "missing", "canceled", "recovered", "new-unhealthy", "new-busy"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			e := &Engine{Ctx: ctx, Rep: &logRep{}, File: &config.File{Project: "test"}}
+			p := &targetPlan{t: &config.Target{Name: "test"}, s: &session{e: e}, items: drainItems(), before: map[string]string{"api": "old"}}
+			if mode == "first" {
+				p.before = nil
+			}
+			wait := config.Duration(time.Second)
+			d := &config.RolloutDrain{Before: "off", After: "on", Wait: &wait}
+			after := 0
+			drainExec = func(ec *Engine, _ string, _ *targetPlan, cmd string, _ time.Duration) error {
+				if cmd == "on" {
+					after++
+					if _, bounded := ec.ctx().Deadline(); ec.ctx().Err() != nil || mode == "canceled" && !bounded {
+						t.Error("invalid compensation context")
+					}
+				}
+				return nil
+			}
+			drainWait = func(*Engine, time.Duration) error {
+				if mode == "canceled" {
+					cancel()
+					return ctx.Err()
+				}
+				return nil
+			}
+			switchOne = func(*Engine, *targetPlan, uploaded, string, DeployGit, string, DeployOptions) (*DeployReport, error) {
+				switch mode {
+				case "lost":
+					return nil, errors.New("lost")
+				case "timeout":
+					return nil, context.DeadlineExceeded
+				case "empty":
+					return &DeployReport{}, nil
+				case "canceled":
+					t.Fatal("switch after cancellation")
+				case "failed":
+					return &DeployReport{Apps: []proto.AppOutcome{{App: "api", Result: "FAILED"}}}, errors.New("failed")
+				case "new-unhealthy", "new-busy":
+					return &DeployReport{Apps: []proto.AppOutcome{{App: "api", Result: "OK", Release: "new"}}}, nil
+				}
+				return &DeployReport{Apps: []proto.AppOutcome{{App: "api", Result: "ROLLED_BACK"}}}, errors.New("switch failed")
+			}
+			drainStatus = func(p *targetPlan, _ []proto.AppSpec) ([]proto.AppStatus, error) {
+				if p.s.e.ctx().Err() != nil {
+					t.Fatal("checking with canceled context")
+				}
+				if mode == "unreachable" {
+					return nil, errors.New("lost")
+				}
+				if mode == "missing" {
+					return nil, nil
+				}
+				ok := mode != "unhealthy" && mode != "new-unhealthy"
+				id := "old"
+				if strings.HasPrefix(mode, "new-") {
+					id = "new"
+				}
+				if mode == "stale" {
+					id = "unexpected"
+				}
+				st := proto.AppStatus{Name: "api", Active: "active", Current: &proto.ReleaseMeta{ID: id}, Healthy: &ok}
+				if mode == "new-busy" {
+					st.Busy = &proto.LockHolder{}
+				}
+				return []proto.AppStatus{st}, nil
+			}
+			_, err := e.switchTargetWithDrain(p, uploaded{}, "new", nil, "", DeployOptions{}, d)
+			want := 0
+			if mode == "canceled" || mode == "recovered" {
+				want = 1
+			}
+			if err == nil || after != want || p.s.e != e {
+				t.Fatalf("err=%v after=%d want=%d", err, after, want)
+			}
+		})
+	}
+}
+
 func TestPlan15HooksOnceStrippedOnPeerTargets(t *testing.T) {
 	origSwitch := switchOne
 	t.Cleanup(func() { switchOne = origSwitch })
@@ -160,7 +258,7 @@ func TestPlan15HooksOnceStrippedOnPeerTargets(t *testing.T) {
 			seenHooks[p.t.Name] = *u.req.Apps[0].Hooks
 		}
 		mu.Unlock()
-		return &DeployReport{Target: p.t.Name, Release: id, Apps: []proto.AppOutcome{{App: "api", Result: "OK"}}}, nil
+		return &DeployReport{Target: p.t.Name, Release: id, Apps: []proto.AppOutcome{{App: "api", Result: "OK", Release: id, BeforeOnce: "completed"}}}, nil
 	}
 
 	mkSpec := func() proto.AppSpec {
@@ -209,7 +307,7 @@ func TestPlan15HooksOnceStrippedOnPeerTargets(t *testing.T) {
 			t.Fatalf("非首台 %s 应剥离 once 钩子：%+v", peer, h)
 		}
 	}
-	if !strings.Contains(rep.text(), "设了 once: true，已在首台 web1 执行，跳过") {
+	if !strings.Contains(rep.text(), "一次性前置任务已在 web1 完成") {
 		t.Fatalf("应记录跳过日志：%s", rep.text())
 	}
 }

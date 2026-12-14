@@ -1,6 +1,55 @@
 import { describe, expect, it } from 'vitest'
 import type { Inspect, ReleaseInfo } from './ferry'
 import { chosenKeepItems, configuredKeepRows, deploymentTargets, previousRelease, updateKeepRows } from './deploymentReview'
+import { createDeploymentSubmission, rolloutArgs, rolloutDefaults, rolloutPreview } from './deploymentReview'
+
+describe('继承发布策略', () => {
+  it.each([[2, 20], [3, 90], [2, 0.5]])('改变目标数量不改写灰度 %i 台和观察 %s 秒', (canary, observeSec) => {
+    const base = rolloutDefaults({ batch: 2, canary, observeSec }, { parallel: true })
+    const current = { ...base }
+    const targets = ['b', 'a', 'c', 'd', 'e']
+    expect(rolloutPreview(current, targets.slice(0, 2))).toContain('无灰度暂停')
+    expect(rolloutPreview(current, targets)).toBe(`首批 ${targets.slice(0, canary).join('、')}，观察 ${observeSec} 秒，确认后其余节点每批最多 2 台`)
+    expect(rolloutArgs(base, current)).toEqual([])
+    expect(rolloutArgs(base, { ...current, observeSec: 12 })).toEqual(['--observe', '12s'])
+    expect(rolloutArgs(base, { ...current, canary: 0, observeSec: 12 })).toEqual(['--canary', '0'])
+  })
+  it('只覆盖改动的字段', () => {
+    const base = rolloutDefaults(undefined, { parallel: true, onFailure: 'rollback' })
+    expect(base.mode).toBe('parallel')
+    expect(rolloutArgs(base, { ...base, mode: 'serial' })).toEqual(['--batch', '1'])
+    expect(rolloutArgs(base, { ...base, onFailure: 'continue' })).toEqual(['--on-failure', 'continue'])
+  })
+})
+
+describe('部署提交', () => {
+  it.each(['check', 'save'])('在 %s 等待期间取消，后续步骤不再执行', async (stage) => {
+    const submission = createDeploymentSubmission()
+    let resolve!: () => void
+    const pending = new Promise<void>((done) => { resolve = done })
+    const calls: string[] = []
+    const run = submission.run(async () => {
+      if (stage === 'check') await pending
+      return true
+    }, async () => { calls.push('save'); await pending }, () => calls.push('launch'))
+    await Promise.resolve()
+    submission.cancel()
+    resolve()
+    await run
+    expect(calls).toEqual(stage === 'check' ? [] : ['save'])
+  })
+  it('检查或保存失败不启动，重试时连续点击只启动一次', async () => {
+    const submission = createDeploymentSubmission()
+    let launched = 0
+    const launch = () => { launched++ }
+    await submission.run(async () => false, undefined, launch)
+    await expect(submission.run(async () => true, async () => { throw Error('失败') }, launch)).rejects.toThrow('失败')
+    expect(launched).toBe(0)
+    const submit = () => submission.run(async () => true, undefined, launch)
+    await Promise.all([submit(), submit()])
+    expect(launched).toBe(1)
+  })
+})
 
 const info = { apps: [{ name: 'api' }, { name: 'web' }], targets: [{ name: 'prod', apps: ['api'] }, { name: 'stage', apps: ['api', 'web'] }] } as Inspect
 

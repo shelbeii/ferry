@@ -93,6 +93,32 @@ func (a *Agent) appMetaFile(app, name, old string) string {
 // oldCurrentLink 0.12.16 及以前的 current 链接。
 func (a *Agent) oldCurrentLink(app string) string { return filepath.Join(a.appDir(app), "current") }
 
+// deploymentBaseline 必须区分首次发布和损坏或无法读取的运行记录。
+func (a *Agent) deploymentBaseline(app string) (string, error) {
+	b, err := os.ReadFile(a.appMetaFile(app, "running", ""))
+	if err == nil {
+		if id := strings.TrimSpace(string(b)); reID.MatchString(id) {
+			return id, nil
+		}
+		return "", fmt.Errorf("%s 的运行版本记录无效", app)
+	}
+	if !os.IsNotExist(err) {
+		return "", err
+	}
+	link, err := a.Sys.ReadLink(a.oldCurrentLink(app))
+	if os.IsNotExist(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	id := filepath.Base(filepath.FromSlash(link))
+	if !reID.MatchString(id) {
+		return "", fmt.Errorf("%s 的旧版 current 链接无效", app)
+	}
+	return id, nil
+}
+
 // current 运行中的版本 ID（没有返回空）。
 func (a *Agent) current(app string) string {
 	if b, err := os.ReadFile(a.appMetaFile(app, "running", "")); err == nil {

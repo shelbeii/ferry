@@ -396,16 +396,36 @@ func isRunning(p UnitProps) bool {
 // deployOne 放置新版本 → 切换 → 启动 → 等待就绪；失败时回滚该应用。
 func (a *Agent) deployOne(s *proto.AppSpec, rel proto.ReleaseSpec, stage string) proto.AppOutcome {
 	o := proto.AppOutcome{App: s.Name, Release: rel.ID}
+	if s.Hooks != nil {
+		for _, h := range s.Hooks.BeforeSwitch {
+			if h.Once && !h.Optional {
+				o.BeforeOnce = "not-started"
+				break
+			}
+		}
+	}
 	failNow := func(err error) proto.AppOutcome {
 		a.fail(proto.EvFail, s.Name, "%v", err)
 		o.Result, o.Msg = "FAILED", err.Error()
 		a.addHistory(proto.HistoryEntry{Action: "deploy", App: s.Name, Release: rel.ID, Result: o.Result,
-			Commit: rel.Meta.Commit, SHA256: rel.SHA256, Msg: o.Msg})
+			Commit: rel.Meta.Commit, SHA256: rel.SHA256, Msg: o.Msg, BeforeOnce: o.BeforeOnce})
 		return o
 	}
 	if err := a.ensureAppRoot(s.Name); err != nil {
 		return failNow(err)
 	}
+	if err := a.reconcileZD(s); err != nil {
+		return failNow(err)
+	}
+	prev, err := a.deploymentBaseline(s.Name)
+	if err != nil {
+		return failNow(err)
+	}
+	baseline := prev
+	if baseline == "" && a.hasLegacy(s) {
+		baseline = LegacyID
+	}
+	o.Previous = &baseline
 	gid := 0
 	if proto.IsContainer(s.Type) {
 		g, err := a.ensureDockerData(s)
@@ -432,11 +452,10 @@ func (a *Agent) deployOne(s *proto.AppSpec, rel proto.ReleaseSpec, stage string)
 			return failNow(err)
 		}
 	}
-	prev := a.current(s.Name)
 	a.info(proto.EvRelease, s.Name, "%s（上一版本 %s）", rel.ID, orNone(prev))
 	if s.Hooks != nil {
 		// 切换前的命令（如数据库迁移）：失败时不切换，线上照旧
-		ph := hookPhase{name: "beforeSwitch", label: "切换前的命令", dir: a.releaseDir(s.Name, rel.ID)}
+		ph := hookPhase{name: "beforeSwitch", label: "切换前的命令", dir: a.releaseDir(s.Name, rel.ID), beforeOnce: &o.BeforeOnce}
 		if err := a.runHooks(s, ph, s.Hooks.BeforeSwitch, rel.ID, prev); err != nil {
 			a.markFailed(s.Name, rel.ID)
 			if prev != "" {
@@ -470,12 +489,15 @@ func (a *Agent) deployOne(s *proto.AppSpec, rel proto.ReleaseSpec, stage string)
 		a.compareErrors(s.Name, o.ErrorLines, o.PrevErrorLines)
 	}
 	a.addHistory(proto.HistoryEntry{Action: "deploy", App: s.Name, Release: rel.ID, Result: res,
-		Commit: rel.Meta.Commit, SHA256: rel.SHA256, Msg: msg, ReadySec: o.ReadySec, ErrorLines: errLines})
+		Commit: rel.Meta.Commit, SHA256: rel.SHA256, Msg: msg, ReadySec: o.ReadySec, ErrorLines: errLines, BeforeOnce: o.BeforeOnce})
 	if res == "OK" {
 		if s.Type != proto.TypeStatic && s.ZD == nil {
 			a.applyBackendHTTPS(s, 0)
 		}
-		a.pruneReleases(s)
+		if baseline == "" && a.hasLegacy(s) {
+			baseline = LegacyID
+		}
+		a.pruneReleases(s, prev)
 		a.dropEmptyData(s)
 	}
 	return o
@@ -1428,9 +1450,10 @@ func exitHints(lines []string, unit string) []string {
 }
 
 // pruneReleases 保留最近 KeepReleases 个版本；当前版本与上一个可回滚版本永远保留。
-func (a *Agent) pruneReleases(s *proto.AppSpec) {
+func (a *Agent) pruneReleases(s *proto.AppSpec, previous string) {
 	cur := a.current(s.Name)
 	keep := map[string]bool{cur: true, a.previousGood(s.Name, cur): true}
+	keep[previous] = true
 	ids := a.listReleases(s.Name)
 	var removed []string
 	for i, id := range ids {

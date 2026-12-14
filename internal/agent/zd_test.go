@@ -1,7 +1,9 @@
 package agent
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -149,5 +151,105 @@ func TestZeroDowntimePortTaken(t *testing.T) {
 	r := exec1(t, f, "deploy", f.stage(t, []proto.AppSpec{s}, id1, map[string][]byte{"Api": []byte("v1")}))
 	if r.code != proto.CodeFailed || !r.has(proto.EvFail, "端口 18101 已经被别的程序占用") {
 		t.Fatalf("\n%s", r.dump())
+	}
+}
+
+type interruptedZD struct {
+	*fakeSys
+	fault   string
+	reloads int
+}
+
+func (f *interruptedZD) SwitchLink(link, target string) error {
+	if filepath.Base(link) == "running" {
+		switch f.fault {
+		case "link":
+			return errors.New("mock link failure")
+		case "slot":
+			path := filepath.Join(f.root, ".ferry", "apps", "Api", "slot")
+			if err := os.Remove(path); err != nil {
+				return err
+			}
+			if err := os.Mkdir(path, 0700); err != nil {
+				return err
+			}
+		}
+	}
+	return f.fakeSys.SwitchLink(link, target)
+}
+
+func (f *interruptedZD) Systemctl(args ...string) error {
+	if f.fault == "proxy" && len(args) > 1 && args[0] == "reload" && args[1] == "demo-proxy.service" {
+		f.reloads++
+		return errors.New("mock proxy failure")
+	}
+	return f.fakeSys.Systemctl(args...)
+}
+
+func TestZDReconcileAfterInterruptedSwitch(t *testing.T) {
+	for _, fault := range []string{"link", "slot", "proxy"} {
+		t.Run(fault, func(t *testing.T) {
+			f := newFake(t)
+			s := zdApp(f, "Api")
+			if fault == "proxy" {
+				s.RuntimeNginx = "nginx"
+				s.ZD.ProxyUnit = "demo-proxy.service"
+				s.ZD.ProxyUnitText = ManagedMarker + "\nproxy"
+				s.ZD.ProxyConf = ManagedMarker + "\n" + proto.ProxyPort
+			}
+			stage := func(id string) *proto.Request {
+				return f.stage(t, []proto.AppSpec{s}, id, map[string][]byte{"Api": []byte(id)})
+			}
+			if r := exec1(t, f, "deploy", stage(id1)); r.code != 0 {
+				t.Fatal(r.dump())
+			}
+			req := stage(id2)
+			req.Proto, req.Root, req.Actor, req.FerryDir = proto.Version, f.root, "tester@pc", t.TempDir()
+			var out bytes.Buffer
+			sys := &interruptedZD{fakeSys: f, fault: fault}
+			a := &Agent{Sys: sys, Out: &out}
+			if rc := a.Run("deploy", req); rc == 0 || !strings.Contains(out.String(), "ROLLBACK_FAILED") || !exists(a.zdPendingFile(s.Name)) {
+				t.Fatalf("uncertain switch reported success: %d %s", rc, out.String())
+			}
+			old, next := s.ZD.Slots[0].Unit, s.ZD.Slots[1].Unit
+			if f.units[next].active != "active" {
+				t.Fatal("lost new instance")
+			}
+			if fault == "proxy" && (sys.reloads != 2 || f.units[old].active != "active") {
+				t.Fatalf("route not restored or old stopped: %v", f.calls)
+			}
+			if fault == "slot" {
+				if err := os.Remove(a.zdFile(s.Name)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.calls = nil
+			// 另一个 agent 进程在发起下一次操作前修复记录，配置已改变时不得直接复用槽位。
+			plain := javaApp("Api")
+			if r := exec1(t, f, "control", &proto.Request{Apps: []proto.AppSpec{plain}, Action: "stop"}); r.code == 0 || f.idx("stop "+next) >= 0 {
+				t.Fatalf("missing ZD config should block: %s", r.dump())
+			}
+			if r := exec1(t, f, "control", &proto.Request{Apps: []proto.AppSpec{s}, Action: "start"}); r.code != 0 || exists(a.zdPendingFile(s.Name)) {
+				t.Fatal(r.dump())
+			}
+			if fault == "proxy" {
+				if f.current(s.Name) != id1 || f.units[old].active != "active" || f.units[next].active != "inactive" {
+					t.Fatalf("rollback not reconciled: %v", f.calls)
+				}
+			} else if f.current(s.Name) != id2 || f.slot(t, s.Name) != "b" || f.idx("stop "+next) >= 0 || f.units[next].active != "active" {
+				t.Fatalf("only healthy unit stopped: %v", f.calls)
+			}
+		})
+	}
+}
+
+func TestZDInitialFailureIsNotRollback(t *testing.T) {
+	f := newFake(t)
+	s := zdApp(f, "Api")
+	f.unitBad[s.Unit] = true
+	r := exec1(t, f, "deploy", f.stage(t, []proto.AppSpec{s}, id1, map[string][]byte{"Api": []byte("v1")}))
+	var result proto.DeployOutcome
+	if r.code == 0 || json.Unmarshal(r.result.Data, &result) != nil || len(result.Apps) != 1 || result.Apps[0].Result != "FAILED" {
+		t.Fatal(r.dump())
 	}
 }

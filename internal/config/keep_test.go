@@ -81,6 +81,50 @@ apps:
 	}
 }
 
+func TestSetAppsKeepAtomic(t *testing.T) {
+	f, err := load(t, `version: 1
+project: demo
+targets:
+  a: {host: h, runAs: demo}
+apps:
+  - name: api
+    type: binary
+    artifact: {path: api}
+  - name: web
+    type: static
+    artifact: {path: dist}
+    static: {port: 8080}
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original, err := os.ReadFile(f.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edits := map[string][]*KeepItem{"api": {{Path: "api.conf"}}, "missing": {{Path: "local.js"}}}
+	if SetAppsKeep(f.Path, edits) == nil {
+		t.Fatal("unknown app was accepted")
+	}
+	if got, err := os.ReadFile(f.Path); err != nil || string(got) != string(original) {
+		t.Fatalf("partial write %s: %v", got, err)
+	}
+	edits["web"] = edits["missing"]
+	delete(edits, "missing")
+	if err := SetAppsKeep(f.Path, map[string][]*KeepItem{"api": edits["api"], "web": {nil}}); err == nil {
+		t.Fatal("null item was accepted")
+	}
+	if got, err := os.ReadFile(f.Path); err != nil || string(got) != string(original) {
+		t.Fatalf("partial write %s: %v", got, err)
+	}
+	if err := SetAppsKeep(f.Path, edits); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(f.Path); err != nil || !strings.Contains(string(got), "api.conf") || !strings.Contains(string(got), "local.js") {
+		t.Fatalf("missing edits %s: %v", got, err)
+	}
+}
+
 func TestSetAppKeep(t *testing.T) {
 	text := `version: 1
 project: demo

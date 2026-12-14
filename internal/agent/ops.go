@@ -38,6 +38,9 @@ func (a *Agent) rollback() int {
 	}
 	defer unlock()
 
+	if err := a.reconcileZD(s); err != nil {
+		return a.result(proto.CodeFailed, err.Error(), nil)
+	}
 	cur := a.current(s.Name)
 	if a.req.ExpectCurrent != nil && cur != *a.req.ExpectCurrent {
 		return a.result(proto.CodeBadInput, "当前版本在确认期间发生变化，请重新确认回滚", nil)
@@ -308,6 +311,11 @@ func (a *Agent) control() int {
 	defer unlock()
 
 	apps := a.req.Apps
+	for i := range apps {
+		if err := a.reconcileZD(&apps[i]); err != nil {
+			return a.result(proto.CodeFailed, err.Error(), nil)
+		}
+	}
 	var out proto.DeployOutcome
 	if action == "stop" {
 		for i := len(apps) - 1; i >= 0; i-- {
@@ -885,6 +893,15 @@ func (a *Agent) appStatus(s *proto.AppSpec, nginx func() (string, error)) proto.
 	}
 	if s.Type != proto.TypeStatic {
 		st.HTTPS = a.backendHTTPSStatus(s)
+	}
+	if _, err := os.Stat(a.zdPendingFile(s.Name)); !os.IsNotExist(err) {
+		st.Problem = "双槽切换未完成，请核实入口、槽位及运行版本"
+	} else if s.ZD != nil && st.Current != nil && st.Active == "active" {
+		if slot := a.activeSlot(s); slot < 0 {
+			st.Problem = "双槽运行记录缺失"
+		} else if err := a.checkZDProxy(s, s.ZD.Slots[slot].Port); err != nil {
+			st.Problem = err.Error()
+		}
 	}
 	return st
 }

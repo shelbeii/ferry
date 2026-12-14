@@ -111,6 +111,7 @@ const usage = `ferry —— 后端 / 前端部署工具
   keep     scan <目标> <应用> [--dir <目录>] [--keep-files <JSON>]   部署时保留的（artifact.keep）在服务器上的情况；
                                 --dir 列出运行中的版本里这个目录下的（"." = 最上层），--keep-files 用这份代替配置里的
   keep     set <应用> <JSON>    把要保留的写回 ferry.yaml（如 [{"path":"config.js"},{"path":"uploads","shared":true}]，[] = 去掉）
+  keep     set-many <JSON>     一次写入多个应用的保留项（如 {"api":[{"path":"config.js"}],"web":[]}）
   monitor  <目标> [status | on [--notify ID,…] [--interval 5] [--disk 90] [--cert-days 14] [--mem 90] [--load 2] [--ping URL] | off | check | test]
                                 服务器监控：服务器上每隔几分钟检查应用停了 / 反复重启、磁盘快满、证书快到期、防火墙被关、
                                 新出现对外开放的端口，出现、恢复时各发一次通知（发到设置 → 通知里的地方）
@@ -1742,6 +1743,9 @@ func printPlan(e *engine.Engine, target string, names []string, units bool) erro
 		return err
 	}
 	fmt.Printf("目标 %s：%s@%s:%d，部署目录 %s\n", t.Name, t.User, t.Host, t.Port, t.Root)
+	if f.Rollout != nil && f.Rollout.Drain != nil {
+		fmt.Println("流量管理：" + f.Rollout.Drain.Summary(t.Name))
+	}
 	steps, err := build.Plan(f, t, apps)
 	if err != nil {
 		return err
@@ -1968,7 +1972,10 @@ func inspect(f *config.File) map[string]any {
 	if r := f.Rollout; r != nil { // 部署到多台时的切换方式（部署对话框的初值）
 		ro := map[string]any{"batch": r.Batch, "canary": r.Canary, "onFailure": r.OnFailure}
 		if r.Observe != nil {
-			ro["observeSec"] = int(r.Observe.Std() / time.Second)
+			ro["observeSec"] = r.Observe.Std().Seconds()
+		}
+		if r.Drain != nil {
+			ro["drain"] = r.Drain.Summary("当前切换的目标")
 		}
 		out["rollout"] = ro
 	}

@@ -520,11 +520,11 @@ export const schema: SchemaNode = obj('ferry.yaml', 'ferry.yaml', {
     batch: num('一次切换几台', '同一批同时切换，一批做完再做下一批；1～50', { default: '1', min: 1, max: 50, unit: '台' }),
     canary: num('先切换几台', '先切换的成功后暂停，确认了再部署其余的；0 = 不暂停', { default: '0', min: 0, max: 50, unit: '台' }),
     observe: dur('先切换的观察多久', '这期间应用一直要在运行、健康检查一直要通过才继续；要同时写 canary；最长 1h', { default: '不观察', needs: 'canary', min: 0, max: 3600, ms: true }),
-    onFailure: pick('有一台失败时', 'stop：停下，后面的不部署；rollback：把这次已经切换的回滚到部署前的版本；continue：忽略失败，继续部署其余服务器', ['stop', 'rollback', 'continue'], { default: 'stop' }),
-    drain: obj('摘流量钩子', '切换单台目标前摘除流量、等待排空、切换完成后恢复流量（适用于无双槽位的多节点滚动发布）', {
-      host: str('执行主机', 'targets 里的目标名（如负载均衡宿主机）；留空则在当前切换的目标机执行'),
+    onFailure: pick('有一台失败时', 'stop 停止后续批次，rollback 尝试恢复已切换的应用，continue 在普通节点失败后继续。灰度异常须另行确认，必需的一次性前置任务未确认成功时停止', ['stop', 'rollback', 'continue'], { default: 'stop' }),
+    drain: obj('摘流量钩子', '单机和多机均生效。摘流后等待排空，核实版本、运行状态和健康检查后才恢复流量', {
+      host: str('执行主机', '留空在当前切换的目标上执行。填写时必须是 targets 中的目标名，local 也按目标名处理'),
       before: str('摘流命令', '切换前执行，支持 ${target.name}、${target.host}、${project}'),
-      after: str('恢复命令', '切换后执行，支持 ${target.name}、${target.host}、${project}'),
+      after: str('恢复命令', '版本与健康状态确认后执行，支持 ${target.name}、${target.host}、${project}'),
       wait: dur('排空等待', '摘流命令完成后等多久再切换，0～10m', { default: '0s', min: 0, max: 600, ms: true }),
       timeout: dur('命令超时', '单条摘流/恢复命令超时，1s～30m', { default: '1m', min: 1, max: 1800, ms: true }),
     }),

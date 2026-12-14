@@ -19,7 +19,7 @@ import (
 //	.ferry/apps/<app>/slot                   正在用哪个槽位（JSON：slot、两个单元、前面的 nginx 单元）
 //
 // 部署：新版本在空着的槽位启动 → 就绪 → 前面的 nginx 改为转发到它 → 切换后的命令 → 等一会儿（drain）→ 停旧版本。
-// 任何一步失败都停掉新版本：旧版本一直没停过，不用回滚。
+// 无法确认代理已切回时保留两端实例。停止旧版本后，靠持久化的切换记录恢复版本标记。
 
 // zdState .ferry/apps/<app>/slot 的内容。
 type zdState struct {
@@ -109,6 +109,9 @@ func (a *Agent) zdSwitch(s *proto.AppSpec, id, prev string, hooks bool) (string,
 		free = 1
 	}
 	sl := zd.Slots[free]
+	if isRunning(a.Sys.UnitProps(sl.Unit)) {
+		return "ROLLBACK_FAILED", "待复用槽位 " + sl.Name + " 仍在运行，请先核实入口与槽位"
+	}
 	if !hooks {
 		sl.UnitText = slotSecretsUnit(sl.UnitText, a.slotDir(s.Name, sl.Name), lexists(a.appSecretsPath(s.Name, id)))
 	}
@@ -119,13 +122,28 @@ func (a *Agent) zdSwitch(s *proto.AppSpec, id, prev string, hooks bool) (string,
 	for _, d := range s.DiagLogs {
 		spec.DiagLogs = append(spec.DiagLogs, strings.Replace(d, a.runningDir(s.Name)+string(filepath.Separator), a.slotDir(s.Name, sl.Name)+string(filepath.Separator), 1))
 	}
+	pending := zdPending{ID: id, Prev: prev, Slot: free, Unit: sl.Unit, Port: sl.Port, OldUnit: oldUnit, OldPort: zd.Slots[1-free].Port, Proxy: zd.ProxyUnit}
+	uncertain := func(msg string) (string, string) {
+		a.fail(proto.EvFail, s.Name, "%s", msg)
+		return "ROLLBACK_FAILED", msg
+	}
 	failed := func(msg string) (string, string) {
 		a.Sys.Systemctl("stop", sl.Unit)
+		if isRunning(a.Sys.UnitProps(sl.Unit)) {
+			return uncertain(msg + "；新槽位未能停止：" + sl.Unit)
+		}
 		a.markFailed(s.Name, id)
+		if err := os.Remove(a.zdPendingFile(s.Name)); err != nil && !os.IsNotExist(err) {
+			return uncertain(msg + "；清理切换记录失败：" + err.Error())
+		}
 		if oldUnit != "" {
+			if a.Sys.UnitProps(oldUnit).Active != "active" || (act >= 0 && a.Sys.Probe(zd.Slots[act].Health) != nil) {
+				return uncertain(msg + "；旧版本未正常运行")
+			}
 			a.info(proto.EvRollback, s.Name, "新版本 %s 已停止；旧版本一直在运行，没有中断", id)
 		} else {
-			a.info(proto.EvRollback, s.Name, "首次部署失败，保持停止")
+			a.fail(proto.EvFail, s.Name, "部署失败，没有运行中的旧版本")
+			return "FAILED", msg
 		}
 		return "ROLLED_BACK", msg
 	}
@@ -164,37 +182,34 @@ func (a *Agent) zdSwitch(s *proto.AppSpec, id, prev string, hooks bool) (string,
 		a.diag(&spec, sl.Unit)
 		return failed(err.Error())
 	}
-	// 前面的 nginx 改为转发到新版本
-	oldPort := 0
-	if act >= 0 {
-		oldPort = zd.Slots[act].Port
-	} else if oldUnit != "" {
-		oldPort = zd.Slots[0].Port
+	// 改入口之前先记下新旧槽位。任何无法确认的路由都不能靠停止新进程来“回滚”。
+	pending.Started = started
+	if err := saveJSON0600(a.zdPendingFile(s.Name), pending); err != nil {
+		return failed("记录切换意图失败：" + err.Error())
+	}
+	revertRoute := func(msg string) (string, string) {
+		if oldUnit != "" {
+			if err := a.restoreZDRoute(s, pending); err != nil {
+				return uncertain(msg + "；路由待核实，保留两个槽位：" + err.Error())
+			}
+		}
+		return failed(msg)
 	}
 	if zd.ProxyUnit != "" {
 		if err := a.switchZDProxy(s, sl.Port); err != nil {
-			if oldPort != 0 {
-				a.switchZDProxy(s, oldPort)
-			}
-			return failed("前面的 nginx：" + err.Error())
+			return revertRoute("前面的 nginx：" + err.Error())
 		}
 	}
 	if hooks && s.Hooks != nil {
 		ph := hookPhase{name: "afterSwitch", label: "切换后的命令", dir: a.slotDir(s.Name, sl.Name)}
 		if err := a.runHooks(s, ph, s.Hooks.AfterSwitch, id, prev); err != nil {
 			a.fail(proto.EvFail, s.Name, "%v", err)
-			if zd.ProxyUnit != "" && oldPort != 0 {
-				a.switchZDProxy(s, oldPort)
-			}
-			return failed(err.Error())
+			return revertRoute(err.Error())
 		}
 	}
 	if s.HTTPS == nil || s.HTTPS.Instance != "" {
-		if err := a.applyBackendHTTPS(s, sl.Port); err != nil && oldPort != 0 && a.readBackendHTTPS(s.Name).Instance != "" {
-			if zd.ProxyUnit != "" {
-				a.switchZDProxy(s, oldPort)
-			}
-			return failed("HTTPS 转发还在使用旧版本：" + err.Error())
+		if err := a.applyBackendHTTPS(s, sl.Port); err != nil {
+			return revertRoute("更新 HTTPS 转发失败：" + err.Error())
 		}
 	}
 	// 让还在处理的请求做完、注册中心摘掉旧版本，再停旧的
@@ -202,11 +217,18 @@ func (a *Agent) zdSwitch(s *proto.AppSpec, id, prev string, hooks bool) (string,
 		a.info(proto.EvWait, s.Name, "新版本已接上，等 %d 秒再停旧版本（还在处理的请求做完、注册中心摘掉它）", zd.DrainSec)
 		a.Sys.Sleep(time.Duration(zd.DrainSec) * time.Second)
 	}
-	a.saveAppHealth(s.Name, sl.Unit, sl.Health) // 告警平时按它检查运行中的槽位
+	if err := a.checkZDServing(s, pending); err != nil {
+		return revertRoute("切换复核失败：" + err.Error())
+	}
+	// 先持久化入口已经切换的事实，避免停旧单元后进程退出、下次仍按旧槽位推断。
+	pending.Finishing = true
+	if err := saveJSON0600(a.zdPendingFile(s.Name), pending); err != nil {
+		return revertRoute("更新切换记录失败：" + err.Error())
+	}
 	if oldUnit != "" {
 		a.info(proto.EvStop, s.Name, "%s（旧版本 %s）", oldUnit, orNone(prev))
-		if err := a.Sys.Systemctl("stop", oldUnit); err != nil {
-			a.warn(proto.EvWarn, s.Name, "%v", err)
+		if err := a.Sys.Systemctl("stop", oldUnit); err != nil || isRunning(a.Sys.UnitProps(oldUnit)) {
+			return uncertain("路由待核实，旧单元未确认停止：" + oldUnit)
 		}
 		a.Sys.Systemctl("disable", oldUnit)
 		a.removeBootTimer(oldUnit) // 开机延迟启动的定时器跟着运行中的槽位
@@ -222,8 +244,11 @@ func (a *Agent) zdSwitch(s *proto.AppSpec, id, prev string, hooks bool) (string,
 	}
 	a.autostart(s, sl.Unit)
 	a.markStopped(s.Name, false)
-	if err := a.zdFinish(s, id, prev, sl.Name, started); err != nil {
-		a.warn(proto.EvWarn, s.Name, "%v", err)
+	if prev != "" && prev != id {
+		a.rotateLogs(s, prev)
+	}
+	if err := a.commitZD(s, pending); err != nil {
+		return uncertain("版本已切换，记录待修复：" + err.Error())
 	}
 	a.info(proto.EvSwitch, s.Name, "running → %s（槽位 %s）", id, sl.Name)
 	if s.HTTPS != nil && s.HTTPS.Instance == "" {
@@ -235,9 +260,6 @@ func (a *Agent) zdSwitch(s *proto.AppSpec, id, prev string, hooks bool) (string,
 // zdFinish 旧版本停下之后：归档它这次运行的日志，记下新的运行中的版本和槽位，running 指向新版本。
 func (a *Agent) zdFinish(s *proto.AppSpec, id, prev, slot string, started time.Time) error {
 	app := s.Name
-	if prev != "" && prev != id {
-		a.rotateLogs(s, prev)
-	}
 	running := a.runningDir(app)
 	// 以前按普通方式部署的：running/ 是真实目录（旧版本），放回 versions/
 	if realDir(running) {
@@ -294,11 +316,9 @@ func (a *Agent) zdProxy(s *proto.AppSpec, port int) error {
 		defer func() { a.readySec, a.errorLines = keep, keepErr }()
 		return a.waitReady(&ps, zd.ProxyUnit)
 	}
-	if !changed {
-		return nil
-	}
+	// 上次 reload 可能失败，即使磁盘上已经是目标配置也必须确认本次加载。
 	a.info(proto.EvSwitch, s.Name, "%s 转发到 %d", zd.ProxyUnit, port)
-	return a.Sys.Systemctl("reload", zd.ProxyUnit)
+	return a.reloadUnitAndWait(zd.ProxyUnit)
 }
 
 // leaveZD 以前用过不停机发布、现在不用了：停掉两个槽位的单元和前面的 nginx，删掉它们，running 链接、slots 都去掉，

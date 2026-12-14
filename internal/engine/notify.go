@@ -130,17 +130,22 @@ func (e *Engine) buildDeployNotifyJobs(plannedTargets []string, reports []*Deplo
 			order = append(order, r.Target)
 		}
 		t, _ := e.File.Target(r.Target)
+		mask := e.commandMask(t, "")
 		ts := notify.TargetSummary{
 			Target:     r.Target,
 			OK:         true,
 			Reverted:   r.Reverted,
+			Traffic:    r.Traffic,
 			ElapsedSec: int(r.Elapsed / time.Second),
 		}
 		if t != nil {
 			ts.Host, ts.Production = t.Host, t.Production
 		}
+		for _, issue := range r.RecoveryIssues {
+			ts.RecoveryIssues = append(ts.RecoveryIssues, mask.Text(issue))
+		}
 		for _, a := range r.Apps {
-			na := notify.App{Name: a.App, Result: a.Result, Msg: a.Msg}
+			na := notify.App{Name: a.App, Result: a.Result, Msg: mask.Text(a.Msg)}
 			if g := r.AppGit[a.App]; r.Git.Commit == "" && g.Commit != "" {
 				na.Commit, na.Branch, na.Dirty = strings.TrimSuffix(g.Short(), "*"), g.Branch, g.Dirty
 			}
@@ -149,9 +154,9 @@ func (e *Engine) buildDeployNotifyJobs(plannedTargets []string, reports []*Deplo
 		}
 		switch {
 		case r.Error != "":
-			ts.OK, ts.Error = false, r.Error
+			ts.OK, ts.Error = false, mask.Text(r.Error)
 		case !anyErr && deployErr != nil && i == len(reports)-1 && !errors.Is(deployErr, errCanaryStopped):
-			ts.OK, ts.Error = false, deployErr.Error()
+			ts.OK, ts.Error = false, mask.Text(deployErr.Error())
 		}
 		if ts.Reverted {
 			ts.OK = false
@@ -287,7 +292,7 @@ func (e *Engine) buildDeployNotifyJobs(plannedTargets []string, reports []*Deplo
 			}
 		}
 		if ev.Error == "" && !ev.OK && deployErr != nil {
-			ev.Error = deployErr.Error()
+			ev.Error = e.commandMask(nil, "").Text(deployErr.Error())
 		}
 		jobs = append(jobs, notifyJob{target: ch, event: ev})
 	}
@@ -313,7 +318,7 @@ func (e *Engine) notifyRollback(t *config.Target, app, to string, start time.Tim
 	ev.OK, ev.Release, ev.ElapsedSec = err == nil, to, int(time.Since(start)/time.Second)
 	res := notify.App{Name: app, Result: "OK"}
 	if err != nil {
-		res.Result, ev.Error = "FAILED", err.Error()
+		res.Result, ev.Error = "FAILED", e.commandMask(t, "").Text(err.Error())
 	}
 	ev.Apps = []notify.App{res}
 	e.sendNotify(ev)

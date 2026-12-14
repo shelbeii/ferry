@@ -1062,10 +1062,10 @@ async function pickKeyDir() {
             >
               <el-radio-button value="stop">停下</el-radio-button>
               <el-radio-button value="rollback">回滚已部署的</el-radio-button>
-              <el-radio-button value="continue">忽略失败，继续其余</el-radio-button>
+              <el-radio-button value="continue">继续其余节点</el-radio-button>
             </el-radio-group>
           </div>
-          <div class="muted small">仅在项目 ferry.yaml 未配置 rollout 时作为部署对话框的默认值</div>
+          <div class="muted small">项目未指定批大小或失败策略时使用对应默认值。灰度异常须另行确认，必需的一次性前置任务未确认成功时停止。</div>
           <GlassToggle :model-value="!form.deploy.keepPerms" @update:model-value="(v: boolean) => form && (form.deploy.keepPerms = !v)">部署时自动修正权限</GlassToggle>
           <GlassToggle :model-value="!!form.deploy.allowPublicPerms" @update:model-value="(v: boolean) => form && (form.deploy.allowPublicPerms = v)">ACL 不可用时允许给其他用户补读或进入权限</GlassToggle>
           <div class="muted small">运行用户访问不了要用的目录、文件时，部署前自动补上权限，并在任务里列出改了什么</div>

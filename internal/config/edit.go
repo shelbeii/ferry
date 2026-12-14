@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"sort"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -337,48 +338,88 @@ func artifactToBlock(text string, a *yaml.Node) (string, bool) {
 
 // SetAppKeep 改写应用的 artifact.keep（部署时保留服务器上的）：写成一行，空 = 去掉。
 // 和 SetAppRuntime 一样按行修改、保留注释；artifact 写成一行（{path: dist}）时先改成分行写；
-// 用了锚点、合并等没法自动改的给出手工写法。改完重新校验，不通过则恢复。
+// 用了锚点、合并等没法自动改的给出手工写法。
 func SetAppKeep(path, app string, keep []*KeepItem) error {
+	return SetAppsKeep(path, map[string][]*KeepItem{app: keep})
+}
+
+// SetAppsKeep 所有编辑先在内存中完成，整份校验通过才一次性替换原文件。
+func SetAppsKeep(path string, edits map[string][]*KeepItem) error {
 	orig, err := os.ReadFile(path)
 	if err != nil {
 		return err
 	}
 	crlf := bytes.Contains(orig, []byte("\r\n"))
 	text := strings.ReplaceAll(string(orig), "\r\n", "\n")
+	names := make([]string, 0, len(edits))
+	for name := range edits {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		for _, item := range edits[name] {
+			if item == nil {
+				return fmt.Errorf("应用 %s 的保留文件清单中有空项，未写入", name)
+			}
+		}
+		if text, err = editAppKeep(text, path, name, edits[name]); err != nil {
+			return err
+		}
+	}
+	if crlf {
+		text = strings.ReplaceAll(text, "\n", "\r\n")
+	}
+	if text == string(orig) {
+		return nil
+	}
+	if _, err := LoadContent([]byte(text), path); err != nil {
+		return fmt.Errorf("修改后的配置校验未通过，未写入：%w", err)
+	}
+	current, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(orig, current) {
+		return fmt.Errorf("保存期间配置已变化，请重新审阅")
+	}
+	return writeAtomic(path, []byte(text))
+}
+
+func editAppKeep(text, path, app string, keep []*KeepItem) (string, error) {
 	var root yaml.Node
 	if err := yaml.Unmarshal([]byte(text), &root); err != nil {
-		return err
+		return "", err
 	}
 	a, err := findApp(&root, path, app)
 	if err != nil {
-		return err
+		return "", err
 	}
 	manual := fmt.Errorf("应用 %s 的 artifact 用了 YAML 锚点或合并等写法，无法自动修改：请手工在它的 artifact 下写 keep: %s", app, keepFlow(keep))
 	art := mapValue(a, "artifact")
 	if art != nil && art.Kind == yaml.MappingNode && art.Style&yaml.FlowStyle != 0 {
 		if len(keep) == 0 && mapValue(art, "keep") == nil {
-			return nil // 本来就没有
+			return text, nil // 本来就没有
 		}
 		t, ok := artifactToBlock(text, a)
 		if !ok {
-			return manual
+			return "", manual
 		}
 		text = t
 		root = yaml.Node{}
 		if err := yaml.Unmarshal([]byte(text), &root); err != nil {
-			return manual
+			return "", manual
 		}
 		if a, err = findApp(&root, path, app); err != nil {
-			return err
+			return "", err
 		}
 		art = mapValue(a, "artifact")
 	}
 	if art == nil || art.Kind != yaml.MappingNode || art.Style&yaml.FlowStyle != 0 || art.Anchor != "" || len(art.Content) == 0 {
-		return manual
+		return "", manual
 	}
 	for i := 0; i+1 < len(art.Content); i += 2 {
 		if art.Content[i].Value == "<<" {
-			return manual
+			return "", manual
 		}
 	}
 	lines := strings.Split(text, "\n")
@@ -400,25 +441,7 @@ func SetAppKeep(path, app string, keep []*KeepItem) error {
 		at := lastLine(art) // 加在 artifact 的最后
 		lines = append(lines[:at], append(repl, lines[at:]...)...)
 	}
-	return writeKeep(path, orig, strings.Join(lines, "\n"), crlf)
-}
-
-// writeKeep 写回改好的文本（没变就不写），重新校验，不通过则恢复原文件。
-func writeKeep(path string, orig []byte, out string, crlf bool) error {
-	if crlf {
-		out = strings.ReplaceAll(out, "\n", "\r\n")
-	}
-	if out == string(orig) {
-		return nil
-	}
-	if err := writeAtomic(path, []byte(out)); err != nil {
-		return err
-	}
-	if _, err := Load(path); err != nil {
-		writeAtomic(path, orig)
-		return fmt.Errorf("修改后的配置校验未通过，已恢复原文件：%w", err)
-	}
-	return nil
+	return strings.Join(lines, "\n"), nil
 }
 
 // SetAppRuntime 让应用改用 Ferry 提供的 JDK：service 里写 runtime: {java: N}，去掉 java 行。

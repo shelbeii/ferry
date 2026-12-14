@@ -181,6 +181,7 @@ func (a *Agent) switchZDProxy(s *proto.AppSpec, port int) error {
 		if strings.HasPrefix(s.ZD.ProxyConf, ManagedMarker) {
 			return a.zdProxy(s, port) // 原有 HTTP 入口仍可继续使用。
 		}
+		return err
 	}
 	return nil
 }

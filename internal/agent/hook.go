@@ -33,9 +33,10 @@ const (
 
 // hookPhase 钩子在部署中的位置。
 type hookPhase struct {
-	name  string // beforeSwitch / afterSwitch
-	label string // 给人看的
-	dir   string // 工作目录
+	name       string  // beforeSwitch / afterSwitch
+	label      string  // 给人看的
+	dir        string  // 工作目录
+	beforeOnce *string // 必需的一次性前置任务的总体结果
 }
 
 // runHooks 依次执行一组钩子。不是 Optional 的失败时返回错误（后面的不再执行）。
@@ -47,10 +48,22 @@ func (a *Agent) runHooks(s *proto.AppSpec, ph hookPhase, hooks []proto.Hook, rel
 	if err != nil {
 		return fmt.Errorf("%s：%v", ph.label, err)
 	}
+	lastRequired := -1
+	if ph.beforeOnce != nil {
+		for i, h := range hooks {
+			if h.Once && !h.Optional {
+				lastRequired = i
+			}
+		}
+	}
 	for i, h := range hooks {
 		what := fmt.Sprintf("%s第 %d 条", ph.label, i+1)
 		if len(hooks) == 1 {
 			what = ph.label
+		}
+		if ph.beforeOnce != nil && h.Once && !h.Optional {
+			// 只有全部必需任务均成功才标记完成。中途被其他命令打断也不能放行。
+			*ph.beforeOnce = "failed"
 		}
 		if err := a.runHook(s, h, ph, env, release, what); err != nil {
 			if h.Optional {
@@ -58,6 +71,9 @@ func (a *Agent) runHooks(s *proto.AppSpec, ph hookPhase, hooks []proto.Hook, rel
 				continue
 			}
 			return fmt.Errorf("%s失败：%v", what, err)
+		}
+		if i == lastRequired {
+			*ph.beforeOnce = "completed"
 		}
 	}
 	return nil

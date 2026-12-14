@@ -450,7 +450,11 @@ async function clearFinished() {
           <div class="muted">
             {{ r.target }} · 版本 {{ r.release }} · 上传 {{ bytes(r.upload) }}（全量 {{ bytes(r.total) }}）
             <span v-if="r.error" class="bad">· 失败：{{ r.error }}</span>
-            <span v-else-if="r.reverted">· 已回滚到部署前的版本</span>
+            <span v-if="r.reverted">· 已回滚到部署前的版本</span>
+            <span v-if="r.traffic === 'restored'">· 已恢复流量</span>
+            <span v-else-if="r.traffic === 'drained'" class="bad">· 仍处于摘流状态</span>
+            <span v-else-if="r.traffic === 'unknown'" class="bad">· 流量状态待核实</span>
+            <div v-for="issue in r.recoveryIssues" :key="issue" class="bad">{{ issue }}</div>
           </div>
           <el-table :data="r.apps ?? []" size="small" border>
             <el-table-column prop="app" label="应用" width="140" />

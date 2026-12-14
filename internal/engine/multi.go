@@ -237,6 +237,7 @@ func (e *Engine) fetchReleasesAll(plans []*targetPlan, git DeployGit) {
 		rels := results[i]
 		p.before = map[string]string{}
 		for _, r := range rels {
+			p.before[r.App] = "" // 有明确的查询结果，未部署也保留条目
 			for _, x := range r.Releases {
 				if x.Current {
 					p.before[r.App] = x.ID

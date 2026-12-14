@@ -1,5 +1,66 @@
 import type { Inspect, KeepItem, ReleaseInfo } from './ferry'
 
+type FailurePolicy = 'stop' | 'rollback' | 'continue'
+interface RolloutStrategy {
+  mode: 'serial' | 'parallel' | 'batch'
+  batch: number
+  canary: number
+  observeSec: number
+  onFailure: FailurePolicy
+}
+
+// 与 engine.rolloutOf 的优先级一致。目标数量只影响预览，不改变策略。
+export function rolloutDefaults(ro: Inspect['rollout'], defaults?: { parallel?: boolean; onFailure?: FailurePolicy | '' }): RolloutStrategy {
+  return {
+    mode: ro?.batch ? (ro.batch > 1 ? 'batch' : 'serial') : (defaults?.parallel ? 'parallel' : 'serial'),
+    batch: Math.max(2, ro?.batch ?? 2),
+    canary: ro?.canary ?? 0,
+    observeSec: ro?.observeSec ?? 0,
+    onFailure: ro?.onFailure || defaults?.onFailure || 'stop',
+  }
+}
+
+export function rolloutArgs(base: RolloutStrategy, current: RolloutStrategy) {
+  const args: string[] = []
+  if (base.mode !== current.mode || (current.mode === 'batch' && base.batch !== current.batch)) {
+    args.push('--batch', current.mode === 'parallel' ? 'all' : current.mode === 'serial' ? '1' : String(current.batch))
+  }
+  if (base.canary !== current.canary) args.push('--canary', String(current.canary))
+  if (current.canary && base.observeSec !== current.observeSec) args.push('--observe', `${current.observeSec}s`)
+  if (base.onFailure !== current.onFailure) args.push('--on-failure', current.onFailure)
+  return args
+}
+
+export function rolloutPreview(strategy: RolloutStrategy, targets: string[]) {
+  const { canary, mode, batch, observeSec } = strategy
+  const first = canary > 0 && canary < targets.length ? targets.slice(0, canary) : []
+  const remaining = targets.length - first.length
+  const summary = mode === 'serial' ? '逐台切换' : mode === 'parallel' ? `${remaining} 台并行` : `每批最多 ${batch} 台`
+  if (!first.length) return canary ? `目标不超过 ${canary} 台，无灰度暂停，${summary}` : summary
+  const observe = observeSec ? `，观察 ${observeSec} 秒` : ''
+  return `首批 ${first.join('、')}${observe}，确认后其余节点${summary}`
+}
+
+// 每个审阅窗口独占一次提交。关闭窗口使正在等待的检查和保存失效。
+export function createDeploymentSubmission() {
+  let canceled = false
+  let busy = false
+  return {
+    cancel() { canceled = true },
+    async run(check: () => Promise<boolean>, save: (() => Promise<unknown>) | undefined, launch: () => void) {
+      if (canceled || busy) return
+      busy = true
+      try {
+        if (!await check() || canceled) return
+        if (save) await save()
+        if (!canceled) launch()
+      } finally {
+        busy = false
+      }
+    },
+  }
+}
+
 /** 与配置的应用选择规则一致：显式选择不允许的应用时阻止部署，不静默跳过。 */
 export function deploymentTargets(info: Inspect, targets: string[], selected: string[]) {
   return targets.flatMap((name) => {

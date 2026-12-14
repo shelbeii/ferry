@@ -74,7 +74,14 @@ func zdSpec(f *config.File, t *config.Target, a *config.App, s *proto.AppSpec) e
 		}
 		conf := path.Join(sc.Builtins["root"], ".ferry", "apps", a.Name, "proxy.conf")
 		zd.ProxyConf = proxyConf(f, t, a, z.Listen, data)
-		_, port := splitListen(z.Listen)
+		host, port := splitListen(z.Listen)
+		switch host {
+		case "", "*", "0.0.0.0":
+			host = "127.0.0.1"
+		case "[::]":
+			host = "[::1]"
+		}
+		zd.ProxyTCP = host + ":" + strconv.Itoa(port)
 		zd.ProxyUnitText = proxyUnit(f, t, a, s.User, t.RuntimeNginx(s.RuntimeNginx), conf, data, port < 1024)
 	}
 	s.ZD = zd

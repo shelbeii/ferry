@@ -10,7 +10,7 @@ import (
 	"github.com/captain/ferry/internal/ui"
 )
 
-const keepUsage = "用法：ferry keep scan <目标> <应用> [--dir <目录>] [--keep-files <JSON>] | keep set <应用> <JSON>"
+const keepUsage = "用法：ferry keep scan <目标> <应用> [--dir <目录>] [--keep-files <JSON>] | keep set <应用> <JSON> | keep set-many <JSON>"
 
 // keepCmd ferry keep scan|set：部署时保留服务器上的（artifact.keep）。
 func keepCmd(c *cli, e *engine.Engine, js *ui.JSON, con *ui.Console, fail func(error) int) int {
@@ -69,6 +69,22 @@ func keepCmd(c *cli, e *engine.Engine, js *ui.JSON, con *ui.Console, fail func(e
 		if r.More {
 			con.Info("  …还有更多")
 		}
+		return 0
+	case "set-many":
+		if len(c.pos) != 2 {
+			return fail(errors.New(keepUsage))
+		}
+		var edits map[string][]*config.KeepItem
+		if err := json.Unmarshal([]byte(c.pos[1]), &edits); err != nil || len(edits) == 0 {
+			return fail(errors.New("需要以应用名为键的保留文件清单"))
+		}
+		if err := e.SetKeeps(edits); err != nil {
+			return fail(err)
+		}
+		if js != nil {
+			return ok(map[string]int{"updated": len(edits)})
+		}
+		con.OK("已将 %d 个应用的保留文件设置写入 ferry.yaml", len(edits))
 		return 0
 	case "set":
 		if len(c.pos) != 3 {

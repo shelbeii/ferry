@@ -149,17 +149,28 @@ func keepNote(r KeepItemReport, deployed bool) string {
 
 // SetKeep 把这次选的保留写回 ferry.yaml（应用的 artifact.keep）。
 func (e *Engine) SetKeep(app string, keep []*config.KeepItem) error {
-	var a *config.App
-	for _, x := range e.File.Apps {
-		if strings.EqualFold(x.Name, app) {
-			a = x
+	return e.SetKeeps(map[string][]*config.KeepItem{app: keep})
+}
+
+func (e *Engine) SetKeeps(edits map[string][]*config.KeepItem) error {
+	resolved := make(map[string][]*config.KeepItem, len(edits))
+	for app, keep := range edits {
+		var a *config.App
+		for _, x := range e.File.Apps {
+			if strings.EqualFold(x.Name, app) {
+				a = x
+			}
 		}
+		if a == nil {
+			return fmt.Errorf("没有应用 %s", app)
+		}
+		if _, err := KeepSpec(a, "", keep); err != nil {
+			return err
+		}
+		if _, ok := resolved[a.Name]; ok {
+			return fmt.Errorf("应用 %s 重复", a.Name)
+		}
+		resolved[a.Name] = keep
 	}
-	if a == nil {
-		return fmt.Errorf("没有应用 %s", app)
-	}
-	if _, err := KeepSpec(a, "", keep); err != nil {
-		return err
-	}
-	return config.SetAppKeep(e.File.Path, a.Name, keep)
+	return config.SetAppsKeep(e.File.Path, resolved)
 }

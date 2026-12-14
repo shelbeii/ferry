@@ -539,6 +539,7 @@ type ZeroDowntime struct {
 	ProxyUnit     string `json:"proxyUnit,omitempty"`
 	ProxyUnitText string `json:"proxyUnitText,omitempty"`
 	ProxyConf     string `json:"proxyConf,omitempty"`
+	ProxyTCP      string `json:"proxyTCP,omitempty"` // 切换后复核本机入口
 }
 
 // Slot 一个槽位。
@@ -1040,10 +1041,12 @@ type DeployOutcome struct {
 
 // AppOutcome 单个应用的部署结果。
 type AppOutcome struct {
-	App     string `json:"app"`
-	Release string `json:"release,omitempty"`
-	Result  string `json:"result"` // OK | FAILED | ROLLED_BACK | ROLLBACK_FAILED | SKIPPED | REVERTED（多台部署时别的服务器失败，已回滚到部署前的版本）
-	Msg     string `json:"msg,omitempty"`
+	App        string  `json:"app"`
+	Release    string  `json:"release,omitempty"`
+	Previous   *string `json:"previous,omitempty"`   // 部署锁内确认的前序版本。空字符串表示首发，nil 表示未确认。
+	BeforeOnce string  `json:"beforeOnce,omitempty"` // 必须成功的前置钩子状态
+	Result     string  `json:"result"`               // OK | FAILED | ROLLED_BACK | ROLLBACK_FAILED | SKIPPED | REVERTED（多台部署时别的服务器失败，已回滚到部署前的版本）
+	Msg        string  `json:"msg,omitempty"`
 	// ReadySec 从启动到就绪用了几秒；PrevReadySec 上一次成功部署时用了几秒（0 = 没有记录）
 	ReadySec     int `json:"readySec,omitempty"`
 	PrevReadySec int `json:"prevReadySec,omitempty"`
@@ -1054,15 +1057,16 @@ type AppOutcome struct {
 
 // HistoryEntry 服务器上的一条部署历史（.ferry/history.jsonl）。
 type HistoryEntry struct {
-	Time    time.Time `json:"time"`
-	Action  string    `json:"action"` // deploy | rollback | start | stop | restart
-	App     string    `json:"app"`
-	Release string    `json:"release,omitempty"`
-	Result  string    `json:"result"`
-	Commit  string    `json:"commit,omitempty"`
-	SHA256  string    `json:"sha256,omitempty"`
-	Actor   string    `json:"actor,omitempty"`
-	Msg     string    `json:"msg,omitempty"`
+	BeforeOnce string    `json:"beforeOnce,omitempty"`
+	Time       time.Time `json:"time"`
+	Action     string    `json:"action"` // deploy | rollback | start | stop | restart
+	App        string    `json:"app"`
+	Release    string    `json:"release,omitempty"`
+	Result     string    `json:"result"`
+	Commit     string    `json:"commit,omitempty"`
+	SHA256     string    `json:"sha256,omitempty"`
+	Actor      string    `json:"actor,omitempty"`
+	Msg        string    `json:"msg,omitempty"`
 	// ReadySec 部署成功时，新版本从启动到就绪用了几秒（下次部署时比较）
 	ReadySec int `json:"readySec,omitempty"`
 	// ErrorLines 部署成功时，启动期间服务输出里的错误行数（nil = 没有记录）

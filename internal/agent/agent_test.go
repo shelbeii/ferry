@@ -479,6 +479,23 @@ const (
 
 // ---------------------------------------------------------------- 测试
 
+func TestDeployReportsLockedBaselineAndRejectsStaleRollback(t *testing.T) {
+	f := newFake(t)
+	s := javaApp("Api")
+	for i, id := range []string{id1, id2, id3} {
+		r := exec1(t, f, "deploy", f.stage(t, []proto.AppSpec{s}, id, map[string][]byte{"Api": []byte(id)}))
+		var out proto.DeployOutcome
+		if r.code != 0 || json.Unmarshal(r.result.Data, &out) != nil || len(out.Apps) != 1 || out.Apps[0].Previous == nil || *out.Apps[0].Previous != []string{"", id1, id2}[i] {
+			t.Fatalf("incorrect prior version: %s", r.dump())
+		}
+	}
+	expected := id2
+	r := exec1(t, f, "rollback", &proto.Request{Apps: []proto.AppSpec{s}, To: id1, ExpectCurrent: &expected})
+	if r.code == 0 || f.current("Api") != id3 {
+		t.Fatalf("later deployment overwritten: %s", r.dump())
+	}
+}
+
 func TestDeployFreshThenCrashRollsBack(t *testing.T) {
 	f := newFake(t)
 	sys := javaApp("System")

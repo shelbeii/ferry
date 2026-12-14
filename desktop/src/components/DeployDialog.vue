@@ -5,6 +5,7 @@ import { appSecretBlocksDeployment, call, type AppChange, type AppSecretStatus, 
 import { readCall, ReadCanceled, useReadRequests } from '../readRequests'
 import { appSettings, startTask } from '../state'
 import { chosenKeepItems, configuredKeepRows, deploymentTargets, updateKeepRows, type KeepRow } from '../deploymentReview'
+import { createDeploymentSubmission, rolloutArgs, rolloutDefaults, rolloutPreview } from '../deploymentReview'
 import KeepPicker from './KeepPicker.vue'
 import { Loading } from '@element-plus/icons-vue'
 
@@ -24,57 +25,18 @@ const targets = ref<string[]>(props.initialTargets?.length ? [...props.initialTa
 const skipBuild = ref(appSettings.value?.deploy.skipBuild ?? false)
 const full = ref(appSettings.value?.deploy.full ?? false)
 const noRollback = ref(false)
-// 部署到多台时怎么切换：项目 ferry.yaml 的 rollout 优先，其次「设置 → 部署」里的默认值
-const ro = props.info.rollout
-const defaultDeploy = appSettings.value?.deploy
-const initialMode = (): 'serial' | 'parallel' | 'batch' => {
-  if (ro?.batch && ro.batch > 1) {
-    const refCount = targets.value.length > 1 ? targets.value.length : props.info.targets.length
-    return ro.batch >= refCount ? 'parallel' : 'batch'
-  }
-  if (!ro?.batch && defaultDeploy?.parallel) return 'parallel'
-  return 'serial'
-}
-const deployMode = ref<'serial' | 'parallel' | 'batch'>(initialMode())
-const batch = ref(Math.max(2, ro?.batch && ro.batch > 1 ? ro.batch : 2))
-const canary = ref((ro?.canary ?? 0) > 0)
-const observeMin = ref(Math.round((ro?.observeSec ?? 0) / 60))
-const initialOnFailure = (): 'stop' | 'rollback' | 'continue' => {
-  const v = ro?.onFailure || defaultDeploy?.onFailure
-  if (v === 'rollback' || v === 'continue') return v
-  return 'stop'
-}
-const onFailure = ref<'stop' | 'rollback' | 'continue'>(initialOnFailure())
-const modeSummary = computed(() => {
-  const n = targets.value.length
-  if (n <= 1) return ''
-  const head = deployMode.value === 'parallel'
-    ? (canary.value ? `先发 1 台，其余并行` : `全部 ${n} 台并行`)
-    : deployMode.value === 'batch'
-      ? `每批 ${Math.min(batch.value, n)} 台并行${canary.value ? '，先发 1 台' : ''}`
-      : `逐台串行${canary.value ? '，先发 1 台' : ''}`
-  return head
-})
-const rolloutText = computed(() => {
-  const n = targets.value.length
-  const parts: string[] = []
-  if (canary.value) parts.push(`先部署 ${targets.value[0]}${observeMin.value ? `，观察 ${observeMin.value} 分钟` : ''}，问你之后再部署其余的`)
-  if (deployMode.value === 'parallel') {
-    parts.push(canary.value ? '其余服务器全部同时切换' : `全部 ${n} 台并行预检、上传并同时切换`)
-  } else if (deployMode.value === 'batch') {
-    parts.push(`每次 ${Math.min(batch.value, n)} 台同时切换`)
-  } else {
-    parts.push('一台一台顺序切换')
-  }
-  if (onFailure.value === 'rollback') parts.push('有一台失败就停下，并把这次已经部署好的几台回滚到部署前的版本')
-  else if (onFailure.value === 'continue') parts.push('有一台失败时忽略失败，继续部署其余服务器（最后统一汇总）')
-  else parts.push('有一台失败就停下，已经部署好的保持新版本')
-  return parts.join('；')
+const initialStrategy = computed(() => rolloutDefaults(props.info.rollout, appSettings.value?.deploy))
+const strategy = ref({ ...initialStrategy.value })
+const overrides = computed(() => rolloutArgs(initialStrategy.value, strategy.value))
+const onFailure = computed(() => strategy.value.onFailure)
+const modeSummary = computed(() => rolloutPreview(strategy.value, targets.value))
+watch(initialStrategy, (next, prev) => {
+  if (!rolloutArgs(prev, strategy.value).length) strategy.value = { ...next }
 })
 const appOrderHint = computed(() => {
   const single = noRollback.value ? '单台内按配置顺序逐个部署；某个应用失败后保留失败版本，不自动回滚并停止该台后续应用。' : '单台内按配置顺序逐个部署；某个应用失败会自动回滚它并停止该台后续应用。'
   if (targets.value.length <= 1) return single
-  if (onFailure.value === 'continue') return `${single}多台服务器之间忽略单台失败，继续部署其余服务器。`
+  if (onFailure.value === 'continue') return `${single}普通节点失败后继续。灰度异常须另行确认，必需的一次性前置任务未确认成功时停止。`
   if (onFailure.value === 'rollback') return `${single}多台服务器中有一台失败会停止后续批次，并回滚本次已部署的服务器。`
   return `${single}多台服务器中有一台失败会停止后续批次。`
 })
@@ -195,7 +157,7 @@ async function loadKeep() {
 }
 const keepKey = computed(() => reviewTarget.value + '|' + JSON.stringify(keepApps.value.map((a) => [a, keepRows.value[a].map((r) => [r.path, r.shared])])))
 watch(keepKey, loadKeep, { immediate: true })
-onBeforeUnmount(() => { reads.cancelAll(); keepReads.cancelAll() })
+onBeforeUnmount(() => { submission.cancel(); reads.cancelAll(); keepReads.cancelAll() })
 const reportFor = (app: string, r: KeepRow) => keepReports.value[keepCacheKey(reviewTarget.value, app)]?.find((x) => x.path === r.path && !!x.shared === !!r.shared)
 const keepErrorFor = (app: string) => keepErrors.value[keepCacheKey(reviewTarget.value, app)]
 const keepLoadingFor = (app: string) => !!keepReads.loading.value[keepCacheKey(reviewTarget.value, app)]
@@ -229,67 +191,67 @@ function removeRow(app: string, r: KeepRow) {
   keepRows.value[app] = keepRows.value[app].filter((x) => x !== r)
 }
 
+const submission = createDeploymentSubmission()
+function cancelReview() {
+  submission.cancel()
+  visible.value = false
+}
+watch(() => props.config, cancelReview, { flush: 'sync' })
+watch(visible, (open) => { if (!open) submission.cancel() }, { flush: 'sync' })
+
 async function start() {
-  if (!canStart.value) return
+  if (!canStart.value || !visible.value) return
   starting.value = true
   try {
+    // 所有参数均取自点击部署时的同一份审阅内容。
+    const config = props.config
+    const title = `部署 ${targets.value.join('、')}：${appList.value.join('、')}`
+    const args = ['deploy', targets.value.join(','), ...(props.apps.length ? [props.apps.join(',')] : []), '-c', config, '--yes']
+    if (skipBuild.value) args.push('--skip-build')
+    if (full.value) args.push('--full')
+    if (noRollback.value) args.push('--no-rollback')
+    if (targets.value.length > 1) args.push(...overrides.value)
+    const edited = editedApps.value
+    const keepJSON = edited.length ? JSON.stringify(Object.fromEntries(edited.map((app) => [app, chosen(app)]))) : ''
+    if (keepJSON) args.push('--keep-files', keepJSON)
+    const persist = keepJSON && saveKeep.value
+      ? () => call(['keep', 'set-many', keepJSON, '-c', config])
+      : undefined
     const requests = plans.value.map((p) => ({
       target: p.target.name,
       apps: p.apps.filter((name) => appInfo(name)?.hasSecrets),
     })).filter((p) => p.apps.length)
-    const results = await Promise.all(requests.map(async (p) => ({
-      ...p,
-      rows: (await call<AppSecretStatus[]>(['secrets', p.target, 'list', ...p.apps, '-c', props.config]))
-        .filter(appSecretBlocksDeployment),
-    })))
-    missingSecrets.value = results.filter((p) => p.rows.length)
-    if (missingSecrets.value.length || !visible.value) {
-      if (visible.value) manageSecretsFor.value = missingSecrets.value[0]
-      starting.value = false
-      return
-    }
+    await submission.run(async () => {
+      const results = await Promise.all(requests.map(async (p) => ({
+        ...p,
+        rows: (await call<AppSecretStatus[]>(['secrets', p.target, 'list', ...p.apps, '-c', config]))
+          .filter(appSecretBlocksDeployment),
+      })))
+      if (!visible.value) return false
+      missingSecrets.value = results.filter((p) => p.rows.length)
+      if (missingSecrets.value.length) manageSecretsFor.value = missingSecrets.value[0]
+      return !missingSecrets.value.length
+    }, persist, () => {
+      const task = startTask(title, args, () => emit('finished'))
+      emit('started', task.id)
+      visible.value = false
+    })
   } catch (e) {
-    ElMessage.error((e as Error).message)
+    if (visible.value) ElMessage.error((e as Error).message)
+  } finally {
     starting.value = false
-    return
   }
-  const args = ['deploy', targets.value.join(','), ...(props.apps.length ? [props.apps.join(',')] : []), '-c', props.config, '--yes']
-  if (skipBuild.value) args.push('--skip-build')
-  if (full.value) args.push('--full')
-  if (noRollback.value) args.push('--no-rollback')
-  if (targets.value.length > 1) {
-    const batchArg = deployMode.value === 'parallel' ? 'all' : deployMode.value === 'batch' ? String(batch.value) : '1'
-    args.push('--batch', batchArg, '--canary', canary.value ? '1' : '0', '--on-failure', onFailure.value)
-    if (canary.value) args.push('--observe', `${observeMin.value * 60}s`)
-  }
-  const edited = editedApps.value
-  if (edited.length) {
-    const selections = edited.map((app) => [app, chosen(app)] as const)
-    args.push('--keep-files', JSON.stringify(Object.fromEntries(selections)))
-    if (saveKeep.value) {
-      try {
-        for (const [app, items] of selections) await call(['keep', 'set', app, JSON.stringify(items), '-c', props.config])
-      } catch (e) {
-        ElMessage.error(`写进 ferry.yaml 失败：${(e as Error).message}`)
-        starting.value = false
-        return
-      }
-    }
-  }
-  const task = startTask(`部署 ${targets.value.join('、')}：${appList.value.join('、')}`, args, () => emit('finished'))
-  emit('started', task.id)
-  visible.value = false
 }
 </script>
 
 <template>
-  <el-dialog v-model="visible" title="审阅部署" width="880px" top="5vh" append-to-body class="deploy-review" @closed="emit('close')">
+  <el-dialog v-model="visible" title="审阅部署" width="880px" top="5vh" append-to-body class="deploy-review" :before-close="cancelReview" @closed="emit('close')">
     <div class="deploy-summary">
       <div><span>目标服务器</span><strong>{{ targets.length }} <small>台</small></strong></div>
       <div><span>本次应用</span><strong>{{ appList.length }} <small>个</small></strong></div>
       <div><span>执行顺序</span><b>预检 → 构建 → 上传 → 切换</b><b v-if="targets.length > 1" class="muted">{{ modeSummary }}</b></div>
     </div>
-    <el-form label-width="84px" class="review-form">
+    <el-form label-width="84px" class="review-form" :disabled="starting">
       <el-form-item label="目标">
         <el-checkbox-group v-model="targets" :disabled="starting" @change="missingSecrets = []">
           <el-checkbox v-for="t in info.targets" :key="t.name" :value="t.name">
@@ -324,36 +286,43 @@ async function start() {
       <el-form-item v-if="targets.length > 1" label="部署方式">
         <div class="rollout">
           <div class="rollout-row">
-            <el-radio-group v-model="deployMode" size="small" aria-label="多台服务器部署方式">
+            <el-radio-group v-model="strategy.mode" size="small" aria-label="多台服务器部署方式">
               <el-radio-button value="serial">逐台串行</el-radio-button>
               <el-radio-button value="parallel">全部并行</el-radio-button>
               <el-radio-button value="batch">分批并行</el-radio-button>
             </el-radio-group>
-            <template v-if="deployMode === 'batch'">
+            <template v-if="strategy.mode === 'batch'">
               <span class="small">每次</span>
-              <el-input-number v-model="batch" :min="2" :max="Math.max(2, targets.length)" size="small" controls-position="right" class="num" aria-label="每次同时切换几台" />
+              <el-input-number v-model="strategy.batch" :min="2" :max="50" :precision="0" :value-on-clear="2" size="small" controls-position="right" class="num" aria-label="每次同时切换几台" />
               <span class="small">台</span>
             </template>
           </div>
           <div class="rollout-row">
             <span class="small">有一台失败时</span>
-            <el-radio-group v-model="onFailure" size="small" aria-label="失败策略">
+            <el-radio-group v-model="strategy.onFailure" size="small" aria-label="失败策略">
               <el-radio-button value="stop">停下</el-radio-button>
               <el-radio-button value="rollback">回滚已部署的</el-radio-button>
-              <el-radio-button value="continue">忽略失败，继续其余</el-radio-button>
+              <el-radio-button value="continue">继续其余节点</el-radio-button>
             </el-radio-group>
           </div>
           <div class="rollout-row">
-            <el-checkbox v-model="canary">先部署一台（{{ targets[0] }}），确认没问题再部署其余的</el-checkbox>
+            <span class="small">首批灰度</span>
+            <el-input-number v-model="strategy.canary" :min="0" :max="50" :precision="0" :value-on-clear="0" size="small" controls-position="right" class="num" aria-label="首批灰度台数" />
+            <span class="small">台（0 关闭）</span>
+            <template v-if="strategy.canary">
+              <span class="small">上线后观察</span>
+              <el-input-number v-model="strategy.observeSec" :min="0" :max="3600" :value-on-clear="0" size="small" controls-position="right" class="num" aria-label="观察秒数" />
+              <span class="small">秒（0 跳过观察）</span>
+            </template>
           </div>
-          <div v-if="canary" class="rollout-row indent">
-            <span class="small">上线后观察</span>
-            <el-input-number v-model="observeMin" :min="0" :max="60" size="small" controls-position="right" class="num" aria-label="观察几分钟" />
-            <span class="small">分钟</span>
-            <span class="muted small">这期间应用一直要在运行、健康检查要通过；0 = 不观察，上线后马上问你</span>
+          <div class="rollout-row">
+            <span class="muted small">{{ overrides.length ? '仅本次覆盖手动调整的策略' : '继承项目配置及部署设置' }}</span>
+            <el-button v-if="overrides.length" link type="primary" @click="strategy = { ...initialStrategy }">恢复默认</el-button>
           </div>
-          <div class="muted small">{{ rolloutText }}</div>
         </div>
+      </el-form-item>
+      <el-form-item v-if="info.rollout?.drain" label="流量管理">
+        <span class="small">{{ info.rollout.drain }}</span>
       </el-form-item>
       <el-form-item label="服务器上">
         <!-- 各台服务器上的情况：切换按钮在最上面，切换时只换下面的内容，按钮不会跟着跳 -->
@@ -484,7 +453,8 @@ async function start() {
     </el-form>
     <template #footer>
       <span v-if="busyCount" class="warn small busy-hint">{{ reviewTarget }} 上有 {{ busyCount }} 个端口被别的程序占着（见上面「运行环境」）</span>
-      <el-button @click="visible = false">取消</el-button>
+      <span v-if="starting && saveKeep && editedApps.length" class="muted small">取消后不会发起部署，已开始的配置保存可能完成。</span>
+      <el-button @click="cancelReview">取消</el-button>
       <el-button :type="prodTargets.length ? 'danger' : 'primary'" :disabled="!canStart" :loading="starting" @click="start">部署到 {{ targets.length }} 台服务器</el-button>
     </template>
   </el-dialog>
