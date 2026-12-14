@@ -11,6 +11,7 @@ import {
   type JumpSuggestion,
 } from '../connectionJump'
 import { call, clearSessionCredential, setSessionCredential, type Connection, type SSHConfigHost } from '../ferry'
+import { connectionSaver } from '../connectionSave'
 import { pickMany } from '../platform'
 import { CONN_PREFIX, connections, loadConnections, selectProject } from '../state'
 
@@ -73,6 +74,7 @@ async function loadSshConfig() {
 }
 
 function applySshHost(h: SSHConfigHost) {
+  if (saving.value) return
   form.title = h.alias
   form.host = h.hostName || h.alias
   form.port = h.port || 22
@@ -87,8 +89,32 @@ function applySshHost(h: SSHConfigHost) {
 
 async function pickKey() {
   const [p] = await pickMany('选择私钥文件', false)
-  if (p) form.identityFile = p
+  if (p && !saving.value && visible.value) form.identityFile = p
 }
+
+const persist = connectionSaver(savedName.value, {
+  async settings(json) {
+    const saved = await call<{ name: string; path: string; passwordEnv: string }>(['connection', 'save'], { FERRY_CONNECTION_VALUE: json })
+    savedName.value = saved.name
+    savedWithoutCredentials.value = true
+    return saved
+  },
+  async login(r, password, remember) {
+    if (remember) {
+      await call(['secret', 'set', r.name, '-c', r.path], { FERRY_SECRET_VALUE: password })
+      clearSessionCredential(r.passwordEnv)
+    } else {
+      setSessionCredential(r.passwordEnv, password)
+    }
+  },
+  async sudo(r, password) {
+    const saved = await call<{ env: string; passwordless?: boolean }>(['secret', 'set', '--sudo', '--verify', r.name, '-c', r.path], { FERRY_SECRET_VALUE: password })
+    clearSessionCredential(saved.env)
+    if (saved.passwordless) ElMessage.info('服务器未要求 sudo 密码')
+  },
+  async refresh() { await loadConnections() },
+  async connect(name) { await selectProject(CONN_PREFIX + name) },
+})
 
 async function save(connect: boolean) {
   if (saving.value) return
@@ -106,12 +132,9 @@ async function save(connect: boolean) {
     return
   }
   saving.value = true
-  savedWithoutCredentials.value = false
-  const login = { auth: form.auth, password: form.password, remember: form.remember }
-  let pending = '连接设置'
+  sshConfigOpen.value = false
   try {
     const value = {
-      name: savedName.value,
       title: form.title.trim(),
       host: form.host.trim(),
       port: Number(form.port) || 22,
@@ -122,48 +145,34 @@ async function save(connect: boolean) {
       jump: resolveJumpPayload(form.jump, props.conn?.jump, initialJumpText),
       proxy: form.proxy.trim() || undefined,
     }
-    const r = await call<{ name: string; path: string; passwordEnv: string }>(['connection', 'save'], { FERRY_CONNECTION_VALUE: JSON.stringify(value) })
-    savedName.value = r.name
-    savedWithoutCredentials.value = true
-    if (login.auth === 'password' && login.password) {
-      pending = '登录密码'
-      if (login.remember) {
-        // 值只经环境变量传给 ferry，不出现在命令行参数里
-        await call(['secret', 'set', r.name, '-c', r.path], { FERRY_SECRET_VALUE: login.password })
-        clearSessionCredential(r.passwordEnv)
-      } else {
-        setSessionCredential(r.passwordEnv, login.password)
-      }
-    }
-    if (value.sudoAuth === 'password' && form.sudoPassword) {
-      pending = 'sudo 密码'
-      const saved = await call<{ env: string; passwordless?: boolean }>(['secret', 'set', '--sudo', '--verify', r.name, '-c', r.path], { FERRY_SECRET_VALUE: form.sudoPassword })
-      clearSessionCredential(saved.env)
-      if (saved.passwordless) ElMessage.info('服务器未要求 sudo 密码')
-    }
-    pending = '连接列表'
-    await loadConnections()
-    // 保存后在项目列表里选中它：右边显示这个连接，并打开终端
-    if (connect || !editing) await selectProject(CONN_PREFIX + r.name)
+    await persist(value, {
+      password: form.auth === 'password' ? form.password : '',
+      sudoPassword: value.sudoAuth === 'password' ? form.sudoPassword : '',
+      remember: form.remember,
+    }, connect || !editing)
     if (!connect) ElMessage.success('已保存')
     savedWithoutCredentials.value = false
     visible.value = false
   } catch (e) {
-    const message = (e as Error).message
-    error.value = savedWithoutCredentials.value ? `连接设置已保存，${pending}未能更新。 ${message}` : message
-    if (savedWithoutCredentials.value) await loadConnections().catch(() => {})
+    error.value = (e as Error).message
   } finally {
     saving.value = false
   }
 }
+
+function closed() {
+  // 部分保存后直接关闭时也要让侧栏看到新连接。留在窗口内重试时由保存流程刷新一次。
+  if (savedWithoutCredentials.value) void loadConnections().catch(() => {})
+  emit('close')
+}
 </script>
 
 <template>
-  <el-dialog v-model="visible" :title="editing ? '修改连接' : '新建连接'" width="520px" append-to-body :before-close="(done: () => void) => { if (!saving) done() }" @closed="emit('close')">
+  <el-dialog v-model="visible" :title="editing ? '修改连接' : '新建连接'" width="520px" append-to-body :before-close="(done: () => void) => { if (!saving) done() }" @closed="closed">
     <div v-if="!editing" class="ssh-import-row">
       <el-popover v-model:visible="sshConfigOpen" placement="bottom-start" :width="380" trigger="click" @before-enter="loadSshConfig">
         <template #reference>
-          <el-button size="small" plain :loading="sshConfigLoading">从 ~/.ssh/config 导入</el-button>
+          <el-button size="small" plain :disabled="saving" :loading="sshConfigLoading">从 ~/.ssh/config 导入</el-button>
         </template>
         <div v-if="sshConfigLoading" class="muted small">正在读取 ~/.ssh/config…</div>
         <div v-else-if="!sshHosts.length" class="muted small">未找到可导入的主机配置</div>
@@ -175,7 +184,7 @@ async function save(connect: boolean) {
         </div>
       </el-popover>
     </div>
-    <el-form label-width="84px" @submit.prevent>
+    <el-form :disabled="saving" label-width="84px" @submit.prevent>
       <el-form-item label="主机" required>
         <div class="row">
           <el-input v-model="form.host" placeholder="IP 或域名" autofocus class="grow" />
