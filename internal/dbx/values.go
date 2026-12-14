@@ -36,15 +36,18 @@ const (
 
 // Result 一条语句的结果。
 type Result struct {
-	SQL      string   `json:"sql"`
-	Columns  []Column `json:"columns,omitempty"`
-	Rows     [][]any  `json:"rows,omitempty"` // 单元格：null、字符串、Binary、Cut
-	More     bool     `json:"more,omitempty"` // 行数超过上限，没全部返回
-	Affected *int64   `json:"affected,omitempty"`
-	LastID   *int64   `json:"lastId,omitempty"`
-	Ms       int64    `json:"ms"`
-	Error    string   `json:"error,omitempty"`
-	Code     string   `json:"code,omitempty"`
+	SQL         string   `json:"sql"`
+	State       string   `json:"state,omitempty"`       // success / failed / skipped
+	Transaction string   `json:"transaction,omitempty"` // 本批次观察到的显式事务结果
+	CanExport   bool     `json:"canExport,omitempty"`   // 可在新连接上重新查询
+	Columns     []Column `json:"columns,omitempty"`
+	Rows        [][]any  `json:"rows,omitempty"` // 单元格：null、字符串、Binary、Cut
+	More        bool     `json:"more,omitempty"` // 行数超过上限，没全部返回
+	Affected    *int64   `json:"affected,omitempty"`
+	LastID      *int64   `json:"lastId,omitempty"`
+	Ms          int64    `json:"ms"`
+	Error       string   `json:"error,omitempty"`
+	Code        string   `json:"code,omitempty"`
 }
 
 var binaryTypes = map[string]bool{

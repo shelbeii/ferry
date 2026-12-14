@@ -119,7 +119,7 @@ func (cl *Client) readOnlySQLQuery(ctx context.Context, db, src string, o QueryO
 			break
 		}
 	}
-	return out, nil
+	return finishQuery(cl.Conn.Kind, stmts, out)
 }
 
 func (cl *Client) readOnlySQLExport(ctx context.Context, dbName string, o ExportOptions, progress func(int64)) (*ExportResult, error) {

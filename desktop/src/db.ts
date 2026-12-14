@@ -3,6 +3,7 @@ import { reactive, ref, watch, type Ref } from 'vue'
 import { call, ferry, FerryError, isSecretKind, sessionEnv, type ErrorDetail, type Software } from './ferry'
 import { secretRequest, trustRequest } from './state'
 import { dbEndpoint, tcpListens, type Endpoint } from './softwareWeb'
+import { closeQueryHistory, removeQueryHistory } from './dbQueryHistory'
 
 export type DbKind = 'mysql' | 'postgres' | 'redis' | 'sqlserver' | 'mongodb' | 'sqlite' | 'clickhouse' | 'dm' | 'kingbase'
 
@@ -270,6 +271,9 @@ export type DbCell = string | null | { bin: number; hex: string } | { cut: strin
 export interface DbColumn { name: string; type: string }
 export interface DbResult {
   sql: string
+  state?: 'success' | 'failed' | 'skipped'
+  transaction?: 'pending' | 'rolled_back' | 'committed' | 'unknown'
+  canExport?: boolean
   columns?: DbColumn[]
   rows?: DbCell[][]
   more?: boolean
@@ -482,6 +486,7 @@ export interface DbReq {
   preview?: boolean
   max?: number
   stop?: boolean
+  continueOnError?: boolean
   // Redis
   scan?: { pattern?: string; type?: string; cursor?: string; count?: number }
   get?: { key: RStr; offset?: number; limit?: number; cursor?: string; match?: string; desc?: boolean }
@@ -789,6 +794,11 @@ export function dbNativePlan(conn: DbConn, db: string, request: DbNativeMigratio
   return withRetry(executor, () => call<DbNativeMigrationPlan>(['db', 'native-plan', conn.id, db], reqEnv({ nativeMigration: request })))
 }
 
+// 批次错误可能包含已生效的写入。保留逐句结果，不进入凭证重试。
+export class QueryBatchError extends Error {
+  constructor(message: string, public results: DbResult[]) { super(message) }
+}
+
 /** 能取消的调用（查询、导出）。 */
 export function dbRun<T>(conn: DbConn, sub: string, db: string | undefined, req: DbReq, onInfo?: (msg: string) => void): { done: Promise<T>; cancel: () => void } {
   let current: { kill: () => Promise<void> } | null = null
@@ -798,6 +808,11 @@ export function dbRun<T>(conn: DbConn, sub: string, db: string | undefined, req:
     const p = ferry<T>(['db', sub, conn.id, ...(db !== undefined ? [db] : [])], (l) => l.kind === 'info' && l.msg && onInfo?.(l.msg), reqEnv(req))
     current = p
     const r = await p.done
+    if (canceled) throw new FerryError('已取消')
+    if (!r.ok && sub === 'query') {
+      const results = (r.data as { results?: DbResult[] } | undefined)?.results
+      if (results?.length) throw new QueryBatchError(r.error ?? 'SQL 批次未全部成功', results)
+    }
     if (!r.ok) throw new FerryError(r.error ?? '未知错误', r.detail)
     return r.data as T
   }).then((r) => { dbOpened[conn.id] = true; return r })
@@ -928,6 +943,7 @@ export async function testDbConn(c: Partial<DbConn>, password?: string, aiPasswo
 
 export async function removeDbConn(id: string) {
   await call(['db', 'remove', id])
+  removeQueryHistory(id)
   delete sessionEnv[passwordEnv(id)]
   invalidateDbTables(id)
   await loadDbConns()
@@ -935,6 +951,7 @@ export async function removeDbConn(id: string) {
 
 export async function closeDbConn(id: string) {
   await call(['db', 'close', id])
+  closeQueryHistory(id)
   delete dbOpened[id]
   forgetDbs(id)
   invalidateDbTables(id)
@@ -1012,8 +1029,21 @@ export async function sqlCheck(conn: DbConn, what: { sql?: string; stmts?: strin
 export const sqlConfirm = ref<{ title: string; conn: DbConn; stmts: string[]; note?: string; okText?: string; whole?: boolean; resolve: (ok: boolean) => void } | null>(null)
 
 /** whole：每条都是完整的一条（建函数、存储过程，里面有分号），不再按分号拆开数、也不标危险 */
-export function confirmSql(conn: DbConn, title: string, stmts: string[], opts: { note?: string; okText?: string; whole?: boolean } = {}): Promise<boolean> {
-  return new Promise((resolve) => { sqlConfirm.value = { title, conn, stmts, ...opts, resolve } })
+export function confirmSql(conn: DbConn, title: string, stmts: string[], opts: { note?: string; okText?: string; whole?: boolean; signal?: AbortSignal } = {}): Promise<boolean> {
+  const { signal, ...display } = opts
+  if (signal?.aborted || sqlConfirm.value) return Promise.resolve(false)
+  return new Promise((resolve) => {
+    const finish = (ok: boolean) => {
+      signal?.removeEventListener('abort', abort)
+      resolve(ok)
+    }
+    const abort = () => {
+      if (sqlConfirm.value?.resolve === finish) sqlConfirm.value = null
+      finish(false)
+    }
+    signal?.addEventListener('abort', abort, { once: true })
+    sqlConfirm.value = { title, conn, stmts, ...display, resolve: finish }
+  })
 }
 
 /**

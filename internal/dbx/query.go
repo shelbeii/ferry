@@ -275,7 +275,7 @@ func IsReadOnly(kind, stmt string) bool { return readOnlyWords[FirstWord(kind, s
 func Writes(kind, src string) []string {
 	var out []string
 	for _, s := range Split(kind, src) {
-		if FirstWord(kind, s) != "" && !IsReadOnly(kind, s) {
+		if FirstWord(kind, s) != "" && queryWrite(kind, s) {
 			out = append(out, strings.TrimSpace(s))
 		}
 	}
@@ -312,7 +312,8 @@ type QueryOptions struct {
 	Session string // 查询窗口的会话 ID
 	Max     int    // 每条语句最多返回的行数
 	// Stop 出错后不再执行后面的语句
-	Stop bool
+	Stop            bool
+	ContinueOnError bool // 显式允许写入批次在语句失败后继续，Stop 优先
 }
 
 // Query 执行一段 SQL（可以有多条语句），每条一个结果。
@@ -339,23 +340,27 @@ func (cl *Client) Query(ctx context.Context, dbName, src string, o QueryOptions)
 	if err != nil {
 		return nil, err
 	}
-	defer release()
+	defer func() { release() }()
 	id := cl.sessionID(o.Session)
 	if o.Session == "" {
 		id = cl.connID(ctx, conn)
 	}
-	out := []Result{}
+	out := make([]Result, 0, len(stmts))
 	hasWrite := false
-	for i, s := range stmts {
-		if !IsReadOnly(kind, s) {
+	for _, s := range stmts {
+		if queryWrite(kind, s) {
 			hasWrite = true
+			break
 		}
+	}
+	stop := o.Stop || (hasWrite && !o.ContinueOnError)
+	for i, s := range stmts {
 		r, rawErr := cl.runOne(ctx, conn, dbName, id, s, o.Max)
 		// 跳过前置 Ping 后如果首句因长连接已断开而失败：清掉失效会话；
 		// 若驱动保证未发出数据（ErrBadConn）或语句本身只读，自动重建会话重试一次。
 		if i == 0 && skippedPing && o.Session != "" && rawErr != nil && ctx.Err() == nil && isConnError(rawErr) {
 			cl.DropSession(o.Session)
-			if errors.Is(rawErr, driver.ErrBadConn) || IsReadOnly(kind, s) {
+			if errors.Is(rawErr, driver.ErrBadConn) || !queryWrite(kind, s) {
 				if conn2, release2, _, err2 := cl.acquireSession(ctx, o.Session, dbName); err2 == nil {
 					release()
 					conn, release, skippedPing = conn2, release2, false
@@ -365,14 +370,14 @@ func (cl *Client) Query(ctx context.Context, dbName, src string, o QueryOptions)
 			}
 		}
 		out = append(out, r)
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || isConnError(rawErr) {
 			// 取消时驱动会关掉这条连接：会话作废，下次重建
 			if o.Session != "" {
 				cl.DropSession(o.Session)
 			}
 			break
 		}
-		if r.Error != "" && o.Stop {
+		if r.Error != "" && stop {
 			break
 		}
 	}
@@ -382,7 +387,21 @@ func (cl *Client) Query(ctx context.Context, dbName, src string, o QueryOptions)
 	if o.Session != "" && ctx.Err() == nil {
 		cl.touchSession(o.Session)
 	}
-	return out, nil
+	rs, err := finishQuery(kind, stmts, out)
+	if o.Session == "" {
+		// 临时调用没有窗口可以继续这笔事务。禁止把状态未明的连接交回普通连接池。
+		discard := false
+		for i := range rs {
+			if rs[i].Transaction == "pending" || rs[i].Transaction == "unknown" {
+				rs[i].Transaction = "unknown"
+				discard = true
+			}
+		}
+		if discard {
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		}
+	}
+	return rs, err
 }
 
 func isConnError(err error) bool {
@@ -423,8 +442,15 @@ func (cl *Client) runOne(ctx context.Context, conn *sql.Conn, dbName, id, stmt s
 		defer stop()
 	}
 	r := Result{SQL: stmt}
+	// PostgreSQL 在失败事务里执行 COMMIT 也能返回成功，实际执行的是回滚。
+	if postgresProtocol(kind) && (FirstWord(kind, stmt) == "COMMIT" || FirstWord(kind, stmt) == "END") && pgTxStatus(conn) == 'E' {
+		r.Transaction = "rolled_back"
+	}
 	fail := func(err error) (Result, error) {
 		raw := err
+		if isConnError(raw) || ctx.Err() != nil {
+			r.Transaction = "unknown"
+		}
 		err = cl.explain(err)
 		r.Error = err.Error()
 		r.Code = ErrorCode(err)

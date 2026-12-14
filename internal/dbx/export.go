@@ -115,7 +115,7 @@ func (cl *Client) Export(ctx context.Context, dbName string, o ExportOptions, pr
 			return nil, errors.New("导出只能是一条查询")
 		}
 		q = stmts[0]
-		if !returnsRows(kind, q) {
+		if !stoppable(kind, q) || queryWrite(kind, q) {
 			return nil, errors.New("导出只能是查询（SELECT）")
 		}
 	}

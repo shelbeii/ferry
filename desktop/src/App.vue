@@ -21,6 +21,7 @@ import ConnectionView from './components/ConnectionView.vue'
 import McpApprovals from './components/McpApprovals.vue'
 import { completeRequest, requestKey } from './requestQueue'
 import { dbOpen, dbRequest } from './db'
+import { sweepQueryHistory } from './dbQueryHistory'
 import { activeSpeedTarget, speedTestDialog } from './speedtest'
 import { openUpdateDialog, startAutoCheck, updater } from './update'
 
@@ -48,6 +49,13 @@ watch(browserRequest, (v) => v && (browserOpen.value = true))
 // 「数据库」：同样第一次打开后留着（标签页、查询内容还在）；和浏览器同一个位置，打开一个就收起另一个
 const DbDrawer = defineAsyncComponent(() => import('./components/db/DbDrawer.vue'))
 const dbUsed = ref(false)
+// 数据库抽屉按需加载，过期历史即使没有重新打开抽屉也要清理。
+let historyTimer = 0
+onMounted(() => {
+  sweepQueryHistory()
+  historyTimer = window.setInterval(sweepQueryHistory, 60000)
+})
+onBeforeUnmount(() => clearInterval(historyTimer))
 watch(dbOpen, (v) => {
   if (!v) return
   dbUsed.value = true

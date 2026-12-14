@@ -268,8 +268,8 @@ func TestSessionSkipsPingWhenRecentAndRetriesStaleReadOnly(t *testing.T) {
 	execBefore := st.execCount
 	st.mu.Unlock()
 	res, err = cl.Query(context.Background(), "app", "UPDATE users SET name = 'bob'", QueryOptions{Session: "q1"})
-	if err != nil {
-		t.Fatal(err)
+	if err == nil {
+		t.Fatal("写语句遇 EOF 必须返回批次失败")
 	}
 	if len(res) != 1 || res[0].Error == "" {
 		t.Fatalf("写语句遇 EOF 不应重试伪装成功：%+v", res)

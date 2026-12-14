@@ -209,13 +209,13 @@ func live(t *testing.T, name, addr string) {
 	if st, _ := DesignSQL(kind, dbName, designOf(ti2), ti2); len(st) != 0 {
 		t.Fatalf("改后再读，没改却生成了语句：%q", st)
 	}
-	// 查询窗口：多条语句、会话保留、出错不影响后面
+	// 纯查询默认继续，保留前后两条查询结果，同时向调用方报告批次失败。
 	q := "SELECT 1 AS a; SELECT * FROM " + TableName(kind, dbName, schema, "nope") + "; SELECT COUNT(*) FROM " + TableName(kind, dbName, schema, "member")
 	rs, err := cl.Query(ctx, dbName, q, QueryOptions{Session: "s1"})
-	if err != nil {
-		t.Fatal(err)
+	if err == nil || !strings.Contains(err.Error(), "成功 2，失败 1，跳过 0") {
+		t.Fatalf("查询部分失败未正确上报：%v", err)
 	}
-	if len(rs) != 3 || rs[0].Rows[0][0] != "1" || rs[1].Error == "" || rs[2].Rows[0][0] != "2" {
+	if len(rs) != 3 || rs[0].State != "success" || rs[0].Rows[0][0] != "1" || rs[1].State != "failed" || rs[1].Error == "" || rs[2].State != "success" || rs[2].Rows[0][0] != "2" {
 		t.Fatalf("查询结果：%+v", rs)
 	}
 	t.Log("错误：", rs[1].Error, rs[1].Code)

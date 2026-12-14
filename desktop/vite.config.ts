@@ -1,6 +1,7 @@
 import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import { existsSync, readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 
 const pkg = JSON.parse(readFileSync('package.json', 'utf8')) as { version: string }
 
@@ -8,6 +9,7 @@ const pkg = JSON.parse(readFileSync('package.json', 'utf8')) as { version: strin
 // 在普通浏览器里调试时，开发桥接（scripts/dev-bridge.mjs）的令牌只在 dev 模式注入；构建产物里为空。
 export default defineConfig(({ command }) => ({
   plugins: [vue()],
+  resolve: { alias: { 'vitest-environment-vue-client': fileURLToPath(new URL('./vitest-vue-client.mjs', import.meta.url)) } },
   clearScreen: false,
   server: { port: 1420, strictPort: true },
   envPrefix: ['VITE_', 'TAURI_'],

@@ -7,14 +7,15 @@ import { CaretRight, VideoPlay, CircleClose, Clock, Download, Delete, DocumentCh
 import DbGrid from './DbGrid.vue'
 import { createSqlEditor, type SqlEditor } from '../../editor/sqlEditor'
 import {
-  dbCall, dbRun, confirmSql, sqlDangers, closeDbSession, dbCapabilities,
+  dbCall, dbRun, confirmSql, sqlCheck, closeDbSession, dbCapabilities, QueryBatchError,
   type DbConn, type DbResult, type DbDatabase, type DbTable, type DbTableInfo, type DbExplainResult,
 } from '../../db'
 import { startTask } from '../../state'
 import { pickSaveFile, reveal } from '../../platform'
+import { clearQueryHistory, queryHistory, recordQuery, setDrafts, setHistoryPolicy, sweepQueryHistory, type Hist, type HistoryPolicy } from '../../dbQueryHistory'
 
 const props = defineProps<{ conn: DbConn; db: string; sql: string; sid: string; /** 保存过的查询的名称 */ saved?: string; dirty?: boolean }>()
-const emit = defineEmits<{ 'update:sql': [sql: string]; 'update:db': [db: string]; /** 保存（Ctrl+S）：as 为 true 是「另存为」 */ save: [as: boolean] }>()
+const emit = defineEmits<{ 'update:sql': [sql: string]; 'update:db': [db: string]; drafts: []; /** 保存（Ctrl+S）：as 为 true 是「另存为」 */ save: [as: boolean] }>()
 
 function onKey(e: KeyboardEvent) {
   if ((e.ctrlKey || e.metaKey) && (e.key === 's' || e.key === 'S')) {
@@ -33,6 +34,9 @@ const databases = ref<DbDatabase[]>([])
 const running = ref(false)
 const explaining = ref(false)
 const refreshingSnap = ref(false)
+const busy = computed(() => running.value || explaining.value || refreshingSnap.value)
+const continueOnError = ref(false)
+let requestSeq = 0
 const results = shallowRef<DbResult[]>([])
 const explainResult = shallowRef<DbExplainResult | null>(null)
 const showExplainRaw = ref(false)
@@ -45,20 +49,10 @@ const split = ref(Number(localStorage.getItem('ferry.db.split')) || 45)
 const isDark = () => document.documentElement.classList.contains('dark')
 let observer: MutationObserver | null = null
 
-interface Hist { sql: string; db: string; at: number; ok: boolean; ms: number }
-const histKey = computed(() => `ferry.db.history.${props.conn.id}`)
-const history = ref<Hist[]>([])
-function loadHistory() {
-  try { history.value = JSON.parse(localStorage.getItem(histKey.value) || '[]') } catch { history.value = [] }
-}
-function pushHistory(h: Hist) {
-  const list = [h, ...history.value.filter((x) => x.sql !== h.sql)].slice(0, 200)
-  history.value = list
-  try { localStorage.setItem(histKey.value, JSON.stringify(list)) } catch { /* 存不下就算了 */ }
-}
-function clearHistory() {
-  history.value = []
-  localStorage.removeItem(histKey.value)
+const history = computed(() => queryHistory(props.conn.id))
+function toggleDrafts(enabled: boolean) {
+  setDrafts(history.value, enabled)
+  emit('drafts')
 }
 
 // 表与列名补全缓存：先立即喂表名，随后在后台按小批次拉取前 30 张表的列名更新 CodeMirror SQL 补全
@@ -104,95 +98,145 @@ async function loadCompletion() {
 }
 
 async function loadDatabases() {
+  const conn = props.conn
   try {
-    databases.value = (await dbCall<{ databases: DbDatabase[] }>(props.conn, 'databases', undefined)).databases
+    const r = await dbCall<{ databases: DbDatabase[] }>(conn, 'databases', undefined)
+    if (conn === props.conn) databases.value = r.databases
   } catch { /* 选择框里先只有当前库 */ }
 }
 
-watch(dbName, (v) => {
-  emit('update:db', v)
-  closeDbSession(props.conn.id, props.sid)
-  void loadCompletion()
-})
+function invalidate() {
+  requestSeq++
+  cancel?.()
+  cancel = null
+  running.value = explaining.value = refreshingSnap.value = false
+}
+
+watch(() => props.db, db => { dbName.value = db }, { flush: 'sync' })
+watch([dbName, () => props.conn, () => props.conn.id, () => props.sid, () => history.value.generation],
+  ([db, conn], [prevDb, prevConn, prevId, prevSid]) => {
+    invalidate()
+    results.value = []
+    error.value = ''
+    explainResult.value = null
+    continueOnError.value = false
+    completionSeq++
+    columnCache.clear()
+    if (db !== prevDb && db !== props.db) emit('update:db', db)
+    if (conn !== prevConn || db !== prevDb || props.sid !== prevSid || conn.id !== prevId) {
+      closeDbSession(prevId, prevSid)
+      if (conn !== prevConn) {
+        databases.value = []
+        void loadDatabases()
+      }
+      void loadCompletion()
+    }
+  }, { flush: 'sync' })
 
 async function run(text: string) {
   const sql = text.trim()
-  if (!sql || running.value || explaining.value) return
-  if (!props.conn.readOnly) {
-    let dangers: string[]
-    try {
-      dangers = await sqlDangers(props.conn, { sql })
-    } catch (e) {
-      error.value = (e as Error).message
-      return
-    }
-    if (dangers.length && !(await confirmSql(props.conn, '确认执行', [sql], { note: '查询窗口里的语句直接执行，没有撤销。' }))) return
-  }
+  if (!sql || busy.value) return
   running.value = true
   error.value = ''
-  const started = Date.now()
+  const seq = ++requestSeq
+  const conn = { ...props.conn, via: props.conn.via && { ...props.conn.via } }
   const db = dbName.value
-  const r = dbRun<{ results: DbResult[] }>(props.conn, 'query', db, { sql, session: props.sid, max: 1000 })
-  cancel = r.cancel
+  const session = props.sid
+  const cont = !conn.readOnly && continueOnError.value
+  const hist = history.value
+  const revision = hist.revision
+  const preflight = new AbortController()
+  cancel = () => preflight.abort()
   try {
-    const out = await r.done
+    if (!conn.readOnly) {
+      const { dangers, count } = await sqlCheck(conn, { sql })
+      if (seq !== requestSeq) return
+      if (dangers.length || (cont && count > 1)) {
+        const target = db || conn.database || (conn.kind === 'sqlite' ? 'main' : '未选库，使用连接默认库')
+        const ok = await confirmSql(conn, `确认执行 · ${target}`, [sql], {
+          signal: preflight.signal,
+          note: cont && count > 1
+            ? '已选择遇错继续。即使中途失败，后续语句仍会执行，部分改动可能生效。'
+            : '遇错停止后续语句。已执行的改动不会自动撤销。',
+        })
+        if (!ok || seq !== requestSeq) return
+      }
+    }
+    const started = Date.now()
+    const r = dbRun<{ results: DbResult[] }>(conn, 'query', db, {
+      sql, session, max: 1000, stop: !conn.readOnly && !cont, continueOnError: cont,
+    })
+    cancel = r.cancel
+    const out = await r.done.catch((e) => {
+      if (e instanceof QueryBatchError) return { results: e.results }
+      throw e
+    })
+    if (seq !== requestSeq) return
     results.value = out.results
+    explainResult.value = null
     resultDb.value = db
     totalMs.value = Date.now() - started
-    const firstRows = out.results.findIndex((x) => x.columns?.length)
-    const firstErr = out.results.findIndex((x) => x.error)
-    active.value = firstErr >= 0 ? 'msg' : firstRows >= 0 ? String(firstRows) : 'msg'
-    pushHistory({ sql, db, at: Date.now(), ok: firstErr < 0, ms: totalMs.value })
-    // 改了结构：清空对应缓存并刷新补全
-    if (out.results.some((x) => /^\s*(CREATE|DROP|ALTER|RENAME)\b/i.test(x.sql))) {
+    const firstRows = out.results.findIndex(x => x.columns?.length)
+    active.value = batchFailed.value || hasTransaction.value || firstRows < 0 ? 'msg' : String(firstRows)
+    recordQuery(hist, revision, { sql, db, at: Date.now(), ok: !batchFailed.value, ms: totalMs.value })
+    if (out.results.some(x => x.state === 'success' && /^\s*(CREATE|DROP|ALTER|RENAME)\b/i.test(x.sql))) {
       columnCache.clear()
       void loadCompletion()
     }
   } catch (e) {
+    if (seq !== requestSeq) return
     error.value = (e as Error).message
     results.value = []
   } finally {
-    running.value = false
-    cancel = null
+    if (seq === requestSeq) {
+      running.value = false
+      cancel = null
+    }
   }
 }
 
 async function runExplain() {
-  if (!editor || running.value || explaining.value) return
+  if (!editor || busy.value) return
   const sql = (editor.selection() || editor.current()).trim()
   if (!sql) {
     ElMessage.warning('请先输入或选中要分析的 SELECT 语句')
     return
   }
+  const seq = ++requestSeq
   explaining.value = true
   error.value = ''
-  const db = dbName.value
-  const r = dbRun<DbExplainResult>(props.conn, 'explain', db, { sql })
-  cancel = r.cancel
   try {
-    explainResult.value = await r.done
+    const r = dbRun<DbExplainResult>(props.conn, 'explain', dbName.value, { sql })
+    cancel = r.cancel
+    const result = await r.done
+    if (seq !== requestSeq) return
+    explainResult.value = result
     showExplainRaw.value = false
     active.value = 'explain'
   } catch (e) {
-    error.value = (e as Error).message
+    if (seq === requestSeq) error.value = (e as Error).message
   } finally {
-    explaining.value = false
-    cancel = null
+    if (seq === requestSeq) {
+      explaining.value = false
+      cancel = null
+    }
   }
 }
 
 async function refreshRemoteSnapshot() {
-  if (!isRemoteSQLite.value || refreshingSnap.value) return
+  if (!isRemoteSQLite.value || busy.value) return
+  const seq = ++requestSeq
   refreshingSnap.value = true
   try {
     await dbCall(props.conn, 'sqlite-refresh', 'main')
+    if (seq !== requestSeq) return
     columnCache.clear()
     ElMessage.success('已从服务器拉取最新 SQLite 快照')
     void loadCompletion()
   } catch (e) {
-    ElMessage.error((e as Error).message)
+    if (seq === requestSeq) ElMessage.error((e as Error).message)
   } finally {
-    refreshingSnap.value = false
+    if (seq === requestSeq) refreshingSnap.value = false
   }
 }
 
@@ -205,23 +249,39 @@ function runAll() {
   void run(editor.selection() || editor.view.state.doc.toString())
 }
 function stop() {
-  cancel?.()
+  invalidate()
+  error.value = '已请求停止。已提交到数据库的改动可能生效，请核实后再执行。'
 }
 
 function useHistory(h: Hist) {
+  if (busy.value) return
   editor?.setDoc(h.sql)
   if (h.db !== dbName.value) dbName.value = h.db
   editor?.focus()
 }
 
-const rowResults = computed(() => results.value.map((r, i) => ({ r, i })).filter((x) => x.r.columns?.length))
+const rowResults = computed(() => results.value.map((r, i) => ({ r, i })).filter(x => x.r.columns?.length && !x.r.error && x.r.state !== 'skipped'))
+const batchFailed = computed(() => results.value.some(r => r.error || r.state === 'failed' || r.state === 'skipped'))
+const hasTransaction = computed(() => results.value.some(r => r.transaction))
+const txText = { pending: '事务未结束，请在当前窗口提交或回滚', committed: '已提交', rolled_back: '已回滚', unknown: '事务结果需核实' }
+const summary = computed(() => {
+  const failed = results.value.filter(r => r.error || r.state === 'failed').length
+  const skipped = results.value.filter(r => r.state === 'skipped').length
+  return `成功 ${results.value.length - failed - skipped}，失败 ${failed}，跳过 ${skipped}`
+})
+function canExport(r: DbResult) {
+  return r.canExport && !busy.value && !batchFailed.value && !hasTransaction.value
+}
 const hasAnyOutput = computed(() => results.value.length > 0 || !!explainResult.value)
 
 async function exportResult(r: DbResult, format: 'csv' | 'sql') {
+  if (!canExport(r)) return
+  const seq = requestSeq
+  const { id, name } = props.conn
   const db = resultDb.value
   const out = await pickSaveFile('导出查询结果', `查询结果.${format}`, format === 'csv' ? 'CSV 表格' : 'SQL 文件', [format])
-  if (!out) return
-  startTask(`导出 ${props.conn.name} 的查询结果`, ['db', 'export', props.conn.id, db], (t) => {
+  if (!out || seq !== requestSeq) return
+  startTask(`导出 ${name} 的查询结果`, ['db', 'export', id, db], (t) => {
     if (t.status === 'ok') {
       ElMessage.success({ message: `已导出到 ${out}`, duration: 4000 })
       void reveal(out)
@@ -258,7 +318,6 @@ function timeText(at: number) {
 }
 
 onMounted(() => {
-  loadHistory()
   editor = createSqlEditor({
     parent: host.value!,
     doc: props.sql,
@@ -277,7 +336,7 @@ onBeforeUnmount(() => {
   completionSeq++
   observer?.disconnect()
   editor?.view.destroy()
-  cancel?.()
+  invalidate()
   closeDbSession(props.conn.id, props.sid)
 })
 
@@ -287,15 +346,16 @@ defineExpose({ focus: () => editor?.focus(), insert: (s: string) => { if (editor
 <template>
   <div class="q" @keydown.capture="onKey">
     <div class="bar">
-      <el-select v-if="conn.kind !== 'sqlite'" v-model="dbName" size="small" filterable class="dbsel" :placeholder="conn.kind === 'mysql' ? '选库' : '库'">
+      <el-select v-if="conn.kind !== 'sqlite'" v-model="dbName" :disabled="busy" size="small" filterable class="dbsel" :placeholder="conn.kind === 'mysql' ? '选库' : '库'">
         <el-option v-if="dbName && !databases.some((d) => d.name === dbName)" :value="dbName" :label="dbName" />
         <el-option v-for="d in databases" :key="d.name" :value="d.name" :label="d.name" />
       </el-select>
-      <el-button size="small" type="primary" :icon="CaretRight" :loading="running" :disabled="explaining" @click="runCurrent">执行当前句</el-button>
-      <el-button size="small" :icon="VideoPlay" :disabled="running || explaining" @click="runAll">全部执行</el-button>
-      <el-button size="small" :icon="DataAnalysis" :loading="explaining" :disabled="running" title="只读分析当前 SELECT 语句的执行计划与索引命中" @click="runExplain">执行计划</el-button>
+      <el-button size="small" type="primary" :icon="CaretRight" :loading="running" :disabled="busy" @click="runCurrent">执行当前句</el-button>
+      <el-button size="small" :icon="VideoPlay" :disabled="busy" @click="runAll">全部执行</el-button>
+      <el-checkbox v-if="!conn.readOnly" v-model="continueOnError" size="small" :disabled="busy" title="默认遇错停止。继续执行可能使部分改动生效。">遇错继续</el-checkbox>
+      <el-button size="small" :icon="DataAnalysis" :loading="explaining" :disabled="busy" title="只读分析当前 SELECT 语句的执行计划与索引命中" @click="runExplain">执行计划</el-button>
       <el-button v-if="running || explaining" size="small" type="danger" :icon="CircleClose" @click="stop">停止</el-button>
-      <el-button v-if="isRemoteSQLite" size="small" :icon="Refresh" :loading="refreshingSnap" @click="refreshRemoteSnapshot">刷新远端快照</el-button>
+      <el-button v-if="isRemoteSQLite" size="small" :icon="Refresh" :loading="refreshingSnap" :disabled="busy" @click="refreshRemoteSnapshot">刷新远端快照</el-button>
       <span class="keys">Ctrl+Enter 执行光标所在语句（或选区），F9 执行全部</span>
       <span class="grow" />
       <el-tag v-if="isRemoteSQLite" size="small" type="warning">远端只读快照</el-tag>
@@ -309,18 +369,26 @@ defineExpose({ focus: () => editor?.focus(), insert: (s: string) => { if (editor
       <el-tooltip v-else :show-after="HOVER_DELAY" content="存到这台电脑上，左边库下面的「查询」里能找到（Ctrl+S）" placement="bottom">
         <el-button size="small" :icon="DocumentChecked" @click="emit('save', false)">保存</el-button>
       </el-tooltip>
-      <el-popover role="dialog" placement="bottom-end" :width="560" trigger="click">
+      <el-popover role="dialog" placement="bottom-end" :width="560" trigger="click" @show="sweepQueryHistory">
         <template #reference>
-          <el-button size="small" :icon="Clock">历史</el-button>
+          <el-button size="small" :icon="Clock" :title="history.drafts ? '本机保留未关闭的查询标签' : '退出后不保留标签草稿，需要保留请手动保存或在历史中开启标签恢复'">历史</el-button>
         </template>
         <div class="hist">
           <div class="hist-head">
-            <span>最近执行的（这台电脑上，最多 200 条）</span>
-            <el-button link size="small" :icon="Delete" :disabled="!history.length" @click="clearHistory">清空</el-button>
+            <span>{{ conn.name }} · 最多 200 条</span>
+            <el-select size="small" style="width: 140px" aria-label="查询历史保留期限" :model-value="history.policy" @change="(p: HistoryPolicy) => setHistoryPolicy(history, p)">
+              <el-option value="off" label="不记录" />
+              <el-option value="session" label="仅本次会话" />
+              <el-option v-for="days in [1, 7, 30]" :key="days" :value="String(days)" :label="`本机保留 ${days} 天`" />
+            </el-select>
+            <el-button link size="small" :icon="Delete" :disabled="!history.entries.length" @click="clearQueryHistory(history)">清空历史</el-button>
           </div>
-          <el-empty v-if="!history.length" description="还没有执行过" :image-size="50" />
+          <div class="meta">按天保留会将历史中的 SQL 原文明文保存到本机。清空历史不影响标签、手动保存的查询和审计。</div>
+          <el-checkbox size="small" :model-value="history.drafts" @change="(v: unknown) => toggleDrafts(!!v)">在本机恢复未关闭的标签（含 SQL 明文，关闭此项即删除本机草稿）</el-checkbox>
+          <div v-if="history.storageError" class="m-err">本机存储异常，无法确认历史或草稿已保存或清除。</div>
+          <el-empty v-if="!history.entries.length" :description="history.policy === 'off' ? '此连接不记录执行历史' : '暂无执行历史'" :image-size="50" />
           <ul v-else>
-            <li v-for="h in history" :key="h.at" @click="useHistory(h)">
+            <li v-for="h in history.entries" :key="h.at" @click="useHistory(h)">
               <code :class="{ bad: !h.ok }">{{ shortSql(h.sql) }}</code>
               <span class="meta">{{ timeText(h.at) }} · {{ h.db || '（没选库）' }} · {{ h.ms }} 毫秒</span>
             </li>
@@ -333,14 +401,17 @@ defineExpose({ focus: () => editor?.focus(), insert: (s: string) => { if (editor
       <div class="splitter" @mousedown="startSplit" />
       <div class="results">
         <el-alert v-if="error" type="error" :closable="false" :title="error" class="err" />
-        <div v-else-if="!hasAnyOutput" class="hint">{{ running ? '正在执行…' : explaining ? '正在分析执行计划…' : '执行结果显示在这里' }}</div>
+        <div v-else-if="!hasAnyOutput" class="hint">
+          <span v-if="running || explaining">{{ running ? '正在执行…' : '正在分析执行计划…' }}</span>
+          <span v-else>执行结果显示在这里{{ history.drafts ? '' : '。退出后不保留草稿，按 Ctrl+S 保存查询。' }}</span>
+        </div>
         <el-tabs v-else v-model="active" type="card" class="rtabs">
           <el-tab-pane v-for="x in rowResults" :key="x.i" :name="String(x.i)" :label="resultLabel(x.r, x.i)">
             <div class="rpane">
               <div class="rbar">
                 <code class="rsql" :title="x.r.sql">{{ shortSql(x.r.sql) }}</code>
                 <span class="meta">{{ x.r.ms }} 毫秒</span>
-                <el-dropdown trigger="click" @command="(f: 'csv' | 'sql') => exportResult(x.r, f)">
+                <el-dropdown v-if="canExport(x.r)" trigger="click" @command="(f: 'csv' | 'sql') => exportResult(x.r, f)">
                   <el-button link size="small" :icon="Download">导出全部</el-button>
                   <template #dropdown>
                     <el-dropdown-menu>
@@ -349,6 +420,7 @@ defineExpose({ focus: () => editor?.focus(), insert: (s: string) => { if (editor
                     </el-dropdown-menu>
                   </template>
                 </el-dropdown>
+                <span v-else-if="!busy" class="meta">此批次不支持重新执行导出</span>
               </div>
               <div class="rgrid"><DbGrid :columns="x.r.columns ?? []" :rows="x.r.rows ?? []" /></div>
             </div>
@@ -404,14 +476,17 @@ defineExpose({ focus: () => editor?.focus(), insert: (s: string) => { if (editor
           </el-tab-pane>
           <el-tab-pane v-if="results.length" name="msg" :label="`消息（${results.length} 条，${totalMs} 毫秒）`">
             <div class="msgs">
-              <div v-for="(r, i) in results" :key="i" class="msg" :class="{ bad: r.error }">
-                <code>{{ shortSql(r.sql) }}</code>
-                <div v-if="r.error" class="m-err">出错{{ r.code ? `（${r.code}）` : '' }}：{{ r.error }}</div>
-                <div v-else class="m-ok">
+              <div :class="batchFailed ? 'm-err' : 'meta'">{{ resultDb }} · {{ summary }}{{ batchFailed && !conn.readOnly ? '。已执行的改动可能生效，请核实后再重试。' : '' }}</div>
+              <div v-for="(r, i) in results" :key="i" class="msg">
+                <code>#{{ i + 1 }} {{ shortSql(r.sql) }}</code>
+                <div v-if="r.state === 'skipped'" class="meta">已跳过，未执行</div>
+                <div v-else-if="r.error" class="m-err">出错{{ r.code ? `（${r.code}）` : '' }}：{{ r.error }}</div>
+                <div v-else :class="r.transaction && r.transaction !== 'committed' ? 'meta' : 'm-ok'">
                   <template v-if="r.columns?.length">返回 {{ r.rows?.length ?? 0 }} 行{{ r.more ? '（只显示前 1000 行）' : '' }}</template>
                   <template v-else>成功{{ r.affected !== undefined ? `，影响 ${r.affected} 行` : '' }}{{ r.lastId ? `，新行的自增 ID 是 ${r.lastId}` : '' }}</template>
                   · {{ r.ms }} 毫秒
                 </div>
+                <div v-if="r.transaction" class="meta">{{ txText[r.transaction] }}</div>
               </div>
             </div>
           </el-tab-pane>

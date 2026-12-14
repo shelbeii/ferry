@@ -868,14 +868,18 @@ func (cl *Client) stopStmt(dbName, id string) {
 
 // pgInTx PostgreSQL 的这条连接在用户自己开的事务里（停语句会让整个事务作废，要先设保存点）。
 func pgInTx(conn *sql.Conn) bool {
-	in := false
+	return pgTxStatus(conn) == 'T'
+}
+
+func pgTxStatus(conn *sql.Conn) byte {
+	var status byte
 	conn.Raw(func(dc any) error {
 		if c, ok := dc.(*stdlib.Conn); ok {
-			in = c.Conn().PgConn().TxStatus() == 'T'
+			status = c.Conn().PgConn().TxStatus()
 		}
 		return nil
 	})
-	return in
+	return status
 }
 
 // DropSession 会话出错断开了：下次重新建。

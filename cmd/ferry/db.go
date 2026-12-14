@@ -53,29 +53,30 @@ func waitBgAudit(timeout time.Duration) {
 // 新填的密码在 FERRY_DB_NEW_PASSWORD；已保存的连接没记住的密码在 FERRY_DB_PASSWORD_<连接 ID>。
 
 type dbReq struct {
-	Schema  string       `json:"schema"`
-	Table   string       `json:"table"`
-	Where   string       `json:"where"`
-	Filters []dbx.Filter `json:"filters"`
-	Sorts   []dbx.Sort   `json:"sorts"`
-	Tables  []string     `json:"tables"` // dump：导出哪些表（空 = 全部）
-	Data    bool         `json:"data"`   // dump：也导出数据
-	Detail  bool         `json:"detail"` // tables：多读自增值、修改时间等（「对象」列表）
-	Offset  int          `json:"offset"`
-	Limit   int          `json:"limit"`
-	Session string       `json:"session"`
-	SQL     string       `json:"sql"`
-	Stmts   []string     `json:"stmts"`
-	DBCheck string       `json:"dbCheck"` // 审批时展示的连接配置
-	Changes []dbx.Change `json:"changes"`
-	Design  *dbx.Design  `json:"design"`
-	Op      string       `json:"op"`
-	Args    []string     `json:"args"`
-	Format  string       `json:"format"`
-	Out     string       `json:"out"`
-	Preview bool         `json:"preview"`
-	Max     int          `json:"max"`
-	Stop    bool         `json:"stop"`
+	Schema          string       `json:"schema"`
+	Table           string       `json:"table"`
+	Where           string       `json:"where"`
+	Filters         []dbx.Filter `json:"filters"`
+	Sorts           []dbx.Sort   `json:"sorts"`
+	Tables          []string     `json:"tables"` // dump：导出哪些表（空 = 全部）
+	Data            bool         `json:"data"`   // dump：也导出数据
+	Detail          bool         `json:"detail"` // tables：多读自增值、修改时间等（「对象」列表）
+	Offset          int          `json:"offset"`
+	Limit           int          `json:"limit"`
+	Session         string       `json:"session"`
+	SQL             string       `json:"sql"`
+	Stmts           []string     `json:"stmts"`
+	DBCheck         string       `json:"dbCheck"` // 审批时展示的连接配置
+	Changes         []dbx.Change `json:"changes"`
+	Design          *dbx.Design  `json:"design"`
+	Op              string       `json:"op"`
+	Args            []string     `json:"args"`
+	Format          string       `json:"format"`
+	Out             string       `json:"out"`
+	Preview         bool         `json:"preview"`
+	Max             int          `json:"max"`
+	Stop            bool         `json:"stop"`
+	ContinueOnError bool         `json:"continueOnError"`
 	// Redis
 	Scan       *dbx.RedisScan       `json:"scan"`
 	Get        *dbx.RedisGet        `json:"get"`
@@ -663,6 +664,9 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 		kind, obj := "db-exec", cn.Name
 		if cn.Kind == dbx.Redis {
 			kind = "redis-exec"
+		} else if cn.Kind != dbx.MongoDB && err != nil {
+			// 数据库错误可能回显口令、SQL 片段和冲突字段值。原错误只给当前调用方。
+			err = errors.New("SQL 操作失败，详见本次执行结果")
 		}
 		if db != "" {
 			obj += " / " + db
@@ -775,13 +779,17 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 		}
 		return out(map[string]any{"count": n})
 	case "query":
-		rs, err := cl.Query(ctx, db, req.SQL, dbx.QueryOptions{Session: req.Session, Max: req.Max, Stop: req.Stop})
-		if !cn.LimitedDesktop() || !cn.ReadOnly {
-			if writes := dbx.Writes(cn.Kind, req.SQL); len(writes) > 0 {
-				auditDB(strings.Join(writes, ";\n"), err)
+		rs, err := cl.Query(ctx, db, req.SQL, dbx.QueryOptions{Session: req.Session, Max: req.Max, Stop: req.Stop, ContinueOnError: req.ContinueOnError})
+		if !cn.ReadOnly {
+			if detail := dbx.QueryAudit(cn.Kind, rs); detail != "" {
+				auditDB(detail, err)
 			}
 		}
 		if err != nil {
+			if js != nil && len(rs) > 0 {
+				js.Result(false, map[string]any{"results": rs}, err)
+				return 1
+			}
 			return fail(err)
 		}
 		return out(map[string]any{"results": rs})
@@ -809,7 +817,11 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 		for _, s := range stmts {
 			sqls = append(sqls, s.Preview(cn.Kind))
 		}
-		auditDB(strings.Join(sqls, ";\n"), err)
+		detail := dbx.SQLSummary(cn.Kind, sqls)
+		if err == nil {
+			detail = fmt.Sprintf("已提交 rows=%d\n%s", r.Affected, detail)
+		}
+		auditDB(detail, err)
 		if err != nil {
 			return fail(err)
 		}
@@ -846,7 +858,7 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 			return fail(errors.New("没有要执行的语句"))
 		}
 		rs, err := cl.Exec(ctx, db, req.Stmts)
-		auditDB(strings.Join(req.Stmts, ";\n"), err)
+		auditDB(dbx.ExecAudit(cn.Kind, req.Stmts, rs, err))
 		if err != nil {
 			return fail(err)
 		}
@@ -869,7 +881,11 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 		if err == nil && !r.OK {
 			err = engine.AIExecError(r)
 		}
-		auditDB(strings.Join(req.Stmts, ";\n"), err)
+		if cn.Kind == dbx.Redis || cn.Kind == dbx.MongoDB {
+			auditDB(strings.Join(req.Stmts, ";\n"), err)
+		} else {
+			auditDB(dbx.SQLSummary(cn.Kind, req.Stmts), err)
+		}
 		if err != nil {
 			return fail(err)
 		}
@@ -1072,7 +1088,7 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 		return out(map[string]any{"sql": def})
 	case "routine-save": // routine 为空是新建
 		err := cl.SaveRoutine(ctx, db, req.Routine, req.SQL)
-		auditDB(req.SQL, err)
+		auditDB(dbx.SQLSummary(cn.Kind, []string{req.SQL}), err)
 		if err != nil {
 			return fail(err)
 		}
@@ -1094,7 +1110,7 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 		return out(map[string]any{"sql": def})
 	case "trigger-save": // trigger 为空是新建
 		err := cl.SaveTrigger(ctx, db, req.Trigger, req.SQL)
-		auditDB(req.SQL, err)
+		auditDB(dbx.SQLSummary(cn.Kind, []string{req.SQL}), err)
 		if err != nil {
 			return fail(err)
 		}

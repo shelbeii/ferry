@@ -9,6 +9,7 @@ import DbBrowseTable from './DbBrowseTable.vue'
 import DbMongoDocuments from './DbMongoDocuments.vue'
 import DbObjects from './DbObjects.vue'
 import DbQuery from './DbQuery.vue'
+import { queryHistory, queryTabsKey, setDrafts } from '../../dbQueryHistory'
 import DbRoutineEditor from './DbRoutine.vue'
 import DbTriggerEditor from './DbTrigger.vue'
 import DbDesign from './DbDesign.vue'
@@ -1019,22 +1020,23 @@ function onDesignSaved(t: Tab, name: string, schema?: string) {
   }
 }
 
-// 查询标签的内容存在这台电脑上，下次打开还在
-const TABS_KEY = 'ferry.db.queries'
+// 标签恢复独立于执行历史。未开启恢复时，编辑器内容只留在当前窗口。
 let saveTimer = 0
 function saveTabs() {
   clearTimeout(saveTimer)
   saveTimer = window.setTimeout(() => {
-    const qs = tabs.value.filter((t) => t.kind === 'query').map((t) => ({ conn: t.conn.id, db: t.db, sql: t.sql ?? '', title: t.title, saved: t.saved, savedDb: t.savedDb, savedSql: t.savedSql }))
-    try { localStorage.setItem(TABS_KEY, JSON.stringify(qs)) } catch { /* 存不下就算了 */ }
+    const qs = tabs.value.filter((t) => t.kind === 'query' && queryHistory(t.conn.id).drafts).map((t) => ({ conn: t.conn.id, db: t.db, sql: t.sql ?? '', title: t.title, saved: t.saved, savedDb: t.savedDb, savedSql: t.savedSql }))
+    try { localStorage.setItem(queryTabsKey, JSON.stringify(qs)) } catch { ElMessage.warning('查询标签未能保存到本机') }
   }, 500)
 }
 function restoreTabs() {
   try {
-    const qs = JSON.parse(localStorage.getItem(TABS_KEY) || '[]') as { conn: string; db: string; sql: string; title: string; saved?: string; savedDb?: string; savedSql?: string }[]
+    const qs = JSON.parse(localStorage.getItem(queryTabsKey) || '[]') as { conn: string; db: string; sql: string; title: string; saved?: string; savedDb?: string; savedSql?: string }[]
     for (const q of qs) {
       const conn = dbConns.value.find((c) => c.id === q.conn)
       if (!conn) continue
+      // 沿用已经存在的标签，避免升级时丢失尚未手动保存的草稿。
+      if (!queryHistory(q.conn).drafts) setDrafts(queryHistory(q.conn), true)
       const sid = `q${Date.now().toString(36)}${++qn}`
       tabs.value.push({ key: 'q:' + sid, kind: 'query', title: q.title || nextQueryTitle(tabs.value.map((t) => t.title)), conn, db: q.db, sql: q.sql, sid, saved: q.saved, savedDb: q.savedDb, savedSql: q.savedSql })
     }
@@ -1334,9 +1336,10 @@ async function doAction(d: TreeData, k: string) {
       return
     case 'remove':
       try {
-        await ElMessageBox.confirm(`删除连接「${d.conn.name}」？只删 Ferry 里保存的连接和密码，不动数据库。`, '删除连接', { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' })
+        await ElMessageBox.confirm(`删除连接「${d.conn.name}」？会同时清除密码、查询历史和标签草稿。数据库和审计记录会保留。`, '删除连接', { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' })
       } catch { return }
-      for (const t of tabs.value.filter((x) => x.conn.id === d.conn.id)) await closeTab(t.key)
+      await closeTabs(tabs.value.filter((x) => x.conn.id === d.conn.id).map(t => t.key))
+      if (tabs.value.some(t => t.conn.id === d.conn.id)) return
       await removeDbConn(d.conn.id)
       treeKey.value++
       return
@@ -1758,6 +1761,7 @@ function nodeIcon(d: TreeData) {
                   :saved="t.saved"
                   :dirty="queryDirty(t)"
                   @save="(as: boolean) => saveQueryTab(t, as)"
+                  @drafts="saveTabs"
                   @update:sql="(s: string) => { t.sql = s; saveTabs() }"
                   @update:db="(d: string) => { t.db = d; saveTabs() }"
                 />
