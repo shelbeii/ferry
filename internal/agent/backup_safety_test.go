@@ -364,7 +364,8 @@ func TestBackupRestoreProcessExit(t *testing.T) {
 	cmd := exec.Command(os.Args[0], "-test.run=^TestBackupRestoreProcessExit$")
 	cmd.Dir = f.root
 	cmd.Stdin = &archive
-	cmd.Env = append(os.Environ(), "FERRY_TEST_BACKUP_CHILD=restore-exit")
+	// 设置 Dir 后再取子进程环境，让 Getwd 保留归档使用的路径（如 macOS 的 /var 而非 /private/var）。
+	cmd.Env = append(cmd.Environ(), "FERRY_TEST_BACKUP_CHILD=restore-exit")
 	if output, err := cmd.CombinedOutput(); err == nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 47 {
 		t.Fatalf("unexpected exit %v: %s", err, output)
 	}
