@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { formatFileOwner, sortFileEntries } from './fileSort'
 import type { FileEntry } from './ferry'
 
@@ -52,4 +52,17 @@ describe('文件列表排序与属主格式', () => {
     expect(formatFileOwner({ uid: 1001, gid: 1002 })).toBe('#1001:#1002')
     expect(formatFileOwner({})).toBe('')
   })
+})
+
+it('5 万项排序不在比较器里重复解析日期', () => {
+  const rows = Array.from({ length: 50000 }, (_, i) => mk({ name: '文件' + (50000 - i) }))
+  const parse = vi.spyOn(Date, 'parse')
+  try {
+    const sorted = sortFileEntries(rows, 'mtime', 'asc')
+    expect(parse).toHaveBeenCalledTimes(rows.length)
+    expect(sorted[1].name).toBe('文件2')
+    expect(sorted[49999]).toBe(rows[0])
+  } finally {
+    parse.mockRestore()
+  }
 })

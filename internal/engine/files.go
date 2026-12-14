@@ -234,6 +234,10 @@ func isBenignFileErr(err error) bool {
 
 // ListDir 列出目录；空路径使用登录用户的主目录，文件路径打开所在目录并返回定位项。
 func (e *Engine) ListDir(target, dir string) (*DirListing, error) {
+	return e.ListDirOrdered(target, dir, true)
+}
+
+func (e *Engine) ListDirOrdered(target, dir string, sorted bool) (*DirListing, error) {
 	var out DirListing
 	err := e.withReadClient(target, func(c *remote.FileClient, s *session) error {
 		out = DirListing{}
@@ -252,7 +256,7 @@ func (e *Engine) ListDir(target, dir string) (*DirListing, error) {
 		if err != nil {
 			return err
 		}
-		out.Path, out.Entries, err = c.ListDirContext(e.ctx(), targetDir)
+		out.Path, out.Entries, err = c.ListDirOrdered(e.ctx(), targetDir, sorted)
 		if err != nil {
 			return err
 		}

@@ -100,6 +100,11 @@ func (c *FileClient) ListDir(dir string) (string, []FileEntry, error) {
 
 // ListDirContext 支持取消信号的目录列表。
 func (c *FileClient) ListDirContext(ctx context.Context, dir string) (string, []FileEntry, error) {
+	return c.ListDirOrdered(ctx, dir, true)
+}
+
+// ListDirOrdered allows the desktop to apply its own locale-aware order once.
+func (c *FileClient) ListDirOrdered(ctx context.Context, dir string, sorted bool) (string, []FileEntry, error) {
 	if ctx.Err() != nil {
 		return "", nil, ErrCanceled
 	}
@@ -153,6 +158,9 @@ func (c *FileClient) ListDirContext(ctx context.Context, dir string) (string, []
 	})
 	if ctx.Err() != nil {
 		return dir, nil, ErrCanceled
+	}
+	if !sorted {
+		return dir, out, nil
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Dir != out[j].Dir {

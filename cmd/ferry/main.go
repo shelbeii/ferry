@@ -220,6 +220,7 @@ var boolFlags = map[string]bool{
 	"with-secrets":         true,
 	"sudo":                 true,
 	"as-sudo":              true,
+	"unsorted":             true,
 	"sudo-if-needed":       true,
 	"verify":               true,
 	"allow-public-perms":   true,
@@ -1163,7 +1164,7 @@ func filesCmd(e *engine.Engine, c *cli, cio *cliIO, js *ui.JSON, con *ui.Console
 		if len(rest) > 0 {
 			dir = rest[0]
 		}
-		l, err := e.ListDir(target, dir)
+		l, err := e.ListDirOrdered(target, dir, js == nil || !c.has("unsorted"))
 		if err != nil {
 			return fail(err)
 		}

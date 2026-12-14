@@ -7,7 +7,7 @@ import { bytes, call, ferry, FerryError, isSecretKind, type DirListing, type Err
 import { readCall, ReadCanceled, useReadRequests } from '../readRequests'
 import { validRemoteName } from '../fileNames'
 import { filePermissions, type FilePermissionInfo } from '../filePermissions'
-import { formatFileOwner, sortFileEntries, type FileSortDir, type FileSortKey } from '../fileSort'
+import { formatFileOwner, fileOrder, type FileSortDir, type FileSortKey } from '../fileSort'
 import { useFileSizes } from '../fileSizes'
 import { useHoverTip } from '../hoverTip'
 import { useVirtualRows } from '../virtualRows'
@@ -29,7 +29,7 @@ const home = ref('')
 const pathInput = ref('')
 const editingPath = ref(false)
 const breadcrumbs = computed(() => path.value.split('/').filter(Boolean).map((label, i, all) => ({ label, path: '/' + all.slice(0, i + 1).join('/') })))
-const entries = ref<FileEntry[]>([])
+const entries = shallowRef<FileEntry[]>([])
 const sizes = useFileSizes()
 const loading = ref(false)
 const error = ref('')
@@ -42,7 +42,7 @@ const canSetOwner = computed(() => elevated.value || identity.value === 'root')
 const identityText = computed(() => elevated.value ? 'sudo（root）' : identity.value)
 const fileArgs = (args: string[]) => [...args, ...(elevated.value ? ['--as-sudo'] : [])]
 /** 勾选的（按名字）；只算当前列表里有的 */
-const selectedNames = ref(new Set<string>())
+const selectedNames = shallowRef(new Set<string>())
 let selectAnchor: string | undefined
 const focusedName = ref<string>()
 const preview = ref<{ entry: FileEntry; dir: string }>()
@@ -64,20 +64,27 @@ function toggleSort(key: FileSortKey) {
     sortDir.value = key === 'name' ? 'asc' : 'desc'
   }
 }
-const allDirectoryEntries = computed(() => entries.value.filter((e) => !props.directoryOnly || e.dir))
+const allDirectoryEntries = computed(() => props.directoryOnly ? entries.value.filter(e => e.dir) : entries.value)
 const hiddenCount = computed(() => allDirectoryEntries.value.reduce((n, e) => n + (e.name.startsWith('.') ? 1 : 0), 0))
-const directoryEntries = computed(() => (showHidden.value ? allDirectoryEntries.value : allDirectoryEntries.value.filter((e) => !e.name.startsWith('.'))))
+const sorted = shallowRef<FileEntry[]>([])
+const sorting = ref(false)
+const names = computed(() => new Map(allDirectoryEntries.value.map(e => [e, e.name.toLowerCase()])))
+const directoryEntries = computed(() => showHidden.value ? sorted.value : sorted.value.filter(e => !e.name.startsWith('.')))
 const shownEntries = computed(() => {
   const q = query.value.trim().toLowerCase()
-  const list = q ? directoryEntries.value.filter((e) => e.name.toLowerCase().includes(q)) : directoryEntries.value
-  return sortFileEntries(list, sortKey.value, sortDir.value, (entry) => sizes.get(join(path.value, entry.name), entry)?.result?.bytes)
+  if (!q) return directoryEntries.value
+  const keys = names.value
+  return directoryEntries.value.filter(e => keys.get(e)?.includes(q))
 })
-const selected = computed(() => shownEntries.value.filter((row) => selectedNames.value.has(row.name)))
+const selected = computed(() => {
+  const picked = selectedNames.value
+  return picked.size ? shownEntries.value.filter(row => picked.has(row.name)) : []
+})
 const working = ref('')
 /** 正在删除的（完整路径）：删除在后台进行，别的文件夹照常能进、能操作 */
-const deleting = ref(new Set<string>())
+const deleting = shallowRef(new Set<string>())
 const isDeleting = (row: FileEntry) => deleting.value.has(join(path.value, row.name))
-const busy = computed(() => loading.value || !!working.value || !!xfer.value)
+const busy = computed(() => loading.value || sorting.value || !!working.value || !!xfer.value)
 type FileJob = 'upload' | 'download' | 'compress' | 'extract'
 const xfer = ref<{ kind: FileJob; what: string; file: string; done: number; total: number; kill: () => Promise<void> }>()
 const fileMenu = ref<DropdownInstance>()
@@ -106,6 +113,49 @@ let reopenPath: string | undefined
 let autoSudo = true
 
 const join = (dir: string, name: string) => (dir.endsWith('/') ? dir + name : dir + '/' + name)
+let sortDone = Promise.resolve()
+watch(() => {
+  const list = allDirectoryEntries.value
+  const values = sortKey.value === 'size'
+    ? list.map(e => e.dir ? sizes.get(join(path.value, e.name), e)?.result?.bytes ?? -1 : e.size)
+    : []
+  return { list, key: sortKey.value, dir: sortDir.value, values }
+}, ({ list, key, dir, values }, previous, onCleanup) => {
+  const fallback = () => Array.from(fileOrder(list, key, dir, values), i => list[i])
+  if (list.length < 5000 || typeof Worker === 'undefined') {
+    sorted.value = fallback()
+    sorting.value = false
+    return
+  }
+  if (list !== previous?.list) sorted.value = []
+  sorting.value = true
+  sortDone = new Promise<void>((resolve) => {
+    let worker: Worker | undefined
+    let active = true
+    const stop = () => {
+      active = false
+      worker?.terminate()
+      resolve()
+    }
+    onCleanup(stop)
+    const finish = (order?: Uint32Array) => {
+      if (!active) return
+      sorted.value = order ? Array.from(order, i => list[i]) : fallback()
+      sorting.value = false
+      stop()
+    }
+    try {
+      worker = new Worker(new URL('../fileSort.worker.ts', import.meta.url), { type: 'module' })
+      worker.onmessage = e => finish(e.data)
+      worker.onerror = () => finish()
+      const rows = list.map(e => ({ name: e.name, dir: e.dir, mtime: key === 'mtime' ? e.mtime : '' }))
+      worker.postMessage({ entries: rows, key, dir, sizes: values })
+    } catch {
+      finish()
+    }
+  })
+}, { immediate: true })
+
 const parent = computed(() => (path.value === '/' ? '' : path.value.replace(/\/[^/]+\/?$/, '') || '/'))
 const percent = computed(() => (xfer.value && xfer.value.total > 0 ? Math.min(100, Math.round((xfer.value.done / xfer.value.total) * 100)) : 0))
 const chosenDirectory = computed(() => {
@@ -164,7 +214,6 @@ watch(trustedTick, () => {
 // ---- 文件列表：只画看得见的行（目录里几千个文件时，全画出来打开、勾选、删除都要卡好几秒，整个 Ferry 跟着不动）
 // 单行紧凑布局（权限与属主浓缩为单行，悬停看完整中文详情），一屏可展示近两倍条目
 const ROW_HEIGHT = 42
-const rowPermissions = computed(() => shownEntries.value.map((e) => filePermissions(e)))
 const rowHeights = computed(() => shownEntries.value.map(() => ROW_HEIGHT))
 const scroller = ref<HTMLDivElement>()
 const head = ref<HTMLDivElement>()
@@ -174,7 +223,7 @@ const visibleRows = computed(() => {
   const list = shownEntries.value
   const out = []
   for (let i = start; i < end && i < list.length; i++) {
-    out.push({ row: list[i], index: i, top: virtual.offsets.value[i], height: rowHeights.value[i], permissions: rowPermissions.value[i] })
+    out.push({ row: list[i], index: i, top: virtual.offsets.value[i], height: rowHeights.value[i], permissions: filePermissions(list[i]) })
   }
   return out
 })
@@ -288,7 +337,7 @@ async function load(dir: string, initialFocus?: string, soft = false, asSudo = e
   requestedFocus = initialFocus
   loading.value = true
   waitTrust = false
-  const args = ['files', 'ls', props.target, ...(dir ? [dir] : []), '-c', props.config]
+  const args = ['files', 'ls', props.target, ...(dir ? [dir] : []), '-c', props.config, '--unsorted']
   try {
     const r = await listingReads.run('listing', async (signal) => {
       try {
@@ -333,6 +382,9 @@ async function load(dir: string, initialFocus?: string, soft = false, asSudo = e
       if (!samePath) virtual.scrollToTop()
     }
     const focus = r.focus || initialFocus
+    await nextTick()
+    while (sorting.value && seq === loadSeq && !disposed) await sortDone
+    if (seq !== loadSeq || disposed) return
     if (focus && shownEntries.value.some((entry) => entry.name === focus)) {
       focusedName.value = focus
       nextTick(() => {
@@ -365,7 +417,11 @@ function focusList() {
 }
 
 const canSelect = (row: FileEntry) => !busy.value && !isDeleting(row)
-const selectableCount = computed(() => (busy.value ? 0 : shownEntries.value.reduce((n, row) => n + (isDeleting(row) ? 0 : 1), 0)))
+const selectableCount = computed(() => {
+  if (busy.value) return 0
+  if (!deleting.value.size) return shownEntries.value.length
+  return shownEntries.value.reduce((n, row) => n + (isDeleting(row) ? 0 : 1), 0)
+})
 const allChecked = computed(() => selectableCount.value > 0 && selected.value.length >= selectableCount.value)
 
 /** 点复选框：勾上 / 取消；按住 Shift 时把上次点的那行到这行都设成一样 */
@@ -1096,7 +1152,7 @@ function toggleRemoteSearch() {
       </div>
     </div>
     <el-alert v-if="error" type="error" :closable="false" show-icon class="err" :title="error"><el-button link type="primary" @click="load(requestedPath, requestedFocus)">重试</el-button></el-alert>
-    <div v-loading="loading" class="list-wrap">
+    <div v-loading="loading || sorting" class="list-wrap">
       <div
         ref="scroller"
         class="list"
@@ -1173,7 +1229,7 @@ function toggleRemoteSearch() {
             </span>
           </div>
         </div>
-        <div v-if="!shownEntries.length && !loading" class="file-empty">{{ emptyText }}</div>
+        <div v-if="!shownEntries.length && !loading && !sorting" class="file-empty">{{ emptyText }}</div>
       </div>
     </div>
     <span v-if="!directoryOnly" :id="fileMenuLabel" hidden>文件操作</span>
