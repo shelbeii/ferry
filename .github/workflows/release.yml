@@ -156,12 +156,19 @@ jobs:
           go-version-file: go.mod
       - uses: actions/download-artifact@v7
         with:
-          path: files
-          merge-multiple: true
-      - name: 校验和
-        working-directory: files
+          pattern: '[Ff]erry-*'
+          path: artifacts
+      # 重跑时首轮的 E2E 日志包仍在。只从对应构建产物取发布文件，缺任一平台即停止。
+      - name: 收集各平台发布文件并生成校验和
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
         run: |
-          ls -l
+          mkdir files
+          cp "artifacts/ferry-windows/Ferry_${VERSION}_x64-setup.exe" \
+             "artifacts/Ferry-macos-aarch64-apple-darwin/Ferry_${VERSION}_aarch64.dmg" \
+             "artifacts/Ferry-macos-x86_64-apple-darwin/Ferry_${VERSION}_x64.dmg" \
+             artifacts/ferry-linux/ferry-linux-{amd64,arm64} files/
+          cd files
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: 版本绑定签名（防重放降级）
