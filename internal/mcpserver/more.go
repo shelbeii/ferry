@@ -74,56 +74,58 @@ type createTarget struct {
 }
 
 type createApp struct {
-	Name                   string            `json:"name"`
-	Type                   string            `json:"type" jsonschema:"java、binary、static、python、node（Node 服务端，不是前端）、dotnet、docker 或 compose"`
-	Workdir                string            `json:"workdir,omitempty" jsonschema:"构建的目录（相对项目目录）"`
-	Command                string            `json:"command,omitempty" jsonschema:"构建命令；空 = 不构建"`
-	Env                    map[string]string `json:"env,omitempty"`
-	Artifact               string            `json:"artifact,omitempty" jsonschema:"产物（相对项目目录）：jar、程序、前端的输出目录；python、node 是要上传的目录，dotnet 是发布的输出目录；docker / compose 不填"`
-	Files                  []createFile      `json:"files,omitempty" jsonschema:"java、binary、docker、compose：附带文件（程序要读的配置文件、证书目录等），部署时放到版本目录里，随版本走"`
-	Root                   string            `json:"root,omitempty" jsonschema:"应用单独的部署根目录（可选，默认跟随目标 root）"`
-	SharedBuild            bool              `json:"sharedBuild,omitempty"`
-	BuildGroup             string            `json:"buildGroup,omitempty"`
-	GroupCommand           string            `json:"groupCommand,omitempty"`
-	Module                 string            `json:"module,omitempty"`
-	Unit                   string            `json:"unit,omitempty" jsonschema:"自定义 systemd 单元名（可选）"`
-	Java                   string            `json:"java,omitempty" jsonschema:"服务器上 java 的路径（可选）"`
-	RuntimeJava            int               `json:"runtimeJava,omitempty" jsonschema:"由 Ferry 提供的 JDK 大版本，如 17"`
-	JvmArgs                []string          `json:"jvmArgs,omitempty"`
-	Args                   []string          `json:"args,omitempty"`
-	Port                   int               `json:"port,omitempty" jsonschema:"监听端口（健康检查、静态站点用）"`
-	Health                 string            `json:"health,omitempty" jsonschema:"tcp、http 或 none"`
-	HealthURL              string            `json:"healthUrl,omitempty"`
-	FileLogs               bool              `json:"fileLogs,omitempty"`
-	Link                   string            `json:"link,omitempty" jsonschema:"static（手工接入已有 nginx）：维护指向 running 的符号链接路径"`
-	Reload                 string            `json:"reload,omitempty" jsonschema:"static（手工接入已有 nginx）：切换后执行的重载命令"`
-	SiteDir                string            `json:"siteDir,omitempty" jsonschema:"static（接管已有站点）：服务器上已有 nginx/OpenResty 站点的网站目录（绝对路径或 ${变量}）"`
-	SiteHealthURL          string            `json:"siteHealthUrl,omitempty" jsonschema:"static（接管已有站点）：可选的首页 HTTP 健康检查地址"`
-	NginxInstance          string            `json:"nginxInstance,omitempty" jsonschema:"static（共用 nginx 实例）：实例名或 ${nginxInstance}"`
-	Domains                []string          `json:"domains,omitempty" jsonschema:"static：站点域名列表（同端口多站点时填写）"`
-	HTTPSDomains           []string          `json:"httpsDomains,omitempty" jsonschema:"后端/容器应用：启用 HTTPS 自动反代的域名列表"`
-	Proxy                  map[string]string `json:"proxy,omitempty" jsonschema:"static：路径前缀 → 后端地址"`
-	NoSPA                  bool              `json:"noSpa,omitempty"`
-	Exec                   []string          `json:"exec,omitempty" jsonschema:"python、node、dotnet：启动命令，每项一个参数；第一项须为绝对路径（可用 ${running} 表示服务器上运行中的版本目录）或 PATH 中的命令（如 node、dotnet），如 [\"${running}/.venv/bin/uvicorn\", \"main:app\", \"--host\", \"127.0.0.1\", \"--port\", \"8000\"]、[\"node\", \"${running}/dist/main.js\"]、[\"${running}/MyApp\"]"`
-	ServiceEnv             map[string]string `json:"serviceEnv,omitempty" jsonschema:"服务运行时的环境变量（如 PORT、ASPNETCORE_URLS、SPRING_PROFILES_ACTIVE）"`
-	Exclude                []string          `json:"exclude,omitempty" jsonschema:"python、node：不上传的文件（.venv、node_modules、.git 等默认就不传）"`
-	Registry               string            `json:"registry,omitempty" jsonschema:"python、node：服务器上装依赖用的镜像源（pip 的 index-url 或 npm registry；国内服务器建议填）"`
-	DockerBuild            string            `json:"dockerBuild,omitempty" jsonschema:"docker：本机 docker build 上下文目录（相对项目目录）"`
-	Dockerfile             string            `json:"dockerfile,omitempty" jsonschema:"docker：自定义 Dockerfile 路径（相对 dockerBuild）"`
-	DockerImage            string            `json:"dockerImage,omitempty" jsonschema:"docker：现成镜像名，或 build + transfer: registry 的推送目标"`
-	DockerTransfer         string            `json:"dockerTransfer,omitempty" jsonschema:"docker / compose：镜像传输方式（save 或 registry）"`
-	DockerPull             string            `json:"dockerPull,omitempty" jsonschema:"docker：镜像拉取策略（always、missing 或 never）"`
-	DockerPorts            []string          `json:"dockerPorts,omitempty" jsonschema:"docker：端口映射列表（如 [\"127.0.0.1:8080:8080\"]）"`
-	DockerVolumes          []string          `json:"dockerVolumes,omitempty" jsonschema:"docker：挂载卷列表（如 [\"${data}:/data\"]）"`
-	DockerNetwork          string            `json:"dockerNetwork,omitempty" jsonschema:"docker：容器网络（bridge / host / 自定义网络名）"`
-	DockerCommand          []string          `json:"dockerCommand,omitempty" jsonschema:"docker：覆盖容器启动命令参数（CMD）"`
-	DockerUser             string            `json:"dockerUser,omitempty" jsonschema:"docker：容器内运行用户（如 1000:1000）"`
-	ComposeFiles           []string          `json:"composeFiles,omitempty" jsonschema:"compose：compose 文件路径列表（相对项目目录，如 [\"compose.yaml\"]）"`
-	ComposeProject         string            `json:"composeProject,omitempty" jsonschema:"compose：docker compose -p 项目名（可选）"`
-	ComposePull            string            `json:"composePull,omitempty" jsonschema:"compose：纯 image 子服务拉取策略（always、missing 或 never）"`
-	ComposeProfiles        []string          `json:"composeProfiles,omitempty" jsonschema:"compose：启用的 --profile 列表"`
-	ComposeOneShotServices []string          `json:"composeOneShotServices,omitempty" jsonschema:"compose：允许正常退出（exit 0）的一次性初始化服务名列表（如 [\"migrate\"]）"`
-	ComposeSecretsServices []string          `json:"composeSecretsServices,omitempty" jsonschema:"compose：只向这些子服务注入应用密钥（不填 = 全部子服务）"`
+	Name                      string            `json:"name"`
+	Type                      string            `json:"type" jsonschema:"java、binary、static、python、node（Node 服务端，不是前端）、dotnet、docker 或 compose"`
+	Workdir                   string            `json:"workdir,omitempty" jsonschema:"构建的目录（相对项目目录）"`
+	Command                   string            `json:"command,omitempty" jsonschema:"构建命令；空 = 不构建"`
+	Env                       map[string]string `json:"env,omitempty"`
+	Artifact                  string            `json:"artifact,omitempty" jsonschema:"产物（相对项目目录）：jar、程序、前端的输出目录；python、node 是要上传的目录，dotnet 是发布的输出目录；docker / compose 不填"`
+	Files                     []createFile      `json:"files,omitempty" jsonschema:"java、binary、docker、compose：附带文件（程序要读的配置文件、证书目录等），部署时放到版本目录里，随版本走"`
+	Root                      string            `json:"root,omitempty" jsonschema:"应用单独的部署根目录（可选，默认跟随目标 root）"`
+	SharedBuild               bool              `json:"sharedBuild,omitempty"`
+	BuildGroup                string            `json:"buildGroup,omitempty"`
+	GroupCommand              string            `json:"groupCommand,omitempty"`
+	Module                    string            `json:"module,omitempty"`
+	Unit                      string            `json:"unit,omitempty" jsonschema:"自定义 systemd 单元名（可选）"`
+	Java                      string            `json:"java,omitempty" jsonschema:"服务器上 java 的路径（可选）"`
+	RuntimeJava               int               `json:"runtimeJava,omitempty" jsonschema:"由 Ferry 提供的 JDK 大版本，如 17"`
+	JvmArgs                   []string          `json:"jvmArgs,omitempty"`
+	Args                      []string          `json:"args,omitempty"`
+	Port                      int               `json:"port,omitempty" jsonschema:"监听端口（健康检查、静态站点用）"`
+	Health                    string            `json:"health,omitempty" jsonschema:"tcp、http 或 none"`
+	HealthURL                 string            `json:"healthUrl,omitempty"`
+	FileLogs                  bool              `json:"fileLogs,omitempty"`
+	Link                      string            `json:"link,omitempty" jsonschema:"static（手工接入已有 nginx）：维护指向 running 的符号链接路径"`
+	Reload                    string            `json:"reload,omitempty" jsonschema:"static（手工接入已有 nginx）：切换后执行的重载命令"`
+	SiteDir                   string            `json:"siteDir,omitempty" jsonschema:"static（接管已有站点）：服务器上已有 nginx/OpenResty 站点的网站目录（绝对路径或 ${变量}）"`
+	SiteHealthURL             string            `json:"siteHealthUrl,omitempty" jsonschema:"static（接管已有站点）：可选的首页 HTTP 健康检查地址"`
+	NginxInstance             string            `json:"nginxInstance,omitempty" jsonschema:"static（共用 nginx 实例）：实例名或 ${nginxInstance}"`
+	Domains                   []string          `json:"domains,omitempty" jsonschema:"static：站点域名列表（同端口多站点时填写）"`
+	HTTPSDomains              []string          `json:"httpsDomains,omitempty" jsonschema:"后端/容器应用：启用 HTTPS 自动反代的域名列表"`
+	Proxy                     map[string]string `json:"proxy,omitempty" jsonschema:"static：路径前缀 → 后端地址"`
+	NoSPA                     bool              `json:"noSpa,omitempty"`
+	Exec                      []string          `json:"exec,omitempty" jsonschema:"python、node、dotnet：启动命令，每项一个参数；第一项须为绝对路径（可用 ${running} 表示服务器上运行中的版本目录）或 PATH 中的命令（如 node、dotnet），如 [\"${running}/.venv/bin/uvicorn\", \"main:app\", \"--host\", \"127.0.0.1\", \"--port\", \"8000\"]、[\"node\", \"${running}/dist/main.js\"]、[\"${running}/MyApp\"]"`
+	ServiceEnv                map[string]string `json:"serviceEnv,omitempty" jsonschema:"服务运行时的环境变量（如 PORT、ASPNETCORE_URLS、SPRING_PROFILES_ACTIVE）"`
+	Exclude                   []string          `json:"exclude,omitempty" jsonschema:"python、node：不上传的文件（.venv、node_modules、.git 等默认就不传）"`
+	Registry                  string            `json:"registry,omitempty" jsonschema:"python、node：服务器上装依赖用的镜像源（pip 的 index-url 或 npm registry；国内服务器建议填）"`
+	DockerBuild               string            `json:"dockerBuild,omitempty" jsonschema:"docker：本机 docker build 上下文目录（相对项目目录）"`
+	Dockerfile                string            `json:"dockerfile,omitempty" jsonschema:"docker：自定义 Dockerfile 路径（相对 dockerBuild）"`
+	DockerImage               string            `json:"dockerImage,omitempty" jsonschema:"docker：现成镜像名，或 build + transfer: registry 的推送目标"`
+	DockerTransfer            string            `json:"dockerTransfer,omitempty" jsonschema:"docker / compose：镜像传输方式（save 或 registry）"`
+	DockerPull                string            `json:"dockerPull,omitempty" jsonschema:"docker：镜像拉取策略（always、missing 或 never）"`
+	DockerPorts               []string          `json:"dockerPorts,omitempty" jsonschema:"docker：端口映射列表（如 [\"127.0.0.1:8080:8080\"]）"`
+	DockerVolumes             []string          `json:"dockerVolumes,omitempty" jsonschema:"docker：挂载卷列表（如 [\"${data}:/data\"]）"`
+	DockerNetwork             string            `json:"dockerNetwork,omitempty" jsonschema:"docker：容器网络（bridge / host / 自定义网络名）"`
+	DockerCommand             []string          `json:"dockerCommand,omitempty" jsonschema:"docker：覆盖容器启动命令参数（CMD）"`
+	DockerUser                string            `json:"dockerUser,omitempty" jsonschema:"docker：容器内运行用户（如 1000:1000）"`
+	ComposeFiles              []string          `json:"composeFiles,omitempty" jsonschema:"compose：compose 文件路径列表（相对项目目录，如 [\"compose.yaml\"]）"`
+	ComposeProject            string            `json:"composeProject,omitempty" jsonschema:"compose：docker compose -p 项目名（可选）"`
+	ComposePull               string            `json:"composePull,omitempty" jsonschema:"compose：纯 image 子服务拉取策略（always、missing 或 never）"`
+	ComposeProfiles           []string          `json:"composeProfiles,omitempty" jsonschema:"compose：启用的 --profile 列表"`
+	ComposeOneShotServices    []string          `json:"composeOneShotServices,omitempty" jsonschema:"compose：允许正常退出（exit 0）的一次性初始化服务名列表（如 [\"migrate\"]）"`
+	ComposeCompletionServices []string          `json:"composeCompletionServices,omitempty" jsonschema:"必须成功退出后才能就绪的服务"`
+	ComposeOptionalServices   []string          `json:"composeOptionalServices,omitempty" jsonschema:"排除在就绪检查之外的服务"`
+	ComposeSecretsServices    []string          `json:"composeSecretsServices,omitempty" jsonschema:"compose：只向这些子服务注入应用密钥（不填 = 全部子服务）"`
 }
 
 type createFile struct {

@@ -82,14 +82,16 @@ func (d *Docker) NeedsLocalDocker() bool {
 
 // Compose type: compose 应用的编排设置。
 type Compose struct {
-	File            StringList `yaml:"file"`            // compose 文件路径（相对 ferry.yaml），支持单个或多个
-	Project         string     `yaml:"project"`         // docker compose -p 项目名，默认跟随 service.unit 去 .service
-	Profiles        []string   `yaml:"profiles"`        // --profile
-	Transfer        string     `yaml:"transfer"`        // 本地 build 服务的传输方式：save（默认）| registry
-	Pull            string     `yaml:"pull"`            // 纯 image 服务拉取策略：always | missing（默认）| never
-	StopTimeout     *Duration  `yaml:"stopTimeout"`     // docker compose down --timeout，默认 30s
-	SecretsServices []string   `yaml:"secretsServices"` // 注入应用密钥的服务名；空 = 全部服务
-	OneShotServices []string   `yaml:"oneShotServices"` // 允许 exit 0 退出的一次性初始化服务名
+	File               StringList `yaml:"file"`            // compose 文件路径（相对 ferry.yaml），支持单个或多个
+	Project            string     `yaml:"project"`         // docker compose -p 项目名，默认跟随 service.unit 去 .service
+	Profiles           []string   `yaml:"profiles"`        // --profile
+	Transfer           string     `yaml:"transfer"`        // 本地 build 服务的传输方式：save（默认）| registry
+	Pull               string     `yaml:"pull"`            // 纯 image 服务拉取策略：always | missing（默认）| never
+	StopTimeout        *Duration  `yaml:"stopTimeout"`     // docker compose down --timeout，默认 30s
+	SecretsServices    []string   `yaml:"secretsServices"` // 注入应用密钥的服务名；空 = 全部服务
+	OneShotServices    []string   `yaml:"oneShotServices"` // 允许 exit 0 退出的一次性初始化服务名
+	CompletionServices []string   `yaml:"completionServices"`
+	OptionalServices   []string   `yaml:"optionalServices"`
 }
 
 // TransferOr Compose 本地构建服务的镜像传输方式（默认 save）。
@@ -508,9 +510,20 @@ func checkComposeApp(f *File, a *App, where string, units map[string]string, bad
 			bad("%s：compose.secretsServices[%d]（%q）不是有效的服务名", where, i, svc)
 		}
 	}
-	for i, svc := range c.OneShotServices {
-		if !reComposeSvc.MatchString(svc) {
-			bad("%s：compose.oneShotServices[%d]（%q）不是有效的服务名", where, i, svc)
+	roles := map[string]string{}
+	for _, group := range []struct {
+		name     string
+		services []string
+	}{
+		{"oneShotServices", c.OneShotServices}, {"completionServices", c.CompletionServices}, {"optionalServices", c.OptionalServices},
+	} {
+		for i, svc := range group.services {
+			if !reComposeSvc.MatchString(svc) {
+				bad("%s：compose.%s[%d]（%q）不是有效的服务名", where, group.name, i, svc)
+			} else if prev := roles[svc]; prev != "" {
+				bad("%s：compose.%s 与 %s 重复指定服务 %q", where, group.name, prev, svc)
+			}
+			roles[svc] = group.name
 		}
 	}
 	if len(s.EnvFile) > 0 {

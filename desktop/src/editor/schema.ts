@@ -277,6 +277,8 @@ const compose = obj('Docker Compose', '多服务 Compose 栈编排与镜像传�
   stopTimeout: dur('停止超时', 'docker compose down --timeout 优雅等待时长，1s～10m', { default: '30s', min: 1, max: 600 }),
   secretsServices: list('注入密钥的服务', '将 service.secrets 经 env_file 注入到哪些服务；不填 = 全部服务'),
   oneShotServices: list('一次性服务', '允许正常退出（退出码 0）的初始化/迁移服务名，就绪检查和告警不会把它们误判为停机'),
+  completionServices: list('须完成的服务', '所有启用的副本都以退出码 0 结束后才放行，适用于迁移任务'),
+  optionalServices: list('可选服务', '不参与就绪检查的服务名，不能与另两种一次性服务重复'),
 }, { appTypes: ['compose'], required: ['compose'] })
 
 const nonContainer = ['java', 'binary', 'static', 'python', 'node', 'dotnet']

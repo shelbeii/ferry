@@ -62,15 +62,17 @@ func composeSpecFromApp(f *config.File, t *config.Target, a *config.App, sc *con
 	}
 
 	cs := &proto.ComposeSpec{
-		Project:         proj,
-		Files:           relFiles,
-		Profiles:        profiles,
-		Transfer:        c.TransferOr(),
-		Pull:            c.PullOr(),
-		StopTimeoutSec:  c.StopTimeoutSec(),
-		SecretsServices: append([]string{}, c.SecretsServices...),
-		OneShotServices: append([]string{}, c.OneShotServices...),
-		Env:             env,
+		Project:            proj,
+		Files:              relFiles,
+		Profiles:           profiles,
+		Transfer:           c.TransferOr(),
+		Pull:               c.PullOr(),
+		StopTimeoutSec:     c.StopTimeoutSec(),
+		SecretsServices:    append([]string{}, c.SecretsServices...),
+		OneShotServices:    append([]string{}, c.OneShotServices...),
+		CompletionServices: slices.Clone(c.CompletionServices),
+		OptionalServices:   slices.Clone(c.OptionalServices),
+		Env:                env,
 	}
 
 	// 仅在本地文件均存在时尽力解析（支持 plan / preflight / changes）；真正 deploy 时在 prepareComposeItem 严格校验。
@@ -145,6 +147,12 @@ func composeUnitText(f *config.File, t *config.Target, a *config.App, sc *config
 	hdr := fmt.Sprintf("# project=%s app=%s target=%s type=compose composeProject=%s", f.Project, a.Name, t.Name, cs.Project)
 	if len(cs.OneShotServices) > 0 {
 		hdr += " oneShot=" + strings.Join(cs.OneShotServices, ",")
+	}
+	if len(cs.CompletionServices) > 0 {
+		hdr += " completion=" + strings.Join(cs.CompletionServices, ",")
+	}
+	if len(cs.OptionalServices) > 0 {
+		hdr += " optional=" + strings.Join(cs.OptionalServices, ",")
 	}
 	if dly := svc.AutostartDelay; svc.AutostartOn() && dly != nil {
 		hdr += fmt.Sprintf(" bootDelay=%d", int(dly.Std().Seconds()))
@@ -223,6 +231,13 @@ func (e *Engine) prepareComposeItem(p *targetPlan, it *item, o DeployOptions, tm
 	}
 	// 用最新解析结果更新 spec，确保 agent 拿到的服务列表和暴露端口准确无误。
 	it.spec.Compose.AllServices = analysis.AllServices
+	for _, group := range [][]string{c.CompletionServices, c.OptionalServices, c.OneShotServices} {
+		for _, name := range group {
+			if !slices.Contains(analysis.AllServices, name) {
+				return fmt.Errorf("%s：Compose 就绪规则中的服务 %q 未定义", a.Name, name)
+			}
+		}
+	}
 	it.spec.Compose.BuildServices = nil
 	for _, bs := range analysis.BuildServices {
 		it.spec.Compose.BuildServices = append(it.spec.Compose.BuildServices, bs.Name)

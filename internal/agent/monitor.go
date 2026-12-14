@@ -577,9 +577,9 @@ func (a *Agent) monitorCheckFull(entries []monitorEntry, st *monitorState) ([]fi
 					probeFindings[i] = append(probeFindings[i], finding{proto.MonitorProblem{Key: "health:" + ap.unit, Level: "bad", Text: fmt.Sprintf("应用 %s 在运行，但健康检查不通过：%v", ap.app, err)}, ap.ek})
 				}
 			}
-			if proj, oneShot := unitComposeInfo(ap.path); proj != "" {
-				if _, ok, prob := a.checkComposeHealth(proj, oneShot); !ok {
-					probeFindings[i] = append(probeFindings[i], finding{proto.MonitorProblem{Key: "compose:" + ap.unit, Level: "bad", Text: fmt.Sprintf("应用 %s（Compose 栈 %s）：%s", ap.app, proj, prob)}, ap.ek})
+			if spec := unitComposeInfo(ap.path); spec.Project != "" {
+				if _, ok, prob := a.checkComposeHealth(&spec, nil); !ok {
+					probeFindings[i] = append(probeFindings[i], finding{proto.MonitorProblem{Key: "compose:" + ap.unit, Level: "bad", Text: fmt.Sprintf("应用 %s（Compose 栈 %s）：%s", ap.app, spec.Project, prob)}, ap.ek})
 				}
 			}
 		})

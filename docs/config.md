@@ -563,6 +563,8 @@ apps:
       pull: missing                       # 纯 image: 子服务的拉取策略：always | missing | never
       secretsServices: [api, worker]      # 仅向指定子服务注入 service.secrets（不写 = 全部）
       oneShotServices: [migrate]          # 允许以退出码 0 正常退出的初始化服务
+      completionServices: [seed]         # 须全部成功退出，运行中不放行
+      optionalServices: [debug]          # 不参与就绪判断。三组须互斥，仅检查启用的服务及其副本
     service:
       env:
         TAG: v1
@@ -572,7 +574,9 @@ apps:
 
 - Compose 文件按原文打包进每个版本目录，保留 Compose 自身的 `${VAR}` 插值语义；`service.env` 写入 `.ferry-compose.env`（自动转义 `$`），`service.secrets` 写入独立 `.ferry-compose-runtime.env`（不经 Compose 插值、支持 `ferry secrets push` 独立轮换）。
 - 为避免回滚和跨版本切换时数据丢失，Compose 文件中的相对路径挂载禁止逃逸项目目录或直接挂载数据目录：持久数据请改用 `${data}/...`、命名卷或宿主机绝对路径；相对路径配置文件需通过 `artifact.files` 随版本分发。
-- Ferry 会自动生成 `.ferry-compose.yaml` 覆盖文件，为所有子服务加上 `dev.ferry.*` 托管标签与有界日志配置，并锁定本地构建服务的镜像 ID。就绪判断和监控告警会自动检查所有常驻子服务运行正常且未处于 `unhealthy` 状态。
+- Ferry 会自动生成 `.ferry-compose.yaml` 覆盖文件，为所有子服务加上 `dev.ferry.*` 托管标签与有界日志配置，并锁定本地构建服务的镜像 ID。
+- 部署和状态查询通过 `docker compose config --format json` 获取当前启用的服务和副本数，跳过未启用的 profile、零副本和可选服务。常驻服务必须运行且健康检查不能处于 `starting` 或 `unhealthy`。至少保留一个参与检查的服务。
+- 若应用必须等数据库迁移结束，请把迁移服务列入 `completionServices`，并为 `service.health.timeout` 预留足够的迁移时间。`oneShotServices` 仍接受运行中的任务，只有退出时才要求退出码为 0。以上三组名单中的服务不能重名。
 
 ### static
 

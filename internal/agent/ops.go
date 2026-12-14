@@ -853,7 +853,11 @@ func (a *Agent) appStatus(s *proto.AppSpec, nginx func() (string, error)) proto.
 		if s.Type == proto.TypeCompose && s.Compose != nil {
 			st.Container = s.Compose.Project
 			if p.Active == "active" {
-				svcs, ok, prob := a.checkComposeHealth(s.Compose.Project, s.Compose.OneShotServices)
+				expected, configErr := a.composeExpected(s)
+				svcs, ok, prob := a.checkComposeHealth(s.Compose, expected)
+				if configErr != nil {
+					ok, prob = false, configErr.Error()
+				}
 				st.ComposeServices = svcs
 				if listen := composeListenAddrs(svcs); len(listen) > 0 {
 					st.Listen = listen

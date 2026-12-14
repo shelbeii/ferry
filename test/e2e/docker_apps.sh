@@ -54,6 +54,11 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "--seed" {
+		time.Sleep(4*time.Second)
+		fmt.Println("seed-complete")
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "--oneshot" {
 		fmt.Println("oneshot-done", os.Getenv("JOB_TAG"))
 		return
@@ -352,6 +357,14 @@ services:
       - "${data}:/data"
     environment:
       - STACK_ENV=${STACK_ENV}
+  seed:
+    image: ferry-e2e-base:local
+    command: ["--seed"]
+    deploy:
+      replicas: 2
+  debug:
+    image: ferry-e2e-base:local
+    profiles: ["debug"]
   migrate:
     image: ferry-e2e-base:local
     command: ["--oneshot"]
@@ -376,6 +389,7 @@ apps:
       pull: missing
       secretsServices: [api]
       oneShotServices: [migrate]
+      completionServices: [seed]
       stopTimeout: 10s
     service:
       env:
@@ -388,6 +402,8 @@ cmp_sec1='  compose-s3cr$t`"\'\''-v1  '
 cmp_sec2='compose-s3cr$t-v2'
 t "部署 Compose 栈 v1（本地 build + oneShot migrate + secrets + \${data}）" ok '部署完成' -- \
   FC_secret FERRY_SECRET_STACK_CMP_SECRET cmp_sec1 deploy dhost stack -v -y
+t "应用探针可提前通过，部署成功时两个 seed 副本必须都已正常退出" ok '' -- dx 'test "$(docker ps -aq --filter label=com.docker.compose.service=seed --filter exited=0 | wc -l)" -eq 2'
+t "未启用的 debug profile 不启动" ok '' -- dx 'test -z "$(docker ps -aq --filter label=com.docker.compose.service=debug)"'
 t "Compose api 返回 UP cmp-v1" ok 'UP cmp-v1' -- dx "curl -fsS http://127.0.0.1:18621/health"
 t "Compose api 收到未转义的原始密钥（保留 \$、反引号、引号与首尾空格）" ok '' -- expect_digest 18621 CMP_SECRET cmp_sec1
 cmp_status=$(FC status dhost stack --json 2>&1)
@@ -399,6 +415,8 @@ t "Compose 按子服务 api 读取容器日志" ok 'docker-demo listening' -- FC
 t "Compose 按子服务 api 搜索关键字日志" ok 'docker-demo listening' -- FC logs dhost stack --service api --grep listening
 t "Compose 按子服务 migrate 读取一次性任务日志" ok 'oneshot-done' -- FC logs dhost stack --service migrate -n 20
 t "禁止将 .ferry-compose-runtime.env 作为应用日志读取" fail '' -- FC logs dhost stack --log .ferry-compose-runtime.env
+t "移除一个已完成的 seed 副本" ok '' -- dx 'docker rm "$(docker ps -aq --filter label=com.docker.compose.service=seed | head -n 1)"'
+t "Compose status 检出缺少 seed 副本" ok '副本数不符' -- FC status dhost stack --json
 
 # 修改顶层再发布 Compose v2，验证增量层复用与回滚
 printf 'cmp-v2\n' > "$OUT/compose/version.txt"

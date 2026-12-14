@@ -93,12 +93,14 @@ type AppSpec struct {
 	DockerCommand  []string `json:"dockerCommand,omitempty"`
 	DockerUser     string   `json:"dockerUser,omitempty"`
 	// compose
-	ComposeFiles           []string `json:"composeFiles,omitempty"`
-	ComposeProject         string   `json:"composeProject,omitempty"`
-	ComposePull            string   `json:"composePull,omitempty"`
-	ComposeProfiles        []string `json:"composeProfiles,omitempty"`
-	ComposeOneShotServices []string `json:"composeOneShotServices,omitempty"`
-	ComposeSecretsServices []string `json:"composeSecretsServices,omitempty"`
+	ComposeFiles              []string `json:"composeFiles,omitempty"`
+	ComposeProject            string   `json:"composeProject,omitempty"`
+	ComposePull               string   `json:"composePull,omitempty"`
+	ComposeProfiles           []string `json:"composeProfiles,omitempty"`
+	ComposeOneShotServices    []string `json:"composeOneShotServices,omitempty"`
+	ComposeCompletionServices []string `json:"composeCompletionServices,omitempty"`
+	ComposeOptionalServices   []string `json:"composeOptionalServices,omitempty"`
+	ComposeSecretsServices    []string `json:"composeSecretsServices,omitempty"`
 }
 
 // FileSpec 一个附带文件或目录。
@@ -312,6 +314,8 @@ func Generate(s Spec, configPath string) (string, error) {
 				}
 				list(&b, 3, "profiles", a.ComposeProfiles)
 				list(&b, 3, "oneShotServices", a.ComposeOneShotServices)
+				list(&b, 3, "completionServices", a.ComposeCompletionServices)
+				list(&b, 3, "optionalServices", a.ComposeOptionalServices)
 				list(&b, 3, "secretsServices", a.ComposeSecretsServices)
 			}
 			if len(files) > 0 {

@@ -23,8 +23,10 @@ apps.[].build.lock
 apps.[].build.shell
 apps.[].build.workdir
 apps.[].compose
+apps.[].compose.completionServices
 apps.[].compose.file
 apps.[].compose.oneShotServices
+apps.[].compose.optionalServices
 apps.[].compose.profiles
 apps.[].compose.project
 apps.[].compose.pull

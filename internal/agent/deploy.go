@@ -1091,6 +1091,14 @@ func lastLines(s string, n int) []string {
 
 // waitReady 等健康检查通过（并稳定 StableSec 秒）。进程退出（failed / inactive / auto-restart / 主进程号变化）立即判失败。
 func (a *Agent) waitReady(s *proto.AppSpec, unit string) error {
+	var expected map[string]int
+	if s.Type == proto.TypeCompose && s.Compose != nil {
+		var err error
+		expected, err = a.composeExpected(s)
+		if err != nil {
+			return err
+		}
+	}
 	h := s.Health
 	timeout := time.Duration(h.TimeoutSec) * time.Second
 	if timeout <= 0 {
@@ -1137,7 +1145,7 @@ func (a *Agent) waitReady(s *proto.AppSpec, unit string) error {
 		}
 		healthy := p.Active == "active"
 		if healthy && s.Type == proto.TypeCompose && s.Compose != nil {
-			if _, ok, prob := a.checkComposeHealth(s.Compose.Project, s.Compose.OneShotServices); !ok {
+			if _, ok, prob := a.checkComposeHealth(s.Compose, expected); !ok {
 				healthy, lastErr = false, errors.New(prob)
 			}
 		}

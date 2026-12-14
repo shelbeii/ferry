@@ -132,18 +132,20 @@ type DockerSpec struct {
 
 // ComposeSpec type: compose 应用在目标服务器上的完整描述。
 type ComposeSpec struct {
-	Project         string            `json:"project"`                   // docker compose -p 项目名
-	Files           []string          `json:"files"`                     // 版本目录内的相对 compose 文件路径
-	Profiles        []string          `json:"profiles,omitempty"`        // --profile
-	Transfer        string            `json:"transfer,omitempty"`        // save | registry
-	Pull            string            `json:"pull,omitempty"`            // always | missing | never
-	StopTimeoutSec  int               `json:"stopTimeoutSec,omitempty"`  // docker compose down --timeout
-	SecretsServices []string          `json:"secretsServices,omitempty"` // 注入应用密钥的服务名（空 = 全部）
-	OneShotServices []string          `json:"oneShotServices,omitempty"` // 允许 exit 0 的一次性初始化服务
-	BuildServices   []string          `json:"buildServices,omitempty"`   // 本机构建的服务名列表
-	AllServices     []string          `json:"allServices,omitempty"`     // compose 栈中的全部服务名（供 override 注入标签/日志限制）
-	ExposedPorts    []string          `json:"exposedPorts,omitempty"`    // 检测到的非回环暴露端口
-	Env             map[string]string `json:"env,omitempty"`             // service.env（写入 .ferry-compose.env 供 compose 插值）
+	Project            string            `json:"project"`                   // docker compose -p 项目名
+	Files              []string          `json:"files"`                     // 版本目录内的相对 compose 文件路径
+	Profiles           []string          `json:"profiles,omitempty"`        // --profile
+	Transfer           string            `json:"transfer,omitempty"`        // save | registry
+	Pull               string            `json:"pull,omitempty"`            // always | missing | never
+	StopTimeoutSec     int               `json:"stopTimeoutSec,omitempty"`  // docker compose down --timeout
+	SecretsServices    []string          `json:"secretsServices,omitempty"` // 注入应用密钥的服务名（空 = 全部）
+	OneShotServices    []string          `json:"oneShotServices,omitempty"` // 允许 exit 0 的一次性初始化服务
+	CompletionServices []string          `json:"completionServices,omitempty"`
+	OptionalServices   []string          `json:"optionalServices,omitempty"`
+	BuildServices      []string          `json:"buildServices,omitempty"` // 本机构建的服务名列表
+	AllServices        []string          `json:"allServices,omitempty"`   // compose 栈中的全部服务名（供 override 注入标签/日志限制）
+	ExposedPorts       []string          `json:"exposedPorts,omitempty"`  // 检测到的非回环暴露端口
+	Env                map[string]string `json:"env,omitempty"`           // service.env（写入 .ferry-compose.env 供 compose 插值）
 }
 
 // DockerRelease 一次发布中单个 Docker 镜像的交付描述。

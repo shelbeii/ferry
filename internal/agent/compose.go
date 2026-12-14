@@ -475,18 +475,60 @@ func parseComposePS(raw string) ([]proto.ComposeServiceStatus, error) {
 	return out, nil
 }
 
-// checkComposeHealth 校验 Compose 栈全部子服务的运行状态与健康状态。
-// oneShotServices 允许以 ExitCode 0 退出；其余常驻服务必须处于 running 且不能为 unhealthy / starting。
-func (a *Agent) checkComposeHealth(project string, oneShot []string) ([]proto.ComposeServiceStatus, bool, string) {
-	svcs, err := a.composePS(project)
+// 使用与 up 完全相同的覆盖、变量和 profile。输出可能含密钥，不回显也不落盘。
+func (a *Agent) composeExpected(s *proto.AppSpec) (map[string]int, error) {
+	out, err := a.Sys.Shell(buildComposeCommand(s.Compose, a.runningDir(s.Name))+" config --format json 2>/dev/null", 15*time.Second)
+	var model struct {
+		Services map[string]struct {
+			Scale  *int
+			Deploy struct{ Replicas *int }
+		}
+	}
+	if err != nil || json.Unmarshal([]byte(out), &model) != nil || len(model.Services) == 0 {
+		return nil, fmt.Errorf("无法读取启用的 Compose 服务与副本数，请检查 compose config --format json")
+	}
+	expected := map[string]int{}
+	for name, svc := range model.Services {
+		n := 1
+		if svc.Scale != nil {
+			n = *svc.Scale
+		} else if svc.Deploy.Replicas != nil {
+			n = *svc.Deploy.Replicas
+		}
+		if n < 0 {
+			return nil, fmt.Errorf("服务 %s 副本数无效", name)
+		}
+		if n > 0 && !slices.Contains(s.Compose.OptionalServices, name) {
+			expected[name] = n
+		}
+	}
+	if len(expected) == 0 {
+		return nil, fmt.Errorf("没有参与就绪检查的 Compose 服务")
+	}
+	return expected, nil
+}
+
+func (a *Agent) checkComposeHealth(c *proto.ComposeSpec, expected map[string]int) ([]proto.ComposeServiceStatus, bool, string) {
+	svcs, err := a.composePS(c.Project)
 	if err != nil {
 		return nil, false, fmt.Sprintf("查询 Compose 容器状态失败：%v", err)
 	}
 	if len(svcs) == 0 {
 		return nil, false, "Compose 栈中尚未启动任何容器"
 	}
+	counts := map[string]int{}
 	for _, sv := range svcs {
-		if slices.Contains(oneShot, sv.Service) {
+		if (expected != nil && expected[sv.Service] == 0) || slices.Contains(c.OptionalServices, sv.Service) {
+			continue
+		}
+		counts[sv.Service]++
+		if slices.Contains(c.CompletionServices, sv.Service) {
+			if sv.State == "exited" && sv.ExitCode == 0 {
+				continue
+			}
+			return svcs, false, fmt.Sprintf("服务 %s 尚未成功完成（%s，退出码 %d）", sv.Service, sv.State, sv.ExitCode)
+		}
+		if slices.Contains(c.OneShotServices, sv.Service) {
 			if sv.State == "exited" && sv.ExitCode == 0 {
 				continue
 			}
@@ -503,6 +545,11 @@ func (a *Agent) checkComposeHealth(project string, oneShot []string) ([]proto.Co
 		}
 		if sv.Health == "starting" {
 			return svcs, false, fmt.Sprintf("服务 %s 健康检查启动中（starting）", sv.Service)
+		}
+	}
+	for name, n := range expected {
+		if counts[name] != n {
+			return svcs, false, fmt.Sprintf("服务 %s 副本数不符（实际 %d，期望 %d）", name, counts[name], n)
 		}
 	}
 	return svcs, true, ""
@@ -535,7 +582,7 @@ func (a *Agent) composeDiagHints(s *proto.AppSpec) []string {
 	var out []string
 	for _, sv := range svcs {
 		if sv.State != "running" {
-			if slices.Contains(s.Compose.OneShotServices, sv.Service) && sv.State == "exited" && sv.ExitCode == 0 {
+			if (slices.Contains(s.Compose.OneShotServices, sv.Service) || slices.Contains(s.Compose.CompletionServices, sv.Service)) && sv.State == "exited" && sv.ExitCode == 0 {
 				continue
 			}
 			out = append(out, fmt.Sprintf("（Compose 服务 %s 状态：%s，退出码 %d）", sv.Service, sv.State, sv.ExitCode))
@@ -558,7 +605,13 @@ func (a *Agent) composeRuntimeDetails(s *proto.AppSpec, f *infoFields, r *proto.
 			f.add("启用 Profiles", strings.Join(s.Compose.Profiles, "、"))
 		}
 		if len(s.Compose.OneShotServices) > 0 {
-			f.add("一次性初始化服务", strings.Join(s.Compose.OneShotServices, "、"))
+			f.add("允许退出的服务", strings.Join(s.Compose.OneShotServices, "、"))
+		}
+		if len(s.Compose.CompletionServices) > 0 {
+			f.add("须完成的服务", strings.Join(s.Compose.CompletionServices, "、"))
+		}
+		if len(s.Compose.OptionalServices) > 0 {
+			f.add("可选服务", strings.Join(s.Compose.OptionalServices, "、"))
 		}
 		if len(s.Compose.SecretsServices) > 0 {
 			f.add("密钥注入服务", strings.Join(s.Compose.SecretsServices, "、"))
@@ -643,10 +696,10 @@ func (a *Agent) composeServiceTail(s *proto.AppSpec, service string, run proto.L
 }
 
 // unitComposeInfo 从 Ferry 生成的 systemd 单元头部解析 composeProject 和 oneShot（供 monitor 使用）。
-func unitComposeInfo(unitPath string) (project string, oneShot []string) {
+func unitComposeInfo(unitPath string) (c proto.ComposeSpec) {
 	b, err := os.ReadFile(unitPath)
 	if err != nil {
-		return "", nil
+		return c
 	}
 	for i, l := range strings.Split(string(b), "\n") {
 		if i > 3 {
@@ -655,12 +708,16 @@ func unitComposeInfo(unitPath string) (project string, oneShot []string) {
 		if strings.HasPrefix(l, "# project=") {
 			for _, kv := range strings.Fields(strings.TrimPrefix(l, "# ")) {
 				if v, ok := strings.CutPrefix(kv, "composeProject="); ok {
-					project = v
+					c.Project = v
 				} else if v, ok := strings.CutPrefix(kv, "oneShot="); ok && v != "" {
-					oneShot = strings.Split(v, ",")
+					c.OneShotServices = strings.Split(v, ",")
+				} else if v, ok := strings.CutPrefix(kv, "completion="); ok && v != "" {
+					c.CompletionServices = strings.Split(v, ",")
+				} else if v, ok := strings.CutPrefix(kv, "optional="); ok && v != "" {
+					c.OptionalServices = strings.Split(v, ",")
 				}
 			}
 		}
 	}
-	return project, oneShot
+	return c
 }

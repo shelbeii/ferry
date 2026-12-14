@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -136,6 +137,7 @@ func TestComposeDeployHealthSecretsMonitorAndRollback(t *testing.T) {
 		},
 	}
 
+	f.shellOut[buildComposeCommand(spec.Compose, appPath(f, "stack", "running"))+" config --format json 2>/dev/null"] = "{\"services\":{\"api\":{},\"migrate\":{}}}"
 	rc, prepRes, _ := runAgentJSON(t, sysWrap, "prepare", &proto.Request{
 		Root: f.root, Project: "shop", Target: "prod", Apps: []proto.AppSpec{spec},
 		DockerImages: []string{imgID}, DockerLayers: true,
@@ -287,7 +289,7 @@ func TestComposeDeployHealthSecretsMonitorAndRollback(t *testing.T) {
 	}
 
 	// 恢复 healthy，测试 secretset（非 Windows，因 NTFS 无 0600 权限位）
-	f.shellOut[psCmd] = "{\"Name\":\"shop-stack-api-1\",\"Service\":\"api\",\"State\":\"running\",\"Health\":\"healthy\",\"ExitCode\":0,\"Image\":\"" + imgID + "\",\"Publishers\":[]}\n"
+	f.shellOut[psCmd] = "{\"Name\":\"shop-stack-api-1\",\"Service\":\"api\",\"State\":\"running\",\"Health\":\"healthy\",\"ExitCode\":0,\"Image\":\"" + imgID + "\",\"Publishers\":[]}\n{\"Service\":\"migrate\",\"State\":\"exited\",\"ExitCode\":0}\n"
 	if runtime.GOOS != "windows" {
 		rotated := proto.AppSecretValues{"DB_PASSWORD": "new$secret"}
 		rotSpec := spec
@@ -343,5 +345,26 @@ func TestComposeDeployHealthSecretsMonitorAndRollback(t *testing.T) {
 	}
 	if !foundRmi {
 		t.Fatalf("pruneDockerRelease 应按 Compose 锚定标签清理 %s，实际命令：%v", wantTag, f.calls)
+	}
+}
+
+func TestComposeCompletionAndReplicaGate(t *testing.T) {
+	f := newFake(t)
+	s := &proto.AppSpec{Name: "demo", Type: proto.TypeCompose, Health: proto.Health{HTTP: "http://early", TimeoutSec: 2}, Compose: &proto.ComposeSpec{Project: "test", Profiles: []string{"live"}, AllServices: []string{"web", "disabled", "seed", "optional"}, CompletionServices: []string{"seed"}, OptionalServices: []string{"optional"}}}
+	a := &Agent{Sys: f, Out: io.Discard, req: &proto.Request{Root: f.root}}
+	ps := "docker compose -p 'test' ps --all --format json 2>/dev/null"
+	f.shellOut = map[string]string{buildComposeCommand(s.Compose, a.runningDir("demo")) + " config --format json 2>/dev/null": `{"services":{"web":{"deploy":{"replicas":2}},"seed":{"scale":1},"optional":{}}}`}
+	f.unit("stack").active = "active"
+	web := `{"Service":"web","State":"running"}` + "\n"
+	seed := `{"Service":"seed","State":"exited","ExitCode":0}`
+	for _, body := range []string{web + web + `{"Service":"seed","State":"running"}`, web + web + `{"Service":"seed","State":"exited","ExitCode":1}`, web + web, web + seed, seed} {
+		f.shellOut[ps] = body
+		if err := a.waitReady(s, "stack"); err == nil {
+			t.Fatalf("early readiness: %s", body)
+		}
+	}
+	f.shellOut[ps] = web + web + seed
+	if err := a.waitReady(s, "stack"); err != nil {
+		t.Fatal(err)
 	}
 }

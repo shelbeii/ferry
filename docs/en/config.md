@@ -216,6 +216,8 @@ Ferry can deploy single-container apps (`type: docker`) and multi-container stac
 | `compose.transfer`, `pull`, `stopTimeout` | `save`, `missing`, `30s` | Transfer mode for services with `build:`, pull policy for pure `image:` services, and `docker compose down --timeout`. |
 | `compose.secretsServices` | All services | Restrict `service.secrets` injection to specific services. |
 | `compose.oneShotServices` | | Services allowed to exit with code `0` (such as DB migration containers) without failing readiness checks. |
+| `compose.completionServices` | | Wait for all enabled replicas to exit successfully before probing. |
+| `compose.optionalServices` | | Exclude these services from readiness checks. Keep the three service lists disjoint. |
 
 Relative bind mounts in Compose files must use `${data}/...` (or named volumes / absolute paths) for writable data; relative config files are allowed only when shipped via `artifact.files`.
 
