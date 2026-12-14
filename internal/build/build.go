@@ -25,11 +25,13 @@ import (
 	"github.com/captain/ferry/internal/config"
 	"github.com/captain/ferry/internal/flock"
 	"github.com/captain/ferry/internal/gitinfo"
+	"github.com/captain/ferry/internal/logmask"
 	"github.com/captain/ferry/internal/safe"
 )
 
 // Step 一次要执行的构建。
 type Step struct {
+	layers  []map[string]string
 	Name    string
 	Command string
 	Shell   string
@@ -37,6 +39,14 @@ type Step struct {
 	Env     []string
 	Lock    string
 	Apps    []*config.App
+}
+
+// Summary 供预览、确认和计划展示，不带展开后的参数和环境变量。
+func (s *Step) Summary() string {
+	if s.Shell == "" {
+		return "使用默认 Shell 执行配置中的构建命令"
+	}
+	return "使用 " + s.Shell + " 执行配置中的构建命令"
 }
 
 // Key 构建的唯一标识：命令、目录、环境、shell 都相同视为同一次构建。
@@ -158,6 +168,10 @@ func Plan(f *config.File, t *config.Target, apps []*config.App) ([]*Step, error)
 			return nil, fmt.Errorf("构建 %s：%w", s.Name, err)
 		}
 		s.Command = cmd
+		s.layers = append(s.layers, sc.Layers...)
+		for _, app := range s.Apps {
+			s.layers = append(s.layers, app.Vars)
+		}
 		s.Shell = b.Shell
 		env, err := sc.ExpandMap(b.Env)
 		if err != nil {
@@ -215,18 +229,19 @@ func (r *Runner) Run(s *Step) (time.Time, error) {
 		return start, err
 	}
 	logPath := filepath.Join(r.LogDir, fmt.Sprintf("build-%s-%s.log", start.Format("20060102-150405"), safeName(s.Name)))
-	logFile, err := os.Create(logPath)
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
 	if err != nil {
 		return start, err
 	}
 	defer logFile.Close()
 	effectiveCmd := normalizeWrapperCommand(s.Command, s.Workdir, s.Shell, runtime.GOOS)
-	fmt.Fprintf(logFile, "# %s\n# 目录：%s\n# 命令：%s\n\n", start.Format(time.RFC3339), s.Workdir, effectiveCmd)
 
 	WaitHydrateEnv()
 	cmd := shellCommand(s.Shell, effectiveCmd)
 	cmd.Dir = s.Workdir
 	cmd.Env = append(append(os.Environ(), r.Env...), s.Env...)
+	// 配置展开可能已引用稍后要从子进程环境中排除的值。
+	mask := logmask.New(effectiveCmd, cmd.Env, s.layers...)
 	if len(r.OmitEnv) > 0 || len(r.OmitEnvPrefixes) > 0 {
 		env := cmd.Env[:0]
 		for _, kv := range cmd.Env {
@@ -238,6 +253,8 @@ func (r *Runner) Run(s *Step) (time.Time, error) {
 		}
 		cmd.Env = env
 	}
+	filter := mask.Lines()
+	fmt.Fprintf(logFile, "# %s\n# 构建：%s\n# 目录：%s\n\n", start.Format(time.RFC3339), s.Name, mask.Text(s.Workdir))
 	pr, pw := io.Pipe()
 	cmd.Stdout, cmd.Stderr = pw, pw
 	tail := &tailBuffer{max: 40}
@@ -249,7 +266,7 @@ func (r *Runner) Run(s *Step) (time.Time, error) {
 		sc := bufio.NewScanner(pr)
 		sc.Buffer(make([]byte, 64<<10), 4<<20)
 		for sc.Scan() {
-			line := outputLine(sc.Text())
+			line := filter(outputLine(sc.Text()))
 			fmt.Fprintln(logFile, line)
 			tail.add(line)
 			if r.Out != nil {
@@ -274,11 +291,14 @@ func (r *Runner) Run(s *Step) (time.Time, error) {
 	pw.Close()
 	wg.Wait()
 	if r.Ctx != nil && r.Ctx.Err() != nil {
+		fmt.Fprintln(logFile, "# 已取消")
 		return start, ErrCanceled
 	}
 	if runErr != nil {
-		return start, &Error{Step: s, Err: runErr, Tail: tail.lines, Log: logPath}
+		fmt.Fprintf(logFile, "# 构建失败：%s\n", mask.Text(runErr.Error()))
+		return start, &Error{Step: s, Err: mask.Error(runErr), Tail: tail.lines, Log: logPath}
 	}
+	fmt.Fprintln(logFile, "# 构建完成，退出码 0")
 	return start, nil
 }
 

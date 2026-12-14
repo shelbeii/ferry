@@ -1753,7 +1753,7 @@ func printPlan(e *engine.Engine, target string, names []string, units bool) erro
 			for _, a := range s.Apps {
 				an = append(an, a.Name)
 			}
-			fmt.Printf("  %s [%s]\n    目录 %s\n    命令 %s\n", s.Name, strings.Join(an, ", "), s.Workdir, s.Command)
+			fmt.Printf("  %s [%s]\n    目录 %s\n    %s\n", s.Name, strings.Join(an, ", "), s.Workdir, s.Summary())
 		}
 	}
 	fmt.Println("\n应用（按部署顺序）：")

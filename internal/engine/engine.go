@@ -1022,7 +1022,7 @@ func (e *Engine) runBuilds(t *config.Target, apps []*config.App, items []*item, 
 		if done {
 			e.Rep.Info("构建 %s 本次已执行过，复用产物", st.Name)
 		} else {
-			e.Rep.Step("构建 %s（%s）：%s", st.Name, st.Workdir, st.Command)
+			e.Rep.Step("构建 %s", st.Name)
 			if err := e.checkBusyArtifacts(t, st); err != nil {
 				return err
 			}

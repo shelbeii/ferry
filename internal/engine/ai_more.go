@@ -444,7 +444,7 @@ func (e *Engine) aiChangeTools(t *config.Target) []ai.Tool {
 						d = append(d, "构建：跳过，用本机现有的产物")
 					} else {
 						for _, st := range steps {
-							d = append(d, fmt.Sprintf("构建 %s：%s", st.Name, st.Command))
+							d = append(d, fmt.Sprintf("构建 %s：%s", st.Name, st.Summary()))
 						}
 					}
 				}

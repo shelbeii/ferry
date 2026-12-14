@@ -541,7 +541,7 @@ func preview(e *engine.Engine, target string, r approve.Request) []string {
 			out = append(out, "构建：跳过，用本机现有的产物")
 		} else if err == nil {
 			for _, st := range steps {
-				out = append(out, fmt.Sprintf("构建 %s：%s", st.Name, st.Command))
+				out = append(out, fmt.Sprintf("构建 %s：%s", st.Name, st.Summary()))
 			}
 		}
 		var keep map[string][]*config.KeepItem
