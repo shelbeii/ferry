@@ -4,10 +4,10 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -51,13 +51,20 @@ func (a *Agent) auditCmd() int {
 	if a.req.AuditQuery != nil {
 		q = *a.req.AuditQuery
 	}
+	if q.Page {
+		page, err := a.auditPage(q)
+		if err != nil {
+			return a.result(proto.CodeFailed, "读审计快照失败："+err.Error(), nil)
+		}
+		return a.result(proto.CodeOK, "", page)
+	}
 	limit := auditLimit(q.Limit)
 	offset := max(q.Offset, 0)
 	// 若合并 syslog 中的登录审计，需要至少 offset+limit 条再排序截取
 	mergedQuery := q
 	mergedQuery.Offset = 0
-	mergedQuery.Limit = min(offset+limit, 2000)
-	out, err := readAuditCtx(a.ferryDir(), mergedQuery, a.canceled)
+	mergedQuery.Limit = min(offset, math.MaxInt-limit) + limit
+	out, err := readAuditWindow(a.ferryDir(), mergedQuery, a.canceled)
 	if err != nil {
 		return a.result(proto.CodeFailed, "读审计记录失败："+err.Error(), nil)
 	}
@@ -81,57 +88,11 @@ func auditLimit(limit int) int {
 }
 
 func (a *Agent) loginAudit(q proto.AuditQuery) []proto.AuditEntry {
-	cmd := "journalctl -t ferry-audit --no-pager -o json -n 2000"
-	if !q.Since.IsZero() {
-		cmd += fmt.Sprintf(" --since @%d", q.Since.Unix())
-	}
-	if !q.Until.IsZero() {
-		cmd += fmt.Sprintf(" --until @%d", q.Until.Unix())
-	}
-	journal, err := a.Sys.Shell(cmd, 3*time.Second)
-	if err != nil {
-		return nil
-	}
 	var out []proto.AuditEntry
-	for _, line := range strings.Split(journal, "\n") {
-		if a.canceled() {
-			break
-		}
-		if !strings.Contains(line, proto.AuditJournalMarker) {
-			continue
-		}
-		var record struct {
-			Message string `json:"MESSAGE"`
-			UID     string `json:"_UID"`
-		}
-		if json.Unmarshal([]byte(line), &record) != nil || record.UID == "" {
-			continue
-		}
-		_, encoded, found := strings.Cut(record.Message, proto.AuditJournalMarker)
-		if !found || len(encoded) > 4800 {
-			continue
-		}
-		body, err := base64.RawStdEncoding.DecodeString(encoded)
-		var entry proto.AuditEntry
-		if err != nil || json.Unmarshal(body, &entry) != nil || entry.Project != a.req.Project || entry.Target != a.req.Target {
-			continue
-		}
-		if !q.Since.IsZero() && entry.Time.Before(q.Since) {
-			continue
-		}
-		if !q.Until.IsZero() && entry.Time.After(q.Until) {
-			continue
-		}
-		if !auditMatch(entry, q) {
-			continue
-		}
-		entry.Source = "journal:uid=" + record.UID
-		out = append(out, entry)
-	}
+	_ = a.scanLoginAudit(q, func(e proto.AuditEntry) error { out = append(out, e); return nil })
 	return out
 }
 
-// appendAudit 补上时间、操作人、项目、目标，追加一行（O_APPEND、一次写完，几个 agent 同时写也不会交错），再写 syslog。
 func (a *Agent) appendAudit(e proto.AuditEntry) error {
 	if e.Time.IsZero() {
 		e.Time = a.Sys.Now()
@@ -259,12 +220,14 @@ func readAudit(dir string, q proto.AuditQuery) ([]proto.AuditEntry, error) {
 }
 
 func readAuditCtx(dir string, q proto.AuditQuery, canceled func() bool) ([]proto.AuditEntry, error) {
-	limit := auditLimit(q.Limit)
+	q.Limit = auditLimit(q.Limit)
+	return readAuditWindow(dir, q, canceled)
+}
+
+func readAuditWindow(dir string, q proto.AuditQuery, canceled func() bool) ([]proto.AuditEntry, error) {
+	limit := q.Limit
 	offset := max(q.Offset, 0)
-	need := offset + limit
-	if need > 4000 {
-		need = 4000
-	}
+	need := min(offset, math.MaxInt-limit) + limit
 	pre := newAuditPrefilter(q)
 	out := []proto.AuditEntry{}
 	files := append([]string{filepath.Join(dir, auditFile)}, rotatedAudit(dir)...)

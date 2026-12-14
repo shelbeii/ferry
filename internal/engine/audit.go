@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/captain/ferry/internal/appdir"
+	"github.com/captain/ferry/internal/auditpage"
 	"github.com/captain/ferry/internal/proto"
 	"github.com/captain/ferry/internal/remote"
 )
@@ -228,6 +229,60 @@ func (e *Engine) AuditLog(target string, q proto.AuditQuery) ([]proto.AuditEntry
 		out = []proto.AuditEntry{}
 	}
 	return out, nil
+}
+
+// AuditPage 从同一份服务器快照继续翻页。旧版组件只返回数组，不允许把截断结果当成完整快照。
+func (e *Engine) AuditPage(target string, q proto.AuditQuery) (proto.AuditPage, error) {
+	var page proto.AuditPage
+	t, err := e.File.Target(target)
+	if err != nil {
+		return page, err
+	}
+	if t.Plain {
+		return page, errors.New("这台服务器没有安装 Ferry 组件，请查看本机记录或系统日志")
+	}
+	s, err := e.connect(t)
+	if err != nil {
+		return page, err
+	}
+	defer s.close()
+	q.Page = true
+	if err := s.callData("audit", &proto.Request{AuditQuery: &q}, &page); err != nil {
+		var typeErr *json.UnmarshalTypeError
+		if errors.As(err, &typeErr) {
+			return page, errors.New("服务器组件不支持审计快照，请更新后重试")
+		}
+		return page, err
+	}
+	if page.Start == "" {
+		return page, errors.New("未收到完整审计快照")
+	}
+	return page, nil
+}
+
+func LocalAuditPage(q proto.AuditQuery, project, target string) (proto.AuditPage, error) {
+	q.Page = true
+	root := filepath.Dir(localAuditPath())
+	return auditpage.Read(root, "local\x00"+project+"\x00"+target, q, func(emit auditpage.Emit) error {
+		localAuditMu.Lock()
+		defer localAuditMu.Unlock()
+		files, err := filepath.Glob(filepath.Join(root, "audit-*.jsonl"))
+		if err != nil {
+			return err
+		}
+		for _, p := range append(files, localAuditPath()) {
+			err := auditpage.Scan(p, func(row proto.AuditEntry) error {
+				if project != "" && row.Project != project || target != "" && row.Target != target {
+					return nil
+				}
+				return emit(row)
+			})
+			if err != nil && !(p == localAuditPath() && os.IsNotExist(err)) {
+				return err
+			}
+		}
+		return nil
+	}, nil)
 }
 
 // ---------------------------------------------------------------- 这台电脑上的那份

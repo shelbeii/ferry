@@ -56,7 +56,9 @@
 | `https-renew <目标> <应用>` | 重新申请后端应用的 HTTPS 证书并重新加载 nginx。 |
 | `server-info <目标>` / `server-time <目标> [sync]` | 只读查看系统、CPU、内存、Swap、挂载点容量与 inode、网卡地址；读取服务器时间与本机时差或一键校准 |
 | `speedtest <目标> [--streams N] [--duration 1.6s]` | 无落盘测试本机与服务器间的延迟、抖动、单路与多路上传/下载带宽 |
-| `audit <目标> [--kind 类型] [--actor 人] [--since 24h\|7d\|2026-11-01] [--limit N] [--local] [--out 文件.csv]` | 审计记录：谁什么时候做了什么改动（终端、文件、数据库、部署、软件……），新的在前；`--kind file-` 按前缀筛；`--local` 只看这台电脑上记的；`ferry audit --local` 看这台电脑上记的全部 |
+| `audit <目标> [--kind 类型] [--actor 人] [--since 24h\|7d\|2026-11-01] [--limit N] [--offset N] [--local] [--out 文件.csv]` | 按时间倒序查看审计。用 `--kind file-` 按前缀筛选，用 `--kinds deploy,rollback` 匹配多个类型，用 `--exact-actor 人` 精确匹配操作人。加 `--local` 只查本机，省略目标时看本机所有服务器。 |
+| `audit <目标> --page --json [--cursor 游标]` | 返回 `items`、总数 `total`、首条游标 `start` 和下一页游标 `next`。后续请求保留原筛选参数，传入 `next`，直到没有下一页。快照最长可用 30 分钟，创建新快照会清理过期和较旧的缓存。请妥善保管游标。 |
+| `audit <目标> --all --out 文件.csv` | 逐页导出所有匹配项，可带相同的筛选条件和首条游标复用已有快照。全部写完后才替换目标文件。 |
 | `monitor <目标> [status \| on \| off \| check \| test \| metrics [--range 24h\|7d] \| silence <时长\|off>]` | 服务器告警：服务器上定时检查，支持历史趋势曲线、告警静默、全分区磁盘与 inode 监控（`on` 可加 `--mem 90 --load 2 --inode 90 --ping URL`） |
 | `backup <目标> [status \| on \| off \| run \| list \| restore \| delete \| download \| remote \| fetch \| verify \| retry-upload]` | 数据备份：支持 MySQL / PostgreSQL / Redis / MongoDB / SQLite / 目录 / 自定义命令、SHA-256 完整性校验、防勒索公钥加密与异地失败上传重试 |
 | `busy <目标> [应用…] [--kill <进程号>]` | 本机（Windows）正占着要构建的 jar 的进程；`--kill` 结束其中一个 |

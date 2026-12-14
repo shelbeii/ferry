@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -20,6 +21,18 @@ const auditUsage = "用法：ferry audit <目标> [--kind 类型] [--actor 人] 
 // auditQuery 命令行的筛选条件。--since / --until 可以写时长（24h、7d）或日期。
 func auditQuery(c *cli) (proto.AuditQuery, error) {
 	q := proto.AuditQuery{Kind: c.flags["kind"], Actor: c.flags["actor"], Query: c.flags["q"]}
+	q.Cursor = c.flags["cursor"]
+	if k := c.flags["kinds"]; k != "" {
+		q.Kinds = strings.Split(k, ",")
+	}
+	if actor := c.flags["exact-actor"]; actor != "" {
+		q.ExactActor = true
+		q.Actor = actor
+	}
+	q.Page = c.has("page") || q.Cursor != "" || len(q.Kinds) > 0 || q.ExactActor || c.has("all")
+	if q.Page && (c.flags["since"] != "" || c.flags["until"] != "") {
+		q.TimeFilter = c.flags["since"] + "\x00" + c.flags["until"]
+	}
 	if q.Query == "" {
 		q.Query = c.flags["query"]
 	}
@@ -89,6 +102,11 @@ func auditLocalCmd(c *cli, js *ui.JSON, fail func(error) int) int {
 	if err != nil {
 		return fail(err)
 	}
+	if q.Page {
+		return auditPageCmd(c, q, func(q proto.AuditQuery) (proto.AuditPage, error) {
+			return engine.LocalAuditPage(q, c.flags["project"], c.flags["target"])
+		}, js, fail)
+	}
 	list, err := engine.LocalAuditLog(q, c.flags["project"], c.flags["target"])
 	if err != nil {
 		return fail(err)
@@ -121,8 +139,16 @@ func auditCmd(c *cli, e *engine.Engine, js *ui.JSON, fail func(error) int) int {
 	}
 	var list []proto.AuditEntry
 	if c.has("local") {
+		if q.Page {
+			return auditPageCmd(c, q, func(q proto.AuditQuery) (proto.AuditPage, error) {
+				return engine.LocalAuditPage(q, e.File.Project, c.pos[0])
+			}, js, fail)
+		}
 		list, err = engine.LocalAuditLog(q, e.File.Project, c.pos[0])
 	} else {
+		if q.Page {
+			return auditPageCmd(c, q, func(q proto.AuditQuery) (proto.AuditPage, error) { return e.AuditPage(c.pos[0], q) }, js, fail)
+		}
 		list, err = e.AuditLog(c.pos[0], q)
 	}
 	if err != nil {
@@ -168,26 +194,122 @@ func printAudit(list []proto.AuditEntry) {
 	t.Write(os.Stdout)
 }
 
-// writeAuditCSV 导出成 CSV（带 BOM，Excel 直接打开不乱码）。
-func writeAuditCSV(p string, list []proto.AuditEntry) error {
-	f, err := os.Create(p)
-	if err != nil {
-		return err
-	}
-	f.WriteString("\ufeff")
-	w := csv.NewWriter(f)
-	w.Write([]string{"时间", "操作人", "项目", "服务器", "做了什么", "对象", "细节", "结果", "失败原因", "会话"})
-	for _, a := range list {
-		res := "成功"
-		if a.Result == "failed" {
-			res = "失败"
+type auditRead func(proto.AuditQuery) (proto.AuditPage, error)
+
+func auditPageCmd(c *cli, q proto.AuditQuery, read auditRead, js *ui.JSON, fail func(error) int) int {
+	p := c.flags["out"]
+	if p == "" {
+		if c.has("all") {
+			return fail(errors.New("导出全部审计记录需要 --out 指定 CSV 文件"))
 		}
-		w.Write([]string{a.Time.Local().Format("2006-01-02 15:04:05"), a.Actor, a.Project, a.Target, proto.AuditKindText(a.Kind), a.Object, a.Detail, res, a.Error, a.Session})
+		page, err := read(q)
+		if err != nil {
+			return fail(err)
+		}
+		if js != nil {
+			return ok0(js, page)
+		}
+		printAudit(page.Items)
+		return 0
 	}
-	w.Flush()
-	if err := w.Error(); err != nil {
-		f.Close()
-		return err
+	if c.has("all") {
+		q.Offset = 0
+		if token, _, ok := strings.Cut(q.Cursor, "."); ok {
+			q.Cursor = token + ".0"
+		}
 	}
-	return f.Close()
+	fetch := func(q proto.AuditQuery) (proto.AuditPage, error) {
+		page, err := read(q)
+		if err == nil && js != nil && page.Next != "" {
+			js.Info("正在导出审计记录，共 %d 条", page.Total)
+		}
+		return page, err
+	}
+	n, err := streamAuditCSV(p, q, c.has("all"), fetch)
+	if err != nil {
+		return fail(err)
+	}
+	if js != nil {
+		return ok0(js, map[string]any{"path": p, "count": n})
+	}
+	fmt.Printf("已导出 %d 条到 %s\n", n, p)
+	return 0
+}
+
+func writeAuditCSV(p string, list []proto.AuditEntry) error {
+	_, err := streamAuditCSV(p, proto.AuditQuery{}, false, func(proto.AuditQuery) (proto.AuditPage, error) {
+		return proto.AuditPage{Items: list, Total: len(list)}, nil
+	})
+	return err
+}
+
+// 流式写入同目录临时文件。快照失效、网络中断或写盘失败时保留原文件。
+func streamAuditCSV(p string, q proto.AuditQuery, all bool, read auditRead) (int, error) {
+	f, err := os.CreateTemp(filepath.Dir(p), ".ferry-audit-*.tmp")
+	if err != nil {
+		return 0, err
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+	if _, err := f.WriteString("\ufeff"); err != nil {
+		return 0, err
+	}
+	w := csv.NewWriter(f)
+	if err := w.Write([]string{"时间", "操作人", "项目", "服务器", "做了什么", "对象", "细节", "结果", "失败原因", "会话", "记录 ID", "来源"}); err != nil {
+		return 0, err
+	}
+	n, total := 0, -1
+	remaining := q.Limit
+	loaded := !all && q.Page && q.Cursor != "" && remaining > 0
+	start := ""
+	for {
+		if loaded {
+			q.Limit = min(500, remaining)
+		}
+		page, err := read(q)
+		if err != nil {
+			return 0, err
+		}
+		if total < 0 {
+			total, start = page.Total, page.Start
+		}
+		if page.Start != start || page.Total != total {
+			return 0, errors.New("审计快照发生变化，请重新导出")
+		}
+		for _, a := range page.Items {
+			res := "成功"
+			if a.Result == "failed" {
+				res = "失败"
+			}
+			if err := w.Write([]string{a.Time.Local().Format("2006-01-02 15:04:05"), a.Actor, a.Project, a.Target, proto.AuditKindText(a.Kind), a.Object, a.Detail, res, a.Error, a.Session, a.RecordID, a.Source}); err != nil {
+				return 0, err
+			}
+			n++
+		}
+		w.Flush()
+		if err := w.Error(); err != nil {
+			return 0, err
+		}
+		remaining -= len(page.Items)
+		if (!all && (!loaded || remaining <= 0)) || page.Next == "" {
+			break
+		}
+		if page.Next == q.Cursor || len(page.Items) == 0 || n >= total {
+			return 0, errors.New("审计游标异常，已停止导出")
+		}
+		q.Cursor = page.Next
+	}
+	if loaded && remaining != 0 {
+		return 0, errors.New("审计记录数与已加载数量不一致，请刷新后重试")
+	}
+	if all && n != total {
+		return 0, fmt.Errorf("审计快照有 %d 条，仅收到 %d 条，已取消导出", total, n)
+	}
+	if err := f.Close(); err != nil {
+		return 0, err
+	}
+	if err := os.Rename(f.Name(), p); err != nil {
+		return 0, err
+	}
+	return n, nil
 }

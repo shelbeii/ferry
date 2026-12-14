@@ -4,6 +4,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Download } from '@element-plus/icons-vue'
 import { AUDIT_GROUPS, auditKindText, time, type AuditEntry } from '../ferry'
+import { auditArgs, auditExportArgs, type AuditPage, type AuditSnapshot } from '../auditSnapshot'
 import { readCall, ReadCanceled, useReadRequests } from '../readRequests'
 import { pickSaveFile, reveal } from '../platform'
 import { PAGE_SIZES, usePager } from '../pager'
@@ -33,91 +34,88 @@ const kind = ref('')
 const query = ref('')
 let queryTimer: ReturnType<typeof setTimeout> | undefined
 
-const LIMIT = 1000
-function args(): string[] {
-  const a = ['audit', props.target, '-c', props.config, '--limit', String(LIMIT)]
-  if (range.value) a.push('--since', range.value)
-  if (who.value) a.push('--actor', who.value)
-  if (kind.value && !kind.value.startsWith('group:')) a.push('--kind', kind.value)
-  const kw = query.value.trim()
-  if (kw) a.push('--q', kw)
-  if (where.value === 'local') a.push('--local')
-  return a
-}
+const snapshot = ref<AuditSnapshot>()
+const exporting = ref(false)
+let request = 0
 
-async function load() {
+async function load(more = false) {
+  const prev = more ? snapshot.value : undefined
+  if (more && (!prev?.next || loading.value)) return
+  if (queryTimer) clearTimeout(queryTimer)
+  const seq = ++request
   reads.cancel('audit')
   loading.value = true
   error.value = ''
+  if (!prev) {
+    snapshot.value = undefined
+    rows.value = []
+    page.value = 1
+  }
   try {
-    const data = (await reads.run('audit', (s) => readCall<AuditEntry[] | null>(args(), s))) ?? []
-    rows.value = data
+    const base = prev?.args ?? auditArgs({
+      config: props.config, target: props.target, range: range.value, who: who.value,
+      kind: kind.value, query: query.value, where: where.value,
+    })
+    const cmd = [...base, '--limit', '500']
+    if (prev?.next) cmd.push('--cursor', prev.next)
+    const data = await reads.run('audit', s => readCall<AuditPage>(cmd, s))
+    if (seq !== request) return
+    if (!data?.start || (prev && prev.start !== data.start)) throw Error('审计快照已失效，请刷新')
+    snapshot.value = { args: base, start: data.start, next: data.next, total: data.total }
+    const before = rows.value.length
+    rows.value.push(...data.items)
+    if (prev) page.value = Math.floor(before / pageSize.value) + 1
     const nextActors = new Set(knownActors.value)
-    for (const r of data) {
-      if (r.actor) nextActors.add(r.actor)
-    }
+    for (const r of data.items) if (r.actor) nextActors.add(r.actor)
     knownActors.value = [...nextActors].sort()
   } catch (e) {
-    if (e instanceof ReadCanceled) return
-    rows.value = []
+    if (e instanceof ReadCanceled || seq !== request) return
+    snapshot.value = undefined
     error.value = (e as Error).message
   } finally {
-    loading.value = false
+    if (seq === request) loading.value = false
   }
 }
-onMounted(load)
+onMounted(() => void load())
 onBeforeUnmount(() => {
+  request++
   if (queryTimer) clearTimeout(queryTimer)
 })
-watch([where, range], () => {
+watch([where, range, () => props.config, () => props.target], () => {
   knownActors.value = []
+  who.value = ''
   void load()
 })
-watch([who, kind], () => {
-  void load()
-})
+watch([who, kind], () => void load())
 watch(query, () => {
+  request++
+  reads.cancel('audit')
+  snapshot.value = undefined
+  loading.value = true
   if (queryTimer) clearTimeout(queryTimer)
-  queryTimer = setTimeout(() => {
-    void load()
-  }, 260)
+  queryTimer = setTimeout(() => void load(), 260)
 })
 
 const actors = computed(() => knownActors.value)
-// 类型：选一组（group:<组名>）或其中一种
-const kindOk = (r: AuditEntry) => {
-  if (!kind.value) return true
-  if (kind.value.startsWith('group:')) {
-    const g = AUDIT_GROUPS.find((x) => x.label === kind.value.slice(6))
-    return !!g && r.kind in g.kinds
-  }
-  return r.kind === kind.value
-}
-const shown = computed(() => {
-  const q = query.value.trim().toLowerCase()
-  return rows.value.filter(
-    (r) => (!who.value || r.actor === who.value) && kindOk(r) && (!q || `${r.object ?? ''} ${r.detail ?? ''} ${r.error ?? ''} ${r.actor ?? ''}`.toLowerCase().includes(q)),
-  )
-})
-
-// 一页 50 条：最多读 1000 条，一次全生成成表格要好几百毫秒，打开、换筛选条件时界面会卡住
 const table = ref<TableInstance>()
-const { page, pageSize, total, paged } = usePager(shown, [rows, who, kind, query], table)
+const { page, pageSize, total, paged } = usePager(rows, [], table)
 
-async function exportCsv() {
-  const out = await pickSaveFile('导出审计记录', `审计记录-${props.target}.csv`, 'CSV 表格', ['csv'])
-  if (!out) return
+async function exportCsv(all: boolean) {
+  const current = snapshot.value
+  if (!current || loading.value || exporting.value) return
+  const n = rows.value.length
+  exporting.value = true
   try {
-    // 直接导出当前已拉取并筛选后的记录，避免二次连接服务器重拉
-    const r = await readCall<{ path: string; count: number }>(
-      ['audit', '--out', out],
-      new AbortController().signal,
-      { FERRY_AUDIT_CSV: JSON.stringify(shown.value) },
-    )
+    const out = await pickSaveFile('导出审计记录', `审计记录-${props.target}.csv`, 'CSV 表格', ['csv'])
+    if (!out || snapshot.value !== current) return
+    const cmd = auditExportArgs(current, out, n, all)
+    const r = await reads.run('audit-export', (signal, control) => readCall<{ path: string; count: number }>(cmd, signal, {}, control.onLine))
     ElMessage.success({ message: `已导出 ${r.count} 条到 ${r.path}`, duration: 4000 })
     void reveal(r.path)
   } catch (e) {
-    ElMessage.error((e as Error).message)
+    if (!(e instanceof ReadCanceled)) ElMessage.error((e as Error).message)
+  } finally {
+    exporting.value = false
   }
 }
 </script>
@@ -144,16 +142,19 @@ async function exportCsv() {
         </el-select>
         <el-input v-model="query" size="small" clearable placeholder="搜索路径、SQL、软件……" style="width: 200px" aria-label="搜索" />
         <span class="spacer" />
-        <el-button size="small" :icon="Download" :disabled="loading || !rows.length" @click="exportCsv">导出 CSV</el-button>
+        <el-button size="small" :disabled="loading || exporting" @click="load()">刷新</el-button>
+        <el-button size="small" :icon="Download" :disabled="!snapshot || loading || exporting || !rows.length" @click="exportCsv(false)">导出已加载 {{ rows.length }} 条</el-button>
+        <el-button size="small" :icon="Download" :disabled="!snapshot || loading || exporting || !rows.length" @click="exportCsv(true)">导出全部匹配记录</el-button>
       </div>
       <p class="muted small note">
         <template v-if="where === 'server'">记在服务器上（{{ target }} 的 Ferry 组件目录下的 audit.jsonl，同时写进系统日志 <code>journalctl -t ferry-audit</code>），团队里每个人的改动都在这里。</template>
         <template v-else>记在这台电脑上，只有在这台电脑上做的。</template>
-        终端只记开、关，不记里面敲的命令；文件只记路径和大小，不记内容；数据库只记执行的语句，不记查出来的数据。
-        <span v-if="!loading">（{{ shown.length }} 条{{ rows.length >= LIMIT ? `，只读了最近 ${LIMIT} 条` : '' }}）</span>
+        终端记录开关，文件记录路径和大小。新版 SQL 写入审计记录语句摘要和执行结果。
+        <span v-if="snapshot">已加载 {{ rows.length }} / {{ snapshot.total }} 条。刷新可查看新增记录。</span>
+        <el-button v-if="snapshot?.next" link type="primary" :disabled="loading || exporting" @click="load(true)">加载更多</el-button>
       </p>
       <el-alert v-if="error" type="error" :title="error" :closable="false" show-icon>
-        <el-button link type="primary" @click="load">重新读取</el-button>
+        <el-button link type="primary" @click="load()">重新读取</el-button>
         <el-button v-if="where === 'server'" link type="primary" @click="where = 'local'">看这台电脑上记的</el-button>
       </el-alert>
       <LoadingBlock v-if="loading" :text="where === 'server' ? `正在连接 ${target}，读取审计记录…` : '正在读取…'" :rows="10" min-height="56vh" />

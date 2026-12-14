@@ -11,6 +11,7 @@ import (
 // 这台电脑上也留一份（<数据目录>/audit.jsonl）。
 type AuditEntry struct {
 	Time     time.Time `json:"time"`
+	RecordID string    `json:"recordId,omitempty"` // 分页快照内同秒记录的稳定标识
 	Actor    string    `json:"actor"`              // 操作人：「张三（zhangsan@PC）」，和部署历史一样
 	Identity string    `json:"identity,omitempty"` // 远程操作使用的身份
 	Source   string    `json:"source,omitempty"`   // journal 表示 SSH 登录会话报告的事件
@@ -28,13 +29,25 @@ type AuditEntry struct {
 
 // AuditQuery 读审计记录的条件。
 type AuditQuery struct {
-	Since  time.Time `json:"since,omitempty,omitzero"`
-	Until  time.Time `json:"until,omitempty,omitzero"`
-	Kind   string    `json:"kind,omitempty"`   // 类型；以 - 结尾时按前缀（file- = 文件的各种操作）
-	Actor  string    `json:"actor,omitempty"`  // 操作人里含这几个字
-	Query  string    `json:"query,omitempty"`  // 在操作人、对象、细节、错误等字段中查找（不区分大小写）
-	Offset int       `json:"offset,omitempty"` // 跳过前几条符合条件的记录
-	Limit  int       `json:"limit,omitempty"`  // 最多几条（默认 200，最多 2000），新的在前
+	Page       bool      `json:"page,omitempty"`
+	Cursor     string    `json:"cursor,omitempty"`
+	Kinds      []string  `json:"kinds,omitempty"`
+	ExactActor bool      `json:"exactActor,omitempty"`
+	TimeFilter string    `json:"timeFilter,omitempty"` // CLI 的相对时间参数，翻页时仍使用首次求值
+	Since      time.Time `json:"since,omitempty,omitzero"`
+	Until      time.Time `json:"until,omitempty,omitzero"`
+	Kind       string    `json:"kind,omitempty"`   // 类型；以 - 结尾时按前缀（file- = 文件的各种操作）
+	Actor      string    `json:"actor,omitempty"`  // 操作人里含这几个字
+	Query      string    `json:"query,omitempty"`  // 在操作人、对象、细节、错误等字段中查找（不区分大小写）
+	Offset     int       `json:"offset,omitempty"` // 跳过前几条符合条件的记录
+	Limit      int       `json:"limit,omitempty"`  // 最多几条（默认 200，最多 2000），新的在前
+}
+
+type AuditPage struct {
+	Items []AuditEntry `json:"items"`
+	Start string       `json:"start"`
+	Next  string       `json:"next,omitempty"`
+	Total int          `json:"total"`
 }
 
 // AuditMaxDetail Detail 最长多少字节。
