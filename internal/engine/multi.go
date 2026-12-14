@@ -18,26 +18,61 @@ import (
 	"github.com/captain/ferry/internal/proto"
 	"github.com/captain/ferry/internal/remote"
 	"github.com/captain/ferry/internal/safe"
+	"golang.org/x/sync/semaphore"
 )
 
 // maxDeployPrepParallel 连接、预检、拉取版本、修正权限、安装运行环境等前置准备阶段的并发上限，
 // 避免同时向大量服务器发起 SSH 握手触发网关/sshd MaxStartups 限流。
 const maxDeployPrepParallel = 8
 
-// multiUploadStreamCap 多台服务器同时上传时，本机共享出口带宽的总并发流上限。
-const multiUploadStreamCap = 12
+// 上传排队独立于 rollout 的切换批次。只约束正在传输的主连接，预检保留的
+// 空闲 SSH 控制连接不占用传输窗口。多个部署共享同一组配额。
+const (
+	multiUploadHosts     = 6
+	multiUploadStreamCap = 12
+	multiUploadBytes     = 12 << 20
+)
 
-// uploadStreamBudget 多台服务器并行上传时，给每台分配的上传流数（单台不限制，多台自适应避免连接风暴）。
+type uploadQueue struct {
+	hosts, streams, bytes *semaphore.Weighted
+}
+
+func newUploadQueue() *uploadQueue {
+	return &uploadQueue{semaphore.NewWeighted(multiUploadHosts), semaphore.NewWeighted(multiUploadStreamCap), semaphore.NewWeighted(multiUploadBytes)}
+}
+
+var sharedUploads = newUploadQueue()
+
+// 主连接也算一路。每路至多 32 个 32 KiB 包；小文件在同一主连接串行，
+// pkg/sftp 每文件至多 64 个包。按上界预留，断流时先释放再退避、重新排队。
+func (q *uploadQueue) run(ctx context.Context, streams int, small bool, send func() error) error {
+	window := int64(streams) << 20
+	if small {
+		streams, window = 1, 2<<20
+	}
+	if err := q.hosts.Acquire(ctx, 1); err != nil {
+		return ErrCanceled
+	}
+	defer q.hosts.Release(1)
+	if err := q.streams.Acquire(ctx, int64(streams)); err != nil {
+		return ErrCanceled
+	}
+	defer q.streams.Release(int64(streams))
+	if err := q.bytes.Acquire(ctx, window); err != nil {
+		return ErrCanceled
+	}
+	defer q.bytes.Release(window)
+	if ctx.Err() != nil {
+		return ErrCanceled
+	}
+	return send()
+}
+
 func uploadStreamBudget(configured, targets int) int {
-	if targets <= 1 || configured <= 1 {
+	if targets <= 1 {
 		return configured
 	}
-	cap := max(multiUploadStreamCap, configured)
-	per := cap / targets
-	if per < 2 {
-		per = 2
-	}
-	return min(configured, per)
+	return min(max(1, configured), multiUploadStreamCap/min(targets, multiUploadHosts))
 }
 
 // targetStateEmitter 可选接口：向桌面版（ui.JSON）输出每台服务器的实时阶段，终端 Console 不实现此接口。
@@ -159,6 +194,7 @@ func (e *Engine) connectAndPreflightAll(plans []*targetPlan, mode string, cont b
 		p := plans[i]
 		defer safe.Recover("连接预检 "+p.t.Name, &errs[i])
 		ec := *e
+		ec.uploadStreamLimit = uploadStreamBudget(e.uploadStreams(p.t), len(plans))
 		ec.Rep = &targetReporter{Reporter: baseRep, target: p.t.Name, prog: prog, i: i}
 		ec.emitTargetState(p.t.Name, "connecting", "连接服务器")
 		s, err := ec.connect(p.t)
@@ -581,25 +617,24 @@ func (e *Engine) uploadAll(plans []*targetPlan, id string, git DeployGit, tmp st
 	e.Rep.Step("同时上传到 %d 台服务器", len(plans))
 	prog := &mergedProgress{rep: e.Rep, done: make([]int64, len(plans)), total: make([]int64, len(plans))}
 	dockerCache := newDockerSaveCache(tmp)
-	var wg sync.WaitGroup
-	for i, p := range plans {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			defer safe.Recover("上传到 "+p.t.Name, &out[i].err)
-			ec := *e
-			ec.Rep = &targetReporter{Reporter: e.Rep, target: p.t.Name, prog: prog, i: i}
-			ec.uploadStreamLimit = uploadStreamBudget(e.uploadStreams(p.t), len(plans))
-			ec.dockerSave = dockerCache
-			ec.emitTargetState(p.t.Name, "uploading", "上传产物")
-			req, up, total, err := ec.upload(p.s, p.items, id, git, filepath.Join(tmp, p.t.Name), delta)
-			out[i] = uploaded{req: req, up: up, total: total, delta: delta, started: started, err: err}
-			if err != nil {
-				ec.emitTargetState(p.t.Name, "failed", err.Error())
-			}
-		}()
-	}
-	wg.Wait()
+	runTargetsLimited(len(plans), multiUploadStreamCap, func(i int) {
+		p := plans[i]
+		defer safe.Recover("上传到 "+p.t.Name, &out[i].err)
+		if e.ctx().Err() != nil {
+			out[i].err = ErrCanceled
+			return
+		}
+		ec := *e
+		ec.Rep = &targetReporter{Reporter: e.Rep, target: p.t.Name, prog: prog, i: i}
+		ec.uploadStreamLimit = uploadStreamBudget(e.uploadStreams(p.t), len(plans))
+		ec.dockerSave = dockerCache
+		ec.emitTargetState(p.t.Name, "uploading", "上传产物")
+		req, up, total, err := ec.upload(p.s, p.items, id, git, filepath.Join(tmp, p.t.Name), delta)
+		out[i] = uploaded{req: req, up: up, total: total, delta: delta, started: started, err: err}
+		if err != nil {
+			ec.emitTargetState(p.t.Name, "failed", err.Error())
+		}
+	})
 	prog.finish()
 	return out
 }

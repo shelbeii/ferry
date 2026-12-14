@@ -557,6 +557,9 @@ func (e *Engine) uploadAgent(s *session, sha string, data []byte, ext string) (s
 		uploadStreams = s.t.UploadStreams
 	}
 	streams := agentUploadStreams(uploadStreams, total)
+	if e.uploadStreamLimit > 0 {
+		streams = min(streams, e.uploadStreamLimit)
+	}
 	if s.opts.Host == "" {
 		streams = 1
 	}
@@ -575,55 +578,63 @@ func (e *Engine) uploadAgent(s *session, sha string, data []byte, ext string) (s
 		if attempt > 0 {
 			useStreams = 1
 		}
-		var cached []*remote.Client
-		if useStreams > 1 && s.conn != nil {
-			cached = s.conn.takeUploadExtras(useStreams - 1)
-		}
-		opts := s.opts
-		opts.OnNewHostKey = nil
-		if opts.Timeout == 0 || opts.Timeout > 8*time.Second {
-			opts.Timeout = 8 * time.Second
-		}
-		uopts := remote.UploadOptions{
-			Extra:      cached,
-			MaxStreams: useStreams,
-			OnExtraDone: func(c *remote.Client, healthy bool) {
-				if s.conn != nil {
-					s.conn.releaseUploadExtra(c, healthy && e.Pool != nil)
-				} else if c != nil {
-					c.Close()
-				}
-			},
-		}
-		if useStreams > 1 && opts.Host != "" {
-			uopts.DialExtra = func(dctx context.Context) (*remote.Client, error) {
-				ec, derr := remote.DialContext(dctx, opts)
-				if derr != nil {
-					return nil, derr
-				}
-				if s.conn != nil {
-					s.conn.trackUploadExtra(ec)
-				}
-				return ec, nil
+		send := func() error {
+			var cached []*remote.Client
+			if useStreams > 1 && s.conn != nil {
+				cached = s.conn.takeUploadExtras(useStreams - 1)
 			}
-		}
+			opts := s.opts
+			opts.OnNewHostKey = nil
+			if opts.Timeout == 0 || opts.Timeout > 8*time.Second {
+				opts.Timeout = 8 * time.Second
+			}
+			uopts := remote.UploadOptions{
+				Extra:      cached,
+				MaxStreams: useStreams,
+				OnExtraDone: func(c *remote.Client, healthy bool) {
+					if s.conn != nil {
+						s.conn.releaseUploadExtra(c, healthy && e.Pool != nil && e.uploadStreamLimit == 0)
+					} else if c != nil {
+						c.Close()
+					}
+				},
+			}
+			if useStreams > 1 && opts.Host != "" {
+				uopts.DialExtra = func(dctx context.Context) (*remote.Client, error) {
+					ec, derr := remote.DialContext(dctx, opts)
+					if derr != nil {
+						return nil, derr
+					}
+					if s.conn != nil {
+						s.conn.trackUploadExtra(ec)
+					}
+					return ec, nil
+				}
+			}
 
-		var progMu sync.Mutex
-		var lastEmit time.Time
-		uerr := remote.UploadParallelWithOptions(e.ctx(), s.c, uopts, []remote.UploadItem{{
-			Local:  tmpLocal.Name(),
-			Remote: st.remotePath,
-			Mode:   0o700,
-			Size:   total,
-		}}, st.state, func(done int64, _ string) {
-			progMu.Lock()
-			defer progMu.Unlock()
-			if time.Since(lastEmit) < 150*time.Millisecond && done < total {
-				return
-			}
-			lastEmit = time.Now()
-			e.Rep.Progress("agent", done, total)
-		})
+			var progMu sync.Mutex
+			var lastEmit time.Time
+			return remote.UploadParallelWithOptions(e.ctx(), s.c, uopts, []remote.UploadItem{{
+				Local:  tmpLocal.Name(),
+				Remote: st.remotePath,
+				Mode:   0o700,
+				Size:   total,
+			}}, st.state, func(done int64, _ string) {
+				progMu.Lock()
+				defer progMu.Unlock()
+				if time.Since(lastEmit) < 150*time.Millisecond && done < total {
+					return
+				}
+				lastEmit = time.Now()
+				e.Rep.Progress("agent", done, total)
+			})
+		}
+		var uerr error
+		if e.uploadStreamLimit > 0 {
+			uerr = sharedUploads.run(e.ctx(), useStreams, false, send)
+		} else {
+			uerr = send()
+		}
 		if uerr == nil {
 			e.Rep.Progress("agent", total, total)
 			return st.stageDir, st.remotePath, stageKey, nil

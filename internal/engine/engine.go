@@ -1552,7 +1552,13 @@ func (e *Engine) uploadItems(s *session, items []remote.UploadItem, upBytes, tot
 	}
 	state := &remote.UploadState{}
 	for attempt := 1; ; attempt++ {
-		err := e.uploadOnce(s, items, upBytes, total, streams, state, attempt == 1)
+		send := func() error { return e.uploadOnce(s, items, upBytes, total, streams, state, attempt == 1) }
+		var err error
+		if e.uploadStreamLimit > 0 {
+			err = sharedUploads.run(e.ctx(), streams, upBytes < parallelMin, send)
+		} else {
+			err = send()
+		}
 		if err == nil {
 			if hint != "" && attempt > 1 {
 				data, _ := json.Marshal(uploadHint{Streams: streams, Until: time.Now().Add(30 * time.Minute)})
@@ -1647,7 +1653,11 @@ func (e *Engine) uploadOnce(s *session, items []remote.UploadItem, upBytes, tota
 		var mu sync.Mutex
 		per := make([]int64, len(items))
 		var sum int64
-		return eachUntilErr(len(items), smallUploadParallel, func(i int) error {
+		parallel := smallUploadParallel
+		if e.uploadStreamLimit > 0 {
+			parallel = 1
+		}
+		return eachUntilErr(len(items), parallel, func(i int) error {
 			it := items[i]
 			label := path.Base(it.Remote)
 			return s.c.UploadStageContext(e.ctx(), it.Local, it.Remote, it.Mode, func(d, _ int64) {
@@ -1683,7 +1693,7 @@ func (e *Engine) uploadOnce(s *session, items []remote.UploadItem, upBytes, tota
 		MaxStreams: streams,
 		OnExtraDone: func(c *remote.Client, healthy bool) {
 			if s.conn != nil {
-				s.conn.releaseUploadExtra(c, healthy && e.Pool != nil)
+				s.conn.releaseUploadExtra(c, healthy && e.Pool != nil && e.uploadStreamLimit == 0)
 			} else if c != nil {
 				c.Close()
 			}
