@@ -10,7 +10,7 @@ const observations = reactive<Record<string, { at: number; cpu: number | null; m
 </script>
 
 <script setup lang="ts">
-import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Key, Refresh } from '@element-plus/icons-vue'
 import { FerryError, type MonitorMetricsResult } from '../ferry'
@@ -21,7 +21,7 @@ import { capacity, percentText, serverInfoCards, uptimeText, usageClass, usagePe
 import LoadingBlock from './LoadingBlock.vue'
 import ResourceTrend from './ResourceTrend.vue'
 import ServerClock from './ServerClock.vue'
-import SpeedTestCard from './SpeedTestCard.vue'
+const SpeedTestCard = defineAsyncComponent(() => import('./SpeedTestCard.vue'))
 
 const props = defineProps<{ config: string; target: string; connected: boolean; active: boolean; bar?: boolean; canEditStreams?: boolean }>()
 const emit = defineEmits<{ loaded: []; editStreams: [] }>()

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // 一个服务器终端：xterm.js 显示，经 ferry serve 连到服务器上登录用户的 shell。
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { WebglAddon } from '@xterm/addon-webgl'
@@ -8,7 +8,7 @@ import { Unicode11Addon } from '@xterm/addon-unicode11'
 import '@xterm/xterm/css/xterm.css'
 import { ArrowDown, ArrowUp, Close, FolderOpened, RefreshRight, Search } from '@element-plus/icons-vue'
 import FilesDrawer from './FilesDrawer.vue'
-import SpeedTestCard from './SpeedTestCard.vue'
+const SpeedTestCard = defineAsyncComponent(() => import('./SpeedTestCard.vue'))
 import TerminalSnippets from './TerminalSnippets.vue'
 import { isSecretKind, latencyInfo, latencyTip, openTerminal, type FerryLine, type FerryResult, type TerminalProc } from '../ferry'
 import { terminalKeyAction } from '../os'

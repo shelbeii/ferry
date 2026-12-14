@@ -6,7 +6,6 @@ import { Refresh, Upload, VideoPlay, VideoPause, RefreshRight, Clock, EditPen, K
 import { call, FerryError, latencyInfo, latencyTip, shortCommit, time, type AppStatus, type JobRun, type ConnStatus, type LockHolder, type ExtraPort, type Inspect, type InspectTarget } from '../ferry'
 import { addProject, addTerminal, aiAskRequest, configWritten, startTask, trustRequest, trustedTick, secretRequest, localRequest, appSettings, tasks, projectSummary, projectTraits, type Project } from '../state'
 import type { AiQuestion } from '../ai'
-import SoftwarePanel from './SoftwarePanel.vue'
 import RuntimePanel from './RuntimePanel.vue'
 import RowActions from './RowActions.vue'
 import type { RowAction } from '../rowActions'
@@ -20,7 +19,6 @@ import SshPanel from './SshPanel.vue'
 import { sessionFilterLabel, type SessionFilter } from '../sshSessions'
 import ServerInfoPanel from './ServerInfoPanel.vue'
 import ServerClock from './ServerClock.vue'
-import SpeedTestCard from './SpeedTestCard.vue'
 import { activeSpeedTarget, speedTestDialog } from '../speedtest'
 import { serverInfoCards } from '../serverinfo'
 import MonitorDialog from './MonitorDialog.vue'
@@ -34,6 +32,9 @@ import GlassPane from './glass/GlassPane.vue'
 import { glass, setVar } from '../glass/runtime'
 
 // 用到时才加载（编辑器、终端、AI 助手和各个对话框不放进启动时加载的代码里）
+const loadSoftwarePanel = () => import('./SoftwarePanel.vue')
+const SoftwarePanel = defineAsyncComponent(loadSoftwarePanel)
+const SpeedTestCard = defineAsyncComponent(() => import('./SpeedTestCard.vue'))
 const AiDrawer = defineAsyncComponent(() => import('./AiDrawer.vue'))
 const DeployDialog = defineAsyncComponent(() => import('./DeployDialog.vue'))
 const ReleasesDialog = defineAsyncComponent(() => import('./ReleasesDialog.vue'))
@@ -363,6 +364,11 @@ const editorFocus = ref<string[] | undefined>()
 
 // 服务器下的标签：应用 / 软件 / 运行环境 / 端口 / 登录用户 / 服务器信息
 const view = ref<'apps' | 'software' | 'runtimes' | 'ports' | 'ssh' | 'server'>('apps')
+function prepareTab(event: Event) {
+  if (event.target instanceof Element && event.target.closest('[data-value="software"]')) {
+    void loadSoftwarePanel().catch(() => {}) // 点击时仍由异步组件正式加载和处理错误
+  }
+}
 // 现在显示的是软件、端口这些面板（不是应用列表）：应用列表这时只隐藏，见模板里的 apps-pane
 const panelView = computed(() => view.value !== 'apps' && !!activeTarget.value)
 const targetDetails = ref(false)
@@ -1508,7 +1514,7 @@ async function onSaved(deployment?: DeploymentRequest) {
         </component>
       </div>
 
-      <nav class="workspace-tabs" aria-label="服务器功能">
+      <nav class="workspace-tabs" aria-label="服务器功能" @pointerover="prepareTab" @focusin="prepareTab">
         <GlassTabs v-model="view" :options="workspaceTabs" class="workspace-switch" label="切换服务器功能" />
         <el-tag v-if="filterTag" closable class="filter-tag" @close="filterTag.clear()">{{ filterTag.text }}</el-tag>
       </nav>

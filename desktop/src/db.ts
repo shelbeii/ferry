@@ -1,7 +1,7 @@
 // 「数据库」：调用 ferry db …（internal/dbx）。连接、库、表、查询结果的类型和调用都在这里。
 import { reactive, ref, watch, type Ref } from 'vue'
 import { call, ferry, FerryError, isSecretKind, sessionEnv, type ErrorDetail, type Software } from './ferry'
-import { secretRequest, trustRequest } from './state'
+import { secretRequest, trustRequest, startTask } from './state'
 import { dbEndpoint, tcpListens, type Endpoint } from './softwareWeb'
 import { closeQueryHistory, removeQueryHistory } from './dbQueryHistory'
 
@@ -1080,7 +1080,6 @@ export const exportLabels: Record<ExportKind, string> = {
 }
 export async function exportTo(conn: DbConn, db: string, what: { schema?: string; table?: string }, kind: ExportKind, browse: Pick<DbReq, 'where' | 'filters' | 'sorts'> = {}) {
   const { pickSaveFile, reveal } = await import('./platform')
-  const { startTask } = await import('./state')
   const { ElMessage } = await import('element-plus')
   const base = what.table || (what.schema && what.schema !== 'public' ? `${db}.${what.schema}` : db) || conn.name
   const ext = kind === 'csv' ? 'csv' : 'sql'
