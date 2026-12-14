@@ -1,7 +1,6 @@
 package engine
 
 import (
-	"bufio"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -21,6 +20,7 @@ import (
 
 	"github.com/captain/ferry/internal/appdir"
 	"github.com/captain/ferry/internal/auditpage"
+	"github.com/captain/ferry/internal/jsonlines"
 	"github.com/captain/ferry/internal/proto"
 	"github.com/captain/ferry/internal/remote"
 )
@@ -264,20 +264,19 @@ func LocalAuditPage(q proto.AuditQuery, project, target string) (proto.AuditPage
 	q.Page = true
 	root := filepath.Dir(localAuditPath())
 	return auditpage.Read(root, "local\x00"+project+"\x00"+target, q, func(emit auditpage.Emit) error {
-		localAuditMu.Lock()
-		defer localAuditMu.Unlock()
-		files, err := filepath.Glob(filepath.Join(root, "audit-*.jsonl"))
+		files, err := localAuditSnapshot()
 		if err != nil {
 			return err
 		}
-		for _, p := range append(files, localAuditPath()) {
-			err := auditpage.Scan(p, func(row proto.AuditEntry) error {
+		defer files.close()
+		for _, part := range files {
+			err := auditpage.ScanReader(io.NewSectionReader(part.f, 0, part.size), false, func(row proto.AuditEntry) error {
 				if project != "" && row.Project != project || target != "" && row.Target != target {
 					return nil
 				}
 				return emit(row)
 			})
-			if err != nil && !(p == localAuditPath() && os.IsNotExist(err)) {
+			if err != nil {
 				return err
 			}
 		}
@@ -287,7 +286,7 @@ func LocalAuditPage(q proto.AuditQuery, project, target string) (proto.AuditPage
 
 // ---------------------------------------------------------------- 这台电脑上的那份
 
-const localAuditRotateAt = 20 << 20
+var localAuditRotateAt int64 = 20 << 20
 
 var localAuditMu sync.Mutex
 
@@ -311,7 +310,7 @@ func saveLocalAudit(e proto.AuditEntry) {
 	defer localAuditMu.Unlock()
 	p := localAuditPath()
 	if st, err := os.Stat(p); err == nil && st.Size() >= localAuditRotateAt {
-		os.Rename(p, filepath.Join(filepath.Dir(p), "audit-"+time.Now().Format("20060102-150405")+".jsonl"))
+		os.Rename(p, filepath.Join(filepath.Dir(p), "audit-"+time.Now().Format("20060102-150405.000000000")+".jsonl"))
 		old, _ := filepath.Glob(filepath.Join(filepath.Dir(p), "audit-*.jsonl"))
 		sort.Strings(old)
 		for len(old) > 5 {
@@ -327,6 +326,48 @@ func saveLocalAudit(e proto.AuditEntry) {
 	f.Close()
 }
 
+type auditParts []auditPart
+type auditPart struct {
+	f    *os.File
+	size int64
+}
+
+func (parts auditParts) close() {
+	for _, p := range parts {
+		p.f.Close()
+	}
+}
+
+// 锁内只确定分卷、文件句柄和截止位置。后续追加与轮转不影响本次读取。
+func localAuditSnapshot() (auditParts, error) {
+	localAuditMu.Lock()
+	defer localAuditMu.Unlock()
+	path := localAuditPath()
+	names, err := filepath.Glob(filepath.Join(filepath.Dir(path), "audit-*.jsonl"))
+	if err != nil {
+		return nil, err
+	}
+	var parts auditParts
+	for _, name := range append(names, path) {
+		f, err := openAuditSnapshot(name)
+		if os.IsNotExist(err) && name == path {
+			continue
+		}
+		if err != nil {
+			parts.close()
+			return nil, err
+		}
+		st, err := f.Stat()
+		if err != nil {
+			f.Close()
+			parts.close()
+			return nil, err
+		}
+		parts = append(parts, auditPart{f, st.Size()})
+	}
+	return parts, nil
+}
+
 // LocalAuditLog 这台电脑上做过的（新的在前）；target 不为空时只看这台服务器的。
 func LocalAuditLog(q proto.AuditQuery, project, target string) ([]proto.AuditEntry, error) {
 	limit := q.Limit
@@ -337,59 +378,28 @@ func LocalAuditLog(q proto.AuditQuery, project, target string) ([]proto.AuditEnt
 		limit = 2000
 	}
 	offset := max(q.Offset, 0)
-	localAuditMu.Lock()
-	defer localAuditMu.Unlock()
-	p := localAuditPath()
-	// 按时间从旧到新合并读取已轮转的 audit-*.jsonl 与当前 audit.jsonl
-	files, _ := filepath.Glob(filepath.Join(filepath.Dir(p), "audit-*.jsonl"))
-	sort.Strings(files)
-	files = append(files, p)
-	var all []proto.AuditEntry
-	foundAny := false
-	for _, fp := range files {
-		f, err := os.Open(fp)
-		if err != nil {
-			if os.IsNotExist(err) {
-				continue
+	files, err := localAuditSnapshot()
+	if err != nil {
+		return nil, err
+	}
+	defer files.close()
+	out := make([]proto.AuditEntry, 0, min(limit, 200))
+	for i := len(files) - 1; i >= 0 && len(out) < limit; i-- {
+		err := jsonlines.Reverse(files[i].f, files[i].size, 64<<10, 1<<20, nil, func(line []byte) bool {
+			var e proto.AuditEntry
+			if json.Unmarshal(line, &e) != nil || !auditpage.Match(e, q) || project != "" && e.Project != project || target != "" && e.Target != target {
+				return true
 			}
+			if offset > 0 {
+				offset--
+				return true
+			}
+			out = append(out, e)
+			return len(out) < limit
+		})
+		if err != nil {
 			return nil, err
 		}
-		foundAny = true
-		sc := bufio.NewScanner(f)
-		sc.Buffer(make([]byte, 64<<10), 1<<20)
-		for sc.Scan() {
-			var e proto.AuditEntry
-			if json.Unmarshal(sc.Bytes(), &e) != nil {
-				continue
-			}
-			if !q.Since.IsZero() && e.Time.Before(q.Since) {
-				continue
-			}
-			if !q.Until.IsZero() && e.Time.After(q.Until) {
-				continue
-			}
-			if !AuditMatch(e, q) || (project != "" && e.Project != project) || (target != "" && e.Target != target) {
-				continue
-			}
-			all = append(all, e)
-		}
-		serr := sc.Err()
-		f.Close()
-		if serr != nil {
-			return nil, serr
-		}
-	}
-	if !foundAny {
-		return []proto.AuditEntry{}, nil
-	}
-	out := []proto.AuditEntry{}
-	skipped := 0
-	for i := len(all) - 1; i >= 0 && len(out) < limit; i-- {
-		if skipped < offset {
-			skipped++
-			continue
-		}
-		out = append(out, all[i])
 	}
 	return out, nil
 }
