@@ -1,9 +1,7 @@
 package agent
 
 import (
-	"bufio"
 	"bytes"
-	"compress/gzip"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -13,6 +11,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/captain/ferry/internal/jsonlines"
 	"github.com/captain/ferry/internal/proto"
 )
 
@@ -35,15 +34,15 @@ func rotateHistory(dir string, now time.Time) {
 	if err != nil || st.Size() < historyRotateAt {
 		return
 	}
-	dst := filepath.Join(dir, "history-"+now.Format("20060102-150405")+".jsonl.gz")
-	if err := gzipFile(p, dst); err != nil {
-		os.Remove(dst)
+	dst := filepath.Join(dir, "history-"+now.Format("20060102-150405.000000000")+".jsonl.gz")
+	if err := compressHistory(p, dst); err != nil {
 		return
 	}
 	os.Remove(p)
 	old := rotatedHistory(dir)
 	for len(old) > historyKeep {
 		os.Remove(old[len(old)-1])
+		os.Remove(old[len(old)-1] + ".idx")
 		old = old[:len(old)-1]
 	}
 }
@@ -75,6 +74,9 @@ func (a *Agent) history() int {
 	page, err := readHistoryCtx(path, apps, proto.HistoryQuery{Limit: limit}, false, a.canceled)
 	if err != nil {
 		return a.result(proto.CodeFailed, "读部署历史失败："+err.Error(), nil)
+	}
+	if len(page.Incomplete) > 0 {
+		return a.result(proto.CodeFailed, "部署历史分卷损坏，请重试", nil)
 	}
 	if len(page.Items) == 0 {
 		return a.result(proto.CodeOK, "", []proto.HistoryEntry(nil))
@@ -134,6 +136,17 @@ func readHistoryCtx(path string, apps []string, q proto.HistoryQuery, total bool
 		page.Snapshot = snapSize
 	}
 
+	var cache historyCount
+	var cacheFile string
+	if total && q.Preview {
+		total = false
+		q.Limit++ // 多读一条来判断下一页
+	} else if total {
+		cacheFile, cache = historyCache(path, f, snapSize, rotated, apps, q)
+		if cache.Valid {
+			total = false
+		}
+	}
 	m := newHistoryMatcher(apps, q)
 	n := 0
 	var seenActor, seenApp map[string]bool
@@ -271,53 +284,31 @@ func readHistoryCtx(path string, apps []string, q proto.HistoryQuery, total bool
 		if !total && n-q.Offset >= q.Limit && (!q.Facets || facetSeenLines >= historyFacetLines) {
 			break
 		}
-		_ = eachGzipLineBack(rp, canceled, processLine)
+		if err := cache.eachBlock(rp, q, &n, canceled, processLine); err != nil {
+			page.Incomplete = append(page.Incomplete, filepath.Base(rp))
+		}
 	}
 	page.Total = n
+	if q.Preview && len(page.Items) >= q.Limit {
+		page.Items = page.Items[:q.Limit-1]
+		page.More = true
+	} else if cache.Valid && len(page.Incomplete) == 0 {
+		page.Total = cache.Total
+	} else if cacheFile != "" && !stopped && len(page.Incomplete) == 0 && (canceled == nil || !canceled()) {
+		cache.Total, cache.Valid = n, true
+		if b, err := json.Marshal(cache); err == nil {
+			_ = writeFileAtomic(cacheFile, b, 0600)
+		}
+	}
+	if !q.Preview {
+		page.More = page.Total > q.Offset+len(page.Items)
+	}
 	if q.Facets {
 		slices.Sort(facetActors)
 		slices.Sort(facetApps)
 		page.Actors, page.Apps = facetActors, facetApps
 	}
 	return page, nil
-}
-
-// eachGzipLineBack 将单个轮转的 history-*.jsonl.gz 解压后按逆序逐行交给 fn（文件上限 10MiB，只保留该单个文件切片）。
-func eachGzipLineBack(p string, canceled func() bool, fn func(line []byte) bool) error {
-	f, err := os.Open(p)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	zr, err := gzip.NewReader(f)
-	if err != nil {
-		return err
-	}
-	defer zr.Close()
-	var lines [][]byte
-	sc := bufio.NewScanner(zr)
-	sc.Buffer(make([]byte, 64<<10), backMaxLine)
-	for sc.Scan() {
-		if canceled != nil && canceled() {
-			return nil
-		}
-		b := bytes.TrimSuffix(sc.Bytes(), []byte{'\r'})
-		if len(b) == 0 || len(b) > backMaxLine {
-			continue
-		}
-		cp := make([]byte, len(b))
-		copy(cp, b)
-		lines = append(lines, cp)
-	}
-	for i := len(lines) - 1; i >= 0; i-- {
-		if canceled != nil && canceled() {
-			return nil
-		}
-		if !fn(lines[i]) {
-			return nil
-		}
-	}
-	return sc.Err()
 }
 
 // historyMatcher 条件。quick 只看原样的文字：应用、操作、结果是整个值对上（"app":"api" 这样连引号一起找，
@@ -572,54 +563,5 @@ func eachLineBack(r io.ReaderAt, size int64, fn func(line []byte) bool) error {
 }
 
 func eachLineBackCancel(r io.ReaderAt, size int64, canceled func() bool, fn func(line []byte) bool) error {
-	buf := make([]byte, 0, backChunk)
-	var rest []byte // 右边读过、还没找到行首的那一截
-	long := false   // 正在跳过一行太长的：下一个换行右边那截也是它的
-	pos := size
-	for pos > 0 {
-		if canceled != nil && canceled() {
-			return nil
-		}
-		n := int64(backChunk)
-		if pos < n {
-			n = pos
-		}
-		pos -= n
-		need := int(n) + len(rest)
-		if cap(buf) < need {
-			buf = make([]byte, 0, need*2)
-		}
-		data := buf[:need]
-		copy(data[n:], rest) // rest 可能就在 buf 开头：copy 处理重叠
-		if _, err := r.ReadAt(data[:n], pos); err != nil {
-			return err
-		}
-		end := len(data)
-		for i := end - 1; i >= 0; i-- {
-			if data[i] != '\n' {
-				continue
-			}
-			line := bytes.TrimSuffix(data[i+1:end], []byte{'\r'})
-			end = i
-			if long {
-				long = false
-				continue
-			}
-			if len(line) > 0 && len(line) <= backMaxLine && !fn(line) {
-				return nil
-			}
-		}
-		rest = data[:end]
-		if len(rest) > backMaxLine {
-			rest, long = rest[:0], true
-		}
-		buf = data
-	}
-	if canceled != nil && canceled() {
-		return nil
-	}
-	if line := bytes.TrimSuffix(rest, []byte{'\r'}); len(line) > 0 && !long {
-		fn(line)
-	}
-	return nil
+	return jsonlines.Reverse(r, size, backChunk, backMaxLine, canceled, fn)
 }

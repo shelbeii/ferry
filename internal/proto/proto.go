@@ -1122,13 +1122,14 @@ type HistoryQuery struct {
 	Offset   int       `json:"offset,omitempty" jsonschema:"跳过多少条符合条件的记录，从 0 开始"`
 	Limit    int       `json:"limit,omitempty" jsonschema:"这一页最多几条"`
 	Facets   bool      `json:"facets,omitempty" jsonschema:"返回近期记录中的操作人和应用名"`
+	Preview  bool      `json:"preview,omitempty" jsonschema:"只检查是否还有下一页，暂不统计总数"`
 	Snapshot *int64    `json:"snapshot,omitempty" jsonschema:"继续翻页时传回上一次返回的 snapshot"`
 }
 
 // NeedsPage 判断只指定应用和条数的旧查询能否继续使用数组响应。
 func (q HistoryQuery) NeedsPage() bool {
 	return !q.Since.IsZero() || !q.Until.IsZero() || len(q.Action) != 0 || len(q.Result) != 0 ||
-		q.Actor != "" || q.Text != "" || q.Offset != 0 || q.Facets || q.Snapshot != nil
+		q.Actor != "" || q.Text != "" || q.Offset != 0 || q.Facets || q.Preview || q.Snapshot != nil
 }
 
 // HistoryMaxLimit 一页最多几条。
@@ -1136,11 +1137,13 @@ const HistoryMaxLimit = 500
 
 // HistoryPage 一页部署历史。Total 是符合条件的总条数。
 type HistoryPage struct {
-	Items    []HistoryEntry `json:"items"`
-	Total    int            `json:"total"`
-	Snapshot int64          `json:"snapshot"`
-	Actors   []string       `json:"actors,omitempty"`
-	Apps     []string       `json:"apps,omitempty"`
+	Items      []HistoryEntry `json:"items"`
+	More       bool           `json:"more,omitempty"`
+	Incomplete []string       `json:"incomplete,omitempty"`
+	Total      int            `json:"total"`
+	Snapshot   int64          `json:"snapshot"`
+	Actors     []string       `json:"actors,omitempty"`
+	Apps       []string       `json:"apps,omitempty"`
 }
 
 // SoftwareReport software 的结果：服务器上已有的软件（只读查看，不改动服务器）。

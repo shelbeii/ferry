@@ -39,7 +39,7 @@ func parseSinceFlag(name, v string, end bool) (time.Time, error) {
 
 // historyQuery ferry history 的筛选、分页条件。
 func historyQuery(c *cli) (proto.HistoryQuery, error) {
-	q := proto.HistoryQuery{Actor: strings.TrimSpace(c.flags["actor"]), Text: strings.TrimSpace(c.flags["q"]), Facets: c.has("facets")}
+	q := proto.HistoryQuery{Actor: strings.TrimSpace(c.flags["actor"]), Text: strings.TrimSpace(c.flags["q"]), Facets: c.has("facets"), Preview: c.has("preview-page") && c.has("page") && c.has("json")}
 	if app := strings.TrimSpace(c.flags["app"]); app != "" {
 		q.Apps = []string{app}
 	}
@@ -113,6 +113,9 @@ func historyCmd(c *cli, e *engine.Engine, t string, apps []string, js *ui.JSON, 
 	page, err := e.HistoryPage(t, append(apps, q.Apps...), q)
 	if err != nil {
 		return fail(err)
+	}
+	if len(page.Incomplete) > 0 && (js == nil || !c.has("page")) {
+		return fail(fmt.Errorf("部署历史不完整，请重试：%s", strings.Join(page.Incomplete, "、")))
 	}
 	if js != nil {
 		if c.has("page") || q.Facets {

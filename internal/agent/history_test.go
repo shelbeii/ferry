@@ -320,3 +320,60 @@ func BenchmarkReadHistory(b *testing.B) {
 		})
 	}
 }
+
+func TestHistoryPreviewAndCachedTotal(t *testing.T) {
+	hs := fakeHistory(4000, 42)
+	path := writeHistory(t, hs)
+	dir := filepath.Dir(path)
+	rotateAt := historyRotateAt
+	defer func() { historyRotateAt = rotateAt }()
+	historyRotateAt = 1
+	rotateHistory(dir, time.Now())
+	r := rotatedHistory(dir)[0]
+	b, err := os.ReadFile(r + ".idx")
+	var idx historyIndex
+	if err != nil || json.Unmarshal(b, &idx) != nil || len(idx.Blocks) < 2 || idx.Count != 4000 || !idx.Min.Equal(hs[0].Time) || !idx.Max.Equal(hs[3999].Time) {
+		t.Fatal("bad metadata", err)
+	}
+	q := proto.HistoryQuery{Limit: 10, Preview: true, Text: "timeout"}
+	preview, err := readHistory(path, nil, q, true)
+	if err != nil || !preview.More || len(preview.Items) != 10 || preview.Total != 11 {
+		t.Fatal("preview", preview.Total, err)
+	}
+	q.Preview = false
+	q.Snapshot = &preview.Snapshot
+	var cachedAt time.Time
+	for i := range 10 {
+		q.Offset = i * q.Limit
+		got, err := readHistory(path, nil, q, true)
+		want := bruteHistory(hs, nil, q)
+		if err != nil || got.Total != want.Total || !sameEntries(want.Items, got.Items) {
+			t.Fatal(i, got.Total, want.Total, err)
+		}
+		paths, _ := filepath.Glob(path + ".count-*")
+		if len(paths) != 1 {
+			t.Fatal(paths)
+		}
+		if i == 0 {
+			cachedAt = time.Unix(1000, 0)
+			if err := os.Chtimes(paths[0], cachedAt, cachedAt); err != nil {
+				t.Fatal(err)
+			}
+		} else if st, _ := os.Stat(paths[0]); !st.ModTime().Equal(cachedAt) {
+			t.Fatal("recomputed total")
+		}
+	}
+	q.Offset = 480
+	got, err := readHistory(path, nil, q, true)
+	want := bruteHistory(hs, nil, q)
+	if err != nil || len(got.Items) == 0 || !sameEntries(got.Items, want.Items) {
+		t.Fatalf("deep page %v %d", err, len(got.Items))
+	}
+	if err := os.WriteFile(r, []byte("bad gzip"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	page, err := readHistory(path, nil, q, true)
+	if err != nil || len(page.Incomplete) != 1 || page.Total != 0 {
+		t.Fatal(page, err)
+	}
+}

@@ -20,12 +20,16 @@ const table = ref<TableInstance>()
 const page = ref(1)
 const pageSize = ref(50)
 const total = ref(0)
+const partial = ref('')
+const estimating = ref(false)
 let snapshot: number | undefined
 let applied: string[] = []
 
 interface HistoryPage {
   items: HistoryEntry[]
   total: number
+  more?: boolean
+  incomplete?: string[]
   snapshot: number
   actors?: string[]
   apps?: string[]
@@ -38,14 +42,18 @@ const filters = reactive(emptyFilters())
 
 async function load() {
   reads.cancel('history')
+  reads.cancel('count')
+  partial.value = ''
+  estimating.value = false
   error.value = ''
   const args = [
     'history', props.target, '-c', props.config, '--page',
     '--limit', String(pageSize.value), '--offset', String((page.value - 1) * pageSize.value),
-    ...(snapshot === undefined ? ['--facets'] : ['--snapshot', String(snapshot)]),
+    ...(snapshot === undefined ? ['--preview-page'] : ['--snapshot', String(snapshot)]),
     ...applied,
   ]
   try {
+    const preview = snapshot === undefined
     const result = await reads.run('history', (signal) => readCall<HistoryPage>(args, signal))
     snapshot = result.snapshot
     total.value = result.total
@@ -53,6 +61,25 @@ async function load() {
     if (result.actors) actors.value = result.actors
     if (result.apps) apps.value = result.apps
     table.value?.setScrollTop(0)
+    if (result.incomplete?.length) {
+      partial.value = '历史不完整，部分分卷无法读取。' + result.incomplete.join('、')
+    } else if (preview) {
+      estimating.value = !!result.more
+      // 首屏已有可读数据。另行统计总数与筛选候选项，不阻塞下一页。
+      const countArgs = [...args]
+      countArgs.splice(countArgs.indexOf('--preview-page'), 1)
+      countArgs.push('--snapshot', String(snapshot), '--facets')
+      try {
+        const full = await reads.run('count', signal => readCall<HistoryPage>(countArgs, signal))
+        total.value = full.total
+        actors.value = full.actors ?? []
+        apps.value = full.apps ?? []
+        if (full.incomplete?.length) partial.value = '历史不完整，部分分卷无法读取。' + full.incomplete.join('、')
+        estimating.value = false
+      } catch (e) {
+        if (!(e instanceof ReadCanceled)) partial.value = '历史统计未完成。' + (e as Error).message
+      }
+    }
   } catch (e) {
     if (e instanceof ReadCanceled) return
     rows.value = []
@@ -115,6 +142,7 @@ function resultType(r: string): 'success' | 'danger' | 'warning' | 'info' {
   <el-dialog v-model="visible" :title="`部署历史（${target}）`" width="1000px" class="history-dialog" append-to-body @close="reads.cancelAll" @closed="emit('close')">
     <div>
       <el-alert v-if="error" type="error" :title="error" :closable="false" show-icon><el-button link type="primary" @click="reload">重新读取</el-button></el-alert>
+      <el-alert v-if="partial" type="warning" :title="partial" :closable="false" show-icon><el-button link type="primary" @click="reload">重新读取</el-button></el-alert>
       <form class="filters" @submit.prevent="search">
         <el-select v-model="filters.actor" size="small" filterable allow-create clearable placeholder="全部操作人" aria-label="操作人" style="width: 185px">
           <el-option v-for="a in actors" :key="a" :label="a" :value="a" />
@@ -152,6 +180,7 @@ function resultType(r: string): 'success' | 'danger' | 'warning' | 'info' {
         <el-table-column prop="actor" label="操作人" min-width="140" show-overflow-tooltip />
         <!-- 说明：只有失败原因、「从某版本回滚」这类才有，成功的部署、启停没有；整列都空时不显示 -->
       </el-table>
+      <span v-if="estimating" class="muted small">还有更多记录</span>
       <el-pagination
         v-if="total > 0"
         :current-page="page"
@@ -160,7 +189,7 @@ function resultType(r: string): 'success' | 'danger' | 'warning' | 'info' {
         :total="total"
         size="small"
         background
-        layout="total, sizes, prev, pager, next"
+        :layout="estimating || partial ? 'sizes, prev, next' : 'total, sizes, prev, pager, next'"
         class="pager"
         @update:current-page="changePage"
         @update:page-size="changeSize"

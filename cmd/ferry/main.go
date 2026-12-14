@@ -228,7 +228,7 @@ var boolFlags = map[string]bool{
 	"no-rollback": true, "accept-new-host-key": true, "units": true, "h": true, "help": true, "f": true, "follow": true, "file": true, "write": true, "move": true, "from-env": true, "from-stdin": true, "include-direct-db": true, "runs": true, "dry-run": true, "check": true, "keep-perms": true,
 	"public": true, "purge": true, "flush-rules": true, "overwrite": true, "lower-case-tables": true, "main-log": true, "latest": true, "case": true, "all-files": true, "grep-all": true, "all": true, "keep-choice": true, "interrupt": true, "changes": true, "restart-docker": true,
 	"local": true, "fix-parents": true, "allow-changes": true, "major": true, "password": true, "default-key": true, "loaded-mark": true, "background": true, "sign": true, "force": true,
-	"ai": true, "restart": true, "tls": true, "page": true, "facets": true, "all-targets": true, "no-restart": true, "enable": true, "block": true, "parallel": true, "tail": true, "strict": true,
+	"ai": true, "restart": true, "tls": true, "page": true, "facets": true, "preview-page": true, "all-targets": true, "no-restart": true, "enable": true, "block": true, "parallel": true, "tail": true, "strict": true,
 }
 
 func parseArgs(argv []string) (*cli, error) {
