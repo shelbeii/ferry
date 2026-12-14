@@ -98,6 +98,14 @@ jobs:
         if: matrix.os == 'windows-latest'
         with:
           workspaces: desktop/src-tauri -> target
+      - uses: actions/setup-go@v7
+        if: matrix.os == 'windows-latest'
+        with:
+          go-version-file: go.mod
+      - name: 为 Tauri 原生测试构建内嵌的 ferry.exe
+        if: matrix.os == 'windows-latest'
+        working-directory: desktop
+        run: npm run sidecar
       - name: Windows Rust 原生单元测试（含文件占用清理测试）
         if: matrix.os == 'windows-latest'
         working-directory: desktop/src-tauri
