@@ -870,14 +870,18 @@ func (e *Engine) warnSlowSudoDuration(s *conn, d time.Duration) {
 		"在服务器上执行 hostname 看主机名，把「127.0.0.1 主机名」加进 /etc/hosts 后再试", s.label, d.Seconds())
 }
 
-// call 调用 agent 命令：事件实时交给 Reporter，返回最后的结果。
-func (s *session) call(cmd string, req *proto.Request) (*proto.Result, error) {
+func (s *session) prepareRequest(req *proto.Request) {
 	req.Proto = proto.Version
 	req.Root = s.t.Root
 	req.FerryDir = s.ferryDir
 	req.Project = s.e.File.Project
 	req.Target = s.t.Name
 	req.Actor = s.e.actor()
+}
+
+// call 调用 agent 命令：事件实时交给 Reporter，返回最后的结果。
+func (s *session) call(cmd string, req *proto.Request) (*proto.Result, error) {
+	s.prepareRequest(req)
 	body, err := json.Marshal(req)
 	if err != nil {
 		return nil, err

@@ -1,9 +1,10 @@
 <script setup lang="ts">
 // 数据备份（ferry backup）：配置里的 backups（MySQL、PostgreSQL、目录、自己写的命令）。
 // 打开后服务器上按时备份、部署前备份，随时可以关；现在备份、恢复、下载到本机关着也能用。
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { call, ferry, type FerryLine } from '../ferry'
+import { ferry, type FerryLine } from '../ferry'
+import { createBackupReview, verificationState, type BackupSelection, type RestoreFailure, type VerifyResult } from '../backupReview'
 import { pickDir } from '../platform'
 import { confirmProduction } from '../ui'
 import LoadingBlock from './LoadingBlock.vue'
@@ -14,7 +15,7 @@ import { useInteractionScope } from '../interactionScope'
 const props = defineProps<{ config: string; target: string; production?: boolean }>()
 const emit = defineEmits<{ close: [] }>()
 const visible = ref(true)
-const captureContext = useInteractionScope(() => [props.config, props.target, visible.value])
+const captureContext = useInteractionScope(() => [props.config, props.target, props.production, visible.value])
 const reads = useReadRequests()
 
 interface Run {
@@ -58,14 +59,14 @@ interface BFile {
   remote?: boolean
   local?: boolean
 }
-interface VerifyResult {
+interface Backlog {
   item: string
-  file: string
-  ok: boolean
-  expectedSha?: string
-  actualSha?: string
-  gzipOk: boolean
-  error?: string
+  count: number
+  bytes: number
+  oldest?: string
+  lastUpload?: string
+  missing?: string[]
+  spaceWarning?: string
 }
 interface Status {
   on: boolean
@@ -73,6 +74,10 @@ interface Status {
   items: Item[]
   files?: BFile[]
   pendingUploads?: number
+  queueError?: string
+  recoveryPending?: boolean
+  backlog?: Backlog[]
+  restoreFailure?: RestoreFailure
   verified?: VerifyResult[]
 }
 
@@ -84,7 +89,17 @@ const log = ref<string[]>([])
 const progress = ref<{ label: string; pct: number }>()
 const filter = ref('')
 
-const shown = computed(() => files.value.filter((f) => !filter.value || f.item === filter.value))
+const review = createBackupReview()
+const { retry } = review
+const verified = ref(new Map<string, VerifyResult>())
+const issuesOnly = ref(false)
+const shown = computed(() => files.value.flatMap((f) => {
+  if (filter.value && f.item !== filter.value) return []
+  const verification = verified.value.get(f.name)
+  const state = verification && verificationState(verification)
+  if (issuesOnly.value && (!state || state === 'matched')) return []
+  return [{ ...f, verification, state, verifyText: state && verifyLabel[state] }]
+}))
 
 // 异地（upload 传到对象存储）的备份：列出来，取回服务器后就能用来恢复
 const uploadItems = computed(() => (status.value?.items ?? []).filter((it) => it.upload))
@@ -92,7 +107,16 @@ const remoteItem = ref('')
 const remoteFiles = ref<BFile[]>()
 const remoteError = ref('')
 const remoteLoading = ref(false)
+watch([filter, remoteItem, visible, issuesOnly], review.invalidate, { flush: 'sync' })
+watch(() => [props.config, props.target, props.production], () => {
+  review.invalidate()
+  status.value = undefined
+  files.value = []
+  remoteFiles.value = undefined
+  load()
+}, { flush: 'sync' })
 async function listRemote() {
+  review.invalidate()
   const name = remoteItem.value || uploadItems.value[0]?.name
   if (!name) return
   remoteItem.value = name
@@ -117,6 +141,9 @@ async function fetchRemote(f: BFile) {
 }
 
 async function load() {
+  review.invalidate()
+  verified.value = new Map()
+  issuesOnly.value = false
   const current = captureContext()
   error.value = ''
   try {
@@ -135,8 +162,9 @@ async function load() {
 onMounted(load)
 
 /** 要等一会儿的操作：服务器上的进展显示在下面。 */
-async function long<T>(key: string, args: string[]): Promise<T | undefined> {
+async function long<T>(key: string, args: string[], onFailure?: (data?: T) => void): Promise<T | undefined> {
   if (busy.value) return
+  if (!key.startsWith('restore:') && !key.startsWith('delete:')) review.invalidate()
   const current = captureContext()
   busy.value = key
   error.value = ''
@@ -151,6 +179,7 @@ async function long<T>(key: string, args: string[]): Promise<T | undefined> {
     if (!current()) return
     if (!r.ok) {
       error.value = r.error ?? '失败了'
+      onFailure?.(r.data)
       return
     }
     return r.data ?? ({} as T)
@@ -161,6 +190,7 @@ async function long<T>(key: string, args: string[]): Promise<T | undefined> {
 }
 
 async function toggle(on: boolean) {
+  review.invalidate()
   const current = captureContext()
   if (!on) {
     try {
@@ -183,42 +213,32 @@ async function runNow(name = '') {
   }
 }
 
-async function restore(f: BFile) {
-  const current = captureContext()
-  const what = `用 ${f.name} 恢复 ${f.item}`
-  try {
-    await ElMessageBox.confirm(
-      `${what}？现在的数据会被换成这份备份里的。恢复前会先自动备份一份现在的，恢复错了还能用那份再恢复回来。恢复期间最好先停掉用这些数据的应用。`,
-      '恢复数据',
-      { type: 'warning', confirmButtonText: '恢复' },
-    )
-  } catch {
-    return
-  }
-  if (!current()) return
-  if (props.production && !(await confirmProduction(what, props.target))) return
-  if (!current()) return
-  if (await long('restore:' + f.name, ['backup', props.target, 'restore', f.item, f.name, '--yes'])) {
-    ElMessage.success('已恢复')
+async function changeBackup(action: 'restore' | 'delete' | 'force', f: BackupSelection) {
+  if (busy.value) return
+  error.value = ''
+  const request = await review.prepare(action, props.target, f, !!props.production, captureContext(), async (message, title) => {
+    try {
+      await ElMessageBox.confirm(message, title, { type: action === 'restore' ? 'warning' : 'error', confirmButtonText: title })
+      return true
+    } catch {
+      return false
+    }
+  }, confirmProduction)
+  if (!request?.valid()) return
+  const key = (action === 'delete' ? 'delete:' : 'restore:') + f.name
+  if (await long<Status>(key, request.args, (data) => request.failed(data?.restoreFailure))) {
+    ElMessage.success(action === 'delete' ? '已删除' : '已恢复')
     await load()
   }
 }
 
-async function forceRestore(f: BFile) {
-  const current = captureContext()
-  try {
-    await ElMessageBox.confirm('恢复前备份现在的数据失败了。照样恢复的话，现在的数据就找不回来了。', '照样恢复？', { type: 'error', confirmButtonText: '照样恢复' })
-  } catch {
-    return
-  }
-  if (!current()) return
-  if (await long('restore:' + f.name, ['backup', props.target, 'restore', f.item, f.name, '--yes', '--force'])) {
-    ElMessage.success('已恢复')
-    await load()
-  }
+function forceRestore() {
+  const failed = retry.value
+  if (failed) return changeBackup('force', { name: failed.file, item: failed.item, sha256: failed.sha256 })
 }
 
 async function download(f: BFile) {
+  review.invalidate()
   const current = captureContext()
   const dir = await pickDir('下载到哪个文件夹')
   if (!dir || !current()) return
@@ -226,36 +246,31 @@ async function download(f: BFile) {
   if (r) ElMessage.success(`已下载到 ${r.file}`)
 }
 
-async function remove(f: BFile) {
-  const current = captureContext()
-  try {
-    await ElMessageBox.confirm(`删掉服务器上的 ${f.name}？删了就找不回来了。`, '删除备份', { type: 'warning', confirmButtonText: '删除' })
-  } catch {
-    return
-  }
-  if (current() && await long('delete:' + f.name, ['backup', props.target, 'delete', f.item, f.name, '--yes'])) await load()
-}
-
 async function verifyFile(f?: BFile) {
   const args = f ? ['backup', props.target, 'verify', f.item, f.name] : ['backup', props.target, 'verify']
   const key = f ? 'verify:' + f.name : 'verify:all'
-  const r = await long<Status>(key, args)
-  if (!r) return
-  const list = r.verified ?? []
+  let partial: Status | undefined
+  const result = await long<Status>(key, args, (data) => { partial = data })
+  const list = (result ?? partial)?.verified ?? []
   if (!list.length) {
-    ElMessage.info('没有可校验的备份文件')
+    if (result) ElMessage.info('没有可校验的备份文件')
     return
   }
-  const bad = list.filter((x) => !x.ok)
-  if (bad.length) {
-    ElMessage.error(`校验发现 ${bad.length} 份异常：${bad[0].file}（${bad[0].error || '校验失败'}）`)
-  } else {
-    ElMessage.success(f ? `${f.name} 校验通过（SHA-256 与 gzip 完整）` : `全部 ${list.length} 份备份校验通过`)
-  }
+  const next = new Map(f ? verified.value : [])
+  for (const entry of list) next.set(entry.file, entry)
+  verified.value = next
+  const failed = list.filter((r) => verificationState(r) === 'failed').length
+  const missing = list.filter((r) => verificationState(r) === 'readable').length
+  const summary = `匹配摘要 ${list.length - failed - missing} 份，仅验证可读性 ${missing} 份，校验失败 ${failed} 份`
+  if (failed) ElMessage.error(summary)
+  else if (missing) ElMessage.warning(summary)
+  else ElMessage.success(summary)
 }
 
 async function retryUploads() {
-  if (await long('retry-upload', ['backup', props.target, 'retry-upload'])) {
+  if (await long<Status>('retry-upload', ['backup', props.target, 'retry-upload'], (data) => {
+    if (data?.items) status.value = data
+  })) {
     ElMessage.success('待补传队列已处理')
     await load()
   }
@@ -275,8 +290,8 @@ const kindText = (it: Item) => {
   return base + (it.container ? `（容器 ${it.container}）` : '')
 }
 const uploadDesc = (u: NonNullable<Item['upload']>) => {
-  const enc = u.recipients?.length ? '防勒索公钥加密' : u.encrypt ? '口令加密' : '不加密'
-  const keep = u.appendOnly ? '仅追加不删远端' : `留 ${u.keep} 份`
+  const enc = u.recipients?.length ? '公钥加密（取回时在本机解密）' : u.encrypt ? '口令加密' : '不加密'
+  const keep = u.appendOnly ? 'Ferry 不清理远端，存储端保护未核验' : `留 ${u.keep} 份`
   return `异地：${enc}，${keep}`
 }
 const calendar = (c: string) => ({ '*-*-* 03:00:00': '每天 3 点', hourly: '每小时', 'Sun *-*-* 03:00:00': '每周日 3 点' })[c] ?? c
@@ -287,11 +302,10 @@ function size(n = 0) {
   if (n >= 1 << 10) return Math.round(n / 1024) + ' KB'
   return n + ' B'
 }
-const preRestoreFailed = computed(() => error.value.includes('恢复前备份现在的数据失败'))
-const lastRestore = ref<BFile>()
-async function doRestore(f: BFile) {
-  lastRestore.value = f
-  await restore(f)
+const verifyLabel = { matched: '已匹配记录摘要', readable: '仅验证可读性，缺少原摘要', failed: '校验失败' }
+function age(t: string) {
+  const minutes = Math.max(0, Math.floor((Date.now() - Date.parse(t)) / 60000))
+  return minutes < 60 ? `${minutes} 分钟` : `${Math.floor(minutes / 60)} 小时`
 }
 
 const example = `backups:
@@ -312,9 +326,20 @@ const example = `backups:
   <el-dialog v-model="visible" :title="`数据备份（${target}）`" width="820px" append-to-body @closed="emit('close')">
     <LoadingBlock v-if="!status && !error" :text="`正在连接 ${target}…`" :rows="4" min-height="200px" />
     <el-alert v-if="error" type="error" :title="error" :closable="false" show-icon class="block">
-      <el-button v-if="preRestoreFailed && lastRestore" size="small" type="danger" plain @click="forceRestore(lastRestore)">不备份，照样恢复</el-button>
+      <el-button v-if="retry" size="small" type="danger" plain :disabled="!!busy" @click="forceRestore">强制恢复 {{ retry.file }}</el-button>
     </el-alert>
     <template v-if="status">
+      <el-alert v-if="status.recoveryPending" type="error" :closable="false" title="上次目录恢复未完成。请暂停相关写入，下次持锁操作会先处理恢复记录。" />
+      <el-alert v-if="status.queueError" type="error" :closable="false" :title="status.queueError" />
+      <el-alert v-if="status.pendingUploads" type="warning" :closable="false" show-icon class="block" :title="`有 ${status.pendingUploads} 份异地备份未确认送达`">
+        <div v-for="b in status.backlog?.filter(b => b.count)" :key="b.item">
+          {{ b.item }} · {{ b.count }} 份 · 占用 {{ size(b.bytes) }}
+          <span v-if="b.oldest"> · 最早 {{ when(b.oldest) }}，已积压 {{ age(b.oldest) }}</span>
+          <div v-if="b.missing?.length" class="bad">本地已缺失 {{ b.missing.length }} 份，无法补传：{{ b.missing.join('、') }}</div>
+          <div v-if="b.spaceWarning" class="bad">{{ b.spaceWarning }}</div>
+        </div>
+        <el-button size="small" type="warning" plain :loading="busy === 'retry-upload'" :disabled="!!busy" @click="retryUploads">立即补传</el-button>
+      </el-alert>
       <template v-if="!status.items.length">
         <p class="muted small">配置里还没写这台服务器要备份什么。在「编辑配置」的表单里点「数据备份 → 新增备份」，或在 ferry.yaml 里加上 backups（MySQL、PostgreSQL、目录、自己写的备份命令），例如：</p>
         <pre class="example">{{ example }}</pre>
@@ -325,9 +350,6 @@ const example = `backups:
           <span class="small">{{ status.on ? '开着：服务器上按时备份' : '没开：不定时备份、部署前也不备份（下面的「现在备份」、恢复照样能用）' }}</span>
           <span class="muted small">· 备份文件在服务器的 {{ status.dir }}</span>
         </div>
-        <el-alert v-if="status.pendingUploads" type="warning" :closable="false" show-icon class="block" :title="`有 ${status.pendingUploads} 份异地备份上次上传失败，待补传`">
-          <el-button size="small" type="warning" plain :loading="busy === 'retry-upload'" :disabled="!!busy" @click="retryUploads">立即补传</el-button>
-        </el-alert>
         <el-table :data="status.items" size="small" class="items">
           <el-table-column label="名字" prop="name" width="96" />
           <el-table-column label="备份什么" min-width="170">
@@ -347,9 +369,10 @@ const example = `backups:
                 <span class="muted">（{{ row.last.reason }}，{{ when(row.last.time) }}）</span>
                 <div v-if="!row.last.ok" class="bad err">{{ row.last.error }}</div>
                 <div v-else-if="row.last.uploaded" class="ok err">已传到异地</div>
-                <div v-else-if="row.last.uploadError" class="warn err">没传到异地：{{ row.last.uploadError }}</div>
+                <div v-else-if="row.last.uploadError" class="warn err">当次上传异常：{{ row.last.uploadError }}</div>
               </template>
               <span v-else class="muted">还没备份过</span>
+              <div v-if="row.upload" class="muted">最近异地成功 {{ when(status.backlog?.find(b => b.item === row.name)?.lastUpload) || '暂无记录' }}</div>
               <div v-if="row.changed" class="warn">配置改过了，打开或部署一次后同步到服务器</div>
               <div v-if="row.removed" class="warn">配置里已经没有了</div>
             </template>
@@ -368,16 +391,20 @@ const example = `backups:
           <h4>备份文件</h4>
           <div class="remote-tools">
             <el-button v-if="files.length" size="small" :loading="busy === 'verify:all'" :disabled="!!busy" @click="verifyFile()">全部校验</el-button>
+            <el-checkbox v-if="verified.size" v-model="issuesOnly" size="small">只看异常和缺摘要</el-checkbox>
             <el-select v-model="filter" size="small" clearable placeholder="全部" style="width: 140px">
               <el-option v-for="it in status.items" :key="it.name" :label="it.name" :value="it.name" />
             </el-select>
           </div>
         </div>
-        <el-table :data="shown" size="small" max-height="260" empty-text="还没有备份文件">
+        <el-table :data="shown" size="small" max-height="260" :empty-text="issuesOnly ? '没有符合条件的校验结果' : '还没有备份文件'">
           <el-table-column label="文件" min-width="250">
             <template #default="{ row }">
               <div>{{ row.name }}</div>
               <div v-if="row.sha256" class="muted" style="font-size: 11px">sha256: {{ row.sha256.slice(0, 12) }}</div>
+              <div v-if="row.state" :class="row.state === 'matched' ? 'ok' : row.state === 'failed' ? 'bad' : 'warn'">
+                {{ row.verifyText }} {{ row.verification.error }}
+              </div>
             </template>
           </el-table-column>
           <el-table-column label="大小" width="90">
@@ -390,8 +417,8 @@ const example = `backups:
             <template #default="{ row }">
               <el-button link type="success" size="small" :loading="busy === 'verify:' + row.name" :disabled="!!busy" @click="verifyFile(row)">校验</el-button>
               <el-button link type="primary" size="small" :loading="busy === 'download:' + row.name" :disabled="!!busy" @click="download(row)">下载</el-button>
-              <el-button link type="warning" size="small" :loading="busy === 'restore:' + row.name" :disabled="!!busy" @click="doRestore(row)">恢复</el-button>
-              <el-button link type="danger" size="small" :loading="busy === 'delete:' + row.name" :disabled="!!busy" @click="remove(row)">删除</el-button>
+              <el-button link type="warning" size="small" :loading="busy === 'restore:' + row.name" :disabled="!!busy" @click="changeBackup('restore', row)">恢复</el-button>
+              <el-button link type="danger" size="small" :loading="busy === 'delete:' + row.name" :disabled="!!busy" @click="changeBackup('delete', { ...row, sha256: row.verification?.actualSha || row.sha256 })">删除</el-button>
             </template>
           </el-table-column>
         </el-table>

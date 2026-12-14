@@ -61,6 +61,9 @@ func main() {
 	// 部署可能停在「旧服务已停、新服务还没起来」。忽略它：写不出去的输出丢掉，照常做完（失败照常回滚），结果记在部署历史里。
 	// agent 不在终端里运行、也没有一直不结束的命令，忽略 SIGHUP 不会留下进程。
 	signal.Ignore(syscall.SIGPIPE, syscall.SIGHUP)
+	if cmd == "backup-fetch" {
+		os.Exit(agent.FetchBackupStream(agent.NewSystem(), os.Stdin, os.Stdout))
+	}
 	data, err := io.ReadAll(io.LimitReader(os.Stdin, 64<<20))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "读取请求失败：", err)

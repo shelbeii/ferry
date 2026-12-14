@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -418,10 +419,10 @@ type BackupSpec struct {
 	Items   []BackupItem `json:"items,omitempty"`
 	Name    string       `json:"name,omitempty"`
 	File    string       `json:"file,omitempty"`
-	// Identity 仅 fetch 解密非对称公钥加密备份时在内存中传入的 X25519 私钥，绝不落盘
-	Identity string `json:"identity,omitempty"`
 	// Force restore：恢复前备份现在的数据失败了也照样恢复
-	Force bool `json:"force,omitempty"`
+	Force       bool   `json:"force,omitempty"`
+	ExpectedSHA string `json:"expectedSha,omitempty"` // 绑定用户确认时的文件内容
+	RestoreID   string `json:"restoreId,omitempty"`
 	// IncludeFiles status：同时返回所有备份文件列表，避免弹窗发两次请求
 	IncludeFiles bool `json:"includeFiles,omitempty"`
 }
@@ -465,16 +466,49 @@ type BackupUpload struct {
 
 // BackupStatus status / on / off / run / verify / retry-upload 的结果。
 type BackupStatus struct {
-	On             bool                 `json:"on"`
-	Dir            string               `json:"dir"` // 备份文件在服务器上的目录
-	Items          []BackupItemStatus   `json:"items"`
-	Files          []BackupFile         `json:"files,omitempty"`          // list / status --with-files
-	PendingUploads int                  `json:"pendingUploads,omitempty"` // 待补传的异地备份数
-	Verified       []BackupVerifyResult `json:"verified,omitempty"`       // verify 结果
+	On              bool                  `json:"on"`
+	Dir             string                `json:"dir"` // 备份文件在服务器上的目录
+	Items           []BackupItemStatus    `json:"items"`
+	Files           []BackupFile          `json:"files,omitempty"`          // list / status --with-files
+	PendingUploads  int                   `json:"pendingUploads,omitempty"` // 待补传的异地备份数
+	Verified        []BackupVerifyResult  `json:"verified,omitempty"`       // verify 结果
+	RestoreFailure  *BackupRestoreFailure `json:"restoreFailure,omitempty"`
+	QueueError      string                `json:"queueError,omitempty"`
+	RecoveryPending bool                  `json:"recoveryPending,omitempty"`
+	Backlog         []BackupBacklog       `json:"backlog,omitempty"`
+}
+
+type BackupRestoreFailure struct {
+	RestoreID string `json:"restoreId"`
+	Code      string `json:"code"`
+	Target    string `json:"target"`
+	Item      string `json:"item"`
+	File      string `json:"file"`
+	SHA256    string `json:"sha256"`
+}
+
+// BackupBacklog 按备份项汇总。Missing 记录尚未送达且本地已不可用的文件。
+type BackupBacklog struct {
+	Item         string     `json:"item"`
+	Count        int        `json:"count"`
+	Bytes        int64      `json:"bytes"`
+	Oldest       *time.Time `json:"oldest,omitempty"`
+	LastUpload   *time.Time `json:"lastUpload,omitempty"`
+	Missing      []string   `json:"missing,omitempty"`
+	SpaceWarning string     `json:"spaceWarning,omitempty"`
+}
+
+// 同时接受旧秒级名称和带唯一编号的新名称。名称中仍保留可识别的 pre-restore 后缀。
+var backupFilename = regexp.MustCompile(`^([a-z0-9][a-z0-9-]*)-\d{8}-\d{6}(_[0-9]{19}[a-f0-9]{16})?(-[a-z-]+)?\.(sql\.gz|tar\.gz|rdb\.gz|archive\.gz|db\.gz|gz)$`)
+
+func ValidBackupFile(item, file string) bool {
+	m := backupFilename.FindStringSubmatch(file)
+	return len(m) > 0 && m[1] == item
 }
 
 // BackupVerifyResult 单个备份文件的完整性校验结果。
 type BackupVerifyResult struct {
+	State       string `json:"state"` // matched | readable | failed
 	Item        string `json:"item"`
 	File        string `json:"file"`
 	OK          bool   `json:"ok"`

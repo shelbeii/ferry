@@ -1,11 +1,14 @@
 package agent
 
 import (
+	"bufio"
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/http/httputil"
 	"os"
 	"path"
 	"path/filepath"
@@ -20,7 +23,7 @@ import (
 )
 
 // 异地备份（backups 的 upload）：定时、手动备份成功后，把这份备份加密、传到 S3 兼容的对象存储，
-// 再按策略清理旧备份（appendOnly 模式下跳过远端删除，防服务器沦陷后被勒索删库）。
+// 再按策略清理旧备份（appendOnly 只跳过 Ferry 的清理，防覆盖和删除需另外设置存储端策略）。
 //
 //	<prefix><名字>/<名字>-20261112-030000.sql.gz.age   加密的（age X25519 非对称公钥，或对称口令 FERRY_BACKUP_PASSWORD）
 //	<prefix><名字>/<名字>-20261112-030000.sql.gz       没加密的（upload.encrypt: false）
@@ -39,6 +42,7 @@ const (
 var uploadReasons = map[string]bool{"定时": true, "手动": true}
 
 type pendingUpload struct {
+	SHA256      string    `json:"sha256,omitempty"`
 	Item        string    `json:"item"`
 	File        string    `json:"file"`
 	FirstFailed time.Time `json:"firstFailed"`
@@ -51,60 +55,66 @@ func pendingUploadsPath(root string) string {
 	return filepath.Join(backupMeta(root), "pending-uploads.json")
 }
 
-func loadPendingUploads(root string) []pendingUpload {
+func loadPendingUploads(root string) ([]pendingUpload, error) {
+	data, err := os.ReadFile(pendingUploadsPath(root))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("读取待补传队列失败：%w", err)
+	}
 	var list []pendingUpload
-	readJSON(pendingUploadsPath(root), &list)
-	return list
-}
-
-func savePendingUploads(root string, list []pendingUpload) {
-	if len(list) == 0 {
-		_ = os.Remove(pendingUploadsPath(root))
-		return
+	if json.Unmarshal(data, &list) != nil || list == nil {
+		return nil, errors.New("待补传队列损坏，已暂停自动轮换")
 	}
-	_ = saveJSON0600(pendingUploadsPath(root), list)
-}
-
-func enqueuePendingUpload(root, item, file string, now time.Time, errMsg string) {
-	list := loadPendingUploads(root)
-	for i := range list {
-		if list[i].Item == item && list[i].File == file {
-			list[i].LastTry = now
-			list[i].Attempts++
-			list[i].LastError = errMsg
-			savePendingUploads(root, list)
-			return
+	for _, q := range list {
+		if !proto.ValidBackupFile(q.Item, q.File) {
+			return nil, errors.New("待补传队列包含无效文件名，已暂停自动轮换")
 		}
 	}
-	list = append(list, pendingUpload{
-		Item:        item,
-		File:        file,
-		FirstFailed: now,
-		LastTry:     now,
-		Attempts:    1,
-		LastError:   errMsg,
-	})
-	if len(list) > 200 {
-		list = list[len(list)-200:]
-	}
-	savePendingUploads(root, list)
+	return list, nil
 }
 
-func removePendingUpload(root, item, file string) {
-	list := loadPendingUploads(root)
+func savePendingUploads(root string, list []pendingUpload) error {
 	if len(list) == 0 {
-		return
+		list = []pendingUpload{}
 	}
-	var kept []pendingUpload
-	for _, p := range list {
-		if p.Item == item && p.File == file {
-			continue
-		}
-		kept = append(kept, p)
+	if err := saveJSON0600(pendingUploadsPath(root), list); err != nil {
+		return fmt.Errorf("写入待补传队列失败：%w", err)
 	}
-	savePendingUploads(root, kept)
+	return nil
 }
 
+// 在本地文件发布前登记。进程在上传中退出也不会让轮换误删唯一副本。
+func registerUpload(root string, it proto.BackupItem, r proto.BackupRun) error {
+	list, err := loadPendingUploads(root)
+	if err != nil {
+		return err
+	}
+	list = append(list, pendingUpload{Item: it.Name, File: r.File, FirstFailed: r.Time, SHA256: r.SHA256})
+	return savePendingUploads(root, list)
+}
+
+func (a *Agent) recordDelivery(root string, it proto.BackupItem, file, mode string) error {
+	_, st := loadBackup(root)
+	if st.LastUpload == nil {
+		st.LastUpload = map[string]time.Time{}
+	}
+	st.LastUpload[it.Name] = a.Sys.Now()
+	if err := saveJSON0600(backupStatePath(root), st); err != nil {
+		return fmt.Errorf("记录异地成功时间失败：%w", err)
+	}
+	p := filepath.Join(backupItemDir(root, it.Name), file)
+	if m, ok := readBackupMeta(p); ok && mode != "" {
+		m.EncryptedMode = mode
+		if err := writeBackupMeta(p, m); err != nil {
+			a.warn(proto.EvWarn, "", "更新 %s 加密方式失败：%v", file, err)
+		}
+	}
+	return nil
+}
+
+// envMap 读出备份上传所需的环境变量。
 func envMap(it proto.BackupItem) (map[string]string, error) {
 	list, err := backupEnv(it)
 	if err != nil {
@@ -136,79 +146,104 @@ func remoteDir(it proto.BackupItem) string { return it.Upload.Prefix + it.Name +
 // remoteBase 异地的文件名去掉 .age 后是不是这一项的备份文件。
 func remoteBase(it proto.BackupItem, name string) (string, bool) {
 	base := strings.TrimSuffix(name, ageSuffix)
-	return base, reBackupFile.MatchString(base) && strings.HasPrefix(base, it.Name+"-")
+	return base, proto.ValidBackupFile(it.Name, base)
 }
 
-// uploadBackup 把刚做好的这份传到异地；结果记在 r 里（Uploaded / UploadError）。失败时加入待补传队列。
+// uploadBackup 只有异地确认成功后才可解除本地保护。
 func (a *Agent) uploadBackup(root string, it proto.BackupItem, r *proto.BackupRun) {
-	if it.Upload == nil || !r.OK {
-		return
-	}
 	start := a.Sys.Now()
-	where, mode, err := a.upload(root, it, r.File)
+	list, err := loadPendingUploads(root)
 	if err != nil {
 		r.UploadError = err.Error()
-		enqueuePendingUpload(root, it.Name, r.File, a.Sys.Now(), err.Error())
-		a.warn(proto.EvWarn, "", "%s 没传到异地（已加入待补传队列）：%v（服务器上的这份是好的）", r.File, err)
 		return
 	}
-	r.Uploaded = where
-	r.EncryptedMode = mode
-	removePendingUpload(root, it.Name, r.File)
-	// 回写加密模式到 sidecar meta
-	p := filepath.Join(backupItemDir(root, it.Name), r.File)
-	if m, ok := readBackupMeta(p); ok && mode != "" {
-		m.EncryptedMode = mode
-		writeBackupMeta(p, m)
+	idx := -1
+	for i, q := range list {
+		if q.Item == it.Name && q.File == r.File {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		r.UploadError = "本次备份缺少待补传记录"
+		return
+	}
+	where, mode, err := a.upload(root, it, r.File)
+	if err != nil {
+		list[idx].LastTry = a.Sys.Now()
+		list[idx].Attempts++
+		list[idx].LastError = err.Error()
+		r.UploadError = errors.Join(err, savePendingUploads(root, list)).Error()
+		a.warn(proto.EvWarn, "", "%s 没传到异地，保留本地副本待补传：%s", r.File, r.UploadError)
+		return
+	}
+	r.Uploaded, r.EncryptedMode = where, mode
+	if err := a.recordDelivery(root, it, r.File, mode); err != nil {
+		a.warn(proto.EvWarn, "", "%v", err)
+	}
+	if err := savePendingUploads(root, append(list[:idx], list[idx+1:]...)); err != nil {
+		r.UploadError = err.Error()
+		a.warn(proto.EvWarn, "", "异地已收到 %s，但%s", r.File, r.UploadError)
 	}
 	a.info(proto.EvInfo, "", "已传到异地：%s（%.1f 秒）", where, a.Sys.Now().Sub(start).Seconds())
 }
 
-// retryPendingUploads 尝试补传待重传队列中的备份文件。filterName 为空时补传全部项。
+// retryPendingUploads 缺少配置、文件丢失和上传失败都保留记录，不能当作送达。
 func (a *Agent) retryPendingUploads(root string, items []proto.BackupItem, filterName string) (retried, succeeded int, lastErr error) {
-	list := loadPendingUploads(root)
-	if len(list) == 0 {
-		return 0, 0, nil
-	}
-	byName := map[string]proto.BackupItem{}
-	for _, it := range items {
-		byName[it.Name] = it
+	list, err := loadPendingUploads(root)
+	if err != nil || len(list) == 0 {
+		return 0, 0, err
 	}
 	var remain []pendingUpload
+	delivered := map[string]bool{}
 	for _, entry := range list {
-		if filterName != "" && entry.Item != filterName {
+		if filterName != "" && filterName != entry.Item {
 			remain = append(remain, entry)
 			continue
 		}
-		it, ok := byName[entry.Item]
-		if !ok || it.Upload == nil {
-			// 该项已关闭上传或删除配置，清理陈旧记录
-			continue
-		}
-		localPath := filepath.Join(backupItemDir(root, entry.Item), entry.File)
-		if !exists(localPath) {
-			// 本地备份已被轮换删除，无法再传
-			continue
-		}
 		retried++
-		where, mode, err := a.upload(root, it, entry.File)
+		i := findItem(items, entry.Item)
+		p, err := backupFilePath(root, entry.Item, entry.File)
+		if err == nil && (i < 0 || items[i].Upload == nil) {
+			err = errors.New("已停用上传或找不到备份项")
+		}
+		if err == nil && entry.SHA256 != "" {
+			var got string
+			got, err = fileSHA256(p)
+			if err == nil && got != entry.SHA256 {
+				err = errors.New("副本摘要已变化，停止补传")
+			}
+		}
+		var where, mode string
+		if err == nil {
+			where, mode, err = a.upload(root, items[i], entry.File)
+		}
 		if err != nil {
 			entry.LastTry = a.Sys.Now()
 			entry.Attempts++
 			entry.LastError = err.Error()
 			remain = append(remain, entry)
 			lastErr = err
-			a.warn(proto.EvWarn, "", "补传 %s/%s 仍失败：%v", entry.Item, entry.File, err)
+			a.warn(proto.EvWarn, "", "补传 %s/%s 失败：%v", entry.Item, entry.File, err)
 			continue
 		}
 		succeeded++
-		if m, ok := readBackupMeta(localPath); ok && mode != "" {
-			m.EncryptedMode = mode
-			writeBackupMeta(localPath, m)
+		delivered[entry.Item] = true
+		if err := a.recordDelivery(root, items[i], entry.File, mode); err != nil {
+			a.warn(proto.EvWarn, "", "%v", err)
 		}
 		a.info(proto.EvInfo, "", "已补传到异地：%s", where)
 	}
-	savePendingUploads(root, remain)
+	if err := savePendingUploads(root, remain); err != nil {
+		return retried, succeeded, errors.Join(lastErr, err)
+	}
+	for _, it := range items {
+		if delivered[it.Name] {
+			if err := pruneBackups(root, it.Name, max(1, it.Keep), "", ""); err != nil {
+				lastErr = err
+			}
+		}
+	}
 	return retried, succeeded, lastErr
 }
 
@@ -376,13 +411,21 @@ func (a *Agent) remoteFiles(root string, it proto.BackupItem) ([]proto.BackupFil
 	return out, nil
 }
 
-// fetchBackup 把异地的 file 下载回服务器的备份目录（加密的先解密），返回服务器上的文件名。
-func (a *Agent) fetchBackup(root string, it proto.BackupItem, file string) (string, error) {
-	return a.fetchBackupWithIdentity(root, it, file, "")
+// FetchBackupStream 是专用双向 SSH 通道。首行请求仍走普通 backup 的校验、锁和审计。
+// 客户端在收到 decrypt 前不会写下一帧，首行之后的 stdin 用于回传 gzip。
+func FetchBackupStream(sys System, in io.Reader, out io.Writer) int {
+	a := &Agent{Sys: sys, Out: out, backupInput: in}
+	sc := bufio.NewScanner(in)
+	sc.Buffer(make([]byte, 64<<10), 64<<20)
+	var req proto.Request
+	if !sc.Scan() || json.Unmarshal(sc.Bytes(), &req) != nil || req.Backup == nil || req.Backup.Action != "fetch" {
+		return a.result(proto.CodeBadInput, "取回备份请求无效", nil)
+	}
+	return a.Run("backup", &req)
 }
 
-// fetchBackupWithIdentity 同 fetchBackup，并支持内存传入的 X25519 age 私钥解密防勒索公钥加密备份。
-func (a *Agent) fetchBackupWithIdentity(root string, it proto.BackupItem, file, ageIdentity string) (string, error) {
+// fetchBackup 把异地的 file 下载回服务器的备份目录，返回服务器上的文件名。
+func (a *Agent) fetchBackup(root string, it proto.BackupItem, file string) (string, error) {
 	if it.Upload == nil {
 		return "", fmt.Errorf("备份 %s 没有设 upload（传到异地）", it.Name)
 	}
@@ -400,33 +443,12 @@ func (a *Agent) fetchBackupWithIdentity(root string, it proto.BackupItem, file, 
 		return "", err
 	}
 	encrypted := strings.HasSuffix(file, ageSuffix)
-	var ids []age.Identity
-	if encrypted {
-		if rawID := strings.TrimSpace(ageIdentity); rawID != "" {
-			id, err := age.ParseX25519Identity(rawID)
-			if err != nil {
-				return "", fmt.Errorf("提供的 age 私钥无效：%v", err)
-			}
-			ids = append(ids, id)
-		}
-		if envID := strings.TrimSpace(env["FERRY_AGE_IDENTITY"]); envID != "" {
-			if id, err := age.ParseX25519Identity(envID); err == nil {
-				ids = append(ids, id)
-			}
-		}
-		if pass := env[passwordVar]; pass != "" {
-			id, err := age.NewScryptIdentity(pass)
-			if err != nil {
-				return "", err
-			}
-			ids = append(ids, id)
-		}
-		if len(ids) == 0 {
-			if len(it.Upload.Recipients) > 0 {
-				return "", fmt.Errorf("这份备份使用防勒索公钥加密：请在本机配置 age 私钥（FERRY_AGE_IDENTITY 或本机凭据库）后重新取回")
-			}
-			return "", fmt.Errorf("这份是加密的：envFile（%s）里要有当初加密用的密码 %s=…", strings.Join(it.EnvFiles, "、"), passwordVar)
-		}
+	localDecrypt := encrypted && len(it.Upload.Recipients) > 0
+	if localDecrypt && a.backupInput == nil {
+		return "", errors.New("公钥加密备份必须通过支持本机解密的 Ferry 客户端取回")
+	}
+	if encrypted && !localDecrypt && env[passwordVar] == "" {
+		return "", fmt.Errorf("这份是加密的：envFile（%s）里要有当初加密用的密码 %s=…", strings.Join(it.EnvFiles, "、"), passwordVar)
 	}
 	c, err := s3For(it, env)
 	if err != nil {
@@ -436,70 +458,95 @@ func (a *Agent) fetchBackupWithIdentity(root string, it proto.BackupItem, file, 
 		return "", err
 	}
 	os.Chmod(backupDir(root), 0o700)
-	dl := filepath.Join(dir, "."+file+".download")
-	defer os.Remove(dl)
-	f, err := os.OpenFile(dl, os.O_CREATE|os.O_TRUNC|os.O_RDWR, 0o600)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Hour)
 	defer cancel()
 	a.info(proto.EvInfo, "", "从异地下载 %s…", c.Where(remoteDir(it)+file))
-	if _, err := c.Get(ctx, remoteDir(it)+file, f); err != nil {
-		return "", err
-	}
 	part := filepath.Join(dir, "."+base+".part")
 	defer os.Remove(part)
-	if encrypted {
-		if _, err := f.Seek(0, io.SeekStart); err != nil {
-			return "", err
-		}
-		if err := decryptToIdentities(f, part, len(it.Upload.Recipients) > 0, ids...); err != nil {
+	if localDecrypt {
+		if err := a.fetchThroughClient(ctx, c, remoteDir(it)+file, part); err != nil {
 			return "", err
 		}
 	} else {
-		f.Close()
-		if err := os.Rename(dl, part); err != nil {
+		dl := filepath.Join(dir, "."+file+".download")
+		defer os.Remove(dl)
+		f, err := os.OpenFile(dl, os.O_CREATE|os.O_TRUNC|os.O_RDWR, 0600)
+		if err != nil {
 			return "", err
+		}
+		defer f.Close()
+		if _, err := c.Get(ctx, remoteDir(it)+file, f); err != nil {
+			return "", err
+		}
+		if encrypted {
+			if _, err := f.Seek(0, io.SeekStart); err != nil {
+				return "", err
+			}
+			id, err := age.NewScryptIdentity(env[passwordVar])
+			if err != nil {
+				return "", err
+			}
+			dr, err := age.Decrypt(f, id)
+			if err != nil {
+				var wrong *age.NoIdentityMatchError
+				if errors.As(err, &wrong) || strings.Contains(err.Error(), "incorrect passphrase") {
+					return "", fmt.Errorf("解密失败：%s 不是当初加密用的密码", passwordVar)
+				}
+				return "", fmt.Errorf("解密失败：%w", err)
+			}
+			if err := writeFetchedFile(dr, part); err != nil {
+				return "", err
+			}
+		} else {
+			if err := f.Close(); err != nil {
+				return "", err
+			}
+			if err := os.Rename(dl, part); err != nil {
+				return "", err
+			}
 		}
 	}
 	if err := checkGzip(part); err != nil {
 		return "", fmt.Errorf("取回的文件不对（不是完整的 gzip）：%v", err)
 	}
-	if err := os.Rename(part, final); err != nil {
+	sha, err := fileSHA256(part)
+	if err != nil {
 		return "", err
 	}
-	if sha, err := fileSHA256(final); err == nil {
-		var sz int64
-		if st, err := os.Stat(final); err == nil {
-			sz = st.Size()
-		}
-		writeBackupMeta(final, backupFileMeta{
-			Item:      it.Name,
-			File:      base,
-			Kind:      it.Kind,
-			SHA256:    sha,
-			Size:      sz,
-			CreatedAt: a.Sys.Now(),
-		})
+	st, err := os.Stat(part)
+	if err != nil {
+		return "", err
+	}
+	if err := os.Link(part, final); err != nil {
+		return "", err
+	}
+	if err := writeBackupMeta(final, backupFileMeta{Item: it.Name, File: base, Kind: it.Kind, SHA256: sha, Size: st.Size(), CreatedAt: a.Sys.Now()}); err != nil {
+		return "", fmt.Errorf("已取回 %s，但保存校验摘要失败：%w", base, err)
 	}
 	a.info(proto.EvInfo, "", "已取回 %s：现在可以用它恢复", final)
 	return base, nil
 }
 
-func decryptToIdentities(r io.Reader, dst string, asymmetric bool, ids ...age.Identity) error {
-	dr, err := age.Decrypt(r, ids...)
-	if err != nil {
-		var wrong *age.NoIdentityMatchError
-		if errors.As(err, &wrong) || strings.Contains(err.Error(), "incorrect passphrase") {
-			if asymmetric {
-				return errors.New("解密失败：提供的 age 私钥与加密时的公钥不匹配")
-			}
-			return fmt.Errorf("解密失败：%s 不是当初加密用的密码", passwordVar)
-		}
-		return fmt.Errorf("解密失败：%v", err)
+// 线上的二进制流用 chunked 分帧。中途断开不会产生结束块，不能将半份明文发布为备份。
+func (a *Agent) fetchThroughClient(ctx context.Context, c *s3c.Client, key, dst string) error {
+	if _, err := io.WriteString(a.Out, "{\"t\":\"cipher\"}\n"); err != nil {
+		return err
 	}
+	cw := httputil.NewChunkedWriter(a.Out)
+	_, err := c.Get(ctx, key, cw)
+	if cerr := cw.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	if _, err := io.WriteString(a.Out, "{\"t\":\"decrypt\"}\n"); err != nil {
+		return err
+	}
+	return writeFetchedFile(httputil.NewChunkedReader(a.backupInput), dst)
+}
+
+func writeFetchedFile(dr io.Reader, dst string) error {
 	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
@@ -528,6 +575,7 @@ func checkGzip(p string) error {
 	if err != nil {
 		return err
 	}
+	defer zr.Close()
 	_, err = io.Copy(io.Discard, zr)
 	return err
 }

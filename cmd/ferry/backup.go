@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/captain/ferry/internal/engine"
 	"github.com/captain/ferry/internal/proto"
@@ -28,7 +29,7 @@ func backupCmd(c *cli, e *engine.Engine, js *ui.JSON, con *ui.Console, fail func
 		}
 		return ""
 	}
-	o := engine.BackupOptions{Name: arg(2), File: arg(3), Force: c.has("force"), IncludeFiles: c.has("with-files")}
+	o := engine.BackupOptions{Name: arg(2), File: arg(3), Force: c.has("force"), IncludeFiles: c.has("with-files"), ExpectedSHA: c.flags["expect"], RestoreID: c.flags["restore-id"]}
 	switch action {
 	case "status", "on", "off":
 		if len(c.pos) > 2 {
@@ -72,6 +73,10 @@ func backupCmd(c *cli, e *engine.Engine, js *ui.JSON, con *ui.Console, fail func
 	}
 	st, err := e.Backup(c.pos[0], action, o)
 	if err != nil {
+		if js != nil && (len(st.Verified) > 0 || st.RestoreFailure != nil || len(st.Items) > 0) {
+			js.Result(false, st, err)
+			return 1
+		}
 		if js == nil {
 			if action == "verify" && len(st.Verified) > 0 {
 				printBackupVerify(con, st.Verified)
@@ -109,8 +114,10 @@ func printBackupVerify(con *ui.Console, list []proto.BackupVerifyResult) {
 		if len(sha) > 12 {
 			sha = sha[:12]
 		}
-		if r.OK {
-			con.OK("%s/%s 校验通过（sha256:%s，gzip 完整）", r.Item, r.File, sha)
+		if r.OK && r.ExpectedSHA == "" {
+			con.Warn("%s/%s 仅验证 gzip 可读性，缺少原始 SHA-256 摘要", r.Item, r.File)
+		} else if r.OK {
+			con.OK("%s/%s 校验通过（已匹配 SHA-256 记录 %s，gzip 完整）", r.Item, r.File, sha)
 		} else {
 			con.Error("%s/%s 校验失败：%s", r.Item, r.File, r.Error)
 		}
@@ -118,6 +125,26 @@ func printBackupVerify(con *ui.Console, list []proto.BackupVerifyResult) {
 }
 
 func printBackup(con *ui.Console, st proto.BackupStatus) {
+	if st.QueueError != "" {
+		con.Error("%s", st.QueueError)
+	}
+	if st.RecoveryPending {
+		con.Warn("目录恢复未完成，请暂停相关写入；下次持锁操作将先处理恢复记录")
+	}
+	for _, b := range st.Backlog {
+		if b.LastUpload != nil {
+			con.Info("%s 最近异地成功 %s", b.Item, b.LastUpload.Local().Format("2006-01-02 15:04"))
+		}
+		if b.Oldest != nil {
+			con.Warn("%s 未送达 %d 份，占用 %d 字节，最早积压 %s（%s）", b.Item, b.Count, b.Bytes, b.Oldest.Local().Format("2006-01-02 15:04"), max(time.Since(*b.Oldest).Truncate(time.Minute), 0))
+		}
+		if len(b.Missing) > 0 {
+			con.Error("%s 本地已缺失：%s", b.Item, strings.Join(b.Missing, "、"))
+		}
+		if b.SpaceWarning != "" {
+			con.Warn("%s", b.SpaceWarning)
+		}
+	}
 	if len(st.Items) == 0 {
 		fmt.Println("配置里没有 backups（要备份什么）：见 docs/config.md 的「数据备份」")
 		return
@@ -157,9 +184,12 @@ func printBackup(con *ui.Console, st proto.BackupStatus) {
 			}
 			keepText := fmt.Sprintf("留 %d 份", it.Upload.Keep)
 			if it.Upload.AppendOnly {
-				keepText = "仅追加不删远端"
+				keepText = "仅追加不删远端，存储端保护未核验"
 			}
 			fmt.Printf("  异地：s3://%s/%s%s/（%s，%s）\n", it.Upload.Bucket, it.Upload.Prefix, it.Name, enc, keepText)
+			if len(it.Upload.Recipients) > 0 {
+				fmt.Println("  取回时在本机解密，请在本机设置 FERRY_BACKUP_AGE_IDENTITY")
+			}
 		}
 		if it.Last != nil {
 			r := it.Last

@@ -34,6 +34,114 @@ func gunzipFile(t *testing.T, p string) string {
 	return string(out)
 }
 
+func TestRestoreChecksFileBeforeKind(t *testing.T) {
+	f, a := backupAgent(t)
+	it := proto.BackupItem{Name: "db", Kind: "mysql"}
+	dir := backupItemDir(f.root, it.Name)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	otherKind := "db-20261213-010203.rdb.gz"
+	if err := os.WriteFile(filepath.Join(dir, otherKind), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ file, want string }{
+		{"../unrelated", "不是 db 的备份文件"},
+		{otherKind, "种类不一样"},
+	} {
+		a.req.Backup = &proto.BackupSpec{Action: "restore", Project: "test", Target: "test", Items: []proto.BackupItem{it}, Name: it.Name, File: tc.file}
+		if rc := a.backup(); rc != proto.CodeBadInput || !strings.Contains(a.lastMsg, tc.want) {
+			t.Fatalf("%s: rc=%d msg=%q", tc.file, rc, a.lastMsg)
+		}
+	}
+}
+
+func TestRestoreValidatesSourceBeforeSnapshot(t *testing.T) {
+	for _, tc := range []string{"digest", "kind", "bad-meta", "truncated", "crc", "legacy", "legacy-digest", "wrong-sql"} {
+		t.Run(tc, func(t *testing.T) {
+			f, a := backupAgent(t)
+			it := proto.BackupItem{Name: "db", Kind: "mysql", Database: "sample", Keep: 2}
+			f.pipeOut = map[string]string{dumpCommand(it, nil, false): "sample"}
+			if tc == "wrong-sql" {
+				f.pipeOut[dumpCommand(it, nil, false)] = "--\n-- PostgreSQL database dump\n"
+			}
+			r := a.runBackup(f.root, it, "手动", "", "")
+			if !r.OK {
+				t.Fatal(r.Error)
+			}
+			p := filepath.Join(backupItemDir(f.root, it.Name), r.File)
+			m, ok := readBackupMeta(p)
+			if !ok {
+				t.Fatal("missing metadata")
+			}
+			var err error
+			switch tc {
+			case "digest", "legacy-digest":
+				m.SHA256 = strings.Repeat("0", 64)
+				writeBackupMeta(p, m)
+				if tc == "legacy-digest" {
+					err = os.Rename(backupMetaFile(p), p+".meta.json")
+				}
+			case "kind":
+				m.Kind = "postgres"
+				writeBackupMeta(p, m)
+			case "bad-meta":
+				err = os.WriteFile(backupMetaFile(p), []byte("{"), 0600)
+			default:
+				if err = os.Remove(backupMetaFile(p)); err != nil {
+					t.Fatal(err)
+				}
+				if tc == "truncated" {
+					err = os.Truncate(p, r.Size-1)
+				}
+				if tc == "crc" {
+					b, e := os.ReadFile(p)
+					if e != nil {
+						t.Fatal(e)
+					}
+					b[len(b)-8] ^= 1
+					err = os.WriteFile(p, b, 0600)
+				}
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			a.req.Backup = &proto.BackupSpec{Action: "restore", Project: "test", Target: "test", Items: []proto.BackupItem{it}, Name: it.Name, File: r.File, Force: true}
+			rc := a.backup()
+			got, wrote := f.pipeIn[dumpCommand(it, nil, true)]
+			if tc == "legacy" {
+				if rc != 0 || got != "sample" {
+					t.Fatalf("legacy restore: rc=%d got=%q", rc, got)
+				}
+			} else if rc == 0 || wrote || len(listBackupFiles(f.root, it.Name)) != 1 {
+				t.Fatalf("bad source reached restore or snapshot: rc=%d wrote=%v", rc, wrote)
+			}
+		})
+	}
+}
+
+func TestRestoreRejectsDifferentPathsBeforeSnapshot(t *testing.T) {
+	f, a := backupAgent(t)
+	target := filepath.Join(t.TempDir(), "uploads")
+	if err := os.MkdirAll(target, 0700); err != nil {
+		t.Fatal(err)
+	}
+	it := proto.BackupItem{Name: "uploads", Kind: "paths", Paths: []string{target}, Keep: 2}
+	r := a.runBackup(f.root, it, "手动", "", "")
+	if !r.OK {
+		t.Fatal(r.Error)
+	}
+	marker := filepath.Join(target, "new")
+	if err := os.WriteFile(marker, []byte("current"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	it.Paths = []string{t.TempDir()}
+	a.req.Backup = &proto.BackupSpec{Action: "restore", Project: "project", Target: "test", Items: []proto.BackupItem{it}, Name: it.Name, File: r.File, Force: true}
+	if rc := a.backup(); rc == 0 || !exists(marker) || len(listBackupFiles(f.root, it.Name)) != 1 {
+		t.Fatalf("archive with unrelated paths reached snapshot or restore: rc=%d", rc)
+	}
+}
+
 func TestDumpCommand(t *testing.T) {
 	my := proto.BackupItem{Name: "db", Kind: "mysql", Database: "shop"}
 	got := dumpCommand(my, nil, false)

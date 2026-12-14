@@ -14,8 +14,79 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
 )
+
+func TestCheckCompletion(t *testing.T) {
+	const ok = `<CompleteMultipartUploadResult xmlns="urn:s3"><ETag>"etag"</ETag></CompleteMultipartUploadResult>`
+	if err := checkCompletion(strings.NewReader(" \n" + ok + " \n")); err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range []string{"", " ", "<CompleteMultipartUploadResult>", "<CompleteMultipartUploadResult/>",
+		"<Error><Code>InternalError</Code></Error>", `<Error xmlns="urn:s3"><Code>InternalError</Code></Error>`,
+		"<Other><ETag>x</ETag></Other>", ok + "<Error/>", ok + "junk", ok + strings.Repeat(" ", 1<<20)} {
+		if err := checkCompletion(strings.NewReader(body)); err == nil {
+			t.Errorf("accepted unexpected response %.100q", body)
+		}
+	}
+	if err := checkCompletion(io.MultiReader(strings.NewReader(ok), iotest.ErrReader(io.ErrUnexpectedEOF))); err == nil {
+		t.Fatal("accepted incomplete response")
+	}
+}
+
+func TestMultipartConfirmationAfterLostResponse(t *testing.T) {
+	for _, mode := range []string{"lost", "missing", "same-size-corrupt", "error", "ns-error", "read-error"} {
+		t.Run(mode, func(t *testing.T) {
+			f := &fakeS3{objs: map[string][]byte{}, uploads: map[string]map[int][]byte{}}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodPost && r.URL.Query().Has("uploadId"):
+					if mode == "lost" {
+						f.ServeHTTP(httptest.NewRecorder(), r)
+					}
+					switch mode {
+					case "error":
+						fmt.Fprint(w, "<Error><Code>InternalError</Code></Error>")
+					case "ns-error":
+						fmt.Fprint(w, `<Error xmlns="urn:s3"><Code>InternalError</Code></Error>`)
+					case "read-error":
+						w.Header().Set("Content-Length", "2048")
+						fmt.Fprint(w, "<CompleteMultipartUploadResult><ETag>ok</ETag></CompleteMultipartUploadResult>")
+					case "missing":
+						w.WriteHeader(200)
+					default:
+						fmt.Fprint(w, "<CompleteMultipartUploadResult>")
+					}
+				case r.Method == http.MethodGet && mode == "same-size-corrupt":
+					fmt.Fprint(w, "xxxxxx")
+				case r.Method == http.MethodDelete:
+					if !r.URL.Query().Has("uploadId") {
+						t.Error("deleted existing object")
+					}
+					w.WriteHeader(204)
+				default:
+					f.ServeHTTP(w, r)
+				}
+			}))
+			defer srv.Close()
+			c, err := New(srv.URL, "bkt", "", "ak", "sk", true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.MultipartAbove = 1
+			c.PartSize = 4
+			p := filepath.Join(t.TempDir(), "backup")
+			if err := os.WriteFile(p, []byte("sample"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			err = c.PutFile(t.Context(), "backup", p)
+			if (err == nil) != (mode == "lost") {
+				t.Fatalf("confirmation: %v", err)
+			}
+		})
+	}
+}
 
 // AWS 文档里签名 V4 的例子（Signature Calculations for the Authorization Header: Transferring Payload in a Single Chunk）。
 func TestSignatureAWSExamples(t *testing.T) {
@@ -136,7 +207,7 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			all = append(all, f.uploads[q.Get("uploadId")][p.N]...)
 		}
 		f.objs[key] = all
-		fmt.Fprint(w, "<CompleteMultipartUploadResult/>")
+		fmt.Fprint(w, "<CompleteMultipartUploadResult><ETag>complete</ETag></CompleteMultipartUploadResult>")
 	case r.Method == http.MethodPut:
 		f.objs[key] = body
 	case r.Method == http.MethodGet:

@@ -2976,8 +2976,8 @@
         },
         {
          "name": "publicKey",
-         "label": "防勒索公钥",
-         "doc": "age X25519 公钥（age1...）：服务器上只需公钥即可加密，无需存放解密口令",
+         "label": "备份公钥",
+         "doc": "age X25519 公钥（age1...）。取回时在本机设置 FERRY_BACKUP_AGE_IDENTITY，勿将私钥写入服务器",
          "kind": "str",
          "type": "字符串"
         },
@@ -2991,7 +2991,7 @@
         {
          "name": "appendOnly",
          "label": "仅追加模式",
-         "doc": "不删除远端旧备份（配合对象存储只写权限 / Object Lock 防勒索删库）",
+         "doc": "Ferry 跳过远端清理。请在存储端另行设置并验证删除和覆盖保护",
          "kind": "bool",
          "type": "布尔",
          "values": [

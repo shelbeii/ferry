@@ -261,7 +261,12 @@ func firstLine(b []byte) []byte {
 // do 发请求（网络出错、5xx 时最多再试 2 次；body 每次重新取）。
 func (c *Client) do(ctx context.Context, method, key string, q url.Values, body func() io.Reader, size int64, payloadHash string) (*http.Response, error) {
 	var last error
-	for i := 0; i < 3; i++ {
+	attempts := 3
+	if method == http.MethodPost && q.Has("uploadId") {
+		// 合并可能已经提交。响应丢失时先核验对象，不能直接重发。
+		attempts = 1
+	}
+	for i := 0; i < attempts; i++ {
 		if i > 0 {
 			select {
 			case <-ctx.Done():
@@ -385,25 +390,110 @@ func (c *Client) putMultipart(ctx context.Context, key string, f *os.File, size 
 		}
 		io.Copy(io.Discard, resp.Body)
 		resp.Body.Close()
-		parts = append(parts, done{N: n, ETag: resp.Header.Get("ETag")})
+		etag := strings.TrimSpace(resp.Header.Get("ETag"))
+		if etag == "" {
+			abort()
+			return fmt.Errorf("第 %d 片未返回 ETag", n)
+		}
+		parts = append(parts, done{N: n, ETag: etag})
 	}
 	body, _ := xml.Marshal(struct {
 		XMLName xml.Name `xml:"CompleteMultipartUpload"`
 		Parts   []done
 	}{Parts: parts})
 	resp, err = c.do(ctx, http.MethodPost, key, url.Values{"uploadId": {init.UploadID}}, func() io.Reader { return bytes.NewReader(body) }, int64(len(body)), sha256Hex(body))
-	if err != nil {
-		abort()
-		return err
+	if err == nil {
+		err = checkCompletion(resp.Body)
+		resp.Body.Close()
 	}
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	resp.Body.Close()
-	var e s3Error
-	if bytes.Contains(b, []byte("<Error>")) && xml.Unmarshal(b, &e) == nil && e.Code != "" { // 200 里也可能是错误
+	if err != nil {
+		if !errors.Is(err, errCompletionRejected) && ctx.Err() == nil && c.sameObject(ctx, key, f, size) {
+			return nil
+		}
 		abort()
-		return fmt.Errorf("合并分片失败：%s %s", e.Code, e.Message)
+		return fmt.Errorf("无法确认分片合并成功：%w", err)
 	}
 	return nil
+}
+
+// 只有响应不明确时才回读。ETag 不能代替文件摘要，按本次上传文件（加密时为密文）比对。
+func (c *Client) sameObject(ctx context.Context, key string, f *os.File, size int64) bool {
+	resp, err := c.do(ctx, http.MethodGet, key, nil, nil, 0, "")
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || (resp.ContentLength >= 0 && resp.ContentLength != size) {
+		return false
+	}
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(resp.Body, size+1))
+	if err != nil || n != size {
+		return false
+	}
+	want, err := fileHash(f, 0, size)
+	return err == nil && want == hex.EncodeToString(h.Sum(nil))
+}
+
+var errCompletionRejected = errors.New("合并分片失败")
+
+// S3 可能先返回 200，再在正文里报告错误。必须读到完整且唯一的成功结果。
+func checkCompletion(r io.Reader) error {
+	const limit = 1 << 20
+	b, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return err
+	}
+	if len(b) > limit {
+		return fmt.Errorf("响应超过 %d 字节", limit)
+	}
+	var result struct {
+		XMLName             xml.Name
+		Code, Message, ETag string
+	}
+	dec := xml.NewDecoder(bytes.NewReader(b))
+	complete := false
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			if !complete {
+				return errors.New("合并响应为空")
+			}
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		switch x := tok.(type) {
+		case xml.StartElement:
+			if complete {
+				return errors.New("重复的合并结果")
+			}
+			if x.Name.Local == "Error" {
+				_ = dec.DecodeElement(&result, &x)
+				return fmt.Errorf("%w：%s %s", errCompletionRejected, result.Code, result.Message)
+			}
+			if err := dec.DecodeElement(&result, &x); err != nil {
+				return fmt.Errorf("响应不完整：%w", err)
+			}
+			if result.XMLName.Local != "CompleteMultipartUploadResult" || strings.TrimSpace(result.ETag) == "" {
+				return errors.New("缺少合并结果或 ETag")
+			}
+			complete = true
+			continue
+		case xml.ProcInst:
+			if !complete && x.Target == "xml" {
+				continue
+			}
+		case xml.Comment:
+			continue
+		case xml.CharData:
+			if len(bytes.TrimSpace(x)) == 0 {
+				continue
+			}
+		}
+		return errors.New("合并响应中有多余数据")
+	}
 }
 
 // List 列出键以 prefix 开头的文件。

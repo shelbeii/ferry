@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
 	"os"
 	"path/filepath"
 	"strings"
@@ -43,7 +44,6 @@ func TestPlan16AsymmetricBackupAppendOnlyAndRetryQueue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wrongID, _ := age.GenerateX25519Identity()
 
 	data := t.TempDir()
 	os.WriteFile(filepath.Join(data, "doc.txt"), []byte("anti-ransomware-payload"), 0o644)
@@ -83,20 +83,30 @@ func TestPlan16AsymmetricBackupAppendOnlyAndRetryQueue(t *testing.T) {
 		t.Fatalf("appendOnly 不应删除远端旧备份：deletes=%d objs=%d", s3.deletes, len(s3.objs))
 	}
 
-	// 2. 删除本地文件，不提供私钥 -> 拒绝解密；错误私钥 -> 拒绝解密；正确私钥 -> 完整还原
+	// 2. 禁止远端直接解密，只有收到完整的客户端回传流才能发布。
 	localPath := filepath.Join(backupItemDir(f.root, "docs"), last.File)
 	origBytes, _ := os.ReadFile(localPath)
 	os.Remove(localPath)
 	os.Remove(backupMetaFile(localPath))
 
-	if _, err := a.fetchBackupWithIdentity(f.root, it, last.File+".age", ""); err == nil || !strings.Contains(err.Error(), "公钥加密") {
-		t.Fatalf("无私钥应提示防勒索公钥加密：%v", err)
+	if _, err := a.fetchBackup(f.root, it, last.File+".age"); err == nil || !strings.Contains(err.Error(), "公钥加密") {
+		t.Fatalf("直接取回应提示本机解密：%v", err)
 	}
-	if _, err := a.fetchBackupWithIdentity(f.root, it, last.File+".age", wrongID.String()); err == nil || !strings.Contains(err.Error(), "不匹配") {
-		t.Fatalf("错误私钥应报错：%v", err)
+	var reply bytes.Buffer
+	cw := httputil.NewChunkedWriter(&reply)
+	if _, err := cw.Write(origBytes); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := a.fetchBackupWithIdentity(f.root, it, last.File+".age", id.String()); err != nil {
-		t.Fatalf("正确私钥应取回并解密成功：%v", err)
+	a.backupInput = bytes.NewReader(reply.Bytes())
+	if _, err := a.fetchBackup(f.root, it, last.File+".age"); err == nil || exists(localPath) {
+		t.Fatal("缺少结束块时不应发布，即使已收到完整 gzip")
+	}
+	if err := cw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	a.backupInput = &reply
+	if _, err := a.fetchBackup(f.root, it, last.File+".age"); err != nil {
+		t.Fatalf("本机解密后应取回成功：%v", err)
 	}
 	gotBytes, _ := os.ReadFile(localPath)
 	if !bytes.Equal(gotBytes, origBytes) {
@@ -110,7 +120,7 @@ func TestPlan16AsymmetricBackupAppendOnlyAndRetryQueue(t *testing.T) {
 	if !failRun.OK || failRun.UploadError == "" {
 		t.Fatalf("预期上传失败但本地备份成功：%+v", failRun)
 	}
-	if pending := loadPendingUploads(f.root); len(pending) != 1 || pending[0].File != failRun.File {
+	if pending, err := loadPendingUploads(f.root); err != nil || len(pending) != 1 || pending[0].File != failRun.File {
 		t.Fatalf("失败上传应进入待补传队列：%+v", pending)
 	}
 
@@ -131,7 +141,7 @@ func TestPlan16AsymmetricBackupAppendOnlyAndRetryQueue(t *testing.T) {
 	if rc := a.backup(); rc != 0 {
 		t.Fatalf("retry-upload 应成功：%s", out.String())
 	}
-	if pending := loadPendingUploads(f.root); len(pending) != 0 {
+	if pending, err := loadPendingUploads(f.root); err != nil || len(pending) != 0 {
 		t.Fatalf("补传成功后队列应清空：%+v", pending)
 	}
 	if _, ok := s3.objs["ferry/shop/prod/docs/"+failRun.File+".age"]; !ok {

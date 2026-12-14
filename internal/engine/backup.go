@@ -1,12 +1,14 @@
 package engine
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"path"
 	"path/filepath"
-	"regexp"
 	"strings"
 
 	"github.com/captain/ferry/internal/config"
@@ -17,9 +19,11 @@ import (
 type BackupOptions struct {
 	Name         string
 	File         string
-	Identity     string // fetch 解密防勒索公钥加密备份时显式传入的 age 私钥（不传时自动读 FERRY_AGE_IDENTITY 或本机凭据库）
+	Identity     string `json:"-"` // 仅在本机解密，禁止序列化到任务或请求。
 	Force        bool   // restore：恢复前备份现在的数据失败了也照样恢复
 	IncludeFiles bool   // status：同时返回所有备份文件列表
+	ExpectedSHA  string
+	RestoreID    string
 }
 
 // Backup 数据备份：status 查看、on 打开（之后服务器上按时备份）、off 关闭、run 现在备份、list 列出备份文件、
@@ -45,23 +49,19 @@ func (e *Engine) Backup(target, action string, o BackupOptions) (proto.BackupSta
 	if err != nil {
 		return out, err
 	}
-	identity := strings.TrimSpace(o.Identity)
-	if action == "fetch" && identity == "" {
-		for _, it := range items {
-			if it.Name == o.Name && it.Upload != nil && len(it.Upload.Recipients) > 0 {
-				if id, idErr := e.teamReadIdentity(); idErr == nil {
-					identity = id.String()
-				}
-				break
-			}
-		}
+	spec := proto.BackupSpec{Action: action, Project: e.File.Project, Target: t.Name, Host: t.Host, Items: items, Name: o.Name, File: o.File, Force: o.Force && o.RestoreID != "", ExpectedSHA: o.ExpectedSHA, RestoreID: o.RestoreID, IncludeFiles: o.IncludeFiles}
+	id, err := e.backupIdentity(&spec, o.Identity)
+	if err != nil {
+		return out, err
 	}
-	spec := proto.BackupSpec{Action: action, Project: e.File.Project, Target: t.Name, Host: t.Host, Items: items, Name: o.Name, File: o.File, Identity: identity, Force: o.Force, IncludeFiles: o.IncludeFiles}
 	err = e.withSession(target, []string{}, func(s *session, _ []proto.AppSpec) error {
 		if (action == "restore" || action == "delete") && !e.Yes {
 			prompt := fmt.Sprintf("删掉 %s 上的备份 %s？", t.Name, o.File)
 			if action == "restore" {
 				prompt = fmt.Sprintf("用 %s 恢复 %s@%s？现在的数据会被换成备份里的（恢复前会先自动备份一份现在的）", o.File, o.Name, t.Name)
+				if o.Force {
+					prompt = fmt.Sprintf("强制用 %s 恢复 %s@%s？即使恢复前快照失败也会覆盖现有数据，可能无法找回。", o.File, o.Name, t.Name)
+				}
 			}
 			prod := []string{}
 			if t.Production {
@@ -71,9 +71,42 @@ func (e *Engine) Backup(target, action string, o BackupOptions) (proto.BackupSta
 				return ErrCanceled
 			}
 		}
-		return s.callData("backup", &proto.Request{Backup: &spec}, &out)
+		req := &proto.Request{Backup: &spec}
+		if id != nil {
+			return s.fetchEncryptedBackup(req, id, &out)
+		}
+		run := func() error {
+			r, err := s.call("backup", req)
+			if err != nil {
+				return err
+			}
+			return decodeBackupResult(r, &out)
+		}
+		err := run()
+		// 兼容 CLI 直接指定 --force。先按普通流程做快照，只有明确的快照失败才绑定同一份文件重试。
+		f := out.RestoreFailure
+		if err != nil && action == "restore" && o.Force && o.RestoreID == "" && f != nil && f.Code == "snapshot_failed" &&
+			f.Target == t.Name && f.Item == o.Name && f.File == o.File && f.SHA256 != "" && f.RestoreID != "" {
+			spec.Force, spec.ExpectedSHA, spec.RestoreID = true, f.SHA256, f.RestoreID
+			out = proto.BackupStatus{}
+			return run()
+		}
+		return err
 	})
 	return out, err
+}
+
+// 备份命令失败时仍需逐文件校验结果和快照失败凭据，不改变其他命令的解码约定。
+func decodeBackupResult(r *proto.Result, out *proto.BackupStatus) error {
+	if len(r.Data) > 0 {
+		if err := json.Unmarshal(r.Data, out); err != nil {
+			return fmt.Errorf("读取备份结果失败：%w", err)
+		}
+	}
+	if r.RC != proto.CodeOK {
+		return &AgentError{Cmd: "backup", RC: r.RC, Msg: r.Msg}
+	}
+	return nil
 }
 
 // backupItems 配置里在这个目标上的备份，变量已展开。
@@ -191,11 +224,9 @@ func (e *Engine) backupBefore(s *session) error {
 	return s.callData("backup", &proto.Request{Backup: &spec}, nil)
 }
 
-var reBackupFile = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*-\d{8}-\d{6}(-[a-z-]+)?\.(sql\.gz|tar\.gz|rdb\.gz|archive\.gz|db\.gz|gz)$`)
-
 // BackupDownload 把服务器上的一份备份下载到本机目录 dir，返回本机的文件。
 func (e *Engine) BackupDownload(target, name, file, dir string) (string, error) {
-	if !reBackupFile.MatchString(file) || len(file) <= len(name) || file[:len(name)+1] != name+"-" {
+	if !proto.ValidBackupFile(name, file) {
 		return "", fmt.Errorf("不是 %s 的备份文件：%s", name, file)
 	}
 	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
@@ -220,29 +251,39 @@ func (e *Engine) BackupDownload(target, name, file, dir string) (string, error) 
 		if f == nil {
 			return fmt.Errorf("服务器上没有这份备份：%s", file)
 		}
-		part := local + ".part"
-		w, err := os.OpenFile(part, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
-		if err != nil {
-			return err
+		if f.SHA256 == "" {
+			e.Rep.Warn("服务器没有 %s 的原始摘要，下载只能核对大小", file)
 		}
-		pw := &progressWriter{w: w, total: f.Size, report: func(done, total int64) { e.Rep.Progress(file, done, total) }}
-		err = s.streamPriv("cat "+shQuote(f.Path), pw, false, nil)
-		if cerr := w.Close(); err == nil {
-			err = cerr
-		}
-		if err == nil && pw.done != f.Size {
-			err = fmt.Errorf("没下载完（%s / %s）", humanBytes(pw.done), humanBytes(f.Size))
-		}
-		if err != nil {
-			os.Remove(part)
-			return err
-		}
-		return os.Rename(part, local)
+		return saveBackupDownload(local, *f, func(w io.Writer) error { return s.streamPriv("cat "+shQuote(f.Path), w, false, nil) }, func(done, total int64) { e.Rep.Progress(file, done, total) })
 	})
 	if err != nil {
 		return "", err
 	}
 	return local, nil
+}
+
+func saveBackupDownload(local string, f proto.BackupFile, stream func(io.Writer) error, report func(int64, int64)) error {
+	w, err := os.CreateTemp(filepath.Dir(local), ".ferry-download-*.part")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(w.Name())
+	h := sha256.New()
+	pw := &progressWriter{w: io.MultiWriter(w, h), total: f.Size, report: report}
+	err = stream(pw)
+	if cerr := w.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	if pw.done != f.Size {
+		return fmt.Errorf("没下载完（%s / %s）", humanBytes(pw.done), humanBytes(f.Size))
+	}
+	if f.SHA256 != "" && !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), f.SHA256) {
+		return fmt.Errorf("下载的 %s 与服务器记录的 SHA-256 不符，未保存", f.Name)
+	}
+	return os.Link(w.Name(), local)
 }
 
 type progressWriter struct {

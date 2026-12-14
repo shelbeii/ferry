@@ -40,6 +40,7 @@ type Agent struct {
 	instanceLookup func(string) (*proto.SoftwareInstance, error) // 可替换的实例存储，用于隔离的文件系统测试。
 	Sys            System
 	Out            io.Writer
+	backupInput    io.Reader // 仅双向取回通道使用，接收客户端已解密的 gzip
 	// Plain 输出给人看的文字（定时器里运行时进 journald），不是 JSON 事件
 	Plain bool
 
