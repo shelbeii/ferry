@@ -18,9 +18,8 @@ func mcpLogCmd(c *cli, cio *cliIO, js *ui.JSON, st settings.Settings, fail func(
 	if len(c.pos) > 0 {
 		action = c.pos[0]
 	}
-	usage := func() map[string]any {
-		n, b := mcpserver.LogUsage()
-		return map[string]any{"count": n, "bytes": b, "keepDays": st.MCP.LogKeepDays, "maxMB": st.MCP.LogMaxMB}
+	usage := func(pg mcpserver.CallPage) map[string]any {
+		return map[string]any{"count": pg.Count, "bytes": pg.Bytes, "keepDays": st.MCP.LogKeepDays, "maxMB": st.MCP.LogMaxMB, "lockWaitMs": pg.LockWaitMS, "merged": pg.Merged, "pending": pg.Pending}
 	}
 	var res map[string]any
 	switch action {
@@ -44,19 +43,19 @@ func mcpLogCmd(c *cli, cio *cliIO, js *ui.JSON, st settings.Settings, fail func(
 			return fail(err)
 		}
 		pg := mcpserver.Calls(f, offset, limit)
+		if pg.Err != nil {
+			return fail(pg.Err)
+		}
 		if js == nil {
 			for _, l := range pg.Items {
 				fmt.Fprintln(cio.stdout, string(l))
 			}
 			return 0
 		}
-		res = usage()
+		res = usage(pg)
 		res["items"], res["total"], res["clients"], res["tools"] = pg.Items, pg.Total, pg.Clients, pg.Tools
 	case "clean":
-		var n int
-		if c.has("all") {
-			n = mcpserver.CleanAllLog()
-		} else {
+		if !c.has("all") {
 			// 设置里「清理」用表单上（可能还没保存）的值
 			if v, err := strconv.Atoi(c.flags["days"]); err == nil && v > 0 {
 				st.MCP.LogKeepDays = v
@@ -64,13 +63,20 @@ func mcpLogCmd(c *cli, cio *cliIO, js *ui.JSON, st settings.Settings, fail func(
 			if v, err := strconv.Atoi(c.flags["max-mb"]); err == nil && v > 0 {
 				st.MCP.LogMaxMB = v
 			}
-			n = mcpserver.CleanLog(st.MCP.LogKeepDays, int64(st.MCP.LogMaxMB)<<20)
+		}
+		n, err := mcpserver.TryCleanLog(st.MCP.LogKeepDays, int64(st.MCP.LogMaxMB)<<20, c.has("all"))
+		if err != nil {
+			return fail(err)
 		}
 		if js == nil {
 			fmt.Fprintf(cio.stdout, "删除了 %d 条调用记录\n", n)
 			return 0
 		}
-		res = usage()
+		pg := mcpserver.Calls(mcpserver.CallFilter{}, 0, 0)
+		if pg.Err != nil {
+			return fail(pg.Err)
+		}
+		res = usage(pg)
 		res["removed"] = n
 	default:
 		return fail(errors.New("用法：ferry mcp-log [list] [--offset N] [--limit N] | clean [--all]"))

@@ -149,7 +149,9 @@
 
 | 命令 | 说明 |
 | --- | --- |
-| `mcp` | MCP 服务（stdin / stdout），由编程软件启动；`mcp-log [--offset N] [--limit N] [--tool …] [--client …] [--result ok|fail] [--changes] [--since …] [--until …] [--q …]` 看调用记录，`mcp-log clean [--all]` 清理；`mcp-tools` 列出编程软件能用的工具 |
+| `mcp` | 由编程软件启动的 MCP 服务。用 `mcp-tools` 列出工具。 |
+| `mcp-log [--offset N] [--limit N] [--tool …] [--client …] [--result ok\|fail] [--changes] [--since …] [--until …] [--q …]` | 查看调用记录。加 `--json` 可查看等待锁的毫秒数 `lockWaitMs`、本次合并条数 `merged`、剩余待合并条数 `pending`。 |
+| `mcp-log clean [--all]` | 按留存设置清理，`--all` 清空。锁忙时返回错误，稍后可重试。并发写入超时会暂存在 `mcp/pending/`，下次取得锁后按记录 ID 去重合并。 |
 | `serve` | 常驻模式（桌面版用）：从 stdin 读 JSON 请求并发执行，连接在请求之间复用、空闲后断开；另有 `pool` / `disconnect` 查看和断开连接。协议见 [docs/design.md](design.md) |
 
 ## 通用选项与退出码

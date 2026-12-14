@@ -2,7 +2,9 @@ package mcpserver
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -17,6 +19,7 @@ import (
 
 // callEntry 一次工具调用的记录（mcp/calls.jsonl）。
 type callEntry struct {
+	RecordID string          `json:"recordId,omitempty"`
 	Time     time.Time       `json:"time"`
 	Client   string          `json:"client,omitempty"` // 编程软件的名称和版本（它自己报的）
 	Tool     string          `json:"tool"`
@@ -39,14 +42,43 @@ func LogFile() string { return filepath.Join(appdir.SubDir("mcp"), "calls.jsonl"
 func logLockFile() string { return filepath.Join(filepath.Dir(LogFile()), "calls.lock") }
 
 // withLogLock 进程内互斥 + 跨进程文件锁，避免多个 ferry mcp 与桌面端并发追加/清理 calls.jsonl 丢记录或 rename 冲突。
-func withLogLock(fn func()) {
+func withLogLock(fn func()) error {
+	return lockedCalls(nil, fn)
+}
+
+func lockedCalls(stats *logStats, fn func()) error {
+	start := time.Now()
 	logMu.Lock()
 	defer logMu.Unlock()
-	unlock, err := flock.Lock(logLockFile(), 3*time.Second, nil)
-	if err == nil {
-		defer unlock()
+	unlock, err := flock.Lock(logLockFile(), logLockWait, nil)
+	wait := time.Since(start).Milliseconds()
+	if stats != nil {
+		stats.LockWaitMS = wait
+	}
+	if err != nil {
+		pending, _ := pendingLogs()
+		if stats != nil {
+			stats.Pending = len(pending)
+		}
+		return fmt.Errorf("调用记录锁不可用，等待 %d 毫秒，待合并 %d 条：%w", wait, len(pending), err)
+	}
+	defer unlock()
+	n, err := mergePendingLogs()
+	if err != nil {
+		return fmt.Errorf("合并调用记录失败：%w", err)
+	}
+	if stats != nil {
+		stats.Merged = n
 	}
 	fn()
+	if stats != nil {
+		queued, err := pendingLogs()
+		if err != nil {
+			return err
+		}
+		stats.Pending = len(queued)
+	}
+	return nil
 }
 
 func logLimitsLocked() (days int, maxBytes int64) {
@@ -58,31 +90,61 @@ func logLimitsLocked() (days int, maxBytes int64) {
 func oldLogFile() string { return filepath.Join(filepath.Dir(LogFile()), "calls.1.jsonl") }
 
 func writeLog(e callEntry) {
-	withLogLock(func() {
+	e.RecordID = rand.Text()
+	b, err := json.Marshal(e)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "调用记录编码失败：", err)
+		return
+	}
+	b = append(b, '\n')
+	var appendErr error
+	err = withLogLock(func() {
 		p := LogFile()
 		f, err := os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 		if err != nil {
+			appendErr = err
 			return
 		}
-		b, _ := json.Marshal(e)
-		f.Write(append(b, '\n'))
-		f.Close()
-		// 超过最多占用，或这个进程一小时没按天数清理过：按设置（设置 → 存储）清理
+		_, appendErr = f.Write(b)
+		if closeErr := f.Close(); appendErr == nil {
+			appendErr = closeErr
+		}
+		if appendErr != nil {
+			return
+		}
 		days, maxBytes := logLimitsLocked()
 		fi, err := os.Stat(p)
 		if (err == nil && maxBytes > 0 && fi.Size() > maxBytes) || time.Since(lastClean) > time.Hour {
-			cleanLocked(days, maxBytes)
+			if _, err := cleanLocked(days, maxBytes); err != nil {
+				fmt.Fprintln(os.Stderr, "调用记录清理失败：", err)
+			}
 		}
 	})
+	if err == nil {
+		err = appendErr
+	}
+	if err == nil {
+		return
+	}
+	// 不持锁时只发布独立文件，绝不修改主日志或另一个进程正在发布的文件。
+	name := fmt.Sprintf("%020d-%s.json", time.Now().UnixNano(), e.RecordID)
+	if saveErr := appdir.WriteFileAtomic(filepath.Join(pendingLogDir(), name), b, 0600); saveErr != nil {
+		fmt.Fprintf(os.Stderr, "调用记录写入失败：%v，暂存失败：%v\n", err, saveErr)
+	} else {
+		fmt.Fprintf(os.Stderr, "调用记录已暂存，将在下次获取锁时合并：%v\n", err)
+	}
 }
 
 // readLog 全部记录，旧的在前。
-func readLog() [][]byte {
+func readLog() ([][]byte, error) {
 	var out [][]byte
 	for _, p := range []string{oldLogFile(), LogFile()} {
 		b, err := os.ReadFile(p)
 		if err != nil {
-			continue
+			if os.IsNotExist(err) {
+				continue
+			}
+			return nil, err
 		}
 		for _, l := range bytes.Split(b, []byte("\n")) {
 			if l = bytes.TrimSpace(l); len(l) > 0 && json.Valid(l) {
@@ -90,7 +152,7 @@ func readLog() [][]byte {
 			}
 		}
 	}
-	return out
+	return out, nil
 }
 
 // ResultTool 改动结果那条记录在筛选里的「工具」（记录里是「deploy（结果）」这样的动作名）。
@@ -171,6 +233,10 @@ func (f CallFilter) match(e *callEntry) bool {
 
 // CallPage 一页调用记录。
 type CallPage struct {
+	logStats
+	Err     error `json:"-"`
+	Count   int
+	Bytes   int64
 	Items   []json.RawMessage `json:"items"`   // 新的在前
 	Total   int               `json:"total"`   // 符合筛选的条数
 	Clients []string          `json:"clients"` // 全部记录里出现过的编程软件（筛选下拉用）
@@ -180,10 +246,22 @@ type CallPage struct {
 // Calls 符合筛选的调用记录，新的在前：跳过 offset 条后最多 limit 条。
 func Calls(f CallFilter, offset, limit int) CallPage {
 	var all [][]byte
-	withLogLock(func() {
-		all = readLog()
-	})
 	page := CallPage{Items: []json.RawMessage{}, Clients: []string{}, Tools: []string{}}
+	err := lockedCalls(&page.logStats, func() {
+		all, page.Err = readLog()
+		page.Count = len(all)
+		for _, p := range []string{oldLogFile(), LogFile()} {
+			if fi, err := os.Stat(p); err == nil {
+				page.Bytes += fi.Size()
+			}
+		}
+	})
+	if err != nil {
+		page.Err = err
+	}
+	if page.Err != nil {
+		return page
+	}
 	clients, tools := map[string]bool{}, map[string]bool{}
 	for i := len(all) - 1; i >= 0; i-- {
 		var e callEntry
@@ -213,30 +291,53 @@ func Calls(f CallFilter, offset, limit int) CallPage {
 
 // LogUsage 记录条数和占用的字节数。
 func LogUsage() (count int, size int64) {
-	withLogLock(func() {
-		for _, p := range []string{oldLogFile(), LogFile()} {
-			if fi, err := os.Stat(p); err == nil {
-				size += fi.Size()
-			}
-		}
-		count = len(readLog())
-	})
-	return count, size
+	page := Calls(CallFilter{}, 0, 0)
+	return page.Count, page.Bytes
 }
 
-// CleanLog 删掉超过 days 天的记录；还超过 maxBytes 时从最旧的删起，删到 maxBytes 的九成（免得之后每记一条都要重写）。
-// 返回删掉的条数。
 func CleanLog(days int, maxBytes int64) int {
-	var n int
-	withLogLock(func() {
-		n = cleanLocked(days, maxBytes)
-	})
+	n, _ := TryCleanLog(days, maxBytes, false)
 	return n
 }
 
-func cleanLocked(days int, maxBytes int64) int {
-	lastClean = time.Now()
-	all := readLog()
+func CleanAllLog() int {
+	n, _ := TryCleanLog(0, 0, true)
+	return n
+}
+
+// TryCleanLog 主动清理时将锁冲突和写入错误反馈给桌面端，不把失败报告成删除零条。
+func TryCleanLog(days int, maxBytes int64, all bool) (int, error) {
+	var n int
+	var opErr error
+	err := withLogLock(func() {
+		if !all {
+			n, opErr = cleanLocked(days, maxBytes)
+			return
+		}
+		var rows [][]byte
+		rows, opErr = readLog()
+		if opErr != nil {
+			return
+		}
+		for _, p := range []string{LogFile(), oldLogFile()} {
+			if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+				opErr = err
+				return
+			}
+		}
+		n = len(rows)
+	})
+	if err != nil {
+		return 0, err
+	}
+	return n, opErr
+}
+
+func cleanLocked(days int, maxBytes int64) (int, error) {
+	all, err := readLog()
+	if err != nil {
+		return 0, err
+	}
 	cutoff := time.Now().AddDate(0, 0, -days)
 	keep := all[:0:0]
 	var size int64
@@ -257,28 +358,21 @@ func cleanLocked(days int, maxBytes int64) int {
 		}
 	}
 	_, oldErr := os.Stat(oldLogFile())
-	if len(keep) == len(all) && oldErr != nil {
-		return 0
+	if len(keep) == len(all) && os.IsNotExist(oldErr) {
+		lastClean = time.Now()
+		return 0, nil
 	}
 	var buf bytes.Buffer
 	for _, l := range keep {
 		buf.Write(l)
 		buf.WriteByte('\n')
 	}
-	if appdir.WriteFileAtomic(LogFile(), buf.Bytes(), 0o600) != nil {
-		return 0
+	if err := appdir.WriteFileAtomic(LogFile(), buf.Bytes(), 0o600); err != nil {
+		return 0, err
 	}
-	os.Remove(oldLogFile())
-	return len(all) - len(keep)
-}
-
-// CleanAllLog 删除全部调用记录，返回删掉的条数。
-func CleanAllLog() int {
-	var n int
-	withLogLock(func() {
-		n = len(readLog())
-		os.Remove(LogFile())
-		os.Remove(oldLogFile())
-	})
-	return n
+	if err := os.Remove(oldLogFile()); err != nil && !os.IsNotExist(err) {
+		return 0, err
+	}
+	lastClean = time.Now()
+	return len(all) - len(keep), nil
 }
