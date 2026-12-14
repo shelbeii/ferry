@@ -137,6 +137,9 @@ GOEOF
 (cd "$ROOT" && go run "$OUT/mkcustompkgs.go" "$OUT/pkgs") || die "生成测试包失败"
 
 step "启动真实 systemd + sshd 目标容器"
+if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+  docker build -t "$IMAGE" "$E2E" 2>&1 | tee -a "$LOG" || die "构建 $IMAGE 失败（见 $LOG）"
+fi
 docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
 ssh-keygen -t ed25519 -N "" -f "$OUT/id_ed25519" >/dev/null || die "ssh-keygen 失败"
 docker run -d --name "$CONTAINER" --privileged --cgroupns=host \
