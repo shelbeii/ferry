@@ -9,25 +9,24 @@ import (
 )
 
 func TestResolveInstallDir(t *testing.T) {
-	t.Run("含 ferry-desktop.exe 的目录", func(t *testing.T) {
-		dir := t.TempDir()
-		exe := filepath.Join(dir, "ferry.exe")
-		os.WriteFile(exe, []byte("cli"), 0o644)
-		os.WriteFile(filepath.Join(dir, "ferry-desktop.exe"), []byte("ui"), 0o644)
-		if got := resolveInstallDir(exe); got != dir {
-			t.Fatalf("resolveInstallDir = %q，应为 %q", got, dir)
-		}
-	})
-
-	t.Run("含 uninstall.exe 的目录", func(t *testing.T) {
-		dir := t.TempDir()
-		exe := filepath.Join(dir, "ferry.exe")
-		os.WriteFile(exe, []byte("cli"), 0o644)
-		os.WriteFile(filepath.Join(dir, "uninstall.exe"), []byte("un"), 0o644)
-		if got := resolveInstallDir(exe); got != dir {
-			t.Fatalf("resolveInstallDir = %q，应为 %q", got, dir)
-		}
-	})
+	for _, marker := range []string{"ferry-desktop.exe", "uninstall.exe"} {
+		t.Run("含 "+marker+" 的目录", func(t *testing.T) {
+			dir := t.TempDir()
+			for _, name := range []string{"ferry.exe", marker} {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte("test"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Windows runner 的临时目录可能含 8.3 短名，安装目录应返回解析后的完整路径。
+			want, err := filepath.EvalSymlinks(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := resolveInstallDir(filepath.Join(dir, "ferry.exe")); got != want {
+				t.Fatalf("resolveInstallDir = %q，应为 %q", got, want)
+			}
+		})
+	}
 
 	t.Run("只有 ferry.exe 的非安装目录", func(t *testing.T) {
 		dir := t.TempDir()
