@@ -62,4 +62,28 @@ describe('任务列表增量加载', () => {
     expect(list.visibleTasks.value.map((t) => t.id)).toEqual([100])
     expect(list.hasMore.value).toBe(false)
   })
+
+  it('reveal 可按任务 ID 展开足够批次以包含较早的任务', () => {
+    const list = useTaskList(records(53))
+    expect(list.visibleTasks.value).toHaveLength(20)
+    list.reveal(35)
+    expect(list.visibleTasks.value).toHaveLength(40)
+    expect(list.visibleTasks.value.some((t) => t.id === 35)).toBe(true)
+  })
+
+  it('ensureVisible 在存在旧筛选且任务在较后批次时清筛选并展开定位', () => {
+    const list = useTaskList(records(53))
+    // 模拟任务中心残留了仅看「进行中」或搜索关键字的旧筛选
+    list.query.value = 'app-0'
+    list.statusFilter.value = 'running'
+    expect(list.visibleTasks.value).toHaveLength(0)
+
+    // 从总览点击第 36 条（失败任务，id=36）
+    expect(list.ensureVisible(36)).toBe(true)
+    expect(list.query.value).toBe('')
+    expect(list.statusFilter.value).toBe('all')
+    expect(list.visibleTasks.value).toHaveLength(40)
+    expect(list.visibleTasks.value.some((t) => t.id === 36)).toBe(true)
+    expect(list.ensureVisible(999)).toBe(false)
+  })
 })

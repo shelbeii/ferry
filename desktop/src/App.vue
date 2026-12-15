@@ -590,8 +590,11 @@ async function moveConfig(path: string) {
       </KeepAlive>
       <OverviewView
         v-if="overviewOpen && !startupError"
+        :tunnel-open="tunnelOpen"
         @open-tunnels="tunnelOpen = true"
+        @open-palette="paletteOpen = true"
         @new-project="newOpen = true"
+        @add-project="add"
         @new-conn="connEdit = null"
       />
       <el-alert v-if="startupError" type="error" :closable="false" show-icon title="工作台加载失败" class="startup-error"><p>{{ startupError }}</p><el-button type="primary" size="small" @click="initialize">重新加载工作台</el-button></el-alert>

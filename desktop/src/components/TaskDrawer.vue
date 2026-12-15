@@ -6,25 +6,84 @@ import { bytes, call, evLabel, padWidth, type FerryLine, type DeployReport, type
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useTaskList } from '../taskList'
 
-const { query, statusFilter, filteredTasks, visibleTasks, hasMore, reset, loadMore } = useTaskList(tasks)
-const selected = computed<Task | undefined>(() => visibleTasks.value.find((t) => t.id === selectedId.value) ?? visibleTasks.value[0])
+const { query, statusFilter, filteredTasks, visibleTasks, hasMore, reset, loadMore, reveal, ensureVisible } = useTaskList(tasks)
+const selected = computed<Task | undefined>(() => {
+  const id = selectedId.value
+  if (id !== null) {
+    const exact =
+      visibleTasks.value.find((t) => t.id === id) ??
+      filteredTasks.value.find((t) => t.id === id) ??
+      tasks.find((t) => t.id === id)
+    if (exact) return exact
+  }
+  return visibleTasks.value[0]
+})
 const listBox = ref<HTMLElement>()
 let listResize: ResizeObserver | undefined
 let listReady = false
 let resettingList = false
+let syncingFilter = 0
 
-async function resetTaskList() {
+async function syncTaskList(opts: { preserveSelection: boolean }) {
   resettingList = true
-  reset()
-  if (!visibleTasks.value.some((t) => t.id === selectedId.value)) selectedId.value = visibleTasks.value[0]?.id ?? null
+  syncingFilter++
+  try {
+    reset()
+    if (opts.preserveSelection) {
+      if (!ensureVisible(selectedId.value)) {
+        selectedId.value = visibleTasks.value[0]?.id ?? null
+      }
+    } else {
+      reveal(selectedId.value)
+      if (!visibleTasks.value.some((t) => t.id === selectedId.value)) {
+        selectedId.value = visibleTasks.value[0]?.id ?? null
+      }
+    }
+  } finally {
+    syncingFilter--
+  }
   await nextTick()
-  if (listBox.value) listBox.value.scrollTop = 0
+  const box = listBox.value
+  if (box) {
+    if (opts.preserveSelection) {
+      const active = box.querySelector<HTMLElement>('.item.active')
+      if (active) active.scrollIntoView({ block: 'nearest' })
+      else box.scrollTop = 0
+    } else {
+      box.scrollTop = 0
+    }
+  }
   resettingList = false
 }
-watch([query, statusFilter], resetTaskList)
-watch(drawerOpen, (open) => { listReady = false; if (open) void resetTaskList() })
+
+// 外部指定选中任务时（如从总览点击某条失败任务）同步清掉冲突筛选并展开批次，避免 drawerOpen 先行重置将其覆盖。
+watch(
+  selectedId,
+  (id) => {
+    if (id === null) return
+    syncingFilter++
+    try {
+      ensureVisible(id)
+    } finally {
+      syncingFilter--
+    }
+  },
+  { flush: 'sync' },
+)
+watch(
+  [query, statusFilter],
+  () => {
+    if (syncingFilter > 0) return
+    void syncTaskList({ preserveSelection: false })
+  },
+  { flush: 'sync' },
+)
+watch(drawerOpen, (open) => {
+  listReady = false
+  if (open) void syncTaskList({ preserveSelection: true })
+})
 async function onDrawerOpened() {
-  await resetTaskList()
+  await syncTaskList({ preserveSelection: true })
   listReady = true
   void fillTaskViewport()
 }
@@ -61,7 +120,6 @@ watch(
   () => tasks.map((t) => t.id),
   () => { if (!tasks.some((t) => t.id === selectedId.value)) selectedId.value = visibleTasks.value[0]?.id ?? null },
 )
-watch(selectedId, (id) => { if (tasks.some((t) => t.id === id) && !filteredTasks.value.some((t) => t.id === id)) { query.value = ''; statusFilter.value = 'all' } })
 // 以前的任务：选中时才读输出
 watch(
   () => (drawerOpen.value ? selected.value : undefined),

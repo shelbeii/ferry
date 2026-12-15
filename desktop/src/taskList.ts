@@ -21,6 +21,21 @@ export function useTaskList(tasks: readonly Task[]) {
   function loadMore() {
     if (hasMore.value) limit.value = Math.min(limit.value + taskBatchSize, filteredTasks.value.length)
   }
+  function reveal(id: number | null) {
+    if (id === null) return
+    const idx = filteredTasks.value.findIndex((t) => t.id === id)
+    if (idx >= limit.value) limit.value = Math.min(filteredTasks.value.length, Math.ceil((idx + 1) / taskBatchSize) * taskBatchSize)
+  }
+  /** 保证已存在的目标任务出现在 visibleTasks 中：被筛选挡住时先清空筛选，再展开到包含该任务的批次。 */
+  function ensureVisible(id: number | null): boolean {
+    if (id === null || !tasks.some((t) => t.id === id)) return false
+    if (!filteredTasks.value.some((t) => t.id === id)) {
+      query.value = ''
+      statusFilter.value = 'all'
+    }
+    reveal(id)
+    return true
+  }
   watch([query, statusFilter], reset, { flush: 'sync' })
-  return { query, statusFilter, filteredTasks, visibleTasks, hasMore, reset, loadMore }
+  return { query, statusFilter, filteredTasks, visibleTasks, hasMore, reset, loadMore, reveal, ensureVisible }
 }
