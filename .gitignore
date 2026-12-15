@@ -6,4 +6,5 @@
 /test/e2e/out/
 /test/e2e/.cache/
 /.agents/
+/.claude/
 /videos/
