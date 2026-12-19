@@ -1,7 +1,7 @@
 {
   "name": "ferry-desktop",
   "private": true,
-  "version": "0.22.2",
+  "version": "0.22.6",
   "type": "module",
   "scripts": {
     "sidecar": "node scripts/build-sidecar.mjs",

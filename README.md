@@ -12,7 +12,7 @@ Ferry 通过 SSH 将后端应用、前端静态站点和容器服务部署到 Li
 
 - **多形态构建与安全发布**：在桌面版选择应用，或运行 `ferry deploy prod`。支持 Spring Boot JAR、Go 等 Linux 原生程序、前端静态站点、Python、Node.js 服务端、.NET、Docker 单容器（`type: docker`）、Docker Compose（`type: compose`）及定时任务（`job`）。自动完成预检、构建、产物校验、增量上传（fat jar 依赖复用、Docker 镜像分层增量传输、多连接切片）、健康检查与失败自动回滚；支持多台分批与灰度观察、摘流钩子（`rollout.drain`）、双槽位不停机切换、团队共享加密应用密钥与自动 HTTPS 证书。
 - **一体化服务器运维工作台**：支持多项目与独立 SSH 连接（含跳板机 `ProxyJump`、SOCKS5/HTTP 代理、`~/.ssh/config` 导入与交互式 MFA）；提供全局总览、`Ctrl+K` 命令面板、SSH 终端（多标签 / 命令片段 / 广播输入）、提权文件管理器、SSH 隧道（`-L` / `-R` / `-D`）、内置浏览器、网络测速与服务器时钟同步；内置软件与运行环境管理（JDK / Node.js / Python / .NET）、端口与防火墙管理、服务器告警与 24h / 7d 监控曲线、多引擎加密异地数据备份（MySQL / PostgreSQL / Redis / MongoDB / SQLite / 目录，支持 `age` 公钥防勒索加密与 S3 兼容存储）及团队审计记录。
-- **多引擎数据库客户端与 AI / MCP**：内置数据库客户端，支持直连或经 SSH 隧道管理 MySQL / MariaDB、PostgreSQL、Redis / Valkey、MongoDB、本机与远端 SQLite、SQL Server、ClickHouse、达梦 DM8、人大金仓、OceanBase 与 TiDB，提供 SQL 补全、EXPLAIN 执行计划分析与服务器端迁移；内置 AI 助手并原生提供 MCP 服务（可接入 Claude Code、Cursor、VS Code、Codex，支持 MCP Apps 卡片确认），所有改动均需人工审阅确认。
+- **多引擎数据库客户端与 AI / MCP**：内置数据库客户端，支持直连或经 SSH 隧道管理 MySQL / MariaDB、PostgreSQL、Redis / Valkey、MongoDB、本机与远端 SQLite、SQL Server、ClickHouse、达梦 DM8、人大金仓、OceanBase 与 TiDB，提供 SQL 补全、EXPLAIN 执行计划分析与服务器端迁移；内置 AI 助手并原生提供 MCP 服务（可接入 Claude Code、Cursor、VS Code、Codex，支持 MCP Apps 卡片确认），默认逐项审批。非生产目标可选自动确认单个受管应用的启停或重启，每条消息最多一次。生产目标不支持自动确认，数据库写入须逐次审批。外部编辑器可按设置承接部分审批，详见 [AI 与 MCP 权限](docs/guides/ai-mcp.md)。
 
 ## 界面预览
 

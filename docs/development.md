@@ -20,7 +20,7 @@ bash test/e2e/run-all.sh --suite docker-apps --suite network-fleet            # 
   - `docker-apps`（`test/e2e/docker_apps.sh`）：`type: docker` 与 `type: compose` 镜像分层增量直传、0 字节 FastPath、端口占用检测（`portcheck`）、前置 nginx 不停机双槽位切换、定时任务与密钥轮换。
   - `network-fleet`（`test/e2e/network_fleet.sh`）：`detect` → `create` → 真本地构建与变量展开、多机 `hooks.once` / `hooks.secrets` / `rollout.drain` / 回滚钩子、`ssh-config` 安全解析、`ProxyJump` 穿透 `--internal` 纯内网部署，以及常驻 `serve` 下的 `-L`/`--vhost`、`-R`、`-D` SOCKS5 隧道。
   - `backup-db-ops`（`test/e2e/backup_db_ops.sh`）：MinIO S3 + `age` 公钥防勒索加密异地备份与 `appendOnly` 全毁恢复、经 SSH 隧道连接内网数据库的日常管理（建表/改表/增删改查/筛选/EXPLAIN/远程 SQLite 刷新/服务器审计），以及桌面端 `mcp-approvals` 在线审批驳回/批准与 `patch_file` 局部修改。
-  - `database-migration` / `database-native`（`test/e2e/database-migration.sh`、`test/e2e/database-native-migration.sh`）：PostgreSQL / MySQL / MariaDB 逻辑迁移（含 `skip` 断点续传哨兵校验）、服务器端原生直传与物理克隆。
+  - `database-migration` / `database-native`（`test/e2e/database-migration.sh`、`test/e2e/database-native-migration.sh`）：PostgreSQL / MySQL / MariaDB 逻辑迁移（含 `skip` 跳过非空表及半表的哨兵校验）、服务器端原生直传与物理克隆。
   - `update`（`test/e2e/update_e2e.sh`）：正式构建测试公钥隔离、Ed25519 签名校验、缺签名/篡改校验和/篡改二进制/旧版签名重放降级拦截，以及 Linux 容器内原子替换升级。
 - Windows 安装包与热升级检查脚本：`powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-installer-windows.ps1 -CheckOnly`（本机默认保护注册表，仅做静态配置、PE 头、双架构内嵌 agent 与 `ferry serve` 握手校验；在 GitHub Actions `CI=true` 环境下自动执行静默安装、外部占用 `ferry.exe` 自动改名 `.old-*` 热升级与 `data/` 用户数据保留验证）。
 - 开发时运行 ferry 建议把 `FERRY_HOME` 设到临时目录，免得动到已安装的 Ferry 的数据。
