@@ -159,7 +159,7 @@ func (cl *Client) readOnlySQLExport(ctx context.Context, dbName string, o Export
 		return nil, err
 	}
 	defer f.abort()
-	n, err := writeCSV(ctx, qr, f.w, q, nil, false, progress)
+	n, err := writeCSV(ctx, qr, f.w, q, nil, false, o.NullMarker, progress)
 	if err != nil {
 		return nil, cl.explain(err)
 	}

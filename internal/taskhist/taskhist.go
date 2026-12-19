@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/captain/ferry/internal/ai"
@@ -26,24 +27,29 @@ const (
 )
 
 // InterruptedMsg 中断的任务显示的说明。
-const InterruptedMsg = "桌面版关闭时这个任务还没结束，结果未知：请到服务器上查看状态"
+const InterruptedMsg = "桌面版关闭时任务尚未结束，结果待核对，请检查目标端状态和执行记录"
 
-// Record 一个任务。行、结果、错误详情由桌面版原样存取，这里不关心格式。
+// Record 一个任务。数据库导入等敏感任务在存取时统一脱敏。
 type Record struct {
-	ID        string          `json:"id"`
-	Title     string          `json:"title"`
-	Status    string          `json:"status"`
-	StartedAt int64           `json:"startedAt"` // 毫秒
-	EndedAt   int64           `json:"endedAt,omitempty"`
-	Error     string          `json:"error,omitempty"`
-	Config    string          `json:"config,omitempty"`
-	Target    string          `json:"target,omitempty"`
-	InstallID string          `json:"installId,omitempty"`
-	Progress  json.RawMessage `json:"progress,omitempty"`
-	Step      json.RawMessage `json:"step,omitempty"`
-	Detail    json.RawMessage `json:"detail,omitempty"`
-	Data      json.RawMessage `json:"data,omitempty"`
-	Lines     json.RawMessage `json:"lines,omitempty"`
+	ID           string          `json:"id"`
+	Title        string          `json:"title"`
+	Status       string          `json:"status"`
+	StartedAt    int64           `json:"startedAt"` // 毫秒
+	EndedAt      int64           `json:"endedAt,omitempty"`
+	Error        string          `json:"error,omitempty"`
+	Config       string          `json:"config,omitempty"`
+	Target       string          `json:"target,omitempty"`
+	InstallID    string          `json:"installId,omitempty"`
+	Progress     json.RawMessage `json:"progress,omitempty"`
+	Step         json.RawMessage `json:"step,omitempty"`
+	Detail       json.RawMessage `json:"detail,omitempty"`
+	Data         json.RawMessage `json:"data,omitempty"`
+	Lines        json.RawMessage `json:"lines,omitempty"`
+	SQLFile      bool            `json:"sqlFile,omitempty"`
+	TargetStates json.RawMessage `json:"targetStates,omitempty"`
+	Release      string          `json:"release,omitempty"`
+	Operation    string          `json:"operation,omitempty"`
+	Cancelled    bool            `json:"cancelled,omitempty"`
 }
 
 // Summary 任务列表用的概要（不含输出）。
@@ -58,7 +64,12 @@ type Summary struct {
 	Target    string `json:"target,omitempty"`
 	InstallID string `json:"installId,omitempty"`
 	Bytes     int64  `json:"bytes"`
+	Release   string `json:"release,omitempty"`
+	Operation string `json:"operation,omitempty"`
+	Cancelled bool   `json:"cancelled,omitempty"`
 }
+
+var historyMu sync.Mutex
 
 var reID = regexp.MustCompile(`^[0-9a-z-]{6,40}$`)
 
@@ -71,6 +82,16 @@ func path(dir, id string) (string, error) {
 
 // Save 保存一个任务（只有本人能读：里面有服务器上的输出）。
 func Save(dir string, r *Record) error {
+	historyMu.Lock()
+	defer historyMu.Unlock()
+	return save(dir, r)
+}
+func save(dir string, r *Record) error {
+	return writeRecord(dir, r, time.Time{})
+}
+
+// 历史脱敏不改变任务的保留期限。
+func writeRecord(dir string, r *Record, modified time.Time) error {
 	p, err := path(dir, r.ID)
 	if err != nil {
 		return err
@@ -94,15 +115,55 @@ func Save(dir string, r *Record) error {
 	if err := os.WriteFile(tmp, b, 0o600); err != nil {
 		return err
 	}
+	if !modified.IsZero() {
+		if err := os.Chtimes(tmp, modified, modified); err != nil {
+			os.Remove(tmp)
+			return err
+		}
+	}
 	if err := os.Rename(tmp, p); err != nil {
 		os.Remove(tmp)
 		return err
 	}
+	if fi, err := os.Stat(p); err == nil {
+		return cacheSummary(dir, fi, summaryOf(&record, fi))
+	}
 	return nil
 }
 
-// 安装结果的密码只在本次任务的内存和凭据库里使用。
+// save、show、list 和摘要重建共用同一持久化边界。
 func scrubTaskData(r *Record) bool {
+	if isCSVImport(r.Operation, r.Title) {
+		return scrubCSV(r)
+	}
+	if r.SQLFile || r.Operation == "db import-sql" || strings.HasPrefix(r.Title, "执行 SQL 文件") || strings.HasPrefix(r.Title, "还原备份：") {
+		// 只持久化数字摘要，旧记录的 SQL、原始数据库错误及进度文本一起移除。
+		before, _ := json.Marshal(r)
+		var counts struct {
+			Attempted int64 `json:"attempted"`
+			Failed    int64 `json:"failed"`
+			Stmts     int64 `json:"stmts"`
+			Last      int64 `json:"lastSuccessfulStatement"`
+		}
+		_ = json.Unmarshal(r.Data, &counts)
+		_ = json.Unmarshal(r.Detail, &counts)
+		counts.Attempted = max(counts.Attempted, counts.Stmts)
+		r.SQLFile = true
+		r.Lines, r.Progress, r.Step, r.Data, r.TargetStates = nil, nil, nil, nil, nil
+		r.Detail, _ = json.Marshal(counts)
+		if counts.Failed > 0 && r.Status == OK {
+			r.Status = Failed
+		}
+		if r.Status == Failed {
+			r.Error = fmt.Sprintf("SQL 文件执行失败，尝试 %d 条，报告失败 %d 条，请核对提交状态", counts.Attempted, counts.Failed)
+		} else if r.Status == Interrupted {
+			r.Error = InterruptedMsg
+		} else {
+			r.Error = ""
+		}
+		after, _ := json.Marshal(r)
+		return string(before) != string(after)
+	}
 	var data map[string]json.RawMessage
 	if json.Unmarshal(r.Data, &data) != nil || data["password"] == nil ||
 		data["target"] == nil || data["unit"] == nil || data["name"] == nil || data["saved"] == nil {
@@ -115,11 +176,30 @@ func scrubTaskData(r *Record) bool {
 
 // Load 读一个任务。
 func Load(dir, id string) (*Record, error) {
+	historyMu.Lock()
+	defer historyMu.Unlock()
 	r, err := load(dir, id)
-	if err == nil {
-		scrubTaskData(r)
+	if err != nil {
+		return nil, err
 	}
-	return r, err
+	changed := scrubTaskData(r)
+	if changed || isCSVImport(r.Operation, r.Title) {
+		p, _ := path(dir, id)
+		fi, err := os.Stat(p)
+		if err != nil {
+			return nil, err
+		}
+		if changed {
+			err = writeRecord(dir, r, fi.ModTime())
+		} else if _, ok := cachedSummary(dir, id, fi); !ok {
+			// 上次可能在替换正文之后、更新缓存之前退出。
+			err = cacheSummary(dir, fi, summaryOf(r, fi))
+		}
+		if err != nil {
+			return nil, fmt.Errorf("更新任务历史脱敏记录失败：%w", err)
+		}
+	}
+	return r, nil
 }
 
 func load(dir, id string) (*Record, error) {
@@ -138,12 +218,17 @@ func load(dir, id string) (*Record, error) {
 	if err := json.Unmarshal(b, &r); err != nil {
 		return nil, fmt.Errorf("任务记录损坏：%v", err)
 	}
+	if r.ID != id {
+		return nil, errors.New("任务记录 ID 与文件名不一致")
+	}
 	return &r, nil
 }
 
 // List 列出任务（最近开始的在前）。读不了的文件跳过。
 // interrupt 为 true 时（桌面版刚启动）：还标着进行中的任务改成中断——它们是上次桌面版关闭时没跑完的。
 func List(dir string, interrupt bool) ([]Summary, error) {
+	historyMu.Lock()
+	defer historyMu.Unlock()
 	ents, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -161,8 +246,13 @@ func List(dir string, interrupt bool) ([]Summary, error) {
 		if err != nil {
 			continue
 		}
+		if summary, ok := cachedSummary(dir, id, fi); ok && (!interrupt || summary.Status != Running) {
+			out = append(out, summary)
+			continue
+		}
 		r, err := load(dir, id)
 		if err != nil || r.ID != id {
+			out = append(out, Summary{ID: id, Title: "任务记录损坏", Status: Interrupted, Error: "无法读取任务记录，请检查历史文件 " + id + ".json", Bytes: fi.Size()})
 			continue
 		}
 		changed := scrubTaskData(r)
@@ -173,15 +263,21 @@ func List(dir string, interrupt bool) ([]Summary, error) {
 			}
 			changed = true
 		}
-		if interrupt && changed {
-			if Save(dir, r) == nil {
-				if fi2, err := os.Stat(filepath.Join(dir, e.Name())); err == nil {
-					fi = fi2
-				}
+		if changed {
+			if err := writeRecord(dir, r, fi.ModTime()); err != nil {
+				return nil, fmt.Errorf("更新任务历史 %s 失败：%w", id, err)
+			}
+			if fi2, err := os.Stat(filepath.Join(dir, e.Name())); err == nil {
+				fi = fi2
 			}
 		}
-		out = append(out, Summary{ID: id, Title: r.Title, Status: r.Status, StartedAt: r.StartedAt, EndedAt: r.EndedAt,
-			Error: r.Error, Config: r.Config, Target: r.Target, InstallID: r.InstallID, Bytes: fi.Size()})
+		summary := summaryOf(r, fi)
+		if !changed {
+			if err := cacheSummary(dir, fi, summary); err != nil {
+				return nil, err
+			}
+		}
+		out = append(out, summary)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].StartedAt > out[j].StartedAt })
 	return out, nil
@@ -189,14 +285,20 @@ func List(dir string, interrupt bool) ([]Summary, error) {
 
 // Delete 删除几个任务，返回删掉几个（本来就没有的不算错）。
 func Delete(dir string, ids ...string) (int, error) {
+	historyMu.Lock()
+	defer historyMu.Unlock()
 	n := 0
 	for _, id := range ids {
 		p, err := path(dir, id)
 		if err != nil {
 			return n, err
 		}
+		if r, err := load(dir, id); err == nil && r.Status == Running {
+			continue
+		}
 		err = os.Remove(p)
 		if err == nil {
+			os.Remove(summaryFile(dir, id))
 			n++
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return n, err
@@ -223,6 +325,8 @@ func Usage(dir string) (count int, bytes int64) {
 // Clean 按设置清理：删掉 days 天前的，再从最旧的删起，直到总大小不超过 maxBytes、个数不超过 maxCount。
 // 三个值为 0 时不按它清理；keep 是正在保存的任务，不删。按最后一次保存的时间算新旧。返回删掉的任务 ID。
 func Clean(dir string, days int, maxBytes int64, maxCount int, keep string) []string {
+	historyMu.Lock()
+	defer historyMu.Unlock()
 	ents, _ := os.ReadDir(dir)
 	type f struct {
 		id   string
@@ -238,6 +342,12 @@ func Clean(dir string, days int, maxBytes int64, maxCount int, keep string) []st
 		}
 		fi, err := e.Info()
 		if err != nil {
+			continue
+		}
+		if !reID.MatchString(id) {
+			continue
+		}
+		if !finished(dir, id, fi) {
 			continue
 		}
 		files = append(files, f{id, fi.ModTime(), fi.Size()})
@@ -257,6 +367,7 @@ func Clean(dir string, days int, maxBytes int64, maxCount int, keep string) []st
 			continue
 		}
 		if os.Remove(filepath.Join(dir, x.id+".json")) == nil {
+			os.Remove(summaryFile(dir, x.id))
 			removed = append(removed, x.id)
 			total -= x.size
 			count--
@@ -265,12 +376,23 @@ func Clean(dir string, days int, maxBytes int64, maxCount int, keep string) []st
 	return removed
 }
 
-// CleanAll 删除全部任务记录。
+// CleanAll 只删除已经结束的任务。
 func CleanAll(dir string) int {
+	historyMu.Lock()
+	defer historyMu.Unlock()
 	ents, _ := os.ReadDir(dir)
 	n := 0
 	for _, e := range ents {
-		if strings.HasSuffix(e.Name(), ".json") && os.Remove(filepath.Join(dir, e.Name())) == nil {
+		id, ok := strings.CutSuffix(e.Name(), ".json")
+		if !ok || !reID.MatchString(id) {
+			continue
+		}
+		fi, err := e.Info()
+		if err != nil || !finished(dir, id, fi) {
+			continue
+		}
+		if os.Remove(filepath.Join(dir, e.Name())) == nil {
+			os.Remove(summaryFile(dir, id))
 			n++
 		}
 	}

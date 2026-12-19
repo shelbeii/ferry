@@ -4,6 +4,7 @@ package dbx
 // 和备份（<数据目录>/db/backups/<连接>/<库>/<时间>.sql，就是「导出结构和数据」的文件）。
 
 import (
+	"crypto/rand"
 	"crypto/sha1"
 	"errors"
 	"fmt"
@@ -229,17 +230,7 @@ func NewBackupPath(connID, db string, now time.Time) (string, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
-	base := now.Format("2006-01-02_150405")
-	for i := 0; ; i++ {
-		name := base
-		if i > 0 {
-			name = fmt.Sprintf("%s_%d", base, i+1)
-		}
-		p := filepath.Join(dir, name+".sql")
-		if _, err := os.Stat(p); errors.Is(err, fs.ErrNotExist) {
-			return p, nil
-		}
-	}
+	return filepath.Join(dir, now.Format("2006-01-02_150405.000000000")+"_"+rand.Text()+".sql"), nil
 }
 
 // BackupPath 一个备份文件的路径（名称来自列表，检查过不会跑到目录外面）。

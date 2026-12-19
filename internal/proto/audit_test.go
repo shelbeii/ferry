@@ -28,3 +28,35 @@ func TestAuditKindsMatchDesktop(t *testing.T) {
 		}
 	}
 }
+
+func TestAuditOfSELinux(t *testing.T) {
+	if k, _, _, ok := AuditOf("selinux", &Request{SELinux: &SELinuxReq{Action: "status"}}); ok || k != "" {
+		t.Fatalf("只读 status 不应记录审计：ok=%v kind=%q", ok, k)
+	}
+	k, obj, detail, ok := AuditOf("selinux", &Request{SELinux: &SELinuxReq{Action: "set-mode", Mode: "permissive", Persist: true}})
+	if !ok || k != "selinux" || !strings.Contains(obj+detail, "permissive") {
+		t.Fatalf("set-mode 审计不符：ok=%v kind=%q obj=%q detail=%q", ok, k, obj, detail)
+	}
+	k, obj, detail, ok = AuditOf("selinux", &Request{SELinux: &SELinuxReq{Action: "sync-config"}})
+	if !ok || k != "selinux" || !strings.Contains(obj+detail, "同步") {
+		t.Fatalf("sync-config 审计不符：ok=%v kind=%q obj=%q detail=%q", ok, k, obj, detail)
+	}
+	k, obj, detail, ok = AuditOf("selinux", &Request{SELinux: &SELinuxReq{Action: "apply-fix"}})
+	if !ok || k != "selinux" || obj+detail == "" {
+		t.Fatalf("apply-fix 审计不符：ok=%v kind=%q obj=%q detail=%q", ok, k, obj, detail)
+	}
+}
+
+func TestServeEligibleSELinux(t *testing.T) {
+	if !ServeEligible("selinux", &Request{SELinux: &SELinuxReq{Action: "status"}}) {
+		t.Fatal("只读 selinux status 应走常驻 agent")
+	}
+	if !ServeEligible("selinux", &Request{}) {
+		t.Fatal("空动作默认只读 status 应走常驻 agent")
+	}
+	for _, act := range []string{"set-mode", "sync-config", "apply-fix"} {
+		if ServeEligible("selinux", &Request{SELinux: &SELinuxReq{Action: act}}) {
+			t.Fatalf("变更类 selinux %s 不应走常驻 agent", act)
+		}
+	}
+}

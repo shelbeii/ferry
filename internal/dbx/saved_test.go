@@ -78,13 +78,13 @@ func TestBackups(t *testing.T) {
 	}
 	os.WriteFile(p1, []byte("-- a"), 0o600)
 	p2, _ := NewBackupPath("c1", "shop", now)
-	if p1 == p2 || !strings.HasSuffix(p2, "2026-11-09_153000_2.sql") {
+	if p1 == p2 || !strings.HasPrefix(filepath.Base(p2), "2026-11-09_153000.") {
 		t.Fatalf("同一秒的第二个：%s", p2)
 	}
 	os.WriteFile(p2, []byte("-- b"), 0o600)
 	os.WriteFile(filepath.Join(filepath.Dir(p1), "readme.txt"), []byte("x"), 0o600)
 	items, err := ListBackups("c1", "shop")
-	if err != nil || len(items) != 2 || items[0].Name != "2026-11-09_153000_2" {
+	if err != nil || len(items) != 2 || items[0].Name == items[1].Name {
 		t.Fatalf("列表：%+v %v", items, err)
 	}
 	if _, err := BackupPath("c1", "shop", "../../connections"); err == nil {

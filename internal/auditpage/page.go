@@ -32,6 +32,13 @@ var expired = errors.New("审计快照已过期或无效，请刷新后重试")
 type Emit func(proto.AuditEntry) error
 type Source func(Emit) error
 
+// IndexedSource 提供已经校验的原始 JSON 行和筛选字段，避免重复编码本地审计记录。
+type IndexedSource func(func(proto.AuditEntry, []byte) error) error
+
+var errCanceled = errors.New("已取消读取审计记录")
+
+func stopped(canceled func() bool) bool { return canceled != nil && canceled() }
+
 // Scan 在遍历文件时过滤，既不把全部记录装入内存，也不在压缩文件中按时间提前截断。
 func Scan(path string, emit Emit) error {
 	f, err := os.Open(path)
@@ -99,7 +106,7 @@ type location struct {
 const indexSize = 12
 
 // 只写匹配项。索引按时间和快照内的唯一序号倒排，后续翻页不再扫描归档或系统日志。
-func create(dir, name string, box cipher.AEAD, q proto.AuditQuery, source Source, canceled func() bool) error {
+func create(dir, name string, box cipher.AEAD, q proto.AuditQuery, source IndexedSource, canceled func() bool) error {
 	f, err := os.CreateTemp(dir, "building-")
 	if err != nil {
 		return err
@@ -110,40 +117,44 @@ func create(dir, name string, box cipher.AEAD, q proto.AuditQuery, source Source
 	var idx []location
 	var pos int64
 	var seq uint64
-	err = source(func(e proto.AuditEntry) error {
+	var encrypted []byte
+	err = source(func(e proto.AuditEntry, raw []byte) error {
 		if canceled != nil && canceled() {
-			return errors.New("已取消读取审计记录")
+			return errCanceled
 		}
 		seq++
 		if !Match(e, q) {
 			return nil
 		}
-		if e.RecordID == "" {
-			e.RecordID = fmt.Sprintf("%016x", seq)
+		if len(raw) == 0 {
+			if e.RecordID == "" {
+				e.RecordID = fmt.Sprintf("%016x", seq)
+			}
+			b, err := json.Marshal(e)
+			if err != nil {
+				return err
+			}
+			raw = b
 		}
-		b, err := json.Marshal(e)
-		if err != nil {
+		encrypted = box.Seal(encrypted[:0], nil, raw, nil)
+		idx = append(idx, location{e.Time, pos, uint32(len(encrypted))})
+		if _, err := w.Write(encrypted); err != nil {
 			return err
 		}
-		b = box.Seal(nil, nil, b, nil)
-		idx = append(idx, location{e.Time, pos, uint32(len(b))})
-		if _, err = w.Write(b); err != nil {
-			return err
-		}
-		pos += int64(len(b))
+		pos += int64(len(encrypted))
 		return nil
 	})
 	if err != nil {
 		return err
 	}
-	sort.Slice(idx, func(i, j int) bool {
-		if idx[i].at.Equal(idx[j].at) {
-			return idx[i].pos > idx[j].pos
-		}
-		return idx[i].at.After(idx[j].at)
-	})
+	if err := sortLocations(idx, canceled); err != nil {
+		return err
+	}
 	var buf [indexSize]byte
 	for _, r := range idx {
+		if stopped(canceled) {
+			return errCanceled
+		}
 		binary.LittleEndian.PutUint64(buf[:], uint64(r.pos))
 		binary.LittleEndian.PutUint32(buf[8:], r.size)
 		if _, err = w.Write(buf[:]); err != nil {
@@ -159,6 +170,9 @@ func create(dir, name string, box cipher.AEAD, q proto.AuditQuery, source Source
 	}
 	if err = f.Close(); err != nil {
 		return err
+	}
+	if stopped(canceled) {
+		return errCanceled
 	}
 	return os.Rename(f.Name(), name)
 }
@@ -188,6 +202,12 @@ func prune(dir string) {
 }
 
 func Read(root, scope string, q proto.AuditQuery, source Source, canceled func() bool) (proto.AuditPage, error) {
+	return ReadIndexed(root, scope, q, func(emit func(proto.AuditEntry, []byte) error) error {
+		return source(func(row proto.AuditEntry) error { return emit(row, nil) })
+	}, canceled)
+}
+
+func ReadIndexed(root, scope string, q proto.AuditQuery, source IndexedSource, canceled func() bool) (proto.AuditPage, error) {
 	page := proto.AuditPage{Items: []proto.AuditEntry{}}
 	dir := filepath.Join(root, "audit-pages")
 	limit := q.Limit
@@ -253,6 +273,9 @@ func Read(root, scope string, q proto.AuditQuery, source Source, canceled func()
 	page.Total = int((st.Size() - 8 - index) / indexSize)
 	page.Start = token + ".0"
 	for i := off; i < page.Total && len(page.Items) < limit; i++ {
+		if stopped(canceled) {
+			return page, errCanceled
+		}
 		if _, err = f.ReadAt(buf[:], index+int64(i)*indexSize); err != nil {
 			return page, err
 		}
@@ -272,10 +295,72 @@ func Read(root, scope string, q proto.AuditQuery, source Source, canceled func()
 		if json.Unmarshal(b, &row) != nil {
 			return page, expired
 		}
+		if row.RecordID == "" {
+			row.RecordID = fmt.Sprintf("%016x", pos)
+		}
 		page.Items = append(page.Items, row)
 	}
 	if off < page.Total-len(page.Items) {
 		page.Next = token + "." + strconv.Itoa(off+len(page.Items))
 	}
 	return page, nil
+}
+
+// 审计文件通常已经按时间正序追加。倒置后大多无需排序。
+func sortLocations(idx []location, canceled func() bool) error {
+	if stopped(canceled) {
+		return errCanceled
+	}
+	slices.Reverse(idx)
+	before := func(a, b location) bool { return a.at.After(b.at) || a.at.Equal(b.at) && a.pos > b.pos }
+	ordered := true
+	for i := 1; i < len(idx); i++ {
+		if i%4096 == 0 && stopped(canceled) {
+			return errCanceled
+		}
+		if before(idx[i], idx[i-1]) {
+			ordered = false
+			break
+		}
+	}
+	if ordered {
+		return nil
+	}
+	// 分段排序后归并，避免整卷乱序时一直等到排序结束才处理取消。
+	const chunk = 4096
+	for start := 0; start < len(idx); start += chunk {
+		if stopped(canceled) {
+			return errCanceled
+		}
+		part := idx[start:min(start+chunk, len(idx))]
+		sort.Slice(part, func(i, j int) bool { return before(part[i], part[j]) })
+	}
+	if len(idx) <= chunk {
+		return nil
+	}
+	tmp := make([]location, len(idx))
+	src, dst := idx, tmp
+	for width := chunk; width < len(idx); width *= 2 {
+		for start := 0; start < len(idx); start += 2 * width {
+			mid, end := min(start+width, len(idx)), min(start+2*width, len(idx))
+			i, j := start, mid
+			for k := start; k < end; k++ {
+				if k%chunk == 0 && stopped(canceled) {
+					return errCanceled
+				}
+				if i < mid && (j == end || before(src[i], src[j])) {
+					dst[k] = src[i]
+					i++
+				} else {
+					dst[k] = src[j]
+					j++
+				}
+			}
+		}
+		src, dst = dst, src
+	}
+	if &src[0] != &idx[0] {
+		copy(idx, src)
+	}
+	return nil
 }

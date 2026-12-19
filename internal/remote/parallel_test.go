@@ -301,6 +301,72 @@ func fileSHA256(t *testing.T, p string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+func TestUploadBorrowedExtrasReleasedOnce(t *testing.T) {
+	srv := startTestSFTPServer(t, 0, 0)
+	for _, mode := range []string{"canceled", "missing", "preallocate", "empty", "zero", "renamed", "normal", "default-close"} {
+		t.Run(mode, func(t *testing.T) {
+			dial := func() *Client {
+				c, err := srv.dial(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { c.Close() })
+				return c
+			}
+			main, a, b := dial(), dial(), dial()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			st := &UploadState{}
+			size := int64(1024)
+			if mode == "zero" {
+				size = 0
+			}
+			local, _ := writeRandomFile(t, t.TempDir(), "test", size)
+			items := []UploadItem{{Local: local, Remote: mode, Mode: 0600, Size: size}}
+			wantErr := true
+			switch mode {
+			case "canceled", "default-close":
+				cancel()
+			case "missing":
+				items[0].Local += ".missing"
+			case "preallocate":
+				items[0].Remote = "does-not-exist/file"
+			default:
+				wantErr = false
+				if mode == "empty" {
+					items = nil
+				}
+				if mode == "renamed" {
+					st.init()
+					st.mark(0, 0, size)
+					st.renamed[0] = true
+				}
+			}
+			counts := map[*Client]int{}
+			opts := UploadOptions{Extra: []*Client{a, nil, b, a, main}, OnExtraDone: func(c *Client, healthy bool) {
+				counts[c]++
+				if !healthy {
+					t.Errorf("unused/healthy connection discarded: %v", mode)
+				}
+			}}
+			if mode == "default-close" {
+				opts.OnExtraDone = nil
+			}
+			err := UploadParallelWithOptions(ctx, main, opts, items, st, nil)
+			if (err != nil) != wantErr {
+				t.Fatalf("unexpected result: %v", err)
+			}
+			if mode == "default-close" {
+				if a.Alive() || b.Alive() || !main.Alive() {
+					t.Fatal("只应关闭额外连接")
+				}
+			} else if len(counts) != 2 || counts[a] != 1 || counts[b] != 1 {
+				t.Fatalf("extra callbacks: %v", counts)
+			}
+		})
+	}
+}
+
 func TestUploadParallelWithOptionsZeroWaitAndIntegrity(t *testing.T) {
 	srv := startTestSFTPServer(t, 0, 0)
 	primary, err := srv.dial(context.Background())

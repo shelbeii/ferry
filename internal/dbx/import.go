@@ -8,6 +8,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/csv"
 	"errors"
@@ -34,8 +35,7 @@ type ImportSQLOptions struct {
 	Continue bool
 	// BatchInserts 合并连续写入同一张表的单行 INSERT。仅在遇错停止时启用。
 	BatchInserts bool
-	// StartOffset 断点续传：跳过文件前 StartOffset 字节，从上次成功执行的位置继续。
-	StartOffset int64
+	StartOffset  int64 // 兼容旧请求，非零偏移在执行前拒绝
 }
 
 // ImportError 执行出错的一条。
@@ -55,12 +55,16 @@ func (e ImportError) StatementLabel() string {
 
 // ImportResult 导入的结果。
 type ImportResult struct {
-	Stmts  int64         `json:"stmts,omitempty"` // 执行了多少条语句（SQL 文件）
-	Rows   int64         `json:"rows,omitempty"`  // 导入了多少行（CSV）
-	Failed int64         `json:"failed,omitempty"`
-	Errors []ImportError `json:"errors,omitempty"` // 前 20 个错误
-	Bytes  int64         `json:"bytes"`
-	Ms     int64         `json:"ms"`
+	Stmts    int64         `json:"stmts,omitempty"` // 执行了多少条语句（SQL 文件）
+	Rows     int64         `json:"rows,omitempty"`
+	ReadRows int64         `json:"readRows,omitempty"`
+	Skipped  int64         `json:"skipped,omitempty"`
+	Mixed    bool          `json:"mixed,omitempty"` // 数据库未区分新增和替换
+	Unknown  bool          `json:"unknown,omitempty"`
+	Failed   int64         `json:"failed,omitempty"`
+	Errors   []ImportError `json:"errors,omitempty"` // 前 20 个错误
+	Bytes    int64         `json:"bytes"`
+	Ms       int64         `json:"ms"`
 	// Stopped 出错后停下了（没执行完）
 	Stopped                 bool  `json:"stopped,omitempty"`
 	LastSuccessfulStatement int64 `json:"lastSuccessfulStatement,omitempty"`
@@ -73,15 +77,21 @@ type ImportSQLStoppedError struct {
 }
 
 func (e *ImportSQLStoppedError) Error() string {
-	return fmt.Sprintf("SQL 文件执行中止，已提交的改动可能仍然生效。最后成功返回第 %d 条语句（文件字节 %d）：%v",
-		e.Result.LastSuccessfulStatement, e.Result.LastSuccessfulOffset, e.Cause)
+	state := "执行中止"
+	if !e.Result.Stopped {
+		state = "已读完，部分失败"
+	}
+	return fmt.Sprintf("SQL 文件%s，尝试 %d 条，成功返回 %d 条，失败 %d 条。提交状态请在数据库核对", state, e.Result.Stmts, e.Result.Stmts-e.Result.Failed, e.Result.Failed)
 }
 
 func (e *ImportSQLStoppedError) Unwrap() error { return e.Cause }
 
 func (e *ImportSQLStoppedError) JSONDetail() map[string]any {
-	return map[string]any{"kind": "sql-import-stopped", "phase": "执行 SQL 文件", "attempted": e.Result.Stmts,
-		"lastSuccessfulStatement": e.Result.LastSuccessfulStatement, "lastSuccessfulOffset": e.Result.LastSuccessfulOffset}
+	kind := "sql-import-stopped"
+	if !e.Result.Stopped {
+		kind = "sql-import-partial"
+	}
+	return map[string]any{"kind": kind, "phase": "执行 SQL 文件", "attempted": e.Result.Stmts, "failed": e.Result.Failed, "lastSuccessfulStatement": e.Result.LastSuccessfulStatement}
 }
 
 // ErrImportReadOnly 只读连接不能导入。
@@ -92,6 +102,9 @@ var ErrImportReadOnly = errors.New("这个连接设成了只读，不能导入")
 func (cl *Client) ImportSQL(ctx context.Context, dbName string, o ImportSQLOptions, progress func(done, total, stmts int64)) (*ImportResult, error) {
 	if cl.Conn.ReadOnly {
 		return nil, ErrImportReadOnly
+	}
+	if o.StartOffset != 0 {
+		return nil, errors.New("不能按手工字节位置续传 SQL，核对事务提交结果后请选择剩余脚本")
 	}
 	f, err := os.Open(o.File)
 	if err != nil {
@@ -199,6 +212,10 @@ func (cl *Client) ImportSQL(ctx context.Context, dbName string, o ImportSQLOptio
 	}
 	err = eachStatementWithCopy(ctx, kind, rd, 1<<20, &read, run, runCopy)
 	res.Bytes = read
+	// 压缩或转码后的字节位置仅用于内部读进度，不是源文件断点。
+	if closeReader != nil {
+		res.LastSuccessfulOffset = 0
+	}
 	res.Ms = time.Since(start).Milliseconds()
 	if ctx.Err() != nil {
 		err = ctx.Err()
@@ -222,6 +239,8 @@ func (cl *Client) ImportSQL(ctx context.Context, dbName string, o ImportSQLOptio
 // CSVOptions 读 CSV 的方式。
 type CSVOptions struct {
 	File string `json:"file"`
+	// PreviewID 桌面端提交预览时的文件和解析参数标识。无预览的调用方可省略。
+	PreviewID string `json:"previewId,omitempty"`
 	// Delimiter 分隔符：, \t ; |；为空时按第一行猜
 	Delimiter string `json:"delimiter,omitempty"`
 	// Encoding utf-8 | gbk；为空时自动（不是 UTF-8 时按 GBK，Excel 中文版另存的 CSV 常是 GBK）
@@ -238,7 +257,8 @@ type CSVImport struct {
 	// Columns 文件里第 i 列导进表的哪一列；空串 = 不导这一列
 	Columns []string `json:"columns"`
 	// EmptyNull 空的单元格写 NULL（否则写空字符串）
-	EmptyNull bool `json:"emptyNull"`
+	EmptyNull  bool `json:"emptyNull"`
+	NullMarker bool `json:"nullMarker,omitempty"`
 	// Conflict 主键/唯一键冲突策略："" / "fail"（报错回滚）| "skip"（跳过冲突行）| "replace"（覆盖冲突行）
 	Conflict string `json:"conflict,omitempty"`
 	// Truncate 导入前先清空目标表
@@ -249,6 +269,7 @@ type CSVImport struct {
 
 // CSVPreview 预览：前几行和猜出来的格式。
 type CSVPreview struct {
+	PreviewID string     `json:"previewId"`
 	Delimiter string     `json:"delimiter"`
 	Encoding  string     `json:"encoding"`
 	Rows      [][]string `json:"rows"` // 前 20 行（含表头）
@@ -256,17 +277,28 @@ type CSVPreview struct {
 }
 
 // openCSV 打开 CSV：去掉 BOM，按编码解码，设好分隔符。
-func openCSV(o CSVOptions) (*csv.Reader, *os.File, *countReader, string, string, error) {
+func openCSV(o CSVOptions) (*csv.Reader, *os.File, *countReader, *CSVPreview, error) {
 	f, err := os.Open(o.File)
 	if err != nil {
-		return nil, nil, nil, "", "", err
+		return nil, nil, nil, nil, err
+	}
+	st, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, nil, nil, nil, err
 	}
 	head := make([]byte, 64<<10)
-	n, _ := io.ReadFull(f, head)
+	n, err := io.ReadFull(f, head)
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		f.Close()
+		return nil, nil, nil, nil, err
+	}
 	head = head[:n]
+	// 复用探测格式时已经读取的原始文件头，避免预览大文件时全量扫描。
+	headSum := sha256.Sum256(head)
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		f.Close()
-		return nil, nil, nil, "", "", err
+		return nil, nil, nil, nil, err
 	}
 	cr := &countReader{r: f}
 	var r io.Reader = bufio.NewReaderSize(cr, 1<<20)
@@ -295,12 +327,17 @@ func openCSV(o CSVOptions) (*csv.Reader, *os.File, *countReader, string, string,
 	if delim == `\t` {
 		delim = "\t"
 	}
+	key := fmt.Sprintf("%q:%d:%d:%x:%q:%q", o.File, st.Size(), st.ModTime().UnixNano(), headSum, delim, enc)
+	id := fmt.Sprintf("%x", sha256.Sum256([]byte(key)))
+	if o.PreviewID != "" && o.PreviewID != id {
+		f.Close()
+		return nil, nil, nil, nil, errors.New("CSV 文件或解析设置已变化，请重新预览并核对列映射")
+	}
 	rr := csv.NewReader(r)
 	rr.Comma, _ = utf8.DecodeRuneInString(delim)
-	rr.FieldsPerRecord = -1
-	rr.LazyQuotes = true
+	rr.FieldsPerRecord = 0 // 首行决定列数，后续行必须一致
 	rr.ReuseRecord = false
-	return rr, f, cr, delim, enc, nil
+	return rr, f, cr, &CSVPreview{PreviewID: id, Delimiter: delim, Encoding: enc, Size: st.Size()}, nil
 }
 
 // validPrefix 开头一段是不是 UTF-8（最后可能截断在一个字的中间，不算错）。
@@ -343,15 +380,12 @@ func (c *countReader) Read(p []byte) (int, error) {
 
 // PreviewCSV 读前 20 行给用户对列。
 func PreviewCSV(o CSVOptions) (*CSVPreview, error) {
-	rr, f, _, delim, enc, err := openCSV(o)
+	rr, f, _, p, err := openCSV(o)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	p := &CSVPreview{Delimiter: delim, Encoding: enc, Rows: [][]string{}}
-	if st, err := f.Stat(); err == nil {
-		p.Size = st.Size()
-	}
+	p.Rows = [][]string{}
 	for len(p.Rows) < 20 {
 		rec, err := rr.Read()
 		if err == io.EOF {
@@ -363,6 +397,36 @@ func PreviewCSV(o CSVOptions) (*CSVPreview, error) {
 		p.Rows = append(p.Rows, rec)
 	}
 	return p, nil
+}
+
+// 报错原文仅供当前会话查看。历史和诊断只使用错误类型、输入行号与已提交批次的输入量。
+type csvImportError struct {
+	cause                  error
+	kind                   string
+	first, last, committed int64
+}
+
+func (e *csvImportError) Error() string { return e.cause.Error() }
+func (e *csvImportError) Unwrap() error { return e.cause }
+func (e *csvImportError) JSONDetail() map[string]any {
+	return map[string]any{"kind": e.kind, "firstRow": e.first, "lastRow": e.last, "committedRows": e.committed}
+}
+
+func csvFormatError(line, committed int64, err error) error {
+	msg := fmt.Sprintf("第 %d 行格式不对", line)
+	if committed > 0 {
+		msg += fmt.Sprintf("（已提交批次含 %d 条输入）", committed)
+	}
+	return &csvImportError{cause: fmt.Errorf("%s：%w", msg, err), kind: "csv-format", first: line, last: line, committed: committed}
+}
+
+func csvWriteError(first, last, committed int64, err error) error {
+	// 认证等可交互错误继续交给原来的处理入口。
+	var detail interface{ JSONDetail() map[string]any }
+	if errors.As(err, &detail) {
+		return err
+	}
+	return &csvImportError{cause: err, kind: "csv-write", first: first, last: last, committed: committed}
 }
 
 // ImportCSV 把 CSV 导进表：支持高速通道（MySQL LOAD DATA / PG COPY）、冲突策略、清空表和分批提交。
@@ -404,15 +468,13 @@ func (cl *Client) ImportCSV(ctx context.Context, dbName string, o CSVImport, pro
 	if kind == Postgres && o.Conflict == "replace" && len(ti.PrimaryKey) == 0 {
 		return nil, errors.New("PostgreSQL 覆盖冲突行需要目标表有主键")
 	}
-	rr, f, cr, _, _, err := openCSV(o.CSVOptions)
+	rr, f, cr, source, err := openCSV(o.CSVOptions)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	total := int64(0)
-	if st, err := f.Stat(); err == nil {
-		total = st.Size()
-	}
+	rr.FieldsPerRecord = len(o.Columns)
+	total := source.Size
 	start := time.Now()
 	if !o.BatchCommit {
 		if kind == Postgres && (o.Conflict == "" || o.Conflict == "fail") {
@@ -489,14 +551,16 @@ func (cl *Client) ImportCSV(ctx context.Context, dbName string, o CSVImport, pro
 		if len(tuples) == 0 {
 			return nil
 		}
-		if _, err := tx.ExecContext(ctx, head+strings.Join(tuples, ", ")+suffix, args...); err != nil {
+		result, execErr := tx.ExecContext(ctx, head+strings.Join(tuples, ", ")+suffix, args...)
+		if err := execErr; err != nil {
 			if o.BatchCommit {
-				return fmt.Errorf("第 %d–%d 行导入失败（已提交 %d 行）：%w", firstLine, line, res.Rows-uncommitted, cl.explain(err))
+				committed := res.ReadRows - uncommitted
+				return csvWriteError(firstLine, line, committed, fmt.Errorf("第 %d–%d 行导入失败（已提交批次含 %d 条输入）：%w", firstLine, line, committed, cl.explain(err)))
 			}
-			return fmt.Errorf("第 %d–%d 行导入失败（全部撤回了）：%w", firstLine, line, cl.explain(err))
+			return csvWriteError(firstLine, line, 0, fmt.Errorf("第 %d–%d 行导入失败（全部撤回了）：%w", firstLine, line, cl.explain(err)))
 		}
 		batchN := int64(len(tuples))
-		res.Rows += batchN
+		res.addCSVResult(batchN, o.Conflict, result)
 		uncommitted += batchN
 		tuples, args = tuples[:0], args[:0]
 		p = &placeholders{kind: kind}
@@ -521,23 +585,17 @@ func (cl *Client) ImportCSV(ctx context.Context, dbName string, o CSVImport, pro
 		}
 		line++
 		if err != nil {
-			return nil, fmt.Errorf("第 %d 行格式不对：%w", line, err)
+			return nil, csvFormatError(line, res.ReadRows-uncommitted, err)
 		}
 		if line == 1 && o.Header {
 			firstLine = 2
 			continue
 		}
-		if len(rec) == 1 && rec[0] == "" {
-			continue // 空行
-		}
 		ph := make([]string, len(pick))
 		for j, i := range pick {
 			var v any
-			if i < len(rec) {
-				v = rec[i]
-			}
-			if s, _ := v.(string); s == "" && o.EmptyNull {
-				v = nil
+			if value, null := csvCell(rec[i], o.EmptyNull, o.NullMarker); !null {
+				v = value
 			}
 			ph[j] = p.add(v)
 		}
@@ -550,11 +608,11 @@ func (cl *Client) ImportCSV(ctx context.Context, dbName string, o CSVImport, pro
 		}
 		if progress != nil && time.Since(last) > 300*time.Millisecond {
 			last = time.Now()
-			progress(cr.n, total, res.Rows)
+			progress(cr.n, total, res.ReadRows)
 		}
 		if ctx.Err() != nil {
 			if o.BatchCommit {
-				return nil, fmt.Errorf("已停止（已提交 %d 行）", res.Rows-uncommitted)
+				return nil, fmt.Errorf("已停止（已提交批次含 %d 条输入）", res.ReadRows-uncommitted)
 			}
 			return nil, errors.New("已停止，导入的都撤回了")
 		}
@@ -567,7 +625,7 @@ func (cl *Client) ImportCSV(ctx context.Context, dbName string, o CSVImport, pro
 	}
 	tx = nil
 	if progress != nil {
-		progress(total, total, res.Rows)
+		progress(total, total, res.ReadRows)
 	}
 	res.Bytes = total
 	res.Ms = time.Since(start).Milliseconds()
@@ -600,7 +658,7 @@ func (cl *Client) importCSVPostgresCopy(ctx context.Context, dbName string, o CS
 	}
 	doneCh := make(chan writeRes, 1)
 	go func() {
-		n, werr := streamCSVAsTSV(ctx, rr, cr, total, pick, o.Header, o.EmptyNull, false, writer, progress)
+		n, werr := streamCSVAsTSV(ctx, rr, cr, total, pick, o, false, writer, progress)
 		_ = writer.CloseWithError(werr)
 		doneCh <- writeRes{n, werr}
 	}()
@@ -608,8 +666,11 @@ func (cl *Client) importCSVPostgresCopy(ctx context.Context, dbName string, o CS
 	err = runPGCopyFrom(ctx, conn, copySQL, reader)
 	_ = reader.Close()
 	wr := <-doneCh
+	if _, ok := wr.err.(*csvImportError); ok {
+		return nil, wr.err
+	}
 	if err != nil {
-		return nil, cl.explain(err)
+		return nil, csvWriteError(0, 0, 0, cl.explain(err))
 	}
 	if wr.err != nil {
 		return nil, wr.err
@@ -620,7 +681,7 @@ func (cl *Client) importCSVPostgresCopy(ctx context.Context, dbName string, o CS
 	if progress != nil {
 		progress(total, total, wr.rows)
 	}
-	return &ImportResult{Rows: wr.rows, Bytes: total, Ms: time.Since(start).Milliseconds()}, nil
+	return &ImportResult{Rows: wr.rows, ReadRows: wr.rows, Bytes: total, Ms: time.Since(start).Milliseconds()}, nil
 }
 
 func (cl *Client) tryImportCSVMySQLLoad(ctx context.Context, dbName string, o CSVImport, rr *csv.Reader, cr *countReader, total int64, pick []int, names []string, start time.Time, progress func(done, total, rows int64)) (bool, *ImportResult, error) {
@@ -665,7 +726,7 @@ func (cl *Client) tryImportCSVMySQLLoad(ctx context.Context, dbName string, o CS
 	}
 	doneCh := make(chan writeRes, 1)
 	go func() {
-		n, werr := streamCSVAsTSV(ctx, rr, cr, total, pick, o.Header, o.EmptyNull, true, writer, progress)
+		n, werr := streamCSVAsTSV(ctx, rr, cr, total, pick, o, true, writer, progress)
 		_ = writer.CloseWithError(werr)
 		doneCh <- writeRes{n, werr}
 	}()
@@ -677,18 +738,21 @@ func (cl *Client) tryImportCSVMySQLLoad(ctx context.Context, dbName string, o CS
 	}
 	loadSQL := "LOAD DATA LOCAL INFILE 'Reader::" + handler + "'" + modifier + " INTO TABLE " + tableSQL +
 		" CHARACTER SET utf8mb4 FIELDS TERMINATED BY 0x09 ESCAPED BY 0x5c LINES TERMINATED BY 0x0a (" + strings.Join(names, ", ") + ")"
-	_, err = tx.ExecContext(ctx, loadSQL)
+	result, err := tx.ExecContext(ctx, loadSQL)
 	_ = reader.Close()
 	wr := <-doneCh
+	if _, ok := wr.err.(*csvImportError); ok {
+		return true, nil, wr.err
+	}
 	if err != nil {
-		return true, nil, cl.explain(err)
+		return true, nil, csvWriteError(0, 0, 0, cl.explain(err))
 	}
 	if wr.err != nil {
 		return true, nil, wr.err
 	}
 	if o.Conflict == "" || o.Conflict == "fail" {
 		if err := mySQLMigrationCheckWarnings(ctx, tx); err != nil {
-			return true, nil, err
+			return true, nil, csvWriteError(0, 0, 0, err)
 		}
 	}
 	if err := tx.Commit(); err != nil {
@@ -697,10 +761,52 @@ func (cl *Client) tryImportCSVMySQLLoad(ctx context.Context, dbName string, o CS
 	if progress != nil {
 		progress(total, total, wr.rows)
 	}
-	return true, &ImportResult{Rows: wr.rows, Bytes: total, Ms: time.Since(start).Milliseconds()}, nil
+	res := &ImportResult{Bytes: total, Ms: time.Since(start).Milliseconds()}
+	res.addCSVResult(wr.rows, o.Conflict, result)
+	return true, res, nil
 }
 
-func streamCSVAsTSV(ctx context.Context, rr *csv.Reader, cr *countReader, total int64, pick []int, header, emptyNull, mysqlMode bool, w io.Writer, progress func(done, total, rows int64)) (int64, error) {
+func (r *ImportResult) addCSVResult(n int64, conflict string, result sql.Result) {
+	r.ReadRows += n
+	if conflict == "replace" {
+		// REPLACE 的受影响行数包含删除，不能据此推断新增数。
+		r.Mixed = true
+		r.Rows += n
+		return
+	}
+	affected, err := result.RowsAffected()
+	if err != nil || affected < 0 || affected > n {
+		r.Unknown = true
+		return
+	}
+	r.Rows += affected
+	r.Skipped += n - affected
+}
+
+func (r *ImportResult) CSVSummary() string {
+	if r.Unknown {
+		return fmt.Sprintf("已读取 %d 行，数据库未返回可靠写入数", r.ReadRows)
+	}
+	if r.Mixed {
+		return fmt.Sprintf("已处理 %d 行，新增与覆盖数量无法分开统计", r.ReadRows)
+	}
+	return fmt.Sprintf("已读取 %d 行，新增 %d 行，跳过 %d 行", r.ReadRows, r.Rows, r.Skipped)
+}
+
+func csvCell(value string, empty, marker bool) (string, bool) {
+	if marker {
+		if value == "\\N" {
+			return "", true
+		}
+		if strings.HasPrefix(value, "\\\\") {
+			value = value[1:]
+		}
+		return value, false
+	}
+	return value, empty && value == ""
+}
+
+func streamCSVAsTSV(ctx context.Context, rr *csv.Reader, cr *countReader, total int64, pick []int, o CSVImport, mysqlMode bool, w io.Writer, progress func(done, total, rows int64)) (int64, error) {
 	bw := bufio.NewWriterSize(w, 128<<10)
 	var lineBuf []byte
 	var line, rows int64
@@ -715,12 +821,9 @@ func streamCSVAsTSV(ctx context.Context, rr *csv.Reader, cr *countReader, total 
 		}
 		line++
 		if err != nil {
-			return rows, fmt.Errorf("第 %d 行格式不对：%w", line, err)
+			return rows, csvFormatError(line, 0, err)
 		}
-		if line == 1 && header {
-			continue
-		}
-		if len(rec) == 1 && rec[0] == "" {
+		if line == 1 && o.Header {
 			continue
 		}
 		lineBuf = lineBuf[:0]
@@ -728,12 +831,11 @@ func streamCSVAsTSV(ctx context.Context, rr *csv.Reader, cr *countReader, total 
 			if j > 0 {
 				lineBuf = append(lineBuf, '\t')
 			}
-			val := ""
-			present := i < len(rec)
-			if present {
-				val = rec[i]
+			if i >= len(rec) {
+				return rows, fmt.Errorf("第 %d 行缺少第 %d 列", line, i+1)
 			}
-			if !present || (val == "" && emptyNull) {
+			val, null := csvCell(rec[i], o.EmptyNull, o.NullMarker)
+			if null {
 				lineBuf = append(lineBuf, '\\', 'N')
 				continue
 			}
@@ -817,6 +919,9 @@ func openSQLReader(f *os.File, startOffset int64) (io.Reader, func(), int64, err
 		headCheck = head[3:]
 	}
 	isGBK := !bom && !validPrefix(headCheck)
+	if startOffset > 0 && isGBK {
+		return nil, nil, 0, errors.New("转码 SQL 不能按字节续传")
+	}
 	if startOffset > 0 {
 		if st, err := f.Stat(); err == nil && startOffset > st.Size() {
 			return nil, nil, 0, fmt.Errorf("续传偏移量 %d 超过文件大小 %d", startOffset, st.Size())
@@ -825,9 +930,6 @@ func openSQLReader(f *os.File, startOffset int64) (io.Reader, func(), int64, err
 			return nil, nil, 0, err
 		}
 		br := bufio.NewReaderSize(f, 1<<20)
-		if isGBK {
-			return bufio.NewReaderSize(transform.NewReader(br, simplifiedchinese.GB18030.NewDecoder()), 1<<20), nil, startOffset, nil
-		}
 		return br, nil, startOffset, nil
 	}
 
@@ -838,7 +940,7 @@ func openSQLReader(f *os.File, startOffset int64) (io.Reader, func(), int64, err
 		read = 3
 	}
 	if isGBK {
-		return bufio.NewReaderSize(transform.NewReader(br, simplifiedchinese.GB18030.NewDecoder()), 1<<20), nil, read, nil
+		return bufio.NewReaderSize(transform.NewReader(br, simplifiedchinese.GB18030.NewDecoder()), 1<<20), func() {}, read, nil
 	}
 	return br, nil, read, nil
 }

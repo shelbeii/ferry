@@ -25,6 +25,7 @@ type DumpOptions struct {
 	Schema string   // PostgreSQL：只导出这个模式里的（Tables 为空时）
 	Tables []string // 为空时导出库（模式）里全部的表和视图，还有函数、存储过程、类型
 	Data   bool     // 也导出数据（INSERT）
+	Backup bool     // 自动命名的本地备份要求完整且禁止覆盖
 }
 
 // definer MySQL 视图、触发器、存储过程定义里的 DEFINER=`用户`@`主机`：导到别的服务器上时那个用户不一定有
@@ -113,6 +114,7 @@ func (cl *Client) Dump(ctx context.Context, dbName string, o DumpOptions, progre
 	if err != nil {
 		return nil, err
 	}
+	of.exclusive = o.Backup
 	d := &dumper{cl: cl, ctx: ctx, tx: tx, w: of.w, kind: kind, db: dbName, whole: len(want) == 0, progress: progress}
 	what := "结构"
 	if o.Data {
@@ -129,6 +131,10 @@ func (cl *Client) Dump(ctx context.Context, dbName string, o DumpOptions, progre
 		of.abort()
 		return nil, cl.explain(err)
 	}
+	if err := checkDumpComplete(ctx, o, d.notes); err != nil {
+		of.abort()
+		return nil, err
+	}
 	if len(d.notes) > 0 {
 		d.printf("\n-- 没导出的：\n")
 		for _, n := range d.notes {
@@ -139,7 +145,7 @@ func (cl *Client) Dump(ctx context.Context, dbName string, o DumpOptions, progre
 	if err != nil {
 		return nil, err
 	}
-	return &ExportResult{Rows: d.rows, Tables: len(tables) + len(views), Bytes: size, Ms: time.Since(start).Milliseconds(), Out: o.Out}, nil
+	return &ExportResult{Rows: d.rows, Tables: len(tables) + len(views), Bytes: size, Ms: time.Since(start).Milliseconds(), Out: o.Out, Omissions: d.notes}, nil
 }
 
 // ---------------------------------------------------------------- MySQL
@@ -691,4 +697,14 @@ func viewOrder(kind string, views []*TableInfo) []*TableInfo {
 		visit(v)
 	}
 	return out
+}
+
+func checkDumpComplete(ctx context.Context, o DumpOptions, notes []string) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if o.Backup && len(notes) > 0 {
+		return fmt.Errorf("备份不完整，已中止，未导出 %d 项（%s）", len(notes), strings.Join(notes, "、"))
+	}
+	return nil
 }

@@ -25,6 +25,7 @@ type FileClient struct {
 	sftpClient func() (*sftp.Client, error)
 	run        func(context.Context, string, []byte, func(string)) (RunResult, error)
 	alive      func() bool
+	interrupt  func(*sftp.Client)
 }
 
 // Alive 底层 SFTP 会话是否仍存活（未设置探测器时默认返回 true）。
@@ -51,7 +52,7 @@ type FileEntry struct {
 // WithCommands 返回共享同一底层 SFTP 会话、但绑定到新命令执行通道的 FileClient 副本。
 // 常驻提权 SFTP 复用时使用，避免多个请求互相覆写或串用各自的 session/context。
 func (c *FileClient) WithCommands(run FileCommand) *FileClient {
-	return &FileClient{sftpClient: c.sftpClient, run: run, alive: c.alive}
+	return &FileClient{interrupt: c.interrupt, sftpClient: c.sftpClient, run: run, alive: c.alive}
 }
 
 // linkTargetsBatchMin 目录下符号链接达到此数量时启用单条 find -L 批量探测；
@@ -344,6 +345,10 @@ type TransferProgress func(file string, done, total int64)
 
 // UploadTree 把本机的文件、文件夹（整个）传到远程目录 dir 下；同名的覆盖（保留原来的权限）。
 func (c *FileClient) UploadTree(ctx context.Context, locals []string, dir string, overwrite bool, progress TransferProgress) error {
+	scan := scanProgress(ctx, progress)
+	if err := scan(0); err != nil {
+		return err
+	}
 	s, err := c.sftpClient()
 	if err != nil {
 		return err
@@ -356,9 +361,15 @@ func (c *FileClient) UploadTree(ctx context.Context, locals []string, dir string
 	var items []item
 	var total int64
 	for _, l := range locals {
+		if ctx.Err() != nil {
+			return ErrCanceled
+		}
 		l = filepath.Clean(l)
 		base := filepath.Dir(l)
-		err := filepath.WalkDir(l, func(p string, d fs.DirEntry, err error) error {
+		err := walkUpload(ctx, l, func(p string, d fs.DirEntry, err error) error {
+			if e := scan(len(items) + 1); e != nil {
+				return e
+			}
 			if err != nil {
 				return err
 			}
@@ -379,10 +390,19 @@ func (c *FileClient) UploadTree(ctx context.Context, locals []string, dir string
 			return nil
 		})
 		if err != nil {
+			if ctx.Err() != nil {
+				return ErrCanceled
+			}
 			return fmt.Errorf("读取 %s：%w", l, err)
 		}
 	}
 	// 先按顺序建目录（上级在前），再同时传几个文件：小文件多时，一个个传每个都要等好几个来回
+	if ctx.Err() != nil {
+		return ErrCanceled
+	}
+	if progress != nil {
+		progress(fmt.Sprintf("扫描完成，共 %d 项", len(items)), 0, total)
+	}
 	var files []item
 	for _, it := range items {
 		if ctx.Err() != nil {
@@ -497,37 +517,112 @@ func (t *transfer) result(parent context.Context) error {
 
 // DownloadTree 把远程的文件、目录（整个）下载到本机目录 dir 下；同名的覆盖。先写 .part，完整后改名。
 func (c *FileClient) DownloadTree(ctx context.Context, remotes []string, dir string, progress TransferProgress) error {
+	return c.DownloadTreeWithOverwrite(ctx, remotes, dir, false, progress)
+}
+
+// 每个选中项独立分配根名，同一目录内的大小写冲突也在传输前解决。
+type downloadNames map[string]bool
+
+func (names downloadNames) reserve(parent, name string, directory bool) (string, error) {
+	if !filepath.IsLocal(name) || name == "." || strings.ContainsAny(name, "/\\:") || strings.TrimRight(name, " .") != name {
+		return "", fmt.Errorf("文件名 %q 无法安全保存到本机，请改名后下载", name)
+	}
+	ext := ""
+	if !directory {
+		ext = filepath.Ext(name)
+		if ext == name {
+			ext = ""
+		}
+	}
+	for n := 1; ; n++ {
+		next := name
+		if n > 1 {
+			next = fmt.Sprintf("%s (%d)%s", strings.TrimSuffix(name, ext), n, ext)
+		}
+		dst := filepath.Join(parent, next)
+		key := strings.ToUpper(dst)
+		if !names[key] {
+			names[key] = true
+			return dst, nil
+		}
+	}
+}
+
+func (c *FileClient) DownloadTreeWithOverwrite(ctx context.Context, remotes []string, dir string, overwrite bool, progress TransferProgress) (result error) {
+	scan := scanProgress(ctx, progress)
+	if err := scan(0); err != nil {
+		return err
+	}
 	s, err := c.sftpClient()
 	if err != nil {
 		return err
 	}
+	scanning := true
+	stopScan := c.watchScan(ctx, s)
+	defer func() {
+		stopScan()
+		if scanning && ctx.Err() != nil {
+			result = ErrCanceled
+		}
+	}()
 	type item struct {
 		remote, local string
 		size          int64
 		dir           bool
+		existed       bool
 	}
 	var items []item
 	var total int64
+	names := downloadNames{}
 	for _, r := range remotes {
+		if ctx.Err() != nil {
+			return ErrCanceled
+		}
 		r = path.Clean(r)
-		base := path.Dir(r)
+		if err := scan(len(items) + 1); err != nil {
+			return err
+		}
 		st, err := s.Stat(r)
 		if err != nil {
 			return fileErr("读取", r, err)
 		}
+		root, err := names.reserve(dir, path.Base(r), st.IsDir())
+		if err != nil {
+			return err
+		}
 		if !st.IsDir() {
-			items = append(items, item{remote: r, local: filepath.Join(dir, path.Base(r)), size: st.Size()})
+			items = append(items, item{remote: r, local: root, size: st.Size()})
 			total += st.Size()
 			continue
 		}
+		parents := map[string]string{r: root}
 		w := s.Walk(r)
-		for w.Step() {
+		for ctx.Err() == nil && w.Step() {
+			if err := scan(len(items) + 1); err != nil {
+				return err
+			}
+			if ctx.Err() != nil {
+				return ErrCanceled
+			}
 			if err := w.Err(); err != nil {
 				return fileErr("读取", w.Path(), err)
 			}
 			fi := w.Stat()
-			rel := strings.TrimPrefix(strings.TrimPrefix(w.Path(), base), "/")
-			it := item{remote: w.Path(), local: filepath.Join(dir, filepath.FromSlash(rel))}
+			local := root
+			if w.Path() != r {
+				parent, ok := parents[path.Dir(w.Path())]
+				if !ok {
+					return fmt.Errorf("下载目录结构异常 %s", w.Path())
+				}
+				local, err = names.reserve(parent, path.Base(w.Path()), fi.IsDir())
+				if err != nil {
+					return err
+				}
+				if fi.IsDir() {
+					parents[w.Path()] = local
+				}
+			}
+			it := item{remote: w.Path(), local: local}
 			switch {
 			case fi.IsDir():
 				it.dir = true
@@ -548,6 +643,28 @@ func (c *FileClient) DownloadTree(ctx context.Context, remotes []string, dir str
 		}
 	}
 	// 先建好本机的目录，再同时下载几个文件
+	stopScan()
+	scanning = false
+	if ctx.Err() != nil {
+		return ErrCanceled
+	}
+	for i := range items {
+		it := &items[i]
+		if ctx.Err() != nil {
+			return ErrCanceled
+		}
+		st, err := os.Lstat(it.local)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		it.existed = true
+		if !overwrite || it.dir != st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("下载目标已存在或类型冲突 %s，请改名或选择其他目录", it.local)
+		}
+	}
 	var files []item
 	for _, it := range items {
 		if ctx.Err() != nil {
@@ -556,10 +673,13 @@ func (c *FileClient) DownloadTree(ctx context.Context, remotes []string, dir str
 		dir := it.local
 		if !it.dir {
 			files = append(files, it)
-			dir = filepath.Dir(it.local)
+			continue
 		}
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return err
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			st, e := os.Lstat(dir)
+			if !it.existed || !os.IsExist(err) || e != nil || !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
+				return err
+			}
 		}
 	}
 	tr := newTransfer(ctx, total, progress)
@@ -569,9 +689,9 @@ func (c *FileClient) DownloadTree(ctx context.Context, remotes []string, dir str
 		if tr.ctx.Err() != nil {
 			return
 		}
-		name := strings.TrimPrefix(strings.TrimPrefix(it.remote, path.Dir(remotesBase(remotes, it.remote))), "/")
+		name, _ := filepath.Rel(dir, it.local)
 		var got int64
-		n, err := c.downloadFile(tr.ctx, it.remote, it.local, func(d int64) {
+		n, err := c.downloadFile(tr.ctx, it.remote, it.local, it.existed, func(d int64) {
 			tr.add(name, d-got)
 			got = d
 		})
@@ -585,18 +705,7 @@ func (c *FileClient) DownloadTree(ctx context.Context, remotes []string, dir str
 	return tr.result(ctx)
 }
 
-// remotesBase it 属于 remotes 里的哪一个（显示相对路径用）。
-func remotesBase(remotes []string, it string) string {
-	for _, r := range remotes {
-		r = path.Clean(r)
-		if it == r || strings.HasPrefix(it, r+"/") {
-			return r
-		}
-	}
-	return it
-}
-
-func (c *FileClient) downloadFile(ctx context.Context, remotePath, local string, progress func(done int64)) (int64, error) {
+func (c *FileClient) downloadFile(ctx context.Context, remotePath, local string, overwrite bool, progress func(done int64)) (int64, error) {
 	s, err := c.sftpClient()
 	if err != nil {
 		return 0, err
@@ -625,7 +734,14 @@ func (c *FileClient) downloadFile(ctx context.Context, remotePath, local string,
 		}
 		return n, fileErr("下载", remotePath, err)
 	}
-	if err := os.Rename(tmp, local); err != nil {
+	if ctx.Err() != nil {
+		return n, ErrCanceled
+	}
+	commit := os.Link
+	if overwrite {
+		commit = os.Rename
+	}
+	if err := commit(tmp, local); err != nil {
 		return n, err
 	}
 	return n, nil
@@ -667,4 +783,100 @@ func fileErr(op, p string, err error) error {
 		return fmt.Errorf("%s %s 失败：不存在", op, p)
 	}
 	return fmt.Errorf("%s %s 失败：%v", op, p, err)
+}
+
+// 使用小批次枚举本地目录，避免首个大目录读完、排序后才响应取消。
+func walkUpload(ctx context.Context, root string, visit fs.WalkDirFunc) error {
+	st, err := os.Lstat(root)
+	if err != nil {
+		return err
+	}
+	type entry struct {
+		path string
+		de   fs.DirEntry
+	}
+	stack := []entry{{root, fs.FileInfoToDirEntry(st)}}
+	for len(stack) > 0 {
+		it := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if err := visit(it.path, it.de, nil); err != nil {
+			return err
+		}
+		if !it.de.IsDir() {
+			continue
+		}
+		d, err := os.Open(it.path)
+		if err != nil {
+			return err
+		}
+		for {
+			if ctx.Err() != nil {
+				d.Close()
+				return ErrCanceled
+			}
+			batch, readErr := d.ReadDir(128)
+			for _, child := range batch {
+				name := filepath.Join(it.path, child.Name())
+				if child.IsDir() {
+					stack = append(stack, entry{name, child})
+					continue
+				}
+				if err := visit(name, child, nil); err != nil {
+					d.Close()
+					return err
+				}
+			}
+			if readErr != nil {
+				d.Close()
+				if readErr != io.EOF {
+					return readErr
+				}
+				break
+			}
+		}
+	}
+	return nil
+}
+
+func scanProgress(ctx context.Context, progress TransferProgress) func(int) error {
+	var last time.Time
+	return func(count int) error {
+		if ctx.Err() != nil {
+			return ErrCanceled
+		}
+		if progress != nil && (count <= 1 || time.Since(last) > 150*time.Millisecond) {
+			progress(fmt.Sprintf("扫描中，已发现 %d 项", count), 0, 0)
+			last = time.Now()
+		}
+		if ctx.Err() != nil {
+			return ErrCanceled
+		}
+		return nil
+	}
+}
+
+// 正常枚举可直接退出。远端阻塞超过宽限期时只中断当前 SFTP 子会话。
+func (c *FileClient) watchScan(ctx context.Context, s *sftp.Client) func() {
+	done, exited := make(chan struct{}), make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(exited)
+		timer := time.NewTimer(150 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-done:
+			return
+		case <-timer.C:
+		}
+		if c.interrupt != nil {
+			c.interrupt(s)
+		} else {
+			go s.Close()
+		}
+	})
+	return sync.OnceFunc(func() {
+		close(done)
+		if !stop() {
+			<-exited
+		}
+	})
 }

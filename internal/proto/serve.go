@@ -49,6 +49,8 @@ func ServeEligible(cmd string, req *Request) bool {
 		return req != nil && (req.Action == "" || req.Action == "get")
 	case "preflight":
 		return req == nil || req.FixPerms != "apply"
+	case "selinux":
+		return req == nil || req.SELinux == nil || req.SELinux.Action == "" || req.SELinux.Action == "status"
 	}
 	return false
 }

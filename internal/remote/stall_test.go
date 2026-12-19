@@ -153,15 +153,10 @@ func TestLatencySingleFlight(t *testing.T) {
 
 // 半开黑洞连接（对端静默丢包、不发 FIN/RST）：后台带超时保活应在超时后自动判死并关闭连接，不再永久挂死在 SendRequest。
 func TestKeepaliveEvictsHalfOpenConnection(t *testing.T) {
-	oldEvery, oldTimeout := keepaliveInterval, keepaliveTimeout
-	keepaliveInterval = 40 * time.Millisecond
-	keepaliveTimeout = 50 * time.Millisecond
-	t.Cleanup(func() {
-		keepaliveInterval, keepaliveTimeout = oldEvery, oldTimeout
-	})
 
 	addr, key := stuckSSHD(t)
 	c, err := Dial(Options{
+		keepaliveInterval: 40 * time.Millisecond, keepaliveTimeout: 50 * time.Millisecond,
 		Host: "127.0.0.1", Port: addr.Port, User: "u", Auth: "password",
 		Password: func() (string, error) { return "p", nil },
 		HostKey:  ssh.FingerprintSHA256(key),
@@ -313,12 +308,6 @@ func (b *stallBlackholeConn) Close() error {
 // 命令启动成功后中途进入半开黑洞（s.Start 已返回、正在阻塞读 stdout）：
 // RunContext 内置读活跃看门狗应在探活超时后快速唤醒并返回错误，不再无限期挂死。
 func TestRunContextMidCommandBlackholeDetected(t *testing.T) {
-	oldAfter, oldTimeout := runReadProbeAfter, runReadProbeTimeout
-	runReadProbeAfter = 50 * time.Millisecond
-	runReadProbeTimeout = 50 * time.Millisecond
-	t.Cleanup(func() {
-		runReadProbeAfter, runReadProbeTimeout = oldAfter, oldTimeout
-	})
 
 	_, priv, _ := ed25519.GenerateKey(rand.Reader)
 	signer, _ := ssh.NewSignerFromKey(priv)
@@ -381,6 +370,7 @@ func TestRunContextMidCommandBlackholeDetected(t *testing.T) {
 	}()
 
 	c, err := Dial(Options{
+		runReadProbeAfter: 50 * time.Millisecond, runReadProbeTimeout: 50 * time.Millisecond,
 		Host: "127.0.0.1", Port: ln.Addr().(*net.TCPAddr).Port, User: "u", Auth: "password",
 		Password: func() (string, error) { return "p", nil },
 		HostKey:  ssh.FingerprintSHA256(signer.PublicKey()),

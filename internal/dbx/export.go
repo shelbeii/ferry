@@ -17,8 +17,9 @@ import (
 
 // ExportOptions 导出数据（CSV 或 INSERT 语句）。
 type ExportOptions struct {
-	Format string // csv | tsv | sql
-	Out    string // 文件路径
+	Format     string // csv | tsv | sql
+	Out        string // 文件路径
+	NullMarker bool
 	// Table 导出的表（SQL 格式的 INSERT 写这个表名）；Query 为空时导出这张表（按 Browse 的条件、排序）
 	Schema, Table string
 	Query         string
@@ -27,20 +28,22 @@ type ExportOptions struct {
 
 // ExportResult 导出的结果。
 type ExportResult struct {
-	Rows   int64  `json:"rows"`
-	Tables int    `json:"tables,omitempty"`
-	Bytes  int64  `json:"bytes"`
-	Ms     int64  `json:"ms"`
-	Out    string `json:"out"`
+	Rows      int64    `json:"rows"`
+	Tables    int      `json:"tables,omitempty"`
+	Bytes     int64    `json:"bytes"`
+	Ms        int64    `json:"ms"`
+	Out       string   `json:"out"`
+	Omissions []string `json:"omissions,omitempty"`
 }
 
 // outFile 先写同目录下的临时文件，成功后替换目标；文件名以 .gz 结尾时自动透明 gzip 压缩。
 type outFile struct {
-	f   *os.File
-	bw  *bufio.Writer
-	gz  *gzip.Writer
-	w   io.Writer
-	out string
+	f         *os.File
+	bw        *bufio.Writer
+	gz        *gzip.Writer
+	w         io.Writer
+	out       string
+	exclusive bool
 }
 
 func createOut(out string) (*outFile, error) {
@@ -83,7 +86,14 @@ func (o *outFile) finish() (int64, error) {
 		os.Remove(o.f.Name())
 		return 0, err
 	}
-	if err := os.Rename(o.f.Name(), o.out); err != nil {
+	var err error
+	if o.exclusive {
+		err = os.Link(o.f.Name(), o.out)
+		_ = os.Remove(o.f.Name())
+	} else {
+		err = os.Rename(o.f.Name(), o.out)
+	}
+	if err != nil {
 		os.Remove(o.f.Name())
 		return 0, err
 	}
@@ -147,7 +157,7 @@ func (cl *Client) Export(ctx context.Context, dbName string, o ExportOptions, pr
 		}
 		n, err = cl.writeInserts(ctx, tx, of.w, q, args, TableName(kind, "", o.Schema, table), "", progress)
 	} else {
-		n, err = writeCSV(ctx, tx, of.w, q, args, o.Format == "tsv", progress)
+		n, err = writeCSV(ctx, tx, of.w, q, args, o.Format == "tsv", o.NullMarker, progress)
 	}
 	if err != nil {
 		of.abort()
@@ -183,7 +193,7 @@ func scanAll(rows *sql.Rows) ([]string, []string, []any, []any, error) {
 	return names, types, vals, ptrs, nil
 }
 
-func writeCSV(ctx context.Context, q querier, w io.Writer, query string, args []any, tsv bool, progress func(int64)) (int64, error) {
+func writeCSV(ctx context.Context, q querier, w io.Writer, query string, args []any, tsv, marker bool, progress func(int64)) (int64, error) {
 	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return 0, err
@@ -207,8 +217,26 @@ func writeCSV(ctx context.Context, q querier, w io.Writer, query string, args []
 		}
 		for i, v := range vals {
 			rec[i] = exportText(v, types[i], false, "")
+			if marker {
+				if v == nil {
+					rec[i] = "\\N"
+				} else if strings.HasPrefix(rec[i], "\\") {
+					rec[i] = "\\" + rec[i]
+				}
+			}
 		}
-		cw.Write(rec)
+		// encoding/csv 会把单列空字符串写成无法重读的空行。
+		if len(rec) == 1 && rec[0] == "" {
+			cw.Flush()
+			if err := cw.Error(); err != nil {
+				return n, err
+			}
+			if _, err := io.WriteString(w, "\"\"\n"); err != nil {
+				return n, err
+			}
+		} else if err := cw.Write(rec); err != nil {
+			return n, err
+		}
 		n++
 		if progress != nil && n%10000 == 0 {
 			progress(n)

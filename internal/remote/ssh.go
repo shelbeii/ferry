@@ -31,14 +31,16 @@ import (
 
 // Options 连接参数。
 type Options struct {
-	Host         string
-	Port         int
-	User         string
-	IdentityFile string // 空 = ~/.ssh 下的默认私钥
-	HostKey      string // 固定指纹 SHA256:...；设置后不看 known_hosts
-	AcceptNew    bool   // 未知主机：记录公钥并继续（等同 OpenSSH 的 accept-new）
-	Timeout      time.Duration
-	OnNewHostKey func(fingerprint string)
+	keepaliveInterval, keepaliveTimeout    time.Duration
+	runReadProbeAfter, runReadProbeTimeout time.Duration
+	Host                                   string
+	Port                                   int
+	User                                   string
+	IdentityFile                           string // 空 = ~/.ssh 下的默认私钥
+	HostKey                                string // 固定指纹 SHA256:...；设置后不看 known_hosts
+	AcceptNew                              bool   // 未知主机：记录公钥并继续（等同 OpenSSH 的 accept-new）
+	Timeout                                time.Duration
+	OnNewHostKey                           func(fingerprint string)
 
 	Auth         string                               // "password" 用密码登录；其他 = 私钥（及 ssh-agent）
 	Password     func() (string, error)               // Auth=password 时取密码
@@ -261,6 +263,13 @@ func DialContext(ctx context.Context, o Options) (*Client, error) {
 	cl.opts.OnNewHostKey = nil // 再建连接（会话数到了上限）时：主机公钥这次已经核对过
 	cl.markOK()
 	// 保活：长时间等待服务启动时不被中间设备断开；带超时探活，半开黑洞连接超时后立即判死并关闭底层传输。
+	keepaliveInterval, keepaliveTimeout := o.keepaliveInterval, o.keepaliveTimeout
+	if keepaliveInterval <= 0 {
+		keepaliveInterval = 25 * time.Second
+	}
+	if keepaliveTimeout <= 0 {
+		keepaliveTimeout = 10 * time.Second
+	}
 	safe.Go("保活", func() {
 		t := time.NewTicker(keepaliveInterval)
 		defer t.Stop()
@@ -285,12 +294,6 @@ func DialContext(ctx context.Context, o Options) (*Client, error) {
 	})
 	return cl, nil
 }
-
-// keepaliveInterval / keepaliveTimeout 后台保活周期与单次探活超时（测试可缩短）。
-var (
-	keepaliveInterval = 25 * time.Second
-	keepaliveTimeout  = 10 * time.Second
-)
 
 // handshakeTimeout TCP 连上以后，SSH 握手和登录最多等多久。ssh.ClientConfig.Timeout 只管 TCP 连接：
 // 服务器接受了 TCP 却不回 SSH 的问候、握手到一半不动了（sshd 卡住、中间设备丢包）时，没有它会一直等下去，
@@ -1091,12 +1094,6 @@ type RunResult struct {
 // runLineLimit 读命令输出时一行的上限（测试里改小，用来验证读不完时会报错而不是悄悄少半截）。
 var runLineLimit = 16 << 20
 
-// runReadProbeAfter / runReadProbeTimeout 命令执行期间长时间无任何回包时发起底层探活的等待阈值与超时（测试可缩短）。
-var (
-	runReadProbeAfter   = 5 * time.Second
-	runReadProbeTimeout = 3 * time.Second
-)
-
 // Run 执行命令；stdout 逐行回调，stderr 收集。退出码非 0 不算 error（看 Code）。
 func (c *Client) Run(cmd string, stdin []byte, onLine func(string)) (RunResult, error) {
 	return c.RunContext(context.Background(), cmd, stdin, onLine)
@@ -1126,6 +1123,13 @@ func (c *Client) RunContext(ctx context.Context, cmd string, stdin []byte, onLin
 	var readActivity atomic.Int64
 	readActivity.Store(time.Now().UnixNano())
 	watchDone := make(chan struct{})
+	runReadProbeAfter, runReadProbeTimeout := c.opts.runReadProbeAfter, c.opts.runReadProbeTimeout
+	if runReadProbeAfter == 0 {
+		runReadProbeAfter = 5 * time.Second
+	}
+	if runReadProbeTimeout <= 0 {
+		runReadProbeTimeout = 3 * time.Second
+	}
 	if runReadProbeAfter > 0 && c.ssh != nil {
 		safe.Go("命令执行探活", func() {
 			t := time.NewTicker(runReadProbeAfter)
@@ -1310,6 +1314,17 @@ const sftpPacketSize = 32*1024 - 128
 
 func (c *Client) Files() *FileClient {
 	f := &FileClient{sftpClient: c.sftpClient}
+	f.interrupt = func(s *sftp.Client) {
+		c.sftpMu.Lock()
+		abort := c.sftpAbort
+		active := s == c.sftp
+		c.sftpMu.Unlock()
+		if active && abort != nil {
+			abort()
+		} else if active {
+			safe.Go("中断目录查询", func() { _ = s.Close() })
+		}
+	}
 	if c.ssh != nil {
 		f.run = c.RunContext
 	}
@@ -1388,6 +1403,7 @@ func filesOverPipe(openCtx, lifeCtx context.Context, p *Pipe) (*FileClient, func
 	return &FileClient{
 			sftpClient: func() (*sftp.Client, error) { return s, nil },
 			alive:      func() bool { return !dead.Load() },
+			interrupt:  func(*sftp.Client) { dead.Store(true); safe.Go("中断提权目录查询", func() { p.Close() }) },
 		}, func() {
 			closeOnce.Do(func() {
 				dead.Store(true)
@@ -1457,7 +1473,8 @@ func openAbortableSFTP(conn *ssh.Client) (*sftp.Client, *atomic.Bool, func(), er
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
 	dead := &atomic.Bool{}
-	var abortOnce sync.Once
+	var abortOnce, sessionOnce sync.Once
+	closeSession := func() { sessionOnce.Do(func() { _ = sess.Close() }) }
 	abort := func() {
 		abortOnce.Do(func() {
 			dead.Store(true)
@@ -1465,10 +1482,8 @@ func openAbortableSFTP(conn *ssh.Client) (*sftp.Client, *atomic.Bool, func(), er
 			_ = inW.CloseWithError(ErrCanceled)
 			_ = outR.CloseWithError(ErrCanceled)
 			_ = outW.CloseWithError(ErrCanceled)
-			safe.Go("关闭已中止的 SFTP 通道", func() {
-				_ = sshIn.Close()
-				_ = sess.Close()
-			})
+			// 只关会话以唤醒写入；stdin 由唯一的写协程关闭。
+			safe.Go("关闭已中止的 SFTP 通道", closeSession)
 		})
 	}
 	safe.Go("SFTP 读取转发", func() {
@@ -1485,7 +1500,7 @@ func openAbortableSFTP(conn *ssh.Client) (*sftp.Client, *atomic.Bool, func(), er
 		}
 		_ = outR.CloseWithError(err)
 		_ = sshIn.Close()
-		_ = sess.Close()
+		closeSession()
 	})
 	sc, err := sftp.NewClientPipe(inR, outW, sftp.UseConcurrentWrites(true), sftp.MaxConcurrentRequestsPerFile(64), sftp.MaxPacket(sftpPacketSize))
 	if err != nil {

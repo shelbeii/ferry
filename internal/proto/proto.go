@@ -15,7 +15,7 @@ import (
 )
 
 // Version 协议版本。引擎与 agent 版本不一致时 agent 拒绝执行（agent 按内容寻址上传，版本总是匹配的）。
-const Version = 19
+const Version = 20
 
 // 结果码（同时是 agent 的进程退出码）。
 const (
@@ -172,6 +172,9 @@ type Request struct {
 	// audit：Audit 不为空时追加这一条审计记录；否则按 AuditQuery 读（见 audit.go）
 	Audit      *AuditEntry `json:"audit,omitempty"`
 	AuditQuery *AuditQuery `json:"auditQuery,omitempty"`
+
+	// selinux：查看状态、切换模式、同步持久化配置或补齐精细策略（见 selinux.go）
+	SELinux *SELinuxReq `json:"selinux,omitempty"`
 }
 
 // AppSpec 应用在某个目标上的完整描述。所有模板变量都已由引擎展开。
@@ -372,6 +375,7 @@ type MonitorChannel struct {
 // MonitorStatus monitor 的结果：开没开、多久检查一次、上次检查的时间、现在有哪些问题。
 type MonitorStatus struct {
 	On            bool             `json:"on"`
+	TimerError    string           `json:"timerError,omitempty"`
 	IntervalMin   int              `json:"intervalMin,omitempty"`
 	DiskPct       int              `json:"diskPct,omitempty"`
 	InodePct      int              `json:"inodePct,omitempty"`
@@ -426,6 +430,7 @@ type BackupSpec struct {
 	Force       bool   `json:"force,omitempty"`
 	ExpectedSHA string `json:"expectedSha,omitempty"` // 绑定用户确认时的文件内容
 	RestoreID   string `json:"restoreId,omitempty"`
+	RetryPolicy string `json:"retryPolicy,omitempty"`
 	// IncludeFiles status：同时返回所有备份文件列表，避免弹窗发两次请求
 	IncludeFiles bool `json:"includeFiles,omitempty"`
 }
@@ -469,7 +474,11 @@ type BackupUpload struct {
 
 // BackupStatus status / on / off / run / verify / retry-upload 的结果。
 type BackupStatus struct {
+	ManualRuns      map[string]BackupRun  `json:"manualRuns,omitempty"`
 	On              bool                  `json:"on"`
+	TimerError      string                `json:"timerError,omitempty"`
+	RetryPolicy     string                `json:"retryPolicy,omitempty"`
+	PolicyChanges   []string              `json:"policyChanges,omitempty"`
 	Dir             string                `json:"dir"` // 备份文件在服务器上的目录
 	Items           []BackupItemStatus    `json:"items"`
 	Files           []BackupFile          `json:"files,omitempty"`          // list / status --with-files
@@ -524,13 +533,15 @@ type BackupVerifyResult struct {
 // BackupItemStatus 一项的情况。Changed：服务器上记的和现在的配置不一样（重新打开或部署一次就同步了）。
 type BackupItemStatus struct {
 	BackupItem
-	Next    string     `json:"next,omitempty"` // 下次定时备份（systemd 的时间）
-	Last    *BackupRun `json:"last,omitempty"`
-	LastOK  *BackupRun `json:"lastOk,omitempty"`
-	Count   int        `json:"count"`
-	Bytes   int64      `json:"bytes"`
-	Changed bool       `json:"changed,omitempty"`
-	Removed bool       `json:"removed,omitempty"` // 配置里已经没有这一项了（服务器上还开着）
+	Next          string     `json:"next,omitempty"` // 下次定时备份（systemd 的时间）
+	TimerError    string     `json:"timerError,omitempty"`
+	LastScheduled time.Time  `json:"lastScheduled,omitzero"`
+	Last          *BackupRun `json:"last,omitempty"`
+	LastOK        *BackupRun `json:"lastOk,omitempty"`
+	Count         int        `json:"count"`
+	Bytes         int64      `json:"bytes"`
+	Changed       bool       `json:"changed,omitempty"`
+	Removed       bool       `json:"removed,omitempty"` // 配置里已经没有这一项了（服务器上还开着）
 }
 
 // BackupRun 一次备份的结果。Reason：定时 | 部署前 | 手动 | 恢复前。
@@ -766,6 +777,7 @@ type Preflight struct {
 	Kernel         string            `json:"kernel"`
 	Systemd        int               `json:"systemd"` // 主版本号，0 = 没有 systemd
 	SELinux        string            `json:"selinux,omitempty"`
+	SELinuxInfo    *SELinuxStatus    `json:"selinuxInfo,omitempty"`
 	UID            int               `json:"uid"`
 	Users          map[string]bool   `json:"users"`         // 运行用户是否存在
 	RootFreeMB     int64             `json:"rootFreeMB"`    // 部署根目录所在分区剩余空间
@@ -880,19 +892,27 @@ type SiteFile struct {
 	Size   int64  `json:"size"`
 }
 
+// ProbeState 描述实装版本是否需要探测，与本次探测结果 Healthy 分开。
+const (
+	ProbeRequired = "required"
+	ProbeNone     = "none"
+	ProbeUnknown  = "unknown"
+)
+
 // AppStatus 应用状态。
 type AppStatus struct {
-	Name     string       `json:"name"`
-	Type     string       `json:"type"`
-	Unit     string       `json:"unit,omitempty"`
-	Active   string       `json:"active,omitempty"` // systemd ActiveState
-	Sub      string       `json:"sub,omitempty"`
-	PID      int          `json:"pid,omitempty"`
-	Since    string       `json:"since,omitempty"`
-	Healthy  *bool        `json:"healthy,omitempty"`
-	Current  *ReleaseMeta `json:"current,omitempty"`
-	Releases int          `json:"releases"`
-	Problem  string       `json:"problem,omitempty"`
+	Name       string       `json:"name"`
+	Type       string       `json:"type"`
+	Unit       string       `json:"unit,omitempty"`
+	Active     string       `json:"active,omitempty"` // systemd ActiveState
+	Sub        string       `json:"sub,omitempty"`
+	PID        int          `json:"pid,omitempty"`
+	Since      string       `json:"since,omitempty"`
+	Healthy    *bool        `json:"healthy,omitempty"`
+	ProbeState string       `json:"probeState,omitempty"` // 空字符串兼容旧 agent
+	Current    *ReleaseMeta `json:"current,omitempty"`
+	Releases   int          `json:"releases"`
+	Problem    string       `json:"problem,omitempty"`
 	// Listen 主端口：服务正在监听的业务地址，如 127.0.0.1:9201、*:8080（静态站点为 nginx 的监听地址）
 	Listen []string `json:"listen,omitempty"`
 	// Extra 附加端口：服务还在监听的其他地址（Sentinel、远程调试、JMX……）及其用途
@@ -1073,7 +1093,8 @@ type AppReleases struct {
 
 // DeployOutcome 部署结果。
 type DeployOutcome struct {
-	Apps []AppOutcome `json:"apps"`
+	Apps    []AppOutcome  `json:"apps"`
+	SELinux *SELinuxBlock `json:"selinux,omitempty"`
 }
 
 // AppOutcome 单个应用的部署结果。
@@ -1172,6 +1193,8 @@ type SoftwareReport struct {
 	// Kept 卸载时保留了数据的 Ferry 软件（可以恢复）；LastInstall 最近一次安装软件的结果
 	Kept        []KeptSoftware `json:"kept,omitempty"`
 	LastInstall *SwLastInstall `json:"lastInstall,omitempty"`
+	// SELinux 服务器当前的 SELinux 状态（安装弹窗与软件页用于提前预警和快捷处理）
+	SELinux *SELinuxStatus `json:"selinux,omitempty"`
 	// Took 服务器上各步用了多少毫秒（刷新慢时看慢在哪）
 	Took map[string]int64 `json:"took,omitempty"`
 }
@@ -1204,6 +1227,8 @@ type SoftwarePlan struct {
 	// FixParents 运行用户进不了安装目录（或 Reach）的上级目录时，给它加上进入的权限（用户已同意）
 	FixParents       bool `json:"fixParents,omitempty"`
 	AllowPublicPerms bool `json:"allowPublicPerms,omitempty"`
+	// AllowChanges 允许在安装软件或其 SELinux 工具（semanage）时顺带改动已装的系统包
+	AllowChanges bool `json:"allowChanges,omitempty"`
 	// SELinux 开着 SELinux 时给安装目录、端口加的标签（从软件源装的程序受 SELinux 限制）
 	SELinux *PlanSELinux `json:"selinux,omitempty"`
 	// Logrotate 给 Logs 里的日志文件加上按天轮转（软件自己不轮转日志时）
@@ -1351,6 +1376,7 @@ type PlanSELinux struct {
 type SwSELinux struct {
 	Files    string       `json:"files,omitempty"`
 	ExecPath string       `json:"execPath,omitempty"`
+	EnvPath  string       `json:"envPath,omitempty"`
 	Ports    []int        `json:"ports,omitempty"`
 	Types    *PlanSELinux `json:"types,omitempty"`
 }

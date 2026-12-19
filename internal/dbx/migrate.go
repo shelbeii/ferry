@@ -23,7 +23,7 @@ type MigrationOptions struct {
 	DataOnly       bool             `json:"dataOnly"`
 	CreateTargetDB bool             `json:"createTargetDb,omitempty"`
 	Concurrency    int              `json:"concurrency,omitempty"` // 1 = 串行（默认），2..8 = 表级并发
-	IfExists       string           `json:"ifExists,omitempty"`    // "" / "fail"（默认）| "skip"（跳过已有数据表/断点续传）| "replace"（清空覆盖）
+	IfExists       string           `json:"ifExists,omitempty"`    // "" / "fail"（默认）| "skip"（跳过非空表）| "replace"（清空覆盖）
 	Tables         []MigrationTable `json:"tables"`
 }
 
@@ -249,7 +249,7 @@ func (src *Client) PlanMigration(ctx context.Context, srcDB string, dst *Client,
 		p.checks = append(p.checks, check)
 	}
 	if skippedCount > 0 {
-		p.Warnings = append(p.Warnings, fmt.Sprintf("断点续传模式：将跳过 %d 张已有数据的目标表，仅迁移尚未导入或为空的表。", skippedCount))
+		p.Warnings = append(p.Warnings, fmt.Sprintf("跳过 %d 张非空目标表，不校验已有数据是否完整，也不会补齐缺行。", skippedCount))
 	}
 	if replaceCount > 0 {
 		p.Warnings = append(p.Warnings, fmt.Sprintf("覆盖模式：%d 张已有数据的目标表将在复制前清空。", replaceCount))

@@ -358,6 +358,68 @@ func UploadParallel(ctx context.Context, primary *Client, extra []*Client, items
 
 // UploadParallelWithOptions 使用连续滑动窗口流水线与可选的后台动态加路执行并行上传。
 func UploadParallelWithOptions(ctx context.Context, primary *Client, opts UploadOptions, items []UploadItem, st *UploadState, progress func(done int64, label string)) error {
+	// 跟踪本次上传涉及的额外连接及其健康状态，全部退出后统一交回 OnExtraDone（或关闭）
+	type trackedExtra struct {
+		c         *Client
+		unhealthy atomic.Bool
+	}
+	var (
+		extraMu       sync.Mutex
+		extras        []*trackedExtra
+		abortedExtras bool
+	)
+	registerExtra := func(c *Client) *trackedExtra {
+		extraMu.Lock()
+		if abortedExtras {
+			extraMu.Unlock()
+			if opts.OnExtraDone != nil {
+				opts.OnExtraDone(c, false)
+			} else {
+				c.Close()
+			}
+			return nil
+		}
+		te := &trackedExtra{c: c}
+		extras = append(extras, te)
+		extraMu.Unlock()
+		return te
+	}
+	closeAllExtras := func() {
+		extraMu.Lock()
+		abortedExtras = true
+		list := append([]*trackedExtra(nil), extras...)
+		extraMu.Unlock()
+		for _, te := range list {
+			te.unhealthy.Store(true)
+			te.c.Abort()
+		}
+	}
+	finishExtras := func() {
+		extraMu.Lock()
+		list := append([]*trackedExtra(nil), extras...)
+		extraMu.Unlock()
+		for _, te := range list {
+			ok := !te.unhealthy.Load() && te.c.Alive()
+			if opts.OnExtraDone != nil {
+				opts.OnExtraDone(te.c, ok)
+			} else {
+				te.c.Close()
+			}
+		}
+	}
+
+	// 借入即接管，返回时取消钩子和工作协程都已退出。预检失败、无切片也要归还。
+	seen := map[*Client]bool{}
+	for _, c := range opts.Extra {
+		if c == nil || c == primary || seen[c] {
+			continue
+		}
+		seen[c] = true
+		registerExtra(c)
+	}
+	borrowed := extras
+	defer finishExtras()
+
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -386,7 +448,9 @@ func UploadParallelWithOptions(ctx context.Context, primary *Client, opts Upload
 	abortPrimarySFTP := func() {
 		primary.AbortSFTP()
 	}
+	cancelDone := make(chan struct{})
 	stopPrimary := context.AfterFunc(ctx, func() {
+		defer close(cancelDone)
 		cancelMu.Lock()
 		fn := onCancelFail
 		cancelMu.Unlock()
@@ -395,7 +459,11 @@ func UploadParallelWithOptions(ctx context.Context, primary *Client, opts Upload
 		}
 		abortPrimarySFTP()
 	})
-	defer stopPrimary()
+	defer func() {
+		if !stopPrimary() {
+			<-cancelDone
+		}
+	}()
 
 	// 1. 建好临时文件并预设长度；接着传时确认上次的还在（主连接顺手保留已打开的句柄，省去 Close + 再 Open 的 2 次 RTT）
 	preopened := map[int]*sftp.File{}
@@ -475,58 +543,12 @@ func UploadParallelWithOptions(ctx context.Context, primary *Client, opts Upload
 		locals[i] = f
 	}
 
-	maxStreams := max(opts.MaxStreams, 1+len(opts.Extra))
+	maxStreams := max(opts.MaxStreams, 1+len(borrowed))
 	if len(tasks) > 0 && maxStreams > len(tasks) {
 		maxStreams = len(tasks)
 	}
 	if maxStreams < 1 {
 		maxStreams = 1
-	}
-
-	// 跟踪本次上传涉及的额外连接及其健康状态，全部退出后统一交回 OnExtraDone（或关闭）
-	type trackedExtra struct {
-		c       *Client
-		healthy bool
-	}
-	var (
-		extraMu       sync.Mutex
-		extras        []*trackedExtra
-		abortedExtras bool
-	)
-	registerExtra := func(c *Client) *trackedExtra {
-		extraMu.Lock()
-		if abortedExtras {
-			extraMu.Unlock()
-			c.Close()
-			return nil
-		}
-		te := &trackedExtra{c: c, healthy: true}
-		extras = append(extras, te)
-		extraMu.Unlock()
-		return te
-	}
-	closeAllExtras := func() {
-		extraMu.Lock()
-		abortedExtras = true
-		list := append([]*trackedExtra(nil), extras...)
-		extraMu.Unlock()
-		for _, te := range list {
-			te.healthy = false
-			te.c.Abort()
-		}
-	}
-	finishExtras := func() {
-		extraMu.Lock()
-		list := append([]*trackedExtra(nil), extras...)
-		extraMu.Unlock()
-		for _, te := range list {
-			ok := te.healthy && te.c.Alive()
-			if opts.OnExtraDone != nil {
-				opts.OnExtraDone(te.c, ok)
-			} else {
-				te.c.Close()
-			}
-		}
 	}
 
 	if len(tasks) > 0 {
@@ -548,12 +570,14 @@ func UploadParallelWithOptions(ctx context.Context, primary *Client, opts Upload
 		done.Store(st.Done())
 		maxReported.Store(st.Done())
 		fail := func(err error) {
-			errOnce.Do(func() { first = err })
-			failed.Store(true)
-			stopRamp.Store(true)
-			q.abort()
-			cancelUpload()
-			closeAllExtras()
+			errOnce.Do(func() {
+				first = err
+				failed.Store(true)
+				stopRamp.Store(true)
+				q.abort()
+				cancelUpload()
+				closeAllExtras()
+			})
 		}
 		reportProgress := func(cur int64, remotePath string) {
 			if progress == nil || failed.Load() || uploadCtx.Err() != nil || ctx.Err() != nil {
@@ -605,7 +629,7 @@ func UploadParallelWithOptions(ctx context.Context, primary *Client, opts Upload
 				defer func() {
 					if perr != nil {
 						if te != nil {
-							te.healthy = false
+							te.unhealthy.Store(true)
 						}
 						fail(perr)
 					}
@@ -626,7 +650,7 @@ func UploadParallelWithOptions(ctx context.Context, primary *Client, opts Upload
 				}
 				if err != nil {
 					if te != nil {
-						te.healthy = false
+						te.unhealthy.Store(true)
 					}
 					if isPrimary || !ConnLost(err) || uploadCtx.Err() != nil || activeWorkers.Load() <= 1 {
 						fail(err)
@@ -836,7 +860,7 @@ func UploadParallelWithOptions(ctx context.Context, primary *Client, opts Upload
 				connErrMu.Unlock()
 				if cerr != nil {
 					if te != nil {
-						te.healthy = false
+						te.unhealthy.Store(true)
 					}
 					// 仅当额外连接发生网络断线且仍有其他健康连接在跑时，无缝重放切片继续完成；
 					// 主连接断开、主动取消或非网络错误直接失败，保留原有重连与降路策略。
@@ -858,13 +882,8 @@ func UploadParallelWithOptions(ctx context.Context, primary *Client, opts Upload
 		primaryHandles := preopened
 		preopened = nil
 		startWorker(primary, true, nil, primaryHandles)
-		for _, ec := range opts.Extra {
-			if ec == nil {
-				continue
-			}
-			if te := registerExtra(ec); te != nil {
-				startWorker(ec, false, te, nil)
-			}
+		for _, te := range borrowed {
+			startWorker(te.c, false, te, nil)
 		}
 
 		// 4. 后台异步分波建立额外连接，建好即加入；监测总吞吐不再增长时自动止步，避免高延迟 VPN 上过度并发震荡。
@@ -997,7 +1016,9 @@ func UploadParallelWithOptions(ctx context.Context, primary *Client, opts Upload
 		cancelMu.Lock()
 		onCancelFail = nil
 		cancelMu.Unlock()
-		finishExtras()
+		if ctx.Err() != nil {
+			fail(ErrCanceled)
+		}
 
 		if first != nil || ctx.Err() != nil {
 			if ctx.Err() != nil {
@@ -1008,7 +1029,6 @@ func UploadParallelWithOptions(ctx context.Context, primary *Client, opts Upload
 		}
 	} else {
 		closePreopened()
-		finishExtras()
 	}
 
 	// 5. 全部写完：设权限、改名

@@ -9,12 +9,13 @@ import (
 
 // Info 工作区状态。不是 git 仓库时 Commit 为空。
 type Info struct {
-	Commit string   `json:"commit"`
-	Branch string   `json:"branch"`
-	Tag    string   `json:"tag,omitempty"`
-	Dirty  bool     `json:"dirty"`
-	Files  []string `json:"files,omitempty"` // 未提交的文件（最多 20 个）
-	Top    string   `json:"top,omitempty"`   // 仓库根目录
+	Commit     string   `json:"commit"`
+	Branch     string   `json:"branch"`
+	Tag        string   `json:"tag,omitempty"`
+	Unverified string   `json:"unverified,omitempty"`
+	Dirty      bool     `json:"dirty"`
+	Files      []string `json:"files,omitempty"` // 未提交的文件（最多 20 个）
+	Top        string   `json:"top,omitempty"`   // 仓库根目录
 }
 
 // Read 读取 dir 所在仓库的信息。
@@ -22,13 +23,16 @@ func Read(dir string) Info {
 	var in Info
 	out, err := git(dir, "rev-parse", "HEAD")
 	if err != nil {
+		in.Unverified = "无法读取 Git 提交，请检查 Git、仓库和 HEAD"
 		return in
 	}
 	in.Commit = out
 	in.Branch, _ = git(dir, "rev-parse", "--abbrev-ref", "HEAD")
 	in.Tag, _ = git(dir, "describe", "--tags", "--exact-match")
 	in.Top, _ = git(dir, "rev-parse", "--show-toplevel")
-	if st, err := git(dir, "status", "--porcelain", "--untracked-files=no"); err == nil && st != "" {
+	if st, err := git(dir, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"); err != nil || in.Top == "" {
+		in.Unverified = "无法核实 Git 工作区状态"
+	} else if st != "" {
 		in.Dirty = true
 		for _, l := range strings.Split(st, "\n") {
 			if len(in.Files) == 20 {

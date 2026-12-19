@@ -69,6 +69,7 @@ var AuditKinds = map[string]string{
 	"software-control": "启停软件", "software-config": "改软件配置",
 	"port": "放行 / 关闭端口", "firewall-on": "打开防火墙", "firewall-off": "关闭防火墙",
 	"firewall-install": "安装防火墙", "firewall-uninstall": "卸载防火墙",
+	"selinux":          "调整 SELinux",
 	"ssh-kick":         "断开 SSH 连接",
 	"server-time-sync": "校准服务器时间",
 	"monitor-on":       "打开告警", "monitor-off": "关闭告警",
@@ -212,6 +213,41 @@ func AuditOf(cmd string, q *Request) (kind, object, detail string, ok bool) {
 			switch b.Action {
 			case "on", "off", "run", "restore", "fetch", "delete":
 				return "backup-" + b.Action, b.Name, b.File, true
+			}
+		}
+	case "selinux":
+		if s := q.SELinux; s != nil {
+			switch s.Action {
+			case "set-mode":
+				d := s.Mode
+				if s.Persist {
+					d += "（持久化）"
+				} else {
+					d += "（临时）"
+				}
+				return "selinux", "mode", d, true
+			case "sync-config":
+				return "selinux", "config", "同步重启配置与当前运行态", true
+			case "apply-fix":
+				var parts []string
+				if s.Fix != nil {
+					if n := len(s.Fix.ExecPaths); n > 0 {
+						parts = append(parts, fmt.Sprintf("%d 个程序标签", n))
+					}
+					if n := len(s.Fix.EnvPaths); n > 0 {
+						parts = append(parts, fmt.Sprintf("%d 个环境文件标签", n))
+					}
+					if n := len(s.Fix.FileDirs); n > 0 {
+						parts = append(parts, fmt.Sprintf("%d 个目录标签", n))
+					}
+					if n := len(s.Fix.Ports); n > 0 {
+						parts = append(parts, fmt.Sprintf("%d 个端口标签", n))
+					}
+					if n := len(s.Fix.Booleans); n > 0 {
+						parts = append(parts, fmt.Sprintf("%d 个布尔项", n))
+					}
+				}
+				return "selinux", "policy", strings.Join(parts, "、"), true
 			}
 		}
 	}

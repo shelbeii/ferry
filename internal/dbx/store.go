@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/captain/ferry/internal/appdir"
+	"github.com/captain/ferry/internal/flock"
 	"github.com/captain/ferry/internal/secret"
 )
 
@@ -58,7 +59,9 @@ type Conn struct {
 	// ReadOnly 只许查，不许改（生产服务器上的数据库新建时默认打开）
 	ReadOnly bool `json:"readOnly,omitempty"`
 	// SavePassword 密码保存在系统凭据库里（否则每次打开 Ferry 后第一次连接时问）
-	SavePassword bool `json:"savePassword,omitempty"`
+	SavePassword     bool   `json:"savePassword,omitempty"`
+	PasswordRevision string `json:"passwordRevision,omitempty"`
+	AIRevision       string `json:"aiRevision,omitempty"`
 	// AI 允许 AI 查询（编程软件经 MCP、Ferry 的 AI 助手）：只能看结构、执行只读查询（见 ai.go）；查出来的数据会发给 AI 的模型
 	AI bool `json:"ai,omitempty"`
 	// AIWrite 也允许 AI 修改：插入、修改、删除数据，建表改表（见 aiwrite.go），每次都要用户看过 SQL 同意。要先允许 AI 查询，只读的连接不行
@@ -219,7 +222,8 @@ var storeMu sync.Mutex
 func storePath() string { return appdir.Path("db", "connections.json") }
 
 type storeFile struct {
-	Connections []Conn `json:"connections"`
+	Connections []Conn          `json:"connections"`
+	Pending     []credentialRef `json:"pendingCleanup,omitempty"`
 }
 
 // List 保存的连接（按名称排序）。
@@ -229,17 +233,28 @@ func List() ([]Conn, error) {
 	return load()
 }
 
+func ListWithCleanup() ([]Conn, CleanupStatus, error) {
+	storeMu.Lock()
+	defer storeMu.Unlock()
+	f, err := readStore()
+	return f.Connections, CleanupStatus{PendingCount: len(f.Pending)}, err
+}
+
 func load() ([]Conn, error) {
+	f, err := readStore()
+	return f.Connections, err
+}
+func readStore() (storeFile, error) {
 	b, err := os.ReadFile(storePath())
 	if errors.Is(err, os.ErrNotExist) {
-		return []Conn{}, nil
+		return storeFile{Connections: []Conn{}}, nil
 	}
 	if err != nil {
-		return nil, err
+		return storeFile{}, err
 	}
 	var f storeFile
 	if err := json.Unmarshal(b, &f); err != nil {
-		return nil, fmt.Errorf("读取 %s 失败：%w", storePath(), err)
+		return storeFile{}, fmt.Errorf("读取 %s 失败：%w", storePath(), err)
 	}
 	if f.Connections == nil {
 		f.Connections = []Conn{}
@@ -250,14 +265,14 @@ func load() ([]Conn, error) {
 	sort.SliceStable(f.Connections, func(i, j int) bool {
 		return strings.ToLower(f.Connections[i].Name) < strings.ToLower(f.Connections[j].Name)
 	})
-	return f.Connections, nil
+	return f, nil
 }
 
-func write(cs []Conn) error {
+func writeStore(f storeFile) error {
 	if err := os.MkdirAll(appdir.SubDir("db"), 0o700); err != nil {
 		return err
 	}
-	b, err := json.MarshalIndent(storeFile{Connections: cs}, "", "  ")
+	b, err := json.MarshalIndent(f, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -281,15 +296,35 @@ func Get(id string) (*Conn, error) {
 // Save 新建（ID 为空）或修改连接。password 不为 nil 时：SavePassword 打开则存进凭据库，否则从凭据库删掉。
 // aiPassword 是 AI 用的账号的密码（AIUser 不为空时总是存进凭据库：AI 不会问密码）；为 nil 时不改。
 func Save(c Conn, password, aiPassword *string) (*Conn, error) {
+	saved, err := SaveWithStatus(c, password, aiPassword)
+	if err != nil {
+		return nil, err
+	}
+	return &saved.Conn, nil
+}
+
+type SavedConn struct {
+	Conn
+	CleanupStatus
+}
+
+// SaveWithStatus 返回已提交的连接。只有连接未提交时才返回错误。
+func SaveWithStatus(c Conn, password, aiPassword *string) (*SavedConn, error) {
 	if err := c.Check(); err != nil {
 		return nil, err
 	}
 	storeMu.Lock()
 	defer storeMu.Unlock()
-	cs, err := load()
+	unlock, err := flock.Lock(storePath()+".lock", 5*time.Second, nil)
 	if err != nil {
 		return nil, err
 	}
+	defer unlock()
+	f, err := readStore()
+	if err != nil {
+		return nil, err
+	}
+	cs := append([]Conn(nil), f.Connections...)
 	for _, o := range cs {
 		if o.ID != c.ID && strings.EqualFold(o.Name, c.Name) {
 			return nil, fmt.Errorf("已经有叫「%s」的连接了", c.Name)
@@ -297,13 +332,11 @@ func Save(c Conn, password, aiPassword *string) (*Conn, error) {
 	}
 	found := false
 	var prev Conn
-	usesCredentials := c.Kind != SQLite
 	if c.ID != "" {
 		for i := range cs {
 			if cs[i].ID == c.ID {
 				prev = cs[i]
 				c.Created = cs[i].Created
-				usesCredentials = usesCredentials || cs[i].Kind != SQLite
 				cs[i] = c
 				found = true
 			}
@@ -316,47 +349,74 @@ func Save(c Conn, password, aiPassword *string) (*Conn, error) {
 		c.Created = time.Now().Format(time.RFC3339)
 		cs = append(cs, c)
 	}
-	if usesCredentials {
-		switch {
-		case !c.SavePassword:
-			if found && prev.Kind != SQLite && prev.SavePassword {
-				if err := secret.Delete(PasswordAccount(c.ID)); err != nil {
-					return nil, err
-				}
-			}
-		case password != nil && *password != "":
-			if err := secret.SetLabeled(PasswordAccount(c.ID), *password, c.Name); err != nil {
-				return nil, err
-			}
+	c.PasswordRevision, c.AIRevision = prev.PasswordRevision, prev.AIRevision
+	var stage []stagedPassword
+	var retire []credentialRef
+	for _, ai := range []bool{false, true} {
+		enabled, was, value, revision, label := c.SavePassword, prev.SavePassword, password, &c.PasswordRevision, c.Name
+		if ai {
+			enabled, was, value, revision, label = c.AIUser != "", prev.AIUser != "", aiPassword, &c.AIRevision, c.Name+"（AI）"
 		}
-		switch {
-		case c.AIUser == "":
-			if found && prev.Kind != SQLite && prev.AIUser != "" {
-				if err := secret.Delete(AIPasswordAccount(c.ID)); err != nil {
-					return nil, err
-				}
-			}
-		case aiPassword != nil:
-			if err := secret.SetLabeled(AIPasswordAccount(c.ID), *aiPassword, c.Name+"（AI）"); err != nil {
-				return nil, err
-			}
+		replace := enabled && value != nil && (ai || *value != "")
+		if was && (!enabled || replace) {
+			retire = append(retire, prev.ref(ai))
+		}
+		if !enabled {
+			*revision = ""
+		}
+		if replace {
+			*revision = newID()
+			stage = append(stage, stagedPassword{c.ref(ai), *value, label})
 		}
 	}
-	if err := write(cs); err != nil {
+	for i := range cs {
+		if cs[i].ID == c.ID {
+			cs[i] = c
+		}
+	}
+	status, err := commitStore(f, cs, stage, retire)
+	if err != nil {
 		return nil, err
 	}
-	return &c, nil
+	return &SavedConn{c, status}, nil
 }
 
-// Remove 删除连接和保存的密码。
+// Remove 保留旧调用方要求凭据也清理完毕的语义。交互入口用 RemoveWithStatus。
 func Remove(id string) error {
-	storeMu.Lock()
-	defer storeMu.Unlock()
-	cs, err := load()
+	status, err := RemoveWithStatus(id)
 	if err != nil {
 		return err
 	}
-	out := cs[:0]
+	return status.err()
+}
+
+// 删除和单独重试都在持有进程锁和文件锁后读取最新的引用。
+func RetryCredentialCleanup() (CleanupStatus, error) {
+	return updateCredentials("", true)
+}
+func RemoveWithStatus(id string) (CleanupStatus, error) {
+	if id == "" {
+		return CleanupStatus{}, errors.New("连接 ID 不能为空")
+	}
+	return updateCredentials(id, false)
+}
+func updateCredentials(id string, retry bool) (CleanupStatus, error) {
+	storeMu.Lock()
+	defer storeMu.Unlock()
+	unlock, err := flock.Lock(storePath()+".lock", 5*time.Second, nil)
+	if err != nil {
+		return CleanupStatus{}, err
+	}
+	defer unlock()
+	f, err := readStore()
+	if err != nil {
+		return CleanupStatus{}, err
+	}
+	if retry {
+		return cleanupStore(f), nil
+	}
+	cs := f.Connections
+	out := make([]Conn, 0, len(cs))
 	var removed Conn
 	found := false
 	for _, c := range cs {
@@ -368,21 +428,21 @@ func Remove(id string) error {
 		out = append(out, c)
 	}
 	if !found {
-		return fmt.Errorf("没有这个数据库连接：%s", id)
+		for _, p := range f.Pending {
+			if p.ID == id {
+				return cleanupStore(f), nil
+			}
+		}
+		return CleanupStatus{}, fmt.Errorf("没有这个数据库连接：%s", id)
 	}
-	if err := write(out); err != nil {
-		return err
-	}
-	if removed.Kind == SQLite {
-		return nil
+	var retire []credentialRef
+	if removed.SavePassword {
+		retire = append(retire, removed.ref(false))
 	}
 	if removed.AIUser != "" {
-		_ = secret.Delete(AIPasswordAccount(id))
+		retire = append(retire, removed.ref(true))
 	}
-	if removed.SavePassword {
-		return secret.Delete(PasswordAccount(id))
-	}
-	return nil
+	return commitStore(f, out, nil, retire)
 }
 
 func newID() string {

@@ -2,20 +2,21 @@ package proto
 
 // ServerInfo 服务器只读采样结果（常驻 agent 原生采集或纯 SSH 脚本采集共用同一结构）。
 type ServerInfo struct {
-	Hostname       string        `json:"hostname"`
-	OS             string        `json:"os"`
-	Kernel         string        `json:"kernel"`
-	Arch           string        `json:"arch"`
-	Virtualization string        `json:"virtualization"`
-	Timezone       string        `json:"timezone"`
-	Now            int64         `json:"now"`
-	Uptime         float64       `json:"uptime"`
-	CPU            ServerCPU     `json:"cpu"`
-	Memory         ServerMemory  `json:"memory"`
-	Swap           ServerSwap    `json:"swap"`
-	Mounts         []ServerMount `json:"mounts"`
-	Addresses      []ServerAddr  `json:"addresses"`
-	Notes          []string      `json:"notes,omitempty"`
+	Hostname       string         `json:"hostname"`
+	OS             string         `json:"os"`
+	Kernel         string         `json:"kernel"`
+	Arch           string         `json:"arch"`
+	Virtualization string         `json:"virtualization"`
+	Timezone       string         `json:"timezone"`
+	Now            int64          `json:"now"`
+	Uptime         float64        `json:"uptime"`
+	CPU            ServerCPU      `json:"cpu"`
+	Memory         ServerMemory   `json:"memory"`
+	Swap           ServerSwap     `json:"swap"`
+	Mounts         []ServerMount  `json:"mounts"`
+	Addresses      []ServerAddr   `json:"addresses"`
+	SELinux        *SELinuxStatus `json:"selinux,omitempty"`
+	Notes          []string       `json:"notes,omitempty"`
 }
 
 type ServerCPU struct {

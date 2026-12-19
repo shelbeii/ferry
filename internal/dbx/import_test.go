@@ -138,6 +138,45 @@ func TestPreviewCSV(t *testing.T) {
 	}
 }
 
+func TestCSVPreviewBindsFileAndFormat(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "people.csv")
+	if err := os.WriteFile(path, []byte("name,id\nTom,42\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := PreviewCSV(CSVOptions{File: path})
+	if err != nil || p.PreviewID == "" {
+		t.Fatalf("预览缺少标识：%+v %v", p, err)
+	}
+	options := CSVOptions{File: path, PreviewID: p.PreviewID, Delimiter: p.Delimiter, Encoding: p.Encoding}
+	if _, err := PreviewCSV(options); err != nil {
+		t.Fatal(err)
+	}
+	checkChanged := func(o CSVOptions) {
+		t.Helper()
+		if _, err := PreviewCSV(o); err == nil || !strings.Contains(err.Error(), "重新预览") {
+			t.Fatalf("预览已过期：%v", err)
+		}
+	}
+	changed := options
+	changed.Delimiter = ";"
+	checkChanged(changed)
+	changed = options
+	changed.Encoding = "gbk"
+	checkChanged(changed)
+	// 就地换列，即使长度、修改时间都没有变化也应拒绝旧预览。
+	if err := os.WriteFile(path, []byte("id,name\n42,Tom\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, st.ModTime(), st.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	checkChanged(options)
+}
+
 func TestImportSQLCopyFromStdin(t *testing.T) {
 	src := "CREATE TABLE public.users (id int, name text);\n" +
 		"COPY public.users (id, name) FROM stdin;\n" +
