@@ -13,6 +13,7 @@ export interface FerryLine {
   app?: string
   target?: string
   phase?: string
+  release?: string
   label?: string
   done?: number
   total?: number
@@ -51,7 +52,56 @@ export interface ErrorDetail {
   /** pkg-changes：从软件源要装的包，和会顺带改动的已装包（如「openssl-libs（升级）」） */
   packages?: string[]
   changes?: string[]
+  /** selinux-blocked：操作被 SELinux 拦截时的结构化诊断与快捷修复方案 */
+  selinux?: SELinuxBlock
   nativeProblem?: DbNativeProblem
+}
+
+export interface SELinuxStatus {
+  runtime?: string
+  config?: string
+  configPath?: string
+  lsmActive?: boolean
+  mismatch?: boolean
+  mismatchKind?: 'reboot-enforcing' | 'lsm-inactive-enforcing' | 'reboot-permissive' | 'reboot-disabled' | string
+  hasSemanage?: boolean
+  strictInit?: boolean
+  os?: string
+  backupPath?: string
+  recentAvcs?: string[]
+}
+
+export interface SELinuxDirRule {
+  path: string
+  type: string
+}
+
+export interface SELinuxPortRule {
+  port: number
+  proto?: string
+  type: string
+}
+
+export interface SELinuxFixSpec {
+  execPaths?: string[]
+  envPaths?: string[]
+  fileDirs?: SELinuxDirRule[]
+  ports?: SELinuxPortRule[]
+  booleans?: string[]
+  allowPkgChanges?: boolean
+}
+
+export interface SELinuxBlock {
+  operation?: string
+  subject?: string
+  unit?: string
+  dir?: string
+  cause: 'exec-denied' | 'env-file-denied' | 'dir-denied' | 'port-denied' | 'missing-label' | 'runtime-avc' | string
+  summary: string
+  avcSamples?: string[]
+  status: SELinuxStatus
+  fix?: SELinuxFixSpec
+  recommend?: 'permissive' | 'apply-fix' | 'sync-config' | string
 }
 
 export interface DbNativeProblem {
@@ -355,6 +405,7 @@ export interface ForwardInfo {
   config: string
   since: string
   active: number
+  draining?: boolean
 }
 
 export class FerryError extends Error {
@@ -754,6 +805,8 @@ export interface SoftwareReport {
   kept?: KeptSoftware[]
   /** 最近一次安装软件的结果 */
   lastInstall?: { name: string; ok: boolean; msg?: string; time: string }
+  /** 服务器当前的 SELinux 状态 */
+  selinux?: SELinuxStatus
   /** 服务器上的包管理器：dnf | yum | apt-get */
   pkgMgr?: string
   /** 内存总量与可用量（MB） */
@@ -817,6 +870,7 @@ export interface ServerInfo {
   swap: { total: number; used: number; free: number }
   mounts: ServerMount[]
   addresses: { interface: string; family: string; address: string }[]
+  selinux?: SELinuxStatus
   notes?: string[]
 }
 
@@ -1730,7 +1784,7 @@ export const AUDIT_GROUPS: { label: string; kinds: Record<string, string> }[] = 
       'software-control': '启停软件', 'software-config': '改软件配置',
     },
   },
-  { label: '防火墙、端口', kinds: { port: '放行 / 关闭端口', 'firewall-on': '打开防火墙', 'firewall-off': '关闭防火墙', 'firewall-install': '安装防火墙', 'firewall-uninstall': '卸载防火墙', 'ssh-kick': '断开 SSH 连接' } },
+  { label: '防火墙、端口', kinds: { port: '放行 / 关闭端口', 'firewall-on': '打开防火墙', 'firewall-off': '关闭防火墙', 'firewall-install': '安装防火墙', 'firewall-uninstall': '卸载防火墙', selinux: '调整 SELinux', 'ssh-kick': '断开 SSH 连接' } },
   {
     label: '告警、备份',
     kinds: {

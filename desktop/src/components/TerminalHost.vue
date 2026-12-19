@@ -3,11 +3,23 @@
 import { computed, defineAsyncComponent, onBeforeUnmount, ref, watch } from 'vue'
 import { ElMessageBox } from 'element-plus'
 import { Close, Connection, FullScreen, Minus, Monitor, Plus, ScaleToOriginal } from '@element-plus/icons-vue'
-import { activeTerminal, addTerminal, removeTerminal, terminalHeight, terminalShown, terminals, type TermTab } from '../state'
+import { activeTerminal, addTerminal, removeTerminal, resolvedTheme, terminalHeight, terminalShown, terminals, type TermTab } from '../state'
+import { themeDef } from '../theme'
 import GlassButton from './glass/GlassButton.vue'
 
 // 用到时才加载（编辑器、终端、AI 助手和各个对话框不放进启动时加载的代码里）
 const TerminalView = defineAsyncComponent(() => import('./TerminalView.vue'))
+
+const termHostStyle = computed(() => {
+  const pal = themeDef(resolvedTheme.value).terminal
+  return {
+    '--term-bg': pal.background,
+    '--term-fg': pal.foreground,
+    '--term-status-bg': pal.statusBg,
+    '--term-status-border': pal.statusBorder,
+    '--term-status-text': pal.statusText,
+  }
+})
 
 const full = ref(false)
 const broadcast = ref(false)
@@ -51,30 +63,59 @@ function another() {
 }
 
 // 拖动上边调整高度
-let drag: { y: number; h: number } | undefined
-function startDrag(e: MouseEvent) {
-  if (full.value) return
-  drag = { y: e.clientY, h: terminalHeight.value }
-  window.addEventListener('mousemove', onDrag)
-  window.addEventListener('mouseup', stopDrag)
-  document.body.style.userSelect = 'none'
+let stopActiveDrag: (() => void) | undefined
+function clampHeight(h: number) {
+  return Math.round(Math.min(Math.max(h, 160), Math.max(160, window.innerHeight - 120)))
 }
-function onDrag(e: MouseEvent) {
-  if (!drag) return
-  terminalHeight.value = Math.round(Math.min(Math.max(drag.h + drag.y - e.clientY, 160), window.innerHeight - 60))
+function startDrag(e: PointerEvent) {
+  if (full.value || e.button !== 0) return
+  e.preventDefault()
+  stopActiveDrag?.()
+  const el = e.currentTarget as HTMLElement | null
+  const pointerId = e.pointerId
+  try { el?.setPointerCapture?.(pointerId) } catch { /* ignore */ }
+  const startY = e.clientY
+  const startH = terminalHeight.value
+  document.body.style.userSelect = 'none'
+  const onMove = (ev: PointerEvent) => {
+    if (ev.pointerId !== pointerId) return
+    if ((ev.buttons & 1) === 0) { stop(); return }
+    terminalHeight.value = clampHeight(startH + startY - ev.clientY)
+  }
+  const stop = () => {
+    stopActiveDrag = undefined
+    try { if (el?.hasPointerCapture?.(pointerId)) el.releasePointerCapture(pointerId) } catch { /* ignore */ }
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', stop)
+      window.removeEventListener('pointercancel', stop)
+      window.removeEventListener('blur', stop)
+    }
+    document.body.style.userSelect = ''
+  }
+  stopActiveDrag = stop
+  window.addEventListener('pointermove', onMove)
+  window.addEventListener('pointerup', stop)
+  window.addEventListener('pointercancel', stop)
+  window.addEventListener('blur', stop)
+}
+function onWindowResize() {
+  const clamped = clampHeight(terminalHeight.value)
+  if (clamped !== terminalHeight.value) terminalHeight.value = clamped
 }
 function stopDrag() {
-  drag = undefined
-  window.removeEventListener('mousemove', onDrag)
-  window.removeEventListener('mouseup', stopDrag)
-  document.body.style.userSelect = ''
+  stopActiveDrag?.()
 }
-onBeforeUnmount(stopDrag)
+if (typeof window !== 'undefined') window.addEventListener('resize', onWindowResize, { passive: true })
+onBeforeUnmount(() => {
+  stopDrag()
+  if (typeof window !== 'undefined') window.removeEventListener('resize', onWindowResize)
+})
 </script>
 
 <template>
-  <div v-show="terminalShown && terminals.length" class="term-host" :class="{ full }" :style="full ? {} : { height: terminalHeight + 'px' }">
-    <div class="drag" @mousedown="startDrag" />
+  <div v-show="terminalShown && terminals.length" class="term-host" :class="{ full }" :style="[termHostStyle, full ? {} : { height: terminalHeight + 'px' }]">
+    <div class="drag" @pointerdown="startDrag" />
     <div class="term-head">
       <div class="tabs">
         <div
@@ -145,8 +186,8 @@ onBeforeUnmount(stopDrag)
   max-height: calc(100vh - 40px);
   display: flex;
   flex-direction: column;
-  background: #1e1e1e;
-  border-top: 1px solid #333;
+  background: var(--term-bg, #1e1e1e);
+  border-top: 1px solid var(--term-status-border, #333);
   box-shadow: 0 -4px 16px rgba(0, 0, 0, 0.25);
 }
 .term-host.full {
@@ -171,8 +212,15 @@ onBeforeUnmount(stopDrag)
   align-items: center;
   height: 32px;
   padding: 0 6px;
-  background: #252526;
-  color: #ccc;
+  background: var(--term-status-bg, #252526);
+  color: var(--term-status-text, #ccc);
+  --cg-action-surface: rgb(255 255 255);
+  --cg-action-tint: 10%;
+  --cg-action-highlight: rgb(255 255 255 / .18);
+  --el-text-color-regular: var(--term-fg, #e5e7eb);
+  --el-text-color-primary: var(--term-fg, #f3f4f6);
+  --el-fill-color-light: rgb(255 255 255 / .1);
+  --el-fill-color: rgb(255 255 255 / .14);
 }
 .tabs {
   flex: 1;
@@ -192,14 +240,14 @@ onBeforeUnmount(stopDrag)
   font-size: 13px;
   cursor: pointer;
   white-space: nowrap;
-  color: #aaa;
+  color: var(--term-status-text, #aaa);
 }
 .tab:hover {
-  background: #2d2d2d;
+  background: rgb(255 255 255 / .07);
 }
 .tab.active {
-  background: #1e1e1e;
-  color: #fff;
+  background: var(--term-bg, #1e1e1e);
+  color: var(--term-fg, #fff);
 }
 .led {
   width: 7px;
@@ -214,7 +262,10 @@ onBeforeUnmount(stopDrag)
   background: #e6a23c;
 }
 .head-btn {
-  color: #ccc;
+  color: var(--term-status-text, #ccc);
+}
+.head-btn:hover {
+  color: var(--term-fg, #fff);
 }
 .broadcast-btn.on {
   color: #e6a23c;

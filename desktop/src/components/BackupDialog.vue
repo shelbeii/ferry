@@ -42,6 +42,8 @@ interface Item {
   next?: string
   last?: Run
   lastOk?: Run
+  lastScheduled?: string
+  timerError?: string
   count: number
   bytes: number
   changed?: boolean
@@ -69,6 +71,10 @@ interface Backlog {
   spaceWarning?: string
 }
 interface Status {
+  timerError?: string
+  manualRuns?: Record<string, { uploaded?: string; uploadError?: string }>
+  retryPolicy?: string
+  policyChanges?: string[]
   on: boolean
   dir: string
   items: Item[]
@@ -207,8 +213,18 @@ async function toggle(on: boolean) {
 }
 
 async function runNow(name = '') {
-  if (await long('run:' + name, ['backup', props.target, 'run', ...(name ? [name] : [])])) {
-    ElMessage.success('备份好了')
+  const result = await long<Status>('run:' + name, ['backup', props.target, 'run', ...(name ? [name] : [])])
+  if (result) {
+    const runs = Object.values(result.manualRuns ?? {})
+    const latest = result.backlog?.filter(b => !name || b.item === name).map(b => b.lastUpload || '').sort().at(-1)
+    const whenLast = latest ? '，最近异地成功 ' + when(latest) : '，暂无异地成功记录'
+    if (result.queueError || runs.some(r => r.uploadError) || result.pendingUploads) {
+      const state = result.pendingUploads ? '异地待补传 ' + result.pendingUploads + ' 份' : '异地结果待核对'
+      ElMessage.warning('本地备份已完成，' + state + whenLast)
+    } else {
+      const uploaded = runs.filter(r => r.uploaded).length
+      ElMessage.success('本地备份已完成' + (uploaded ? '，已上传异地 ' + uploaded + ' 份' : ''))
+    }
     await load()
   }
 }
@@ -268,7 +284,15 @@ async function verifyFile(f?: BFile) {
 }
 
 async function retryUploads() {
-  if (await long<Status>('retry-upload', ['backup', props.target, 'retry-upload'], (data) => {
+  const current = captureContext()
+  const token = status.value?.retryPolicy
+  if (token) {
+    try {
+      await ElMessageBox.confirm((status.value?.policyChanges ?? []).join('。') + '。确认后会将这些旧归档按新策略补传。', '确认变更补传目的地', { type: 'warning', confirmButtonText: '按新策略补传', cancelButtonText: '保留原队列' })
+    } catch { return }
+    if (!current() || token !== status.value?.retryPolicy) return
+  }
+  if (await long<Status>('retry-upload', ['backup', props.target, 'retry-upload', ...(token ? ['--retry-policy', token] : [])], (data) => {
     if (data?.items) status.value = data
   })) {
     ElMessage.success('待补传队列已处理')
@@ -347,7 +371,8 @@ const example = `backups:
       <template v-else>
         <div class="state">
           <GlassSwitch :model-value="status.on" :loading="busy === 'on' || busy === 'off'" active-text="开" inactive-text="关" aria-label="数据备份" @change="(v: boolean) => toggle(v)" />
-          <span class="small">{{ status.on ? '开着：服务器上按时备份' : '没开：不定时备份、部署前也不备份（下面的「现在备份」、恢复照样能用）' }}</span>
+          <template v-if="status.timerError"><span class="warn err">{{ status.timerError }}</span><el-button :disabled="!!busy" @click="toggle(true)">重试启用</el-button></template>
+          <span v-else class="small">{{ status.on ? '开着：服务器上按时备份' : '没开：不定时备份、部署前也不备份（下面的「现在备份」、恢复照样能用）' }}</span>
           <span class="muted small">· 备份文件在服务器的 {{ status.dir }}</span>
         </div>
         <el-table :data="status.items" size="small" class="items">
@@ -358,6 +383,8 @@ const example = `backups:
           <el-table-column label="什么时候" width="170">
             <template #default="{ row }">
               {{ calendar(row.onCalendar) }}<span v-if="row.beforeDeploy">、部署前</span>
+              <div v-if="row.timerError" class="warn err">{{ row.timerError }}</div>
+              <div v-if="status.on" class="small">上次按计划成功 {{ row.lastScheduled ? new Date(row.lastScheduled).toLocaleString() : '暂无记录' }}</div>
               <div class="muted">留 {{ row.keep }} 份</div>
               <div v-if="row.upload" class="muted">{{ uploadDesc(row.upload) }}</div>
             </template>

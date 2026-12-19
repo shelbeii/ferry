@@ -4,14 +4,17 @@
 // 每句话（或每次确认）调用一次 ferry ai，对话的上下文和待确认的操作保存在 ferry 那边（按对话 ID 接着来）。
 // 能看图片的模型可以附图片：粘贴截图、选文件、拖进输入框。
 import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, toRaw, watch } from 'vue'
-import { ElMessage, type PopoverInstance } from 'element-plus'
+import { ElImage, ElMessage, ElPopconfirm, type PopoverInstance } from 'element-plus'
+import 'element-plus/es/components/image/style/css'
+import 'element-plus/es/components/image-viewer/style/css'
+import 'element-plus/es/components/popconfirm/style/css'
 import { Promotion, VideoPause, Plus, Setting, CaretRight, CaretBottom, Loading, WarningFilled, Clock, Delete, Cpu, Opportunity, ArrowDown, EditPen, Download, Close, Picture, FullScreen, Lock, InfoFilled, CopyDocument, RefreshRight, Check } from '@element-plus/icons-vue'
 import { auditKindText, call, ferry, isSecretKind, type FerryLine } from '../ferry'
 import { onFileDrop, openUrl, pickSaveFile } from '../platform'
 import { appSettings, secretRequest, trustRequest, settingsRequest, noteConfigWritten } from '../state'
 import { defaultEffort, effortLabel, effortOptions, modelEffort, addUsage, zeroUsage, usageText, formatTotalUsage, findModelByName, type AiQuestion, type Usage } from '../ai'
 import { supportsImages, prepareImage, base64Blob, imageUrl, MAX_IMAGES, type AiImage } from '../ai'
-import { renderMarkdown, classifyAiError, type AiErrorKind } from '../aiMarkdown'
+import { renderMarkdownIncremental, classifyAiError, type AiErrorKind, type IncrementalMarkdownState } from '../aiMarkdown'
 import { buildDisplayEntries, formatDuration } from '../aiGrouping'
 import { useAiAccess, type AiAccessServer } from '../aiAccess'
 import { loadAiRunbooks, saveAiRunbooks, type AiRunbook } from '../aiRunbooks'
@@ -46,6 +49,22 @@ const emit = defineEmits<{
   'status-change': [status: { running: boolean; pending: boolean }]
 }>()
 const expandedPanel = ref(false)
+const resizingPanel = ref(false)
+let resizeSettleTimer: ReturnType<typeof setTimeout> | undefined
+watch(expandedPanel, () => {
+  resizingPanel.value = true
+  if (resizeSettleTimer !== undefined) clearTimeout(resizeSettleTimer)
+  resizeSettleTimer = setTimeout(() => {
+    resizingPanel.value = false
+    resizeSettleTimer = undefined
+  }, 160)
+})
+onBeforeUnmount(() => {
+  if (resizeSettleTimer !== undefined) {
+    clearTimeout(resizeSettleTimer)
+    resizeSettleTimer = undefined
+  }
+})
 const open = defineModel<boolean>({ required: true })
 // 首次生成位移图会占用主线程和显卡，滑入/滑出时暂停计算，已有玻璃材质继续复用。
 const moving = ref(true)
@@ -273,7 +292,7 @@ function addSecure(v: SecretValue[]) {
   secureOpen.value = false
   secureLabel.value = ''
 }
-let adding = 0 // 正在处理的图片
+const adding = ref(0) // 正在处理的图片
 
 function cannotSee() {
   ElMessage.warning(`${curModel.value?.name ?? '当前模型'} 不能看图片：换一个能看图片的模型，或在「模型设置」里改`)
@@ -282,7 +301,7 @@ function cannotSee() {
 async function addImages(blobs: Blob[]) {
   if (!blobs.length) return
   if (!canImages.value) return cannotSee()
-  const room = MAX_IMAGES - attachments.value.length - adding
+  const room = MAX_IMAGES - attachments.value.length - adding.value
   if (room <= 0) {
     ElMessage.warning(`一次最多附 ${MAX_IMAGES} 张图片`)
     return
@@ -290,7 +309,7 @@ async function addImages(blobs: Blob[]) {
   if (blobs.length > room) ElMessage.warning(`一次最多附 ${MAX_IMAGES} 张图片，多的没有加上`)
   const conversation = conversationSeq
   for (const b of blobs.slice(0, room)) {
-    adding++
+    adding.value++
     try {
       const image = await prepareImage(b)
       if (disposed || conversation !== conversationSeq) return
@@ -298,7 +317,7 @@ async function addImages(blobs: Blob[]) {
     } catch (e) {
       ElMessage.error((e as Error).message)
     } finally {
-      adding--
+      adding.value--
     }
   }
 }
@@ -754,7 +773,7 @@ function cancelEdit() {
 
 async function send(text = input.value, retry = false, images = attachments.value) {
   text = text.trim()
-  if ((!text && !images.length) || running.value || loadingConversation.value || adding) return
+  if ((!text && !images.length) || running.value || loadingConversation.value || adding.value) return
   if (!models.value.length) { ElMessage.warning('请先在模型设置里添加一个模型'); return }
   let rewind = 0
   if (!retry && editing.value > 0 && conv.value) {
@@ -801,7 +820,7 @@ function canApprove(it: Item) {
 function queueCurrentInput() {
   const text = input.value.trim()
   const images = [...attachments.value]
-  if ((!text && !images.length) || loadingConversation.value || adding) return
+  if ((!text && !images.length) || loadingConversation.value || adding.value) return
   const secrets = secureValues.filter((x) => text.includes(`{{secret:${x.name}}}`))
   if (queuedMsg.value) {
     queuedMsg.value = {
@@ -1258,14 +1277,14 @@ function detailLines(d: string) {
   return d.split('\n').map((t) => ({ t, c: t.startsWith('+ ') ? 'add' : t.startsWith('- ') ? 'del' : '' }))
 }
 
-const mdCache = new WeakMap<object, { text: string; html: string }>()
+const mdCache = new WeakMap<object, { text: string; html: string; inc?: IncrementalMarkdownState }>()
 function mdItem(it: Item): string {
   const raw = toRaw(it)
   const text = it.text ?? ''
   const hit = mdCache.get(raw)
   if (hit && hit.text === text) return hit.html
-  const html = renderMarkdown(text)
-  mdCache.set(raw, { text, html })
+  const { html, state } = renderMarkdownIncremental(text, hit?.inc)
+  mdCache.set(raw, { text, html, inc: state })
   return html
 }
 
@@ -1406,7 +1425,7 @@ function copy(text: string) {
             </div>
             <el-popover v-if="!plain" placement="bottom-start" :width="344" trigger="click" :hide-after="0" transition="el-zoom-in-top" popper-class="cg-menu-popover ai-access-popper">
               <template #reference>
-                <GlassButton size="small" aria-label="自动确认设置">
+                <GlassButton size="small" aria-label="自动确认设置" aria-haspopup="dialog">
                   <span class="ai-auto-label">自动确认{{ autoConfirmAvailable && autoConfirm.length ? ` · ${autoConfirm.length}` : '' }}<el-icon><ArrowDown /></el-icon></span>
                 </GlassButton>
               </template>
@@ -1416,7 +1435,7 @@ function copy(text: string) {
                   <el-checkbox value="warning" class="cg-menu-item"><span class="ai-auto-dot warning" aria-hidden="true" />黄色 · 启动、重启应用</el-checkbox>
                   <el-checkbox value="danger" class="cg-menu-item"><span class="ai-auto-dot danger" aria-hidden="true" />红色 · 停止应用</el-checkbox>
                 </el-checkbox-group>
-                <p>开启「允许改动」后，在当前消息里直接指定一个应用，例如「重启应用 api」。每条消息最多自动确认一次。</p>
+                <p>默认逐项确认。非生产项目目标开启「允许改动」并选择动作后，明确指定一个受管应用的启停或重启，每条消息最多自动确认一次并记入审计。生产目标和独立连接不可用。数据库写入仍需逐次确认，外部编辑器的审批渠道由 MCP 设置控制。</p>
                 <p>自定义命令、对外探测、删除和数据库改动逐项确认。需要凭据时会提示填写。</p>
               </div>
             </el-popover>
@@ -1442,7 +1461,7 @@ function copy(text: string) {
 
     <div v-if="waitingItem" class="pending-banner" role="status"><el-icon><WarningFilled /></el-icon><span>有一项操作等待确认 · {{ waitingItem.approval?.title }}</span><el-button size="small" text type="warning" @click="showApproval">查看操作</el-button></div>
     <div ref="bodyWrap" class="ai-body-wrap">
-    <div ref="box" class="ai-body ai-stream-scope" :class="'ai-stream-' + streamEffect" role="region" aria-label="对话内容" tabindex="0" @scroll.passive="onConversationScroll" @wheel.passive="onConversationWheel" @pointerdown.passive="onConversationPointerDown" @touchstart.passive="onConversationTouchStart" @touchmove.passive="onConversationTouchMove" @touchend.passive="onConversationTouchEnd" @touchcancel.passive="onConversationTouchEnd" @keydown="onConversationKeyDown">
+    <div ref="box" class="ai-body ai-stream-scope" :class="['ai-stream-' + streamEffect, { 'ai-panel-resizing': resizingPanel }]" role="region" aria-label="对话内容" tabindex="0" @scroll.passive="onConversationScroll" @wheel.passive="onConversationWheel" @pointerdown.passive="onConversationPointerDown" @touchstart.passive="onConversationTouchStart" @touchmove.passive="onConversationTouchMove" @touchend.passive="onConversationTouchEnd" @touchcancel.passive="onConversationTouchEnd" @keydown="onConversationKeyDown">
       <div v-if="loadingConversation" class="ai-empty muted" role="status"><el-icon class="is-loading"><Loading /></el-icon> 正在读取对话…</div>
       <div v-else-if="!items.length" class="ai-empty">
         <div class="muted">
@@ -1856,10 +1875,19 @@ html.dark[data-theme="dimmed-sage"] .cg.ai-head-glass { --cg-fill: linear-gradie
 html.dark[data-theme="obsidian"] .cg.ai-head-glass { --cg-fill: linear-gradient(180deg, rgb(14 16 22 / clamp(.88, calc(.95 * var(--cg-k, 1)), .98)), rgb(9 10 14 / clamp(.82, calc(.9 * var(--cg-k, 1)), .97))); }
 .ai-drawer.ai-glass .pending-banner { position: absolute; top: var(--ai-head, 0px); left: 0; right: 0; z-index: 2; }
 .ai-drawer.ai-glass .ai-body { padding-top: calc(var(--ai-head, 0px) + var(--ai-banner, 0px) + 14px); padding-bottom: calc(var(--ai-input, 0px) + 4px); scroll-padding-top: calc(var(--ai-head, 0px) + var(--ai-banner, 0px)); }
+.ai-drawer.ai-glass .ai-body::-webkit-scrollbar { width: 8px; height: 8px; }
+.ai-drawer.ai-glass .ai-body::-webkit-scrollbar-track {
+  margin-top: calc(var(--ai-head, 0px) + var(--ai-banner, 0px));
+  margin-bottom: var(--ai-input, 0px);
+}
+.ai-drawer.ai-glass .ai-body::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--el-border-color) 75%, transparent);
+  border-radius: 999px;
+}
 .ai-drawer.ai-glass .ai-input { position: absolute; left: 0; right: 0; bottom: 0; z-index: 2; pointer-events: none; }
 .ai-drawer.ai-glass .ai-input > * { pointer-events: auto; }
-/* 输入框下面和两侧的空隙：对话渐隐成抽屉底色，不让文字从输入框下面露出来 */
-.ai-drawer.ai-glass .ai-input::before { content: ''; position: absolute; inset: 45% 0 0; z-index: -1; pointer-events: none; background: linear-gradient(to bottom, transparent, var(--el-drawer-bg-color, var(--el-bg-color)) 55%); }
+/* 输入框下面和两侧的空隙：对话渐隐成抽屉底色，不让文字从输入框下面露出来；右侧留出滚动条槽位 */
+.ai-drawer.ai-glass .ai-input::before { content: ''; position: absolute; inset: 45% 10px 0 0; z-index: -1; pointer-events: none; background: linear-gradient(to bottom, transparent, var(--el-drawer-bg-color, var(--el-bg-color)) 55%); }
 .ai-drawer.ai-glass .composer { position: relative; isolation: isolate; background: transparent; border-color: transparent; }
 .ai-drawer.ai-glass .composer:focus-within { border-color: color-mix(in srgb, var(--el-color-primary) 45%, transparent); }
 .cg.composer-glass { position: absolute; inset: -1px; z-index: -1; --cg-frost: 16px; --cg-fill: linear-gradient(180deg, rgb(255 255 255 / clamp(.82, calc(.94 * var(--cg-k, 1)), .98)), rgb(255 255 255 / clamp(.76, calc(.9 * var(--cg-k, 1)), .96))); }
@@ -2055,6 +2083,12 @@ html.dark[data-theme="obsidian"] .cg.composer-glass { --cg-fill: linear-gradient
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+.ai-body.ai-panel-resizing {
+  animation: ai-width-settle 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+@keyframes ai-width-settle {
+  from { opacity: 0.72; }
 }
 .ai-empty {
   margin: auto 0;
@@ -2685,6 +2719,7 @@ html.dark[data-theme="obsidian"] .cg.composer-glass { --cg-fill: linear-gradient
   padding: 8px 16px 14px;
 }
 .composer {
+  container-type: inline-size;
   border: 1px solid var(--el-border-color);
   border-radius: 12px;
   background: var(--el-fill-color-blank);
@@ -2710,6 +2745,7 @@ html.dark[data-theme="obsidian"] .cg.composer-glass { --cg-fill: linear-gradient
 .composer-bar {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
   margin-top: 6px;
 }
@@ -2755,9 +2791,12 @@ html.dark[data-theme="obsidian"] .cg.composer-glass { --cg-fill: linear-gradient
 .composer-bar .el-button {
   margin: 0;
 }
-@media (max-width: 900px) {
+@container (max-width: 620px) {
   .hint {
     display: none;
+  }
+  .chip-text {
+    max-width: 118px;
   }
 }
 /* 附的图片：输入框上面一排缩略图；消息里的显示在文字上面 */

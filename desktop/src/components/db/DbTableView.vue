@@ -304,6 +304,7 @@ defineExpose({
             <el-dropdown-item command="struct">{{ exportLabels.struct }}</el-dropdown-item>
             <el-dropdown-item command="dump">{{ exportLabels.dump }}</el-dropdown-item>
             <el-dropdown-item command="csv" divided>{{ exportLabels.csv }}{{ filters.length || where ? '，按当前筛选' : '' }}</el-dropdown-item>
+            <el-dropdown-item command="csv-null">{{ exportLabels['csv-null'] }}</el-dropdown-item>
             <el-dropdown-item command="insert">{{ exportLabels.insert }}{{ filters.length || where ? '，按当前筛选' : '' }}</el-dropdown-item>
           </el-dropdown-menu>
         </template>

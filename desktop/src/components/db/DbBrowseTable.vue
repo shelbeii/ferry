@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { ElMessage } from 'element-plus'
-import { Filter, Refresh, Sort } from '@element-plus/icons-vue'
+import { Refresh } from '@element-plus/icons-vue'
 import DbGrid from './DbGrid.vue'
 import DbFilterBar from './DbFilterBar.vue'
 import { dbCall, dbRun, exportTo, type DbConn, type DbFilter, type DbResult, type DbSort, type DbTableInfo } from '../../db'
@@ -92,13 +92,21 @@ function applyBrowse(nextFilters: DbFilter[], nextSorts: DbSort[], nextWhere: st
   void load([0])
 }
 
-async function togglePanel(p: 'filter' | 'sort') {
-  if (panel.value === p) {
-    panel.value = ''
-    return
-  }
-  await ensureInfo()
-  panel.value = p
+const filterColumns = computed(() =>
+  info.value?.columns?.length
+    ? info.value.columns
+    : (result.value?.columns ?? []).map((c) => ({ name: c.name, type: c.type, nullable: true, default: null })),
+)
+
+watch(panel, (p) => {
+  if (p) void ensureInfo()
+})
+
+function sortBy(col: string) {
+  if (!canFilter.value || busy.value) return
+  const cur = sorts.value.length === 1 && sorts.value[0].col === col ? sorts.value[0] : null
+  sorts.value = !cur ? [{ col, desc: false }] : !cur.desc ? [{ col, desc: true }] : []
+  void load([0])
 }
 
 async function refreshRemoteSnapshot() {
@@ -141,31 +149,23 @@ defineExpose({ reload: () => load() })
       </el-button-group>
       <el-button size="small" :loading="busy" @click="load()">刷新</el-button>
       <el-button v-if="isRemoteSQLite" size="small" :icon="Refresh" :loading="refreshingSnap" @click="refreshRemoteSnapshot">刷新远端快照</el-button>
-      <template v-if="canFilter && mode === 'rows'">
-        <el-button size="small" :icon="Filter" :type="filters.length || where ? 'primary' : undefined" @click="togglePanel('filter')">
-          筛选{{ filters.length ? ` (${filters.length})` : where ? ' (WHERE)' : '' }}
-        </el-button>
-        <el-button size="small" :icon="Sort" :type="sorts.length ? 'primary' : undefined" @click="togglePanel('sort')">
-          排序{{ sorts.length ? ` (${sorts.length})` : '' }}
-        </el-button>
-      </template>
+      <DbFilterBar
+        v-if="canFilter && mode === 'rows'"
+        v-model:panel="panel"
+        :columns="filterColumns"
+        :filters="filters"
+        :sorts="sorts"
+        :where="where"
+        @apply="applyBrowse"
+      />
       <el-button size="small" :disabled="!result?.sql" @click="result?.sql && emit('query', result.sql)">在查询窗口打开</el-button>
       <el-button size="small" @click="exportTo(conn, db, { schema, table }, 'csv', canFilter ? { filters, sorts, where } : {})">导出 CSV</el-button>
       <el-tag v-if="isRemoteSQLite" size="small" type="warning">远端只读快照</el-tag>
       <span v-if="mode === 'columns' && info?.engine" class="muted">引擎 {{ info.engine }}</span>
     </div>
-    <DbFilterBar
-      v-if="canFilter && mode === 'rows' && panel"
-      v-model:panel="panel"
-      :columns="info?.columns ?? []"
-      :filters="filters"
-      :sorts="sorts"
-      :where="where"
-      @apply="applyBrowse"
-    />
     <el-alert v-if="error" type="error" :closable="false" :title="error" />
     <div v-if="mode === 'rows'" v-loading="busy" class="content">
-      <DbGrid :columns="result?.columns ?? []" :rows="result?.rows ?? []" />
+      <DbGrid :columns="result?.columns ?? []" :rows="result?.rows ?? []" :sorts="canFilter ? sorts : undefined" @sort="sortBy" />
     </div>
     <div v-else v-loading="busy" class="struct-content">
       <el-table :data="info?.columns ?? []" size="small" border>

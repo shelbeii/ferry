@@ -4,7 +4,7 @@ import { ElMessage } from 'element-plus'
 import { Search, Close, Loading } from '@element-plus/icons-vue'
 import { bytes, ferryRaw, time, type LogRun, type LogSearch, type Running } from '../ferry'
 import { readCall, ReadCanceled, useReadRequests } from '../readRequests'
-import { buildLogAiPrompt, filterLogLines, type LogLevelFilter } from '../aiRunbooks'
+import { buildLogAiPrompt, createLogLineMatcher, filterLogLines, type LogLevelFilter } from '../aiRunbooks'
 
 // release：打开时选中这个版本（从「版本/回滚」点进来）；不传 = 当前运行
 const props = defineProps<{ config: string; target: string; app: string; release?: string; composeServices?: string[] }>()
@@ -73,7 +73,47 @@ const loadingText = computed(() => {
 })
 
 const filteredLines = computed(() => filterLogLines(lines.value, levelFilter.value, quickFilter.value))
+const filteredIndexedLines = computed(() => {
+  const match = createLogLineMatcher(levelFilter.value, quickFilter.value)
+  const src = lines.value
+  const out: { text: string; idx: number }[] = []
+  for (let idx = 0; idx < src.length; idx++) {
+    const lineText = src[idx]
+    if (!match || match(lineText)) out.push({ text: lineText, idx })
+  }
+  return out
+})
 const text = computed(() => filteredLines.value.join('\n'))
+
+const LOG_CTX_ROW_H = 21
+const LOG_CTX_OVERSCAN = 30
+const ctxScrollTop = ref(0)
+const ctxViewHeight = ref(420)
+let ctxScrollRaf = 0
+let ctxResize: ResizeObserver | undefined
+
+watch(box, (el) => {
+  ctxResize?.disconnect()
+  if (el) {
+    ctxViewHeight.value = el.clientHeight || 420
+    ctxResize = new ResizeObserver(() => { ctxViewHeight.value = el.clientHeight || ctxViewHeight.value })
+    ctxResize.observe(el)
+  }
+})
+
+const virtualCtxLines = computed(() => {
+  const all = filteredIndexedLines.value
+  const n = all.length
+  if (n <= 200) return { items: all, padTop: 0, padBottom: 0 }
+  const vh = Math.max(240, ctxViewHeight.value)
+  const first = Math.max(0, Math.floor(ctxScrollTop.value / LOG_CTX_ROW_H) - LOG_CTX_OVERSCAN)
+  const last = Math.min(n, Math.ceil((ctxScrollTop.value + vh) / LOG_CTX_ROW_H) + LOG_CTX_OVERSCAN)
+  return {
+    items: all.slice(first, last),
+    padTop: first * LOG_CTX_ROW_H,
+    padBottom: Math.max(0, (n - last) * LOG_CTX_ROW_H),
+  }
+})
 
 function downloadLog() {
   const blob = new Blob([text.value], { type: 'text/plain;charset=utf-8' })
@@ -111,7 +151,20 @@ async function flush() {
   lines.value = next
   await nextTick()
   if (around.value || aroundOffset.value) {
-    box.value?.querySelector('.hit')?.scrollIntoView({ block: 'center' })
+    const b = box.value
+    if (b) {
+      const list = filteredIndexedLines.value
+      const hitPos = list.findIndex((item) =>
+        firstLine.value ? firstLine.value + item.idx === around.value : item.idx + 1 === highlightIdx.value,
+      )
+      if (hitPos >= 0 && list.length > 200) {
+        const targetTop = Math.max(0, hitPos * LOG_CTX_ROW_H - (b.clientHeight || 420) / 2)
+        b.scrollTop = targetTop
+        ctxScrollTop.value = targetTop
+        await nextTick()
+      }
+      b.querySelector('.hit')?.scrollIntoView({ block: 'center' })
+    }
   } else if (box.value && stickBottom.value) {
     box.value.scrollTop = box.value.scrollHeight
   }
@@ -119,7 +172,14 @@ async function flush() {
 
 function onScroll() {
   const b = box.value
-  if (b) stickBottom.value = b.scrollHeight - b.scrollTop - b.clientHeight < 40
+  if (!b) return
+  stickBottom.value = b.scrollHeight - b.scrollTop - b.clientHeight < 40
+  if ((firstLine.value || highlightIdx.value) && !ctxScrollRaf) {
+    ctxScrollRaf = requestAnimationFrame(() => {
+      ctxScrollRaf = 0
+      if (box.value) ctxScrollTop.value = box.value.scrollTop
+    })
+  }
 }
 
 function togglePause() {
@@ -410,6 +470,8 @@ onBeforeUnmount(() => {
   clearInterval(waitTimer)
   clearTimeout(initialTimer)
   clearTimeout(flushTimer)
+  ctxResize?.disconnect()
+  if (ctxScrollRaf) cancelAnimationFrame(ctxScrollRaf)
   stop()
 })
 </script>
@@ -503,7 +565,7 @@ onBeforeUnmount(() => {
     <el-alert v-if="searchError" type="error" :title="`搜索失败：${searchError}`" :closable="false" show-icon class="err" />
 
     <!-- 搜索结果 -->
-    <div v-if="searching" class="log busy"><div class="loading" role="status"><el-icon class="is-loading spin"><Loading /></el-icon><span>正在搜索「{{ keyword.trim() }}」…</span><el-button text class="res-close" @click="clearSearch">返回日志</el-button></div></div>
+    <div v-if="searching" class="log busy"><div class="loading" role="status"><el-icon class="is-loading spin"><Loading /></el-icon><span>正在搜索「{{ keyword.trim() }}」…</span><el-button link class="res-close" @click="clearSearch">返回日志</el-button></div></div>
     <div v-else-if="result" class="log mono results">
       <div class="res-head">
         <span>
@@ -538,10 +600,14 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <template v-if="firstLine">
-          <div v-for="(l, i) in lines" :key="i" :class="{ hit: firstLine + i === around }"><span class="ln">{{ firstLine + i }}</span>{{ l }}</div>
+          <div v-if="virtualCtxLines.padTop > 0" :style="{ height: `${virtualCtxLines.padTop}px` }" aria-hidden="true" />
+          <div v-for="item in virtualCtxLines.items" :key="item.idx" :class="{ hit: firstLine + item.idx === around }"><span class="ln">{{ firstLine + item.idx }}</span>{{ item.text }}</div>
+          <div v-if="virtualCtxLines.padBottom > 0" :style="{ height: `${virtualCtxLines.padBottom}px` }" aria-hidden="true" />
         </template>
         <template v-else-if="highlightIdx">
-          <div v-for="(l, i) in lines" :key="i" :class="{ hit: i + 1 === highlightIdx }">{{ l }}</div>
+          <div v-if="virtualCtxLines.padTop > 0" :style="{ height: `${virtualCtxLines.padTop}px` }" aria-hidden="true" />
+          <div v-for="item in virtualCtxLines.items" :key="item.idx" :class="{ hit: item.idx + 1 === highlightIdx }">{{ item.text }}</div>
+          <div v-if="virtualCtxLines.padBottom > 0" :style="{ height: `${virtualCtxLines.padBottom}px` }" aria-hidden="true" />
         </template>
         <pre v-else class="log-text">{{ text }}</pre>
         <div v-if="!lines.length && !error && !loading" class="empty">
@@ -556,7 +622,7 @@ onBeforeUnmount(() => {
 <style scoped>
 .logs-workspace { display: flex; flex-direction: column; height: min(680px, calc(100dvh - 180px)); min-height: 340px; }
 .logs-workspace > :not(.log) { flex-shrink: 0; }
-.log-context { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 4px 16px; padding-bottom: 12px; margin-bottom: 12px; border-bottom: 1px solid var(--ferry-stroke); font-size: 12px; }
+.log-context { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 4px 16px; padding-bottom: 12px; margin-bottom: 12px; border-bottom: 1px solid var(--ferry-stroke); font-size: 12px; font-variant-numeric: tabular-nums; }
 .log-summary { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 16px; min-width: 0; }
 .log-state { display: flex; align-items: center; gap: 7px; }
 .log-notice { min-height: 20px; line-height: 20px; }
@@ -688,6 +754,9 @@ onBeforeUnmount(() => {
 }
 .res-close {
   color: #93c5fd;
+}
+.res-close:hover {
+  color: #bfdbfe;
 }
 .match {
   border-top: 1px solid #1e293b;

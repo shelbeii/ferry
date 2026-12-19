@@ -2,7 +2,9 @@
 // 查询窗口：上面写 SQL，下面看结果。Ctrl+Enter 执行光标所在的一条（或选中的），F9 执行全部。
 // 同一个窗口里的语句用同一条连接（USE、SET、BEGIN … COMMIT 都有效）。
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElTabPane, ElTabs } from 'element-plus'
+import 'element-plus/es/components/tabs/style/css'
+import 'element-plus/es/components/tab-pane/style/css'
 import { CaretRight, VideoPlay, CircleClose, Clock, Download, Delete, DocumentChecked, DataAnalysis, Refresh } from '@element-plus/icons-vue'
 import DbGrid from './DbGrid.vue'
 import { createSqlEditor, type SqlEditor } from '../../editor/sqlEditor'
@@ -289,20 +291,38 @@ async function exportResult(r: DbResult, format: 'csv' | 'sql') {
   }, { FERRY_DB_REQ: JSON.stringify({ sql: r.sql, format, out, table: '导出' }) })
 }
 
-function startSplit(e: MouseEvent) {
+let stopSplitDrag: (() => void) | undefined
+function startSplit(e: PointerEvent) {
+  if (e.button !== 0) return
   e.preventDefault()
-  const box = (e.currentTarget as HTMLElement).parentElement!
+  stopSplitDrag?.()
+  const el = e.currentTarget as HTMLElement | null
+  const box = el?.parentElement
+  if (!box) return
+  const pointerId = e.pointerId
+  try { el?.setPointerCapture?.(pointerId) } catch { /* ignore */ }
   const rect = box.getBoundingClientRect()
-  const move = (ev: MouseEvent) => {
-    split.value = Math.min(85, Math.max(15, ((ev.clientY - rect.top) / rect.height) * 100))
+  const move = (ev: PointerEvent) => {
+    if (ev.pointerId !== pointerId) return
+    if ((ev.buttons & 1) === 0) { up(); return }
+    split.value = Math.min(85, Math.max(15, ((ev.clientY - rect.top) / Math.max(1, rect.height)) * 100))
   }
   const up = () => {
-    window.removeEventListener('mousemove', move)
-    window.removeEventListener('mouseup', up)
-    localStorage.setItem('ferry.db.split', String(Math.round(split.value)))
+    stopSplitDrag = undefined
+    try { if (el?.hasPointerCapture?.(pointerId)) el.releasePointerCapture(pointerId) } catch { /* ignore */ }
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('pointermove', move)
+      window.removeEventListener('pointerup', up)
+      window.removeEventListener('pointercancel', up)
+      window.removeEventListener('blur', up)
+    }
+    try { localStorage.setItem('ferry.db.split', String(Math.round(split.value))) } catch { /* ignore */ }
   }
-  window.addEventListener('mousemove', move)
-  window.addEventListener('mouseup', up)
+  stopSplitDrag = up
+  window.addEventListener('pointermove', move)
+  window.addEventListener('pointerup', up)
+  window.addEventListener('pointercancel', up)
+  window.addEventListener('blur', up)
 }
 
 function resultLabel(r: DbResult, i: number) {
@@ -333,6 +353,7 @@ onMounted(() => {
   editor.focus()
 })
 onBeforeUnmount(() => {
+  stopSplitDrag?.()
   completionSeq++
   observer?.disconnect()
   editor?.view.destroy()
@@ -398,7 +419,7 @@ defineExpose({ focus: () => editor?.focus(), insert: (s: string) => { if (editor
     </div>
     <div class="body">
       <div class="editor" :style="{ height: split + '%' }"><div ref="host" class="cm" /></div>
-      <div class="splitter" @mousedown="startSplit" />
+      <div class="splitter" @pointerdown="startSplit" />
       <div class="results">
         <el-alert v-if="error" type="error" :closable="false" :title="error" class="err">
           <el-button v-if="!conn.readOnly && error.includes('请求超过 32 MiB')" size="small" @click="emit('importSql')">执行 SQL 文件…</el-button>

@@ -5,6 +5,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } 
 import { ElMessage } from 'element-plus'
 import { CaretTop, CaretBottom } from '@element-plus/icons-vue'
 import { cellText, closeOnOutside, type DbCell, type DbColumn } from '../../db'
+import { nextOverlayZIndex } from '../../overlayZIndex'
 
 const props = defineProps<{
   columns: DbColumn[]
@@ -91,18 +92,38 @@ const visible = computed(() => {
 })
 const padTop = computed(() => first.value * ROW)
 const padBottom = computed(() => (total.value - last.value) * ROW)
-// 换了一批数据（翻页、刷新）：回到最上面
+// 换了一批数据（翻页、刷新）：回到最上面并清理已失效的行选区、内联编辑和右键菜单
 watch(() => props.rows, () => {
   if (wrap.value) wrap.value.scrollTop = 0
   scrollTop.value = 0
+  editing.value = null
+  sel.value = null
+  selRows.value = new Set()
+  if (menu.value) {
+    menu.value = null
+    offMenu?.()
+  }
+  anchor = -1
+  endDrag()
 })
-/** 键盘移动选中的格子时，让它保持在看得见的地方 */
-function reveal(row: number, added: boolean) {
+/** 键盘移动选中的格子时，让它在纵向与横向都保持在看得见的地方 */
+function reveal(row: number, added: boolean, col?: number) {
   const el = wrap.value
   if (!el) return
   const y = HEAD + (added ? props.rows.length + row : row) * ROW
   if (y < el.scrollTop + HEAD) el.scrollTop = y - HEAD
   else if (y + ROW > el.scrollTop + el.clientHeight) el.scrollTop = y + ROW - el.clientHeight
+  if (col !== undefined && col >= 0 && col < widths.length) {
+    const stickyLeft = 52
+    let colLeft = stickyLeft
+    for (let i = 0; i < col; i++) colLeft += widths[i] ?? 0
+    const colRight = colLeft + (widths[col] ?? 0)
+    if (colLeft < el.scrollLeft + stickyLeft) {
+      el.scrollLeft = Math.max(0, colLeft - stickyLeft)
+    } else if (colRight > el.scrollLeft + el.clientWidth) {
+      el.scrollLeft = Math.max(0, colRight - el.clientWidth)
+    }
+  }
 }
 
 function cellClass(row: number, col: number, added: boolean) {
@@ -181,6 +202,7 @@ function pick(row: number, col: number, added: boolean, e: MouseEvent) {
   drag = { base, col, y: e.clientY, last: row, timer: 0 }
   window.addEventListener('mousemove', dragMove)
   window.addEventListener('mouseup', endDrag)
+  window.addEventListener('blur', endDrag)
 }
 function dragTo(clientY: number) {
   const d = drag
@@ -192,7 +214,7 @@ function dragTo(clientY: number) {
   sel.value = { row, col: d.col, added: false }
 }
 function dragMove(e: MouseEvent) {
-  if (!drag) return
+  if (!drag || (e.buttons & 1) === 0) { endDrag(); return }
   drag.y = e.clientY
   dragTo(e.clientY)
   if (!drag.timer) drag.timer = requestAnimationFrame(autoScroll)
@@ -215,10 +237,9 @@ function endDrag() {
   drag = null
   window.removeEventListener('mousemove', dragMove)
   window.removeEventListener('mouseup', endDrag)
+  window.removeEventListener('blur', endDrag)
 }
 onBeforeUnmount(endDrag)
-// 换了一批数据：之前选的行号不再对应原来的行
-watch(() => props.rows, () => { anchor = -1; endDrag() })
 
 async function startEdit(row: number, col: number, added: boolean) {
   if (!canEdit(col, added, row)) {
@@ -254,14 +275,16 @@ function onEditKey(e: KeyboardEvent) {
   }
 }
 
+const viewerOpen = ref(false)
 function openViewer(row: number, col: number, added: boolean) {
   const v = valueOf(row, col, added)
   viewer.value = { title: props.columns[col].name, text: v === undefined || v === null ? '' : cellText(v), row, col, added, editable: canEdit(col, added, row) }
+  viewerOpen.value = true
 }
 function saveViewer(setNull = false) {
   const vw = viewer.value
-  if (!vw) return
-  viewer.value = null
+  if (!vw || !viewerOpen.value) return
+  viewerOpen.value = false
   const v = setNull ? null : vw.text
   if (vw.added) emit('editAdded', vw.row, vw.col, v)
   else emit('edit', vw.row, vw.col, v)
@@ -300,12 +323,12 @@ async function fitMenu() {
   m.y = Math.max(4, Math.min(m.y, window.innerHeight - h - 4))
 }
 onBeforeUnmount(() => offMenu?.())
-const menu = ref<{ x: number; y: number; row: number; col: number; added: boolean } | null>(null)
+const menu = ref<{ x: number; y: number; z: number; row: number; col: number; added: boolean } | null>(null)
 function openMenu(e: MouseEvent, row: number, col: number, added: boolean) {
   e.preventDefault()
   if (!added && !selRows.value.has(row)) selRows.value = new Set([row])
   sel.value = { row, col, added }
-  menu.value = { x: e.clientX, y: e.clientY, row, col, added }
+  menu.value = { x: e.clientX, y: e.clientY, z: nextOverlayZIndex(), row, col, added }
   offMenu?.()
   offMenu = closeOnOutside((t) => !!menuEl.value?.contains(t), () => { menu.value = null })
   void fitMenu()
@@ -350,7 +373,7 @@ function onKey(e: KeyboardEvent) {
     if (e.key === 'ArrowLeft') col = Math.max(0, col - 1)
     if (e.key === 'ArrowRight') col = Math.min(props.columns.length - 1, col + 1)
     sel.value = { row, col, added: s.added }
-    reveal(row, s.added)
+    reveal(row, s.added, col)
     if (s.added) return
     if (e.shiftKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
       if (anchor < 0 || anchor >= baseRows.value) anchor = s.row
@@ -497,7 +520,7 @@ defineExpose({ selectedRows: () => [...selRows.value], clearSelection: () => { s
 
     <teleport to="body">
       <Transition name="el-zoom-in-top">
-        <ul v-if="menu" ref="menuEl" class="db-grid-menu" :style="{ left: menu.x + 'px', top: menu.y + 'px' }" @click.stop>
+        <ul v-if="menu" ref="menuEl" class="db-grid-menu" :style="{ left: menu.x + 'px', top: menu.y + 'px', zIndex: menu.z }" @click.stop>
           <li @click="menuDo('copy')">复制值</li>
           <li @click="menuDo('copy-row')">复制整行（制表符分隔）</li>
           <li @click="menuDo('copy-name')">复制列名</li>
@@ -511,7 +534,7 @@ defineExpose({ selectedRows: () => [...selRows.value], clearSelection: () => { s
       </Transition>
     </teleport>
 
-    <el-dialog :model-value="!!viewer" :title="viewer?.title" width="640px" append-to-body @close="viewer = null">
+    <el-dialog v-model="viewerOpen" :title="viewer?.title" width="640px" append-to-body @closed="!viewerOpen && (viewer = null)">
       <el-input v-if="viewer" v-model="viewer.text" type="textarea" :rows="16" :readonly="!viewer.editable" class="mono" />
       <template #footer>
         <el-button @click="prettyJson">格式化 JSON</el-button>
@@ -520,7 +543,7 @@ defineExpose({ selectedRows: () => [...selRows.value], clearSelection: () => { s
           <el-button @click="saveViewer(true)">设为 NULL</el-button>
           <el-button type="primary" @click="saveViewer()">改成这个值</el-button>
         </template>
-        <el-button v-else @click="viewer = null">关闭</el-button>
+        <el-button v-else @click="viewerOpen = false">关闭</el-button>
       </template>
     </el-dialog>
   </div>
@@ -710,7 +733,6 @@ td.editing {
 <style>
 .db-grid-menu {
   position: fixed;
-  z-index: 5000;
   margin: 0;
   padding: 4px 0;
   list-style: none;

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   Connection as ConnectionIcon,
   CopyDocument,
@@ -15,7 +15,8 @@ import {
   Search,
 } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
-import { call, type Connection, type ForwardInfo, type Inspect } from '../ferry'
+import { call, type AppStatus, type Connection, type ForwardInfo, type Inspect } from '../ferry'
+import { beginSample, configureCoverage, forgetCoverage, expired, complete, authorizedTargets } from '../projectCoverage'
 import {
   addTerminal,
   CONN_PREFIX,
@@ -38,6 +39,7 @@ import {
   type Task,
 } from '../state'
 import { speedTestDialog } from '../speedtest'
+import { useTaskList } from '../taskList'
 import { HOVER_DELAY } from '../ui'
 import {
   aggregateStackTypes,
@@ -72,12 +74,24 @@ const emit = defineEmits<{
 
 const tunnels = ref<ForwardInfo[]>([])
 const loadingTunnels = ref(false)
+const tunnelError = ref('')
+const tunnelLoaded = ref(false)
 const refreshing = ref(false)
 const connQuery = ref('')
 const connFilter = ref<ConnFilterMode>('all')
 const connView = ref<'table' | 'grid'>(uiPref('overview.connView') === 'grid' ? 'grid' : 'table')
-const taskFilter = ref<'all' | 'running' | 'failed'>('all')
 const now = ref(Date.now())
+
+const {
+  statusFilter: taskFilter,
+  filteredTasks,
+  visibleTasks,
+  hasMore: hasMoreTasks,
+  loadMore: loadMoreTasks,
+} = useTaskList(tasks)
+const taskListRef = ref<HTMLElement>()
+let taskListResize: ResizeObserver | undefined
+let fillingTasks = false
 
 const filesOpen = ref(false)
 const filesTarget = ref<{ target: string; title: string } | null>(null)
@@ -90,8 +104,11 @@ async function loadTunnels(silent = true): Promise<boolean> {
   loadingTunnels.value = true
   try {
     tunnels.value = (await call<ForwardInfo[]>(['forward', 'list'])) ?? []
+    tunnelError.value = ''
+    tunnelLoaded.value = true
     return true
   } catch (e) {
+    tunnelError.value = (e as Error).message || '读取失败'
     if (!silent) ElMessage.warning(`读取 SSH 隧道失败：${(e as Error).message}`)
     return false
   } finally {
@@ -99,16 +116,36 @@ async function loadTunnels(silent = true): Promise<boolean> {
   }
 }
 
-async function refreshProjectTraits(): Promise<void> {
-  await Promise.allSettled(
-    projects.value.map(async (p) => {
-      const info = await call<Inspect>(['inspect', '-c', p.path])
-      projectTraits[p.path] = {
-        types: info.apps.map((app) => app.type),
-        servers: info.targets.length,
-      }
-    }),
-  )
+async function refreshProjectTraits() {
+  let failed = false
+  const jobs: Array<() => Promise<void>> = []
+  await Promise.all(projects.value.map(async ({ path }) => {
+    try {
+      const info = await call<Inspect>(['inspect', '-c', path])
+      projectTraits[path] = { types: info.apps.map(a => a.type), servers: info.targets.length }
+      projectSummary[path] = configureCoverage(path, info)
+      for (const target of authorizedTargets(path)) jobs.push(async () => {
+        const finish = beginSample(path, target, projectSummary)
+        try {
+          finish((await call<AppStatus[]>(['status', target, '-c', path, '--background'])) ?? [])
+        } catch (e) {
+          if ((e as Error)?.message?.includes('没有连着服务器，不自动连接')) return
+          finish()
+          failed = true
+        }
+      })
+    } catch {
+      failed = true
+      forgetCoverage(path)
+      delete projectSummary[path]
+      delete projectTraits[path]
+    }
+  }))
+  let next = 0
+  await Promise.all(Array.from({ length: Math.min(3, jobs.length) }, async () => {
+    while (next < jobs.length) await jobs[next++]()
+  }))
+  return !failed
 }
 
 /** 点击右上角刷新：同步重读隧道、独立连接、任务记录、项目本地特征与时间戳，并给出明确反馈。 */
@@ -117,13 +154,14 @@ async function refreshOverview() {
   refreshing.value = true
   const failures: string[] = []
   try {
-    const [tunnelsOk, connsRes, tasksRes] = await Promise.all([
+    const [tunnelsOk, connsRes, tasksRes, projectOK] = await Promise.all([
       loadTunnels(true),
       loadConnections().then(() => true, () => false),
       loadTaskHistory().then(() => true, () => false),
       refreshProjectTraits(),
     ])
     if (!tunnelsOk) failures.push('SSH 隧道')
+    if (!projectOK) failures.push('项目或服务器状态')
     if (!connsRes) failures.push('独立连接')
     if (!tasksRes) failures.push('任务记录')
     now.value = Date.now()
@@ -144,6 +182,50 @@ watch(
   },
 )
 
+function onTaskListScroll() {
+  const box = taskListRef.value
+  if (box && box.scrollTop > 0 && box.scrollHeight - box.scrollTop - box.clientHeight <= 80) {
+    loadMoreTasks()
+  }
+}
+
+// 大窗口或列表较短不足一屏时补齐，避免没有滚动条而无法触发滚动加载。
+async function fillTaskViewport() {
+  if (fillingTasks) return
+  fillingTasks = true
+  try {
+    await nextTick()
+    const box = taskListRef.value
+    while (box && box.clientHeight > 0 && box.scrollHeight <= box.clientHeight && hasMoreTasks.value) {
+      loadMoreTasks()
+      await nextTick()
+    }
+  } finally {
+    fillingTasks = false
+  }
+}
+
+watch(taskListRef, (box) => {
+  taskListResize?.disconnect()
+  if (box) {
+    taskListResize = new ResizeObserver(() => {
+      void fillTaskViewport()
+    })
+    taskListResize.observe(box)
+    void fillTaskViewport()
+  }
+})
+
+watch(taskFilter, async () => {
+  await nextTick()
+  if (taskListRef.value) taskListRef.value.scrollTop = 0
+  void fillTaskViewport()
+})
+
+watch(visibleTasks, () => {
+  void fillTaskViewport()
+})
+
 let clockTimer: number | undefined
 onMounted(() => {
   void loadTunnels()
@@ -153,13 +235,15 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   if (clockTimer !== undefined) clearInterval(clockTimer)
+  taskListResize?.disconnect()
 })
 
 const shortcutHint = computed(() =>
   typeof navigator !== 'undefined' && /mac/i.test(navigator.platform || navigator.userAgent) ? '⌘ K' : 'Ctrl K',
 )
 
-const health = computed(() => computeProjectHealth(projects.value, projectSummary))
+const health = computed(() => computeProjectHealth(projects.value, projectSummary, now.value))
+const tunnelCount = computed(() => tunnelError.value || !tunnelLoaded.value ? '—' : tunnels.value.length)
 const runningTasks = computed(() => tasks.filter((t) => t.status === 'running').length)
 const failedTasks = computed(() => tasks.filter((t) => t.status === 'failed').length)
 const openTermsCount = computed(
@@ -198,14 +282,6 @@ const filteredConnections = computed(() =>
 const hasConnFilter = computed(() => connQuery.value.trim().length > 0 || connFilter.value !== 'all')
 
 const projectLatestTasks = computed(() => latestTaskByProject(tasks, projects.value))
-
-const filteredTasks = computed(() =>
-  tasks.filter((t) => {
-    if (taskFilter.value === 'running') return t.status === 'running'
-    if (taskFilter.value === 'failed') return t.status === 'failed'
-    return true
-  }),
-)
 
 const taskEmptyText = computed(() => {
   if (taskFilter.value === 'running') return '当前没有运行中的任务。'
@@ -317,13 +393,13 @@ function clearConnFilters() {
           >
             <span class="ov-pulse-dot" :class="{ pulse: health.state === 'healthy' }" />
             <template v-if="health.state === 'healthy'">
-              {{ health.up }}/{{ health.total }} 实例健康
+              {{ health.up }}/{{ health.total }} 实例运行中
             </template>
             <template v-else-if="health.state === 'degraded'">
               {{ health.up }}/{{ health.total }} 实例运行中
             </template>
             <template v-else>
-              {{ projects.length }} 个项目待巡检
+              已读 {{ health.detected }}/{{ projects.length }} 个项目 · 状态未核全
             </template>
           </span>
         </div>
@@ -338,7 +414,7 @@ function clearConnFilters() {
         </button>
         <el-button class="ov-head-btn" :icon="Monitor" @click="emit('newConn')">新建连接</el-button>
         <el-button class="ov-head-btn" type="primary" :icon="Plus" @click="emit('newProject')">新建项目</el-button>
-        <el-tooltip :show-after="HOVER_DELAY" content="刷新工作台数据" placement="bottom">
+        <el-tooltip :show-after="HOVER_DELAY" content="刷新本机数据、隧道和本次已成功读取过的服务器（最多同时 3 台）" placement="bottom">
           <el-button
             class="ov-head-btn icon-only"
             :icon="Refresh"
@@ -390,7 +466,7 @@ function clearConnFilters() {
         <button type="button" class="ov-metric" @click="emit('openTunnels')">
           <span class="ov-metric-label">SSH 隧道</span>
           <strong class="ov-metric-val" :class="{ muted: tunnels.length === 0, primary: tunnels.length > 0 }">
-            {{ tunnels.length }}
+            {{ tunnelCount }}
           </strong>
         </button>
 
@@ -441,8 +517,8 @@ function clearConnFilters() {
               role="button"
               tabindex="0"
               @click="selectProject(p.path)"
-              @keydown.enter="selectProject(p.path)"
-              @keydown.space.prevent="selectProject(p.path)"
+              @keydown.self.enter="selectProject(p.path)"
+              @keydown.self.space.prevent="selectProject(p.path)"
             >
               <div class="ov-proj-top">
                 <div class="ov-proj-ident">
@@ -466,13 +542,17 @@ function clearConnFilters() {
                 <el-tag
                   v-if="projectSummary[p.path]"
                   size="small"
-                  :type="projectSummary[p.path].up === projectSummary[p.path].total && projectSummary[p.path].total > 0 ? 'success' : 'warning'"
+                  :type="complete(projectSummary[p.path], now) && projectSummary[p.path].total > 0 && projectSummary[p.path].up === projectSummary[p.path].total ? 'success' : 'warning'"
                 >
-                  {{ projectSummary[p.path].up }}/{{ projectSummary[p.path].total }} 运行中
+                  已查 {{ projectSummary[p.path].checked }}/{{ projectSummary[p.path].expected }} 台
+                  <template v-if="projectSummary[p.path].failed"> · {{ projectSummary[p.path].failed }} 失败</template>
+                  <template v-if="projectSummary[p.path].total"> · {{ projectSummary[p.path].up }}/{{ projectSummary[p.path].total }} 运行中</template>
                 </el-tag>
                 <el-tag v-else size="small" type="info">未检测</el-tag>
               </div>
-
+              <div v-if="projectSummary[p.path]?.at" class="muted small">
+                {{ expired(projectSummary[p.path], now) ? '已过期' : '最早检查' }} · {{ new Date(projectSummary[p.path].at).toLocaleString() }}
+              </div>
               <!-- 聚合去重后的技术栈胶囊 -->
               <div v-if="aggregateStackTypes(projectTraits[p.path]?.types).length" class="ov-stack-row">
                 <span
@@ -517,13 +597,15 @@ function clearConnFilters() {
           <div class="ov-panel-title">
             <el-icon><ConnectionIcon /></el-icon>
             <h3>SSH 隧道</h3>
-            <span class="ov-count-badge mono">{{ tunnels.length }}</span>
+            <span class="ov-count-badge mono">{{ tunnelCount }}</span>
           </div>
           <el-button link size="small" type="primary" @click="emit('openTunnels')">管理隧道</el-button>
         </div>
 
         <div class="ov-panel-body ov-tunnel-body">
-          <div v-if="!tunnels.length" class="ov-tunnel-empty">
+          <div v-if="tunnelError" role="alert">读取隧道失败，状态未知。{{ tunnelError }}</div>
+          <div v-else-if="!tunnelLoaded">正在读取隧道…</div>
+          <div v-else-if="!tunnels.length" class="ov-tunnel-empty">
             <div class="ov-tunnel-empty-text">
               <div class="ov-tunnel-empty-title">暂无运行中隧道</div>
               <div class="ov-tunnel-empty-sub">支持本地转发 (-L)、反向 (-R) 与 SOCKS5 (-D)</div>
@@ -537,6 +619,9 @@ function clearConnFilters() {
               :key="t.id || `${t.kind}:${t.local}`"
               class="ov-tunnel-item"
               @click="emit('openTunnels')"
+              role="button" tabindex="0"
+              @keydown.self.enter="emit('openTunnels')"
+              @keydown.self.space.prevent="emit('openTunnels')"
             >
               <div class="ov-tunnel-row-top">
                 <div class="ov-tunnel-ident">
@@ -641,8 +726,8 @@ function clearConnFilters() {
             role="button"
             tabindex="0"
             @click="selectProject(CONN_PREFIX + c.name)"
-            @keydown.enter="selectProject(CONN_PREFIX + c.name)"
-            @keydown.space.prevent="selectProject(CONN_PREFIX + c.name)"
+            @keydown.self.enter="selectProject(CONN_PREFIX + c.name)"
+            @keydown.self.space.prevent="selectProject(CONN_PREFIX + c.name)"
           >
             <span
               class="ov-conn-dot"
@@ -704,8 +789,8 @@ function clearConnFilters() {
             role="button"
             tabindex="0"
             @click="selectProject(CONN_PREFIX + c.name)"
-            @keydown.enter="selectProject(CONN_PREFIX + c.name)"
-            @keydown.space.prevent="selectProject(CONN_PREFIX + c.name)"
+            @keydown.self.enter="selectProject(CONN_PREFIX + c.name)"
+            @keydown.self.space.prevent="selectProject(CONN_PREFIX + c.name)"
           >
             <div class="ov-tile-top">
               <span class="ov-conn-name" :title="c.title">{{ c.title }}</span>
@@ -785,12 +870,20 @@ function clearConnFilters() {
             <span class="muted">{{ taskEmptyText }}</span>
           </div>
 
-          <ul v-else class="ov-task-list">
+          <ul
+            v-else
+            ref="taskListRef"
+            class="ov-task-list"
+            @scroll.passive="onTaskListScroll"
+          >
             <li
-              v-for="tk in filteredTasks"
+              v-for="tk in visibleTasks"
               :key="tk.id"
               class="ov-task-item"
               @click="openTask(tk)"
+              role="button" tabindex="0"
+              @keydown.self.enter="openTask(tk)"
+              @keydown.self.space.prevent="openTask(tk)"
             >
               <div class="ov-task-top">
                 <div class="ov-task-left">
@@ -846,15 +939,22 @@ function clearConnFilters() {
                   耗时 {{ formatDurationMs(tk.startedAt, tk.endedAt, now) }}
                 </span>
                 <button
-                  v-if="tk.retry"
+                  v-if="tk.retry && (tk.status === 'failed' || tk.status === 'interrupted')"
                   type="button"
                   class="ov-retry-btn"
                   @click.stop="tk.retry?.()"
                 >
                   <el-icon><RefreshRight /></el-icon>
-                  <span>重跑</span>
+                  <span>{{ tk.operation === 'db backup' ? '仅重做备份，不还原' : '重试' }}</span>
                 </button>
               </div>
+            </li>
+            <li class="ov-task-end">
+              <template v-if="hasMoreTasks">
+                <span>已加载 {{ visibleTasks.length }}/{{ filteredTasks.length }}，向下滚动加载更多</span>
+                <el-button link type="primary" size="small" @click="loadMoreTasks">继续加载</el-button>
+              </template>
+              <span v-else>已加载全部 {{ filteredTasks.length }} 个任务</span>
             </li>
           </ul>
         </div>
@@ -1493,6 +1593,9 @@ function clearConnFilters() {
 }
 
 /* ---------------- Row 2 Left：独立 SSH 紧凑列表（严格定列齐平、单行等高） ---------------- */
+.ov-quad-conns {
+  container-type: inline-size;
+}
 .ov-conn-table {
   display: flex;
   flex-direction: column;
@@ -1510,7 +1613,7 @@ function clearConnFilters() {
   cursor: pointer;
   transition: background-color 0.14s;
 }
-@media (max-width: 720px) {
+@container (max-width: 580px) {
   .ov-conn-row {
     grid-template-columns: 8px minmax(0, 1fr) auto;
   }
@@ -1700,6 +1803,17 @@ function clearConnFilters() {
   position: absolute;
   inset: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.ov-task-end {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 10px 12px 12px;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--el-text-color-placeholder);
 }
 @media (max-width: 1020px) {
   .ov-tasks-scroll-wrap {

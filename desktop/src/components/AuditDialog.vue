@@ -1,14 +1,14 @@
 <script setup lang="ts">
 import LoadingBlock from './LoadingBlock.vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElPagination, type TableInstance } from 'element-plus'
+import 'element-plus/es/components/pagination/style/css'
 import { Download } from '@element-plus/icons-vue'
 import { AUDIT_GROUPS, auditKindText, time, type AuditEntry } from '../ferry'
 import { auditArgs, auditExportArgs, type AuditPage, type AuditSnapshot } from '../auditSnapshot'
 import { readCall, ReadCanceled, useReadRequests } from '../readRequests'
 import { pickSaveFile, reveal } from '../platform'
 import { PAGE_SIZES, usePager } from '../pager'
-import type { TableInstance } from 'element-plus'
 
 const props = defineProps<{ config: string; target: string }>()
 const emit = defineEmits<{ close: [] }>()
@@ -58,10 +58,15 @@ async function load(more = false) {
     })
     const cmd = [...base, '--limit', '500']
     if (prev?.next) cmd.push('--cursor', prev.next)
-    const data = await reads.run('audit', s => readCall<AuditPage>(cmd, s))
+    if (!prev && where.value === 'local') cmd.push('--audit-preview')
+    const data = await reads.run('audit', (s, control) => readCall<AuditPage>(cmd, s, {}, line => {
+      control.onLine(line)
+      if (seq === request && !prev && line.kind === 'audit-preview' && Array.isArray(line.data)) rows.value = line.data
+    }))
     if (seq !== request) return
     if (!data?.start || (prev && prev.start !== data.start)) throw Error('审计快照已失效，请刷新')
     snapshot.value = { args: base, start: data.start, next: data.next, total: data.total }
+    if (!prev) rows.value = []
     const before = rows.value.length
     rows.value.push(...data.items)
     if (prev) page.value = Math.floor(before / pageSize.value) + 1
@@ -91,6 +96,7 @@ watch(query, () => {
   request++
   reads.cancel('audit')
   snapshot.value = undefined
+  rows.value = []
   loading.value = true
   if (queryTimer) clearTimeout(queryTimer)
   queryTimer = setTimeout(() => void load(), 260)
@@ -151,13 +157,14 @@ async function exportCsv(all: boolean) {
         <template v-else>记在这台电脑上，只有在这台电脑上做的。</template>
         终端记录开关，文件记录路径和大小。新版 SQL 写入审计记录语句摘要和执行结果。
         <span v-if="snapshot">已加载 {{ rows.length }} / {{ snapshot.total }} 条。刷新可查看新增记录。</span>
+        <span v-else-if="loading && rows.length">最近追加记录预览，正在核对时间顺序并统计全部匹配记录…</span>
         <el-button v-if="snapshot?.next" link type="primary" :disabled="loading || exporting" @click="load(true)">加载更多</el-button>
       </p>
       <el-alert v-if="error" type="error" :title="error" :closable="false" show-icon>
         <el-button link type="primary" @click="load()">重新读取</el-button>
         <el-button v-if="where === 'server'" link type="primary" @click="where = 'local'">看这台电脑上记的</el-button>
       </el-alert>
-      <LoadingBlock v-if="loading" :text="where === 'server' ? `正在连接 ${target}，读取审计记录…` : '正在读取…'" :rows="10" min-height="56vh" />
+      <LoadingBlock v-if="loading && !rows.length" :text="where === 'server' ? `正在连接 ${target}，读取审计记录…` : '正在读取…'" :rows="10" min-height="56vh" />
       <el-table v-else-if="!error" ref="table" :data="paged" size="small" border height="52vh" empty-text="这段时间没有记录">
         <el-table-column type="expand" width="36">
           <template #default="{ row }">

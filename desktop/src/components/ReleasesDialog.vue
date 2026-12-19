@@ -59,7 +59,7 @@ const hasFiles = computed(() => (data.value?.releases ?? []).some((r) => r.files
 const hasKept = computed(() => (data.value?.releases ?? []).some((r) => r.kept?.length))
 
 function rowClass({ row }: { row: ReleaseInfo }) {
-  return row.current ? 'current-row' : ''
+  return row.current ? 'active-release-row' : ''
 }
 </script>
 
@@ -162,7 +162,7 @@ function rowClass({ row }: { row: ReleaseInfo }) {
 .releases :deep(.cell) {
   white-space: nowrap;
 }
-:deep(.current-row) {
-  background: var(--el-color-success-light-9);
+:deep(.active-release-row td.el-table__cell) {
+  background-color: var(--el-color-success-light-9);
 }
 </style>

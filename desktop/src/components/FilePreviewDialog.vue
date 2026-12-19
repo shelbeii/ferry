@@ -3,9 +3,10 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { CopyDocument, Download, EditPen, Finished, Picture, Refresh, Search } from '@element-plus/icons-vue'
 import { Compartment, EditorState } from '@codemirror/state'
-import { EditorView, drawSelection, highlightSpecialChars, keymap, lineNumbers } from '@codemirror/view'
+import { EditorView, drawSelection, highlightSpecialChars, keymap, lineNumbers, tooltips } from '@codemirror/view'
 import { defaultKeymap, history, historyKeymap } from '@codemirror/commands'
-import { highlightSelectionMatches, openSearchPanel, search, searchKeymap } from '@codemirror/search'
+import { highlightSelectionMatches, openSearchPanel, searchKeymap } from '@codemirror/search'
+import { ferrySearch } from '../editor/searchPanel'
 import { bytes, ferry, FerryError, isSecretKind, type FilePreview, type Running } from '../ferry'
 import { fileHighlightExtensions } from '../fileHighlight'
 import { diffHunks } from '../editor/configDoc'
@@ -21,7 +22,7 @@ export interface PreviewTransfer {
 }
 
 const props = withDefaults(
-  defineProps<{ config: string; target: string; path: string; readArgs?: string[]; saveArgs?: string[]; downloadable?: boolean; asSudo?: boolean; transfer?: PreviewTransfer }>(),
+  defineProps<{ config: string; target: string; path: string; line?: number; readArgs?: string[]; saveArgs?: string[]; downloadable?: boolean; asSudo?: boolean; transfer?: PreviewTransfer }>(),
   { downloadable: true },
 )
 const readAsSudo = ref(false)
@@ -30,7 +31,7 @@ const tailMode = ref(false)
 const canTail = computed(() => !props.readArgs)
 const transferPercent = computed(() => (props.transfer && props.transfer.total > 0 ? Math.min(100, Math.round((props.transfer.done / props.transfer.total) * 100)) : 0))
 const fileArgs = (args: string[]) => [...args, '-c', props.config, ...(elevated.value ? ['--as-sudo'] : [])]
-const emit = defineEmits<{ close: []; download: [asSudo: boolean]; saved: [] }>()
+const emit = defineEmits<{ close: []; download: [asSudo: boolean]; saved: []; reviewed: [doc: FilePreview] }>()
 const visible = ref(true)
 const name = computed(() => props.path.split('/').pop() || props.path)
 const loading = ref(false)
@@ -125,6 +126,7 @@ async function load() {
     if (at !== seq) return
     if (!result) throw new Error('文件读取失败')
     data.value = result
+    emit('reviewed', result)
     draft.value = normalize(result.content)
   } catch (e) {
     if (at !== seq || e instanceof ReadCanceled) return
@@ -156,30 +158,33 @@ async function load() {
           if (update.docChanged) { draft.value = update.state.doc.toString(); saved.value = false }
         }),
         lineNumbers(), drawSelection(), highlightSpecialChars(), highlightSelectionMatches(),
+        tooltips({ parent: document.body }),
         keymap.of([{ key: 'Mod-s', run: () => { save(); return true } }, ...searchKeymap, ...defaultKeymap, ...historyKeymap]),
-        search({ top: true }),
-        EditorState.phrases.of({ Find: '查找', Replace: '替换为', replace: '替换', 'replace all': '全部替换', next: '下一个', previous: '上一个', all: '全选匹配', 'match case': '区分大小写', regexp: '正则', 'by word': '全词', close: '关闭查找', 'current match': '当前匹配', 'on line': '所在行' }),
+        ferrySearch(),
         wrapping.of(wrap.value ? EditorView.lineWrapping : []),
-        highlightMode.of(fileHighlightExtensions(props.path, isDark())),
         EditorView.theme({
           '&': { height: '100%', color: 'var(--el-text-color-primary)', backgroundColor: 'var(--el-bg-color)' },
           '&.cm-focused': { outline: 'none' },
           '.cm-scroller': { overflow: 'auto', fontFamily: "'SF Mono', Menlo, Monaco, 'Cascadia Mono', Consolas, monospace", fontSize: '13px', lineHeight: '1.65' },
           '.cm-content': { padding: '10px 0' },
-          '.cm-gutters': { backgroundColor: 'var(--el-fill-color-light)', color: 'var(--el-text-color-secondary)', borderRight: '1px solid var(--el-border-color-lighter)' },
+          '.cm-gutters': { backgroundColor: 'var(--el-fill-color-lighter)', color: 'var(--el-text-color-secondary)', borderRight: '1px solid var(--ferry-stroke)' },
           '.cm-panels': { backgroundColor: 'var(--el-fill-color-light)', color: 'var(--el-text-color-primary)' },
-          '.cm-textfield, .cm-button': { background: 'var(--el-bg-color)', color: 'var(--el-text-color-primary)', border: '1px solid var(--el-border-color)', borderRadius: '4px' },
-          '.cm-searchMatch': { backgroundColor: '#ffcc0040' },
-          '.cm-searchMatch-selected': { backgroundColor: '#ff990080' },
-          '&.cm-focused .cm-selectionBackground, .cm-selectionBackground, ::selection': { backgroundColor: 'var(--el-color-primary-light-7)' },
           // CodeMirror 基础主题的光标写死黑色，深色主题下看不见
           '.cm-cursor, .cm-dropCursor': { borderLeftColor: 'var(--el-text-color-primary)' },
         }),
+        highlightMode.of(fileHighlightExtensions(props.path, isDark())),
       ],
     }),
   })
   if (data.value?.tail && editor.state.doc.length > 0) {
     editor.dispatch({ effects: EditorView.scrollIntoView(editor.state.doc.length) })
+  } else if (props.line && props.line > 0 && editor.state.doc.lines > 0) {
+    const targetLine = Math.min(props.line, editor.state.doc.lines)
+    const lineInfo = editor.state.doc.line(targetLine)
+    editor.dispatch({
+      selection: { anchor: lineInfo.from, head: lineInfo.to },
+      effects: EditorView.scrollIntoView(lineInfo.from, { y: 'center' }),
+    })
   }
 }
 
@@ -249,6 +254,7 @@ async function save() {
     if (at !== seq) return
     if (!result.ok || !result.data) throw new FerryError(result.error || '保存失败', result.detail)
     data.value = result.data
+    emit('reviewed', result.data)
     // 保存保留原文件的编码和换行；编辑器内部统一用 LF。
     draft.value = normalize(result.data.content)
     saved.value = true
@@ -366,7 +372,7 @@ onBeforeUnmount(() => {
       <el-button link type="primary" :disabled="saving" @click="refresh">重新读取</el-button>
     </el-alert>
     <el-alert v-if="data?.readOnly" :title="data.readOnly" type="info" :closable="false" class="preview-notice" />
-    <div v-loading="loading" class="preview-body" element-loading-text="正在读取文件…">
+    <div v-loading="loading && !data" class="preview-body ferry-refresh-host" :class="{ 'ferry-refresh-shimmer': loading && !!data }" element-loading-text="正在读取文件…">
       <div v-if="error" class="preview-message" role="alert"><el-alert :title="error" type="error" :closable="false" show-icon /><el-button v-if="canReadAsSudo" type="primary" @click="retryWithSudo">以 sudo 查看</el-button><el-button v-else @click="load">重试</el-button></div>
       <div v-else-if="data?.unsupported" class="preview-message"><el-empty description="暂不支持预览此文件"><p class="muted">{{ data.unsupported }}</p><el-button v-if="downloadable" :icon="Download" :disabled="!!transfer" @click="emit('download', !!elevated)">下载文件</el-button></el-empty></div>
       <div v-else-if="isImage" class="preview-image-wrap">

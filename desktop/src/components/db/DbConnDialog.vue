@@ -14,7 +14,9 @@ import { saveDbConn, testDbConn, connFromSoftware, isDbSoftware, defaultPort, de
 const props = defineProps<{ conn: (Partial<DbConn> & { from?: DbFrom }) | null }>()
 const emit = defineEmits<{ close: []; saved: [conn: DbConn] }>()
 
-const editing = computed(() => !!props.conn?.id)
+const open = ref(!!props.conn)
+const shownConn = ref(props.conn)
+const editing = computed(() => !!shownConn.value?.id)
 const blank = () => ({
   name: '',
   kind: 'mysql' as DbKind,
@@ -126,7 +128,7 @@ function fill(c: Partial<DbConn>) {
 
 // ---------------------------------------------------------------- 从「软件」页来的
 
-const from = computed(() => (props.conn?.id ? undefined : props.conn?.from))
+const from = computed(() => (shownConn.value?.id ? undefined : shownConn.value?.from))
 const credLoading = ref(false)
 const credMsg = ref<{ ok: boolean; text: string } | null>(null)
 const pwInput = ref<{ focus: () => void }>()
@@ -236,18 +238,22 @@ async function probeDirect() {
 }
 
 watch(() => props.conn, (c) => {
+  open.value = !!c
+  autoSeq++
+  credSeq++
+  probeSeq++
+  if (!c) return
+  shownConn.value = c
   testMsg.value = null
   credMsg.value = null
   probe.value = null
   auto.value = null
-  autoSeq++
   credFilled = false
   serverVerified = false
-  credSeq++
   f.password = ''
   Object.assign(f, blank())
-  if (c) fill(c)
-  const fr = c && !c.id ? c.from : undefined
+  fill(c)
+  const fr = !c.id ? c.from : undefined
   if (fr) {
     // 默认直接连；直接连不上（只在服务器本机监听、端口只在容器里）的经服务器连
     f.via = !fr.endpoint.direct
@@ -255,7 +261,7 @@ watch(() => props.conn, (c) => {
     applyMode()
     void loadCreds(fr)
   }
-  if (c?.via || !c?.id) void loadServers()
+  if (c.via || !c.id) void loadServers()
 }, { immediate: true })
 
 watch(() => f.kind, (k, old) => {
@@ -305,10 +311,10 @@ const autoName = computed(() => {
 function payload(): Partial<DbConn> {
   const remoteSQLite = isSQLite.value && f.via
   const common = {
-    id: props.conn?.id,
+    id: shownConn.value?.id,
     name: f.name.trim() || autoName.value,
     kind: f.kind,
-    color: props.conn?.color,
+    color: shownConn.value?.color,
     readOnly: remoteSQLite ? true : f.readOnly,
     ai: f.ai,
     aiWrite: f.ai && !f.readOnly && !remoteSQLite && f.aiWrite,
@@ -353,7 +359,7 @@ function check(): string {
   if (isRedis.value && f.database.trim() && !/^(db)?\d+$/i.test(f.database.trim())) return '库编号要填数字（0、1、2……）'
   if (!(Number(f.port) > 0)) return '请填端口'
   if (useAIAccount.value && !f.aiUser.trim()) return '请填 AI 用的账号'
-  if (useAIAccount.value && !f.aiPassword && !(editing.value && props.conn?.aiUser === f.aiUser.trim())) return '请填 AI 用的账号的密码'
+  if (useAIAccount.value && !f.aiPassword && !(editing.value && shownConn.value?.aiUser === f.aiUser.trim())) return '请填 AI 用的账号的密码'
   return ''
 }
 
@@ -392,19 +398,28 @@ async function save() {
   if (err) return (testMsg.value = { ok: false, text: err })
   busy.value = true
   try {
-    const saved = await saveDbConn(payload(), !isSQLite.value && f.password || undefined, useAIAccount.value && f.aiPassword || undefined)
-    ElMessage.success(editing.value ? '已保存' : '已添加')
+    const { saved, warning } = await saveDbConn(payload(), !isSQLite.value && f.password || undefined, useAIAccount.value && f.aiPassword || undefined)
+    if (warning) ElMessage.warning('连接已保存。' + warning)
+    else ElMessage.success(editing.value ? '已保存' : '已添加')
     emit('saved', saved)
+    open.value = false
   } catch (e) {
     testMsg.value = { ok: false, text: (e as Error).message }
   } finally {
     busy.value = false
   }
 }
+function onClosed() {
+  if (open.value) return
+  f.password = ''
+  f.aiPassword = ''
+  shownConn.value = null
+  emit('close')
+}
 </script>
 
 <template>
-  <el-dialog :model-value="!!conn" :title="editing ? '修改数据库连接' : '新建数据库连接'" width="600px" append-to-body :close-on-click-modal="false" @close="emit('close')">
+  <el-dialog v-model="open" :title="editing ? '修改数据库连接' : '新建数据库连接'" width="600px" append-to-body :close-on-click-modal="false" @closed="onClosed">
     <el-form label-width="96px" size="default" @submit.prevent>
       <el-form-item label="数据库">
         <el-select v-model="f.kind" class="grow">
@@ -554,7 +569,7 @@ async function save() {
         <GlassToggle v-if="f.ai && !isSQLite" v-model="f.aiOwn">AI 用单独的账号（建议给 AI 建一个只能查询的账号）</GlassToggle>
         <div v-if="useAIAccount" class="ai-account">
           <el-input v-model="f.aiUser" :placeholder="isRedis ? 'ACL 用户名' : '账号'" class="grow" />
-          <el-input v-model="f.aiPassword" type="password" show-password :placeholder="editing && props.conn?.aiUser ? '密码（不改就留空）' : '密码'" autocomplete="new-password" class="grow" />
+          <el-input v-model="f.aiPassword" type="password" show-password :placeholder="editing && shownConn?.aiUser ? '密码（不改就留空）' : '密码'" autocomplete="new-password" class="grow" />
         </div>
         <div v-if="useAIAccount" class="note">AI 查询和修改都用这个账号，权限由数据库控制，密码存在系统凭据库里。</div>
         <GlassToggle v-if="f.ai" v-model="f.aiWrite" :disabled="f.readOnly">{{ isRedis ? '允许 AI 修改（加、改、删键和里面的数据）' : isMongo ? '允许 AI 修改（增删改文档，创建、重命名和删除集合）' : '允许 AI 修改（插入、修改、删除数据，建表改表）' }}</GlassToggle>
@@ -575,7 +590,7 @@ async function save() {
     <el-alert v-if="testMsg" :type="testMsg.ok ? 'success' : 'error'" :closable="false" :title="testMsg.text" class="msg" />
     <template #footer>
       <el-button :loading="testing" @click="test">测试连接</el-button>
-      <el-button @click="emit('close')">取消</el-button>
+      <el-button @click="open = false">取消</el-button>
       <el-button type="primary" :loading="busy" @click="save">保存</el-button>
     </template>
   </el-dialog>

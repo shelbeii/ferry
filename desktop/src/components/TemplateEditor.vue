@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { ref } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElCollapse, ElCollapseItem, ElMessage } from 'element-plus'
+import 'element-plus/es/components/collapse/style/css'
+import 'element-plus/es/components/collapse-item/style/css'
 import GlassButton from './glass/GlassButton.vue'
 import { call } from '../ferry'
 
@@ -8,6 +10,7 @@ import { call } from '../ferry'
 const props = defineProps<{ content: string; title: string }>()
 const emit = defineEmits<{ close: []; saved: [] }>()
 
+const visible = ref(true)
 const text = ref(props.content)
 const error = ref('')
 const okMsg = ref('')
@@ -23,7 +26,7 @@ async function run(action: 'check' | 'save') {
     if (action === 'save') {
       ElMessage.success(`模板 ${t.id}（${t.name}）已保存`)
       emit('saved')
-      emit('close')
+      visible.value = false
     } else {
       okMsg.value = `没有问题：${t.id}（${t.name}）`
     }
@@ -36,7 +39,7 @@ async function run(action: 'check' | 'save') {
 </script>
 
 <template>
-  <el-dialog :model-value="true" :title="title" width="900px" top="4vh" class="fit-dialog" append-to-body :close-on-click-modal="false" @close="emit('close')">
+  <el-dialog v-model="visible" :title="title" width="900px" top="4vh" class="fit-dialog" append-to-body :close-on-click-modal="false" @closed="emit('close')">
     <el-input v-model="text" type="textarea" :rows="24" class="mono editor" spellcheck="false" />
     <el-alert v-if="error" type="error" :title="error" :closable="false" show-icon class="msg" />
     <el-alert v-if="okMsg" type="success" :title="okMsg" :closable="false" show-icon class="msg" />
@@ -70,7 +73,7 @@ async function run(action: 'check' | 'save') {
       </el-collapse-item>
     </el-collapse>
     <template #footer>
-      <GlassButton @click="emit('close')">取消</GlassButton>
+      <GlassButton @click="visible = false">取消</GlassButton>
       <GlassButton :loading="busy" @click="run('check')">检查</GlassButton>
       <GlassButton tone="primary" :loading="busy" @click="run('save')">保存</GlassButton>
     </template>

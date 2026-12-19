@@ -16,7 +16,8 @@ import { Key, Refresh } from '@element-plus/icons-vue'
 import { FerryError, type MonitorMetricsResult } from '../ferry'
 import { readCall, ReadCanceled, useReadRequests } from '../readRequests'
 import { useManualRefresh } from '../manualRefresh'
-import { appSettings, secretRequest, trustRequest, trustedTick } from '../state'
+import { appSettings, secretRequest, selinuxRequest, selinuxTick, trustRequest, trustedTick } from '../state'
+import { selinuxSummary } from '../selinux'
 import { capacity, percentText, serverInfoCards, uptimeText, usageClass, usagePercent, visibleMounts } from '../serverinfo'
 import LoadingBlock from './LoadingBlock.vue'
 import ResourceTrend from './ResourceTrend.vue'
@@ -81,6 +82,18 @@ const readAt = computed(() => cache[key.value]?.at)
 const readTime = computed(() => readAt.value === undefined ? '' : new Date(readAt.value).toLocaleTimeString('zh-CN', { hour12: false }))
 const autoTip = computed(() => interval.value < 0 ? '自动刷新已关闭' : !props.connected ? '连接已断开，自动刷新已暂停' : `每 ${interval.value} 分钟自动刷新`)
 const serverTime = computed(() => report.value?.now ? new Date(report.value.now * 1000).toISOString().replace('T', ' ').replace('.000Z', ' UTC') : '—')
+const seView = computed(() => selinuxSummary(report.value?.selinux))
+function openSELinux() {
+  const k = key.value
+  selinuxRequest.value = {
+    config: props.config,
+    target: props.target,
+    status: report.value?.selinux,
+    onUpdated: (st) => {
+      if (cache[k]) cache[k].report = { ...cache[k].report, selinux: st }
+    },
+  }
+}
 
 let timer: ReturnType<typeof setInterval> | undefined
 async function load(background = false, signal?: AbortSignal, onActivity?: () => void) {
@@ -117,6 +130,7 @@ watch(key, (_, previous) => {
   if (!cached || (interval.value > 0 && Date.now() - cached.at >= interval.value * 60_000)) load()
 }, { immediate: true })
 watch(trustedTick, () => errors[key.value] && props.active && load())
+watch(selinuxTick, () => props.active && report.value && load(true))
 onMounted(() => {
   timer = setInterval(() => {
     if (!shown.value || !props.active || !props.connected || document.hidden || interval.value < 0 || loading.value || error.value) return
@@ -171,7 +185,26 @@ defineExpose({ load, refresh, refreshing, loading, error, report, cards, readAt,
           <div class="detail"><span>虚拟化</span><b>{{ report.virtualization === 'none' ? '物理机' : report.virtualization || '未识别' }}</b></div>
           <div class="detail"><span>采样时的服务器时间</span><b class="mono">{{ serverTime }}</b></div>
           <div class="detail"><span>服务器时区</span><b class="mono">{{ report.timezone || '—' }}</b></div>
+          <div class="detail">
+            <span>SELinux</span>
+            <div class="se-cell">
+              <el-tag :type="seView.tagType" size="small">{{ seView.label }}</el-tag>
+              <el-button v-if="seView.present" link type="primary" size="small" @click="openSELinux">
+                {{ seView.needsAttention ? '修复 / 管理' : '管理' }}
+              </el-button>
+            </div>
+          </div>
         </div>
+        <el-alert
+          v-if="seView.needsAttention"
+          :type="report.selinux?.mismatchKind === 'reboot-enforcing' ? 'error' : 'warning'"
+          :closable="false"
+          show-icon
+          class="se-warn"
+        >
+          <template #title>{{ seView.mismatchText }}</template>
+          <el-button type="primary" size="small" class="se-warn-btn" @click="openSELinux">修复 SELinux 配置错配</el-button>
+        </el-alert>
         <div class="load-row">
           <span class="muted small">平均负载</span>
           <span v-for="(label, i) in ['1 分钟', '5 分钟', '15 分钟']" :key="label" class="load-chip"><span class="muted small">{{ label }}</span><b>{{ report.cpu.load?.[i]?.toFixed(2) ?? '—' }}</b></span>
@@ -310,4 +343,7 @@ p { line-height: 1.7; margin: 16px 0 0; }
 .overview-card { display: flex; flex-direction: column; gap: 10px; }
 .overview-card strong { font-size: 25px; font-weight: 600; letter-spacing: -1px; font-variant-numeric: tabular-nums; }
 .overview-card > span { font-size: 13px; line-height: 1.6; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.se-cell { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.se-warn { margin-top: 16px; }
+.se-warn-btn { margin-top: 6px; }
 </style>

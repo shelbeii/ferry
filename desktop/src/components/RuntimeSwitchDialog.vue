@@ -1,5 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { ElCollapse, ElCollapseItem } from 'element-plus'
+import 'element-plus/es/components/collapse/style/css'
+import 'element-plus/es/components/collapse-item/style/css'
 import { Refresh } from '@element-plus/icons-vue'
 import { ferry, type AppRuntimeChoices, type AppRuntimeChoice } from '../ferry'
 import { readCall, useReadRequests } from '../readRequests'
@@ -11,7 +14,7 @@ import LoadingBlock from './LoadingBlock.vue'
 
 // prefer：打开时先选中的已有站点（网站目录），部署审阅里「改成更新这个站点的文件」用
 const props=defineProps<{config:string;target:string;app:string;prefer?:string}>()
-const emit=defineEmits<{close:[];saved:[deployment?:DeploymentRequest];versions:[]}>()
+const emit=defineEmits<{close:[];saved:[deployment?:DeploymentRequest, matches?:()=>Promise<boolean>];versions:[]}>()
 const visible=ref(true)
 const loading=ref(true)
 const saving=ref(false)
@@ -63,7 +66,8 @@ async function save(deploy:boolean) {
     if(await readConfig(props.config)!==original.value)throw new Error('配置文件已被其他操作修改，请重新检测后再保存')
     if(disposed)return
     await writeConfig(props.config,content)
-    emit('saved',deploy?{apps:[props.app],targets:[props.target]}:undefined)
+    const config = props.config
+    emit('saved', deploy ? {apps:[props.app],targets:[props.target]} : undefined, async () => await readConfig(config) === content)
     visible.value=false
   }catch(e){error.value=(e as Error).message}
   finally{saving.value=false}

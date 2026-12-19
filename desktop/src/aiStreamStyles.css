@@ -82,6 +82,35 @@
   background: #fff7d6;
   animation: ai-laser-dot 0.45s ease-in-out infinite;
 }
+/* 浅色 / 暖纸基座（html:not(.dark)）：避免奶白字 #fff6d6 落白底（对比度 1.05:1），改用高对比深炽琥珀红核 */
+@keyframes ai-laser-ch-light {
+  0% {
+    color: #9a3412;
+    text-shadow: 0 0 6px rgba(249, 115, 22, 0.55), 0 0 12px rgba(234, 88, 12, 0.35);
+    transform: scale(1.14);
+  }
+  38% {
+    color: #ea580c;
+    text-shadow: 0 0 6px rgba(234, 88, 12, 0.4);
+    transform: scale(1.02);
+  }
+  100% {
+    color: inherit;
+    text-shadow: none;
+    transform: scale(1);
+  }
+}
+@keyframes ai-laser-dot-light {
+  0%, 100% { transform: scale(0.9); box-shadow: 0 0 5px 1px rgba(234, 88, 12, 0.65), 0 0 11px 2px rgba(220, 38, 38, 0.42); }
+  50% { transform: scale(1.22); box-shadow: 0 0 8px 2px rgba(249, 115, 22, 0.8), 0 0 15px 3px rgba(234, 88, 12, 0.62); }
+}
+html:not(.dark) .ai-stream-laser .ai-ch {
+  animation-name: ai-laser-ch-light;
+}
+html:not(.dark) .ai-stream-laser .ai-stream-active::after {
+  background: #ea580c;
+  animation-name: ai-laser-dot-light;
+}
 
 /* ----------------------------------------------------------------
    2. 神经电弧 (arc) — Canvas 实时跃迁微电弧 + 瞬态充能光晕
@@ -251,3 +280,68 @@
   background: var(--el-color-primary);
   opacity: 0.7;
 }
+
+/* ----------------------------------------------------------------
+   6. AI 代码块 6 套主题自适应语法着色（由 aiCodeHighlight.ts 注入）
+   ---------------------------------------------------------------- */
+:root {
+  --ferry-hl-kw: #7c3aed;
+  --ferry-hl-key: #0369a1;
+  --ferry-hl-str: #15803d;
+  --ferry-hl-num: #c2410c;
+  --ferry-hl-var: #b45309;
+  --ferry-hl-cmt: #64748b;
+  --ferry-hl-op: #475569;
+}
+html[data-theme="warm-paper"] {
+  --ferry-hl-kw: #8b3a1a;
+  --ferry-hl-key: #1d5d7a;
+  --ferry-hl-str: #1f6f4a;
+  --ferry-hl-num: #b45309;
+  --ferry-hl-var: #9a3412;
+  --ferry-hl-cmt: #857766;
+  --ferry-hl-op: #6b5e4f;
+}
+html.dark {
+  --ferry-hl-kw: #c084fc;
+  --ferry-hl-key: #7dd3fc;
+  --ferry-hl-str: #86efac;
+  --ferry-hl-num: #fdba74;
+  --ferry-hl-var: #fcd34d;
+  --ferry-hl-cmt: #7c8da5;
+  --ferry-hl-op: #94a3b8;
+}
+html.dark[data-theme="warm-dusk"] {
+  --ferry-hl-kw: #f0ab64;
+  --ferry-hl-key: #93c5fd;
+  --ferry-hl-str: #86d6b0;
+  --ferry-hl-num: #f5cc7d;
+  --ferry-hl-var: #fca5a5;
+  --ferry-hl-cmt: #8c7f70;
+  --ferry-hl-op: #a89b8c;
+}
+html.dark[data-theme="dimmed-sage"] {
+  --ferry-hl-kw: #93c5fd;
+  --ferry-hl-key: #7fd4b9;
+  --ferry-hl-str: #a7f3d0;
+  --ferry-hl-num: #ebc987;
+  --ferry-hl-var: #fcd34d;
+  --ferry-hl-cmt: #7d948d;
+  --ferry-hl-op: #9ab0a9;
+}
+html.dark[data-theme="obsidian"] {
+  --ferry-hl-kw: #a78bfa;
+  --ferry-hl-key: #38bdf8;
+  --ferry-hl-str: #6ee7b7;
+  --ferry-hl-num: #fbbf24;
+  --ferry-hl-var: #7dd3fc;
+  --ferry-hl-cmt: #6e7b8f;
+  --ferry-hl-op: #94a3b8;
+}
+.code-block .hl-kw { color: var(--ferry-hl-kw); font-weight: 500; }
+.code-block .hl-key { color: var(--ferry-hl-key); }
+.code-block .hl-str { color: var(--ferry-hl-str); }
+.code-block .hl-num { color: var(--ferry-hl-num); }
+.code-block .hl-var { color: var(--ferry-hl-var); }
+.code-block .hl-cmt { color: var(--ferry-hl-cmt); font-style: italic; }
+.code-block .hl-op { color: var(--ferry-hl-op); }

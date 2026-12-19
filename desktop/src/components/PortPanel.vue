@@ -9,11 +9,12 @@ const probes = reactive<Record<string, Record<number, PortProbe | 'running'>>>({
 </script>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { CopyDocument, Document, Key, Lock, Plus, Refresh } from '@element-plus/icons-vue'
 import { call, FerryError, type FirewallChallenge, type FirewallKind, type FirewallTicket, type PortInfo } from '../ferry'
 import { secretRequest, startTask, trustRequest, trustedTick } from '../state'
+import { useTextHoverTip } from '../hoverTip'
 import {
   authMethodMeta,
   blockingInstalledFirewall,
@@ -92,7 +93,10 @@ watch(
   },
   { immediate: true },
 )
-watch(trustedTick, () => errors[key.value] && load())
+let active = true
+onActivated(() => { active = true; if (errors[key.value]) load() })
+onDeactivated(() => { active = false })
+watch(trustedTick, () => { if (active && errors[key.value]) load() })
 
 const fw = computed(() => report.value?.firewall)
 const ports = computed<PortInfo[]>(() => report.value?.ports ?? [])
@@ -689,6 +693,8 @@ watch(key, () => {
 // ---------------------------------------------------------------- 改映射（只映射到本机）
 
 const remap = ref<PortInfo | null>(null)
+const remapOpen = ref(false)
+watch(remap, (v) => { remapOpen.value = !!v }, { flush: 'sync' })
 const remapSpec = computed(() => {
   const p = remap.value
   if (!p) return { from: '', to: '' }
@@ -780,6 +786,9 @@ defineExpose({ load, refresh, refreshing, loading, error, counts, shownCount, te
 
 const focused = ref<number>()
 const box = ref<HTMLElement>()
+const rowTip = useTextHoverTip()
+onDeactivated(() => rowTip.hide())
+onBeforeUnmount(() => rowTip.hide())
 async function showFocus() {
   if (!props.focus || !report.value) return
   focused.value = props.focus
@@ -803,6 +812,7 @@ const fwName = computed(() => {
   <div ref="box" class="pp" :class="{ refreshing }">
     <div class="fw-line" role="group" aria-label="端口操作">
       <GlassPane v-if="glass.enabled" class="cg-strip" :radius="14" :adaptive="false" aria-hidden="true" />
+      <div class="toolbar-scroll">
       <el-input v-model="portQuery" class="port-search" placeholder="搜索端口、进程或监听地址" clearable aria-label="搜索服务器端口" />
       <el-tooltip :show-after="HOVER_DELAY" content="从这台电脑连服务器上对外的端口，看实际能不能连上（不改动服务器）" placement="bottom">
         <el-button :loading="testing" :disabled="!report" @click="test(ports)">从本机测试</el-button>
@@ -850,6 +860,7 @@ const fwName = computed(() => {
       <el-tooltip v-if="report && fw" :show-after="HOVER_DELAY" content="云服务器在云服务商那边还有一层「安全组」，Ferry 看不到。用「从本机测试」看这台电脑实际能不能连上" placement="bottom">
         <span class="muted small hint-sg">云服务器还有安全组</span>
       </el-tooltip>
+      </div>
     </div>
     <el-alert v-if="error" type="error" :closable="false" show-icon class="pp-err">
       <template #title>{{ error.unknownHost ? '还没有核对这台服务器的主机公钥' : '查看端口失败' }}</template>
@@ -883,7 +894,7 @@ const fwName = computed(() => {
         <span v-for="n in report.notes ?? []" :key="n" class="fw-why">{{ n }}</span>
       </div>
 
-      <div class="table-box">
+      <div class="table-box" @mouseover="rowTip.over" @focusin="rowTip.over" @mouseleave="rowTip.hide" @focusout="rowTip.hide" @scroll.capture.passive="rowTip.hide">
         <el-table :data="shownPorts" :row-class-name="rowClass" :empty-text="emptyText">
           <el-table-column label="端口" width="110">
             <template #default="{ row }">
@@ -898,9 +909,7 @@ const fwName = computed(() => {
               </template>
               <span v-else class="muted">—</span>
               <el-tag v-if="row.ssh" size="small" type="info" class="ml">SSH</el-tag>
-              <el-tooltip v-if="risky?.[row.port]" :show-after="HOVER_DELAY" :content="risky[row.port]" placement="top">
-                <el-tag size="small" type="warning" class="ml">不宜对外</el-tag>
-              </el-tooltip>
+              <el-tag v-if="risky?.[row.port]" size="small" type="warning" class="ml" :data-tip="risky[row.port]">不宜对外</el-tag>
             </template>
           </el-table-column>
           <el-table-column label="监听" min-width="110">
@@ -910,12 +919,8 @@ const fwName = computed(() => {
           </el-table-column>
           <el-table-column label="外部能不能连" min-width="210">
             <template #default="{ row }">
-              <el-tooltip :show-after="HOVER_DELAY" :content="reachTip(row)" placement="top">
-                <span class="reach" :class="reach(row)"><span class="dot" />{{ reachText[reach(row)] }}</span>
-              </el-tooltip>
-              <el-tooltip v-if="row.temp" :show-after="HOVER_DELAY" content="这条放行规则没写进永久配置：重启服务器或防火墙后会失效。点右侧「转永久」即可无中断写入永久配置" placement="top">
-                <el-tag size="small" type="warning" class="ml">临时</el-tag>
-              </el-tooltip>
+              <span class="reach" :class="reach(row)" :data-tip="reachTip(row)"><span class="dot" />{{ reachText[reach(row)] }}</span>
+              <el-tag v-if="row.temp" size="small" type="warning" class="ml" data-tip="这条放行规则没写进永久配置：重启服务器或防火墙后会失效。点右侧「转永久」即可无中断写入永久配置">临时</el-tag>
               <div v-if="row.sources?.length" class="src-list">
                 <el-tag
                   v-for="src in row.sources"
@@ -935,10 +940,10 @@ const fwName = computed(() => {
           <el-table-column label="从本机连" min-width="120">
             <template #default="{ row }">
               <template v-if="probeOf(row) === 'running'"><span class="muted">测试中…</span></template>
-              <el-tooltip v-else-if="probeOf(row)" :show-after="HOVER_DELAY" :content="probeTip(row, probeOf(row) as PortProbe)" placement="top">
-                <span v-if="(probeOf(row) as PortProbe).ok" class="probe ok">能连上</span>
-                <span v-else class="probe bad">连不上</span>
-              </el-tooltip>
+              <template v-else-if="probeOf(row)">
+                <span v-if="(probeOf(row) as PortProbe).ok" class="probe ok" :data-tip="probeTip(row, probeOf(row) as PortProbe)">能连上</span>
+                <span v-else class="probe bad" :data-tip="probeTip(row, probeOf(row) as PortProbe)">连不上</span>
+              </template>
               <span v-else class="muted">—</span>
             </template>
           </el-table-column>
@@ -948,20 +953,17 @@ const fwName = computed(() => {
               <el-button v-if="canOpen(row)" link type="primary" @click="setPort(row, 'open')">{{ row.firewall === 'partial' ? '全网放行' : '放行' }}</el-button>
               <el-button v-if="fw.manage && !row.docker && (row.firewall === 'blocked' || row.firewall === 'partial' || row.firewall === '') && !localOnly(row) && !row.internal" link type="primary" @click="openAddPort({ port: row.port, proto: row.proto, scope: 'source' })">限来源</el-button>
               <el-button v-if="canClose(row)" link type="danger" @click="setPort(row, 'close')">关闭</el-button>
-              <el-tooltip v-else-if="closeWhy(row)" :show-after="HOVER_DELAY" :content="closeWhy(row)" placement="left">
-                <span class="muted small">不能关</span>
-              </el-tooltip>
-              <el-tooltip v-if="row.docker && row.listen?.length && !localOnly(row)" :show-after="HOVER_DELAY" content="怎么把映射改成只到本机（从根上不对外）" placement="left">
-                <el-button link type="primary" @click="remap = row">改映射</el-button>
-              </el-tooltip>
+              <span v-else-if="closeWhy(row)" class="muted small" :data-tip="closeWhy(row)" data-tip-pos="left">不能关</span>
+              <el-button v-if="row.docker && row.listen?.length && !localOnly(row)" link type="primary" data-tip="怎么把映射改成只到本机（从根上不对外）" data-tip-pos="left" @click="remap = row">改映射</el-button>
               <el-button v-if="testable(row)" link type="primary" :disabled="probeOf(row) === 'running'" @click="test([row])">测试</el-button>
             </template>
           </el-table-column>
         </el-table>
+        <el-tooltip :visible="!!rowTip.tip.value" virtual-triggering :virtual-ref="rowTip.tip.value?.el" :placement="rowTip.tip.value?.placement ?? 'top'" :content="rowTip.tip.value?.text" />
       </div>
     </template>
 
-    <el-dialog v-if="enableOpen && fw" :model-value="true" append-to-body :title="`打开 ${target} 的防火墙（${fw.kind}）`" width="620px" @close="enableOpen = false">
+    <el-dialog v-if="fw" v-model="enableOpen" append-to-body :title="`打开 ${target} 的防火墙（${fw.kind}）`" width="620px">
       <p>打开后，外部只能连下面放行的端口，其他端口外部就连不上了（服务器本机不受影响）。</p>
       <div class="en-sec">一定放行（SSH，Ferry 用它连服务器）：<span class="mono">{{ sshList }}</span></div>
       <div class="en-sec">现在对外开放的端口，勾上的继续放行：</div>
@@ -991,7 +993,7 @@ const fwName = computed(() => {
       </template>
     </el-dialog>
 
-    <el-dialog v-if="disableOpen && fw" :model-value="true" append-to-body :title="`关闭 ${target} 的防火墙（${fw.kind}）`" width="620px" @close="disableOpen = false">
+    <el-dialog v-if="fw" v-model="disableOpen" append-to-body :title="`关闭 ${target} 的防火墙（${fw.kind}）`" width="620px">
       <p>关闭后防火墙不再拦任何端口：服务器上对外监听的端口，其他机器都能连。</p>
       <div class="en-sec">现在被防火墙拦着、关闭后外部能连上的端口：</div>
       <div v-if="unblocked.length" class="en-list">
@@ -1025,7 +1027,7 @@ const fwName = computed(() => {
       </template>
     </el-dialog>
 
-    <el-dialog v-if="installOpen && fw" :model-value="true" append-to-body :title="`在 ${target} 上安装防火墙`" width="680px" @close="installOpen = false">
+    <el-dialog v-if="fw" v-model="installOpen" append-to-body :title="`在 ${target} 上安装防火墙`" width="680px">
       <el-alert v-if="blockingFw" type="warning" :closable="false" show-icon class="fw-conflict-alert">
         <template #title>
           服务器上已安装 {{ firewallKindLabel(blockingFw.kind) }}（{{ blockingFw.active ? '运行中' : '未启用' }}）
@@ -1127,15 +1129,15 @@ const fwName = computed(() => {
     </el-dialog>
 
     <el-dialog
-      v-if="uninstallOpen && fw"
-      :model-value="true"
+      v-if="fw"
+      v-model="uninstallOpen"
       append-to-body
       :title="`卸载 ${target} 的防火墙`"
       width="620px"
       :close-on-click-modal="!uninstallAuthenticating"
       :close-on-press-escape="!uninstallAuthenticating"
       :before-close="(done: () => void) => { if (!uninstallAuthenticating) { closeUninstall(); done() } }"
-      @close="closeUninstall"
+      @closed="!uninstallOpen && closeUninstall()"
     >
       <div v-if="uninstallable.length > 1" class="fw-uninstall-pick">
         <div class="en-sec" style="margin-top: 0">选择要卸载的防火墙：</div>
@@ -1254,43 +1256,45 @@ const fwName = computed(() => {
       </template>
     </el-dialog>
 
-    <el-dialog v-if="remap" :model-value="true" append-to-body :title="`把容器 ${remap.container} 的 ${remap.port} 改成只映射到本机`" width="600px" @close="remap = null">
-      <p>
-        现在是 <span class="mono">{{ remapSpec.from }}</span>，监听所有地址，其他机器都能连。改成
-        <span class="mono">{{ remapSpec.to }}</span> 后只有服务器本机能连（本机的程序、nginx 转发照常能用），也就不需要拦截规则。端口映射要重建容器才能改。
-      </p>
-      <template v-if="remap.manager === '1Panel'">
-        <p><b>这是 1Panel 装的应用</b>，请在 1Panel 里改：打开「应用商店 → 已安装」，找到这个应用，在它的参数里取消「端口外部访问」，保存后 1Panel 会重建容器。</p>
-        <p class="muted small">不同版本的 1Panel 位置可能不一样。不要直接改 1Panel 生成的 compose 文件，1Panel 下次操作时会覆盖掉。</p>
-      </template>
-      <template v-else-if="remap.manager === 'compose'">
+    <el-dialog v-model="remapOpen" append-to-body :title="remap ? `把容器 ${remap.container} 的 ${remap.port} 改成只映射到本机` : ''" width="600px" @closed="!remapOpen && (remap = null)">
+      <template v-if="remap">
         <p>
-          <b>这是 docker compose 起的</b>（服务 <span class="mono">{{ remap.composeService }}</span>）。打开
-          <span class="mono">{{ remap.composeFile || '它的 compose 文件' }}</span>，在这个服务的 <span class="mono">ports</span> 里改：
+          现在是 <span class="mono">{{ remapSpec.from }}</span>，监听所有地址，其他机器都能连。改成
+          <span class="mono">{{ remapSpec.to }}</span> 后只有服务器本机能连（本机的程序、nginx 转发照常能用），也就不需要拦截规则。端口映射要重建容器才能改。
         </p>
-        <pre class="mono snippet">services:
+        <template v-if="remap.manager === '1Panel'">
+          <p><b>这是 1Panel 装的应用</b>，请在 1Panel 里改：打开「应用商店 → 已安装」，找到这个应用，在它的参数里取消「端口外部访问」，保存后 1Panel 会重建容器。</p>
+          <p class="muted small">不同版本的 1Panel 位置可能不一样。不要直接改 1Panel 生成的 compose 文件，1Panel 下次操作时会覆盖掉。</p>
+        </template>
+        <template v-else-if="remap.manager === 'compose'">
+          <p>
+            <b>这是 docker compose 起的</b>（服务 <span class="mono">{{ remap.composeService }}</span>）。打开
+            <span class="mono">{{ remap.composeFile || '它的 compose 文件' }}</span>，在这个服务的 <span class="mono">ports</span> 里改：
+          </p>
+          <pre class="mono snippet">services:
   {{ remap.composeService || '服务名' }}:
     ports:
       - "{{ remapSpec.to }}"   # 原来是 "{{ remapSpec.from }}"</pre>
-        <p class="muted small">如果那里写的是变量（如 <span class="mono">${PORT}:3306</span>），就在前面加上 <span class="mono">127.0.0.1:</span>。改好后在服务器上执行（只重建这个服务）：</p>
-        <div v-if="composeCmd" class="cmd">
-          <span class="mono">{{ composeCmd }}</span>
-          <el-button :icon="CopyDocument" link @click="copy(composeCmd)">复制</el-button>
-        </div>
+          <p class="muted small">如果那里写的是变量（如 <span class="mono">${PORT}:3306</span>），就在前面加上 <span class="mono">127.0.0.1:</span>。改好后在服务器上执行（只重建这个服务）：</p>
+          <div v-if="composeCmd" class="cmd">
+            <span class="mono">{{ composeCmd }}</span>
+            <el-button :icon="CopyDocument" link @click="copy(composeCmd)">复制</el-button>
+          </div>
+        </template>
+        <template v-else>
+          <p><b>这个容器是直接用 docker run 建的</b>（或认不出来源）。重建时把参数</p>
+          <pre class="mono snippet">-p {{ remapSpec.from }}   改成   -p {{ remapSpec.to }}</pre>
+          <p class="muted small">Ferry 不替你重建：要照搬原来的数据卷、环境变量、网络、重启策略，漏一项就可能丢数据或起不来。不方便重建的话，用「关闭」在 Docker 的规则链里拦外部访问就行。</p>
+        </template>
+        <p v-if="remap.guard" class="muted small">改好以后，Ferry 拦这个端口的规则就用不着了，可以点「放行」去掉。</p>
       </template>
-      <template v-else>
-        <p><b>这个容器是直接用 docker run 建的</b>（或认不出来源）。重建时把参数</p>
-        <pre class="mono snippet">-p {{ remapSpec.from }}   改成   -p {{ remapSpec.to }}</pre>
-        <p class="muted small">Ferry 不替你重建：要照搬原来的数据卷、环境变量、网络、重启策略，漏一项就可能丢数据或起不来。不方便重建的话，用「关闭」在 Docker 的规则链里拦外部访问就行。</p>
-      </template>
-      <p v-if="remap.guard" class="muted small">改好以后，Ferry 拦这个端口的规则就用不着了，可以点「放行」去掉。</p>
       <template #footer>
-        <el-button v-if="canClose(remap)" @click="setPort(remap, 'close'); remap = null">先用「关闭」拦住</el-button>
-        <el-button type="primary" @click="remap = null">知道了</el-button>
+        <el-button v-if="remap && canClose(remap)" @click="setPort(remap, 'close'); remapOpen = false">先用「关闭」拦住</el-button>
+        <el-button type="primary" @click="remapOpen = false">知道了</el-button>
       </template>
     </el-dialog>
 
-    <el-dialog v-if="addPortOpen && fw" :model-value="true" append-to-body :title="`在 ${target} 上放行端口（${fw.kind}）`" width="540px" @close="addPortOpen = false">
+    <el-dialog v-if="fw" v-model="addPortOpen" append-to-body :title="`在 ${target} 上放行端口（${fw.kind}）`" width="540px">
       <div class="en-sec" style="margin-top: 0">端口或端口范围：</div>
       <div class="add-port-row">
         <el-input v-model="addPortSpec" class="mono" placeholder="如 8080 或 8000-8100" @keyup.enter="doAddPort" />
@@ -1323,7 +1327,7 @@ const fwName = computed(() => {
       </template>
     </el-dialog>
 
-    <el-dialog v-if="rawRulesOpen && fw" :model-value="true" append-to-body :title="`${target} 防火墙原始规则（${fwName}）`" width="740px" @close="rawRulesOpen = false">
+    <el-dialog v-if="fw" v-model="rawRulesOpen" append-to-body :title="`${target} 防火墙原始规则（${fwName}）`" width="740px">
       <div v-if="fw.persistHint || fw.zones?.length" class="raw-meta">
         <span v-if="fw.persistHint" class="muted small">{{ fw.persistHint }}</span>
         <span v-if="fw.zones?.length" class="muted small">活跃区域：{{ fw.zones.join(' · ') }}</span>
@@ -1375,12 +1379,7 @@ const fwName = computed(() => {
 }
 .fw-line {
   display: flex;
-  align-items: center;
-  flex-wrap: nowrap;
-  gap: 10px;
   min-height: 32px;
-  white-space: nowrap;
-  overflow-x: auto;
   padding: 3px;
   margin: -3px;
   position: sticky;
@@ -1389,9 +1388,19 @@ const fwName = computed(() => {
   background: var(--el-bg-color-page);
   font-size: 13px;
 }
-.fw-line > * { flex-shrink: 0; }
-.fw-line > .port-search { flex: 0 1 320px; min-width: 120px; }
-.fw-line > .spacer { flex-shrink: 1; min-width: 0; }
+.fw-line > .toolbar-scroll {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  flex: 1;
+  min-width: 0;
+  gap: 10px;
+  white-space: nowrap;
+  overflow-x: auto;
+}
+.fw-line > .toolbar-scroll > * { flex-shrink: 0; }
+.fw-line > .toolbar-scroll > .port-search { flex: 0 1 320px; min-width: 120px; }
+.fw-line > .toolbar-scroll > .spacer { flex-shrink: 1; min-width: 0; }
 .fw-line .el-button + .el-button { margin-left: 0; }
 .fw-notes { display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
 .fw-notice-row {

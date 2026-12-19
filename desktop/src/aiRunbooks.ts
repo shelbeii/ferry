@@ -33,15 +33,20 @@ export type LogLevelFilter = 'all' | 'error' | 'warn'
 const RE_ERROR = /\b(ERROR|FATAL|PANIC|EXCEPTION|SEVERE|CRIT|CRITICAL|Traceback|OOM|OutOfMemoryError)\b/i
 const RE_WARN = /\b(WARN|WARNING|ERROR|FATAL|PANIC|EXCEPTION|SEVERE|CRIT|CRITICAL)\b/i
 
-export function filterLogLines(lines: string[], level: LogLevelFilter, quickText: string): string[] {
+export function createLogLineMatcher(level: LogLevelFilter, quickText: string): ((line: string) => boolean) | null {
   const kw = quickText.trim().toLowerCase()
-  if (level === 'all' && !kw) return lines
-  return lines.filter((line) => {
+  if (level === 'all' && !kw) return null
+  return (line: string) => {
     if (level === 'error' && !RE_ERROR.test(line)) return false
     if (level === 'warn' && !RE_WARN.test(line)) return false
     if (kw && !line.toLowerCase().includes(kw)) return false
     return true
-  })
+  }
+}
+
+export function filterLogLines(lines: string[], level: LogLevelFilter, quickText: string): string[] {
+  const match = createLogLineMatcher(level, quickText)
+  return match ? lines.filter(match) : lines
 }
 
 export function buildLogAiPrompt(app: string, service: string, sourceLabel: string, visibleLines: string[]): string {

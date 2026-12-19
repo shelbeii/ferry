@@ -45,7 +45,7 @@ const fileArgs = (args: string[]) => [...args, ...(elevated.value ? ['--as-sudo'
 const selectedNames = shallowRef(new Set<string>())
 let selectAnchor: string | undefined
 const focusedName = ref<string>()
-const preview = ref<{ entry: FileEntry; dir: string }>()
+const preview = ref<{ entry: FileEntry; dir: string; line?: number }>()
 const query = ref('')
 const showHidden = ref(true)
 const navHistory = ref<string[]>([])
@@ -68,13 +68,20 @@ const allDirectoryEntries = computed(() => props.directoryOnly ? entries.value.f
 const hiddenCount = computed(() => allDirectoryEntries.value.reduce((n, e) => n + (e.name.startsWith('.') ? 1 : 0), 0))
 const sorted = shallowRef<FileEntry[]>([])
 const sorting = ref(false)
-const names = computed(() => new Map(allDirectoryEntries.value.map(e => [e, e.name.toLowerCase()])))
+const lowerNameCache = new WeakMap<FileEntry, string>()
+function lowerOf(entry: FileEntry): string {
+  let v = lowerNameCache.get(entry)
+  if (v === undefined) {
+    v = entry.name.toLowerCase()
+    lowerNameCache.set(entry, v)
+  }
+  return v
+}
 const directoryEntries = computed(() => showHidden.value ? sorted.value : sorted.value.filter(e => !e.name.startsWith('.')))
 const shownEntries = computed(() => {
   const q = query.value.trim().toLowerCase()
   if (!q) return directoryEntries.value
-  const keys = names.value
-  return directoryEntries.value.filter(e => keys.get(e)?.includes(q))
+  return directoryEntries.value.filter(e => lowerOf(e).includes(q))
 })
 const selected = computed(() => {
   const picked = selectedNames.value
@@ -114,6 +121,24 @@ let autoSudo = true
 
 const join = (dir: string, name: string) => (dir.endsWith('/') ? dir + name : dir + '/' + name)
 let sortDone = Promise.resolve()
+let sortWorker: Worker | undefined
+let sortWorkerBusy = false
+let sortWorkerIdleTimer: ReturnType<typeof setTimeout> | undefined
+function releaseSortWorker() {
+  if (sortWorkerIdleTimer !== undefined) {
+    clearTimeout(sortWorkerIdleTimer)
+    sortWorkerIdleTimer = undefined
+  }
+  sortWorker?.terminate()
+  sortWorker = undefined
+  sortWorkerBusy = false
+}
+function scheduleSortWorkerIdle() {
+  if (sortWorkerIdleTimer !== undefined) clearTimeout(sortWorkerIdleTimer)
+  sortWorkerIdleTimer = setTimeout(() => {
+    if (!sortWorkerBusy) releaseSortWorker()
+  }, 30_000)
+}
 watch(() => {
   const list = allDirectoryEntries.value
   const values = sortKey.value === 'size'
@@ -130,27 +155,34 @@ watch(() => {
   if (list !== previous?.list) sorted.value = []
   sorting.value = true
   sortDone = new Promise<void>((resolve) => {
-    let worker: Worker | undefined
     let active = true
-    const stop = () => {
+    const cancelCurrent = () => {
+      if (!active) return
       active = false
-      worker?.terminate()
+      // 若上一次重排仍未返回即被新排序打断，终止旧 Worker 防止过期消息串扰
+      if (sortWorkerBusy) releaseSortWorker()
       resolve()
     }
-    onCleanup(stop)
+    onCleanup(cancelCurrent)
     const finish = (order?: Uint32Array) => {
       if (!active) return
+      active = false
+      sortWorkerBusy = false
+      scheduleSortWorkerIdle()
       sorted.value = order ? Array.from(order, i => list[i]) : fallback()
       sorting.value = false
-      stop()
+      resolve()
     }
     try {
-      worker = new Worker(new URL('../fileSort.worker.ts', import.meta.url), { type: 'module' })
-      worker.onmessage = e => finish(e.data)
-      worker.onerror = () => finish()
+      if (sortWorkerBusy) releaseSortWorker()
+      sortWorker ??= new Worker(new URL('../fileSort.worker.ts', import.meta.url), { type: 'module' })
+      sortWorkerBusy = true
+      sortWorker.onmessage = e => finish(e.data)
+      sortWorker.onerror = () => { releaseSortWorker(); finish() }
       const rows = list.map(e => ({ name: e.name, dir: e.dir, mtime: key === 'mtime' ? e.mtime : '' }))
-      worker.postMessage({ entries: rows, key, dir, sizes: values })
+      sortWorker.postMessage({ entries: rows, key, dir, sizes: values })
     } catch {
+      releaseSortWorker()
       finish()
     }
   })
@@ -259,8 +291,11 @@ onMounted(async () => {
   if (props.directoryOnly) return
   unlisten = await onFileDrop(
     (x, y) => {
+      if (props.active === false) return false
       const r = root.value?.getBoundingClientRect()
-      return !!r && r.width > 0 && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+      if (!r || r.width <= 0 || x < r.left || x > r.right || y < r.top || y > r.bottom) return false
+      const topEl = typeof document !== 'undefined' ? document.elementFromPoint(x, y) : null
+      return !!topEl && !!root.value?.contains(topEl)
     },
     (paths) => upload(paths),
     (over) => (dropOver.value = over && !xfer.value),
@@ -276,6 +311,7 @@ onBeforeUnmount(() => {
   xfer.value?.kill()
   sizes.clear()
   hoverTip.hide()
+  releaseSortWorker()
 })
 
 function canElevateListing(e: unknown): boolean {
@@ -749,7 +785,6 @@ function validateMoveTarget(dst: string): string {
 
 async function confirmMove(dstDir: string) {
   const state = moveState.value
-  moveState.value = undefined
   if (!state || busy.value) return
   const sources = state.rows.map((r) => join(state.fromDir, r.name))
   clearSelection()
@@ -770,7 +805,6 @@ function openChmod(rows: FileEntry[]) {
 async function confirmChmod(octal: string) {
   const state = chmodState.value
   if (!state || busy.value) return
-  chmodState.value = undefined
   await run(['files', 'chmod', props.target, '--mode', octal, ...state.paths], `权限已改为 ${octal}`)
 }
 
@@ -1024,7 +1058,7 @@ function openSearchMatch(m: FileSearchMatch) {
   const name = idx >= 0 ? m.path.slice(idx + 1) : m.path
   void load(dir, name)
   if (m.line && m.line > 0) {
-    preview.value = { dir, entry: { name, size: 0, mode: '-rw-r--r--', dir: false, mtime: '' } }
+    preview.value = { dir, entry: { name, size: 0, mode: '-rw-r--r--', dir: false, mtime: '' }, line: m.line }
   }
 }
 
@@ -1152,7 +1186,11 @@ function toggleRemoteSearch() {
       </div>
     </div>
     <el-alert v-if="error" type="error" :closable="false" show-icon class="err" :title="error"><el-button link type="primary" @click="load(requestedPath, requestedFocus)">重试</el-button></el-alert>
-    <div v-loading="loading || sorting" class="list-wrap">
+    <div
+      v-loading="(loading || sorting) && !shownEntries.length"
+      class="list-wrap ferry-refresh-host"
+      :class="{ 'ferry-refresh-shimmer': (loading || sorting) && shownEntries.length > 0 }"
+    >
       <div
         ref="scroller"
         class="list"
@@ -1303,7 +1341,7 @@ function toggleRemoteSearch() {
     </div>
     <div v-else class="muted small tip" role="status">{{ working || (directoryOnly ? '单击选中目录，双击进入；未选中子目录时使用当前目录' : deleting.size ? `正在删除 ${deleting.size} 项，可以继续浏览别的文件夹` : '右键打开操作菜单，支持勾选多项和拖入文件上传。键盘可按 Shift+F10。') }}</div>
     <div v-if="dropOver" class="drop">松开就上传到 {{ path }}</div>
-    <FilePreviewDialog v-if="preview" :config="config" :target="target" :path="join(preview.dir, preview.entry.name)" :as-sudo="elevated" :transfer="xfer?.kind === 'download' ? xfer : undefined" @close="preview = undefined" @download="download([preview!.entry], preview!.dir, $event)" @saved="load(path, undefined, true)" />
+    <FilePreviewDialog v-if="preview" :config="config" :target="target" :path="join(preview.dir, preview.entry.name)" :line="preview.line" :as-sudo="elevated" :transfer="xfer?.kind === 'download' ? xfer : undefined" @close="preview = undefined" @download="download([preview!.entry], preview!.dir, $event)" @saved="load(path, undefined, true)" />
     <RemoteDirectoryPicker v-if="!directoryOnly && moveState" :config="config" :target="target" :path="moveState.fromDir" :validate="validateMoveTarget" @select="confirmMove" @close="moveState = undefined" />
     <FileChmodDialog v-if="!directoryOnly && chmodState" :paths="chmodState.paths" :initial-mode="chmodState.mode" :dir="chmodState.dir" :saving="!!working" @confirm="confirmChmod" @close="chmodState = undefined" />
   </div>
@@ -1314,10 +1352,17 @@ function toggleRemoteSearch() {
 :global(.file-context-popper .file-menu-danger) { color: var(--el-color-danger); }
 /* 液态玻璃：表头吸顶，文件行从它下面滚过，表头是磨砂玻璃 */
 .glass-head .file-head {
-  /* 深浅跟着设置里的「玻璃透明度」（--cg-k、--cg-blur-k，见 glass/runtime.ts） */
-  background: color-mix(in srgb, var(--el-bg-color) min(100%, calc(55% * var(--cg-k, 1))), transparent);
-  -webkit-backdrop-filter: blur(calc(14px * var(--cg-blur-k, 1))) saturate(1.3);
-  backdrop-filter: blur(calc(14px * var(--cg-blur-k, 1))) saturate(1.3);
+  /* 深浅跟着设置里的「玻璃透明度」（--cg-k、--cg-blur-k，见 glass/runtime.ts），保底可读性防止滚动行文字透叠 */
+  background: color-mix(in srgb, var(--el-bg-color) clamp(54%, calc(68% * var(--cg-k, 1)), 96%), transparent);
+  -webkit-backdrop-filter: blur(max(8px, calc(14px * var(--cg-blur-k, 1)))) saturate(1.3);
+  backdrop-filter: blur(max(8px, calc(14px * var(--cg-blur-k, 1)))) saturate(1.3);
+}
+@media (prefers-reduced-transparency: reduce), (forced-colors: active) {
+  .glass-head .file-head {
+    background: var(--el-bg-color) !important;
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
+  }
 }
 .file-breadcrumbs { display: flex; align-items: center; gap: 2px; flex: 1; min-width: 0; overflow-x: auto; white-space: nowrap; font-size: 16px; line-height: 24px; }
 .file-breadcrumbs .file-crumb-separator { flex-shrink: 0; color: var(--el-text-color-placeholder); font-size: 12px; }
@@ -1569,6 +1614,7 @@ function toggleRemoteSearch() {
 .drop {
   position: absolute;
   inset: 0;
+  z-index: 10;
   display: flex;
   align-items: center;
   justify-content: center;

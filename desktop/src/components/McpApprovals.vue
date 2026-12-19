@@ -7,7 +7,9 @@
 //   - 拒绝过的：同一个请求 2 分钟内再来直接拒绝；选了「这次连接不再接受」的，这次连接的请求都直接拒绝
 //   - 改数据库（非高危）：用户可选「5 分钟内本次连接相同 SQL 自动放行」，仅记在本次打开 Ferry 的内存里
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { ElMessage, ElNotification } from 'element-plus'
+import { ElDescriptions, ElDescriptionsItem, ElMessage, ElNotification } from 'element-plus'
+import 'element-plus/es/components/descriptions/style/css'
+import 'element-plus/es/components/descriptions-item/style/css'
 import { getCurrentWindow, UserAttentionType } from '@tauri-apps/api/window'
 import { call, ferry, type FerryLine, type Running } from '../ferry'
 import { isTauri } from '../platform'
@@ -244,7 +246,6 @@ const titleOf = (r: McpRequest) => {
 
 let running: Running<unknown> | undefined
 let stopped = false
-let tick: number | undefined
 let retry: number | undefined
 
 function subscribe() {
@@ -280,7 +281,7 @@ async function arrive(r: McpRequest) {
     // 用户已经在编程软件里确认，且桌面端 Hub 已验完一次性预检令牌：不弹窗、不抢焦点，直接静默进任务面板执行
     const note = r.confirmNote || `用户已在 ${clientOf(r)} 里确认（${channelLabel(r.confirmChannel)}）`
     if (await reply(r, true, note)) {
-      execute(r)
+      execute(r, { openDrawer: false })
       ElNotification({
         type: 'info',
         title: `${clientOf(r)} 请求的操作开始执行`,
@@ -302,7 +303,7 @@ async function arrive(r: McpRequest) {
   if (sameSqlGrants.hasValid(r, nowMs)) {
     const note = '已按 5 分钟内同连接相同 SQL 授权自动同意'
     if (await reply(r, true, note)) {
-      execute(r)
+      execute(r, { openDrawer: false })
       ElNotification({
         type: 'info',
         title: '已自动放行相同的数据库修改',
@@ -474,7 +475,7 @@ function mcpExecEnv(r: McpRequest): Record<string, string> {
 }
 
 /** 经统一的 ferry mcp-exec 执行已确认的改动（与离线直接执行共用同一套 Go 执行器）；进展和结果交回编程软件。 */
-function execute(r: McpRequest) {
+function execute(r: McpRequest, opts?: { openDrawer?: boolean }) {
   if (r.action === 'create') {
     createProject(r)
     return
@@ -503,7 +504,7 @@ function execute(r: McpRequest) {
               : apps.join('、')
     title = `${VERBS[r.action]} ${r.target}：${what}（${clientOf(r)} 请求）`
   }
-  const task: Task = startTask(title, mcpExecArgs(r), (t) => finish(r, t), mcpExecEnv(r))
+  const task: Task = startTask(title, mcpExecArgs(r), (t) => finish(r, t), mcpExecEnv(r), opts)
   runningTasks.set(r.id, task)
   watchProgress(r, task)
 }
@@ -577,12 +578,16 @@ function finish(r: McpRequest, t: Task) {
 
 onMounted(() => {
   subscribe()
-  tick = window.setInterval(() => (now.value = Date.now()), 1000)
 })
+watch(() => !!current.value, (active, _, onCleanup) => {
+  if (!active) return
+  now.value = Date.now()
+  const timer = window.setInterval(() => { if (!document.hidden) now.value = Date.now() }, 1000)
+  onCleanup(() => window.clearInterval(timer))
+}, { immediate: true })
 onBeforeUnmount(() => {
   stopped = true
   sameSqlGrants.clear()
-  window.clearInterval(tick)
   window.clearTimeout(retry)
   running?.kill()
 })
@@ -912,5 +917,16 @@ const actionType = (a: string) =>
   display: flex;
   flex-wrap: wrap;
   gap: 4px 6px;
+}
+:deep(.el-button-group > .el-button) {
+  min-height: 36px;
+}
+:deep(.el-button-group > .el-button:first-child) {
+  border-top-left-radius: 12px;
+  border-bottom-left-radius: 12px;
+}
+:deep(.el-button-group > .el-button:last-child) {
+  border-top-right-radius: 12px;
+  border-bottom-right-radius: 12px;
 }
 </style>

@@ -6,26 +6,28 @@ import { Plus, Delete, List, Setting, Monitor, Fold, Expand, FolderOpened, MoreF
 import { ask } from '@tauri-apps/plugin-dialog'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { isTauri } from './platform'
-import { call, FerryError, type Connection, type Inspect } from './ferry'
+import { call, FerryError, type Connection, type Inspect, type SELinuxStatus } from './ferry'
 import type { PaletteItem } from './commandPalette'
-import { appSecretsRequest, connectionsPath as connPath, CONN_PREFIX, formatConnectionTip, pageTerminals, loadTaskHistory } from './state'
+import { appSecretsRequest, connectionsPath as connPath, CONN_PREFIX, formatConnectionTip, pageTerminals, loadTaskHistory, selinuxRequest, selinuxTick } from './state'
 import { projects, currentPath, loadProjects, addProject, removeProject, relocateProject, selectProject, connGen, hangupConnection, tasks, drawerOpen, browserOpen, browserRequest, localRequest, trustRequest, trustedTick, secretRequest, busyRequest, settingsRequest, onboardingRequest, appSettings, settingsInfo, terminals, terminalShown, terminalHeight, connections, loadConnections, projectSummary, projectTraits, uiPref, setUiPref } from './state'
 import ProjectScene from './components/ProjectScene.vue'
 import FerryLogo from './components/FerryLogo.vue'
-import ProjectView from './components/ProjectView.vue'
-import TaskDrawer from './components/TaskDrawer.vue'
-import TrustDialog from './components/TrustDialog.vue'
-import SecretDialog from './components/SecretDialog.vue'
-import TerminalHost from './components/TerminalHost.vue'
-import ConnectionView from './components/ConnectionView.vue'
-import McpApprovals from './components/McpApprovals.vue'
 import { completeRequest, requestKey } from './requestQueue'
 import { dbOpen, dbRequest } from './db'
 import { sweepQueryHistory } from './dbQueryHistory'
 import { activeSpeedTarget, speedTestDialog } from './speedtest'
 import { openUpdateDialog, startAutoCheck, updater } from './update'
+import { notifyLayoutChanged } from './glass/runtime'
 
-// 用到时才加载（编辑器、终端、AI 助手和各个对话框不放进启动时加载的代码里）
+// 用到时才加载（编辑器、终端、AI 助手和各个对话框不放进启动时加载的代码里；主项目工作台在首帧壳层挂载后与读取设置并行预热）
+const loadProjectView = () => import('./components/ProjectView.vue')
+const ProjectView = defineAsyncComponent(loadProjectView)
+const TaskDrawer = defineAsyncComponent(() => import('./components/TaskDrawer.vue'))
+const TrustDialog = defineAsyncComponent(() => import('./components/TrustDialog.vue'))
+const SecretDialog = defineAsyncComponent(() => import('./components/SecretDialog.vue'))
+const TerminalHost = defineAsyncComponent(() => import('./components/TerminalHost.vue'))
+const ConnectionView = defineAsyncComponent(() => import('./components/ConnectionView.vue'))
+const McpApprovals = defineAsyncComponent(() => import('./components/McpApprovals.vue'))
 const SettingsDialog = defineAsyncComponent(() => import('./components/SettingsDialog.vue'))
 const SpeedTestCard = defineAsyncComponent(() => import('./components/SpeedTestCard.vue'))
 const WelcomeSetupDialog = defineAsyncComponent(() => import('./components/WelcomeSetupDialog.vue'))
@@ -33,6 +35,7 @@ const NewProjectDialog = defineAsyncComponent(() => import('./components/NewProj
 const ConnectionDialog = defineAsyncComponent(() => import('./components/ConnectionDialog.vue'))
 const BusyDialog = defineAsyncComponent(() => import('./components/BusyDialog.vue'))
 const AppSecretsDialog = defineAsyncComponent(() => import('./components/AppSecretsDialog.vue'))
+const SELinuxDialog = defineAsyncComponent(() => import('./components/SELinuxDialog.vue'))
 const BrowserDrawer = defineAsyncComponent(() => import('./components/BrowserDrawer.vue'))
 const UpdateDialog = defineAsyncComponent(() => import('./components/UpdateDialog.vue'))
 const OverviewView = defineAsyncComponent(() => import('./components/OverviewView.vue'))
@@ -42,10 +45,16 @@ const OVERVIEW_PATH = '__overview__'
 const overviewOpen = computed(() => currentPath.value === OVERVIEW_PATH)
 const tunnelOpen = ref(false)
 const paletteOpen = ref(false)
+const speedTestOpen = ref(false)
+watch(speedTestDialog, (v) => { speedTestOpen.value = !!v }, { flush: 'sync' })
 // 浏览器第一次打开后一直留着（关上抽屉网页还在，再打开接着用）
 const browserUsed = ref(false)
 watch(browserOpen, (v) => v && (browserUsed.value = true))
 watch(browserRequest, (v) => v && (browserOpen.value = true))
+const taskDrawerUsed = ref(false)
+watch(drawerOpen, (v) => { if (v) taskDrawerUsed.value = true }, { immediate: true })
+const terminalUsed = ref(false)
+watch(() => terminals.length, (n) => { if (n > 0) terminalUsed.value = true }, { immediate: true })
 // 「数据库」：同样第一次打开后留着（标签页、查询内容还在）；和浏览器同一个位置，打开一个就收起另一个
 const DbDrawer = defineAsyncComponent(() => import('./components/db/DbDrawer.vue'))
 const dbUsed = ref(false)
@@ -84,7 +93,13 @@ const startupError = ref('')
 const navigationQuery = ref('')
 const navigationSearch = ref<{ focus: () => void }>()
 function focusNavigation(event: KeyboardEvent) {
-  if (event.defaultPrevented || (event.target instanceof Element && event.target.closest('.el-dialog, .el-drawer'))) return
+  if (event.defaultPrevented) return
+  if ((event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === 'k' && paletteOpen.value) {
+    event.preventDefault()
+    paletteOpen.value = false
+    return
+  }
+  if (event.target instanceof Element && event.target.closest('.el-dialog, .el-drawer')) return
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
     event.preventDefault()
     if (event.shiftKey) {
@@ -220,9 +235,10 @@ async function initialize() {
     loaded.value = true
   }
   // 以前的任务（重启后还能看到）
-  loadTaskHistory().catch((e) => ElMessage.warning({ message: `读取任务记录失败：${(e as Error).message}`, duration: 6000 }))
+  loadTaskHistory(true).catch((e) => ElMessage.warning({ message: `读取任务记录失败：${(e as Error).message}`, duration: 6000 }))
 }
 onMounted(async () => {
+  void loadProjectView().catch(() => {})
   await initialize()
   if (!startupError.value && settingsInfo.value?.firstRun === true && !appSettings.value?.ui.onboardingDone && !projects.value.length && !connections.value.length) {
     onboardingOpen.value = 'first'
@@ -242,6 +258,9 @@ onMounted(async () => {
 })
 
 const current = computed(() => projects.value.find((p) => p.path === currentPath.value))
+watch(currentPath, () => {
+  void nextTick(notifyLayoutChanged)
+})
 /** 选中的是「新建连接」保存的服务器 */
 const currentConn = computed(() =>
   currentPath.value.startsWith(CONN_PREFIX) ? connections.value.find((c) => CONN_PREFIX + c.name === currentPath.value) : undefined,
@@ -282,6 +301,26 @@ function onBusyRetry() {
   if (!request) return
   completeRequest(request)
   request.retry()
+}
+function onSELinuxUpdated(st: SELinuxStatus) {
+  const request = selinuxRequest.value
+  if (request) {
+    completeRequest(request)
+    request.onUpdated?.(st)
+  }
+  selinuxTick.value++
+}
+function onSELinuxRetry() {
+  const request = selinuxRequest.value
+  if (!request) return
+  completeRequest(request)
+  request.retry?.()
+}
+function onSELinuxEditRetry() {
+  const request = selinuxRequest.value
+  if (!request) return
+  completeRequest(request)
+  request.editRetry?.()
 }
 
 function avatarStyle(name: string) {
@@ -474,7 +513,7 @@ async function moveConfig(path: string) {
         :name="current?.name ?? currentConn?.title ?? ''"
         :mode="current ? 'project' : currentConn ? 'connection' : 'welcome'"
         :traits="current ? projectTraits[current.path] : undefined"
-        :summary="current ? projectSummary[current.path] : undefined"
+        :summary="current && projectSummary[current.path]?.checked === projectSummary[current.path]?.expected && !projectSummary[current.path]?.failed ? projectSummary[current.path] : undefined"
         :connected="!!(currentConn && connState[currentConn.name]?.open)"
         :running="running"
         @open-tasks="drawerOpen = true"
@@ -498,7 +537,7 @@ async function moveConfig(path: string) {
           <el-tooltip :show-after="HOVER_DELAY" :content="p.path" placement="right">
             <span class="ptext">
               <span class="pname">{{ p.name }}</span>
-              <span class="psub">{{ projectSummary[p.path] ? `${projectSummary[p.path].up}/${projectSummary[p.path].total} 运行中` : folderOf(p.path) }}</span>
+              <span class="psub">{{ projectSummary[p.path] ? `已查 ${projectSummary[p.path].checked}/${projectSummary[p.path].expected} 台 · ${projectSummary[p.path].up}/${projectSummary[p.path].total} 运行中` : folderOf(p.path) }}</span>
             </span>
           </el-tooltip>
           <el-dropdown
@@ -574,22 +613,24 @@ async function moveConfig(path: string) {
       </template>
       <p v-if="navigationQuery && !matchingProjects.length && !matchingConnections.length" class="nav-empty">没有找到匹配的项目或连接</p>
     </aside>
-    <el-main class="main" :style="terminalShown && terminals.length ? { paddingBottom: terminalHeight + 16 + 'px' } : {}">
+    <el-main class="main" :style="terminalShown && terminals.length ? { paddingBottom: `min(${terminalHeight + 16}px, max(0px, calc(100dvh - 160px)))` } : {}">
       <!-- 切换项目时保留各项目页（状态、所选目标），切回来不用从头加载 -->
       <!-- 连接页也保留：切到别的项目再切回来，终端还连着 -->
-      <KeepAlive :max="20">
-        <ProjectView v-if="current && !startupError" :key="current.path" :project="current" />
+      <KeepAlive :max="10">
+        <ProjectView v-if="current && !startupError" :key="current.path" :project="current" class="ferry-view-enter" />
         <ConnectionView
           v-else-if="currentConn && !startupError"
           :key="`${CONN_PREFIX}${currentConn.name}#${connGen[currentConn.name] ?? 0}`"
           :conn="currentConn"
           :config="connPath"
+          class="ferry-view-enter"
           @edit="connEdit = currentConn"
           @remove="removeConn(currentConn)"
         />
       </KeepAlive>
       <OverviewView
         v-if="overviewOpen && !startupError"
+        class="ferry-view-enter"
         :tunnel-open="tunnelOpen"
         @open-tunnels="tunnelOpen = true"
         @open-palette="paletteOpen = true"
@@ -598,7 +639,7 @@ async function moveConfig(path: string) {
         @new-conn="connEdit = null"
       />
       <el-alert v-if="startupError" type="error" :closable="false" show-icon title="工作台加载失败" class="startup-error"><p>{{ startupError }}</p><el-button type="primary" size="small" @click="initialize">重新加载工作台</el-button></el-alert>
-      <div v-else-if="loaded && !current && !currentConn && !overviewOpen" class="welcome">
+      <div v-else-if="loaded && !current && !currentConn && !overviewOpen" class="welcome ferry-view-enter">
         <span class="welcome-kicker">FERRY WORKSPACE</span>
         <h1>从代码，到稳定运行。</h1>
         <p>连接服务器，部署应用，让每一次上线都有迹可循。</p>
@@ -606,15 +647,15 @@ async function moveConfig(path: string) {
         <div class="welcome-features"><span><b>01</b> 自动识别应用</span><span><b>02</b> 部署前检查</span><span><b>03</b> 失败自动回滚</span></div>
       </div>
     </el-main>
-    <TaskDrawer />
+    <TaskDrawer v-if="taskDrawerUsed" />
     <TunnelDrawer v-model="tunnelOpen" />
     <CommandPalette v-model="paletteOpen" :items="paletteItems" />
     <el-dialog
-      :model-value="!!speedTestDialog"
+      v-model="speedTestOpen"
       :title="speedTestDialog ? `网络测速：${speedTestDialog.title || speedTestDialog.target}` : '网络测速'"
       width="min(520px, 92vw)"
       append-to-body
-      @close="speedTestDialog = null"
+      @closed="!speedTestOpen && (speedTestDialog = null)"
     >
       <SpeedTestCard
         v-if="speedTestDialog"
@@ -625,7 +666,7 @@ async function moveConfig(path: string) {
     </el-dialog>
     <BrowserDrawer v-if="browserUsed" :side="sideWidth" />
     <DbDrawer v-if="dbUsed" :side="sideWidth" />
-    <TerminalHost />
+    <TerminalHost v-if="terminalUsed" />
     <McpApprovals />
     <SettingsDialog v-if="settingsOpen" @close="settingsOpen = false" />
     <WelcomeSetupDialog v-if="onboardingOpen" :revisit="onboardingOpen === 'revisit'" @close="onboardingOpen = false" />
@@ -661,6 +702,20 @@ async function moveConfig(path: string) {
     <AppSecretsDialog v-if="appSecretsRequest" :key="requestKey(appSecretsRequest)"
       :config="appSecretsRequest.config" :target="appSecretsRequest.target" :apps="appSecretsRequest.apps"
       can-retry @retry="onAppSecretsDone" @close="appSecretsRequest = null" />
+    <SELinuxDialog
+      v-if="selinuxRequest && (selinuxRequest.config || current)"
+      :key="requestKey(selinuxRequest)"
+      :config="selinuxRequest.config || current!.path"
+      :target="selinuxRequest.target"
+      :block="selinuxRequest.block"
+      :status="selinuxRequest.status"
+      :retry="selinuxRequest.retry"
+      :edit-retry="selinuxRequest.editRetry"
+      @updated="onSELinuxUpdated"
+      @retry="onSELinuxRetry"
+      @edit-retry="onSELinuxEditRetry"
+      @close="selinuxRequest = null"
+    />
   </el-container>
 </template>
 

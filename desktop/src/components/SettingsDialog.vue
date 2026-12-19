@@ -1,8 +1,13 @@
 <script setup lang="ts">
 import LoadingBlock from './LoadingBlock.vue'
 import FerryLogo from './FerryLogo.vue'
-import { computed, defineAsyncComponent, nextTick, onMounted, ref, watch } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { ElDescriptions, ElDescriptionsItem, ElMessage, ElMessageBox, ElSlider, ElTabPane, ElTabs } from 'element-plus'
+import 'element-plus/es/components/descriptions/style/css'
+import 'element-plus/es/components/descriptions-item/style/css'
+import 'element-plus/es/components/slider/style/css'
+import 'element-plus/es/components/tabs/style/css'
+import 'element-plus/es/components/tab-pane/style/css'
 import { CopyDocument, Delete, FolderOpened, Link, Plus, View } from '@element-plus/icons-vue'
 import { bytes, call, clearSessionCredential, pkgOrigin, sessionCredentialKeys, time, type AppSettings, type DataDirInfo, type JdkList, type SecretEntry, type SwPackage, type SwTemplates } from '../ferry'
 import AiModels from './AiModels.vue'
@@ -632,12 +637,35 @@ watch(
     if (on !== undefined && old !== undefined) glass.enabled = on
   },
 )
+// 拖动滑块时保持实时预览，但按 50ms 尾随节流写入根 CSS 变量，避免高刷指针每帧触发 WebView2 131 样式级联崩溃
+const TRANSPARENCY_THROTTLE_MS = 50
+let transparencyTimer: number | undefined
+let lastTransparencyApply = 0
+function cancelTransparencyPreview() {
+  clearTimeout(transparencyTimer)
+  transparencyTimer = undefined
+}
+function flushTransparencyPreview() {
+  cancelTransparencyPreview()
+  const value = form.value?.ui.glassTransparency
+  if (value !== undefined) {
+    lastTransparencyApply = Date.now()
+    glass.transparency = value
+  }
+}
 watch(
   () => form.value?.ui.glassTransparency,
   (value, old) => {
-    if (value !== undefined && old !== undefined) glass.transparency = value
+    if (value === undefined || old === undefined) return
+    const elapsed = Date.now() - lastTransparencyApply
+    if (elapsed >= TRANSPARENCY_THROTTLE_MS) {
+      flushTransparencyPreview()
+    } else if (transparencyTimer === undefined) {
+      transparencyTimer = window.setTimeout(flushTransparencyPreview, TRANSPARENCY_THROTTLE_MS - elapsed)
+    }
   },
 )
+onBeforeUnmount(cancelTransparencyPreview)
 // 粒子特效同样马上生效：切换后关掉、再打开这个窗口就能看到
 watch(
   () => form.value?.ui.particles,
@@ -646,6 +674,7 @@ watch(
   },
 )
 function restoreTheme() {
+  cancelTransparencyPreview()
   if (themeSaved || !appSettings.value) return
   applyTheme(appSettings.value.ui.theme)
   glass.enabled = appSettings.value.ui.glass !== false
@@ -1347,7 +1376,7 @@ async function pickKeyDir() {
             <div class="glass-transparency">
               <div class="glass-slider">
                 <span class="muted small">磨砂</span>
-                <el-slider v-model="form.ui.glassTransparency" :min="0" :max="100" :step="1" :format-tooltip="(v: number) => `${v}%`" aria-label="玻璃透明度" />
+                <el-slider v-model="form.ui.glassTransparency" :min="0" :max="100" :step="1" :format-tooltip="(v: number) => `${v}%`" aria-label="玻璃透明度" @change="flushTransparencyPreview" />
                 <span class="muted small">通透</span>
                 <el-button link type="primary" size="small" :disabled="form.ui.glassTransparency === GLASS_TRANSPARENCY_DEFAULT" @click="form.ui.glassTransparency = GLASS_TRANSPARENCY_DEFAULT">恢复默认</el-button>
               </div>

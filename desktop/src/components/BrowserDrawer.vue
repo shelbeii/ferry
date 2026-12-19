@@ -147,7 +147,13 @@ function bounds(el?: HTMLElement): Bounds | null {
   if (!el) return null
   const r = el.getBoundingClientRect()
   if (r.width < 1 || r.height < 1) return null
-  return { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) }
+  const dpr = Math.max(1, window.devicePixelRatio || 1)
+  const snap = (v: number) => Math.round(v * dpr) / dpr
+  const x = snap(r.left)
+  const y = snap(r.top)
+  const right = snap(r.right)
+  const bottom = snap(r.bottom)
+  return { x, y, width: Math.max(1, right - x), height: Math.max(1, bottom - y) }
 }
 
 let frame = 0
@@ -156,10 +162,18 @@ function place() {
   if (frame) return
   frame = requestAnimationFrame(() => {
     frame = 0
+    if (showDevtools.value && viewport.value) {
+      const clamped = clampWidth(devtoolsWidth.value)
+      if (clamped !== devtoolsWidth.value) {
+        devtoolsWidth.value = clamped
+        nextTick(place)
+        return
+      }
+    }
     const visible = browserOpen.value && opened.value && !covered.value && !blank.value
     const page = visible ? bounds(pageBox.value) : null
     const devtools = page && showDevtools.value ? bounds(devtoolsBox.value) : null
-    const key = JSON.stringify([page, devtools])
+    const key = JSON.stringify([page, devtools, window.devicePixelRatio || 1])
     if (key === last || !isTauri) return
     last = key
     invoke('browser_layout', { page, devtools }).catch(() => (last = ''))
@@ -171,15 +185,22 @@ let resize: ResizeObserver | undefined
 watch(viewport, (el) => {
   resize?.disconnect()
   if (el) {
-    resize = new ResizeObserver(place)
+    resize = new ResizeObserver(() => {
+      if (showDevtools.value) devtoolsWidth.value = clampWidth(devtoolsWidth.value)
+      place()
+    })
     resize.observe(el)
   }
 })
 
-// 开发者工具的宽度：拖中间的分隔条
+// 开发者工具的宽度：拖中间的分隔条；窗口变窄或移回小屏时也自动收紧，确保网页区 .page 永不归零
 function clampWidth(w: number) {
   const total = viewport.value?.clientWidth ?? 1200
-  return Math.round(Math.max(DEVTOOLS_MIN, Math.min(w, total - PAGE_MIN)))
+  if (total <= 0) return w
+  const minPage = Math.min(PAGE_MIN, Math.max(120, Math.floor(total * .45)))
+  const maxDevtools = Math.max(160, total - minPage - 6)
+  const minDevtools = Math.min(DEVTOOLS_MIN, maxDevtools)
+  return Math.round(Math.max(minDevtools, Math.min(w, maxDevtools)))
 }
 function startDrag(e: PointerEvent) {
   const bar = e.currentTarget as HTMLElement
@@ -198,11 +219,33 @@ function startDrag(e: PointerEvent) {
   bar.addEventListener('pointercancel', up)
 }
 
-// 别的对话框、确认框（都在 body 下的 .el-overlay 里）打开时网页视图让开
+function isShownPopup(el: HTMLElement): boolean {
+  if (!el.isConnected || el.style.display === 'none') return false
+  const st = getComputedStyle(el)
+  return st.display !== 'none' && st.visibility !== 'hidden' && el.getClientRects().length > 0
+}
+function rectsOverlap(a: DOMRect, b: DOMRect): boolean {
+  return a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+}
+
+// 仅当存在层级高于当前浏览器抽屉的 .el-overlay，或与网页区域重叠的提示条/通知/弹出菜单时才让开原生子 WebView
 function checkCovered() {
-  covered.value = [...document.querySelectorAll<HTMLElement>('body > .el-overlay')].some(
-    (el) => !el.classList.contains('browser-overlay') && el.getClientRects().length > 0 && getComputedStyle(el).display !== 'none',
-  )
+  if (certAsking) { covered.value = true; return }
+  const selfOverlay = document.querySelector<HTMLElement>('body > .el-overlay.browser-overlay')
+  const selfZ = selfOverlay ? parseFloat(getComputedStyle(selfOverlay).zIndex) || 0 : 0
+  const higherOverlay = [...document.querySelectorAll<HTMLElement>('body > .el-overlay')].some((el) => {
+    if (el.classList.contains('browser-overlay') || !isShownPopup(el)) return false
+    const z = parseFloat(getComputedStyle(el).zIndex) || 0
+    return z >= selfZ
+  })
+  if (higherOverlay) { covered.value = true; return }
+  const vpRect = viewport.value?.getBoundingClientRect()
+  if (!vpRect || vpRect.width < 1 || vpRect.height < 1) { covered.value = false; return }
+  covered.value = [...document.querySelectorAll<HTMLElement>('body > .el-message, body > .el-notification, body > .el-popper, body > [id^="el-popper-container-"] > .el-popper')].some((el) => {
+    if (!isShownPopup(el)) return false
+    const z = parseFloat(getComputedStyle(el).zIndex) || 0
+    return z >= selfZ && rectsOverlap(el.getBoundingClientRect(), vpRect)
+  })
 }
 
 // ---------- 打开、关上 ----------
@@ -267,24 +310,59 @@ watch(active, () => {
   if (blank.value && opened.value) nextTick(focusAddress)
 })
 
-// 对话框开关、单页网站换页面（不触发加载事件）：只在抽屉开着时定时看一下
+// 用 MutationObserver 即时感知遮挡（零延迟，取代 250ms 轮询），同时每秒同步一次单页应用地址
 let timer = 0
-let poll = 0
+let bodyObs: MutationObserver | undefined
+let popupObs: MutationObserver | undefined
+const POPUP_SEL = '.el-overlay, .el-message, .el-notification, .el-popper'
 function startTimers() {
   stopTimers()
-  poll = window.setInterval(checkCovered, 250)
+  checkCovered()
+  if (typeof MutationObserver === 'function' && document.body) {
+    const watched = new WeakSet<Element>()
+    const obs = new MutationObserver(() => checkCovered())
+    const watchPopupNode = (node: Node) => {
+      if (!(node instanceof HTMLElement) || !node.matches(POPUP_SEL) || watched.has(node)) return
+      watched.add(node)
+      obs.observe(node, { attributes: true, attributeFilter: ['style', 'class', 'aria-hidden'] })
+    }
+    popupObs = obs
+    const watchContainer = (node: Node) => {
+      if (!(node instanceof HTMLElement) || !node.id.startsWith('el-popper-container-') || watched.has(node)) return
+      watched.add(node)
+      bodyObs?.observe(node, { childList: true })
+      for (const child of node.children) watchPopupNode(child)
+    }
+    bodyObs = new MutationObserver((records) => {
+      for (const r of records) {
+        for (const n of r.addedNodes) {
+          watchPopupNode(n)
+          watchContainer(n)
+        }
+      }
+      checkCovered()
+    })
+    bodyObs.observe(document.body, { childList: true })
+    for (const el of document.querySelectorAll(`body > :is(${POPUP_SEL})`)) watchPopupNode(el)
+    for (const c of document.querySelectorAll('body > [id^="el-popper-container-"]')) watchContainer(c)
+  }
   timer = window.setInterval(() => {
     if (opened.value && !blank.value && !document.hidden) invoke('browser_sync').catch(() => {})
   }, 1000)
 }
 function stopTimers() {
   clearInterval(timer)
-  clearInterval(poll)
+  bodyObs?.disconnect()
+  popupObs?.disconnect()
+  bodyObs = popupObs = undefined
 }
 
 // 网站的证书不受信任（自签名、过期、和地址对不上）：Rust 那边先没打开，问用户；同意后这次运行期间放行这个网站
 interface CertAsk { id: number; url: string; origin: string }
+let certAsking = false
 async function askCert(c: CertAsk) {
+  certAsking = true
+  covered.value = true
   let allow = false
   try {
     await ElMessageBox.confirm(
@@ -295,6 +373,9 @@ async function askCert(c: CertAsk) {
     allow = true
   } catch {
     allow = false
+  } finally {
+    certAsking = false
+    checkCovered()
   }
   await invoke('browser_allow_cert', { id: c.id, origin: c.origin, url: c.url, allow }).catch((e) => {
     error.value = String((e as Error)?.message ?? e)
@@ -430,6 +511,15 @@ onBeforeUnmount(() => {
 </template>
 
 <style>
+/* 抽屉里是不透明的工作区（同 DbDrawer）：关掉无意义的整屏毛玻璃，并将左下圆角归零避免原生 WebView2 子窗口露尖角 */
+html .browser-drawer.el-drawer {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+  background: var(--el-bg-color) !important;
+}
+html .browser-drawer.el-drawer.rtl {
+  border-bottom-left-radius: 0;
+}
 .browser-drawer .el-drawer__body {
   padding: 0;
   overflow: hidden;

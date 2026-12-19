@@ -153,3 +153,44 @@ export function clampTermFontSize(n: number): number {
   if (!Number.isFinite(n)) return 14
   return Math.max(10, Math.min(24, Math.round(n)))
 }
+
+export interface TermGridCell {
+  chars: string
+  width: number
+}
+
+/**
+ * 将 translateToString(true) 上的 UTF-16 字符区间 [start, end) 换算为 xterm 终端 0-based 网格列坐标与列跨度：
+ * - 宽字符（汉字 width=2, chars.length=1；代理对 Emoji width=2, chars.length=2）后紧跟一个 width=0 占位格；
+ * - 空白单元格（width=1, chars=''）在 translateToString 中对应 1 个空格字符。
+ */
+export function stringRangeToCellCols(
+  cells: Iterable<TermGridCell>,
+  start: number,
+  end: number,
+): { col: number; span: number } {
+  const s = Math.max(0, start)
+  const e = Math.max(s, end)
+  let x = 0
+  let strPos = 0
+  let startCol = -1
+  let endCol = -1
+  for (const cell of cells) {
+    const w = cell.width
+    if (w === 0) {
+      x++
+      continue
+    }
+    const chLen = cell.chars.length || 1
+    if (startCol < 0 && s < strPos + chLen) startCol = x
+    strPos += chLen
+    if (endCol < 0 && strPos >= e) {
+      endCol = e === s ? startCol : x + w
+      break
+    }
+    x += w > 1 ? 1 : w
+  }
+  if (startCol < 0) startCol = x
+  if (endCol < 0) endCol = Math.max(startCol, x)
+  return { col: startCol, span: Math.max(0, endCol - startCol) }
+}

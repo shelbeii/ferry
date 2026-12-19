@@ -1,7 +1,9 @@
 <script setup lang="ts">
 // 设置 → 命令行与 MCP：把 ferry 加进 PATH（Windows），以及编程软件接入 Ferry MCP 服务的配置。
 import { computed, onMounted, ref, watch } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElDescriptions, ElDescriptionsItem, ElMessage } from 'element-plus'
+import 'element-plus/es/components/descriptions/style/css'
+import 'element-plus/es/components/descriptions-item/style/css'
 import { CopyDocument, Document, Refresh, Tools } from '@element-plus/icons-vue'
 import { call, time, type Inspect } from '../ferry'
 import { isMac } from '../os'

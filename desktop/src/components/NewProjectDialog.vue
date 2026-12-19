@@ -1,7 +1,11 @@
 <script setup lang="ts">
 // 新建项目向导：选项目目录 → 识别应用（可修改、可手动添加）→ 填服务器（可从已有连接填入、测试连接）→ 预览生成的 ferry.yaml → 创建（留在向导内按需预检，关闭后切入新项目）。
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElCollapse, ElCollapseItem, ElMessage, ElMessageBox, ElStep, ElSteps } from 'element-plus'
+import 'element-plus/es/components/collapse/style/css'
+import 'element-plus/es/components/collapse-item/style/css'
+import 'element-plus/es/components/steps/style/css'
+import 'element-plus/es/components/step/style/css'
 import {
   Plus,
   Delete,
@@ -23,6 +27,7 @@ import {
   loadConnections,
   localRequest,
   selectProject,
+  selinuxRequest,
   settingsRequest,
   trustRequest,
   secretRequest,
@@ -860,6 +865,17 @@ async function preflight(t: TargetForm) {
   }
 }
 
+/** 创建后：在预检发现 SELinux 错配或 Enforcing 时弹出快捷处理窗口，完成后重新预检 */
+function openPreflightSELinux(t: TargetForm) {
+  if (!createdPath.value) return
+  selinuxRequest.value = {
+    config: createdPath.value,
+    target: t.name.trim(),
+    status: t.preflight?.selinuxInfo,
+    onUpdated: () => void preflight(t),
+  }
+}
+
 async function confirmDiscardIfNeeded(): Promise<boolean> {
   if (skipCloseConfirm || createdPath.value) return true
   if (step.value === 0 && !detected.value && !aiRunning.value) return true
@@ -1617,6 +1633,15 @@ const levelIcon = { ok: CircleCheckFilled, warn: WarningFilled, error: CircleClo
               <b class="mono">{{ t.name }}</b>
               <span class="muted small mono">{{ t.user.trim() || 'root' }}@{{ t.host }}:{{ t.port }}</span>
               <span class="spacer" />
+              <el-button
+                v-if="t.preflight?.selinuxInfo && (t.preflight.selinuxInfo.mismatch || t.preflight.selinuxInfo.runtime === 'Enforcing')"
+                size="small"
+                type="warning"
+                plain
+                @click="openPreflightSELinux(t)"
+              >
+                处理 SELinux
+              </el-button>
               <el-button size="small" :loading="t.checking" @click="preflight(t)">{{ t.preflight ? '重新预检' : '预检' }}</el-button>
             </div>
             <el-alert v-if="t.preflightError" type="error" :title="t.preflightError" :closable="false" show-icon class="gap" />

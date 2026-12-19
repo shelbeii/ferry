@@ -1,7 +1,9 @@
 <script setup lang="ts">
 // 编程软件经 MCP 的调用记录（设置 → 命令行与 MCP → 查看调用记录）：筛选、分页。
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElDatePicker, ElMessage, ElPagination } from 'element-plus'
+import 'element-plus/es/components/date-picker/style/css'
+import 'element-plus/es/components/pagination/style/css'
 import { FolderOpened, Refresh } from '@element-plus/icons-vue'
 import { call, time } from '../ferry'
 import { reveal } from '../platform'

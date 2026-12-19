@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onBeforeUnmount, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
-import { appSecretBlocksDeployment, call, type AppChange, type AppSecretStatus, type Inspect, type KeepItem, type KeepItemReport, type KeepReport } from '../ferry'
+import { appSecretBlocksDeployment, call, FerryError, type AppChange, type AppSecretStatus, type Inspect, type KeepItem, type KeepItemReport, type KeepReport } from '../ferry'
 import { readCall, ReadCanceled, useReadRequests } from '../readRequests'
-import { appSettings, startTask } from '../state'
+import { appSettings, startTask, secretRequest, trustRequest } from '../state'
 import { chosenKeepItems, configuredKeepRows, deploymentTargets, updateKeepRows, type KeepRow } from '../deploymentReview'
 import { createDeploymentSubmission, rolloutArgs, rolloutDefaults, rolloutPreview } from '../deploymentReview'
 import KeepPicker from './KeepPicker.vue'
@@ -11,7 +11,7 @@ import { Loading } from '@element-plus/icons-vue'
 
 const AppSecretsDialog = defineAsyncComponent(() => import('./AppSecretsDialog.vue'))
 
-const props = defineProps<{ config: string; info: Inspect; target: string; apps: string[]; initialTargets?: string[] }>()
+const props = defineProps<{ config: string; info: Inspect; target: string; apps: string[]; initialTargets?: string[]; runtimeReview?: Inspect; runtimeRefreshing?: boolean }>()
 const emit = defineEmits<{
   close: []
   started: [id: number]
@@ -57,33 +57,51 @@ function updateMissingSecrets(rows: AppSecretStatus[]) {
   const pending = rows.filter(appSecretBlocksDeployment)
   missingSecrets.value = missingSecrets.value.flatMap((p) => p.target !== target ? [p] : pending.length ? [{ ...p, rows: pending }] : [])
 }
-const canStart = computed(() => targets.value.length > 0 && appList.value.length > 0 && !conflicts.value.length && prodOK.value && !starting.value)
+const canStart = computed(() => !props.runtimeRefreshing && targets.value.length > 0 && plans.value.length === targets.value.length && appList.value.length > 0 && !conflicts.value.length && targets.value.every(t => !!reviews.value[t]?.data && !reviews.value[t].loading) && prodOK.value && !starting.value)
 const builds = computed(() => {
   const set = new Set<string>()
   for (const a of props.info.apps) if (appList.value.includes(a.name) && a.build) set.add(a.build)
   return [...set]
 })
 
-// 要上线的改动：和各台服务器上运行的版本比（读不到不影响部署）。
+// 要上线的改动：和各台服务器上运行的版本比（比较成功但没有历史记录时允许部署）。
 // 勾着的服务器同时读，读过的记着：切换看哪台时不用再等，页面也不会一会儿空、一会儿满
+let reviewedConfig = JSON.stringify(props.info)
+let disposed = false
 interface TargetReview { data?: AppChange[]; error?: string; loading: boolean }
 const reviews = ref<Record<string, TargetReview>>({})
 const reviewTarget = ref(props.target)
 const reads = useReadRequests()
 async function loadChanges(t: string) {
   if (!t || conflicts.value.some((p) => p.target.name === t)) return
+  const config = props.config
   reviews.value[t] = { loading: true }
+  const active = reviews.value[t]
+  const current = () => !disposed && visible.value && config === props.config && targets.value.includes(t) && reviews.value[t] === active
   try {
     const r = await reads.run('changes:' + t, (s) => readCall<AppChange[]>(['changes', t, ...(props.apps.length ? [props.apps.join(',')] : []), '-c', props.config], s))
-    reviews.value[t] = { data: r ?? [], loading: false }
+    if (current()) reviews.value[t] = { data: r ?? [], loading: false }
   } catch (e) {
-    if (e instanceof ReadCanceled) return
+    if (e instanceof ReadCanceled || !current()) return
     reviews.value[t] = { error: (e as Error).message, loading: false }
+    const failed = reviews.value[t]
+    const retry = () => {
+      if (!disposed && visible.value && config === props.config && targets.value.includes(t) && reviews.value[t] === failed) void loadChanges(t)
+    }
+    if (e instanceof FerryError && e.unknownHost) {
+      trustRequest.value = { target: e.detail?.target || t, config, retry }
+    } else if (e instanceof FerryError && e.needSecret && e.detail) {
+      secretRequest.value = { detail: e.detail, config, retry }
+    }
   }
 }
 watch(targets, (names) => {
   if (!names.includes(reviewTarget.value)) reviewTarget.value = names[0] ?? ''
   prodInput.value = ''
+  for (const t of Object.keys(reviews.value)) if (!names.includes(t)) {
+    reads.cancel('changes:' + t)
+    delete reviews.value[t]
+  }
   for (const t of names) if (!reviews.value[t]) loadChanges(t)
 }, { deep: true, immediate: true })
 const review = computed(() => reviews.value[reviewTarget.value])
@@ -157,13 +175,18 @@ async function loadKeep() {
 }
 const keepKey = computed(() => reviewTarget.value + '|' + JSON.stringify(keepApps.value.map((a) => [a, keepRows.value[a].map((r) => [r.path, r.shared])])))
 watch(keepKey, loadKeep, { immediate: true })
-onBeforeUnmount(() => { submission.cancel(); reads.cancelAll(); keepReads.cancelAll() })
+onBeforeUnmount(() => { disposed = true; submission.cancel(); reads.cancelAll(); keepReads.cancelAll() })
 const reportFor = (app: string, r: KeepRow) => keepReports.value[keepCacheKey(reviewTarget.value, app)]?.find((x) => x.path === r.path && !!x.shared === !!r.shared)
 const keepErrorFor = (app: string) => keepErrors.value[keepCacheKey(reviewTarget.value, app)]
 const keepLoadingFor = (app: string) => !!keepReads.loading.value[keepCacheKey(reviewTarget.value, app)]
 const switchRuntime = (app: string, prefer?: string) => emit('switchRuntime', app, reviewTarget.value, prefer)
-// 配置改了（在上面叠着的「切换运行环境」里保存了）：读过的都作废，勾着的服务器重新比较
+// 仅接受父组件核实过的本次运行环境保存结果。其他刷新不能改变提交时的对照基准。
+watch(() => props.runtimeReview, (snapshot) => {
+  if (snapshot && snapshot === props.info) reviewedConfig = JSON.stringify(snapshot)
+})
 watch(() => props.info, (info, previous) => {
+  prodInput.value = ''
+  missingSecrets.value = []
   reads.cancelAll()
   keepReads.cancelAll()
   reviews.value = {}
@@ -205,6 +228,7 @@ async function start() {
   try {
     // 所有参数均取自点击部署时的同一份审阅内容。
     const config = props.config
+    const baseline = reviewedConfig
     const title = `部署 ${targets.value.join('、')}：${appList.value.join('、')}`
     const args = ['deploy', targets.value.join(','), ...(props.apps.length ? [props.apps.join(',')] : []), '-c', config, '--yes']
     if (skipBuild.value) args.push('--skip-build')
@@ -221,6 +245,8 @@ async function start() {
       target: p.target.name,
       apps: p.apps.filter((name) => appInfo(name)?.hasSecrets),
     })).filter((p) => p.apps.length)
+    const scope = JSON.stringify([targets.value, props.apps, skipBuild.value, full.value, noRollback.value, overrides.value, keepJSON])
+    const reviewed = targets.value.map(t => JSON.stringify(reviews.value[t]?.data))
     await submission.run(async () => {
       const results = await Promise.all(requests.map(async (p) => ({
         ...p,
@@ -228,6 +254,23 @@ async function start() {
           .filter(appSecretBlocksDeployment),
       })))
       if (!visible.value) return false
+      if (!results.some(p => p.rows.length)) {
+        const current = await call<Inspect>(['inspect', '-c', config])
+        if (JSON.stringify(current) !== baseline || JSON.stringify(props.info) !== baseline || baseline !== reviewedConfig) {
+          ElMessage.warning('项目配置已经变化，请重新打开部署审阅')
+          visible.value = false
+          return false
+        }
+        const selected = [...targets.value]
+        await Promise.all(selected.map(loadChanges))
+        if (!visible.value || props.runtimeRefreshing || baseline !== reviewedConfig || JSON.stringify(props.info) !== baseline || !prodOK.value || scope !== JSON.stringify([targets.value, props.apps, skipBuild.value, full.value, noRollback.value, overrides.value,
+            editedApps.value.length ? JSON.stringify(Object.fromEntries(editedApps.value.map(app => [app, chosen(app)]))) : '']) ||
+            selected.some((t, i) => !reviews.value[t]?.data || JSON.stringify(reviews.value[t]?.data) !== reviewed[i])) {
+          prodInput.value = ''
+          ElMessage.warning('部署目标、产物或线上版本已变化，请核对最新审阅内容')
+          return false
+        }
+      }
       missingSecrets.value = results.filter((p) => p.rows.length)
       if (missingSecrets.value.length) manageSecretsFor.value = missingSecrets.value[0]
       return !missingSecrets.value.length
@@ -371,7 +414,7 @@ async function start() {
                 <div class="sec-label">改动</div>
                 <div class="changes">
                   <div v-if="changesLoading && !changes" class="loading-line" role="status"><el-icon class="is-loading"><Loading /></el-icon>正在和 {{ reviewTarget }} 上运行的版本比较、检查端口…</div>
-                  <div v-else-if="changesError" class="small muted">读不到 {{ reviewTarget }} 上运行的版本：{{ changesError }}。仍可部署，开始后会执行预检。</div>
+                  <div v-else-if="changesError" class="small muted">读不到 {{ reviewTarget }} 上运行的版本：{{ changesError }}。请处理后点击“重新比较”，所有目标比较完成后才能部署。</div>
                   <div v-else-if="changes?.length === 0" class="muted small">{{ reviewTarget }} 暂无可比较的版本信息</div>
                   <div v-for="g in changeGroups" :key="g.apps.join()" class="change">
                     <div>

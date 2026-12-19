@@ -1,7 +1,9 @@
 <script setup lang="ts">
 // 「数据库」抽屉：左边是连接 → 库 →（模式）→ 表 / 视图 / 函数 / 触发器 / 查询 / 备份 的树，右边是标签页（对象列表、表数据、查询、设计表、函数、触发器）。
 import { computed, h, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { ElCheckbox, ElMessage, ElMessageBox } from 'element-plus'
+import { ElCheckbox, ElMessage, ElMessageBox, ElTree as RawElTree } from 'element-plus'
+import 'element-plus/es/components/tree/style/css'
+defineOptions({ components: { ElTree: RawElTree } })
 import { Plus, Refresh, Close, Search, Coin, Document, Grid, View, Folder, Connection, Lock, Key, Monitor, List, Box, EditPen, FolderOpened, ArrowLeft, ArrowRight } from '@element-plus/icons-vue'
 import type Node from 'element-plus/es/components/tree/src/model/node'
 import DbTableView from './DbTableView.vue'
@@ -22,10 +24,12 @@ import DbMigrate from './DbMigrate.vue'
 import DbNativeMigration from './DbNativeMigration.vue'
 import {
   dbOpen, dbConns, closeOnOutside, dbOpened, isDbOpened, markDbOpened, refreshDbOpened, dbRequest, dbPasswordRequest, loadDbConns, dbCall, fetchDbTables, invalidateDbTables, saveDbConn, removeDbConn, closeDbConn, confirmSql, passwordEnv,
+  pendingCredentials, retryCredentialCleanup,
   humanSize, kindLabel, formatDbConnTitle, dbCapabilities, exportTo, routineCallSql, buildTriggerTemplate, nextQueryTitle, type ExportKind, type DbConn, type DbDatabase, type DbTable, type DbResult, type DbFrom,
   type DbRoutine, type DbTrigger, type DbFileItem, type DbObjItem, type DbObjWhat, type DbMigrationTable,
 } from '../../db'
 import { edgeScrollSpeed, moveTab, resolveTabDropIndex } from '../../dbTabs'
+import { nextOverlayZIndex } from '../../overlayZIndex'
 import { sessionEnv } from '../../ferry'
 import { pickFile, reveal } from '../../platform'
 import { startTask } from '../../state'
@@ -213,6 +217,18 @@ function refreshGroup(conn: DbConn, db: string, g: GroupKind, schema?: string) {
   if (id.startsWith('g:')) refreshNode(id)
   else reloadObjects()
 }
+const cleaningCredentials = ref(false)
+async function retryCleanup() {
+  if (cleaningCredentials.value) return
+  cleaningCredentials.value = true
+  try {
+    const warning = await retryCredentialCleanup()
+    if (warning) ElMessage.warning(warning)
+    else ElMessage.success('旧凭据已清理')
+  } catch (e) { ElMessage.error((e as Error).message) }
+  finally { cleaningCredentials.value = false }
+}
+
 async function refreshAll() {
   invalidateDbTables()
   await loadDbConns()
@@ -524,6 +540,11 @@ function backupDb(conn: DbConn, db: string, then?: () => void) {
   startTask(`备份：${conn.name} / ${db}`, ['db', 'backup', conn.id, db], (t) => {
     refreshGroup(conn, db, 'backups')
     if (t.status !== 'ok') return
+    const result = (t.data as { result?: { omissions?: string[] } } | undefined)?.result
+    if (then && (!result || result.omissions?.length)) {
+      ElMessage.error('无法确认保护备份完整，已停止还原')
+      return
+    }
     ElMessage.success({ message: '备份好了', duration: 3000 })
     then?.()
   })
@@ -950,7 +971,7 @@ watch([tabsScrollEl, tabsNavEl], ([scrollEl, navEl]) => {
 })
 
 // 标签上的右键菜单
-const tabMenu = ref<{ x: number; y: number; key: string } | null>(null)
+const tabMenu = ref<{ x: number; y: number; z: number; key: string } | null>(null)
 const tabMenuEl = ref<HTMLElement>()
 let offTabMenu: (() => void) | null = null
 async function fitTabMenu() {
@@ -969,7 +990,7 @@ function openTabMenu(e: MouseEvent, key: string) {
   e.preventDefault()
   finishTabDrag(false)
   offTabMenu?.()
-  tabMenu.value = { x: e.clientX, y: e.clientY, key }
+  tabMenu.value = { x: e.clientX, y: e.clientY, z: nextOverlayZIndex(), key }
   offTabMenu = closeOnOutside((t) => !!tabMenuEl.value?.contains(t), () => { tabMenu.value = null })
   void fitTabMenu()
 }
@@ -1068,11 +1089,11 @@ onBeforeUnmount(() => {
   tabsResizeObs = null
 })
 
-const menu = ref<{ x: number; y: number; d: TreeData } | null>(null)
+const menu = ref<{ x: number; y: number; z: number; d: TreeData } | null>(null)
 function onContext(e: MouseEvent, d: TreeData) {
   if (d.type === 'none') return
   e.preventDefault()
-  menu.value = { x: e.clientX, y: e.clientY, d }
+  menu.value = { x: e.clientX, y: e.clientY, z: nextOverlayZIndex(), d }
   offMenu?.()
   offMenu = closeOnOutside((t) => !!menuEl.value?.contains(t), () => { menu.value = null })
   void fitMenu()
@@ -1230,8 +1251,6 @@ async function importSql(d: Pick<TreeData, 'conn' | 'db'> & { id?: string }) {
   if (!file) return
   const cont = ref(false)
   const batch = ref(false)
-  const offsetText = ref('')
-  const isGz = /\.gz$/i.test(file)
   try {
     await ElMessageBox.confirm(() => h('div', { class: 'import-sql' }, [
       h('p', `在 ${d.conn.name} 的库 ${d.db} 里执行：`),
@@ -1239,27 +1258,16 @@ async function importSql(d: Pick<TreeData, 'conn' | 'db'> & { id?: string }) {
       h('p', { style: 'margin-top: 8px' }, '已提交的改动会保留。Ferry 导出的结构 SQL 会先删掉同名的表再重建。支持 UTF-8 / GBK 自动识别及 PostgreSQL COPY 格式。'),
       h('div', [h(ElCheckbox, { disabled: batch.value, modelValue: cont.value, 'onUpdate:modelValue': (v: unknown) => (cont.value = !!v) }, () => '有语句出错时接着执行后面的（默认停下）')]),
       h('div', [h(ElCheckbox, { disabled: cont.value, modelValue: batch.value, 'onUpdate:modelValue': (v: unknown) => (batch.value = !!v) }, () => '快速导入（合并连续的单行 INSERT）')]),
-      !isGz
-        ? h('div', { style: 'margin-top: 8px; display: flex; align-items: center; gap: 8px;' }, [
-            h('span', '断点续传字节偏移（可选）：'),
-            h('input', {
-              value: offsetText.value,
-              placeholder: '留空从头执行，或填上次报错时的文件字节位置',
-              style: 'flex: 1; padding: 4px 8px; border-radius: 4px; border: 1px solid var(--el-border-color); background: transparent; color: inherit;',
-              onInput: (e: Event) => (offsetText.value = (e.target as HTMLInputElement).value.trim()),
-            }),
-          ])
-        : null,
+      h('p', '从文件开头执行。中断后请核对事务提交情况，再选择剩余脚本。'),
       batch.value ? h('p', '合并后的语句按批执行和报错。依赖单条 INSERT 语句边界的脚本请使用默认模式。') : null,
     ]), '执行 SQL 文件', { confirmButtonText: '执行', cancelButtonText: '取消', type: 'warning' })
   } catch {
     return
   }
-  const startOffset = !isGz && /^\d+$/.test(offsetText.value) ? Number(offsetText.value) : 0
   startTask(`执行 SQL 文件：${d.conn.name} / ${d.db}`, ['db', 'import-sql', d.conn.id, d.db ?? ''], (t) => {
     if (t.status === 'ok') ElMessage.success({ message: '执行完了', duration: 3000 })
     if (d.id) refreshNode(d.id)
-  }, { FERRY_DB_REQ: JSON.stringify({ file, continue: cont.value, batchInserts: batch.value, startOffset }) })
+  }, { FERRY_DB_REQ: JSON.stringify({ file, continue: cont.value, batchInserts: batch.value }) })
 }
 
 const csvTarget = ref<{ conn: DbConn; db: string; schema?: string; table: string } | null>(null)
@@ -1338,10 +1346,13 @@ async function doAction(d: TreeData, k: string) {
       try {
         await ElMessageBox.confirm(`删除连接「${d.conn.name}」？会同时清除密码、查询历史和标签草稿。数据库和审计记录会保留。`, '删除连接', { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' })
       } catch { return }
-      await closeTabs(tabs.value.filter((x) => x.conn.id === d.conn.id).map(t => t.key))
-      if (tabs.value.some(t => t.conn.id === d.conn.id)) return
-      await removeDbConn(d.conn.id)
-      treeKey.value++
+      try {
+        await closeTabs(tabs.value.filter((x) => x.conn.id === d.conn.id).map(t => t.key))
+        if (tabs.value.some(t => t.conn.id === d.conn.id)) return
+        const warning = await removeDbConn(d.conn.id)
+        treeKey.value++
+        if (warning) ElMessage.warning('连接已删除。' + warning)
+      } catch (e) { ElMessage.error('删除连接失败，' + (e as Error).message) }
       return
     case 'create-db': {
       const name = await askName('新建库', '库名')
@@ -1471,7 +1482,6 @@ const migrationSource = ref<{ conn: DbConn; db: string; table?: DbMigrationTable
 const nativeSource = ref<{ conn: DbConn; db: string; table?: DbMigrationTable; instance?: boolean } | null>(null)
 async function onSaved(c: DbConn) {
   const openAfterSave = !connDialog.value?.id && (!!connDialog.value?.from || c.kind === 'sqlite')
-  connDialog.value = null
   for (const t of tabs.value) if (t.conn.id === c.id) t.conn = c
   treeKey.value++
   if (openAfterSave) {
@@ -1490,23 +1500,33 @@ function openConn(c: DbConn) {
 }
 
 const pw = reactive({ value: '', remember: false })
+const pwOpen = ref(!!dbPasswordRequest.value)
+const shownPwReq = ref(dbPasswordRequest.value)
 watch(dbPasswordRequest, (r) => {
-  pw.value = ''
-  pw.remember = !!r?.conn.savePassword
-})
+  pwOpen.value = !!r
+  if (r) {
+    shownPwReq.value = r
+    pw.value = ''
+    pw.remember = !!r.conn.savePassword
+  }
+}, { flush: 'sync' })
 async function submitPassword(ok: boolean) {
   const r = dbPasswordRequest.value
+  const secret = pw.value
+  pw.value = ''
   dbPasswordRequest.value = null
+  pwOpen.value = false
   if (!r) return
   if (!ok) return r.resolve(false)
   if (pw.remember) {
     try {
-      await saveDbConn({ ...r.conn, savePassword: true }, pw.value)
+      const { warning } = await saveDbConn({ ...r.conn, savePassword: true }, secret)
+      if (warning) ElMessage.warning('连接已保存。' + warning)
     } catch (e) {
       ElMessage.error((e as Error).message)
     }
   }
-  sessionEnv[passwordEnv(r.conn.id)] = pw.value
+  sessionEnv[passwordEnv(r.conn.id)] = secret
   r.resolve(true)
 }
 
@@ -1596,6 +1616,10 @@ function nodeIcon(d: TreeData) {
           <el-tooltip content="刷新" placement="bottom" :show-after="500">
             <el-button link :icon="Refresh" @click="refreshAll" />
           </el-tooltip>
+        </div>
+        <div v-if="pendingCredentials" class="credential-warning" role="status">
+          <span>{{ pendingCredentials }} 项旧凭据待清理</span>
+          <el-button type="warning" link size="small" :loading="cleaningCredentials" @click="retryCleanup">重试清理</el-button>
         </div>
         <el-input v-model="filter" size="small" :prefix-icon="Search" placeholder="筛选连接、库、表（已展开的）" clearable class="filter" />
         <div class="tree-box">
@@ -1819,7 +1843,7 @@ function nodeIcon(d: TreeData) {
 
     <teleport to="body">
       <Transition name="el-zoom-in-top">
-        <ul v-if="menu" ref="menuEl" class="db-grid-menu" :style="{ left: menu.x + 'px', top: menu.y + 'px' }" @click.stop>
+        <ul v-if="menu" ref="menuEl" class="db-grid-menu" :style="{ left: menu.x + 'px', top: menu.y + 'px', zIndex: menu.z }" @click.stop>
           <li v-for="m in menuItems" :key="m.k" :class="{ sep: m.sep, danger: m.danger, off: m.off }" @click="!m.off && menuDo(m.k)">{{ m.t }}</li>
         </ul>
       </Transition>
@@ -1827,7 +1851,7 @@ function nodeIcon(d: TreeData) {
 
     <teleport to="body">
       <Transition name="el-zoom-in-top">
-        <ul v-if="tabMenu" ref="tabMenuEl" class="db-grid-menu" :style="{ left: tabMenu.x + 'px', top: tabMenu.y + 'px' }" @click.stop>
+        <ul v-if="tabMenu" ref="tabMenuEl" class="db-grid-menu" :style="{ left: tabMenu.x + 'px', top: tabMenu.y + 'px', zIndex: tabMenu.z }" @click.stop>
           <li v-for="m in tabMenuItems" :key="m.k" :class="{ sep: m.sep, off: m.off }" @click="!m.off && tabMenuDo(m.k)">{{ m.t }}</li>
         </ul>
       </Transition>
@@ -1838,10 +1862,10 @@ function nodeIcon(d: TreeData) {
     <DbCsvImport :target="csvTarget" @close="csvTarget = null" @done="refreshNode(csvNode)" />
     <DbMigrate :source="migrationSource" @close="migrationSource = null" @done="(conn, db) => { refreshNode(`c:${conn}`); refreshNode(`d:${conn}:${db}`) }" />
     <DbNativeMigration :source="nativeSource" @close="nativeSource = null" @done="(conn, db) => { refreshNode(`c:${conn}`); refreshNode(`d:${conn}:${db}`) }" />
-    <el-dialog :model-value="!!dbPasswordRequest" title="数据库密码" width="420px" append-to-body :close-on-click-modal="false" @close="submitPassword(false)">
-      <template v-if="dbPasswordRequest">
+    <el-dialog v-model="pwOpen" title="数据库密码" width="420px" append-to-body :close-on-click-modal="false" @close="submitPassword(false)" @closed="!pwOpen && (shownPwReq = null)">
+      <template v-if="shownPwReq">
         <p class="pw-tip">
-          {{ dbPasswordRequest.rejected ? `${dbPasswordRequest.conn.name} 的密码不对，请重新填：` : `请填 ${dbPasswordRequest.conn.name}${dbPasswordRequest.conn.user ? `（${dbPasswordRequest.conn.user}）` : ''}的密码：` }}
+          {{ shownPwReq.rejected ? `${shownPwReq.conn.name} 的密码不对，请重新填：` : `请填 ${shownPwReq.conn.name}${shownPwReq.conn.user ? `（${shownPwReq.conn.user}）` : ''}的密码：` }}
         </p>
         <el-input v-model="pw.value" type="password" show-password autofocus @keyup.enter="submitPassword(true)" />
         <el-checkbox v-model="pw.remember" class="pw-remember">记住密码（存在系统凭据库里）</el-checkbox>
@@ -1884,6 +1908,10 @@ html .db-drawer.el-drawer {
   flex-direction: column;
   border-right: 1px solid var(--el-border-color-lighter);
   background: var(--el-fill-color-extra-light);
+}
+.credential-warning {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  padding: 6px 12px; font-size: 12px; background: var(--el-color-warning-light-9);
 }
 .side-head {
   display: flex;

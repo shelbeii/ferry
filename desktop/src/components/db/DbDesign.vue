@@ -1,7 +1,8 @@
 <script setup lang="ts">
 // 设计表：新建表，或改已有的表（列、主键、索引、说明）。保存时由 ferry 算出要执行的语句，给用户看过再执行。
 import { computed, onMounted, ref } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElAutocomplete, ElMessage, ElMessageBox } from 'element-plus'
+import 'element-plus/es/components/autocomplete/style/css'
 import { Plus, Delete, Top, Bottom, Check, Refresh, View, EditPen, SwitchButton } from '@element-plus/icons-vue'
 import { dbCall, confirmSql, type DbConn, type DbDesign, type DbColumnDef, type DbIndexDef, type DbTableInfo, type DbResult, type DbTrigger } from '../../db'
 

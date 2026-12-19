@@ -1,16 +1,19 @@
 // 全局状态：设置（含项目列表，保存在 ferry 数据目录的 settings.json）、后台任务、主机公钥核对与密码请求。
 import { markRaw, reactive, ref } from 'vue'
 import { ElMessageBox } from 'element-plus'
-import { call, ferry, isSecretKind, type AppSettings, type BusyItem, type Connection, type ErrorDetail, type FerryLine, type SettingsResponse } from './ferry'
+import { call, ferry, isSecretKind, type AppSettings, type BusyItem, type Connection, type ErrorDetail, type FerryLine, type SELinuxBlock, type SELinuxStatus, type SettingsResponse } from './ferry'
 import { getCurrentWindow, UserAttentionType } from '@tauri-apps/api/window'
+import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { isTauri, storeGet } from './platform'
 import { glass, GLASS_TRANSPARENCY_DEFAULT, themeChanged } from './glass/runtime'
 import { setParticles } from './fx/dialogParticles'
 import { commandTarget } from './commandContext'
+import { forgetCoverage, type Coverage } from './projectCoverage'
+import { importHistory, taskFailureMessage, taskOperation } from './taskPolicy'
 import { mergeRetries, queuedRequest } from './requestQueue'
 import type { SettingsSecretChange } from './settingsSecrets'
 import { syncAppIcon, syncFavicon, waitForAppIcon } from './appIcon'
-import { currentResolvedTheme, isDarkTheme, isThemeSetting, resolveTheme, type ResolvedTheme } from './theme'
+import { currentResolvedTheme, isDarkTheme, isThemeSetting, resolveTheme, themeDef, type ResolvedTheme } from './theme'
 import { normalizeAiStreamEffect } from './aiStreamEffect'
 import type { CustomInstallDraft } from './customInstall'
 
@@ -35,6 +38,9 @@ function acceptSettings(r: SettingsResponse) {
   appSettings.value = r.settings
   // 启动缓存只记录已保存的设置，设置窗口中的预览不写入。
   setUiPref('theme', r.settings.ui.theme)
+  setUiPref('particles', r.settings.ui.particles !== false ? '1' : '0')
+  setUiPref('glass', r.settings.ui.glass !== false ? '1' : '0')
+  setUiPref('glassTransparency', String(r.settings.ui.glassTransparency))
   applyTheme(r.settings.ui.theme)
   glass.enabled = r.settings.ui.glass !== false
   glass.transparency = r.settings.ui.glassTransparency
@@ -75,6 +81,21 @@ let media: MediaQueryList | undefined
 let themeRevision = 0
 let nativeThemeUpdate = Promise.resolve()
 let appliedNativeMode: 'dark' | 'light' | null | undefined
+let appliedNativeBg: string | undefined
+
+async function syncNativeBackground(resolved: ResolvedTheme) {
+  const bg = themeDef(resolved).swatches.page
+  if (appliedNativeBg === bg) return
+  appliedNativeBg = bg
+  try {
+    const win = getCurrentWindow()
+    await win.setBackgroundColor?.(bg)
+  } catch { /* 测试环境或旧权限不支持时忽略 */ }
+  try {
+    const webview = getCurrentWebview()
+    await webview.setBackgroundColor?.(bg)
+  } catch { /* 同上 */ }
+}
 
 export interface ApplyThemeOptions {
   /** 设置弹窗内实时预览：只切换界面、玻璃、favicon 与标题栏深浅色，不改桌面/任务栏快捷方式 */
@@ -128,6 +149,9 @@ export function applyTheme(theme: string, options: ApplyThemeOptions = {}) {
       if (theme === 'system') {
         const nativeResolved: ResolvedTheme = await window.theme() === 'dark' ? 'dark' : 'light'
         if (setDom(nativeResolved) && !preview) void syncAppIcon(nativeResolved)
+        await syncNativeBackground(nativeResolved)
+      } else {
+        await syncNativeBackground(initialResolved)
       }
     }).catch(error => {
       console.warn('同步 Ferry 窗口主题失败', error)
@@ -149,6 +173,14 @@ export function startTheme(): Promise<void> {
   const cached = uiPref('theme')
   const known = isThemeSetting(cached)
   if (known) applyTheme(cached)
+  // 与主题一样同步还原粒子与液态玻璃开关/透明度缓存，避免冷启动异步读设置前出现双重动画或 1–3s 玻璃跳变
+  setParticles(uiPref('particles') !== '0')
+  const cachedGlass = uiPref('glass')
+  if (cachedGlass != null) glass.enabled = cachedGlass !== '0'
+  const cachedTrans = uiPref('glassTransparency')
+  if (cachedTrans != null && cachedTrans !== '' && Number.isFinite(Number(cachedTrans))) {
+    glass.transparency = Math.max(0, Math.min(100, Number(cachedTrans)))
+  }
   const settings = loadSettings().then(() => undefined, error => {
     console.warn('读取启动主题失败', error)
     if (!known) applyTheme('system')
@@ -207,6 +239,8 @@ export async function addProject(p: Project, options: { select?: boolean } = {})
 
 export async function removeProject(path: string) {
   projects.value = projects.value.filter((p) => p.path !== path)
+  forgetCoverage(path)
+  delete projectSummary[path]
   delete projectTraits[path]
   if (currentPath.value === path) currentPath.value = projects.value[0]?.path ?? ''
   await saveProjects()
@@ -217,10 +251,10 @@ export async function relocateProject(from: string, to: string) {
   for (const p of projects.value) if (p.path === from) p.path = to
   if (currentPath.value === from) currentPath.value = to
   for (const t of tasks) if (t.config === from) t.config = to
-  if (projectSummary[from]) {
-    projectSummary[to] = projectSummary[from]
-    delete projectSummary[from]
-  }
+  forgetCoverage(from)
+  forgetCoverage(to)
+  delete projectSummary[from]
+  delete projectSummary[to]
   if (projectTraits[from]) {
     projectTraits[to] = projectTraits[from]
     delete projectTraits[from]
@@ -234,7 +268,7 @@ export async function selectProject(path: string) {
 }
 
 /** 左边项目列表里显示的「运行中 / 全部」：项目页读到状态后填（只算已经打开过、读过状态的服务器） */
-export const projectSummary = reactive<Record<string, { up: number; total: number }>>({})
+export const projectSummary = reactive<Record<string, Coverage>>({})
 
 /** 侧栏图案使用已读取的项目特征，不额外请求服务器，也不保存到配置。 */
 export const projectTraits = reactive<Record<string, { types: string[]; servers: number }>>({})
@@ -294,7 +328,16 @@ export interface Task {
   title: string
   /** interrupted：上次桌面版关闭时还没结束，结果未知 */
   status: 'running' | 'ok' | 'failed' | 'interrupted'
+  sqlFile?: boolean
+  operation?: string
+  release?: string
+  cancelled?: boolean
+  saveError?: string
+  reviewHint?: string
+  review?: () => void
   lines: FerryLine[]
+  /** 最近 5 条 step 阶段（增量维护，避免千行输出时每次重扫全量 lines） */
+  recentSteps?: FerryLine[]
   /** 多台服务器部署时每台的实时阶段状态 */
   targetStates?: TaskTargetState[]
   /** 一共收到过几行输出（超过上限时较早的行会删掉，用它判断有没有新输出） */
@@ -345,22 +388,42 @@ export const customInstallRequest = ref<{
   error?: string
   diagLines?: string[]
 } | null>(null)
+export const deployReviewRequest = ref<{ config: string; targets: string[]; apps: string[] } | null>(null)
 export const selectedTaskId = ref<number | null>(null)
 let nextId = 1
 
-/** 启动一个后台 ferry 任务，过程显示在任务面板里。env：本次额外的环境变量（如一次性的密码）。 */
-export function startTask(title: string, args: string[], onDone?: (t: Task) => void, env: Record<string, string> = {}): Task {
+/** 启动一个后台 ferry 任务，过程显示在任务面板里。env：本次额外的环境变量（如一次性的密码）；opts.openDrawer：是否自动展开任务抽屉（默认 true）。 */
+export function startTask(
+  title: string,
+  args: string[],
+  onDone?: (t: Task) => void,
+  env: Record<string, string> = {},
+  opts: { openDrawer?: boolean } = {},
+): Task {
   const now = Date.now()
   const migration = args[0] === 'db' && args[1] === 'migrate-run'
-  const nativeMigration = args[0] === 'db' && args[1] === 'native-run'
-  const oneTimeAuthTask = args[0] === 'port' && args[1] === 'uninstall'
+  const operation = taskOperation(args)
   const hid = now.toString(36) + '-' + Math.random().toString(36).slice(2, 8)
-  const task = reactive<Task>({ id: nextId++, hid, title, status: 'running', lines: [], startedAt: now, lastAt: now, step: { text: '启动 ferry', at: now } }) as Task
+  const task = reactive<Task>({ id: nextId++, hid, title, operation, sqlFile: args[0] === 'db' && args[1] === 'import-sql', status: 'running', lines: [], startedAt: now, lastAt: now, step: { text: '启动 ferry', at: now } }) as Task
+  if (operation === 'deploy') task.targetStates = args[1].split(',').filter(Boolean).map(target => ({ target, phase: 'pending' }))
+  let snapshotQueued = false
   let sample: { t: number; done: number } | undefined
+  let lineBuf: FerryLine[] = []
+  let lineFlushTimer: ReturnType<typeof setTimeout> | undefined
+  const flushBufferedLines = () => {
+    if (lineFlushTimer !== undefined) {
+      clearTimeout(lineFlushTimer)
+      lineFlushTimer = undefined
+    }
+    if (!lineBuf.length) return
+    const batch = lineBuf
+    lineBuf = []
+    pushLines(task, batch)
+  }
   tasks.unshift(task)
-  selectedTaskId.value = task.id
+  if (opts.openDrawer !== false || selectedTaskId.value === null) selectedTaskId.value = task.id
   trimTasks()
-  drawerOpen.value = true
+  if (opts.openDrawer !== false) drawerOpen.value = true
   const run = ferry(
     args,
     (l) => {
@@ -388,6 +451,7 @@ export function startTask(title: string, args: string[], onDone?: (t: Task) => v
         return
       }
       if (l.kind === 'target-state' && l.target) {
+        if (l.release) task.release = l.release
         const list = (task.targetStates ??= [])
         const phase = l.phase ?? ''
         const existing = list.find((x) => x.target === l.target)
@@ -397,10 +461,21 @@ export function startTask(title: string, args: string[], onDone?: (t: Task) => v
         } else {
           list.push({ target: l.target, phase, msg: l.msg })
         }
+        if (!snapshotQueued) {
+          snapshotQueued = true
+          queueMicrotask(() => {
+            snapshotQueued = false
+            if (task.status === 'running') saveTask(task)
+          })
+        }
         return
       }
-      if (l.kind === 'result') return
+      if (l.kind === 'result') {
+        flushBufferedLines()
+        return
+      }
       if (l.kind === 'ask') {
+        flushBufferedLines()
         // 部署中途问用户（先发的已上线，继续部署剩下的？）：弹窗，回答交回 ferry
         pushLine(task, { ...l, kind: 'warn' })
         task.step = { text: '等你确认：继续部署剩下的？', at: t }
@@ -408,7 +483,14 @@ export function startTask(title: string, args: string[], onDone?: (t: Task) => v
         askContinue(l.msg ?? '').then((yes) => run.answer?.(yes))
         return
       }
-      pushLine(task, l)
+      // 普通高频构建/信息输出按 32ms 微批合并入列，减少千行刷屏时的响应式重绘；步骤、告警、错误与服务端事件立即冲刷保序
+      if (l.kind === 'info' || l.kind === 'build') {
+        lineBuf.push(l)
+        if (lineFlushTimer === undefined) lineFlushTimer = setTimeout(flushBufferedLines, 32)
+      } else {
+        flushBufferedLines()
+        pushLine(task, l)
+      }
       if (l.kind === 'step') task.step = { text: l.msg ?? '', at: t }
       else if (l.kind === 'event' && l.code === 'INSTALL_TASK' && l.msg) {
         task.installId = l.msg
@@ -434,6 +516,7 @@ export function startTask(title: string, args: string[], onDone?: (t: Task) => v
     if (task.canceling || task.status !== 'running') return
     task.canceling = true
     task.step = { text: '正在取消任务…', at: Date.now() }
+    saveTask(task)
     try {
       await run.kill()
     } catch (e) {
@@ -443,18 +526,42 @@ export function startTask(title: string, args: string[], onDone?: (t: Task) => v
   }
   task.config = configOf(args)
   task.target = targetOf(args)
-  if (!migration && !nativeMigration && !oneTimeAuthTask) {
-    task.retry = () => startTask(title, args, onDone, env)
-    task.retryWith = (extra) => startTask(title, [...args, ...extra], onDone, env)
+  const readOnly = ['status', 'logs', 'server-info', 'changes', 'app-info', 'app-runtimes', 'speedtest'].includes(operation)
+  if (readOnly || operation === 'db backup') {
+    // 备份可能是还原前置步骤。独立重做时绝不沿用还原回调。
+    task.retry = () => startTask(title, args)
   }
+  if (operation === 'deploy' && task.config) {
+    const config = task.config
+    const targets = args[1].split(',')
+    const apps = args[2] && !args[2].startsWith('-') ? args[2].split(',') : []
+    task.review = () => {
+      drawerOpen.value = false
+      if (currentPath.value !== config) void selectProject(config)
+      deployReviewRequest.value = { config, targets, apps }
+    }
+  }
+  if (operation === 'software install') {
+    task.retryWith = extra => startTask(title, [...args, ...extra], onDone, env)
+  }
+  const resume = task.review ?? (readOnly || ['keygen', 'software install'].includes(operation)
+    ? () => startTask(title, args, onDone, env)
+    : task.retry ?? (() => { task.reviewHint = '认证已更新，请回到原操作核对参数后重新提交。' }))
   saveTask(task)
   run.done.then((r) => {
+    flushBufferedLines()
+    const failures = task.sqlFile ? Number((r.data as { failed?: number } | undefined)?.failed ?? 0) : 0
+    if (r.ok && failures > 0) {
+      r.ok = false
+      r.error = `SQL 文件部分失败，共 ${failures} 条出错，请核对提交状态`
+    }
     task.status = r.ok ? 'ok' : 'failed'
     task.error = r.error
     task.detail = r.detail
     task.data = r.data
     task.endedAt = Date.now()
     if (r.ok) task.progress = undefined
+    task.cancelled = !r.ok && task.canceling
     task.canceling = false
     task.kill = undefined
     saveTask(task)
@@ -462,26 +569,36 @@ export function startTask(title: string, args: string[], onDone?: (t: Task) => v
     if (task.endedAt - task.startedAt >= notifyAfterMs) {
       const took = Math.round((task.endedAt - task.startedAt) / 1000)
       if (r.ok) notifyUser(`${title}：完成`, `用时 ${took} 秒`)
-      else notifyUser(`${title}：失败`, (r.error ?? '').split('\n')[0] || '打开 Ferry 的任务面板看原因', true)
+      else notifyUser(`${title}：${task.cancelled ? '取消后待核对' : '失败'}`, taskFailureMessage(task), true)
     }
     const d = r.detail
     if (d?.kind === 'unknown-host' || (!d && r.error?.includes('未知主机'))) {
       // 核对并记录后用同样的参数、同样的环境变量（如这次输入的密码，只在内存里）接着做，不用再点一次、再输一次密码
-      trustRequest.value = { target: d?.target || guessTarget(args), config: configOf(args) || undefined, retry: () => startTask(title, args, onDone, env) }
+      trustRequest.value = { target: d?.target || guessTarget(args), config: configOf(args) || undefined, retry: resume }
     } else if (d?.kind === 'busy-artifacts' && d.items?.length) {
       // 本机有程序占着要构建的 jar：弹窗列出来，可以结束它们后重新部署
-      busyRequest.value = { config: configOf(args), target: d.target ?? '', items: d.items, retry: () => startTask(title, args, onDone, env) }
+      busyRequest.value = { config: configOf(args), target: d.target ?? '', items: d.items, retry: resume }
     } else if (d?.kind === 'app-secrets-required' && d.target && d.app) {
-      appSecretsRequest.value = { config: configOf(args), target: d.target, apps: [d.app], retry: () => startTask(title, args, onDone, env) }
+      appSecretsRequest.value = { config: configOf(args), target: d.target, apps: [d.app], retry: resume }
     } else if (d && isSecretKind(d.kind)) {
       // 需要密码：弹框询问，填好后重新执行同一个任务
-      secretRequest.value = { detail: d, config: configOf(args), retry: () => startTask(title, args, onDone, env) }
+      secretRequest.value = { detail: d, config: configOf(args), retry: resume }
     } else if (d?.kind === 'blocked-dirs' && !args.includes('--fix-parents')) {
       // 安装软件：运行用户进不了上级目录（还没上传、没改动）。问一下，同意就加上权限接着装
       askFixParents(d).then((yes) => yes && task.retryWith?.(['--fix-parents']))
     } else if (d?.kind === 'pkg-changes' && !args.includes('--allow-changes')) {
       // 安装软件：从软件源装包会顺带升级、删除已装的包（还没改动）。问一下，同意就接着装
       askPkgChanges(d).then((yes) => yes && task.retryWith?.(['--allow-changes']))
+    } else if (d?.kind === 'selinux-blocked' && d.selinux) {
+      // 操作被 SELinux 拦截：自动弹出快捷处理窗口，处理完后可一键重试原任务
+      selinuxRequest.value = {
+        config: configOf(args),
+        target: d.target || guessTarget(args),
+        block: d.selinux,
+        status: d.selinux.status,
+        retry: operation === 'software install' ? resume : task.retry,
+        editRetry: task.editRetry,
+      }
     }
     onDone?.(task)
   })
@@ -552,9 +669,40 @@ export const maxTaskLines = 4000
 const keptKinds = new Set(['step', 'warn', 'error', 'event'])
 const omittedPrefix = '（前面省略了 '
 
-export function pushLine(task: Task, l: FerryLine) {
-  task.received = (task.received ?? task.lines.length) + 1
-  task.lines.push(markRaw(l)) // 行本身不会再改：不用深层响应，几千行时界面不卡
+export interface TaskLineMeta {
+  uid: number
+  fix?: [string, string]
+}
+let nextLineUid = 1
+const lineMetaMap = new WeakMap<object, TaskLineMeta>()
+
+/** 预解析并缓存每一行的稳定唯一键与「说明 / 修复：命令」拆分结果（不污染 JSON 落盘结构，渲染期 O(1) 读取） */
+export function taskLineMeta(l: FerryLine): TaskLineMeta {
+  let meta = lineMetaMap.get(l)
+  if (meta) return meta
+  let fix: [string, string] | undefined
+  if ((l.kind === 'error' || l.kind === 'warn') && l.msg) {
+    const i = l.msg.indexOf('\n修复：')
+    if (i >= 0) fix = [l.msg.slice(0, i), l.msg.slice(i + 4)]
+  }
+  meta = { uid: nextLineUid++, fix }
+  lineMetaMap.set(l, meta)
+  return meta
+}
+
+export function pushLines(task: Task, batch: FerryLine[]) {
+  if (!batch.length) return
+  task.received = (task.received ?? task.lines.length) + batch.length
+  for (const l of batch) {
+    const raw = markRaw(l)
+    taskLineMeta(raw)
+    task.lines.push(raw)
+    if (raw.kind === 'step' && raw.msg) {
+      const steps = (task.recentSteps ??= [])
+      steps.push(raw)
+      if (steps.length > 5) steps.splice(0, steps.length - 5)
+    }
+  }
   if (task.lines.length <= maxTaskLines + 200) return // 攒一些再删，不用每行都删一次
   const head = task.lines[0]?.kind === 'info' && task.lines[0].msg?.startsWith(omittedPrefix) ? task.lines.shift()! : undefined
   let omitted = head ? Number(/\d+/.exec(head.msg!.slice(omittedPrefix.length))?.[0] ?? 0) : 0
@@ -571,8 +719,14 @@ export function pushLine(task: Task, l: FerryLine) {
     kept.splice(0, extra)
     omitted += extra
   }
-  kept.unshift(markRaw({ kind: 'info', msg: `${omittedPrefix}${omitted} 行较早的输出，没有保留）` }))
+  const omitLine = markRaw({ kind: 'info', msg: `${omittedPrefix}${omitted} 行较早的输出，没有保留）` })
+  taskLineMeta(omitLine)
+  kept.unshift(omitLine)
   task.lines = kept
+}
+
+export function pushLine(task: Task, l: FerryLine) {
+  pushLines(task, [l])
 }
 
 /** 已完成的任务超过设置的保留数时，删掉最旧的 */
@@ -598,24 +752,31 @@ function saveTask(t: Task) {
   s.progress = t.progress?.done
   const rec = {
     id: t.hid,
+    sqlFile: t.sqlFile,
+    operation: t.operation,
+    cancelled: t.cancelled || t.canceling,
     title: t.title,
     status: t.status,
     startedAt: t.startedAt,
     endedAt: t.endedAt,
-    error: t.error,
     config: t.config,
     target: t.target,
-    installId: t.installId,
-    progress: t.progress,
-    step: t.step,
-    detail: t.detail,
-    data: t.data,
-    lines: t.lines,
+    ...(importHistory(t) ?? {
+      release: t.release,
+      targetStates: t.targetStates?.map(s => ({ ...s })),
+      error: t.error,
+      installId: t.installId,
+      progress: t.progress,
+      step: t.step,
+      detail: t.detail,
+      data: t.data,
+      lines: t.lines,
+    }),
   }
   s.chain = s.chain
     .then(() => call<{ removed: string[] }>(['task-history', 'save'], { FERRY_TASK_VALUE: JSON.stringify(rec) }))
-    .then((r) => dropTasks(r.removed ?? []))
-    .catch((e) => console.warn('保存任务记录失败', e))
+    .then((r) => { t.saveError = undefined; dropTasks(r.removed ?? []) })
+    .catch((e) => { t.saveError = '任务记录保存失败，请检查可用空间。' + (e as Error).message })
   saved.set(t.hid, s)
   saveTimer ??= window.setInterval(() => {
     const live = tasks.filter((x) => x.status === 'running')
@@ -647,11 +808,14 @@ interface TaskSummary {
   config?: string
   target?: string
   installId?: string
+  operation?: string
+  release?: string
+  cancelled?: boolean
 }
 
 /** 桌面版启动时读以前的任务（只读概要，输出在打开时才读）；上次没跑完的标成中断。 */
-export async function loadTaskHistory() {
-  const r = await call<{ items: TaskSummary[] }>(['task-history', 'list', '--interrupt'])
+export async function loadTaskHistory(interrupt = false) {
+  const r = await call<{ items: TaskSummary[] }>(['task-history', 'list', ...(interrupt ? ['--interrupt'] : [])])
   const have = new Set(tasks.map((t) => t.hid))
   for (const s of r.items ?? []) {
     if (have.has(s.id)) continue
@@ -669,6 +833,9 @@ export async function loadTaskHistory() {
         config: s.config,
         target: s.target,
         installId: s.installId,
+        operation: s.operation,
+        release: s.release,
+        cancelled: s.cancelled,
         loaded: false,
       }) as Task,
     )
@@ -737,8 +904,9 @@ export async function loadTaskDetail(t: Task) {
   t.loadingDetail = true
   t.detailLoadError = ''
   try {
-    const r = await call<{ lines?: FerryLine[]; data?: unknown; detail?: ErrorDetail; error?: string; progress?: Task['progress']; step?: Task['step'] }>(['task-history', 'show', t.hid])
+    const r = await call<{ targetStates?: TaskTargetState[]; lines?: FerryLine[]; data?: unknown; detail?: ErrorDetail; error?: string; progress?: Task['progress']; step?: Task['step'] }>(['task-history', 'show', t.hid])
     t.lines = r.lines ?? []
+    t.targetStates = r.targetStates
     t.data = r.data
     t.detail = r.detail
     if (r.error) t.error = r.error
@@ -938,3 +1106,37 @@ export const secretRequest = queuedRequest<{ detail: ErrorDetail; config: string
 export const appSecretsRequest = queuedRequest<{ config: string; target: string; apps: string[]; retry: () => void }>({
   key: (r) => JSON.stringify([r.config, r.target, r.apps]), merge: mergeRetries,
 })
+
+export interface SELinuxRequest {
+  config: string
+  target: string
+  block?: SELinuxBlock
+  status?: SELinuxStatus
+  retry?: () => void
+  editRetry?: () => void
+  onUpdated?: (st: SELinuxStatus) => void
+}
+
+/** 操作被 SELinux 拦截，或用户在服务器信息/软件安装/预检中主动打开 SELinux 快捷管理弹窗。 */
+export const selinuxRequest = queuedRequest<SELinuxRequest>({
+  key: (r) => `${r.config}|${r.target}`,
+  merge: (first, next) => {
+    mergeRetries(first, next)
+    if (next.block && !first.block) first.block = next.block
+    if (next.status) first.status = next.status
+    if (next.editRetry && !first.editRetry) first.editRetry = next.editRetry
+    if (next.onUpdated) {
+      const before = first.onUpdated
+      const after = next.onUpdated
+      first.onUpdated = before
+        ? (st) => {
+            before(st)
+            after(st)
+          }
+        : after
+    }
+  },
+})
+
+/** SELinux 模式或策略发生变更时递增，供服务器信息页、软件页等被动刷新。 */
+export const selinuxTick = ref(0)

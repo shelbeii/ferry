@@ -6,6 +6,7 @@ import { useInteractionScope } from '../interactionScope'
 import { readCall, ReadCanceled, useReadRequests } from '../readRequests'
 import { clockSkewText, serverClockText } from '../serverinfo'
 import { secretRequest, trustRequest } from '../state'
+import { viewport } from '../glass/runtime'
 
 interface ClockSample {
   unixMillis: number
@@ -73,8 +74,8 @@ watch([key, visible, () => props.sampleAt, () => props.connected], ([id, active,
   else if (at !== undefined && (changedTarget || !pending.value)) void load(true)
 }, { immediate: true })
 
-watch(visible, (active, _, onCleanup) => {
-  if (!active) return
+watch([visible, () => viewport.modalOpen], ([active, occluded], _, onCleanup) => {
+  if (!active || occluded) return
   tick.value = performance.now()
   const timer = setInterval(() => { if (live.value && !document.hidden) tick.value = performance.now() }, 250)
   onCleanup(() => clearInterval(timer))

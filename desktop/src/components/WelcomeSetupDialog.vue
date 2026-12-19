@@ -108,6 +108,9 @@ function onDialogClose() {
     void saveSettings(next).catch(() => undefined)
   }
 }
+function beforeClose(done: () => void) {
+  if (!saving.value) done()
+}
 </script>
 
 <template>
@@ -118,6 +121,9 @@ function onDialogClose() {
     class="welcome-setup-dialog"
     append-to-body
     :close-on-click-modal="false"
+    :close-on-press-escape="!saving"
+    :show-close="!saving"
+    :before-close="beforeClose"
     @close="onDialogClose"
     @closed="emit('close')"
   >
@@ -227,7 +233,7 @@ function onDialogClose() {
   display: flex;
   align-items: center;
   gap: 12px;
-  padding-right: 26px;
+  text-align: left;
   flex-wrap: wrap;
 }
 .setup-logo {
@@ -384,6 +390,7 @@ function onDialogClose() {
   line-height: 1.55;
 }
 .setup-footer {
+  width: 100%;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -396,5 +403,12 @@ function onDialogClose() {
 }
 .small {
   font-size: 12px;
+}
+</style>
+
+<style>
+.welcome-setup-dialog .el-dialog__header {
+  padding-inline: var(--ferry-overlay-space) 52px;
+  text-align: left;
 }
 </style>

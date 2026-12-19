@@ -4,7 +4,8 @@ import { computed, defineAsyncComponent, onActivated, onBeforeUnmount, onDeactiv
 import { ElMessageBox } from 'element-plus'
 import { ChatDotRound, Close, Delete, EditPen, FolderOpened, Monitor, Plus, SwitchButton, User } from '@element-plus/icons-vue'
 import { type Connection } from '../ferry'
-import { connGen, freeNumber, hangupConnection, newTermTab, pageTerminals, type TermTab } from '../state'
+import { connGen, freeNumber, hangupConnection, newTermTab, pageTerminals, resolvedTheme, type TermTab } from '../state'
+import { themeDef } from '../theme'
 import SshPanel from './SshPanel.vue'
 import ServerInfoPanel from './ServerInfoPanel.vue'
 import RuntimePanel from './RuntimePanel.vue'
@@ -39,6 +40,16 @@ const aiStatus = ref({ running: false, pending: false })
 const addr = computed(() => `${props.conn.user}@${props.conn.host}:${props.conn.port}`)
 // 有终端连着（或正在连接）：显示「断开」
 const live = computed(() => tabs.some((t) => t.state !== 'closed'))
+const termCardStyle = computed(() => {
+  const pal = themeDef(resolvedTheme.value).terminal
+  return {
+    '--term-bg': pal.background,
+    '--term-fg': pal.foreground,
+    '--term-status-bg': pal.statusBg,
+    '--term-status-border': pal.statusBorder,
+    '--term-status-text': pal.statusText,
+  }
+})
 
 function newTab() {
   // 用最小的空号：关掉终端 1 后再开，还叫终端 1
@@ -86,7 +97,15 @@ watch(
   },
 )
 onActivated(() => (shown.value = true))
-onDeactivated(() => (shown.value = false))
+onDeactivated(() => {
+  shown.value = false
+  filesOpen.value = false
+  softwareOpen.value = false
+  runtimeOpen.value = false
+  sshOpen.value = false
+  serverOpen.value = false
+  aiOpen.value = false
+})
 onBeforeUnmount(() => tabs.forEach(drop))
 </script>
 
@@ -132,7 +151,7 @@ onBeforeUnmount(() => tabs.forEach(drop))
       </div>
     </div>
 
-    <div class="term-card">
+    <div class="term-card" :style="termCardStyle">
       <div class="term-tabs">
         <div v-for="t in tabs" :key="t.id" class="tab" :class="{ active: t.id === active }" @click="active = t.id" @mousedown.middle.prevent="closeTab(t)">
           <span class="led" :class="t.state" />
@@ -152,8 +171,8 @@ onBeforeUnmount(() => tabs.forEach(drop))
     </div>
 
     <FilesDrawer v-model="filesOpen" :config="config" :target="conn.name" :title="conn.title" />
-    <el-drawer v-if="softwareOpen" v-model="softwareOpen" direction="rtl" size="94vw" append-to-body :title="`软件：${conn.title}`"><SoftwarePanel :config="config" :target="conn.name" :host="conn.host" :connected="live" @leave="softwareOpen = false" /></el-drawer>
-    <el-drawer v-if="runtimeOpen" v-model="runtimeOpen" direction="rtl" size="94vw" append-to-body :title="`运行环境：${conn.title}`">
+    <el-drawer v-if="softwareOpen" v-model="softwareOpen" direction="rtl" size="94vw" append-to-body class="inventory-drawer" :title="`软件：${conn.title}`"><SoftwarePanel :config="config" :target="conn.name" :host="conn.host" :connected="live" @leave="softwareOpen = false" /></el-drawer>
+    <el-drawer v-if="runtimeOpen" v-model="runtimeOpen" direction="rtl" size="94vw" append-to-body class="inventory-drawer" :title="`运行环境：${conn.title}`">
       <RuntimePanel v-model:mode="runtimeMode" :config="config" :target="conn.name" :connected="live" />
     </el-drawer>
     <el-drawer v-if="sshUsed" v-model="sshOpen" direction="rtl" size="64%" append-to-body :title="`登录用户：${conn.title}`" class="ssh-drawer" @open="sshPanel?.load()">
@@ -205,8 +224,8 @@ h2 {
   flex-direction: column;
   border-radius: var(--ferry-radius);
   overflow: hidden;
-  border: 1px solid #333;
-  background: #1e1e1e;
+  border: 1px solid var(--term-status-border, #333);
+  background: var(--term-bg, #1e1e1e);
 }
 .term-tabs {
   display: flex;
@@ -214,7 +233,14 @@ h2 {
   gap: 2px;
   height: 32px;
   padding: 0 6px;
-  background: #252526;
+  background: var(--term-status-bg, #252526);
+  --cg-action-surface: rgb(255 255 255);
+  --cg-action-tint: 10%;
+  --cg-action-highlight: rgb(255 255 255 / .18);
+  --el-text-color-regular: var(--term-fg, #e5e7eb);
+  --el-text-color-primary: var(--term-fg, #f3f4f6);
+  --el-fill-color-light: rgb(255 255 255 / .1);
+  --el-fill-color: rgb(255 255 255 / .14);
 }
 .tab {
   display: flex;
@@ -225,14 +251,14 @@ h2 {
   border-radius: 4px 4px 0 0;
   font-size: 13px;
   cursor: pointer;
-  color: #aaa;
+  color: var(--term-status-text, #aaa);
 }
 .tab:hover {
-  background: #2d2d2d;
+  background: rgb(255 255 255 / .07);
 }
 .tab.active {
-  background: #1e1e1e;
-  color: #fff;
+  background: var(--term-bg, #1e1e1e);
+  color: var(--term-fg, #fff);
 }
 .led {
   width: 7px;
@@ -247,7 +273,10 @@ h2 {
   background: #e6a23c;
 }
 .add {
-  color: #ccc;
+  color: var(--term-status-text, #ccc);
+}
+.add:hover {
+  color: var(--term-fg, #fff);
 }
 .term-body {
   flex: 1;
@@ -278,5 +307,24 @@ h2 {
 @keyframes ai-dot-pulse {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.35; }
+}
+</style>
+
+<style>
+/* 独立连接的软件/运行环境抽屉：去掉顶内边距让吸顶工具栏贴紧标题栏底线（消除 17px 内容穿帮缝隙），液态玻璃模式透出 .cg-strip */
+.inventory-drawer .el-drawer__body {
+  padding-top: 0;
+}
+.inventory-drawer .software-toolbar {
+  top: 0;
+  margin: 0 -3px;
+  padding: 12px 3px 8px;
+  background: var(--el-bg-color-overlay);
+}
+html.cg-on .inventory-drawer .software-toolbar {
+  padding: 8px 6px;
+  margin: 10px -3px 0;
+  border-radius: 14px;
+  background: transparent;
 }
 </style>

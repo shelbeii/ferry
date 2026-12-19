@@ -117,7 +117,9 @@ function submit() {
   args.push(versionMode.value === 'version' ? '--version' : jdk ? '--java' : '--channel', version.value)
   if (locationMode.value === 'custom') args.push(jdk ? '--java-dir' : '--dir', installDir.value)
   if (template.id === 'dotnet') args.push('--component', component.value)
+  if (!visible.value) return
   if (localPackage.value) args.push('--package', localPackage.value)
+  visible.value = false
   emit('install', template.name, version.value, args)
 }
 
@@ -130,14 +132,15 @@ async function selectPackage() {
   }
 }
 
+const visible = ref(true)
+
 function selectDirectory(path: string) {
   directory.value = path
-  browsing.value = false
 }
 </script>
 
 <template>
-  <el-dialog :model-value="true" :title="selected ? `在 ${target} 安装 ${selected.name}` : `在 ${target} 安装运行环境`" width="min(580px, 94vw)" append-to-body @close="emit('close')">
+  <el-dialog v-model="visible" :title="selected ? `在 ${target} 安装 ${selected.name}` : `在 ${target} 安装运行环境`" width="min(580px, 94vw)" append-to-body @closed="emit('close')">
     <div v-if="!selected" class="template-grid" aria-label="运行环境模板">
       <button v-for="template in templates" :key="template.id" type="button" class="install-template-card" @click="selectTemplate(template)">
         <span class="template-title"><el-icon><component :is="template.icon" /></el-icon><strong>{{ template.name }}</strong></span>
@@ -202,7 +205,7 @@ function selectDirectory(path: string) {
     </template>
 
     <template #footer>
-      <el-button @click="emit('close')">取消</el-button>
+      <el-button @click="visible = false">取消</el-button>
       <el-button v-if="selected" type="primary" :disabled="!canInstall" @click="submit">安装</el-button>
     </template>
   </el-dialog>

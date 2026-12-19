@@ -207,7 +207,8 @@ async function withUrl(fn: (url: string) => Promise<void> | void) {
 
 // 系统的浏览器里打开了、要用户自己登录：对话框留着，用户要粘贴时再点「复制密码」（不自动放进剪贴板）
 const openedSystem = ref<{ user: string; password: string } | null>(null)
-watch(() => props.sw, () => { openedSystem.value = null })
+const visible = ref(!!props.sw)
+watch(() => props.sw, (sw) => { visible.value = !!sw; openedSystem.value = null })
 
 function open() {
   setUiPref('webOpenIn', openIn.value)
@@ -216,13 +217,13 @@ function open() {
     if (openIn.value === 'builtin') {
       browserRequest.value = { url, login }
       emit('opened', 'builtin')
-      emit('close')
+      visible.value = false
       return
     }
     await openUrl(url)
     emit('opened', 'system')
     if (login) openedSystem.value = login
-    else emit('close')
+    else visible.value = false
   })
 }
 
@@ -251,7 +252,7 @@ function copy() {
 </script>
 
 <template>
-  <el-dialog :model-value="!!sw" :title="`打开 ${name} 的网页`" width="560px" append-to-body @close="emit('close')">
+  <el-dialog v-model="visible" :title="`打开 ${name} 的网页`" width="560px" append-to-body @closed="!visible && emit('close')">
     <div v-if="openedSystem" class="opened">
       <p>已在系统的浏览器里打开。系统的浏览器没法自动填，在登录页填：</p>
       <div class="acc-line"><span>账号</span><b class="mono">{{ openedSystem.user }}</b><el-button size="small" @click="copyText('user')">复制账号</el-button></div>
@@ -324,11 +325,11 @@ function copy() {
     <el-alert v-if="error" type="error" :closable="false" :title="error" class="msg" />
     <template #footer>
       <template v-if="openedSystem">
-        <el-button type="primary" @click="emit('close')">完成</el-button>
+        <el-button type="primary" @click="visible = false">完成</el-button>
       </template>
       <template v-else>
         <el-button :icon="CopyDocument" :loading="busy" @click="copy">复制地址</el-button>
-        <el-button @click="emit('close')">取消</el-button>
+        <el-button @click="visible = false">取消</el-button>
         <el-button type="primary" :loading="busy || accountsLoading" @click="open">打开</el-button>
       </template>
     </template>

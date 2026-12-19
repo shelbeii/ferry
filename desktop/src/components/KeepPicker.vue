@@ -1,5 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref } from 'vue'
+import { ElTree as RawElTree } from 'element-plus'
+import 'element-plus/es/components/tree/style/css'
+defineOptions({ components: { ElTree: RawElTree } })
 import type Node from 'element-plus/es/components/tree/src/model/node'
 import { Document, Folder, Link } from '@element-plus/icons-vue'
 import { bytes, type KeepEntry, type KeepItem, type KeepReport } from '../ferry'

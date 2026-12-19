@@ -2,7 +2,8 @@
 // 新建 / 修改连接：填主机、端口、用户和登录方式。保存后它出现在项目列表里，选中后右边显示终端，文件点「文件」打开。
 // 保存在数据目录的 connections.yaml 里；密码不写进文件：勾选「记住」时存系统凭据库，否则只在这次打开 Ferry 期间记住。
 import { computed, reactive, ref } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElAutocomplete, ElMessage } from 'element-plus'
+import 'element-plus/es/components/autocomplete/style/css'
 import {
   describeJumpInput,
   filterJumpSuggestions,

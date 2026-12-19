@@ -21,6 +21,7 @@ function parseInitial(mode?: string): number {
 
 const bits = ref(parseInitial(props.initialMode))
 const octalInput = ref('')
+const visible = ref(true)
 
 function formatOctal(val: number): string {
   return val > 0o777 ? val.toString(8).padStart(4, '0') : val.toString(8).padStart(3, '0')
@@ -68,13 +69,14 @@ const targetLabel = computed(() => (props.paths.length === 1 ? props.paths[0] : 
 const execLabel = computed(() => (props.dir ? '进入 (x)' : '执行 (x)'))
 
 function submit() {
-  if (!validOctal.value || props.saving) return
+  if (!visible.value || !validOctal.value || props.saving) return
+  visible.value = false
   emit('confirm', octalInput.value.trim())
 }
 </script>
 
 <template>
-  <el-dialog :model-value="true" title="修改权限（chmod）" width="min(520px, 94vw)" append-to-body :close-on-click-modal="false" @close="emit('close')">
+  <el-dialog v-model="visible" title="修改权限（chmod）" width="min(520px, 94vw)" append-to-body :close-on-click-modal="false" @closed="emit('close')">
     <div class="chmod-target mono" :title="paths.join('\n')">{{ targetLabel }}</div>
     <div class="chmod-grid">
       <div class="chmod-head">
@@ -121,7 +123,7 @@ function submit() {
     </div>
     <el-alert v-else type="warning" :closable="false" title="请输入 3~4 位八进制数字（0-7），例如 644、755" />
     <template #footer>
-      <el-button :disabled="saving" @click="emit('close')">取消</el-button>
+      <el-button :disabled="saving" @click="visible = false">取消</el-button>
       <el-button type="primary" :loading="saving" :disabled="!validOctal || saving" @click="submit">应用权限</el-button>
     </template>
   </el-dialog>

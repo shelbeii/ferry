@@ -482,6 +482,7 @@ export interface DbReq {
   op?: string
   args?: string[]
   format?: string
+  nullMarker?: boolean
   out?: string
   preview?: boolean
   max?: number
@@ -703,15 +704,32 @@ export async function dbCreds(from: DbFrom): Promise<DbCred> {
 /** 要用户填数据库密码 */
 export const dbPasswordRequest = ref<{ conn: DbConn; rejected: boolean; resolve: (ok: boolean) => void } | null>(null)
 
+interface CleanupStatus { pendingCount?: number; cleanupWarning?: string }
+export const pendingCredentials = ref(0)
+let connGeneration = 0
+
+export async function retryCredentialCleanup() {
+  const status = await call<CleanupStatus>(['db', 'cleanup-credentials'])
+  connGeneration++
+  pendingCredentials.value = status.pendingCount ?? 0
+  return status.cleanupWarning
+}
+
 export async function loadDbConns() {
-  const r = await call<{ connections: DbConn[]; opened: string[] }>(['db', 'list'])
+  const generation = connGeneration
+  const r = await call<{ connections: DbConn[]; opened: string[] } & CleanupStatus>(['db', 'list'])
+  if (generation !== connGeneration) return
   dbConns.value = r.connections
+  pendingCredentials.value = r.pendingCount ?? 0
   setOpened(r.opened)
 }
 
 /** 只更新哪些连接连着（10 分钟没用会自动断开：抽屉开着时隔一会儿看一次） */
 export async function refreshDbOpened() {
-  const r = await call<{ opened: string[] }>(['db', 'list'])
+  const generation = connGeneration
+  const r = await call<{ opened: string[] } & CleanupStatus>(['db', 'list'])
+  if (generation !== connGeneration) return
+  pendingCredentials.value = r.pendingCount ?? 0
   setOpened(r.opened)
 }
 
@@ -919,17 +937,26 @@ export function getCachedTableRows(connId: string, db: string, schema: string | 
 }
 
 /** 保存连接（新建时 id 为空）。password 为 undefined 表示不改密码。 */
-export async function saveDbConn(c: Partial<DbConn>, password?: string, aiPassword?: string): Promise<DbConn> {
+export async function saveDbConn(c: Partial<DbConn>, password?: string, aiPassword?: string) {
   const env: Record<string, string> = { FERRY_DB_CONN: JSON.stringify(c) }
   if (password) env.FERRY_DB_NEW_PASSWORD = password
   if (aiPassword) env.FERRY_DB_NEW_AI_PASSWORD = aiPassword
-  const saved = await withRetry(undefined, () => call<DbConn>(['db', 'save'], env))
+  const { pendingCount, cleanupWarning, ...saved } = await withRetry(undefined, () => call<DbConn & CleanupStatus>(['db', 'save'], env))
+  connGeneration++
+  pendingCredentials.value = pendingCount ?? 0
+  dbConns.value = [...dbConns.value.filter(item => item.id !== saved.id), saved]
   if (password && !saved.savePassword) sessionEnv[passwordEnv(saved.id)] = password
-  if (!saved.savePassword && !password) delete sessionEnv[passwordEnv(saved.id)]
+  else delete sessionEnv[passwordEnv(saved.id)]
   delete dbOpened[saved.id]
+  forgetDbs(saved.id)
   invalidateDbTables(saved.id)
-  await loadDbConns()
-  return saved
+  return { saved, warning: await refreshAfterCommit(cleanupWarning) }
+}
+
+// 已提交的变更先同步到本地。即使刷新失败，也不能让用户再次提交表单。
+async function refreshAfterCommit(...warnings: (string | undefined)[]) {
+  try { await loadDbConns() } catch { warnings.push('列表刷新失败，请稍后刷新') }
+  return warnings.filter(Boolean).join('。')
 }
 
 /** 测试连接（不保存），返回版本和库。 */
@@ -942,11 +969,17 @@ export async function testDbConn(c: Partial<DbConn>, password?: string, aiPasswo
 }
 
 export async function removeDbConn(id: string) {
-  await call(['db', 'remove', id])
-  removeQueryHistory(id)
+  const status = await call<CleanupStatus>(['db', 'remove', id])
+  connGeneration++
+  pendingCredentials.value = status.pendingCount ?? 0
+  dbConns.value = dbConns.value.filter(item => item.id !== id)
+  delete dbOpened[id]
+  forgetDbs(id)
   delete sessionEnv[passwordEnv(id)]
   invalidateDbTables(id)
-  await loadDbConns()
+  let warning: string | undefined
+  try { removeQueryHistory(id) } catch { warning = '查询历史或草稿未完全清除，请检查本地存储' }
+  return refreshAfterCommit(status.cleanupWarning, warning)
 }
 
 export async function closeDbConn(id: string) {
@@ -1071,9 +1104,10 @@ export function closeOnOutside(inside: (t: Node) => boolean, close: () => void):
 }
 
 /** 导出一张表（或整个库 / 模式：table 为空）：csv、insert 只导出数据（按当前的筛选、排序），struct 只导出结构，dump 导出结构和数据 */
-export type ExportKind = 'csv' | 'insert' | 'struct' | 'dump'
+export type ExportKind = 'csv' | 'insert' | 'struct' | 'dump' | 'csv-null'
 export const exportLabels: Record<ExportKind, string> = {
   csv: '导出数据为 CSV（Excel 能打开）',
+  'csv-null': '导出 CSV（用 \\N 表示 NULL，保留空串）',
   insert: '导出数据为 SQL（INSERT 语句）',
   struct: '导出结构（建表语句）',
   dump: '导出结构和数据',
@@ -1082,18 +1116,20 @@ export async function exportTo(conn: DbConn, db: string, what: { schema?: string
   const { pickSaveFile, reveal } = await import('./platform')
   const { ElMessage } = await import('element-plus')
   const base = what.table || (what.schema && what.schema !== 'public' ? `${db}.${what.schema}` : db) || conn.name
-  const ext = kind === 'csv' ? 'csv' : 'sql'
+  const ext = kind === 'csv' || kind === 'csv-null' ? 'csv' : 'sql'
   const suffix = kind === 'struct' ? '_结构' : kind === 'dump' ? '_结构和数据' : ''
   const out = await pickSaveFile(`导出 ${base}`, `${base}${suffix}.${ext}`, ext === 'csv' ? 'CSV 表格' : 'SQL 文件', [ext])
   if (!out) return
   const sub = kind === 'struct' || kind === 'dump' ? 'dump' : 'export'
   const req: DbReq = sub === 'dump'
     ? { schema: what.schema, tables: what.table ? [what.table] : [], data: kind === 'dump', out }
-    : { schema: what.schema, table: what.table, format: kind === 'csv' ? 'csv' : 'sql', out, ...browse }
+    : { schema: what.schema, table: what.table, format: ext, nullMarker: kind === 'csv-null', out, ...browse }
   const title = `${kind === 'struct' ? '导出结构' : kind === 'dump' ? '导出结构和数据' : '导出数据'}：${conn.name} / ${db ? db + ' / ' : ''}${what.table ?? what.schema ?? ''}`
   startTask(title, ['db', sub, conn.id, db], (t) => {
     if (t.status === 'ok') {
-      ElMessage.success({ message: `已导出到 ${out}`, duration: 4000 })
+      const omissions = (t.data as { omissions?: string[] } | undefined)?.omissions
+      if (omissions?.length) ElMessage.warning(`已导出，但有 ${omissions.length} 项遗漏，请查看任务详情`)
+      else ElMessage.success({ message: `已导出到 ${out}`, duration: 4000 })
       void reveal(out)
     }
   }, { FERRY_DB_REQ: JSON.stringify(req) })

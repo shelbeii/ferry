@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage, ElMessageBox, ElResult } from 'element-plus'
+import 'element-plus/es/components/result/style/css'
 import { Refresh } from '@element-plus/icons-vue'
 import { call, type BusyItem } from '../ferry'
 

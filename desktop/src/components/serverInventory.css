@@ -1,10 +1,6 @@
 .software-toolbar {
   display: flex;
-  align-items: center;
-  flex-wrap: nowrap;
-  gap: 10px;
   min-height: 32px;
-  overflow-x: auto;
   padding: 3px;
   margin: -3px;
   position: sticky;
@@ -12,8 +8,17 @@
   z-index: 2;
   background: var(--el-bg-color-page);
 }
-.software-toolbar > * { flex-shrink: 0; }
-.software-toolbar > .software-search { flex: 0 1 300px; min-width: 120px; }
+.software-toolbar > .toolbar-scroll {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  flex: 1;
+  min-width: 0;
+  gap: 10px;
+  overflow-x: auto;
+}
+.software-toolbar > .toolbar-scroll > * { flex-shrink: 0; }
+.software-toolbar > .toolbar-scroll > .software-search { flex: 0 1 300px; min-width: 120px; }
 .software-toolbar .el-button + .el-button { margin-left: 0; }
 .software-toolbar .el-radio-group { flex-wrap: nowrap; }
 .view-switch :deep(.el-radio-button__inner) { padding: 8px 10px; }

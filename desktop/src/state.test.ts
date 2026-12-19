@@ -1,6 +1,12 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { reactive } from 'vue'
-import { formatConnectionTip, installPollDelay, maxTaskLines, pushLine, type Task } from './state'
+import * as ferryMod from './ferry'
+import { drawerOpen, formatConnectionTip, installPollDelay, maxTaskLines, pushLine, selectedTaskId, startTask, tasks, type Task } from './state'
+
+vi.mock('./ferry', async (orig) => {
+  const mod = await orig<typeof import('./ferry')>()
+  return { ...mod, ferry: vi.fn((...args: Parameters<typeof mod.ferry>) => mod.ferry(...args)), call: vi.fn(async () => ({ removed: [] })) }
+})
 
 const newTask = () => reactive<Task>({ id: 1, hid: 'abcdef-1', title: 't', status: 'running', lines: [], startedAt: 0, lastAt: 0 }) as Task
 
@@ -56,5 +62,67 @@ describe('侧栏连接悬停提示', () => {
 
   it('缺少显示名时回退到连接标识', () => {
     expect(formatConnectionTip({ ...conn, title: '' }).title).toBe('c-162')
+  })
+})
+
+describe('静默后台任务不强弹任务抽屉', () => {
+  it('openDrawer: false 时不主动打开抽屉，也不覆盖已选中的当前任务', () => {
+    vi.stubGlobal('window', { setInterval: () => 0, clearInterval: () => {} })
+    try {
+      vi.mocked(ferryMod.ferry).mockReturnValue({
+        done: new Promise(() => {}),
+        kill: async () => {},
+      })
+      drawerOpen.value = false
+      selectedTaskId.value = 999
+      const silent = startTask('MCP 静默执行', ['mcp-exec'], undefined, {}, { openDrawer: false })
+      expect(drawerOpen.value).toBe(false)
+      expect(selectedTaskId.value).toBe(999)
+      expect(tasks[0]?.id).toBe(silent.id)
+
+      const normal = startTask('普通部署', ['deploy', 'prod'])
+      expect(drawerOpen.value).toBe(true)
+      expect(selectedTaskId.value).toBe(normal.id)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('startTask 对高频 info/build 输出执行 32ms 微批合并，并在里程碑事件或结束时立即保序冲刷', async () => {
+    vi.useFakeTimers()
+    vi.stubGlobal('window', { setInterval: () => 0, clearInterval: () => {} })
+    try {
+      let emitLine!: (l: ferryMod.FerryLine) => void
+      let finishRun!: (r: ferryMod.FerryResult<unknown>) => void
+      vi.mocked(ferryMod.ferry).mockImplementation((_args, onLine) => {
+        emitLine = onLine!
+        return {
+          done: new Promise((resolve) => { finishRun = resolve }),
+          kill: async () => {},
+        }
+      })
+
+      const t = startTask('微批构建测试', ['deploy', 'prod'], undefined, {}, { openDrawer: false })
+      for (let i = 0; i < 50; i++) emitLine({ kind: 'build', msg: `build line ${i}` })
+      // 尚未到 32ms 时暂存于微批缓冲，不逐行触发响应式数组变更
+      expect(t.lines.length).toBe(0)
+
+      // 遇到 step 里程碑时立即保序冲刷前序缓冲与当前 step
+      emitLine({ kind: 'step', msg: '上传产物' })
+      expect(t.lines.length).toBe(51)
+      expect(t.lines[50].msg).toBe('上传产物')
+      expect(t.recentSteps?.map((s) => s.msg)).toEqual(['上传产物'])
+
+      // 再灌入 20 行 info，任务结束时无需等待 32ms 立即完整落盘
+      for (let i = 0; i < 20; i++) emitLine({ kind: 'info', msg: `tail ${i}` })
+      expect(t.lines.length).toBe(51)
+      finishRun({ ok: true })
+      await Promise.resolve()
+      expect(t.lines.length).toBe(71)
+      expect(t.status).toBe('ok')
+    } finally {
+      vi.useRealTimers()
+      vi.unstubAllGlobals()
+    }
   })
 })

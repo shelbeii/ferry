@@ -1,11 +1,15 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onMounted, ref, watch } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElAutocomplete, ElCollapse, ElCollapseItem, ElMessage } from 'element-plus'
+import 'element-plus/es/components/autocomplete/style/css'
+import 'element-plus/es/components/collapse/style/css'
+import 'element-plus/es/components/collapse-item/style/css'
 import { ArrowLeft, Delete, FolderOpened, Search, Plus, Upload } from '@element-plus/icons-vue'
-import { call, variantMisfit, type ArchiveCandidate, type ArchivePreview, type Software, type SoftwareReport, type SwExtra, type SwExtraPreview, type SwPackage, type SwParam, type SwTemplate, type SwTemplates, type SwVariant } from '../ferry'
+import { call, variantMisfit, type ArchiveCandidate, type ArchivePreview, type SELinuxStatus, type Software, type SoftwareReport, type SwExtra, type SwExtraPreview, type SwPackage, type SwParam, type SwTemplate, type SwTemplates, type SwVariant } from '../ferry'
 import { extraLine, extrasCount, extrasPayload, extraWhere, rowErrors, type ExtraRow } from '../softwareExtras'
 import { buildCustomYAML, cloneCustomDraft, createCustomDraft, deriveTitleFromFile, detectPackageFormat, isArchiveFormat, isSystemSingleFormat, nextFreeTcpPort, validateCustomDraft, type CustomInstallDraft } from '../customInstall'
-import { customInstallRequest, drawerOpen, startTask, type Task } from '../state'
+import { customInstallRequest, drawerOpen, selinuxRequest, startTask, type Task } from '../state'
+import { installSELinuxNotice } from '../selinux'
 import { pickFile } from '../platform'
 import LoadingBlock from './LoadingBlock.vue'
 import { readCall, ReadCanceled, useReadRequests } from '../readRequests'
@@ -47,6 +51,19 @@ const categories = computed(() => ['全部', ...new Set(templates.value.map((t) 
 const os = computed(() => props.report?.os)
 const arch = computed(() => props.report?.arch)
 const osName = computed(() => os.value?.pretty || os.value?.id || '')
+const seOverride = ref<SELinuxStatus | undefined>(props.report?.selinux)
+watch(() => props.report?.selinux, (v) => { seOverride.value = v })
+const selinuxNotice = computed(() => installSELinuxNotice(seOverride.value, view.value === 'store' ? '' : form.value.in))
+function openSELinuxManage() {
+  selinuxRequest.value = {
+    config: props.config,
+    target: props.target,
+    status: seOverride.value,
+    onUpdated: (st) => {
+      seOverride.value = st
+    },
+  }
+}
 
 /** 适合这台服务器的第一种装法；没有时为 -1 */
 function bestVariant(t: SwTemplate): number {
@@ -88,12 +105,12 @@ const vi = ref(0)
 const variant = computed(() => tpl.value?.variants[vi.value])
 const params = computed<SwParam[]>(() => tpl.value?.params ?? [])
 const form = ref({ name: '', in: '/opt/ferry-software', user: '', version: '', java: 0, pkg: '', javaDir: '', network: 'auto' as Network })
+const visible = ref(true)
 const directoryField = ref<'in' | 'javaDir'>()
 watch(() => [props.config, props.target], () => { directoryField.value = undefined })
 function selectDirectory(path: string) {
   if (!directoryField.value) return
   form.value[directoryField.value] = path
-  directoryField.value = undefined
 }
 // 服务器要下载东西（从软件源装包、步骤里的下载）时走谁的网络
 type Network = 'auto' | 'local' | 'server'
@@ -529,6 +546,8 @@ const reviewText = ref('')
 const reviewError = ref('')
 const reviewExtras = ref<SwExtraPreview[]>([])
 const extraFile = ref<SwExtraPreview>()
+const extraFileOpen = ref(false)
+watch(extraFile, (v) => { extraFileOpen.value = !!v }, { flush: 'sync' })
 let reviewSequence = 0
 watch([form, values, tpl, vi, view, extraRows, () => props.config, () => props.target], () => {
   reviewSequence++
@@ -572,12 +591,13 @@ async function review() {
 }
 
 function install() {
+  if (!visible.value) return
   const t = tpl.value
   const args = templateArgs('install')
   if (!t || !args) return
   const f = form.value
   startTask(`在 ${props.target} 上安装 ${t.name}（${f.name}）`, args, props.done, installEnv())
-  emit('close')
+  visible.value = false
 }
 
 // ---------------------------------------------------------------- 自定义安装
@@ -811,6 +831,7 @@ async function reviewCustom() {
 }
 
 async function installCustom() {
+  if (!visible.value) return
   tried.value = true
   if (Object.keys(customErrors.value).length > 0) return
   const c = custom.value
@@ -849,13 +870,13 @@ async function installCustom() {
     customInstallRequest.value = { config, target, draft: cloneCustomDraft(snap), error: task.error, diagLines }
     drawerOpen.value = false
   }
-  emit('close')
+  visible.value = false
 }
 </script>
 
 <template>
   <!-- 弹层挂到 body，避免被项目列表的液态玻璃遮罩裁剪。 -->
-  <el-dialog :model-value="true" append-to-body width="920px" top="4vh" class="fit-dialog" @close="emit('close')">
+  <el-dialog v-model="visible" append-to-body width="920px" top="4vh" class="fit-dialog" @closed="emit('close')">
     <template #header>
       <div class="head">
         <el-button v-if="view !== 'store'" :icon="ArrowLeft" link @click="view = 'store'">软件池</el-button>
@@ -878,6 +899,13 @@ async function installCustom() {
         <span class="spacer" />
         <el-input v-model="query" :prefix-icon="Search" placeholder="搜索" clearable size="small" class="search" />
       </div>
+      <el-alert v-if="selinuxNotice" :type="selinuxNotice.type" :closable="false" show-icon class="tpl-err">
+        <template #title>{{ selinuxNotice.title }}</template>
+        <div class="small">{{ selinuxNotice.detail }}</div>
+        <div class="se-inline-actions">
+          <el-button type="primary" size="small" @click="openSELinuxManage">{{ selinuxNotice.actionLabel }}</el-button>
+        </div>
+      </el-alert>
       <el-alert v-for="e in info.errors ?? []" :key="e" type="warning" :title="`模板有问题：${e}`" :closable="false" show-icon class="tpl-err" />
       <div class="grid">
         <div class="install-template-card custom" @click="openCustom">
@@ -915,6 +943,14 @@ async function installCustom() {
       <el-alert v-if="tpl.origin === 'ai'" type="warning" :closable="false" show-icon class="ai-tpl">
         <template #title>这个模板是 AI 助手写的：安装时下面这些会以 root 执行，先看一下</template>
         <pre class="mono ai-steps">{{ aiSteps }}</pre>
+      </el-alert>
+      <el-alert v-if="selinuxNotice" :type="selinuxNotice.type" :closable="false" show-icon class="ai-tpl">
+        <template #title>{{ selinuxNotice.title }}</template>
+        <div class="small">{{ selinuxNotice.detail }}</div>
+        <div class="se-inline-actions">
+          <el-button type="primary" size="small" @click="openSELinuxManage">{{ selinuxNotice.actionLabel }}</el-button>
+          <el-button v-if="selinuxNotice.suggestOpt" size="small" @click="form.in = '/opt/ferry-software'">改到 /opt/ferry-software</el-button>
+        </div>
       </el-alert>
       <el-alert v-if="sameKind.length" type="info" :closable="false" show-icon class="ai-tpl">
         <template #title>
@@ -1088,6 +1124,14 @@ async function installCustom() {
 
     <!-- 自定义安装 -->
     <template v-else-if="view === 'custom'">
+      <el-alert v-if="selinuxNotice" :type="selinuxNotice.type" :closable="false" show-icon class="fail-banner">
+        <template #title>{{ selinuxNotice.title }}</template>
+        <div class="small">{{ selinuxNotice.detail }}</div>
+        <div class="se-inline-actions">
+          <el-button type="primary" size="small" @click="openSELinuxManage">{{ selinuxNotice.actionLabel }}</el-button>
+          <el-button v-if="selinuxNotice.suggestOpt" size="small" @click="form.in = '/opt/ferry-software'">改到 /opt/ferry-software</el-button>
+        </div>
+      </el-alert>
       <el-alert v-if="failedBanner" type="error" :closable="true" show-icon class="fail-banner" @close="failedBanner = null">
         <template #title>上次安装失败：{{ failedBanner.error || '请根据下方诊断调整参数后重装（已保留原安装包缓存，无需重传）' }}</template>
         <pre v-if="failedBanner.diagLines.length" class="mono fail-diag">{{ failedBanner.diagLines.join('\n') }}</pre>
@@ -1269,16 +1313,18 @@ async function installCustom() {
       </div>
       <el-alert v-if="view === 'custom' && customReviewError" :title="customReviewError" type="error" :closable="false" show-icon />
       <div v-if="view === 'custom' && customReviewText" class="muted small review-ok">{{ customReviewText }}</div>
-      <el-button @click="emit('close')">取消</el-button>
+      <el-button @click="visible = false">取消</el-button>
       <el-button v-if="view === 'template'" :disabled="!canInstall" :loading="reviewing" @click="review">预检</el-button>
       <el-button v-if="view === 'template'" type="primary" :disabled="!canInstall || reviewing" @click="install">安装</el-button>
       <el-button v-if="view === 'custom'" :loading="customReviewing" @click="reviewCustom">预检</el-button>
       <el-button v-if="view === 'custom'" type="primary" :disabled="customReviewing" @click="installCustom">安装</el-button>
     </template>
   </el-dialog>
-  <el-dialog v-if="extraFile" :model-value="true" append-to-body width="760px" :title="extraFile.content ? extraFile.file : '启动命令'" @close="extraFile = undefined">
-    <p class="muted small desc-line">按现在填的参数和更多配置生成；密码已遮住，JDK、安装包的位置是占位。</p>
-    <pre class="mono extra-file">{{ extraFile.content || extraFile.exec }}</pre>
+  <el-dialog v-model="extraFileOpen" append-to-body width="760px" :title="extraFile?.content ? extraFile.file : '启动命令'" @closed="!extraFileOpen && (extraFile = undefined)">
+    <template v-if="extraFile">
+      <p class="muted small desc-line">按现在填的参数和更多配置生成；密码已遮住，JDK、安装包的位置是占位。</p>
+      <pre class="mono extra-file">{{ extraFile.content || extraFile.exec }}</pre>
+    </template>
   </el-dialog>
   <RemoteDirectoryPicker
     v-if="directoryField"
@@ -1496,6 +1542,12 @@ async function installCustom() {
   text-align: left;
   margin-bottom: 6px;
   word-break: break-all;
+}
+.se-inline-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
 }
 </style>
 

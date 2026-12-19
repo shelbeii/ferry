@@ -66,7 +66,7 @@ onBeforeUnmount(clear)
 </script>
 
 <template>
-  <el-dialog v-model="visible" title="查看凭据" width="560px" append-to-body destroy-on-close @close="emit('close')">
+  <el-dialog v-model="visible" title="查看凭据" width="560px" append-to-body destroy-on-close @closed="emit('close')">
     <div class="account">
       <span class="muted small">账户</span>
       <span class="mono">{{ entry.label }}</span>

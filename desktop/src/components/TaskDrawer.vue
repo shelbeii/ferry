@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Loading, RefreshRight, Search } from '@element-plus/icons-vue'
-import { tasks, drawerOpen, selectedTaskId as selectedId, loadTaskDetail, reconcileInstallTask, removeTasks, askFixParents, askPkgChanges, aiAskRequest, currentPath, selectProject, type Task } from '../state'
+import { tasks, drawerOpen, selectedTaskId as selectedId, loadTaskDetail, reconcileInstallTask, removeTasks, askFixParents, askPkgChanges, aiAskRequest, currentPath, selectProject, selinuxRequest, taskLineMeta, type Task } from '../state'
 import { bytes, call, evLabel, padWidth, type FerryLine, type DeployReport, type AppOutcome } from '../ferry'
+import { selinuxCauseTitle } from '../selinux'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useTaskList } from '../taskList'
+import { cancelEffect, diagnosticTargets, diagnosticText } from '../taskPolicy'
 
 const { query, statusFilter, filteredTasks, visibleTasks, hasMore, reset, loadMore, reveal, ensureVisible } = useTaskList(tasks)
 const selected = computed<Task | undefined>(() => {
@@ -81,11 +83,12 @@ watch(
 watch(drawerOpen, (open) => {
   listReady = false
   if (open) void syncTaskList({ preserveSelection: true })
-})
+}, { immediate: true })
 async function onDrawerOpened() {
   await syncTaskList({ preserveSelection: true })
   listReady = true
   void fillTaskViewport()
+  if (followOutput.value) void followLatest()
 }
 function onTaskListScroll() {
   const box = listBox.value
@@ -115,7 +118,11 @@ watch(listBox, (box) => {
   }
 })
 watch([visibleTasks, drawerOpen], () => { void fillTaskViewport() })
-onBeforeUnmount(() => listResize?.disconnect())
+onBeforeUnmount(() => {
+  listResize?.disconnect()
+  logResize?.disconnect()
+  if (logScrollRaf) cancelAnimationFrame(logScrollRaf)
+})
 watch(
   () => tasks.map((t) => t.id),
   () => { if (!tasks.some((t) => t.id === selectedId.value)) selectedId.value = visibleTasks.value[0]?.id ?? null },
@@ -129,22 +136,84 @@ watch(
 
 const logBox = ref<HTMLElement>()
 const followOutput = ref(true)
-const recentStages = computed(() => (selected.value?.lines ?? []).filter((l) => l.kind === 'step' && l.msg).slice(-5))
-watch(() => selected.value?.id, () => { followOutput.value = true; followLatest() })
+const logScrollTop = ref(0)
+const logViewHeight = ref(360)
+let logScrollRaf = 0
+let logResize: ResizeObserver | undefined
+
+const recentStages = computed(() => {
+  const s = selected.value
+  if (!s) return []
+  return s.recentSteps ?? s.lines.filter((l) => l.kind === 'step' && l.msg).slice(-5)
+})
+
+const LOG_ROW_EST = 22
+const LOG_VIRTUAL_THRESHOLD = 160
+const LOG_OVERSCAN = 28
+
+const virtualLog = computed(() => {
+  const all = selected.value?.lines ?? []
+  const n = all.length
+  if (n <= LOG_VIRTUAL_THRESHOLD) {
+    return { items: all, padTop: 0, padBottom: 0 }
+  }
+  const vh = Math.max(240, logViewHeight.value)
+  // 跟尾模式下直接锚定末尾窗口，避免新批次涌入时 scrollTop 更新晚半拍产生空白闪烁
+  if (followOutput.value) {
+    const visibleCount = Math.ceil(vh / LOG_ROW_EST) + LOG_OVERSCAN * 2
+    const start = Math.max(0, n - visibleCount)
+    return { items: all.slice(start, n), padTop: start * LOG_ROW_EST, padBottom: 0 }
+  }
+  const first = Math.max(0, Math.floor(logScrollTop.value / LOG_ROW_EST) - LOG_OVERSCAN)
+  const last = Math.min(n, Math.ceil((logScrollTop.value + vh) / LOG_ROW_EST) + LOG_OVERSCAN)
+  return {
+    items: all.slice(first, last),
+    padTop: first * LOG_ROW_EST,
+    padBottom: Math.max(0, (n - last) * LOG_ROW_EST),
+  }
+})
+
+watch(logBox, (el) => {
+  logResize?.disconnect()
+  if (el) {
+    logViewHeight.value = el.clientHeight || 360
+    logResize = new ResizeObserver(() => { logViewHeight.value = el.clientHeight || logViewHeight.value })
+    logResize.observe(el)
+  }
+})
+
+watch(() => selected.value?.id, () => {
+  logScrollTop.value = 0
+  followOutput.value = true
+  void followLatest()
+})
 function onOutputScroll() {
   const box = logBox.value
-  if (box) followOutput.value = box.scrollHeight - box.scrollTop - box.clientHeight < 40
+  if (!box) return
+  followOutput.value = box.scrollHeight - box.scrollTop - box.clientHeight < 48
+  if (!logScrollRaf) {
+    logScrollRaf = requestAnimationFrame(() => {
+      logScrollRaf = 0
+      if (logBox.value) logScrollTop.value = logBox.value.scrollTop
+    })
+  }
 }
 async function followLatest() {
   followOutput.value = true
   await nextTick()
-  if (logBox.value) logBox.value.scrollTop = logBox.value.scrollHeight
+  if (logBox.value) {
+    logBox.value.scrollTop = logBox.value.scrollHeight
+    logScrollTop.value = logBox.value.scrollTop
+  }
 }
 watch(
   () => selected.value?.received ?? selected.value?.lines.length, // 行数到上限后不再变：看收到的总行数
   async () => {
     await nextTick()
-    if (logBox.value && followOutput.value) logBox.value.scrollTop = logBox.value.scrollHeight
+    if (logBox.value && followOutput.value) {
+      logBox.value.scrollTop = logBox.value.scrollHeight
+      logScrollTop.value = logBox.value.scrollTop
+    }
   },
 )
 
@@ -163,8 +232,8 @@ async function useRuntime(t: Task) {
   switching.value = true
   try {
     await call(['runtime', 'use', d.app, '--java', String(d.need), '-c', t.config])
-    ElMessage.success(`已把 ${d.app} 改为使用 Ferry 提供的 JDK ${d.need}，重新部署`)
-    t.retry?.()
+    ElMessage.success(`已切换到 Ferry 提供的 JDK ${d.need}，请重新审阅部署`)
+    t.review?.()
   } catch (e) {
     ElMessage.error((e as Error).message)
   } finally {
@@ -180,6 +249,21 @@ async function fixParents(t: Task) {
 /** 装包会顺带改动已装的包：确认后接着安装 */
 async function allowChanges(t: Task) {
   if (t.detail && (await askPkgChanges(t.detail))) t.retryWith?.(['--allow-changes'])
+}
+
+/** 操作被 SELinux 拦截：打开快捷处理弹窗，完成后可直接重试 */
+function openSELinuxFix(t: Task) {
+  const block = t.detail?.selinux
+  const target = t.target || t.detail?.target
+  if (!block || !target || !t.config) return
+  selinuxRequest.value = {
+    config: t.config,
+    target,
+    block,
+    status: block.status,
+    retry: t.retry,
+    editRetry: t.editRetry,
+  }
 }
 
 function lineClass(l: FerryLine): string {
@@ -199,19 +283,26 @@ function splitFix(l: FerryLine): [string, string] | undefined {
   return i < 0 ? undefined : [l.msg.slice(0, i), l.msg.slice(i + 4)]
 }
 
-// 失败的任务交给 AI：带上出错的原因和输出的最后几十行，在这个项目、这台服务器的 AI 助手里新开一个对话
 async function askAI(t: Task) {
-  if (currentPath.value !== t.config) await selectProject(t.config!) // 换到这个项目，它的页面接着打开 AI 助手
-  const tail = t.lines.slice(-40).map(lineText).join('\n')
-  aiAskRequest.value = {
-    config: t.config!,
-    target: t.target!,
-    text: `「${t.title}」失败了${t.error ? '：' + t.error : ''}。
-输出的最后几行：
-${tail}
-
-请查看服务器上的情况（应用状态、日志、端口、磁盘），找出失败的原因，告诉我怎么修。先只查看，不要改动。`,
+  if (t.loaded === false) await loadTaskDetail(t)
+  if (t.loaded === false) return
+  const { options, unknown } = diagnosticTargets(t)
+  if (!options.length) return
+  let target = options[0]
+  if (unknown || options.length > 1) {
+    const answer = await ElMessageBox.prompt(options.join('、'), unknown ? '结果待核对，请输入要排查的服务器名' : '多台失败，请输入其中一台服务器名', {
+      inputValidator: value => options.includes(value.trim()) || '请选择列表中的服务器',
+    }).catch(() => null)
+    if (!answer) return
+    target = answer.value.trim()
   }
+  const text = diagnosticText(t, target, lineText)
+  const confirmed = await ElMessageBox.confirm(text, `发给 AI 前确认 · ${target}`, {
+    customClass: 'task-ai-preview', confirmButtonText: '发送给 AI', cancelButtonText: '返回',
+  }).then(() => true, () => false)
+  if (!confirmed) return
+  if (currentPath.value !== t.config) await selectProject(t.config!)
+  aiAskRequest.value = { config: t.config!, target, text }
   drawerOpen.value = false
 }
 
@@ -228,11 +319,16 @@ function clock(ts: number): string {
   return `${d.getMonth() + 1}-${d.getDate()} ${d.toLocaleTimeString()}`
 }
 
-// 每秒刷新一次（进行中的计时、无输出提示）
+// 仅抽屉打开且有进行中任务时每秒刷新（计时、无输出提示），关闭或空闲时不空跑定时器
 const now = ref(Date.now())
-let timer: number | undefined
-onMounted(() => (timer = window.setInterval(() => (now.value = Date.now()), 1000)))
-onBeforeUnmount(() => clearInterval(timer))
+const hasRunning = computed(() => tasks.some((t) => t.status === 'running'))
+watch([drawerOpen, hasRunning], ([open, running], _, onCleanup) => {
+  if (!open) return
+  now.value = Date.now()
+  if (!running) return
+  const timer = window.setInterval(() => { if (!document.hidden) now.value = Date.now() }, 1000)
+  onCleanup(() => clearInterval(timer))
+}, { immediate: true })
 
 function dur(ms: number): string {
   const s = Math.max(0, Math.round(ms / 1000))
@@ -371,6 +467,7 @@ async function clearFinished() {
             <div class="item-meta">
               <el-tag v-if="t.status === 'running'" size="small" class="running-tag"><el-icon class="spin"><Loading /></el-icon>进行中</el-tag>
               <el-tag v-else-if="t.status === 'ok'" size="small" type="success">完成</el-tag>
+              <el-tag v-else-if="t.cancelled" size="small" type="warning">取消后待核对</el-tag>
               <el-tag v-else-if="t.status === 'interrupted'" size="small" type="warning">中断</el-tag>
               <el-tag v-else size="small" type="danger">失败</el-tag>
               <span class="muted">{{ clock(t.startedAt) }} · {{ elapsed(t) }}</span>
@@ -397,14 +494,16 @@ async function clearFinished() {
           >{{ selected.canceling || cancelling.has(selected.id) ? '正在停止…' : '取消任务' }}</el-button>
         </div>
         <div class="detail-meta"><el-tag :type="selected.status === 'ok' ? 'success' : selected.status === 'failed' ? 'danger' : selected.status === 'interrupted' ? 'warning' : 'primary'" size="small">{{ { running: '进行中', ok: '完成', failed: '失败', interrupted: '中断' }[selected.status] }}</el-tag><span>{{ clock(selected.startedAt) }} · 用时 {{ elapsed(selected) }}</span><span v-if="selected.target" class="mono">{{ selected.target }}</span></div>
+        <div v-if="selected.release" class="mono">部署版本 {{ selected.release }}</div>
+        <el-alert v-if="selected.saveError" type="warning" :title="selected.saveError" :closable="false" />
         <el-alert v-if="selected.detailLoadError" :title="selected.detailLoadError" type="error" :closable="false"><el-button link type="primary" @click="loadTaskDetail(selected)">重新读取</el-button></el-alert>
         <el-button v-if="selected.installId && (selected.status === 'interrupted' || selected.status === 'failed')" link type="primary" @click="reconcileInstallTask(selected)">查询服务器安装状态</el-button>
         <el-alert
-          v-if="selected.kill"
+          v-if="selected.kill || selected.cancelled || selected.status === 'interrupted'"
           type="info"
           :closable="false"
           show-icon
-          title="取消只会停止本机这一侧；服务器上已经开始的切换会继续完成（不会停在一半）。"
+          :title="cancelEffect(selected)"
           class="tip"
         />
         <!-- 进行中：当前在做什么、这一步已用时间；上传时显示速度与剩余时间 -->
@@ -442,7 +541,7 @@ async function clearFinished() {
             已 {{ idle }} 秒没有新输出——仍在进行（例如等待服务启动、服务器处理大文件）。如果长时间没有变化，可以取消后查看日志。
           </div>
         </div>
-        <div v-if="(selected.targetStates?.length ?? 0) > 1" class="target-states" aria-label="各服务器进度">
+        <div v-if="(selected.targetStates?.length ?? 0) > 0" class="target-states" aria-label="各服务器进度">
           <el-tooltip
             v-for="ts in selected.targetStates"
             :key="ts.target"
@@ -459,16 +558,20 @@ async function clearFinished() {
         </div>
         <div v-if="recentStages.length" class="task-stages" aria-label="最近执行阶段"><div v-for="(stage, i) in recentStages" :key="i" :class="{ current: i === recentStages.length - 1 && selected.status === 'running' }"><span>{{ String(i + 1).padStart(2, '0') }}</span><b>{{ stage.msg }}</b></div></div>
         <div class="output-heading"><span>执行输出</span><el-button size="small" text :type="followOutput ? 'primary' : 'warning'" @click="followLatest">{{ followOutput ? '跟随最新输出' : '已暂停滚动 · 回到最新' }}</el-button></div>
-        <div ref="logBox" class="log mono" role="region" aria-label="任务执行输出" tabindex="0" @scroll="onOutputScroll">
+        <div ref="logBox" class="log mono" role="region" aria-label="任务执行输出" tabindex="0" @scroll.passive="onOutputScroll">
           <div v-if="selected.loadingDetail" class="muted" role="status">正在读取任务输出…</div>
           <div v-else-if="!selected.lines.length" class="muted">{{ selected.status === 'running' ? '等待任务输出…' : '没有保留执行输出' }}</div>
-          <div v-for="(l, i) in selected.lines" :key="i" :class="[lineClass(l), { 'has-fix': splitFix(l) }]">
-            <template v-if="splitFix(l)">
-              <span class="tag">{{ l.kind === 'warn' ? '提示' : '问题' }}</span>{{ splitFix(l)![0] }}
-              <span class="fix"><span class="tag">修复</span>{{ splitFix(l)![1] }}</span>
-            </template>
-            <template v-else>{{ lineText(l) }}</template>
-          </div>
+          <template v-else>
+            <div v-if="virtualLog.padTop > 0" :style="{ height: `${virtualLog.padTop}px` }" aria-hidden="true" />
+            <div v-for="l in virtualLog.items" :key="taskLineMeta(l).uid" :class="[lineClass(l), { 'has-fix': !!taskLineMeta(l).fix }]">
+              <template v-if="taskLineMeta(l).fix">
+                <span class="tag">{{ l.kind === 'warn' ? '提示' : '问题' }}</span>{{ taskLineMeta(l).fix![0] }}
+                <span class="fix"><span class="tag">修复</span>{{ taskLineMeta(l).fix![1] }}</span>
+              </template>
+              <template v-else>{{ lineText(l) }}</template>
+            </div>
+            <div v-if="virtualLog.padBottom > 0" :style="{ height: `${virtualLog.padBottom}px` }" aria-hidden="true" />
+          </template>
         </div>
         <el-alert
           v-if="selected.error"
@@ -478,11 +581,13 @@ async function clearFinished() {
           show-icon
           class="tip"
         />
-        <div v-if="selected.status === 'failed' && (selected.editRetry || selected.retry || (selected.config && selected.target))" class="tip">
+        <el-alert v-if="selected.reviewHint" :title="selected.reviewHint" type="info" :closable="false" />
+        <el-alert v-if="selected.status === 'failed' && selected.operation?.startsWith('db import-') && !selected.cancelled" :title="cancelEffect({ ...selected, status: 'interrupted' })" type="warning" :closable="false" />
+        <div v-if="(selected.status === 'failed' || selected.status === 'interrupted') && (selected.review || selected.editRetry || selected.retry || (selected.config && selected.target))" class="tip">
           <!-- 自定义安装失败后：带回全部表单参数和诊断信息，修改后再装 -->
           <el-button v-if="selected.editRetry" size="small" type="primary" @click="selected.editRetry()">修改配置并重新安装</el-button>
-          <!-- 在服务器上手动改好后（删掉目录、改权限……），点一下用同样的设置再执行一次 -->
-          <el-button v-if="selected.retry" size="small" :type="selected.editRetry ? 'default' : 'primary'" :icon="RefreshRight" @click="selected.retry()">重试</el-button>
+          <el-button v-if="selected.review" size="small" type="primary" @click="selected.review()">重新审阅部署</el-button>
+          <el-button v-if="selected.retry" size="small" :type="selected.editRetry ? 'default' : 'primary'" :icon="RefreshRight" @click="selected.retry()">{{ selected.operation === 'db backup' ? '仅重做备份，不还原' : '重试' }}</el-button>
           <el-button v-if="selected.config && selected.target" size="small" type="warning" plain @click="askAI(selected)">让 AI 看看为什么失败</el-button>
         </div>
         <el-alert v-if="selected.detail?.kind === 'blocked-dirs' && selected.retryWith" type="info" :closable="false" show-icon class="tip">
@@ -495,13 +600,21 @@ async function clearFinished() {
           <template #title>装 {{ selected.detail.packages?.join(' ') }} 会顺带改动已装的包：{{ selected.detail.changes?.join('、') }}</template>
           <el-button type="primary" size="small" class="fix-btn" @click="allowChanges(selected)">同意并继续安装</el-button>
         </el-alert>
-        <el-alert v-if="selected.detail?.kind === 'java-mismatch' && selected.config && selected.retry" type="info" :closable="false" show-icon class="tip">
+        <el-alert v-if="selected.detail?.kind === 'java-mismatch' && selected.config && selected.review" type="info" :closable="false" show-icon class="tip">
           <template #title>
             可以改用 Ferry 提供的 JDK {{ selected.detail.need }}：部署时自动下载（本机已有就不下载）并上传到服务器，
             配置里 {{ selected.detail.app }} 的 java 换成 runtime: {java: {{ selected.detail.need }}}
           </template>
           <el-button type="primary" size="small" :loading="switching" class="fix-btn" @click="useRuntime(selected)">
-            改用 JDK {{ selected.detail.need }} 并重新部署
+            改用 JDK {{ selected.detail.need }} 并重新审阅部署
+          </el-button>
+        </el-alert>
+        <el-alert v-if="selected.detail?.kind === 'selinux-blocked' && selected.detail.selinux && selected.config && (selected.target || selected.detail.target)" type="warning" :closable="false" show-icon class="tip">
+          <template #title>
+            {{ selinuxCauseTitle(selected.detail.selinux.cause) }}：{{ selected.detail.selinux.summary }}
+          </template>
+          <el-button type="primary" size="small" class="fix-btn" @click="openSELinuxFix(selected)">
+            {{ selected.retry ? '快速处理 SELinux 并重试' : '快速处理 SELinux' }}
           </el-button>
         </el-alert>
         <div v-for="r in reports" :key="r.target" class="result">
@@ -840,4 +953,8 @@ async function clearFinished() {
   from { opacity: .35; }
   to { opacity: 1; }
 }
+</style>
+
+<style>
+.task-ai-preview .el-message-box__message { white-space: pre-wrap; overflow: auto; max-height: 55vh; overflow-wrap: anywhere; }
 </style>

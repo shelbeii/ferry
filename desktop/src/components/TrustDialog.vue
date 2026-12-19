@@ -61,7 +61,6 @@ async function trust() {
 
 function close() {
   visible.value = false
-  emit('close')
 }
 </script>
 

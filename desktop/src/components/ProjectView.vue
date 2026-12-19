@@ -4,9 +4,9 @@ import { computed, defineAsyncComponent, nextTick, onActivated, onBeforeUnmount,
 import { ElMessage, ElMessageBox, type TableInstance } from 'element-plus'
 import { Refresh, Upload, VideoPlay, VideoPause, RefreshRight, Clock, EditPen, Key, Monitor, ChatDotRound, Grid, List, SwitchButton, Setting, ArrowDown, Tools, Bell, Box, Connection, User, DataLine, Document, Cpu } from '@element-plus/icons-vue'
 import { call, FerryError, latencyInfo, latencyTip, shortCommit, time, type AppStatus, type JobRun, type ConnStatus, type LockHolder, type ExtraPort, type Inspect, type InspectTarget } from '../ferry'
-import { addProject, addTerminal, aiAskRequest, configWritten, startTask, trustRequest, trustedTick, secretRequest, localRequest, appSettings, tasks, projectSummary, projectTraits, type Project } from '../state'
+import { addProject, addTerminal, aiAskRequest, deployReviewRequest, configWritten, startTask, trustRequest, trustedTick, secretRequest, localRequest, appSettings, tasks, projectSummary, projectTraits, type Project } from '../state'
+import { beginSample, configureCoverage, forgetCoverage } from '../projectCoverage'
 import type { AiQuestion } from '../ai'
-import RuntimePanel from './RuntimePanel.vue'
 import RowActions from './RowActions.vue'
 import type { RowAction } from '../rowActions'
 import type { DeploymentRequest } from '../editor/appSetup'
@@ -14,26 +14,27 @@ import { appLocation } from '../fileLocations'
 import { readCall, ReadCanceled, useReadRequests } from '../readRequests'
 import { useManualRefresh } from '../manualRefresh'
 import { useInteractionScope } from '../interactionScope'
-import PortPanel from './PortPanel.vue'
-import SshPanel from './SshPanel.vue'
 import { sessionFilterLabel, type SessionFilter } from '../sshSessions'
-import ServerInfoPanel from './ServerInfoPanel.vue'
 import ServerClock from './ServerClock.vue'
 import { activeSpeedTarget, speedTestDialog } from '../speedtest'
 import { serverInfoCards } from '../serverinfo'
-import MonitorDialog from './MonitorDialog.vue'
-import BackupDialog from './BackupDialog.vue'
-import { isMap, isScalar, isSeq, parseDocument } from 'yaml'
 import { pickFile, readConfig } from '../platform'
 import { confirmProduction } from '../ui'
 import GlassButton from './glass/GlassButton.vue'
 import GlassTabs from './glass/GlassTabs.vue'
 import GlassPane from './glass/GlassPane.vue'
-import { glass, setVar } from '../glass/runtime'
+import { glass, notifyLayoutChanged, setVar } from '../glass/runtime'
+import { useTextHoverTip } from '../hoverTip'
 
-// 用到时才加载（编辑器、终端、AI 助手和各个对话框不放进启动时加载的代码里）
+// 用到时才加载（编辑器、终端、AI 助手、次级工作台页签和各个对话框不放进启动时加载的代码里）
 const loadSoftwarePanel = () => import('./SoftwarePanel.vue')
 const SoftwarePanel = defineAsyncComponent(loadSoftwarePanel)
+const RuntimePanel = defineAsyncComponent(() => import('./RuntimePanel.vue'))
+const PortPanel = defineAsyncComponent(() => import('./PortPanel.vue'))
+const SshPanel = defineAsyncComponent(() => import('./SshPanel.vue'))
+const ServerInfoPanel = defineAsyncComponent(() => import('./ServerInfoPanel.vue'))
+const MonitorDialog = defineAsyncComponent(() => import('./MonitorDialog.vue'))
+const BackupDialog = defineAsyncComponent(() => import('./BackupDialog.vue'))
 const SpeedTestCard = defineAsyncComponent(() => import('./SpeedTestCard.vue'))
 const AiDrawer = defineAsyncComponent(() => import('./AiDrawer.vue'))
 const DeployDialog = defineAsyncComponent(() => import('./DeployDialog.vue'))
@@ -72,22 +73,34 @@ const statusError = ref<Record<string, { msg: string; unknownHost: boolean; keyM
 // 窗口窄时（页面不到 900px 宽）顶部的「终端」「AI 助手」「编辑配置」只显示图标，名字放到悬停提示里：一行放得下
 const pageEl = ref<HTMLElement>()
 const compact = ref(false)
+const rowTip = useTextHoverTip()
 let pageResize: ResizeObserver | undefined
 onMounted(() => {
-  pageResize = new ResizeObserver(([e]) => (compact.value = e.contentRect.width < 900))
+  pageResize = new ResizeObserver(([e]) => {
+    // KeepAlive 切走脱离文档树时 ResizeObserver 会回报 0×0，跳过避免切回时 1 帧紧凑模式闪烁
+    if (e.contentRect.width > 0) compact.value = e.contentRect.width < 900
+  })
   if (pageEl.value) pageResize.observe(pageEl.value)
 })
-onBeforeUnmount(() => { pageResize?.disconnect(); floatResize?.disconnect() })
+onBeforeUnmount(() => {
+  pageResize?.disconnect()
+  floatResize?.disconnect()
+  listObserver?.disconnect()
+  rowTip.hide()
+  if (cutFrame !== undefined) { cancelAnimationFrame(cutFrame); cutFrame = undefined }
+})
 
 // 液态玻璃：列表往上延伸到功能切换和工具栏下面，滚动时内容从它们下面经过。
 // 量出功能切换的上沿到列表原来位置的距离，列表往上挪这么多、顶部再留出同样的空白，不滚动时位置不变。
 const bodyEl = ref<HTMLElement>()
 let floatResize: ResizeObserver | undefined
+let listObserver: MutationObserver | undefined
 function measureFloat() {
   const body = bodyEl.value
-  const list = body?.querySelector<HTMLElement>(':scope > .list')
-  const tabs = body?.querySelector<HTMLElement>(':scope > .workspace-tabs > .workspace-switch')
-  if (!body || !list || !tabs || !glass.enabled) { body?.style.removeProperty('--float-h'); body?.style.removeProperty('--float-cut'); measureBar(); return }
+  if (!body || !body.isConnected || !body.offsetHeight) return
+  const list = body.querySelector<HTMLElement>(':scope > .list')
+  const tabs = body.querySelector<HTMLElement>(':scope > .workspace-tabs > .workspace-switch')
+  if (!list || !tabs || !glass.enabled) { body.style.removeProperty('--float-h'); body.style.removeProperty('--float-cut'); measureBar(); return }
   // 列表已经往上挪了 --float-h：它原来的位置 = 现在的上沿 + 挪掉的距离（不用先清零再量，少一次布局、少写一次变量）
   const moved = parseFloat(body.style.getPropertyValue('--float-h')) || 0
   const height = Math.max(0, Math.round(list.getBoundingClientRect().top + moved - tabs.getBoundingClientRect().top))
@@ -101,23 +114,23 @@ function measureFloat() {
 function measureBar() {
   const body = bodyEl.value
   const list = body?.querySelector<HTMLElement>(':scope > .list')
-  if (!body || !list) return
+  if (!body || !body.isConnected || !list) return
   const bar = body.querySelector<HTMLElement>(':scope > .toolbar') ?? list.querySelector<HTMLElement>('.fw-line, .software-toolbar')
   const end = bar ? Math.round(bar.getBoundingClientRect().bottom - list.getBoundingClientRect().top) : 0
   setVar(body, '--bar-end', `${Math.max(0, end)}px`)
 }
 // 列表内容滚过工具栏上沿就不再显示：从列表上沿（= 功能切换上沿）到工具栏上沿这段遮掉。
-// 应用、登录用户、服务器信息是页面的工具栏；端口、软件是面板自己贴在顶上的工具栏（停在 --float-h 往上 3px 处）。
-// 上面的内容加载时高度会变，滚动时也顺便重看一次（只读位置，不改布局）
+// 应用、登录用户、服务器信息是页面的工具栏；端口、软件是面板自己贴在顶上的工具栏（停在 height - 3px 处），
+// 渐变 4px 落在 [height - 7, height - 3] 的空隙内，既遮住滚出的行又不羽化吸顶栏自身的顶部圆角与高光边。
 function measureCut() {
   const body = bodyEl.value
   const list = body?.querySelector<HTMLElement>(':scope > .list')
   const tabs = body?.querySelector<HTMLElement>(':scope > .workspace-tabs > .workspace-switch')
-  if (!body || !list || !tabs || !glass.enabled) return
+  if (!body || !body.isConnected || !list || !tabs || !glass.enabled) return
   const height = parseFloat(body.style.getPropertyValue('--float-h')) || 0
   const bar = body.querySelector<HTMLElement>(':scope > .toolbar')
   const cut = bar ? Math.round(bar.getBoundingClientRect().top - tabs.getBoundingClientRect().top)
-    : list.querySelector('.fw-line, .software-toolbar') ? height - 3 : height
+    : list.querySelector('.fw-line, .software-toolbar') ? height - 7 : height
   setVar(body, '--float-cut', `${Math.max(0, cut)}px`)
 }
 let cutFrame: number | undefined
@@ -126,11 +139,22 @@ function onListScroll() {
 }
 function observeFloat() {
   floatResize?.disconnect()
+  listObserver?.disconnect()
   const body = bodyEl.value
-  if (!body) return
+  if (!body || !body.isConnected) return
   // 不开液态玻璃时也要量：滚动条从端口、软件的工具栏下面开始
   floatResize = new ResizeObserver(measureFloat)
   for (const element of body.querySelectorAll(':scope > .workspace-tabs, :scope > .toolbar, :scope > .list .fw-line, :scope > .list .software-toolbar')) floatResize.observe(element)
+  // 异步面板（SoftwarePanel）挂载滞后于 view 切换：监听 .list 直接子节点变化，一挂载立刻补测 --bar-end / --float-cut
+  const list = body.querySelector<HTMLElement>(':scope > .list')
+  if (list && typeof MutationObserver === 'function') {
+    listObserver = new MutationObserver(() => {
+      floatResize?.disconnect()
+      for (const element of body.querySelectorAll(':scope > .workspace-tabs, :scope > .toolbar, :scope > .list .fw-line, :scope > .list .software-toolbar')) floatResize?.observe(element)
+      measureFloat()
+    })
+    listObserver.observe(list, { childList: true })
+  }
   measureFloat()
 }
 
@@ -200,7 +224,9 @@ const appInfoRequest = ref<{ app: string; target: string }>()
 const runtimeSwitchRequest = ref<{ app: string; target: string; prefer?: string }>()
 // 从审阅部署里打开的「切换运行环境」：叠在审阅部署上面，审阅部署不关；保存了配置就重新读，审阅部署跟着重新比较
 const runtimeFromDeploy = ref(false)
-const runtimeSaved = ref(false)
+let runtimeSaved: (() => Promise<boolean>) | undefined
+const runtimeReview = ref<Inspect>()
+const runtimeRefreshing = ref(false)
 const logsApp = ref('')
 const filesOpen = ref(false)
 const filesPath = ref('')
@@ -364,6 +390,12 @@ const editorFocus = ref<string[] | undefined>()
 
 // 服务器下的标签：应用 / 软件 / 运行环境 / 端口 / 登录用户 / 服务器信息
 const view = ref<'apps' | 'software' | 'runtimes' | 'ports' | 'ssh' | 'server'>('apps')
+const TAB_ORDER: (typeof view.value)[] = ['apps', 'software', 'runtimes', 'ports', 'ssh', 'server']
+const tabAnimClass = ref('')
+watch(view, (next, prev) => {
+  tabAnimClass.value = TAB_ORDER.indexOf(next) >= TAB_ORDER.indexOf(prev) ? 'ferry-pane-in-right' : 'ferry-pane-in-left'
+  void nextTick(notifyLayoutChanged)
+})
 function prepareTab(event: Event) {
   if (event.target instanceof Element && event.target.closest('[data-value="software"]')) {
     void loadSoftwarePanel().catch(() => {}) // 点击时仍由异步组件正式加载和处理错误
@@ -380,8 +412,12 @@ const workspaceTabs: { value: typeof view.value; label: string; icon: Component 
   { value: 'ssh', label: '登录用户', icon: User },
   { value: 'server', label: '服务器信息', icon: DataLine },
 ]
-// 页面出来、切换视图（工具栏有时没有）、开关液态玻璃时重新量
-watch([bodyEl, view, () => glass.enabled], () => nextTick(observeFloat), { flush: 'post' })
+// 页面出来、切换视图/目标（工具栏有时没有）、开关液态玻璃时重新量，并重置共享列表的滚动位置
+watch([bodyEl, view, activeTarget, () => glass.enabled], () => nextTick(observeFloat), { flush: 'post' })
+watch([view, activeTarget], () => {
+  const list = bodyEl.value?.querySelector<HTMLElement>(':scope > .list')
+  if (list) list.scrollTop = 0
+})
 const swPanel = ref<InstanceType<typeof SoftwarePanel>>()
 const runtimePanel = ref<InstanceType<typeof RuntimePanel>>()
 const portPanel = ref<InstanceType<typeof PortPanel>>()
@@ -401,7 +437,11 @@ const setFields = ref<Record<string, Set<string>>>({})
 
 async function loadSetFields() {
   try {
-    const doc = parseDocument(await readConfig(props.project.path))
+    const [{ isMap, isScalar, isSeq, parseDocument }, raw] = await Promise.all([
+      import('yaml'),
+      readConfig(props.project.path),
+    ])
+    const doc = parseDocument(raw)
     const out: Record<string, Set<string>> = {}
     const targets = doc.get('targets')
     if (isMap(targets)) {
@@ -466,6 +506,12 @@ async function loadInspect(signal?: AbortSignal) {
   try {
     return await inspectReads.run('inspect', async (s) => {
       const inspected = await readCall<Inspect>(['inspect', '-c', props.project.path], s)
+      if (info.value && JSON.stringify(info.value.targets) !== JSON.stringify(inspected.targets)) {
+        statuses.value = {}
+        statusAt.value = {}
+        statusError.value = {}
+      }
+      projectSummary[props.project.path] = configureCoverage(props.project.path, inspected)
       info.value = inspected
       loadError.value = ''
       if (!inspected.targets.some((t) => t.name === activeTarget.value)) activeTarget.value = inspected.targets[0]?.name ?? ''
@@ -475,6 +521,8 @@ async function loadInspect(signal?: AbortSignal) {
     }, { signal })
   } catch (e) {
     if (e instanceof ReadCanceled) return false
+    forgetCoverage(props.project.path)
+    delete projectSummary[props.project.path]
     loadError.value = (e as Error).message
     return false
   }
@@ -483,9 +531,11 @@ async function loadInspect(signal?: AbortSignal) {
 // background：定时的自动刷新（间隔见设置 → 连接）。只用已有的连接、不推迟空闲断开；读不到（连接刚好断开）就算了，不显示错误
 async function loadStatus(background = false, t = activeTarget.value, signal?: AbortSignal, onActivity?: () => void) {
   if (!t) return
+  const sample = beginSample(props.project.path, t, projectSummary)
   try {
     await statusReads.run(t, async (s, { onLine }) => {
       const rows = await readCall<AppStatus[]>(['status', t, '-c', props.project.path, ...(background ? ['--background'] : [])], s, {}, onLine)
+      if (!sample(rows ?? [])) return
       statuses.value[t] = rows
       statusAt.value[t] = Date.now()
       now.value = Date.now()
@@ -497,7 +547,7 @@ async function loadStatus(background = false, t = activeTarget.value, signal?: A
       onWarn: background ? undefined : (msg) => ElMessage.warning({ message: msg, duration: 10000 }),
     })
   } catch (e) {
-    if (background || e instanceof ReadCanceled || signal?.aborted) return
+    if (e instanceof ReadCanceled || signal?.aborted || background || !sample()) return
     const err = e as FerryError
     const keyMissing = err instanceof FerryError && err.keyMissing
     // 私钥不在：下面有按钮，不用列命令行的办法
@@ -693,6 +743,7 @@ function connsFirst() {
 onActivated(async () => {
   active = true
   document.addEventListener('visibilitychange', onVisibilityChange)
+  void nextTick(observeFloat)
   if (!mounted) return // 第一次显示时 onMounted 已经在加载
   startTimer()
   await connsFirst()
@@ -705,7 +756,25 @@ onActivated(async () => {
 })
 onDeactivated(() => {
   targetDetails.value = false
+  speedPop.value = false
+  // 收起传送到 document.body 的抽屉与弹窗，防止跨项目切换后悬空残留（运行中的 AI 会话在后台照常继续）
+  filesOpen.value = false
+  for (const k of Object.keys(aiOpen.value)) aiOpen.value[k] = false
+  deployOpen.value = false
+  editorDeployment.value = undefined
+  appInfoRequest.value = undefined
+  runtimeSwitchRequest.value = undefined
+  releasesApp.value = ''
+  logsApp.value = ''
+  logsRelease.value = ''
+  historyOpen.value = false
+  monitorOpen.value = false
+  auditOpen.value = false
+  backupOpen.value = false
+  localOpen.value = false
+  keygenOpen.value = false
   active = false
+  if (cutFrame !== undefined) { cancelAnimationFrame(cutFrame); cutFrame = undefined }
   document.removeEventListener('visibilitychange', onVisibilityChange)
   stopTimer()
   cancelReads()
@@ -738,7 +807,7 @@ const finishedHere = computed(() =>
 watch(finishedHere, () => active && loadStatus())
 // 版本 / 历史 / 日志窗口打开后（连接已建立）、关闭后刷新
 watch([releasesApp, logsApp, historyOpen, appInfoRequest, runtimeSwitchRequest], () => setTimeout(loadConns, 1500))
-watch(trustedTick, () => loadStatus())
+watch(trustedTick, () => { if (active) loadStatus() })
 watch(activeTarget, (t, previous) => {
   refreshReads.cancel(previous)
   statusReads.cancel(previous)
@@ -941,15 +1010,6 @@ const panelStats = computed<{ ready: boolean; busy: boolean; cards: StatCard[] }
   return { ready: !!c, busy, cards }
 })
 
-// 左边项目列表里的「运行中 / 全部」：读过状态的服务器加起来
-watch(
-  statuses,
-  (all) => {
-    const list = Object.values(all).flat()
-    if (list.length) projectSummary[props.project.path] = { up: list.filter(isUp).length, total: list.length }
-  },
-  { deep: true },
-)
 
 // 卡片 / 列表：应用、软件和运行环境各自记住当前的显示方式
 const viewMode = ref<'card' | 'list'>('card')
@@ -1218,20 +1278,41 @@ async function openDeploy() {
 
 function deployToRuntime(app: string, target: string, prefer?: string) {
   runtimeFromDeploy.value = true
-  runtimeSaved.value = false
+  runtimeSaved = undefined
   runtimeSwitchRequest.value = { app, target, prefer }
 }
 
 // 切换运行环境的对话框关了：从审阅部署打开、又保存了配置的，重新读配置（审阅部署还开着，按新配置重新比较）
 async function runtimeClosed() {
   runtimeSwitchRequest.value = undefined
-  const reload = runtimeFromDeploy.value && runtimeSaved.value
+  const matches = runtimeFromDeploy.value && runtimeSaved
+  const config = props.project.path
   runtimeFromDeploy.value = false
-  runtimeSaved.value = false
-  if (reload) {
-    ElMessage.success('配置已保存，审阅部署已按新配置重新比较')
-    await loadInspect()
-  }
+  runtimeSaved = undefined
+  if (!matches || !deployOpen.value) return
+  runtimeRefreshing.value = true
+  try {
+    inspectReads.cancel('inspect')
+    const ok = await matches() && await loadInspect()
+    const snapshot = info.value
+    if (ok && snapshot && await matches() && snapshot === info.value && config === props.project.path && deployOpen.value) {
+      runtimeReview.value = snapshot
+      ElMessage.success('运行环境已保存，正在重新比较部署内容')
+    } else if (config === props.project.path && deployOpen.value) {
+      ElMessage.warning('无法核对保存后的配置，请重新打开部署审阅')
+      deployOpen.value = false
+    }
+  } catch (e) {
+    if (config === props.project.path) {
+      ElMessage.error((e as Error).message)
+      deployOpen.value = false
+    }
+  } finally { runtimeRefreshing.value = false }
+}
+
+function onRuntimeSaved(deployment?: DeploymentRequest, matches?: () => Promise<boolean>) {
+  if (runtimeFromDeploy.value) runtimeSaved = matches
+  else void onSaved(deployment)
 }
 
 function openTrust() {
@@ -1248,6 +1329,22 @@ async function onSaved(deployment?: DeploymentRequest) {
     deployOpen.value = true
   }
 }
+watch(deployReviewRequest, async request => {
+  if (!request || request.config !== props.project.path) return
+  deployReviewRequest.value = null
+  if (deployOpen.value) { ElMessage.warning('请先完成当前部署审阅'); return }
+  if (!await loadInspect() || !info.value || request.config !== props.project.path) return
+  const current = info.value
+  if (request.targets.some(t => !current.targets.some(row => row.name === t)) ||
+      request.apps.some(a => !current.apps.some(row => row.name === a))) {
+    ElMessage.warning('部署目标或应用已变更，请重新选择')
+    return
+  }
+  editorDeployment.value = { apps: request.apps, targets: request.targets }
+  activeTarget.value = request.targets[0]
+  view.value = 'apps'
+  deployOpen.value = true
+}, { immediate: true })
 </script>
 
 <template>
@@ -1438,8 +1535,18 @@ async function onSaved(deployment?: DeploymentRequest) {
         <el-button size="small" type="primary" class="trust-btn" @click="localOpen = true">打开本机设置</el-button>
       </el-alert>
 
-      <!-- 概览和下面的列表：点「刷新」时盖一层「正在刷新」 -->
-      <div ref="bodyEl" v-loading="refreshing" element-loading-text="正在刷新…" class="body" :class="{ 'float-glass': glass.enabled, 'tab-refreshing': tabRefreshing && !refreshing, 'apps-refreshing': view === 'apps' && appsRefreshing && !refreshing }">
+      <!-- 概览和下面的列表：点「刷新」时保留当前已读数据并在超过 120ms 时顶栏流光提示，避免整屏遮罩闪白 -->
+      <div
+        ref="bodyEl"
+        class="body ferry-refresh-host"
+        :class="{
+          'float-glass': glass.enabled,
+          'ferry-refresh-shimmer': refreshing || tabRefreshing || (view === 'apps' && appsRefreshing),
+          'body-refreshing': refreshing,
+          'tab-refreshing': tabRefreshing && !refreshing,
+          'apps-refreshing': view === 'apps' && appsRefreshing && !refreshing,
+        }"
+      >
       <!-- 概览：点一下只看这些应用，再点一次恢复全部 -->
       <div v-if="view === 'apps' && statuses[activeTarget] !== undefined" class="stats">
         <button class="stat" :class="{ on: filter === 'up' }" :aria-pressed="filter === 'up'" @click="setFilter('up')">
@@ -1520,6 +1627,7 @@ async function onSaved(deployment?: DeploymentRequest) {
       </nav>
       <div v-if="view !== 'software' && view !== 'runtimes' && view !== 'ports'" class="toolbar">
         <GlassPane v-if="glass.enabled" class="cg-strip" :radius="14" :adaptive="false" aria-hidden="true" />
+        <div class="toolbar-scroll">
         <template v-if="view === 'server'">
           <el-tooltip :show-after="HOVER_DELAY" content="只重新读这一页的服务器信息" placement="bottom">
             <el-button :icon="Refresh" :loading="serverPanel?.loading || serverPanel?.refreshing" circle aria-label="刷新服务器信息" @click="serverPanel?.refresh()" />
@@ -1583,6 +1691,7 @@ async function onSaved(deployment?: DeploymentRequest) {
             <span class="hint" :class="selectedNames.length ? 'muted' : 'need-sel'">{{ selectedNames.length ? `已选 ${selectedNames.length} 个` : '先勾选要操作的应用' }}</span>
           </el-tooltip>
         </template>
+        </div>
       </div>
 
       <!-- 列表：内容多时只有这里滚动，上面的服务器信息、概览、工具栏不动 -->
@@ -1590,6 +1699,7 @@ async function onSaved(deployment?: DeploymentRequest) {
       <ServerInfoPanel
         v-if="view === 'server' && activeTarget"
         ref="serverPanel"
+        :class="tabAnimClass"
         :config="project.path"
         :target="activeTarget"
         :connected="!!(conn?.connected && conn?.agentReady)"
@@ -1602,6 +1712,7 @@ async function onSaved(deployment?: DeploymentRequest) {
         v-else-if="view === 'software' && activeTarget"
         ref="swPanel"
         v-model:filter="swFilter"
+        :class="tabAnimClass"
         :config="project.path"
         :target="activeTarget"
         :host="target?.host ?? ''"
@@ -1615,6 +1726,7 @@ async function onSaved(deployment?: DeploymentRequest) {
         v-else-if="view === 'runtimes' && activeTarget"
         ref="runtimePanel"
         v-model:mode="runtimeViewMode"
+        :class="tabAnimClass"
         :config="project.path"
         :target="activeTarget"
         :connected="!!(conn?.connected && conn?.agentReady)"
@@ -1625,6 +1737,7 @@ async function onSaved(deployment?: DeploymentRequest) {
         ref="sshPanel"
         v-model:query="sessionQuery"
         v-model:filter="sshFilter"
+        :class="tabAnimClass"
         :config="project.path"
         :target="activeTarget"
         :connected="!!(conn?.connected && conn?.agentReady)"
@@ -1634,6 +1747,7 @@ async function onSaved(deployment?: DeploymentRequest) {
         v-else-if="view === 'ports' && activeTarget"
         ref="portPanel"
         v-model:filter="portFilter"
+        :class="tabAnimClass"
         :config="project.path"
         :target="activeTarget"
         :connected="!!(conn?.connected && conn?.agentReady)"
@@ -1644,7 +1758,7 @@ async function onSaved(deployment?: DeploymentRequest) {
       />
       <!-- 应用列表切到别的页时只隐藏、不销毁：每张卡片都带勾选框、下拉菜单和几个提示，十几个应用重新生成一次要一两百毫秒，
            切回来时标签的液滴动画会顿一下。隐藏时数据照常更新（不显示就不排版，很省）。没有选服务器时各页都显示这里的提示 -->
-      <div v-show="!panelView" class="apps-pane">
+      <div v-show="!panelView" class="apps-pane" :class="!panelView ? tabAnimClass : ''">
 
         <el-alert v-if="statusError[activeTarget]" type="error" :closable="false" show-icon class="status-err">
           <template #title>{{
@@ -1756,7 +1870,7 @@ async function onSaved(deployment?: DeploymentRequest) {
           </article>
           <el-empty v-if="!visibleRows.length && !statusError[activeTarget]" :description="appQuery.trim() ? '没有匹配的应用，请调整搜索条件' : filter === 'all' ? '这台服务器上没有应用' : `没有${filterLabel[filter]}的应用`" :image-size="60" class="cards-empty" />
         </div>
-        <div v-else class="table-box">
+        <div v-else class="table-box" @mouseover="rowTip.over" @focusin="rowTip.over" @mouseleave="rowTip.hide" @focusout="rowTip.hide" @scroll.capture.passive="rowTip.hide">
           <el-table
             :data="visibleRows"
             row-key="name"
@@ -1780,11 +1894,9 @@ async function onSaved(deployment?: DeploymentRequest) {
             </el-table-column>
             <el-table-column label="状态" width="150">
               <template #default="{ row }">
-                <el-tooltip :show-after="HOVER_DELAY" :content="stateTip(row)" placement="top"><span class="state" :class="stateDot(row)"><span class="dot" />{{ stateText(row) }}</span></el-tooltip>
+                <span class="state" :class="stateDot(row)" :data-tip="stateTip(row)"><span class="dot" />{{ stateText(row) }}</span>
                 <span v-if="row.healthy === false" class="chip bad ml">不健康</span>
-                <el-tooltip :show-after="HOVER_DELAY" v-if="row.restarts" :content="restartsTip(row)" placement="top">
-                  <span class="chip warn ml">重启 {{ row.restarts }} 次</span>
-                </el-tooltip>
+                <span v-if="row.restarts" class="chip warn ml" :data-tip="restartsTip(row)">重启 {{ row.restarts }} 次</span>
               </template>
             </el-table-column>
             <el-table-column label="PID" width="80">
@@ -1793,23 +1905,15 @@ async function onSaved(deployment?: DeploymentRequest) {
             <el-table-column label="主端口" min-width="90">
               <template #default="{ row }">
                 <template v-if="row.listen?.length">
-                  <el-tooltip :show-after="HOVER_DELAY" v-for="l in row.listen" :key="l" placement="top" :content="row.sites?.length ? siteTip(row, l) : mainTip(row, l)">
-                    <span class="port mono" :class="{ local: isLocal(l) }">{{ portOf(l) }}</span>
-                  </el-tooltip>
+                  <span v-for="l in row.listen" :key="l" class="port mono" :class="{ local: isLocal(l) }" :data-tip="row.sites?.length ? siteTip(row, l) : mainTip(row, l)">{{ portOf(l) }}</span>
                 </template>
-                <el-tooltip :show-after="HOVER_DELAY" v-else-if="row.port" placement="top" :content="row.pid ? '没有找到它监听的端口（可能还在启动）；这是配置里健康检查的端口' : '没有运行；这是配置里健康检查的端口'">
-                  <span class="port mono muted">{{ row.port }}</span>
-                </el-tooltip>
-                <el-tooltip :show-after="HOVER_DELAY" v-else-if="row.serving" placement="top" :content="row.serving">
-                  <span class="muted">{{ row.serving.startsWith('nginx 里没有') ? '未接入 nginx' : '—' }}</span>
-                </el-tooltip>
+                <span v-else-if="row.port" class="port mono muted" :data-tip="row.pid ? '没有找到它监听的端口（可能还在启动）；这是配置里健康检查的端口' : '没有运行；这是配置里健康检查的端口'">{{ row.port }}</span>
+                <span v-else-if="row.serving" class="muted" :data-tip="row.serving">{{ row.serving.startsWith('nginx 里没有') ? '未接入 nginx' : '—' }}</span>
               </template>
             </el-table-column>
             <el-table-column label="附加端口" min-width="100">
               <template #default="{ row }">
-                <el-tooltip :show-after="HOVER_DELAY" v-for="e in row.extra ?? []" :key="e.addr" placement="top" :content="extraTip(e)">
-                  <span class="port mono extra" :class="{ risky: exposed(e), clickable: e.risky && !isLocal(e.addr) }" @click="e.risky && !isLocal(e.addr) && goPort(e.addr)">{{ portOf(e.addr) }}</span>
-                </el-tooltip>
+                <span v-for="e in row.extra ?? []" :key="e.addr" class="port mono extra" :class="{ risky: exposed(e), clickable: e.risky && !isLocal(e.addr) }" :data-tip="extraTip(e)" @click="e.risky && !isLocal(e.addr) && goPort(e.addr)">{{ portOf(e.addr) }}</span>
               </template>
             </el-table-column>
             <el-table-column label="当前版本" min-width="190">
@@ -1839,6 +1943,7 @@ async function onSaved(deployment?: DeploymentRequest) {
               </template>
             </el-table-column>
           </el-table>
+          <el-tooltip :visible="!!rowTip.tip.value" virtual-triggering :virtual-ref="rowTip.tip.value?.el" :placement="rowTip.tip.value?.placement ?? 'top'" :content="rowTip.tip.value?.text" />
         </div>
       </div>
       </div>
@@ -1853,6 +1958,8 @@ async function onSaved(deployment?: DeploymentRequest) {
       :target="editorDeployment?.targets[0] ?? activeTarget"
       :apps="editorDeployment?.apps ?? selectedNames"
       :initial-targets="editorDeployment?.targets"
+      :runtime-review="runtimeReview"
+      :runtime-refreshing="runtimeRefreshing"
       @close="deployOpen = false; editorDeployment = undefined"
       @started="deployOpen = false; editorDeployment = undefined"
       @finished="afterTask"
@@ -1879,7 +1986,7 @@ async function onSaved(deployment?: DeploymentRequest) {
       :app="runtimeSwitchRequest.app"
       :prefer="runtimeSwitchRequest.prefer"
       @close="runtimeClosed"
-      @saved="(d?: DeploymentRequest) => (runtimeFromDeploy ? (runtimeSaved = true) : onSaved(d))"
+      @saved="onRuntimeSaved"
       @versions="showAppReleases(runtimeSwitchRequest)"
     />
     <ReleasesDialog
@@ -1962,8 +2069,8 @@ async function onSaved(deployment?: DeploymentRequest) {
 .deployment-field:hover, .deployment-field:focus-visible { background: var(--el-fill-color-light); }
 .deployment-field:hover > .el-icon { color: var(--el-color-primary); }
 .deployment-value .mono { font-size: inherit; }
-.toolbar > .app-search { flex: 0 1 180px; min-width: 100px; }
-.toolbar > .session-search { flex: 0 1 320px; min-width: 120px; }
+.toolbar-scroll > .app-search { flex: 0 1 180px; min-width: 100px; }
+.toolbar-scroll > .session-search { flex: 0 1 320px; min-width: 120px; }
 .workspace-tabs .filter-tag { align-self: center; margin-left: auto; flex-shrink: 0; }
 .stat, .card { box-shadow: var(--ferry-shadow); }
 .stat { position: relative; overflow: hidden; }
@@ -2081,19 +2188,14 @@ async function onSaved(deployment?: DeploymentRequest) {
   background: transparent;
 }
 /* 各页工具栏上的刷新：上面的四格概览和应用列表变淡（软件、端口等面板自己把内容变淡），读完恢复 */
+.body.body-refreshing > :is(.stats, .list) {
+  opacity: 0.76;
+  transition: opacity 0.18s ease 120ms;
+}
 .body.tab-refreshing > .stats,
 .body.apps-refreshing > .list > .apps-pane > * {
-  opacity: 0.4;
-  transition: opacity 0.2s;
-}
-/* 「正在刷新」那层盖在内容上 */
-.body {
-  --el-mask-color: color-mix(in srgb, var(--el-bg-color-page) 70%, transparent);
-}
-/* 列表很长时转圈放在上面，不用往下翻才看得到 */
-.body > :deep(.el-loading-mask .el-loading-spinner) {
-  top: 60px;
-  margin-top: 0;
+  opacity: 0.56;
+  transition: opacity 0.2s ease 120ms;
 }
 /* ---- 第一行：项目名、服务器切换、右边的操作 */
 .head {
@@ -2450,27 +2552,34 @@ button.stat:hover {
 .stat-num.off {
   color: var(--el-text-color-regular);
 }
-/* ---- 工具栏 */
+/* ---- 工具栏：外层承载不滚动的 .cg-strip 玻璃背景，内层 .toolbar-scroll 负责窄屏横向滚动，避免玻璃条随按钮滚走 */
 .toolbar {
+  position: relative;
+  display: flex;
+  flex-shrink: 0;
+  padding: 3px;
+  margin: -3px;
+  min-width: 0;
+}
+.toolbar-scroll {
   display: flex;
   flex-wrap: nowrap;
-  flex-shrink: 0;
+  flex: 1;
+  min-width: 0;
   gap: 8px 10px;
   align-items: center;
   white-space: nowrap;
   overflow-x: auto;
-  padding: 3px;
-  margin: -3px;
 }
 /* 优先压缩搜索和提示；更窄时收起次要按钮文字，极窄区域横向滚动。 */
-.toolbar > * {
+.toolbar-scroll > * {
   flex-shrink: 0;
 }
-.toolbar > .spacer {
+.toolbar-scroll > .spacer {
   flex-shrink: 1;
   min-width: 0;
 }
-.toolbar > .hint {
+.toolbar-scroll > .hint {
   flex-shrink: 1;
   min-width: 0;
   overflow: hidden;
@@ -2598,20 +2707,20 @@ button.stat:hover {
   font-variant-numeric: tabular-nums;
 }
 @container workspace (max-width: 1100px) {
-  .toolbar > .hint { display: none; }
+  .toolbar-scroll > .hint { display: none; }
   .stat-hint { display: none; }
 }
 @container workspace (max-width: 820px) {
-  .toolbar { gap: 8px; }
+  .toolbar-scroll { gap: 8px; }
   .app-controls .el-button, .history-btn { padding: 8px 10px; }
   .toolbar .action-label { display: none; }
   .app-controls :deep(.el-icon + span), .history-btn :deep(.el-icon + span) { margin-left: 0; }
-  .toolbar > .app-search { flex-basis: 160px; }
+  .toolbar-scroll > .app-search { flex-basis: 160px; }
   .deploy-btn { min-width: 108px; padding-inline: 10px; }
 }
 @container workspace (max-width: 620px) {
-  .toolbar { gap: 6px; }
-  .toolbar > .app-search { flex-basis: 120px; }
+  .toolbar-scroll { gap: 6px; }
+  .toolbar-scroll > .app-search { flex-basis: 120px; }
   .deploy-btn { min-width: 96px; }
   .app-controls .el-button, .history-btn { padding-inline: 8px; }
   .view-switch :deep(.el-radio-button__inner) { padding-inline: 8px; }

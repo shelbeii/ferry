@@ -84,20 +84,23 @@ export interface ProjectHealthSummary {
 
 export function computeProjectHealth(
   projects: readonly Pick<Project, 'path'>[],
-  summary: Record<string, { up: number; total: number } | undefined>,
+  summary: Record<string, { up: number; total: number; checked?: number; expected?: number; at?: number; failed?: number } | undefined>,
+  now = Date.now(),
 ): ProjectHealthSummary {
   let up = 0
   let total = 0
   let detected = 0
+  let partial = false
   for (const p of projects) {
     const s = summary[p.path]
+    if (!s || !s.total || s.checked !== s.expected || s.failed || (s.at && now - s.at > 300_000)) partial = true
     if (!s) continue
     detected++
     up += s.up
     total += s.total
   }
   const state: ProjectHealthSummary['state'] =
-    detected === 0 || total === 0
+    partial || detected === 0 || total === 0
       ? 'unknown'
       : up === total
         ? 'healthy'

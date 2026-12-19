@@ -50,13 +50,14 @@ async function load() {
     }
   }
 }
+const visible = ref(true)
 onMounted(load)
 onBeforeUnmount(() => { serial++; reads.cancelAll(); clearInterval(waitTimer) })
 watch(source, load)
 </script>
 
 <template>
-  <el-dialog :model-value="true" append-to-body :title="`${name} 的日志（${target}）`" width="900px" top="4vh" @close="emit('close')">
+  <el-dialog v-model="visible" append-to-body :title="`${name} 的日志（${target}）`" width="900px" top="4vh" @closed="emit('close')">
     <div class="bar">
       <el-radio-group v-if="!other" v-model="source" size="small">
         <el-radio-button value="journal">系统服务输出</el-radio-button>

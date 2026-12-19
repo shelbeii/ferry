@@ -14,7 +14,8 @@ import { isSecretKind, latencyInfo, latencyTip, openTerminal, type FerryLine, ty
 import { terminalKeyAction } from '../os'
 import { openUrl } from '../platform'
 import { resolvedTheme, secretRequest, setUiPref, trustRequest, trustedTick, uiPref, type TermTab } from '../state'
-import { clampTermFontSize, findUrlsInLine, searchTerminalLines, type TerminalMatch } from '../terminalSnippets'
+import { clampTermFontSize, findUrlsInLine, searchTerminalLines, stringRangeToCellCols, type TerminalMatch } from '../terminalSnippets'
+import type { IBufferLine } from '@xterm/xterm'
 import { themeDef } from '../theme'
 
 // noFiles：所在页面自己有「文件」按钮（连接页），状态栏里不再放
@@ -41,8 +42,33 @@ const searchInput = ref<{ focus: () => void }>()
 
 let term: Terminal
 let fit: FitAddon
+let glAddon: WebglAddon | undefined
 let proc: TerminalProc | undefined
 let observer: ResizeObserver | undefined
+
+function syncWebgl(on: boolean) {
+  if (!term) return
+  if (!on) {
+    if (glAddon) {
+      const cur = glAddon
+      glAddon = undefined
+      try { cur.dispose() } catch { /* ignore */ }
+    }
+    return
+  }
+  if (glAddon) return
+  try {
+    const gl = new WebglAddon()
+    gl.onContextLoss(() => {
+      if (glAddon === gl) glAddon = undefined
+      try { gl.dispose() } catch { /* ignore */ }
+    })
+    term.loadAddon(gl)
+    glAddon = gl
+  } catch {
+    // 没有 WebGL：用默认的 DOM 渲染
+  }
+}
 
 // 输出太快时（cat 大文件等）先让 xterm 显示完：积压超过 HIGH 暂停服务器的输出，降到 LOW 以下再继续
 const HIGH = 512 * 1024
@@ -53,9 +79,22 @@ let paused = false
 const gray = (s: string) => `\x1b[90m${s.replace(/\r?\n/g, '\r\n')}\x1b[0m\r\n`
 const red = (s: string) => `\x1b[31m${s.replace(/\r?\n/g, '\r\n')}\x1b[0m\r\n`
 
+function bufferLineToCellCols(line: IBufferLine | undefined, start: number, end: number): { col: number; span: number } {
+  if (!line) return { col: start, span: Math.max(0, end - start) }
+  function* iterCells() {
+    for (let i = 0; i < line!.length; i++) {
+      const c = line!.getCell(i)
+      if (!c) break
+      yield { chars: c.getChars(), width: c.getWidth() }
+    }
+  }
+  return stringRangeToCellCols(iterCells(), start, end)
+}
+
 const termPalette = computed(() => themeDef(resolvedTheme.value).terminal)
 const termStyle = computed(() => ({
   '--term-bg': termPalette.value.background,
+  '--term-fg': termPalette.value.foreground,
   '--term-status-bg': termPalette.value.statusBg,
   '--term-status-border': termPalette.value.statusBorder,
   '--term-status-text': termPalette.value.statusText,
@@ -83,13 +122,7 @@ onMounted(() => {
   term.loadAddon(new Unicode11Addon())
   term.unicode.activeVersion = '11'
   term.open(box.value!)
-  try {
-    const gl = new WebglAddon()
-    gl.onContextLoss(() => gl.dispose())
-    term.loadAddon(gl)
-  } catch {
-    // 没有 WebGL：用默认的 DOM 渲染
-  }
+  if (props.active) syncWebgl(true)
 
   // 识别终端输出中的 HTTP(S) 链接，点击直接打开
   term.registerLinkProvider({
@@ -106,16 +139,19 @@ onMounted(() => {
         return
       }
       callback(
-        found.map((u) => ({
-          text: u.url,
-          range: {
-            start: { x: u.start + 1, y: bufferLineNumber },
-            end: { x: u.end, y: bufferLineNumber },
-          },
-          activate(_event, linkText) {
-            void openUrl(linkText)
-          },
-        })),
+        found.map((u) => {
+          const { col, span } = bufferLineToCellCols(line, u.start, u.end)
+          return {
+            text: u.url,
+            range: {
+              start: { x: col + 1, y: bufferLineNumber },
+              end: { x: col + Math.max(1, span), y: bufferLineNumber },
+            },
+            activate(_event, linkText) {
+              void openUrl(linkText)
+            },
+          }
+        }),
       )
     },
   })
@@ -161,6 +197,9 @@ onMounted(() => {
 
   observer = new ResizeObserver(() => refit())
   observer.observe(box.value!)
+  if (box.value && box.value.offsetWidth > 0 && box.value.offsetHeight > 0) {
+    try { fit.fit() } catch { /* ignore */ }
+  }
   refit()
   connect()
 })
@@ -170,6 +209,7 @@ onBeforeUnmount(() => {
   const p = proc
   proc = undefined
   p?.close()
+  syncWebgl(false)
   term.dispose()
 })
 
@@ -193,6 +233,7 @@ watch(fontSize, (sz) => {
 watch(
   () => props.active,
   async (a) => {
+    syncWebgl(a)
     if (!a) return
     await nextTick()
     refit()
@@ -442,7 +483,9 @@ function stepSearch(delta: number) {
 function selectMatch(m: TerminalMatch) {
   if (!term) return
   term.scrollToLine(Math.max(0, m.row - 2))
-  term.select(m.col, m.row, m.length)
+  const line = term.buffer.active.getLine(m.row)
+  const { col, span } = bufferLineToCellCols(line, m.col, m.col + m.length)
+  term.select(col, m.row, Math.max(1, span))
 }
 
 watch([searchQuery, searchCase, searchRegex], () => {
@@ -494,7 +537,7 @@ defineExpose({ focus: () => term?.focus(), sendInput })
     </div>
     <div class="term-status">
       <span class="led" :class="tab.state" />
-      <span class="mono">{{ status }}</span>
+      <span class="mono status-text" :title="status">{{ status }}</span>
       <el-tag v-if="broadcast" size="small" type="warning" effect="dark" class="broadcast-pill">广播输入中</el-tag>
       <el-popover
         v-if="latency && tab.state === 'open'"
@@ -544,6 +587,7 @@ defineExpose({ focus: () => term?.focus(), sendInput })
 
 <style scoped>
 .term-view {
+  container-type: inline-size;
   position: relative;
   display: flex;
   flex-direction: column;
@@ -558,6 +602,12 @@ defineExpose({ focus: () => term?.focus(), sendInput })
   padding: 4px 8px;
   background: var(--term-status-bg, #252526);
   border-bottom: 1px solid var(--term-status-border, #333);
+  --cg-action-surface: rgb(255 255 255);
+  --cg-action-tint: 10%;
+  --cg-action-highlight: rgb(255 255 255 / .18);
+  --el-text-color-regular: var(--term-fg, #e5e7eb);
+  --el-text-color-primary: var(--term-fg, #f3f4f6);
+  --el-fill-color-light: rgb(255 255 255 / .1);
 }
 .term-search-bar .el-input {
   width: 220px;
@@ -593,17 +643,36 @@ defineExpose({ focus: () => term?.focus(), sendInput })
   color: var(--term-status-text, #a0a0a0);
   background: var(--term-status-bg, #252526);
   border-top: 1px solid var(--term-status-border, #333);
+  --cg-action-surface: rgb(255 255 255);
+  --cg-action-tint: 10%;
+  --cg-action-highlight: rgb(255 255 255 / .18);
+  --el-text-color-regular: var(--term-fg, #e5e7eb);
+  --el-text-color-primary: var(--term-fg, #f3f4f6);
+  --el-fill-color-light: rgb(255 255 255 / .1);
 }
 .term-status .el-button {
   color: var(--term-status-text, #a0a0a0);
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.term-status .el-button:hover:not(.is-disabled) {
+  color: var(--term-fg, #fff);
+}
+.status-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .broadcast-pill {
+  flex-shrink: 0;
   height: 18px;
   line-height: 16px;
   padding: 0 6px;
   font-size: 11px;
 }
 .font-ctrl {
+  flex-shrink: 0;
   display: inline-flex;
   align-items: center;
   gap: 2px;
@@ -615,6 +684,7 @@ defineExpose({ focus: () => term?.focus(), sendInput })
   text-align: center;
 }
 .led {
+  flex-shrink: 0;
   width: 8px;
   height: 8px;
   border-radius: 50%;
@@ -627,9 +697,13 @@ defineExpose({ focus: () => term?.focus(), sendInput })
   background: #e6a23c;
 }
 .flash {
+  flex-shrink: 0;
+  white-space: nowrap;
   color: #4caf50;
 }
 .latency {
+  flex-shrink: 0;
+  white-space: nowrap;
   font-variant-numeric: tabular-nums;
   cursor: default;
 }
@@ -654,8 +728,15 @@ defineExpose({ focus: () => term?.focus(), sendInput })
   color: #f56c6c;
 }
 .hint {
+  flex-shrink: 0;
+  white-space: nowrap;
   cursor: default;
   text-decoration: underline dotted;
+}
+@container (max-width: 640px) {
+  .term-status .hint {
+    display: none;
+  }
 }
 .spacer {
   flex: 1;

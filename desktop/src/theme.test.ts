@@ -95,6 +95,25 @@ describe('主题初始化与系统跟随', () => {
     expect(syncIcon).toHaveBeenLastCalledWith('warm-dusk')
   })
 
+  it('冷启动同步恢复上次保存的液态玻璃开关与透明度缓存，并在读完设置后持久化', async () => {
+    cache.set('ferry.theme', 'light')
+    cache.set('ferry.glass', '0')
+    cache.set('ferry.glassTransparency', '42')
+    let finish!: (value: unknown) => void
+    rpc.mockImplementation(() => new Promise(resolve => { finish = resolve }))
+    const { glass } = await import('./glass/runtime')
+    const { startTheme, waitForTheme } = await import('./state')
+    await startTheme()
+    expect(glass.enabled).toBe(false)
+    expect(glass.transparency).toBe(42)
+    finish({ settings: { ui: { theme: 'light', glass: true, glassTransparency: 75 } } })
+    await vi.waitFor(() => expect(cache.get('ferry.glass')).toBe('1'))
+    await waitForTheme()
+    expect(glass.enabled).toBe(true)
+    expect(glass.transparency).toBe(75)
+    expect(cache.get('ferry.glassTransparency')).toBe('75')
+  })
+
   it('没记过主题时等正式设置，读不到就跟随系统', async () => {
     let finish!: (value: unknown) => void
     let fail!: (error: Error) => void

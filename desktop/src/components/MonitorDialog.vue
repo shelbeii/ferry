@@ -22,6 +22,7 @@ interface Problem {
   since?: string
 }
 interface Status {
+  timerError?: string
   on: boolean
   intervalMin?: number
   diskPct?: number
@@ -158,7 +159,7 @@ const when = (t?: string) => (t ? new Date(t).toLocaleString('zh-CN', { month: '
         问题出现时、恢复时各发一次通知；这台电脑不用开着。
       </p>
       <div class="state">
-        <el-tag :type="status.on ? 'success' : 'info'" effect="plain">{{ status.on ? '开着' : '没开' }}</el-tag>
+        <el-tag :type="status.timerError ? 'danger' : status.on ? 'success' : 'info'" effect="plain">{{ status.timerError || (status.on ? '开着' : '没开') }}</el-tag>
         <span v-if="status.on" class="muted small">每 {{ status.intervalMin }} 分钟检查一次，发到 {{ status.channels?.join('、') }}</span>
         <span v-if="status.lastRun" class="muted small">· 上次检查 {{ when(status.lastRun) }}</span>
       </div>
@@ -277,6 +278,11 @@ const when = (t?: string) => (t ? new Date(t).toLocaleString('zh-CN', { month: '
 }
 .block {
   margin-bottom: 10px;
+}
+.state,
+.silence-bar,
+.event-row {
+  font-variant-numeric: tabular-nums;
 }
 .state {
   display: flex;

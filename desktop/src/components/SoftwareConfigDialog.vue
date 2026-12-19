@@ -10,6 +10,8 @@ const ConfigEditor = defineAsyncComponent(() => import('./ConfigEditor.vue'))
 const props = defineProps<{ config: string; target: string; software: Software }>()
 const emit = defineEmits<{close: []; changed: []}>()
 const visible = ref(true)
+import { diffHunks } from '../editor/configDoc'
+const reviewed = new Map<string, FilePreview>()
 const loading = ref(false)
 const working = ref('')
 const error = ref('')
@@ -51,10 +53,28 @@ async function associate() {
 async function apply(file: SoftwareConfigFile) {
   const current = captureContext()
   const command = [...args('apply', file), '-c', props.config]
-  try { await ElMessageBox.confirm(file.apply === 'reload' ? '校验配置并重新加载此软件？' : `重启 ${props.software.name} 使配置生效？连接可能短暂中断。`, '配置生效', { confirmButtonText: file.apply === 'reload' ? '校验并重新加载' : '重启', type: 'warning' }) } catch { return }
+  const doc = await reads.run('apply-read', s => readCall<FilePreview>([...args('read', file), '-c', props.config], s)).catch(e => {
+    if (current() && !(e instanceof ReadCanceled)) ElMessage.error(handle(e))
+  })
+  if (!doc || !current()) return
+  if (!doc.revision) { ElMessage.warning('无法核实版本，请重新查看文件'); return }
+  const previous = reviewed.get(file.id)
+  if (previous && previous.revision !== doc.revision) {
+    const diff = diffHunks(previous.content ?? '', doc.content ?? '').flatMap(h => h.lines.map(l => l.t + ' ' + l.text)).join('\n')
+    await ElMessageBox.alert(diff.slice(0, 3000) || '文件属性发生变化', '版本已变化，本次已取消，请重新审阅', { customClass: 'software-revision-diff' }).catch(() => {})
+    if (current()) selected.value = file
+    return
+  }
+  try { await ElMessageBox.confirm(file.apply === 'reload' ? '校验配置并重新加载此软件？' : `重启 ${props.software.name} 使配置生效？连接可能短暂中断。`, `确认配置版本 ${doc.revision.slice(0, 12)}`, { confirmButtonText: file.apply === 'reload' ? '校验并重新加载' : '重启', type: 'warning' }) } catch { return }
   if (!current()) return
   working.value = file.id
-  try { await call(command); if (current()) { ElMessage.success('配置已生效'); emit('changed') } }
+  try {
+    const result = await call<{ message?: string; pending?: boolean }>(command, { FERRY_FILE_VALUE: JSON.stringify({ revision: doc.revision }) })
+    if (current()) {
+      ElMessage({ type: result?.pending ? 'warning' : 'success', message: result?.message || '命令已接受，请检查服务状态' })
+      emit('changed')
+    }
+  }
   catch (e) { if (current()) ElMessage.error({ message: handle(e), duration: 8000 }) }
   finally { if (current()) working.value = '' }
 }
@@ -66,11 +86,11 @@ async function restore(file: SoftwareConfigFile) {
   try { await ElMessageBox.confirm('恢复到上一次保存前的内容？当前内容会另存为备份，恢复后仍需执行生效操作。', '恢复配置备份', { confirmButtonText: '恢复', type: 'warning' }) } catch { return }
   if (!current()) return
   working.value = file.id
-  try { await call(command, { FERRY_FILE_VALUE: JSON.stringify({ revision: doc.revision }) }); if (current()) { ElMessage.success('已恢复配置文件'); await load() } }
+  try { const restored = await call<FilePreview>(command, { FERRY_FILE_VALUE: JSON.stringify({ revision: doc.revision }) }); if (current()) { reviewed.set(file.id, restored); ElMessage.success('已恢复配置文件'); await load() } }
   catch (e) { if (current()) ElMessage.error(handle(e)) }
   finally { if (current()) working.value = '' }
 }
-watch(() => [props.config, props.target, props.software], () => { selected.value = undefined; load() }, { immediate: true })
+watch(() => [props.config, props.target, props.software], () => { reviewed.clear(); selected.value = undefined; load() }, { immediate: true })
 </script>
 
 <template>
@@ -89,11 +109,12 @@ watch(() => [props.config, props.target, props.software], () => { selected.value
     </div>
     <template #footer><el-button v-if="software.manager === 'Ferry' && !software.instance && !config.endsWith('connections.yaml')" @click="projectConfig = true">打开项目配置</el-button><el-button @click="visible = false">关闭</el-button></template>
   </el-dialog>
-  <FilePreviewDialog v-if="selected" :key="selected.id" :config="config" :target="target" :path="selected.path" :read-args="args('read', selected)" :save-args="args('save', selected)" :downloadable="false" @close="selected = undefined" @saved="load" />
+  <FilePreviewDialog v-if="selected" :key="selected.id" :config="config" :target="target" :path="selected.path" :read-args="args('read', selected)" :save-args="args('save', selected)" :downloadable="false" @close="selected = undefined" @reviewed="doc => selected && reviewed.set(selected.id, doc)" @saved="load" />
   <ConfigEditor v-if="projectConfigUsed" v-model="projectConfig" :path="config" />
 </template>
 
 <style scoped>
+:global(.software-revision-diff .el-message-box__message) { white-space: pre-wrap; max-height: 50vh; overflow: auto; }
 .config-heading, .config-file-title, .config-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .config-heading { justify-content: space-between; margin-bottom: 12px; }
 .config-note { margin: 8px 0; }

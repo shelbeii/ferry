@@ -172,6 +172,10 @@ function stop() {
   flex-direction: column;
   gap: 6px;
 }
+.st-step-row,
+.st-metric {
+  font-variant-numeric: tabular-nums;
+}
 .st-step-row {
   display: flex;
   justify-content: space-between;

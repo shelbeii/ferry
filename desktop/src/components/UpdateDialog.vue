@@ -67,6 +67,10 @@ function close() {
   if (updater.phase === 'download' || updater.phase === 'install') return
   updater.dialog = false
 }
+
+function beforeClose(done: () => void) {
+  if (updater.phase !== 'download' && updater.phase !== 'install') done()
+}
 </script>
 
 <template>
@@ -76,7 +80,9 @@ function close() {
     width="620px"
     append-to-body
     :close-on-click-modal="false"
+    :close-on-press-escape="updater.phase !== 'download' && updater.phase !== 'install'"
     :show-close="updater.phase !== 'download' && updater.phase !== 'install'"
+    :before-close="beforeClose"
     @update:model-value="(v: boolean) => !v && close()"
   >
     <el-alert
@@ -110,7 +116,7 @@ function close() {
       <el-alert v-else-if="busyText && !updater.phase" type="warning" :closable="false" show-icon class="mt" :title="busyText" />
       <el-alert v-if="externalText && !updater.phase" type="info" :closable="false" show-icon class="mt" :title="externalText" />
 
-      <div v-if="updater.phase === 'download'" class="mt">
+      <div v-if="updater.phase === 'download'" class="mt dl-progress">
         <el-progress :percentage="percent" :indeterminate="!updater.total" :duration="2" />
         <div class="muted small">
           正在下载{{ updater.total ? `　${bytes(updater.done)} / ${bytes(updater.total)}` : `　${bytes(updater.done)}` }}
@@ -154,6 +160,10 @@ function close() {
   justify-content: space-between;
   gap: 12px;
   margin-bottom: 12px;
+}
+.head,
+.dl-progress {
+  font-variant-numeric: tabular-nums;
 }
 .ver {
   font-size: 22px;

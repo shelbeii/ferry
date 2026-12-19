@@ -5,23 +5,32 @@ import { ElMessage } from 'element-plus'
 import { CopyDocument, WarningFilled } from '@element-plus/icons-vue'
 import { sqlCheck, sqlConfirm } from '../../db'
 
-const req = computed(() => sqlConfirm.value)
+const open = ref(!!sqlConfirm.value)
+const shownReq = ref(sqlConfirm.value)
+let decided = false
 const dangers = ref<string[]>([])
 const count = ref(0) // 按语法拆开后几条（查询窗口把整段当一条传来）
-watch(req, async (r) => {
+watch(sqlConfirm, async (r) => {
+  open.value = !!r
+  if (!r) return
+  decided = false
+  shownReq.value = r
   dangers.value = []
-  count.value = r?.stmts.length ?? 0
-  if (!r || r.whole) return
+  count.value = r.stmts.length
+  if (r.whole) return
   try {
     const c = await sqlCheck(r.conn, { stmts: r.stmts })
     if (sqlConfirm.value === r) [dangers.value, count.value] = [c.dangers, c.count || count.value]
   } catch {
     // 判断不了时不标；语句照样列出来给用户看
   }
-})
-const text = computed(() => (req.value?.stmts ?? []).map((s) => s.trim().replace(/;$/, '') + ';').join('\n\n'))
+}, { immediate: true })
+const text = computed(() => (shownReq.value?.stmts ?? []).map((s) => s.trim().replace(/;$/, '') + ';').join('\n\n'))
 
 function done(ok: boolean) {
+  if (decided) return
+  decided = true
+  open.value = false
   const r = sqlConfirm.value
   sqlConfirm.value = null
   r?.resolve(ok)
@@ -33,21 +42,21 @@ async function copy() {
 </script>
 
 <template>
-  <el-dialog :model-value="!!req" :title="req?.title" width="720px" append-to-body :close-on-click-modal="false" @close="done(false)">
-    <template v-if="req">
+  <el-dialog v-model="open" :title="shownReq?.title" width="720px" append-to-body :close-on-click-modal="false" @close="done(false)" @closed="!open && (shownReq = null)">
+    <template v-if="shownReq">
       <div class="where">
-        在 <b>{{ req.conn.name }}</b> 上执行 {{ count }} 条语句{{ req.conn.via ? `（经服务器 ${req.conn.via.title || req.conn.via.target}）` : '' }}：
+        在 <b>{{ shownReq.conn.name }}</b> 上执行 {{ count }} 条语句{{ shownReq.conn.via ? `（经服务器 ${shownReq.conn.via.title || shownReq.conn.via.target}）` : '' }}：
       </div>
       <el-alert v-for="d in dangers" :key="d" type="error" :closable="false" show-icon class="danger">
         <template #title><el-icon><WarningFilled /></el-icon> 注意：{{ d }}，做了就改不回来</template>
       </el-alert>
       <pre class="sql">{{ text }}</pre>
-      <div v-if="req.note" class="note">{{ req.note }}</div>
+      <div v-if="shownReq.note" class="note">{{ shownReq.note }}</div>
     </template>
     <template #footer>
       <el-button :icon="CopyDocument" @click="copy">复制语句</el-button>
       <el-button @click="done(false)">取消</el-button>
-      <el-button :type="dangers.length ? 'danger' : 'primary'" @click="done(true)">{{ req?.okText || '执行' }}</el-button>
+      <el-button :type="dangers.length ? 'danger' : 'primary'" @click="done(true)">{{ shownReq?.okText || '执行' }}</el-button>
     </template>
   </el-dialog>
 </template>

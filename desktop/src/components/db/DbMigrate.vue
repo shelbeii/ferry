@@ -375,7 +375,11 @@ function run() {
       title,
       ['db', 'migrate-run', source.conn.id, source.db],
       task => {
-        if (task.status === 'ok') ElMessage.success('数据库迁移完成')
+        if (task.status === 'ok') {
+          const skipped = (task.data as { skipped?: unknown[] } | undefined)?.skipped?.length ?? 0
+          if (skipped) ElMessage.warning(`迁移结束，跳过 ${skipped} 张非空表，未核验这些表的完整性`)
+          else ElMessage.success('数据库迁移完成')
+        }
         emit('done', conn.id, request.targetDb)
       },
       { FERRY_DB_REQ: JSON.stringify({ migration: request }) },
@@ -505,7 +509,7 @@ function run() {
         <el-form-item label="目标已有数据表时">
           <el-select v-model="ifExists">
             <el-option value="fail" label="停止并报错（默认安全）" />
-            <el-option value="skip" label="跳过已有数据的表（断点续传）" />
+            <el-option value="skip" label="跳过非空表（不校验、不补齐）" />
             <el-option value="replace" label="清空已有表并覆盖写入" />
           </el-select>
         </el-form-item>
@@ -535,7 +539,7 @@ function run() {
       <ul v-if="directPlan.tables.length" class="migration-tables">
         <li v-for="table in directPlan.tables" :key="tableKey(table)">
           {{ tableLabel(table) }}
-          <span>{{ table.skip ? '跳过（已有数据）' : table.replace ? '清空并覆盖' : table.create ? '新建并复制' : '复制到空表' }}</span>
+          <span>{{ table.skip ? '跳过非空表（未核验）' : table.replace ? '清空并覆盖' : table.create ? '新建并复制' : '复制到空表' }}</span>
         </li>
       </ul>
       <p v-for="object in directPlan.objects" :key="object">{{ object }}</p>

@@ -95,10 +95,14 @@ export interface ProbeResult {
   checks: ProbeCheck[]
 }
 
+import type { SELinuxStatus } from './ferry'
+
 export interface Preflight {
   os: string
   arch: string
   systemd: number
+  selinux?: string
+  selinuxInfo?: SELinuxStatus
   rootFreeMB: number
   problems: string[] | null
   warnings: string[] | null

@@ -50,6 +50,7 @@ async function load() {
   }
 }
 
+const visible = ref(true)
 onMounted(load)
 
 function addEnv() {
@@ -60,6 +61,7 @@ function removeEnv(i: number) {
 }
 
 function save() {
+  if (!visible.value) return
   validationError.value = ''
   const f = form.value
   const exec = f.exec.trim().replace(/\s*\n\s*/g, ' ')
@@ -111,12 +113,12 @@ function save() {
     },
     { FERRY_FILE_VALUE: JSON.stringify(payload) },
   )
-  emit('close')
+  visible.value = false
 }
 </script>
 
 <template>
-  <el-dialog :model-value="true" :title="`服务设置 · ${instance}`" width="760px" top="5vh" class="fit-dialog" append-to-body @close="emit('close')">
+  <el-dialog v-model="visible" :title="`服务设置 · ${instance}`" width="760px" top="5vh" class="fit-dialog" append-to-body @closed="emit('close')">
     <LoadingBlock v-if="loading" text="正在读取服务设置…" :rows="5" min-height="220px" />
     <el-alert v-else-if="loadError" type="error" :title="loadError" :closable="false" show-icon />
     <template v-else-if="view">
@@ -170,7 +172,7 @@ function save() {
       </el-form>
     </template>
     <template #footer>
-      <el-button @click="emit('close')">取消</el-button>
+      <el-button @click="visible = false">取消</el-button>
       <el-button v-if="!loading && !loadError" type="primary" @click="save">保存并重启验证</el-button>
     </template>
   </el-dialog>

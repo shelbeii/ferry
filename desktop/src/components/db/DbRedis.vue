@@ -1,10 +1,13 @@
 <script setup lang="ts">
 // Redis 的一个库：左边是键（按「:」分组成树，用 SCAN 列，不会卡住 Redis），右边是选中的键的值。
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage, ElMessageBox, ElTreeV2 as RawElTreeV2 } from 'element-plus'
+import 'element-plus/es/components/tree-v2/style/css'
+defineOptions({ components: { ElTreeV2: RawElTreeV2 } })
 import { Refresh, Plus, Search, Monitor, Folder, Key, Delete } from '@element-plus/icons-vue'
 import DbRedisKey from './DbRedisKey.vue'
 import { closeOnOutside, dbCall, dbRun, redisTypes, rstr, type DbConn, type RedisEdit, type RedisKey, type RedisKeys, type RedisServerStats } from '../../db'
+import { nextOverlayZIndex } from '../../overlayZIndex'
 
 const props = defineProps<{ conn: DbConn; db: string }>()
 const emit = defineEmits<{ console: []; changed: [] }>()
@@ -155,11 +158,15 @@ watch(nodes, async () => {
 const box = ref<HTMLElement>()
 const height = ref(400)
 let ro2: ResizeObserver | null = null
-onMounted(() => {
-  if (!box.value) return
-  ro2 = new ResizeObserver(() => { height.value = Math.max(100, box.value?.clientHeight ?? 400) })
-  ro2.observe(box.value)
-})
+watch(box, (el) => {
+  ro2?.disconnect()
+  ro2 = null
+  if (!el) return
+  const syncHeight = () => { height.value = Math.max(100, el.clientHeight || 400) }
+  syncHeight()
+  ro2 = new ResizeObserver(syncHeight)
+  ro2.observe(el)
+}, { immediate: true })
 onBeforeUnmount(() => { clearTimeout(timer); loadSeq++; cancelScan(); ro2?.disconnect(); offMenu?.() })
 
 const current = ref<RedisKey | null>(null)
@@ -184,13 +191,13 @@ function typeShort(t: string) {
 }
 
 // ---------------------------------------------------------------- 右键菜单
-const menu = ref<{ x: number; y: number; d: KNode } | null>(null)
+const menu = ref<{ x: number; y: number; z: number; d: KNode } | null>(null)
 const menuEl = ref<HTMLElement>()
 let offMenu: (() => void) | null = null
 function onContext(e: MouseEvent, d: KNode) {
   e.preventDefault()
   offMenu?.()
-  menu.value = { x: e.clientX, y: e.clientY, d }
+  menu.value = { x: e.clientX, y: e.clientY, z: nextOverlayZIndex(), d }
   offMenu = closeOnOutside((t) => !!menuEl.value?.contains(t), () => { menu.value = null })
   void nextTick(() => {
     const el = menuEl.value
@@ -447,7 +454,7 @@ defineExpose({
 
     <teleport to="body">
       <Transition name="el-zoom-in-top">
-        <ul v-if="menu" ref="menuEl" class="db-grid-menu" :style="{ left: menu.x + 'px', top: menu.y + 'px' }" @click.stop>
+        <ul v-if="menu" ref="menuEl" class="db-grid-menu" :style="{ left: menu.x + 'px', top: menu.y + 'px', zIndex: menu.z }" @click.stop>
           <li v-for="m in menuItems" :key="m.k" :class="{ sep: m.sep, danger: m.danger, off: m.off }" @click="!m.off && menuDo(m.k)">{{ m.t }}</li>
         </ul>
       </Transition>

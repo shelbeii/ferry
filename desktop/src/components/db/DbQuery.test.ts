@@ -1,6 +1,7 @@
 // @vitest-environment vue-client
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { createRenderer, h, nextTick, reactive } from 'vue'
+import { h, nextTick, reactive } from 'vue'
+import { all, node, renderer, text } from './testRenderer'
 import { call, ferry, type FerryResult } from '../../ferry'
 import { closeDbConn, sqlConfirm, type DbConn } from '../../db'
 import { queryHistory } from '../../dbQueryHistory'
@@ -17,24 +18,13 @@ vi.mock('../../state', () => ({ secretRequest: { value: null }, trustRequest: { 
 vi.mock('../../platform', () => ({ pickSaveFile: vi.fn(), reveal: vi.fn() }))
 vi.mock('../../ferry', async (orig) => ({ ...await orig<typeof import('../../ferry')>(), call: vi.fn(), ferry: vi.fn() }))
 vi.mock('./DbGrid.vue', () => ({ default: { render: () => null } }))
-vi.mock('element-plus', () => ({ ElMessage: { warning: vi.fn() } }))
+vi.mock('element-plus', () => ({
+  ElMessage: { warning: vi.fn() },
+  ElTabs: (p: Record<string, unknown>, { slots }: { slots: { default?: () => unknown } }) => h('el-tabs', p, slots.default?.() as never),
+  ElTabPane: (p: Record<string, unknown>, { slots }: { slots: { default?: () => unknown; label?: () => unknown } }) =>
+    h('el-tab-pane', p, [slots.label?.(), slots.default?.()] as never),
+}))
 
-// 运行真实 Vue 生命周期、事件和响应式更新，宿主仅保留标签、文本和事件处理器。
-interface Node { tag: string; text: string; props: Record<string, unknown>; children: Node[]; parent?: Node }
-const node = (tag: string, text = ''): Node => ({ tag, text, props: {}, children: [] })
-const renderer = createRenderer<Node, Node>({
-  createElement: tag => node(tag), createText: text => node('text', text), createComment: () => node('comment'),
-  setText(n, t) { n.text = t }, setElementText(n, t) { n.text = t; n.children = [] },
-  patchProp(n, k, _old, value) { n.props[k] = value },
-  insert(n, p, before) {
-    n.parent = p
-    p.children.splice(before ? p.children.indexOf(before) : p.children.length, 0, n)
-  },
-  remove(n) { if (n.parent) n.parent.children = n.parent.children.filter(c => c !== n) },
-  parentNode: n => n.parent ?? null, nextSibling: n => n.parent?.children[n.parent.children.indexOf(n) + 1] ?? null,
-})
-function all(n: Node): Node[] { return [n, ...n.children.flatMap(all)] }
-function text(n: Node) { return all(n).map(c => c.text).join('') }
 let unmount: (() => void) | undefined
 let serial = 0
 function mount() {

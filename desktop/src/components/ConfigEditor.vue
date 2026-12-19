@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef, watch } from 'vue'
 import { ElMessageBox } from 'element-plus'
 import { Search, Finished } from '@element-plus/icons-vue'
 import { openSearchPanel } from '@codemirror/search'
@@ -19,6 +19,7 @@ const props = defineProps<{ path: string; focus?: string[]; target?: string }>()
 const emit = defineEmits<{ saved: [deployment?: DeploymentRequest] }>()
 
 const visible = defineModel<boolean>({ required: true })
+const suspended = ref(false)
 const host = ref<HTMLElement>()
 const editor = shallowRef<FerryEditor>()
 const form = ref<InstanceType<typeof ConfigForm>>()
@@ -264,6 +265,7 @@ function destroyEditor() {
 }
 
 function onClosed() {
+  if (suspended.value) return
   // 只在弹窗完全隐藏之后丢弃已确认放弃的修改，退出动画期间保持画面不变。
   if (text.value !== original.value) {
     text.value = original.value
@@ -273,6 +275,22 @@ function onClosed() {
   deployment.value = undefined
   visible.value = false
 }
+
+onDeactivated(() => {
+  if (!visible.value) return
+  // 有未保存草稿时临时挂起隐藏、切回项目自动恢复；无修改时直接关闭避免切回突兀弹出
+  if (text.value !== original.value) suspended.value = true
+  else visible.value = false
+})
+
+onActivated(() => {
+  if (!suspended.value) return
+  suspended.value = false
+  if (visible.value) {
+    active = true
+    opened = false
+  }
+})
 
 onMounted(() => {
   // 跟随界面主题
@@ -400,7 +418,7 @@ function cancel() {
 <template>
   <!-- Esc 留给编辑器（关闭补全、搜索）；关闭对话框用右上角，有修改时先确认 -->
   <el-dialog
-    v-model="visible"
+    :model-value="visible && !suspended"
     append-to-body
     title="编辑配置"
     width="88%"
@@ -409,6 +427,7 @@ function cancel() {
     :close-on-press-escape="false"
     :close-on-click-modal="false"
     class="cfg-dialog"
+    @update:model-value="(v: boolean) => { if (!v && !suspended) visible = false }"
     @opened="onOpened"
     @close="onClosing"
     @closed="onClosed"
@@ -426,7 +445,7 @@ function cancel() {
       </div>
       <el-alert v-if="loadError" type="error" :title="loadError" :closable="false" show-icon />
       <el-alert v-if="focusHint && tab === 'yaml'" type="info" :title="focusHint" show-icon class="hint" @close="focusHint = ''" />
-      <div v-loading="loading" class="body">
+      <div v-loading="loading && !loaded" class="body ferry-refresh-host" :class="{ 'ferry-refresh-shimmer': loading && loaded }">
         <ConfigForm v-if="loaded" v-show="tab === 'form'" ref="form" :text="text" :config="path" :target="target" :errors="formErrors" :warnings="formWarnings" @update:text="onFormText" @deploy="saveAndDeploy" />
         <div v-show="tab === 'yaml'" class="editor-wrap">
           <div ref="host" class="editor-host" />

@@ -1,7 +1,6 @@
 import { createApp } from 'vue'
-import ElementPlus from 'element-plus'
 import zhCn from 'element-plus/es/locale/lang/zh-cn'
-import 'element-plus/dist/index.css'
+import { installElementPlus } from './elementPlus'
 import 'element-plus/theme-chalk/dark/css-vars.css'
 import './style.css'
 import App from './App.vue'
@@ -14,14 +13,17 @@ import { preloadLater } from './preload'
 import { installGlassMenus } from './glass/menus'
 import { installGlassSegments } from './glass/segments'
 import { installGlassButtons } from './glass/buttons'
+import { syncModalOverlay } from './glass/runtime'
 import { installTextSelectionGuard } from './textSelection'
+import { installScrollMasks } from './scrollMask'
 import { dialogTransition } from './fx/dialogParticles'
 import { installPopperParticles } from './fx/popperParticles'
 
 // 所有对话框打开、关闭时的粒子动画（见 fx/dialogParticles.ts）；
 // 表格的 show-overflow-tooltip 默认用 fixed 定位并挂在 tableWrapper 内，开启液态玻璃时弹窗/抽屉上的 backdrop-filter
 // 会新建 fixed 包含块而 Popper.js 不识别 backdrop-filter，导致气泡错位且可能被 overflow: hidden 裁切，统一挂到 body。
-const app = createApp(App).use(ElementPlus, {
+const app = createApp(App)
+installElementPlus(app, {
   locale: zhCn,
   dialog: { transition: dialogTransition },
   table: { tooltipOptions: { appendTo: 'body' } },
@@ -31,8 +33,10 @@ const themeReady = startTheme()
 // 所有悬停说明（el-tooltip、表格里过长省略的单元格）都写 :show-after="HOVER_DELAY"
 app.config.globalProperties.HOVER_DELAY = HOVER_DELAY
 app.mount('#app')
+syncModalOverlay()
 installGlassButtons()
 installTextSelectionGuard()
+installScrollMasks()
 preloadLater()
 // 下拉框里的玻璃液滴高亮（弹出层都由 Element Plus 生成，全局监听，见 glass/menus.ts）
 installGlassMenus()

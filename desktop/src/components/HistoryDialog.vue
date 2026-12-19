@@ -4,7 +4,9 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { shortCommit, time, type HistoryEntry } from '../ferry'
 import { readCall, ReadCanceled, useReadRequests } from '../readRequests'
 import { PAGE_SIZES } from '../pager'
-import type { TableInstance } from 'element-plus'
+import { ElDatePicker, ElPagination, type TableInstance } from 'element-plus'
+import 'element-plus/es/components/date-picker/style/css'
+import 'element-plus/es/components/pagination/style/css'
 
 const props = defineProps<{ config: string; target: string }>()
 const emit = defineEmits<{ close: [] }>()

@@ -12,7 +12,7 @@ const freshMs = 60_000
 </script>
 
 <script setup lang="ts">
-import { computed, defineAsyncComponent, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onActivated, onDeactivated, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Grid, Key, List, Plus, Refresh } from '@element-plus/icons-vue'
 import { FerryError, type InstalledRuntime } from '../ferry'
@@ -104,7 +104,10 @@ watch([key, () => inventoryRevisions[key.value]], ([nextKey, revision], previous
   const cached = cache[nextKey]
   if (changed || !cached || Date.now() - cached.at >= freshMs) void load()
 }, { immediate: true })
-watch(trustedTick, () => { if (error.value?.unknownHost) void load() })
+let active = true
+onActivated(() => { active = true; if (error.value?.unknownHost) void load() })
+onDeactivated(() => { active = false })
+watch(trustedTick, () => { if (active && error.value?.unknownHost) void load() })
 
 function refresh() {
   return manual.run('运行环境', () => load(), () => !!rows.value && !error.value)
@@ -114,7 +117,6 @@ function install(name: string, version: string, args: string[]) {
   if (!installOpen.value) return
   const { config, target } = props
   const k = key.value
-  installOpen.value = false
   startTask(`在 ${target} 安装 ${name} ${version}`, [...args, '-c', config], (task) => {
     if (task.status !== 'ok') return
     inventoryRevisions[k] = (inventoryRevisions[k] ?? 0) + 1
@@ -134,12 +136,15 @@ function rowActions(row: InstalledRuntime): RowAction[] {
   ]
 }
 
+const removingOpen = ref(false)
+watch(removing, (v) => { removingOpen.value = !!v }, { flush: 'sync' })
+
 function remove() {
   const row = removing.value
-  if (!row) return
+  if (!row || !removingOpen.value) return
   const { config, target } = props
   const k = key.value
-  removing.value = undefined
+  removingOpen.value = false
   startTask(`卸载 ${target} 上的 ${runtimeName(row)}`, ['software', 'runtime', 'remove', target, row.path, '--yes', '-c', config], (task) => {
     inventoryRevisions[k] = (inventoryRevisions[k] ?? 0) + 1
     if (task.status === 'ok') ElMessage.success(`已卸载 ${runtimeName(row)}`)
@@ -162,6 +167,7 @@ defineExpose({ load, loading, refreshing, error, counts })
   <div class="runtime-panel" :class="{ refreshing }">
     <div class="software-toolbar" role="group" aria-label="运行环境操作">
       <GlassPane v-if="glass.enabled" class="cg-strip" :radius="14" :adaptive="false" aria-hidden="true" />
+      <div class="toolbar-scroll">
       <el-input v-model="query" class="software-search" placeholder="搜索类型、版本或路径" clearable aria-label="搜索运行环境" />
       <el-select v-model="kindFilter" class="runtime-filter" aria-label="运行环境类型">
         <el-option label="全部类型" value="all" />
@@ -175,6 +181,7 @@ defineExpose({ load, loading, refreshing, error, counts })
         <el-tooltip :show-after="HOVER_DELAY" content="卡片" placement="bottom"><el-radio-button value="card" aria-label="卡片"><el-icon><Grid /></el-icon></el-radio-button></el-tooltip>
         <el-tooltip :show-after="HOVER_DELAY" content="列表" placement="bottom"><el-radio-button value="list" aria-label="列表"><el-icon><List /></el-icon></el-radio-button></el-tooltip>
       </el-radio-group>
+      </div>
     </div>
 
     <el-alert v-if="error" type="error" :closable="false" show-icon>
@@ -223,12 +230,14 @@ defineExpose({ load, loading, refreshing, error, counts })
 
     <InstallRuntimeDialog v-if="installOpen" :config="config" :target="target" @close="installOpen = false" @install="install" />
     <FilesDrawer v-if="fileLocation" v-model="filesOpen" :config="config" :target="target" :title="`${runtimeName(fileLocation)} · ${target}`" :path="fileLocation.home" />
-    <el-dialog v-if="removing" :model-value="true" append-to-body :title="`卸载 ${runtimeName(removing)}`" width="min(520px, 90vw)" @close="removing = undefined">
-      <p>将从 {{ target }} 删除以下安装目录{{ removing.kind === 'jdk' ? '及指向它的 Ferry 共享或锁定版本入口' : '' }}。</p>
-      <div class="mono runtime-error">{{ removing.home }}</div>
-      <p v-if="removing.shared">此版本提供共享入口 <code>java-{{ removing.java }}</code>。</p>
+    <el-dialog v-model="removingOpen" append-to-body :title="removing ? `卸载 ${runtimeName(removing)}` : ''" width="min(520px, 90vw)" @closed="!removingOpen && (removing = undefined)">
+      <template v-if="removing">
+        <p>将从 {{ target }} 删除以下安装目录{{ removing.kind === 'jdk' ? '及指向它的 Ferry 共享或锁定版本入口' : '' }}。</p>
+        <div class="mono runtime-error">{{ removing.home }}</div>
+        <p v-if="removing.shared">此版本提供共享入口 <code>java-{{ removing.java }}</code>。</p>
+      </template>
       <template #footer>
-        <el-button @click="removing = undefined">取消</el-button>
+        <el-button @click="removingOpen = false">取消</el-button>
         <el-button type="danger" @click="remove">卸载</el-button>
       </template>
     </el-dialog>
@@ -244,5 +253,21 @@ defineExpose({ load, loading, refreshing, error, counts })
 .runtime-error + .el-button { margin-top: 6px; }
 .runtime-filter { width: 115px; }
 .card-foot { justify-content: flex-end; }
-.table-box { min-width: 0; }
+/* 固定操作列的层级只在表格内生效，滚动时不能盖过吸顶工具栏（与 PortPanel / SoftwarePanel 一致）。 */
+.table-box {
+  isolation: isolate;
+  min-width: 0;
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: var(--ferry-card-radius);
+  overflow: hidden;
+  background: var(--el-bg-color);
+}
+.table-box :deep(.el-table th.el-table__cell) {
+  background: var(--el-fill-color-lighter);
+  font-weight: 500;
+  font-size: 12.5px;
+}
+.table-box :deep(.el-table__inner-wrapper::before) {
+  display: none;
+}
 </style>

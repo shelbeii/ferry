@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, useId } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { isTauri } from '../platform'
-import { browserOpen } from '../state'
+import { browserOpen, tasks } from '../state'
 import { dbOpen } from '../db'
+import { viewport } from '../glass/runtime'
 
 const props = defineProps<{
   identity: string
@@ -18,7 +19,7 @@ const props = defineProps<{
 const emit = defineEmits<{ openTasks: [] }>()
 
 const id = useId()
-// 窗口最小化、不在前台、或被全屏抽屉（浏览器/数据库）完全盖住时才暂停动画
+// 窗口最小化、不在前台、被全屏抽屉（浏览器/数据库）或模态弹层盖住时暂停动画
 const hidden = ref(document.hidden)
 const focused = ref(document.hasFocus())
 const visibility = () => { hidden.value = document.hidden }
@@ -43,13 +44,21 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   disposed = true
+  if (celebrateTimer !== undefined) {
+    clearTimeout(celebrateTimer)
+    celebrateTimer = undefined
+  }
+  if (recalibrateTimer !== undefined) {
+    clearTimeout(recalibrateTimer)
+    recalibrateTimer = undefined
+  }
   document.removeEventListener('visibilitychange', visibility)
   window.removeEventListener('focus', onFocus)
   window.removeEventListener('blur', onBlur)
   unlistenFocus?.()
 })
 
-const paused = computed(() => hidden.value || !focused.value || browserOpen.value || dbOpen.value)
+const paused = computed(() => hidden.value || !focused.value || browserOpen.value || dbOpen.value || (viewport.modalOpen && !deploying.value && !celebrating.value))
 
 // 每个项目根据 identity 生成稳定的专属微调色相（围绕 Ferry 靛蓝～紫罗兰色域）
 const seed = computed(() => {
@@ -60,6 +69,47 @@ const seed = computed(() => {
 const hue = computed(() => 226 + (seed.value % 44)) // 226°–269° 精致靛蓝到紫罗兰
 
 const deploying = computed(() => (props.running ?? 0) > 0)
+const celebrating = ref(false)
+let celebrateTimer: ReturnType<typeof setTimeout> | undefined
+const recalibrating = ref(false)
+let recalibrateTimer: ReturnType<typeof setTimeout> | undefined
+watch(
+  () => props.identity,
+  (next, prev) => {
+    if (next === prev) return
+    recalibrating.value = true
+    if (recalibrateTimer !== undefined) clearTimeout(recalibrateTimer)
+    recalibrateTimer = setTimeout(() => {
+      recalibrating.value = false
+      recalibrateTimer = undefined
+    }, 190)
+  },
+)
+watch(
+  () => props.running ?? 0,
+  (next, prev) => {
+    if ((prev ?? 0) > 0 && next === 0) {
+      const recentEnded = tasks
+        .filter((t) => t.endedAt !== undefined)
+        .sort((a, b) => (b.endedAt ?? 0) - (a.endedAt ?? 0))[0]
+      const succeeded = recentEnded ? recentEnded.status === 'ok' && !recentEnded.cancelled : health.value === 'healthy'
+      if (succeeded) {
+        celebrating.value = true
+        if (celebrateTimer !== undefined) clearTimeout(celebrateTimer)
+        celebrateTimer = setTimeout(() => {
+          celebrating.value = false
+          celebrateTimer = undefined
+        }, 980)
+      }
+    } else if (next > 0 && celebrating.value) {
+      celebrating.value = false
+      if (celebrateTimer !== undefined) {
+        clearTimeout(celebrateTimer)
+        celebrateTimer = undefined
+      }
+    }
+  },
+)
 const flowing = computed(() => {
   if (deploying.value) return true
   if (props.mode === 'welcome') return true
@@ -230,7 +280,7 @@ function onTrigger(e?: Event) {
 <template>
   <figure
     class="project-scene"
-    :class="[`health-${health}`, { flowing, deploying, paused }]"
+    :class="[`health-${health}`, { flowing, deploying, celebrating, recalibrating, paused }]"
     :style="{ '--scene-hue': hue }"
     :title="description"
     role="button"
@@ -295,6 +345,7 @@ function onTrigger(e?: Event) {
       <g class="core-group" transform="translate(100, 42)">
         <circle v-if="deploying" r="15" class="shockwave" />
         <circle v-if="deploying" r="15" class="shockwave shockwave-2" />
+        <circle v-if="celebrating" r="15" class="shockwave success-wave" />
         <circle r="17.5" class="orbit-ring" />
         <circle r="13.5" class="orbit-inner" />
         <polygon points="0,-11.5 11.5,0 0,11.5 -11.5,0" class="prism-body" :stroke="`url(#${id}-prism)`" />
@@ -364,20 +415,20 @@ function onTrigger(e?: Event) {
 
 .project-scene:hover,
 .project-scene:focus-visible {
-  border-color: hsl(var(--scene-hue) 72% 58% / 0.42);
+  border-color: color-mix(in srgb, var(--accent) 44%, transparent);
 }
 .project-scene:active {
-  border-color: hsl(var(--scene-hue) 78% 56% / 0.58);
+  border-color: color-mix(in srgb, var(--accent) 60%, transparent);
 }
 
 .project-scene.deploying {
   --flow-dur: 1.15s;
   --orbit-dur: 4.5s;
-  border-color: hsl(var(--scene-hue) 82% 60% / 0.52);
+  border-color: color-mix(in srgb, var(--accent) 56%, transparent);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.92),
-    0 0 0 1px hsl(var(--scene-hue) 80% 60% / 0.16),
-    0 8px 20px -6px hsl(var(--scene-hue) 80% 52% / 0.34);
+    0 0 0 1px color-mix(in srgb, var(--accent) 18%, transparent),
+    0 8px 20px -6px color-mix(in srgb, var(--accent) 34%, transparent);
 }
 
 .scene {
@@ -516,6 +567,20 @@ function onTrigger(e?: Event) {
 .shockwave-2 {
   animation-delay: 0.9s;
 }
+.success-wave {
+  stroke: var(--live);
+  stroke-width: 1.45;
+  animation: success-shock 0.95s cubic-bezier(0.22, 1, 0.36, 1) 1 forwards;
+}
+.celebrating .track-lit {
+  stroke: color-mix(in srgb, var(--live) 72%, transparent);
+}
+.celebrating .node-on .node-box {
+  animation: node-celebrate 0.95s cubic-bezier(0.22, 1, 0.36, 1) 1;
+}
+.recalibrating :is(.track, .chip-bg, .chip-led, .chip-text, .blade, .rack-node) {
+  animation: scene-recalibrate 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
 
 /* 右侧服务器节点矩阵 */
 .node-box {
@@ -642,24 +707,10 @@ figcaption {
   background:
     radial-gradient(110% 90% at 50% 0%, hsl(var(--scene-hue) 70% 24% / 0.42), transparent 72%),
     linear-gradient(160deg, rgba(20, 22, 36, 0.92), rgba(12, 13, 21, 0.94));
-  border-color: hsl(var(--scene-hue) 68% 68% / 0.22);
+  border-color: color-mix(in srgb, var(--accent) 24%, transparent);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.08),
     0 4px 16px -6px rgba(0, 0, 0, 0.55);
-}
-:global(html.dark .project-scene:hover),
-:global(html.dark .project-scene:focus-visible) {
-  border-color: hsl(var(--scene-hue) 82% 72% / 0.48);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.12),
-    0 6px 22px -6px hsl(var(--scene-hue) 80% 55% / 0.35);
-}
-:global(html.dark .project-scene.deploying) {
-  border-color: hsl(var(--scene-hue) 85% 72% / 0.62);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.14),
-    0 0 0 1px hsl(var(--scene-hue) 85% 68% / 0.22),
-    0 8px 24px -6px hsl(var(--scene-hue) 85% 58% / 0.42);
 }
 :global(html.dark .project-scene .grid-dot) {
   fill: hsl(var(--scene-hue) 60% 72% / 0.16);
@@ -784,6 +835,49 @@ figcaption {
 :global(html.dark[data-theme="obsidian"] .project-scene .orbit-ring) { stroke: rgba(56, 189, 248, 0.38); }
 :global(html.dark[data-theme="obsidian"] .project-scene .orbit-inner) { fill: rgba(56, 189, 248, 0.08); stroke: rgba(56, 189, 248, 0.2); }
 
+/* 置于全部主题基座之后，确保 warm-paper / warm-dusk / dimmed-sage / obsidian 的悬停、聚焦与部署中光晕按各自 --accent 生效 */
+:global(html .project-scene:is(:hover, :focus-visible)) {
+  border-color: color-mix(in srgb, var(--accent) 48%, transparent);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    0 6px 18px -6px color-mix(in srgb, var(--accent) 26%, transparent);
+}
+:global(html .project-scene.deploying) {
+  border-color: color-mix(in srgb, var(--accent) 60%, transparent);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.92),
+    0 0 0 1px color-mix(in srgb, var(--accent) 20%, transparent),
+    0 8px 22px -6px color-mix(in srgb, var(--accent) 34%, transparent);
+}
+:global(html.dark .project-scene:is(:hover, :focus-visible)) {
+  border-color: color-mix(in srgb, var(--accent) 52%, transparent);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.12),
+    0 6px 22px -6px color-mix(in srgb, var(--accent) 36%, transparent);
+}
+:global(html.dark .project-scene.deploying) {
+  border-color: color-mix(in srgb, var(--accent) 64%, transparent);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    0 0 0 1px color-mix(in srgb, var(--accent) 24%, transparent),
+    0 8px 24px -6px color-mix(in srgb, var(--accent) 42%, transparent);
+}
+
+:global(html .project-scene.celebrating) {
+  border-color: color-mix(in srgb, var(--live) 58%, transparent);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.92),
+    0 0 0 1px color-mix(in srgb, var(--live) 20%, transparent),
+    0 8px 22px -6px color-mix(in srgb, var(--live) 32%, transparent);
+}
+:global(html.dark .project-scene.celebrating) {
+  border-color: color-mix(in srgb, var(--live) 62%, transparent);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    0 0 0 1px color-mix(in srgb, var(--live) 24%, transparent),
+    0 8px 24px -6px color-mix(in srgb, var(--live) 40%, transparent);
+}
+
 .paused * {
   animation-play-state: paused !important;
 }
@@ -798,6 +892,16 @@ figcaption {
 @keyframes shock {
   0% { transform: scale(0.85); opacity: 0.65; }
   100% { transform: scale(1.75); opacity: 0; }
+}
+@keyframes success-shock {
+  0% { transform: scale(0.82); opacity: 0.92; }
+  100% { transform: scale(2.45); opacity: 0; }
+}
+@keyframes node-celebrate {
+  35% { stroke: var(--live); stroke-width: 1.65; }
+}
+@keyframes scene-recalibrate {
+  from { opacity: 0.25; }
 }
 @keyframes aura-pulse {
   0%, 100% { opacity: 0.75; transform: scale(0.96); transform-origin: 100px 42px; }

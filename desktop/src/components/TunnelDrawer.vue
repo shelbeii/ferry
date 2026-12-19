@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElCard, ElMessage } from 'element-plus'
+import 'element-plus/es/components/card/style/css'
 import { CopyDocument, Delete, Plus, Refresh } from '@element-plus/icons-vue'
 import { call, FerryError, isSecretKind, type ForwardInfo, type Inspect } from '../ferry'
 import { connections, connectionsPath, projects, secretRequest, trustRequest } from '../state'
@@ -46,14 +47,14 @@ const form = ref({
   localAddr: '127.0.0.1:3000',
 })
 
-async function refresh() {
-  loading.value = true
+async function refresh(silent = false) {
+  if (!silent) loading.value = true
   try {
     list.value = (await call<ForwardInfo[]>(['forward', 'list'])) ?? []
   } catch (e) {
-    ElMessage.error((e as Error).message)
+    if (!silent) ElMessage.error((e as Error).message)
   } finally {
-    loading.value = false
+    if (!silent) loading.value = false
   }
 }
 
@@ -86,10 +87,12 @@ async function loadProjectTargets() {
   }
 }
 
-watch(open, (v) => {
+watch(open, (v, _, cleanup) => {
   if (!v) return
   void refresh()
   void loadProjectTargets()
+  const timer = window.setInterval(() => { if (!loading.value && list.value.length) void refresh(true) }, 4000)
+  cleanup(() => window.clearInterval(timer))
 })
 
 function kindLabel(k?: string) {
@@ -120,11 +123,21 @@ async function copyEndpoint(t: ForwardInfo) {
   }
 }
 
+async function drain(t: ForwardInfo) {
+  if (!t.id) return
+  try {
+    list.value = (await call<ForwardInfo[]>(['forward', 'drain', t.id])) ?? []
+    ElMessage.success('已停止接入，现有连接结束后自动关闭')
+  } catch (e) {
+    ElMessage.error((e as Error).message)
+  }
+}
+
 async function closeOne(t: ForwardInfo) {
   const key = t.id || String(t.local)
   try {
     await call(['forward', 'close', key])
-    ElMessage.success('已关闭隧道')
+    ElMessage.success('已关闭隧道并断开现有连接')
     await refresh()
   } catch (e) {
     ElMessage.error((e as Error).message)
@@ -203,9 +216,9 @@ async function createTunnel() {
       <el-button type="primary" size="small" :icon="Plus" @click="showForm = !showForm">
         {{ showForm ? '收起表单' : '新建隧道' }}
       </el-button>
-      <el-button size="small" :icon="Refresh" :loading="loading" @click="refresh">刷新</el-button>
+      <el-button size="small" :icon="Refresh" :loading="loading" @click="refresh()">刷新</el-button>
       <span class="spacer" />
-      <el-button v-if="list.length" size="small" type="danger" plain @click="closeAll">全部关闭</el-button>
+      <el-button v-if="list.length" size="small" type="danger" plain @click="closeAll">立即断开全部</el-button>
     </div>
 
     <el-card v-if="showForm" shadow="never" class="tunnel-form-card">
@@ -260,7 +273,11 @@ async function createTunnel() {
       </el-form>
     </el-card>
 
-    <div v-loading="loading" class="tunnel-list">
+    <div
+      v-loading="loading && !list.length"
+      class="tunnel-list ferry-refresh-host"
+      :class="{ 'ferry-refresh-shimmer': loading && list.length > 0 }"
+    >
       <el-empty v-if="!list.length" description="当前没有活跃的 SSH 隧道" :image-size="64">
         <el-button type="primary" size="small" :icon="Plus" @click="showForm = true">新建一条隧道</el-button>
       </el-empty>
@@ -269,9 +286,10 @@ async function createTunnel() {
           <el-tag size="small" :type="kindTagType(t.kind)">{{ kindLabel(t.kind) }}</el-tag>
           <span class="mono tunnel-ep">{{ endpointText(t) }}</span>
           <span class="spacer" />
-          <span class="muted small">活跃连接 {{ t.active }}</span>
+          <span class="muted small">{{ t.draining ? '已停止接入，剩余连接' : '活跃连接' }} {{ t.active }}</span>
+          <el-button v-if="t.id && !t.draining && t.active" size="small" link @click="drain(t)">停止接入</el-button>
           <el-button link size="small" :icon="CopyDocument" title="复制地址" @click="copyEndpoint(t)" />
-          <el-button link size="small" type="danger" :icon="Delete" title="关闭隧道" @click="closeOne(t)" />
+          <el-button link size="small" type="danger" :icon="Delete" title="立即断开全部现有连接并关闭隧道" @click="closeOne(t)">立即断开</el-button>
         </div>
         <div class="tunnel-card-meta">
           <span class="mono">{{ t.to }}</span>
@@ -319,9 +337,17 @@ async function createTunnel() {
 .tunnel-card-top {
   display: flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+}
+.tunnel-card-top :deep(.el-button),
+.tunnel-card-top :deep(.el-tag) {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 .tunnel-ep {
+  min-width: 0;
+  overflow-wrap: anywhere;
   font-weight: 600;
   font-size: 13.5px;
 }
