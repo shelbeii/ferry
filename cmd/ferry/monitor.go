@@ -127,7 +127,11 @@ func printMonitor(con *ui.Console, action string, st proto.MonitorStatus) {
 		fmt.Println("监控：没开")
 		return
 	}
-	fmt.Printf("监控：开着，每 %d 分钟检查一次（磁盘用到 %d%%、证书剩 %d 天时告警），发到 %s\n", st.IntervalMin, st.DiskPct, st.CertDays, strings.Join(st.Channels, "、"))
+	if st.TimerError != "" {
+		con.Warn("监控配置已开启，%s", st.TimerError)
+	} else {
+		fmt.Printf("监控：开着，每 %d 分钟检查一次（磁盘用到 %d%%、证书剩 %d 天时告警），发到 %s\n", st.IntervalMin, st.DiskPct, st.CertDays, strings.Join(st.Channels, "、"))
+	}
 	if !st.SilencedUntil.IsZero() {
 		reason := ""
 		if st.SilenceReason != "" {

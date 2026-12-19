@@ -134,6 +134,11 @@ func (quietReporter) Secret(string) (string, bool)  { return "", false }
 
 // withChange 像 withClient，做完再记一条审计（kind、object、detail）。要传的文件已经存在（还没改动）时不记。
 func (e *Engine) withChange(target, kind, object, detail string, fn func(*session, *remote.FileClient) error) error {
+	return e.withChangeDetail(target, kind, object, func() string { return detail }, fn)
+}
+
+// 上传清单在传输过程中确定，结束后再生成审计说明可避免提前重复遍历目录。
+func (e *Engine) withChangeDetail(target, kind, object string, detail func() string, fn func(*session, *remote.FileClient) error) error {
 	t, err := e.File.Target(target)
 	if err != nil {
 		return err
@@ -156,7 +161,7 @@ func (e *Engine) withChange(target, kind, object, detail string, fn func(*sessio
 	err = s.explainFileError(err)
 	var exists *ExistsError
 	if !errors.As(err, &exists) {
-		entry := s.auditEntry(kind, object, detail, err)
+		entry := s.auditEntry(kind, object, detail(), err)
 		entry.Identity = s.fileIdentity
 		if err == nil && kind == "file-save" && e.Pool == nil {
 			e.Rep.Step("文件已写入，正在记录审计")
@@ -261,27 +266,43 @@ func (e *Engine) AuditPage(target string, q proto.AuditQuery) (proto.AuditPage, 
 }
 
 func LocalAuditPage(q proto.AuditQuery, project, target string) (proto.AuditPage, error) {
+	return LocalAuditPageContext(context.Background(), q, project, target, nil)
+}
+
+func LocalAuditPageContext(ctx context.Context, q proto.AuditQuery, project, target string, preview func([]proto.AuditEntry)) (proto.AuditPage, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	canceled := func() bool { return ctx.Err() != nil }
 	q.Page = true
 	root := filepath.Dir(localAuditPath())
-	return auditpage.Read(root, "local\x00"+project+"\x00"+target, q, func(emit auditpage.Emit) error {
+	return auditpage.ReadIndexed(root, "local\x00"+project+"\x00"+target, q, func(emit func(proto.AuditEntry, []byte) error) error {
 		files, err := localAuditSnapshot()
 		if err != nil {
 			return err
 		}
 		defer files.close()
+		if preview != nil && q.Offset == 0 {
+			rows, err := files.recent(q, project, target, min(max(q.Limit, 1), 100), 0, 5000, canceled)
+			if err != nil {
+				return err
+			}
+			if len(rows) > 0 {
+				preview(rows)
+			}
+		}
 		for _, part := range files {
-			err := auditpage.ScanReader(io.NewSectionReader(part.f, 0, part.size), false, func(row proto.AuditEntry) error {
+			if err := part.scanIndexed(ctx, func(row proto.AuditEntry, raw []byte) error {
 				if project != "" && row.Project != project || target != "" && row.Target != target {
 					return nil
 				}
-				return emit(row)
-			})
-			if err != nil {
+				return emit(row, raw)
+			}); err != nil {
 				return err
 			}
 		}
 		return nil
-	}, nil)
+	}, canceled)
 }
 
 // ---------------------------------------------------------------- 这台电脑上的那份
@@ -383,9 +404,17 @@ func LocalAuditLog(q proto.AuditQuery, project, target string) ([]proto.AuditEnt
 		return nil, err
 	}
 	defer files.close()
+	return files.recent(q, project, target, limit, offset, -1, nil)
+}
+
+func (files auditParts) recent(q proto.AuditQuery, project, target string, limit, offset, budget int, canceled func() bool) ([]proto.AuditEntry, error) {
 	out := make([]proto.AuditEntry, 0, min(limit, 200))
-	for i := len(files) - 1; i >= 0 && len(out) < limit; i-- {
-		err := jsonlines.Reverse(files[i].f, files[i].size, 64<<10, 1<<20, nil, func(line []byte) bool {
+	for i := len(files) - 1; i >= 0 && budget != 0 && len(out) < limit; i-- {
+		err := jsonlines.Reverse(files[i].f, files[i].size, 64<<10, 1<<20, canceled, func(line []byte) bool {
+			if budget == 0 {
+				return false
+			}
+			budget--
 			var e proto.AuditEntry
 			if json.Unmarshal(line, &e) != nil || !auditpage.Match(e, q) || project != "" && e.Project != project || target != "" && e.Target != target {
 				return true

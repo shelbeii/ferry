@@ -14,9 +14,10 @@ import (
 // 模拟服务由 systemd 授予低端口能力、普通 runuser 没有该能力的服务器。
 type nginxPermissionSys struct {
 	*fakeSys
-	checks    []string
-	owners    map[string][2]int
-	badHealth bool
+	checks     []string
+	owners     map[string][2]int
+	badHealth  bool
+	probedHTTP string
 }
 
 func (f *nginxPermissionSys) Shell(cmd string, timeout time.Duration) (string, error) {
@@ -42,6 +43,7 @@ func (f *nginxPermissionSys) Lchown(file string, uid, gid int) error {
 }
 
 func (f *nginxPermissionSys) Probe(h proto.Health) error {
+	f.probedHTTP = h.HTTP
 	if f.badHealth {
 		return errors.New("new site unhealthy")
 	}
@@ -145,8 +147,10 @@ func TestFailedNginxSwitchStatusUsesRestoredStandalone(t *testing.T) {
 	if r.code == 0 || !r.has(proto.EvRollback, "仍由原来自带的 nginx 运行") || f.current(s.Name) != id1 || f.unit(old.Unit).active != "active" {
 		t.Fatalf("应恢复旧版本和原来的 nginx 服务：%s", r.dump())
 	}
+	sys := &nginxPermissionSys{fakeSys: f}
+	a.Sys = sys
 	st := a.appStatus(&s, f.NginxDump)
-	if st.Unit != old.Unit || st.Active != "active" || st.Port != "45123" || st.Healthy != nil {
+	if st.Unit != old.Unit || st.Active != "active" || st.Port != "45123" || st.Healthy == nil || !*st.Healthy || sys.probedHTTP != old.Health.HTTP {
 		t.Fatalf("应显示原服务及实际端口，不使用新选择的健康检查：%+v", st)
 	}
 	if s.NginxInstance != in.Name || s.Health.HTTP != "http://127.0.0.1:45124/" {

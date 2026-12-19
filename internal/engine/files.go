@@ -166,10 +166,11 @@ func (e *Engine) withClientOpts(target string, retryable bool, fn func(f *remote
 			return err
 		}
 		watchDone := make(chan struct{})
-		if fileOpProbeAfter > 0 && s.c != nil {
+		probeAfter, probeTimeout := fileOpProbeAfter, fileOpProbeTimeout
+		if probeAfter > 0 && s.c != nil {
 			ctx := e.ctx()
 			safe.Go("文件会话探活", func() {
-				tk := time.NewTicker(fileOpProbeAfter)
+				tk := time.NewTicker(probeAfter)
 				defer tk.Stop()
 				for {
 					select {
@@ -181,10 +182,10 @@ func (e *Engine) withClientOpts(target string, retryable bool, fn func(f *remote
 						if !s.c.Alive() {
 							return
 						}
-						if s.c.OKWithin(fileOpProbeAfter) {
+						if s.c.OKWithin(probeAfter) {
 							continue
 						}
-						perr := s.c.PingContext(ctx, fileOpProbeTimeout)
+						perr := s.c.PingContext(ctx, probeTimeout)
 						if perr != nil && !errors.Is(perr, remote.ErrSlow) && !errors.Is(perr, remote.ErrCanceled) {
 							return
 						}
@@ -771,7 +772,15 @@ func (e *Engine) Upload(target string, locals []string, dir string, overwrite bo
 			return fmt.Errorf("本机没有 %s", l)
 		}
 	}
-	return e.withChange(target, "file-upload", dir, uploadDetail(locals, overwrite), func(_ *session, c *remote.FileClient) error {
+	var size int64 = -1
+	detail := func() string {
+		txt := uploadDetail(locals, overwrite)
+		if size >= 0 {
+			txt += "，共 " + humanBytes(size)
+		}
+		return txt
+	}
+	return e.withChangeDetail(target, "file-upload", dir, detail, func(_ *session, c *remote.FileClient) error {
 		if !overwrite {
 			var names []string
 			for _, l := range locals {
@@ -786,6 +795,9 @@ func (e *Engine) Upload(target string, locals []string, dir string, overwrite bo
 			}
 		}
 		return c.UploadTree(e.ctx(), locals, dir, overwrite, func(file string, done, total int64) {
+			if total > 0 || strings.HasPrefix(file, "扫描完成") {
+				size = total
+			}
 			e.Rep.Progress(file, done, total)
 		})
 	})
@@ -808,7 +820,7 @@ func (e *Engine) Download(target string, remotes []string, dir string, overwrite
 		}
 	}
 	return e.withClient(target, func(c *remote.FileClient, _ *session) error {
-		return c.DownloadTree(e.ctx(), remotes, dir, func(file string, done, total int64) {
+		return c.DownloadTreeWithOverwrite(e.ctx(), remotes, dir, overwrite, func(file string, done, total int64) {
 			e.Rep.Progress(file, done, total)
 		})
 	})
@@ -825,17 +837,10 @@ func baseNames(ps []string) []string {
 // uploadDetail 审计里记传了哪些（本机的文件名、总大小），不记内容。
 func uploadDetail(locals []string, overwrite bool) string {
 	var names []string
-	var size int64
 	for _, l := range locals {
 		names = append(names, filepath.Base(l))
-		filepath.Walk(l, func(_ string, fi os.FileInfo, err error) error {
-			if err == nil && !fi.IsDir() {
-				size += fi.Size()
-			}
-			return nil
-		})
 	}
-	d := strings.Join(names, "、") + "，共 " + humanBytes(size)
+	d := fmt.Sprintf("%s，共 %d 项", strings.Join(names, "、"), len(names))
 	if overwrite {
 		d += "，覆盖同名的"
 	}

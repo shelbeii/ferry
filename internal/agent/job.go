@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -29,31 +30,21 @@ func (a *Agent) jobTimerText(s *proto.AppSpec, id string) []byte {
 	return nil
 }
 
-// applyJob 版本 id 已经换上、服务单元已经写好之后：写它的定时器、打开（除非在 Ferry 里停着）。
-// runOnDeploy 时马上运行一次，失败返回错误。
-func (a *Agent) applyJob(s *proto.AppSpec, id string) error {
-	text := a.jobTimerText(s, id)
-	if text == nil {
-		text = []byte(s.Job.TimerText)
-	}
-	if err := a.installUnit(s.Name, s.Job.Timer, text); err != nil {
+func jobTimer(unit string) string { return strings.TrimSuffix(unit, ".service") + "-schedule.timer" }
+
+// installJob 只安装时间表。自动部署要等必需钩子通过后再打开定时器。
+func (a *Agent) installJob(s *proto.AppSpec) error {
+	// 回滚请求已经从目标版本读出并校验了时间表，安装时不再重新读取。
+	if err := a.installUnit(s.Name, s.Job.Timer, []byte(s.Job.TimerText)); err != nil {
 		return err
 	}
-	a.Sys.Systemctl("disable", s.Unit) // 以前是常驻服务时设的开机自启
-	a.removeBootTimer(s.Unit)
-	if a.isStopped(s.Name) {
-		a.info(proto.EvInfo, s.Name, "在 Ferry 里停着：定时器先不打开（「启动」后按时运行）")
-		return nil
+	if err := a.restoreEnabled(s.Unit, "disabled"); err != nil {
+		return err
 	}
-	if err := a.Sys.Systemctl("enable", "--now", s.Job.Timer); err != nil {
-		return fmt.Errorf("打开定时器 %s 失败：%v（看看 job.schedule 写得对不对）", s.Job.Timer, err)
-	}
-	a.Sys.Systemctl("restart", s.Job.Timer) // 时间表改了：按新的重新算下次
-	if next := a.jobNext(s.Job.Timer); next != "" {
-		a.info(proto.EvReady, s.Name, "定时器已打开，下次运行：%s", shortTime(sdTimeISO(next)))
-	} else {
-		a.info(proto.EvReady, s.Name, "定时器已打开")
-	}
+	return a.removeManagedTimer(bootTimer(s.Unit))
+}
+
+func (a *Agent) runJobOnDeploy(s *proto.AppSpec) error {
 	if s.Job.RunOnDeploy {
 		run := a.runJob(s)
 		if !run.OK {
@@ -64,23 +55,48 @@ func (a *Agent) applyJob(s *proto.AppSpec, id string) error {
 }
 
 // removeJobTimer 不再是定时任务（回到常驻服务、回到接管前、卸载）：关掉、删掉定时器。
-func (a *Agent) removeJobTimer(unit string) {
-	t := strings.TrimSuffix(unit, ".service") + "-schedule.timer"
-	b, err := os.ReadFile(a.unitPath(t))
-	if err != nil || !strings.HasPrefix(string(b), ManagedMarker) {
-		return
+func (a *Agent) removeJobTimer(unit string) error {
+	return a.removeManagedTimer(jobTimer(unit))
+}
+
+func (a *Agent) removeManagedTimer(name string) error {
+	p := a.unitPath(name)
+	b, err := os.ReadFile(p)
+	if os.IsNotExist(err) {
+		return nil
 	}
-	a.Sys.Systemctl("disable", "--now", t)
-	os.Remove(a.unitPath(t))
-	a.Sys.Systemctl("daemon-reload")
+	if err != nil {
+		return err
+	}
+	if !strings.HasPrefix(string(b), ManagedMarker) {
+		return nil
+	}
+	if err := a.disableTimer(name); err != nil {
+		return err
+	}
+	if err := os.Remove(p); err != nil {
+		return err
+	}
+	return a.Sys.Systemctl("daemon-reload")
+}
+
+// 确认本次计时和开机启用都已关闭，再删除文件或记录手动停止。
+func (a *Agent) disableTimer(name string) error {
+	if err := a.disableUnit(name, true); err != nil {
+		return err
+	}
+	if state := a.Sys.UnitProps(name); state.Active != "inactive" || state.Enabled != "disabled" {
+		return fmt.Errorf("定时器 %s 尚未停用（%s / %s）", name, state.Active, state.Enabled)
+	}
+	return nil
 }
 
 // stopJob 在 Ferry 里停止：关掉定时器；正在运行的这次也停掉。
 func (a *Agent) stopJob(s *proto.AppSpec) error {
-	err := a.Sys.Systemctl("disable", "--now", s.Job.Timer)
+	err := a.disableTimer(s.Job.Timer)
 	if p := a.Sys.UnitProps(s.Unit); p.Active == "activating" || p.Active == "active" {
 		a.info(proto.EvStop, s.Name, "正在运行的这次也停掉")
-		a.Sys.Systemctl("stop", s.Unit)
+		err = errors.Join(err, a.Sys.Systemctl("stop", s.Unit))
 	}
 	return err
 }
@@ -91,10 +107,15 @@ func (a *Agent) startJob(s *proto.AppSpec) error {
 		return fmt.Errorf("定时器 %s 不存在：重新部署一次", s.Job.Timer)
 	}
 	if err := a.Sys.Systemctl("enable", "--now", s.Job.Timer); err != nil {
-		return err
+		return fmt.Errorf("打开定时器 %s 失败：%w（看看 job.schedule 写得对不对）", s.Job.Timer, err)
+	}
+	if p := a.Sys.UnitProps(s.Job.Timer); p.Active != "active" || p.Enabled != "enabled" {
+		return fmt.Errorf("定时器 %s 未正常启用（%s / %s）", s.Job.Timer, p.Active, p.Enabled)
 	}
 	if next := a.jobNext(s.Job.Timer); next != "" {
 		a.info(proto.EvReady, s.Name, "定时器已打开，下次运行：%s", shortTime(sdTimeISO(next)))
+	} else {
+		a.info(proto.EvReady, s.Name, "定时器已打开")
 	}
 	return nil
 }
@@ -328,6 +349,10 @@ func saveJobTimer(meta string, s *proto.AppSpec) error {
 // unitIsJob 单元文件第二行带 job=yes（定时任务）。
 func unitIsJob(path string) bool {
 	b, _ := os.ReadFile(path)
+	return jobUnitText(b)
+}
+
+func jobUnitText(b []byte) bool {
 	for i, l := range strings.Split(string(b), "\n") {
 		if i > 3 {
 			break
@@ -345,7 +370,7 @@ func unitIsJob(path string) bool {
 
 // jobFindings 服务器告警：定时任务的定时器被关了（到点不会运行）、上次运行失败了。
 func (a *Agent) jobFindings(unit, app, entry string) []finding {
-	s := &proto.AppSpec{Name: app, Unit: unit, Job: &proto.JobSpec{Timer: strings.TrimSuffix(unit, ".service") + "-schedule.timer"}}
+	s := &proto.AppSpec{Name: app, Unit: unit, Job: &proto.JobSpec{Timer: jobTimer(unit)}}
 	st := a.jobStatus(s)
 	var out []finding
 	if !st.TimerActive {

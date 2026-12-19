@@ -4,11 +4,13 @@ import (
 	"bufio"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http/httputil"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -43,6 +45,8 @@ var uploadReasons = map[string]bool{"定时": true, "手动": true}
 
 type pendingUpload struct {
 	SHA256      string    `json:"sha256,omitempty"`
+	Policy      string    `json:"policy,omitempty"`
+	Destination string    `json:"destination,omitempty"`
 	Item        string    `json:"item"`
 	File        string    `json:"file"`
 	FirstFailed time.Time `json:"firstFailed"`
@@ -91,12 +95,15 @@ func registerUpload(root string, it proto.BackupItem, r proto.BackupRun) error {
 	if err != nil {
 		return err
 	}
-	list = append(list, pendingUpload{Item: it.Name, File: r.File, FirstFailed: r.Time, SHA256: r.SHA256})
+	list = append(list, pendingUpload{Policy: deliveryPolicy(it.Upload), Destination: deliveryLabel(it.Upload), Item: it.Name, File: r.File, FirstFailed: r.Time, SHA256: r.SHA256})
 	return savePendingUploads(root, list)
 }
 
 func (a *Agent) recordDelivery(root string, it proto.BackupItem, file, mode string) error {
-	_, st := loadBackup(root)
+	st, err := loadBackupState(root)
+	if err != nil {
+		return err
+	}
 	if st.LastUpload == nil {
 		st.LastUpload = map[string]time.Time{}
 	}
@@ -179,7 +186,9 @@ func (a *Agent) uploadBackup(root string, it proto.BackupItem, r *proto.BackupRu
 	}
 	r.Uploaded, r.EncryptedMode = where, mode
 	if err := a.recordDelivery(root, it, r.File, mode); err != nil {
-		a.warn(proto.EvWarn, "", "%v", err)
+		r.UploadError = err.Error()
+		a.warn(proto.EvWarn, "", "异地已收到 %s，记录送达状态失败，保留待补传副本：%v", r.File, err)
+		return
 	}
 	if err := savePendingUploads(root, append(list[:idx], list[idx+1:]...)); err != nil {
 		r.UploadError = err.Error()
@@ -190,10 +199,15 @@ func (a *Agent) uploadBackup(root string, it proto.BackupItem, r *proto.BackupRu
 
 // retryPendingUploads 缺少配置、文件丢失和上传失败都保留记录，不能当作送达。
 func (a *Agent) retryPendingUploads(root string, items []proto.BackupItem, filterName string) (retried, succeeded int, lastErr error) {
+	if _, err := loadBackupState(root); err != nil {
+		return 0, 0, err
+	}
 	list, err := loadPendingUploads(root)
 	if err != nil || len(list) == 0 {
 		return 0, 0, err
 	}
+	policy, _ := deliveryChanges(list, items)
+	confirmed := policy != "" && a.req != nil && a.req.Backup != nil && a.req.Backup.Action == "retry-upload" && a.req.Backup.RetryPolicy == policy
 	var remain []pendingUpload
 	delivered := map[string]bool{}
 	for _, entry := range list {
@@ -207,6 +221,9 @@ func (a *Agent) retryPendingUploads(root string, items []proto.BackupItem, filte
 		if err == nil && (i < 0 || items[i].Upload == nil) {
 			err = errors.New("已停用上传或找不到备份项")
 		}
+		if err == nil && entry.Policy != deliveryPolicy(items[i].Upload) && !confirmed {
+			err = errors.New("备份目的地或加密策略变化，需在备份状态中确认后补传")
+		}
 		if err == nil && entry.SHA256 != "" {
 			var got string
 			got, err = fileSHA256(p)
@@ -217,6 +234,9 @@ func (a *Agent) retryPendingUploads(root string, items []proto.BackupItem, filte
 		var where, mode string
 		if err == nil {
 			where, mode, err = a.upload(root, items[i], entry.File)
+		}
+		if err == nil {
+			err = a.recordDelivery(root, items[i], entry.File, mode)
 		}
 		if err != nil {
 			entry.LastTry = a.Sys.Now()
@@ -229,9 +249,6 @@ func (a *Agent) retryPendingUploads(root string, items []proto.BackupItem, filte
 		}
 		succeeded++
 		delivered[entry.Item] = true
-		if err := a.recordDelivery(root, items[i], entry.File, mode); err != nil {
-			a.warn(proto.EvWarn, "", "%v", err)
-		}
 		a.info(proto.EvInfo, "", "已补传到异地：%s", where)
 	}
 	if err := savePendingUploads(root, remain); err != nil {
@@ -578,4 +595,63 @@ func checkGzip(p string) error {
 	defer zr.Close()
 	_, err = io.Copy(io.Discard, zr)
 	return err
+}
+
+func deliveryPolicy(u *proto.BackupUpload) string {
+	if u == nil {
+		return ""
+	}
+	recipients := append([]string(nil), u.Recipients...)
+	sort.Strings(recipients)
+	b, _ := json.Marshal([]any{u.Endpoint, u.Bucket, u.Region, u.Prefix, u.PathStyle, u.Encrypt, recipients, u.AppendOnly})
+	return fmt.Sprintf("%x", sha256.Sum256(b))
+}
+func deliveryLabel(u *proto.BackupUpload) string {
+	if u == nil {
+		return "已停用"
+	}
+	host := "默认端点"
+	if endpoint, err := url.Parse(u.Endpoint); err == nil && endpoint.Host != "" {
+		host = endpoint.Host
+	}
+	mode := "未加密"
+	if u.Encrypt {
+		mode = "密码加密"
+	}
+	if len(u.Recipients) > 0 {
+		mode = fmt.Sprintf("公钥加密，%d 个接收人", len(u.Recipients))
+	}
+	return fmt.Sprintf("%s/%s/%s（%s，策略 %.12s）", host, u.Bucket, u.Prefix, mode, deliveryPolicy(u))
+}
+
+// 绑定每一份待转移的文件及新旧策略，配置或积压变化后原确认失效。
+func deliveryChanges(list []pendingUpload, items []proto.BackupItem) (string, []string) {
+	h := sha256.New()
+	counts := map[string]int{}
+	for _, entry := range list {
+		i := findItem(items, entry.Item)
+		if i < 0 || items[i].Upload == nil {
+			continue
+		}
+		u := items[i].Upload
+		next := deliveryPolicy(u)
+		if entry.Policy == next {
+			continue
+		}
+		old := entry.Destination
+		if old == "" {
+			old = "历史策略未知"
+		}
+		counts[entry.Item+" "+old+" → "+deliveryLabel(u)]++
+		_ = json.NewEncoder(h).Encode([]string{entry.Item, entry.File, entry.SHA256, entry.Policy, next})
+	}
+	if len(counts) == 0 {
+		return "", nil
+	}
+	var lines []string
+	for k, v := range counts {
+		lines = append(lines, fmt.Sprintf("%d 份 %s", v, k))
+	}
+	sort.Strings(lines)
+	return fmt.Sprintf("%x", h.Sum(nil)), lines
 }

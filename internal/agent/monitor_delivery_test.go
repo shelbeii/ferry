@@ -24,7 +24,7 @@ func TestMonitorChannelRetryAndSilence(t *testing.T) {
 	}
 	sys.units[unit] = &fakeUnit{active: "failed", sub: "failed", enabled: true}
 	a := &Agent{Sys: sys, Out: io.Discard, req: &proto.Request{FerryDir: t.TempDir()}, appRoots: map[string]string{}}
-	e := monitorEntry{MonitorSpec: proto.MonitorSpec{Project: "shop", Target: "prod", Channels: []proto.MonitorChannel{{ID: "1", Name: "A"}, {ID: "2", Name: "B"}}, DiskPct: 99, CertDays: 14}, Root: t.TempDir(), SilenceUntil: sys.now.Add(time.Minute)}
+	e := monitorEntry{MonitorSpec: proto.MonitorSpec{Project: "shop", Target: "prod", Channels: []proto.MonitorChannel{{ID: "1", Name: "A", Kind: "webhook", URL: "https://a.invalid"}, {ID: "2", Name: "B", Kind: "webhook", URL: "https://b.invalid"}}, DiskPct: 99, CertDays: 14}, Root: t.TempDir(), SilenceUntil: sys.now.Add(time.Minute)}
 	cfg := monitorConfig{Entries: []monitorEntry{e}}
 	if err := a.saveMonitor(&cfg, nil); err != nil {
 		t.Fatal(err)
@@ -46,7 +46,7 @@ func TestMonitorChannelRetryAndSilence(t *testing.T) {
 		if a.monitorRun(send) != 0 {
 			t.Fatal("monitor run")
 		}
-		_, st := a.loadMonitor()
+		_, st := mustLoadMonitor(t, a)
 		return st
 	}
 	if st := run(0); len(calls) != 0 || len(st.Suppressed) == 0 {
@@ -101,12 +101,12 @@ func TestMonitorSameNameRetryAfterReorder(t *testing.T) {
 		if rc := a.monitor(); rc != 0 {
 			t.Fatal("同名渠道打开监控失败")
 		}
-		cfg, _ := a.loadMonitor()
+		cfg, _ := mustLoadMonitor(t, a)
 		return cfg.Entries
 	}
 	entries := configure(first, second)
 	now := time.Now()
-	pending := a.deliverNotices(entries, nil, map[string][]string{"shop/prod": {"down"}}, nil, now,
+	pending := a.deliverNotices(entries, nil, map[string][]noticeLine{"shop/prod": {{"unit:api", "down"}}}, nil, now,
 		func(chs []proto.MonitorChannel, _ notify.Event) map[string]string {
 			if len(chs) != 2 || chs[0].Name == chs[1].Name {
 				t.Fatal("同名渠道投递结果无法区分")

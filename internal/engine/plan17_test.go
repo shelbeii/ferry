@@ -2,10 +2,11 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
+	"os"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -37,12 +38,9 @@ func TestServeReverseListenerRoundTrip(t *testing.T) {
 	}
 	defer remoteLn.Close()
 
-	var peak atomic.Int32
-	go serveReverseListener(remoteLn, backendLn.Addr().String(), func(delta int) {
-		if delta > 0 {
-			peak.Add(int32(delta))
-		}
-	})
+	f := &forward{ln: remoteLn, spec: ForwardSpec{Kind: "reverse", LocalAddr: backendLn.Addr().String()}}
+	defer f.close()
+	go f.serveReverse()
 
 	conn, err := net.DialTimeout("tcp", remoteLn.Addr().String(), 2*time.Second)
 	if err != nil {
@@ -62,8 +60,14 @@ func TestServeReverseListenerRoundTrip(t *testing.T) {
 	if string(buf) != msg {
 		t.Fatalf("got %q, want %q", string(buf), msg)
 	}
-	if peak.Load() < 1 {
-		t.Fatalf("expected onActive callback to fire")
+	if f.info().Active != 1 {
+		t.Fatal("转发连接计数错误")
+	}
+	f.close()
+	if _, err := conn.Write([]byte(msg)); err == nil {
+		if _, err = io.ReadFull(conn, buf); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("关闭后仍有连接: %v", err)
+		}
 	}
 }
 
@@ -227,5 +231,66 @@ func TestBuildAndParseFileSearch(t *testing.T) {
 	}, 10)
 	if cTrunc || len(cMatches) != 1 || cMatches[0].Path != "/opt/app/main.go" || cMatches[0].Line != 42 || cMatches[0].Preview != `listenAddr := ":8080"` {
 		t.Fatalf("unexpected content matches: trunc=%v %+v", cTrunc, cMatches)
+	}
+}
+
+func TestForwardDrainAndListenerFailure(t *testing.T) {
+	for _, drain := range []bool{true, false} {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		f := &forward{key: t.Name(), id: t.Name(), ln: ln}
+		forwards.Lock()
+		forwards.m[f.key] = f
+		forwards.Unlock()
+		defer f.close()
+		done := make(chan struct{})
+		go func() { defer close(done); f.accept(func(_ context.Context, c net.Conn) { io.Copy(c, c) }) }()
+		conn, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		conn.SetDeadline(time.Now().Add(3 * time.Second))
+		echo := func() {
+			if _, err := conn.Write([]byte("z")); err != nil {
+				t.Fatal(err)
+			}
+			var b [1]byte
+			if _, err := io.ReadFull(conn, b[:]); err != nil || b[0] != 'z' {
+				t.Fatalf("echo: %v", err)
+			}
+		}
+		echo()
+		if drain {
+			if err := DrainForward(f.id); err != nil {
+				t.Fatal(err)
+			}
+			if !f.info().Draining || f.info().Active != 1 {
+				t.Fatal("expected draining")
+			}
+			echo()
+			conn.Close()
+		} else {
+			ln.Close()
+		}
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("listener stuck")
+		}
+		for deadline := time.Now().Add(time.Second); ; {
+			forwards.Lock()
+			stale := forwards.m[f.key] != nil
+			forwards.Unlock()
+			if !stale {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("stale entry")
+			}
+			time.Sleep(time.Millisecond)
+		}
 	}
 }

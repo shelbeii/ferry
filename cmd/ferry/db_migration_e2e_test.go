@@ -236,6 +236,41 @@ func testDatabaseMigration(t *testing.T, name, addr string) {
 			t.Fatalf("迁移失败：%s %s", r.Error, r.ErrorDetail)
 		}
 	}
+	// 在同一个桌面服务进程中确认编辑和删除都会淘汰已打开的连接。
+	probe := s.save(kind, addr, "连接池检查", user, true)
+	checkPool := func(open, present bool) {
+		t.Helper()
+		r := s.do([]string{"db", "list"}, nil, "")
+		wantOK(r)
+		var list struct {
+			Opened      []string
+			Connections []dbx.Conn
+		}
+		if err := json.Unmarshal(r.Data, &list); err != nil {
+			t.Fatal(err)
+		}
+		var hasPool, hasRow bool
+		for _, id := range list.Opened {
+			hasPool = hasPool || id == probe.ID
+		}
+		for _, row := range list.Connections {
+			hasRow = hasRow || row.ID == probe.ID
+		}
+		if hasPool != open || hasRow != present {
+			t.Fatalf("连接池=%v，连接记录=%v", hasPool, hasRow)
+		}
+	}
+	for _, op := range []string{"save", "remove"} {
+		wantOK(s.do([]string{"db", "databases", probe.ID}, map[string]string{dbx.PasswordEnv(probe.ID): password}, ""))
+		checkPool(true, true)
+		if op == "save" {
+			probe.Name = "修改连接池检查"
+			wantOK(s.do([]string{"db", "save"}, map[string]string{"FERRY_DB_CONN": migrationJSON(probe)}, ""))
+		} else {
+			wantOK(s.do([]string{"db", "remove", probe.ID}, nil, ""))
+		}
+		checkPool(false, op == "save")
+	}
 	wantError := func(r migrationWireResult, want string) {
 		t.Helper()
 		if r.OK || !strings.Contains(r.Error, want) {
@@ -341,7 +376,7 @@ func testDatabaseMigration(t *testing.T, name, addr string) {
 		checkMigrationValue(t, fallbackSQL, "SELECT CAST(flags AS UNSIGNED) FROM parent WHERE id=1", "255")
 	}
 
-	// P0 + P1 端到端验证：自动创建目标库 + 多表并行迁移 + 断点续传(skip) + 覆盖(replace)
+	// P0 + P1 端到端验证：自动创建目标库 + 多表并行迁移 + 跳过非空表(skip) + 覆盖(replace)
 	autoDB := stamp + "_auto_parallel"
 	t.Cleanup(func() {
 		cleanup := migrationTestDB(t, context.Background(), kind, otherAddr, user, password, defaultDB)
@@ -359,7 +394,7 @@ func testDatabaseMigration(t *testing.T, name, addr string) {
 	defer autoConn.Close()
 	checkMigrationFixture(t, kind, autoConn)
 
-	// 断点续传（skip）：在应跳过的表写入仅存在于目标库的哨兵值，再清空 simple 重跑 whole + skip，
+	// 跳过非空表（skip）：在应跳过的表写入仅存在于目标库的哨兵值，再清空 simple 重跑 whole + skip，
 	// 验证：1) Skipped 明确包含非空表；2) 已迁表的目标哨兵值未被覆盖；3) 空表 simple 按主键精确补齐。
 	migrationExec(t, autoConn, "UPDATE a_child SET note = 'target-kept-sentinel' WHERE id = 1", "DELETE FROM simple")
 	skipOpts := dbx.MigrationOptions{TargetDB: autoDB, Whole: true, IfExists: "skip", Concurrency: 2}
@@ -372,12 +407,21 @@ func testDatabaseMigration(t *testing.T, name, addr string) {
 			return mt.Name == "a_child"
 		})
 	}
-	if err := json.Unmarshal(skipRun.Data, &skipRes); err != nil || !hasSkippedChild(skipRes.Skipped) {
-		t.Fatalf("skip 续传应明确跳过 a_child 等已有数据表：%s %v", skipRun.Data, err)
+	if err := json.Unmarshal(skipRun.Data, &skipRes); err != nil || !hasSkippedChild(skipRes.Skipped) || hasSkippedChild(skipRes.Completed) {
+		t.Fatalf("skip 模式应明确跳过 a_child 等已有数据表：%s %v", skipRun.Data, err)
 	}
 	checkMigrationValue(t, autoConn, "SELECT note FROM a_child WHERE id=1", "target-kept-sentinel")
 	checkMigrationValue(t, autoConn, "SELECT n FROM simple WHERE id=1", "7")
 	checkMigrationValue(t, autoConn, "SELECT n FROM simple WHERE id=2", "10")
+	// 仅保留一行也属于非空表，不能推断为已完整迁移。
+	migrationExec(t, autoConn, "DELETE FROM simple WHERE id=2")
+	partial := run(runSub, dbx.MigrationOptions{TargetDB: autoDB, Tables: []dbx.MigrationTable{simple}, IfExists: "skip"})
+	wantOK(partial)
+	var partialResult dbx.MigrationResult
+	if json.Unmarshal(partial.Data, &partialResult) != nil || len(partialResult.Skipped) != 1 || len(partialResult.Completed) != 0 {
+		t.Fatalf("半表应为未核验的跳过项 %s", partial.Data)
+	}
+	checkMigrationValue(t, autoConn, "SELECT count(*) FROM simple", "1")
 
 	// 覆盖模式（replace）：改坏 simple 数据，重跑 replace，应覆盖恢复为源数据
 	migrationExec(t, autoConn, "UPDATE simple SET n = 999")
@@ -415,11 +459,62 @@ func testDatabaseMigration(t *testing.T, name, addr string) {
 			}}),
 		}
 	}
-	wantOK(s.do([]string{"db", "import-csv", dest.ID, restoreDB}, csvReq("skip"), ""))
+	skipped := s.do([]string{"db", "import-csv", dest.ID, restoreDB}, csvReq("skip"), "")
+	wantOK(skipped)
+	var counts dbx.ImportResult
+	if json.Unmarshal(skipped.Data, &counts) != nil || counts.ReadRows != 2 || counts.Rows != 1 || counts.Skipped != 1 {
+		t.Fatalf("CSV 计数错误 %s", skipped.Data)
+	}
 	checkMigrationValue(t, restoreConn, "SELECT n FROM simple WHERE id=1", "7")
 	checkMigrationValue(t, restoreConn, "SELECT n FROM simple WHERE id=3", "30")
-	wantOK(s.do([]string{"db", "import-csv", dest.ID, restoreDB}, csvReq("replace"), ""))
+	replaced := s.do([]string{"db", "import-csv", dest.ID, restoreDB}, csvReq("replace"), "")
+	wantOK(replaced)
+	var mixed dbx.ImportResult
+	if json.Unmarshal(replaced.Data, &mixed) != nil || !mixed.Mixed || mixed.ReadRows != 2 {
+		t.Fatalf("覆盖计数错误 %s", replaced.Data)
+	}
 	checkMigrationValue(t, restoreConn, "SELECT n FROM simple WHERE id=1", "100")
+	// 真实驱动的 COPY / LOAD DATA 错误通过桌面协议保存后，正文和缓存列表都不能回显单元格。
+	const marker = "private_csv_review_marker"
+	if err := os.WriteFile(csvFile, []byte("id,n\n22,"+marker+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	failedCSV := s.do([]string{"db", "import-csv", dest.ID, restoreDB}, csvReq("fail"), "")
+	if failedCSV.OK || !bytes.Contains(failedCSV.ErrorDetail, []byte("csv-write")) || bytes.Contains(failedCSV.ErrorDetail, []byte(marker)) {
+		t.Fatalf("CSV 驱动失败未返回安全分类：%s", failedCSV.ErrorDetail)
+	}
+	checkMigrationValue(t, restoreConn, "SELECT count(*) FROM simple WHERE id=22", "0")
+	record := migrationJSON(map[string]any{"id": "csv-e2e", "operation": "db import-csv", "status": "failed", "title": "导入 CSV 到 demo", "error": failedCSV.Error, "detail": failedCSV.ErrorDetail, "lines": failedCSV.Logs})
+	wantOK(s.do([]string{"task-history", "save"}, map[string]string{"FERRY_TASK_VALUE": record}, ""))
+	for _, args := range [][]string{{"task-history", "list"}, {"task-history", "show", "csv-e2e"}} {
+		history := s.do(args, nil, "")
+		wantOK(history)
+		if bytes.Contains(history.Data, []byte(marker)) || !bytes.Contains(history.Data, []byte("CSV 写入失败")) {
+			t.Fatalf("CSV 任务历史异常 %s", history.Data)
+		}
+	}
+	migrationExec(t, restoreConn, "CREATE TABLE review_cells(id int primary key, label text)")
+	if err := os.WriteFile(csvFile, []byte("id,label\n1,\n2,\\N\n3,\\\\N\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	nullEnv := map[string]string{dbx.PasswordEnv(dest.ID): s.pass, "FERRY_DB_REQ": migrationJSON(map[string]any{"csv": map[string]any{
+		"file": csvFile, "header": true, "table": "review_cells", "columns": []string{"id", "label"}, "nullMarker": true,
+	}})}
+	wantOK(s.do([]string{"db", "import-csv", dest.ID, restoreDB}, nullEnv, ""))
+	checkMigrationValue(t, restoreConn, "SELECT count(*) FROM review_cells WHERE id=1 AND label=''", "1")
+	checkMigrationValue(t, restoreConn, "SELECT count(*) FROM review_cells WHERE id=2 AND label IS NULL", "1")
+	checkMigrationValue(t, restoreConn, "SELECT label FROM review_cells WHERE id=3", `\N`)
+	partialSQL := dumpDir + "/partial.sql"
+	if err := os.WriteFile(partialSQL, []byte("INSERT INTO review_cells VALUES(4,'ok');\nSELECT * FROM private_review_marker;\nINSERT INTO review_cells VALUES(5,'ok');\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	importEnv["FERRY_DB_REQ"] = migrationJSON(map[string]any{"file": partialSQL, "continue": true})
+	partialWire := s.do([]string{"db", "import-sql", dest.ID, restoreDB}, importEnv, "")
+	wantError(partialWire, "部分失败")
+	if strings.Contains(strings.Join(partialWire.Logs, " "), "private_review_marker") || !strings.Contains(string(partialWire.ErrorDetail), "sql-import-partial") {
+		t.Fatal("SQL 错误泄露正文或缺少结构化失败状态")
+	}
+	checkMigrationValue(t, restoreConn, "SELECT count(*) FROM review_cells", "5")
 
 	if kind == dbx.Postgres {
 		// PG COPY ... FROM stdin 导入

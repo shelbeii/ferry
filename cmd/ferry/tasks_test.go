@@ -7,6 +7,22 @@ import (
 	"github.com/captain/ferry/internal/appdir"
 )
 
+func TestTaskHistoryCSVSafeOutput(t *testing.T) {
+	t.Setenv("FERRY_HOME", t.TempDir())
+	appdir.Reset()
+	defer appdir.Reset()
+	value := `{"id":"csv-task","operation":"db import-csv","title":"导入 CSV 到 demo","status":"failed","error":"Duplicate entry 'SYNTHETIC_VALUE'","lines":[{"msg":"SYNTHETIC_VALUE"}],"detail":{"kind":"csv-format","firstRow":31,"value":"SYNTHETIC_VALUE"}}`
+	if out, code := runCLI(t, map[string]string{"FERRY_TASK_VALUE": value}, "task-history", "save", "--json"); code != 0 {
+		t.Fatal(out)
+	}
+	for _, args := range [][]string{{"task-history", "list", "--json"}, {"task-history", "show", "csv-task", "--json"}, {"task-history", "show", "csv-task"}} {
+		out, code := runCLI(t, nil, args...)
+		if code != 0 || strings.Contains(out, "SYNTHETIC_VALUE") || !strings.Contains(out, "31") {
+			t.Fatalf("%v: %s", args, out)
+		}
+	}
+}
+
 func TestTaskHistory(t *testing.T) {
 	t.Setenv("FERRY_HOME", t.TempDir())
 	appdir.Reset()

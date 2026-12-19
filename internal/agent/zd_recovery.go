@@ -107,7 +107,9 @@ func (a *Agent) commitZD(s *proto.AppSpec, p zdPending) error {
 	if err := a.checkZDServing(s, p); err != nil {
 		return err
 	}
-	a.saveAppHealth(s.Name, sl.Unit, sl.Health)
+	if err := a.saveAppHealth(s.Name, sl.Unit, sl.Health); err != nil {
+		return fmt.Errorf("保存活动槽位的健康检查失败：%w", err)
+	}
 	return os.Remove(a.zdPendingFile(s.Name))
 }
 

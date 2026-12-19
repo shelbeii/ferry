@@ -646,6 +646,7 @@ func (e *Engine) SoftwareInstall(target string, o SoftwareOptions) (*SoftwareRes
 	plan.Ports, plan.UDPPorts, plan.PortMap = ports, udpPorts, portMap
 	plan.FixParents = fix
 	plan.AllowPublicPerms = e.Settings.Deploy.AllowPublicPerms
+	plan.AllowChanges = o.AllowChanges
 	plan.Proxy, plan.NoProxy = networkPlan.Proxy, networkPlan.NoProxy
 	if plan.System != nil {
 		plan.System.AllowChanges = o.AllowChanges
@@ -710,7 +711,11 @@ func (e *Engine) SoftwareInstall(target string, o SoftwareOptions) (*SoftwareRes
 		return nil, &PkgChangesError{Target: t.Name, Packages: c.Packages, Changes: c.Changes, Msg: r.Msg}
 	default:
 		forget()
-		return nil, &AgentError{Cmd: "swinstall", RC: r.RC, Msg: r.Msg}
+		ae := &AgentError{Cmd: "swinstall", RC: r.RC, Msg: r.Msg}
+		if seErr := extractSELinuxError(t.Name, r.Data, ae.Error()); seErr != nil {
+			return nil, seErr
+		}
+		return nil, ae
 	}
 	res := &SoftwareResult{SoftwareInstance: inst, Target: t.Name, Password: password, Public: publicMode(tpl, vars)}
 	if res.Public != "" {
@@ -1234,7 +1239,11 @@ func (e *Engine) SoftwareUnit(target, unit, container, action string, lines int)
 			return err
 		}
 		if r.RC != proto.CodeOK {
-			return &AgentError{Cmd: "swunit", RC: r.RC, Msg: r.Msg}
+			ae := &AgentError{Cmd: "swunit", RC: r.RC, Msg: r.Msg}
+			if seErr := extractSELinuxError(s.t.Name, r.Data, ae.Error()); seErr != nil {
+				return seErr
+			}
+			return ae
 		}
 		from = r.Msg
 		if len(r.Data) == 0 {

@@ -12,6 +12,7 @@ import (
 
 	"github.com/captain/ferry/internal/ai"
 	"github.com/captain/ferry/internal/config"
+	"github.com/captain/ferry/internal/filetext"
 	"github.com/captain/ferry/internal/proto"
 )
 
@@ -243,6 +244,24 @@ func (a swConfigTargetArgs) toReq(op string) (*proto.SoftwareConfigRequest, stri
 	}, label, nil
 }
 
+type softwareConfigClient interface {
+	SoftwareConfig(string, *proto.SoftwareConfigRequest) (json.RawMessage, error)
+	CheckAIReadPath(string, string) error
+}
+
+type softwareConfigDocument struct {
+	filetext.Document
+	Apply string `json:"apply"`
+}
+
+func readSoftwareDocument(client softwareConfigClient, target string, raw json.RawMessage) (softwareConfigDocument, error) {
+	var doc softwareConfigDocument
+	if err := json.Unmarshal(raw, &doc); err != nil || doc.Path == "" {
+		return doc, errors.New("无法确认软件配置文件路径，请重新读取")
+	}
+	return doc, client.CheckAIReadPath(target, doc.Path)
+}
+
 func (e *Engine) aiSoftwareConfigGet(t *config.Target) ai.Tool {
 	return ai.Tool{
 		Name:            "software_config_get",
@@ -272,18 +291,8 @@ func (e *Engine) aiSoftwareConfigGet(t *config.Target) ai.Tool {
 				return "", err
 			}
 			if op == "read" {
-				var meta struct {
-					File struct {
-						Path string `json:"path"`
-					} `json:"file"`
-				}
-				if json.Unmarshal(raw, &meta) == nil && meta.File.Path != "" {
-					if reason := ai.SensitiveRemotePath(meta.File.Path); reason != "" {
-						return "", errors.New(reason)
-					}
-					if err := e.CheckAIReadPath(t.Name, meta.File.Path); err != nil {
-						return "", err
-					}
+				if _, err := readSoftwareDocument(e, t.Name, raw); err != nil {
+					return "", err
 				}
 			}
 			return string(raw), nil
@@ -292,6 +301,10 @@ func (e *Engine) aiSoftwareConfigGet(t *config.Target) ai.Tool {
 }
 
 func (e *Engine) aiSoftwareConfigEdit(t *config.Target, conv string) ai.Tool {
+	return e.softwareConfigEditTool(t, conv, e)
+}
+
+func (e *Engine) softwareConfigEditTool(t *config.Target, conv string, client softwareConfigClient) ai.Tool {
 	type args struct {
 		swConfigTargetArgs
 		Content    string `json:"content"`
@@ -308,26 +321,21 @@ func (e *Engine) aiSoftwareConfigEdit(t *config.Target, conv string) ai.Tool {
 		if req.ID == "" {
 			return "", "", "", "", errors.New("请填写配置文件 id（先用 software_config_get 列出）")
 		}
-		raw, err := e.SoftwareConfig(t.Name, req)
+		raw, err := client.SoftwareConfig(t.Name, req)
 		if err != nil {
 			return "", "", "", "", err
 		}
-		var doc struct {
-			File struct {
-				Path     string `json:"path"`
-				ReadOnly string `json:"readOnly"`
-				Apply    string `json:"apply"`
-			} `json:"file"`
-			Content  string `json:"content"`
-			Revision string `json:"revision"`
+		doc, err := readSoftwareDocument(client, t.Name, raw)
+		if err != nil {
+			return "", "", "", "", err
 		}
-		if err := json.Unmarshal(raw, &doc); err != nil {
-			return "", "", "", "", fmt.Errorf("解析软件配置返回失败：%v", err)
+		if doc.ReadOnly != "" {
+			return "", "", "", "", fmt.Errorf("该配置文件为只读：%s", doc.ReadOnly)
 		}
-		if doc.File.ReadOnly != "" {
-			return "", "", "", "", fmt.Errorf("该配置文件为只读：%s", doc.File.ReadOnly)
+		if doc.Truncated || doc.Unsupported != "" || doc.Revision == "" {
+			return "", "", "", "", errors.New("配置无法完整读取或缺少版本，不能编辑")
 		}
-		return doc.File.Path, doc.Content, doc.Revision, doc.File.Apply, nil
+		return doc.Path, doc.Content, doc.Revision, doc.Apply, nil
 	}
 	computeNext := func(old string, a args, fill bool) (string, error) {
 		switch {
@@ -354,7 +362,7 @@ func (e *Engine) aiSoftwareConfigEdit(t *config.Target, conv string) ai.Tool {
 	}
 	return ai.Tool{
 		Name: "software_config_edit",
-		Description: "修改服务器上软件的配置文件（自动核对 revision、自动备份、校验 JSON/YAML/nginx -t，并可选立即重载/重启生效）。" +
+		Description: "修改服务器上软件的配置文件（自动核对 revision、自动备份、校验 JSON/YAML/nginx -t，可选重载或重启并检查运行状态）。" +
 			"先用 software_config_get 获取 id 与原文；优先传 old_text + new_text 做局部修改，也可传 content 整份替换。",
 		Schema: schema(map[string]any{
 			"instance":    str("Ferry 装的软件实例名"),
@@ -365,7 +373,7 @@ func (e *Engine) aiSoftwareConfigEdit(t *config.Target, conv string) ai.Tool {
 			"new_text":    str("局部修改：替换后的新片段（支持 {{secret:名字}}）"),
 			"replace_all": map[string]any{"type": "boolean", "description": "是否替换全部匹配项，默认 false"},
 			"content":     str("完整替换：新配置文件完整内容（支持 {{secret:名字}}）"),
-			"apply":       map[string]any{"type": "boolean", "description": "保存后立即重载或重启软件使配置生效"},
+			"apply":       map[string]any{"type": "boolean", "description": "保存后尝试重载或重启软件，返回运行状态"},
 		}, "id"),
 		Approve: func(ctx context.Context, in json.RawMessage) *ai.Approval {
 			var a args
@@ -406,7 +414,7 @@ func (e *Engine) aiSoftwareConfigEdit(t *config.Target, conv string) ai.Tool {
 				} else if applyMode == "restart" {
 					verb = "重启"
 				}
-				detail += "\n保存后将自动" + verb + "使配置生效。"
+				detail += "\n保存后将自动" + verb + "并检查运行状态，实际配置值仍需核实。"
 			}
 			ap := &ai.Approval{
 				Kind:   "改软件配置",
@@ -447,25 +455,41 @@ func (e *Engine) aiSoftwareConfigEdit(t *config.Target, conv string) ai.Tool {
 			saveReq.Revision = rev
 			saveReq.Content = &next
 			saveRes, err := withProgress(e, ctx, func() (any, error) {
-				return e.SoftwareConfig(t.Name, saveReq)
+				return client.SoftwareConfig(t.Name, saveReq)
 			})
 			if err != nil {
 				return "", err
 			}
-			msg := fmt.Sprintf("已保存软件配置 %s（已自动备份原文件）", fp)
-			if a.Apply {
-				applyReq, _, _ := a.toReq("apply")
-				if _, err := withProgress(e, ctx, func() (any, error) {
-					return e.SoftwareConfig(t.Name, applyReq)
-				}); err != nil {
-					return msg + "，但生效失败：" + err.Error(), err
-				}
-				msg += "，并已重载/重启生效。"
+			msg := fmt.Sprintf("已保存软件配置 %s", fp)
+			if !a.Apply {
+				return msg, nil
 			}
-			if raw, ok := saveRes.(json.RawMessage); ok && len(raw) > 0 {
-				return msg + "\n" + string(raw), nil
+			// 不能重新读取后应用最新版本，它可能是其他操作者刚写入的配置。
+			raw, _ := saveRes.(json.RawMessage)
+			var saved filetext.Document
+			if json.Unmarshal(raw, &saved) != nil || saved.Revision == "" || saved.Path != fp {
+				return "", fmt.Errorf("%s，但无法确认保存后的版本，未执行重载或重启，请核对文件", msg)
 			}
-			return msg, nil
+			applyReq, _, err := a.toReq("apply")
+			if err != nil {
+				return "", err
+			}
+			applyReq.Revision = saved.Revision
+			res, err := withProgress(e, ctx, func() (any, error) {
+				return client.SoftwareConfig(t.Name, applyReq)
+			})
+			if err != nil {
+				return "", fmt.Errorf("%s，但重载或重启未确认成功，请勿重复编辑：%w", msg, err)
+			}
+			raw, _ = res.(json.RawMessage)
+			var result struct {
+				Message  string `json:"message"`
+				Revision string `json:"revision"`
+			}
+			if json.Unmarshal(raw, &result) != nil || result.Message == "" || result.Revision != saved.Revision {
+				return "", fmt.Errorf("%s，但无法核对命令结果或版本，请检查运行状态", msg)
+			}
+			return msg + "。" + result.Message, nil
 		},
 	}
 }

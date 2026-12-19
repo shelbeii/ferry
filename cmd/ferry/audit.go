@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/csv"
 	"encoding/json"
 	"errors"
@@ -97,14 +98,22 @@ func auditExportEnvCmd(c *cli, cio *cliIO, js *ui.JSON, fail func(error) int) in
 }
 
 // auditLocalCmd ferry audit --local：这台电脑上记的（不用读项目配置）。
-func auditLocalCmd(c *cli, js *ui.JSON, fail func(error) int) int {
+func localPage(ctx context.Context, c *cli, js *ui.JSON, q proto.AuditQuery, project, target string) (proto.AuditPage, error) {
+	var preview func([]proto.AuditEntry)
+	if js != nil && c.has("audit-preview") && c.flags["out"] == "" {
+		preview = func(rows []proto.AuditEntry) { js.Emit("audit-preview", map[string]any{"data": rows}) }
+	}
+	return engine.LocalAuditPageContext(ctx, q, project, target, preview)
+}
+
+func auditLocalCmd(ctx context.Context, c *cli, js *ui.JSON, fail func(error) int) int {
 	q, err := auditQuery(c)
 	if err != nil {
 		return fail(err)
 	}
 	if q.Page {
 		return auditPageCmd(c, q, func(q proto.AuditQuery) (proto.AuditPage, error) {
-			return engine.LocalAuditPage(q, c.flags["project"], c.flags["target"])
+			return localPage(ctx, c, js, q, c.flags["project"], c.flags["target"])
 		}, js, fail)
 	}
 	list, err := engine.LocalAuditLog(q, c.flags["project"], c.flags["target"])
@@ -141,7 +150,7 @@ func auditCmd(c *cli, e *engine.Engine, js *ui.JSON, fail func(error) int) int {
 	if c.has("local") {
 		if q.Page {
 			return auditPageCmd(c, q, func(q proto.AuditQuery) (proto.AuditPage, error) {
-				return engine.LocalAuditPage(q, e.File.Project, c.pos[0])
+				return localPage(e.Ctx, c, js, q, e.File.Project, c.pos[0])
 			}, js, fail)
 		}
 		list, err = engine.LocalAuditLog(q, e.File.Project, c.pos[0])

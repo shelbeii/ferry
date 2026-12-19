@@ -24,6 +24,7 @@ type BackupOptions struct {
 	IncludeFiles bool   // status：同时返回所有备份文件列表
 	ExpectedSHA  string
 	RestoreID    string
+	RetryPolicy  string
 }
 
 // Backup 数据备份：status 查看、on 打开（之后服务器上按时备份）、off 关闭、run 现在备份、list 列出备份文件、
@@ -49,7 +50,7 @@ func (e *Engine) Backup(target, action string, o BackupOptions) (proto.BackupSta
 	if err != nil {
 		return out, err
 	}
-	spec := proto.BackupSpec{Action: action, Project: e.File.Project, Target: t.Name, Host: t.Host, Items: items, Name: o.Name, File: o.File, Force: o.Force && o.RestoreID != "", ExpectedSHA: o.ExpectedSHA, RestoreID: o.RestoreID, IncludeFiles: o.IncludeFiles}
+	spec := proto.BackupSpec{RetryPolicy: o.RetryPolicy, Action: action, Project: e.File.Project, Target: t.Name, Host: t.Host, Items: items, Name: o.Name, File: o.File, Force: o.Force && o.RestoreID != "", ExpectedSHA: o.ExpectedSHA, RestoreID: o.RestoreID, IncludeFiles: o.IncludeFiles}
 	id, err := e.backupIdentity(&spec, o.Identity)
 	if err != nil {
 		return out, err

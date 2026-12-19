@@ -176,10 +176,12 @@ func (a *Agent) zdSwitch(s *proto.AppSpec, id, prev string, hooks bool) (string,
 	started := a.Sys.Now() // 这次运行从这时开始（看日志从这里看起；不是切过去的时间）
 	if err := a.Sys.Systemctl("restart", sl.Unit); err != nil {
 		a.diag(&spec, sl.Unit)
+		a.appSELinuxDiag("deploy", &spec, sl.Unit)
 		return failed(err.Error())
 	}
 	if err := a.waitReady(&spec, sl.Unit); err != nil {
 		a.diag(&spec, sl.Unit)
+		a.appSELinuxDiag("deploy", &spec, sl.Unit)
 		return failed(err.Error())
 	}
 	// 改入口之前先记下新旧槽位。任何无法确认的路由都不能靠停止新进程来“回滚”。
@@ -230,8 +232,12 @@ func (a *Agent) zdSwitch(s *proto.AppSpec, id, prev string, hooks bool) (string,
 		if err := a.Sys.Systemctl("stop", oldUnit); err != nil || isRunning(a.Sys.UnitProps(oldUnit)) {
 			return uncertain("路由待核实，旧单元未确认停止：" + oldUnit)
 		}
-		a.Sys.Systemctl("disable", oldUnit)
-		a.removeBootTimer(oldUnit) // 开机延迟启动的定时器跟着运行中的槽位
+		if err := a.removeManagedTimer(bootTimer(oldUnit)); err != nil {
+			return uncertain("清理旧槽位延迟定时器失败：" + err.Error())
+		}
+		if err := a.Sys.Systemctl("disable", oldUnit); err != nil {
+			return uncertain("停用旧槽位自启失败：" + err.Error())
+		}
 	}
 	for _, c := range s.Conflict {
 		if isRunning(a.Sys.UnitProps(c)) {
@@ -242,8 +248,12 @@ func (a *Agent) zdSwitch(s *proto.AppSpec, id, prev string, hooks bool) (string,
 			a.info(proto.EvInfo, s.Name, "已取消 %s 的开机自启", c)
 		}
 	}
-	a.autostart(s, sl.Unit)
-	a.markStopped(s.Name, false)
+	if err := a.autostart(s, sl.Unit); err != nil {
+		return uncertain("新槽位自启设置失败：" + err.Error())
+	}
+	if err := a.markStopped(s.Name, false); err != nil {
+		return uncertain(err.Error())
+	}
 	if prev != "" && prev != id {
 		a.rotateLogs(s, prev)
 	}
@@ -323,20 +333,24 @@ func (a *Agent) zdProxy(s *proto.AppSpec, port int) error {
 
 // leaveZD 以前用过不停机发布、现在不用了：停掉两个槽位的单元和前面的 nginx，删掉它们，running 链接、slots 都去掉，
 // 接下来按普通方式部署（会停机）。单元名在 slot 文件里（现在的配置里已经没有了）。
-func (a *Agent) leaveZD(s *proto.AppSpec) {
+func (a *Agent) leaveZD(s *proto.AppSpec) error {
 	st, ok := a.readZD(s.Name)
 	if !ok || s.ZD != nil {
-		return
+		return nil
 	}
 	a.info(proto.EvInfo, s.Name, "去掉了 zeroDowntime：停掉两个槽位，按普通方式部署")
 	for _, u := range append(st.Units, st.Proxy) {
 		if u == "" {
 			continue
 		}
+		if u != s.Unit {
+			if err := a.removeManagedTimer(bootTimer(u)); err != nil {
+				return fmt.Errorf("清理旧槽位延迟定时器失败：%w", err)
+			}
+		}
 		a.Sys.Systemctl("stop", u)
 		if u != s.Unit {
 			a.Sys.Systemctl("disable", u)
-			a.removeBootTimer(u)
 			os.Remove(a.unitPath(u))
 		}
 	}
@@ -346,4 +360,5 @@ func (a *Agent) leaveZD(s *proto.AppSpec) {
 	}
 	os.RemoveAll(filepath.Join(a.appDir(s.Name), "slots"))
 	os.Remove(a.zdFile(s.Name))
+	return nil
 }

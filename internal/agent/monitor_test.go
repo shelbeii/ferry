@@ -14,6 +14,15 @@ import (
 	"github.com/captain/ferry/internal/proto"
 )
 
+func mustLoadMonitor(t *testing.T, a *Agent) (monitorConfig, monitorState) {
+	t.Helper()
+	cfg, st, err := a.loadMonitor()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg, st
+}
+
 func TestMonitorAlertsOnChange(t *testing.T) {
 	f := newFake(t)
 	ferryDir := t.TempDir()
@@ -57,7 +66,7 @@ func TestMonitorAlertsOnChange(t *testing.T) {
 	}
 
 	// 不是部署引起的重启：一次性的提醒
-	_, st := a.loadMonitor()
+	_, st := mustLoadMonitor(t, a)
 	st.UnitSince[unit] = "Sun 2026-10-25 10:00:00 CST"
 	a.saveMonitor(nil, &st)
 	a.monitorRun(send) // fake 的 Since 是空的：不算
@@ -66,7 +75,7 @@ func TestMonitorAlertsOnChange(t *testing.T) {
 	}
 	// 启动时间只精确到秒：同一秒里重启过，按主进程号看出来
 	f.units[unit].since, f.units[unit].pid = "Sun 2026-10-25 10:00:00 CST", 100
-	_, st = a.loadMonitor()
+	_, st = mustLoadMonitor(t, a)
 	st.UnitSince[unit] = "Sun 2026-10-25 10:00:00 CST" // 老版本记的只有启动时间：时间没变，不算
 	a.saveMonitor(nil, &st)
 	a.monitorRun(send)
@@ -85,7 +94,7 @@ func TestMonitorAlertsOnChange(t *testing.T) {
 
 	// 状态：开着、发到哪
 	a.req.Monitor = &proto.MonitorSpec{Action: "status", Project: "shop", Target: "prod"}
-	cfg, st := a.loadMonitor()
+	cfg, st := mustLoadMonitor(t, a)
 	s := a.monitorStatus(cfg, st, "shop/prod")
 	if !s.On || s.IntervalMin != 5 || s.Channels[0] != "群" || s.LastRun.IsZero() {
 		t.Fatalf("%+v", s)

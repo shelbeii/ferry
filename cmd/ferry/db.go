@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -19,7 +18,7 @@ import (
 	"github.com/captain/ferry/internal/engine"
 	"github.com/captain/ferry/internal/proto"
 	"github.com/captain/ferry/internal/safe"
-	"github.com/captain/ferry/internal/secret"
+
 	"github.com/captain/ferry/internal/settings"
 	"github.com/captain/ferry/internal/ui"
 )
@@ -40,7 +39,7 @@ func waitBgAudit(timeout time.Duration) {
 
 // 「数据库」：保存的数据库连接，浏览、查询、改数据、建表改表、导出（桌面版左下角）。
 //
-//	ferry db list | save | remove <连接> | test | close [<连接>] | creds（从服务器上读数据库的账号密码）
+//	ferry db list | cleanup-credentials | save | remove <连接> | test | close [<连接>] | creds（从服务器上读数据库的账号密码）
 //	ferry db info|databases <连接>
 //	ferry db tables <连接> <库>
 //	ferry db table|rows|count|apply|design|op|exec|query|export|dump|migrate-plan|migrate-run <连接> <库>
@@ -72,6 +71,7 @@ type dbReq struct {
 	Op              string       `json:"op"`
 	Args            []string     `json:"args"`
 	Format          string       `json:"format"`
+	NullMarker      bool         `json:"nullMarker"`
 	Out             string       `json:"out"`
 	Preview         bool         `json:"preview"`
 	Max             int          `json:"max"`
@@ -89,8 +89,8 @@ type dbReq struct {
 	File         string         `json:"file"`         // import-sql：SQL 文件
 	Continue     bool           `json:"continue"`     // import-sql：出错后接着执行
 	BatchInserts bool           `json:"batchInserts"` // import-sql：合并连续的单行 INSERT
-	StartOffset  int64          `json:"startOffset"`  // import-sql：从上次成功的字节偏移继续执行
-	CSV          *dbx.CSVImport `json:"csv"`          // csv-preview、import-csv
+	StartOffset  int64          `json:"startOffset"`
+	CSV          *dbx.CSVImport `json:"csv"` // csv-preview、import-csv
 	Migration    *struct {
 		TargetConn string `json:"targetConn"`
 		dbx.MigrationOptions
@@ -125,12 +125,12 @@ type dbReq struct {
 
 func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Settings, fail func(error) int) int {
 	if len(c.pos) == 0 {
-		return fail(errors.New("用法：ferry db list | save | remove | test | info | databases | tables | table | rows | count | query | apply | design | op | exec | export | close | redis-keys | redis-get | redis-edit | redis-cmd"))
+		return fail(errors.New("用法：ferry db list | cleanup-credentials | save | remove | test | info | databases | tables | table | rows | count | query | apply | design | op | exec | export | close | redis-keys | redis-get | redis-edit | redis-cmd"))
 	}
 	sub := c.pos[0]
 	args := c.pos[1:]
 	// 只给桌面版用：编程软件能执行命令，不这样的话它直接 ferry db exec 就绕过了「允许 AI 查询 / 修改」和确认
-	if !cio.served && sub != "list" && sub != "close" {
+	if !cio.served && sub != "list" && sub != "close" && sub != "cleanup-credentials" {
 		return fail(errors.New("ferry db 只能由 Ferry 桌面版调用：请在 Ferry 左下角的「数据库」里操作（编程软件请用 Ferry 的 MCP 工具 db_query、db_execute 等，改动要用户确认）"))
 	}
 	out := func(data any) int {
@@ -183,7 +183,7 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 				return v, true, nil
 			}
 			if cn.SavePassword {
-				v, ok, err := secret.Get(dbx.PasswordAccount(cn.ID))
+				v, ok, err := dbx.StoredPassword(cn.ID, false)
 				if err != nil {
 					return "", false, err
 				}
@@ -445,11 +445,17 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 		rep.Info("迁移完成，已提交 %d 张表、%d 行", len(r.Completed), r.Rows)
 		return out(r)
 	case "list":
-		cs, err := dbx.List()
+		cs, status, err := dbx.ListWithCleanup()
 		if err != nil {
 			return fail(err)
 		}
-		return out(map[string]any{"connections": cs, "opened": dbx.Default.Opened()})
+		return out(map[string]any{"connections": cs, "opened": dbx.Default.Opened(), "pendingCount": status.PendingCount})
+	case "cleanup-credentials":
+		status, err := dbx.RetryCredentialCleanup()
+		if err != nil {
+			return fail(err)
+		}
+		return out(status)
 	case "save":
 		cn, err := connFromEnv()
 		if err != nil {
@@ -462,7 +468,7 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 		if v := cio.getenv("FERRY_DB_NEW_AI_PASSWORD"); v != "" {
 			aiPw = &v
 		}
-		saved, err := dbx.Save(*cn, pw, aiPw)
+		saved, err := dbx.SaveWithStatus(*cn, pw, aiPw)
 		if err != nil {
 			return fail(err)
 		}
@@ -472,11 +478,15 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 		if len(args) == 0 {
 			return fail(errors.New("用法：ferry db remove <连接 ID>"))
 		}
-		dbx.Default.Close(args[0])
-		if err := dbx.Remove(args[0]); err != nil {
+		status, err := dbx.RemoveWithStatus(args[0])
+		if err != nil {
 			return fail(err)
 		}
-		return out(map[string]any{"removed": args[0]})
+		dbx.Default.Close(args[0])
+		return out(struct {
+			Removed string `json:"removed"`
+			dbx.CleanupStatus
+		}{args[0], status})
 	case "creds":
 		if req.Via == nil || req.Cred == nil {
 			return fail(errors.New("FERRY_DB_REQ 里要有 via、cred"))
@@ -531,7 +541,7 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 		if cn.AI && cn.AIUser != "" {
 			aiPw := cio.getenv("FERRY_DB_NEW_AI_PASSWORD")
 			if aiPw == "" && cn.ID != "" {
-				if v, ok, err := secret.Get(dbx.AIPasswordAccount(cn.ID)); err == nil && ok {
+				if v, ok, err := dbx.StoredPassword(cn.ID, true); err == nil && ok {
 					aiPw = v
 				}
 			}
@@ -902,7 +912,7 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 		if strings.TrimSpace(req.Out) == "" {
 			return fail(errors.New("没有选保存到哪里"))
 		}
-		r, err := cl.Export(ctx, db, dbx.ExportOptions{Format: req.Format, Out: req.Out, Schema: req.Schema, Table: req.Table, Query: req.SQL, Browse: req.browse()},
+		r, err := cl.Export(ctx, db, dbx.ExportOptions{Format: req.Format, NullMarker: req.NullMarker, Out: req.Out, Schema: req.Schema, Table: req.Table, Query: req.SQL, Browse: req.browse()},
 			func(n int64) { rep.Info("已导出 %d 行", n) })
 		if err != nil {
 			return fail(err)
@@ -1037,25 +1047,19 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 		r, err := cl.ImportSQL(ctx, db, opts, func(done, total, n int64) {
 			rep.Progress(fmt.Sprintf("已执行 %d 条语句", n), done, total)
 		})
-		if err == nil && r.Stopped {
-			err = errors.New("中途出错停下了")
+		if r != nil {
+			for _, e := range r.Errors {
+				rep.Warn("%s执行失败", e.StatementLabel())
+			}
+			if err == nil && (r.Failed > 0 || r.Stopped) {
+				err = &dbx.ImportSQLStoppedError{Result: *r}
+			}
 		}
 		auditDB("执行 SQL 文件 "+req.File, err)
-		var stopped *dbx.ImportSQLStoppedError
-		if errors.As(err, &stopped) {
+		if err != nil {
 			return fail(err)
 		}
-		if err != nil && !(r != nil && r.Stopped) {
-			return fail(err)
-		}
-		for _, e := range r.Errors {
-			rep.Warn("%s（%s）出错：%s", e.StatementLabel(), e.SQL, e.Error)
-		}
-		if r.Stopped {
-			e := r.Errors[len(r.Errors)-1]
-			return fail(&dbx.ImportSQLStoppedError{Result: *r, Cause: fmt.Errorf("%s出错：%s", e.StatementLabel(), e.Error)})
-		}
-		rep.Info("执行了 %d 条语句%s", r.Stmts, map[bool]string{true: fmt.Sprintf("，%d 条出错", r.Failed), false: ""}[r.Failed > 0])
+		rep.Info("执行了 %d 条语句，提交结果以数据库为准", r.Stmts)
 		return out(r)
 	case "import-csv": // 把 CSV 导进一张表（一个事务，失败全部撤回）
 		if req.CSV == nil || req.CSV.File == "" {
@@ -1063,13 +1067,13 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 		}
 		rep.Step("把 %s 导进 %s", req.CSV.File, req.CSV.Table)
 		r, err := cl.ImportCSV(ctx, db, *req.CSV, func(done, total, n int64) {
-			rep.Progress(fmt.Sprintf("已导入 %d 行", n), done, total)
+			rep.Progress(fmt.Sprintf("已处理 %d 行", n), done, total)
 		})
 		auditDB(fmt.Sprintf("把 CSV %s 导进表 %s", req.CSV.File, req.CSV.Table), err)
 		if err != nil {
 			return fail(err)
 		}
-		rep.Info("导入了 %d 行", r.Rows)
+		rep.Info("%s", r.CSVSummary())
 		return out(r)
 	case "routines":
 		rs, err := cl.Routines(ctx, db)
@@ -1124,9 +1128,8 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 			return fail(err)
 		}
 		rep.Step("备份 %s / %s 到 %s", cn.Name, db, p)
-		r, err := cl.Dump(ctx, db, dbx.DumpOptions{Out: p, Data: true}, func(msg string) { rep.Info("%s", msg) })
+		r, err := cl.Dump(ctx, db, dbx.DumpOptions{Out: p, Data: true, Backup: true}, func(msg string) { rep.Info("%s", msg) })
 		if err != nil {
-			os.Remove(p) // 没备份完的不留
 			return fail(err)
 		}
 		return out(map[string]any{"path": p, "result": r})
@@ -1140,6 +1143,9 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 		r, err := cl.Dump(ctx, db, dbx.DumpOptions{Out: req.Out, Schema: req.Schema, Tables: req.Tables, Data: req.Data}, func(msg string) { rep.Info("%s", msg) })
 		if err != nil {
 			return fail(err)
+		}
+		for _, n := range r.Omissions {
+			rep.Warn("未导出 %s", n)
 		}
 		return out(r)
 	}

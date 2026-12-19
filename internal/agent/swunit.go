@@ -65,6 +65,11 @@ func (a *Agent) swunitService(unit, action string, n int) int {
 	if err := a.Sys.Systemctl(action, unit); err != nil {
 		a.fail(proto.EvFail, unit, "%v", err)
 		a.serviceDiag(unit)
+		if action != "stop" {
+			if seBlock := a.unitSELinuxDiag("swunit", unit); seBlock != nil {
+				return a.result(proto.CodeFailed, err.Error(), proto.FailDetail{SELinux: seBlock})
+			}
+		}
 		return a.result(proto.CodeFailed, err.Error(), nil)
 	}
 	// 等它进入目标状态（最多 30 秒）：Type=simple 服务在 systemctl 返回瞬间可能仍是 active/running 随即退出，
@@ -81,6 +86,9 @@ func (a *Agent) swunitService(unit, action string, n int) int {
 		case action != "stop" && (p.Active == "failed" || p.Active == "inactive" || p.Sub == "auto-restart"): // auto-restart：起来又退出，正在反复重启
 			a.fail(proto.EvCrash, unit, "没有起来（%s/%s）", p.Active, p.Sub)
 			a.serviceDiag(unit)
+			if seBlock := a.unitSELinuxDiag("swunit", unit); seBlock != nil {
+				return a.result(proto.CodeFailed, unit+" 没有起来", proto.FailDetail{SELinux: seBlock})
+			}
 			return a.result(proto.CodeFailed, unit+" 没有起来", nil)
 		case action != "stop" && p.Active == "active" && p.Sub != "auto-restart":
 			if p.Sub != "running" {
@@ -91,6 +99,9 @@ func (a *Agent) swunitService(unit, action string, n int) int {
 			if pid0 != 0 && p.PID != 0 && p.PID != pid0 {
 				a.fail(proto.EvCrash, unit, "启动后主进程发生变化（PID %d → %d）", pid0, p.PID)
 				a.serviceDiag(unit)
+				if seBlock := a.unitSELinuxDiag("swunit", unit); seBlock != nil {
+					return a.result(proto.CodeFailed, unit+" 没有起来", proto.FailDetail{SELinux: seBlock})
+				}
 				return a.result(proto.CodeFailed, unit+" 没有起来", nil)
 			}
 			if stableAt.IsZero() {

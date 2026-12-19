@@ -139,7 +139,7 @@ func TestRolloutOnceBeforeSwitchSerializesCanaryGt1AndDrainsOnRevert(t *testing.
 		if _, ok := reverted.Load(p); ok {
 			id = "r0"
 		}
-		return []proto.AppStatus{{Name: "api", Active: "active", Current: &proto.ReleaseMeta{ID: id}}}, nil
+		return []proto.AppStatus{{Name: "api", Active: "active", Current: &proto.ReleaseMeta{ID: id}, ProbeState: proto.ProbeNone}}, nil
 	}
 	origSwitch, origHealth, origRevert, origDrain, origWait := switchOne, healthOf, revertOne, drainExec, drainWait
 	t.Cleanup(func() {

@@ -140,6 +140,8 @@ const usage = `ferry —— 后端 / 前端部署工具
   port     disable <目标> [--restart-docker]   关闭正在运行的防火墙（开机不再启动，规则留着）
   port     install <目标> <类型> [--enable] [--allow 80,443/tcp] [--restart-docker] [--network auto|local|server]   安装防火墙（firewalld / ufw / nftables / iptables）
   port     uninstall <目标> <类型> [--purge] [--flush-rules] [--restart-docker]   卸载防火墙（需实时身份认证后方可卸载）
+  selinux  [status] <目标> [--avc] | permissive|enforcing <目标> [--temp] [-y] | sync <目标> [-y] | fix <目标> --spec <JSON> [--allow-changes] [-y]
+                                查看或快捷处理服务器 SELinux 模式、重启配置错配与策略标签
   forward  <目标> <端口> [--host 地址 | --container 名字]   这台电脑上开一个端口（127.0.0.1），经 SSH 转到服务器那边，
                                 服务器不用放行端口（打开控制台、管理面板用）；forward list | close [本机端口] | probe <目标> <端口>…
   who      <目标>               服务器上连着的 SSH：登录用户、来源 IP、连上的时间、在干什么
@@ -205,7 +207,7 @@ var valueFlags = map[string]bool{"pid": true, "c": true, "config": true, "to": t
 	"release": true, "run": true, "log": true, "java": true, "arch": true, "nginx": true, "nginx-version": true,
 	"version": true, "channel": true, "component": true, "name": true, "dir": true, "port": true, "console-port": true, "memory": true, "grep": true, "context": true, "line": true, "unit": true, "container": true, "host": true, "vhost": true,
 	"variant": true, "package": true, "user": true, "java-dir": true, "in": true, "set": true, "cols": true, "rows": true, "kill": true, "conv": true, "scope": true, "mode": true, "decide": true, "approval": true, "days": true, "max-mb": true, "keep": true, "target": true, "network": true, "model": true, "effort": true, "rewind": true, "out": true, "create-user": true, "note": true, "timeout": true, "allow": true, "id": true, "notify": true, "interval": true, "disk": true, "cert-days": true, "mem": true, "load": true, "ping": true, "keep-files": true, "query": true,
-	"batch": true, "canary": true, "observe": true, "on-failure": true, "kind": true, "actor": true, "project": true, "action": true, "snapshot": true, "app": true, "restore-id": true,
+	"batch": true, "canary": true, "observe": true, "on-failure": true, "kind": true, "actor": true, "project": true, "action": true, "snapshot": true, "app": true, "restore-id": true, "retry-policy": true,
 	"conf": true, "owner": true, "method": true, "challenge-id": true, "service": true, "spec": true, "var": true,
 	"range": true, "reason": true, "inode": true, "local-port": true, "depth": true, "source": true,
 	"streams": true, "duration": true}
@@ -213,6 +215,9 @@ var valueFlags = map[string]bool{"pid": true, "c": true, "config": true, "to": t
 // repeatFlags 可以写几次的选项：值按行连起来
 var repeatFlags = map[string]bool{"conf": true, "var": true}
 var boolFlags = map[string]bool{
+	"require-upload":       true,
+	"with-files":           true,
+	"audit-preview":        true,
 	"share-data":           true,
 	"auto-confirm-warning": true,
 	"auto-confirm-danger":  true,
@@ -229,7 +234,7 @@ var boolFlags = map[string]bool{
 	"no-rollback": true, "accept-new-host-key": true, "units": true, "h": true, "help": true, "f": true, "follow": true, "file": true, "write": true, "move": true, "from-env": true, "from-stdin": true, "include-direct-db": true, "runs": true, "dry-run": true, "check": true, "keep-perms": true,
 	"public": true, "purge": true, "flush-rules": true, "overwrite": true, "lower-case-tables": true, "main-log": true, "latest": true, "case": true, "all-files": true, "grep-all": true, "all": true, "keep-choice": true, "interrupt": true, "changes": true, "restart-docker": true,
 	"local": true, "fix-parents": true, "allow-changes": true, "major": true, "password": true, "default-key": true, "loaded-mark": true, "background": true, "sign": true, "force": true,
-	"ai": true, "restart": true, "tls": true, "page": true, "facets": true, "preview-page": true, "all-targets": true, "no-restart": true, "enable": true, "block": true, "parallel": true, "tail": true, "strict": true,
+	"ai": true, "restart": true, "tls": true, "page": true, "facets": true, "preview-page": true, "all-targets": true, "no-restart": true, "enable": true, "block": true, "parallel": true, "tail": true, "strict": true, "temp": true, "avc": true,
 }
 
 func parseArgs(argv []string) (*cli, error) {
@@ -460,7 +465,7 @@ func run(argv []string, cio *cliIO) int {
 		return sshConfigCmd(c, cio, js, fail)
 	case cmd == "db":
 		return dbCmd(c, cio, js, con, st, fail)
-	case cmd == "forward" && len(c.pos) > 0 && (c.pos[0] == "list" || c.pos[0] == "close" || c.pos[0] == "reach"):
+	case cmd == "forward" && len(c.pos) > 0 && (c.pos[0] == "list" || c.pos[0] == "drain" || c.pos[0] == "close" || c.pos[0] == "reach"):
 		return forwardCmd(c, cio, nil, js, con, fail)
 	case cmd == "ai-key":
 		return aiKeyCmd(c, cio, js, con, st, fail)
@@ -485,7 +490,7 @@ func run(argv []string, cio *cliIO) int {
 	case cmd == "audit" && c.flags["out"] != "" && cio.getenv("FERRY_AUDIT_CSV") != "":
 		return auditExportEnvCmd(c, cio, js, fail)
 	case cmd == "audit" && len(c.pos) == 0 && c.has("local"):
-		return auditLocalCmd(c, js, fail)
+		return auditLocalCmd(cio.ctx, c, js, fail)
 	case cmd == "mcp-tools":
 		return mcpToolsCmd(cio, js)
 	case cmd == "task-history":
@@ -1090,6 +1095,8 @@ func run(argv []string, cio *cliIO) int {
 
 	case "port":
 		return portCmd(c, cio, e, js, con, fail)
+	case "selinux":
+		return selinuxCmd(c, e, js, con, fail)
 
 	case "forward":
 		return forwardCmd(c, cio, e, js, con, fail)
@@ -1139,7 +1146,7 @@ const logsLoadedMark = "\x00ferry:loaded"
 
 // connCommands 对「新建连接」保存的服务器能用的命令（它们只登录，不装 agent）。
 var connCommands = map[string]bool{"software": true, "terminal": true, "files": true, "trust": true, "hostkey": true, "secret": true,
-	"pool": true, "disconnect": true, "validate": true, "inspect": true, "ai": true, "probe": true, "who": true, "server-info": true, "server-time": true, "speedtest": true, "forward": true}
+	"pool": true, "disconnect": true, "validate": true, "inspect": true, "ai": true, "probe": true, "who": true, "server-info": true, "server-time": true, "speedtest": true, "forward": true, "selinux": true}
 
 // filesCmd ferry files ls|search|size|preview|save|mkdir|mkfile|chmod|mv|rm|upload|download|compress|extract <目标> …
 func filesCmd(e *engine.Engine, c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, fail func(error) int) int {
@@ -1681,7 +1688,11 @@ func printPreflight(con *ui.Console, p *proto.Preflight) {
 	fmt.Printf("系统      %s（内核 %s，%s）\n", p.OS, p.Kernel, p.Arch)
 	fmt.Printf("systemd   %d\n", p.Systemd)
 	if p.SELinux != "" {
-		fmt.Printf("SELinux   %s\n", p.SELinux)
+		if p.SELinuxInfo != nil && p.SELinuxInfo.Config != "" {
+			fmt.Printf("SELinux   %s（配置文件：%s）\n", p.SELinux, p.SELinuxInfo.Config)
+		} else {
+			fmt.Printf("SELinux   %s\n", p.SELinux)
+		}
 	}
 	fmt.Printf("剩余空间  %d MB\n", p.RootFreeMB)
 	for _, r := range p.AppRoots {

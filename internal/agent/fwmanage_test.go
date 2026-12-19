@@ -264,6 +264,8 @@ type fwMockSys struct {
 }
 
 func (m *fwMockSys) Shell(cmd string, timeout time.Duration) (string, error) {
+	m.shellMu.Lock()
+	defer m.shellMu.Unlock()
 	m.calls = append(m.calls, "sh "+cmd)
 	return m.handler(cmd)
 }

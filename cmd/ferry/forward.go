@@ -24,7 +24,8 @@ var forwardUsage = errors.New(`用法：
   ferry forward socks <目标> [--local-port 1080]
                                   动态 SOCKS5 代理（-D）：经 SSH 访问服务器内网
   ferry forward list              开着的转发（桌面版）
-  ferry forward close [<本机端口|隧道ID>]  关掉转发（不写 = 全部）
+  ferry forward drain <隧道ID>  停止接入，等待存量连接结束
+  ferry forward close [<本机端口|隧道ID>]  立即断开（不写 = 全部）
   ferry forward probe <目标> <端口>…  从这台电脑直接连服务器的这些端口，看能不能连上
   ferry forward reach <域名> <端口>  这台电脑能不能解析这个域名、连上端口
   ferry forward <目标> <端口> --vhost <域名> [--tls]   按域名转发网站（nginx 一个端口上有几个网站时）：请求里的 Host 换成域名
@@ -50,6 +51,14 @@ func forwardCmd(c *cli, cio *cliIO, e *engine.Engine, js *ui.JSON, con *ui.Conso
 	}
 	switch c.pos[0] {
 	case "list":
+		return ok(engine.Forwards())
+	case "drain":
+		if len(c.pos) != 2 {
+			return fail(forwardUsage)
+		}
+		if err := engine.DrainForward(c.pos[1]); err != nil {
+			return fail(err)
+		}
 		return ok(engine.Forwards())
 	case "close":
 		n := 0

@@ -276,12 +276,20 @@ func (e *Engine) deploy(targets []string, names []string, o DeployOptions) ([]*D
 		}
 		plans = append(plans, p)
 	}
-	if len(plans) > 1 {
+	if em := unwrapTargetStateEmitter(e.Rep); em != nil {
 		for _, p := range plans {
-			e.emitTargetState(p.t.Name, "pending", "等待中")
+			em.Emit("target-state", map[string]any{"target": p.t.Name, "phase": "pending", "msg": "等待中", "release": id})
 		}
 	}
 	git := appGits(f, plans)
+	for app, src := range git {
+		if src.Unverified != "" {
+			if f.Git.RequireClean {
+				return nil, fmt.Errorf("%s 的构建来源无法核实（git.requireClean）：%s", app, src.Unverified)
+			}
+			e.Rep.Warn("%s 的构建来源无法核实：%s", app, src.Unverified)
+		}
+	}
 	repos, _ := git.Repos()
 	for _, r := range repos {
 		if !r.Dirty {
@@ -457,9 +465,9 @@ func (e *Engine) deploy(targets []string, names []string, o DeployOptions) ([]*D
 		if len(preFailed) == 1 {
 			return merged, firstPreErr
 		}
-		return merged, fmt.Errorf("%s 失败（%v）", strings.Join(preFailed, "、"), firstPreErr)
+		return merged, fmt.Errorf("%s 失败（%w）", strings.Join(preFailed, "、"), firstPreErr)
 	}
-	return merged, fmt.Errorf("%s 失败；%v", strings.Join(preFailed, "、"), switchErr)
+	return merged, fmt.Errorf("%s 失败；%w", strings.Join(preFailed, "、"), switchErr)
 }
 
 // readyTarget 一个目标上：构建、检查产物、打包（还没连服务器做改动）。
@@ -648,6 +656,9 @@ func (e *Engine) switchTarget(p *targetPlan, u uploaded, id string, git DeployGi
 		case proto.CodeVerify:
 			return rep, fmt.Errorf("上传文件校验未通过，未改动任何应用：%s", r.Msg)
 		default:
+			if out.SELinux != nil {
+				return rep, &SELinuxBlockedError{Target: t.Name, Block: *out.SELinux, Msg: "部署失败：" + r.Msg}
+			}
 			return rep, fmt.Errorf("部署失败：%s", r.Msg)
 		}
 	}

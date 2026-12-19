@@ -29,7 +29,7 @@ func TestPlan15RolloutDrainOrderAndFailureRecovery(t *testing.T) {
 		if failSwitch[p.t.Name] == "ROLLED_BACK" {
 			id = "r0"
 		}
-		return []proto.AppStatus{{Name: "api", Current: &proto.ReleaseMeta{ID: id}, Active: "active"}}, nil
+		return []proto.AppStatus{{Name: "api", Current: &proto.ReleaseMeta{ID: id}, Active: "active", ProbeState: proto.ProbeNone}}, nil
 	}
 
 	drainExec = func(_ *Engine, host string, p *targetPlan, cmd string, _ time.Duration) error {

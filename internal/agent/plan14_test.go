@@ -69,7 +69,7 @@ func TestPlan14MetricsRetrySilenceAndMounts(t *testing.T) {
 	if rc := a.monitorRun(failSend); rc != 0 {
 		t.Fatalf("monitorRun 失败: %d %s", rc, buf.String())
 	}
-	_, st := a.loadMonitor()
+	_, st := mustLoadMonitor(t, a)
 	if len(st.Problems) == 0 {
 		t.Fatal("预期检出 /data inode >= 90% 告警")
 	}
@@ -92,7 +92,7 @@ func TestPlan14MetricsRetrySilenceAndMounts(t *testing.T) {
 	if len(delivered) != 1 || !strings.Contains(strings.Join(delivered[0].Lines, " "), "inode") {
 		t.Fatalf("第二轮应补发首轮失败的 inode 告警: %+v", delivered)
 	}
-	_, st2 := a.loadMonitor()
+	_, st2 := mustLoadMonitor(t, a)
 	if len(st2.Pending) != 0 {
 		t.Fatalf("补发成功后 Pending 应清空: %+v", st2.Pending)
 	}

@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"path"
@@ -111,7 +112,21 @@ func (e *Engine) Control(target string, names []string, action string) ([]proto.
 				return ErrCanceled
 			}
 		}
-		return s.callData("control", &proto.Request{Apps: specs, Action: action, LockWaitSec: 300}, &out)
+		r, err := s.call("control", &proto.Request{Apps: specs, Action: action, LockWaitSec: 300})
+		if err != nil {
+			return err
+		}
+		if len(r.Data) > 0 {
+			_ = json.Unmarshal(r.Data, &out)
+		}
+		if r.RC != proto.CodeOK {
+			ae := &AgentError{Cmd: "control", RC: r.RC, Msg: r.Msg}
+			if out.SELinux != nil {
+				return &SELinuxBlockedError{Target: s.t.Name, Block: *out.SELinux, Msg: ae.Error()}
+			}
+			return ae
+		}
+		return nil
 	})
 	return out.Apps, err
 }

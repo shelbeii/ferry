@@ -57,6 +57,7 @@ type ForwardInfo struct {
 	Config     string    `json:"config"`
 	Since      time.Time `json:"since"`
 	Active     int       `json:"active"` // 正在转发的连接
+	Draining   bool      `json:"draining,omitempty"`
 }
 
 const forwardIdle = 30 * time.Minute
@@ -77,13 +78,15 @@ type forward struct {
 	// open 重新连服务器（到服务器的连接断了时）：用的是不跟随请求取消的 Engine
 	open func() (*Tunnel, error)
 
-	reopen sync.Mutex
-	mu     sync.Mutex
-	tn     *Tunnel
-	addr   string // 解析好的服务器那边的地址
-	active int
-	last   time.Time
-	closed bool
+	reopen   sync.Mutex
+	mu       sync.Mutex
+	tn       *Tunnel
+	addr     string // 解析好的服务器那边的地址
+	active   int
+	last     time.Time
+	closed   bool
+	draining bool
+	streams  map[*forwardStream]struct{}
 }
 
 func (s ForwardSpec) kind() string {
@@ -151,6 +154,10 @@ func (e *Engine) OpenForward(spec ForwardSpec) (*ForwardInfo, error) {
 	forwards.Unlock()
 	if f != nil {
 		f.mu.Lock()
+		if f.draining && !f.closed {
+			f.mu.Unlock()
+			return nil, errors.New("隧道正在等待现有连接结束，请先断开或稍后重试")
+		}
 		ok := !f.closed
 		f.last = time.Now()
 		f.mu.Unlock()
@@ -235,6 +242,10 @@ func (e *Engine) OpenReverseForward(target, remoteHost string, remotePort int, l
 	forwards.Unlock()
 	if existing != nil {
 		existing.mu.Lock()
+		if existing.draining && !existing.closed {
+			existing.mu.Unlock()
+			return nil, errors.New("隧道正在等待现有连接结束，请先断开或稍后重试")
+		}
 		ok := !existing.closed
 		existing.last = time.Now()
 		existing.mu.Unlock()
@@ -274,43 +285,109 @@ func (e *Engine) OpenReverseForward(target, remoteHost string, remotePort int, l
 	}
 	forwards.m[key] = f
 	forwards.Unlock()
-	safe.Go("反向端口转发", func() {
-		serveReverseListener(ln, localAddr, func(delta int) {
-			f.mu.Lock()
-			f.active += delta
-			f.last = time.Now()
-			f.mu.Unlock()
-		})
-	})
+	safe.Go("反向端口转发", f.serveReverse)
 	safe.Go("端口转发空闲关闭", f.reap)
 	return f.info(), nil
 }
 
-// serveReverseListener 接受来自远端的连接并转发到本机 localAddr。
-func serveReverseListener(ln net.Listener, localAddr string, onActive func(int)) {
+// 每条转发只持有自己的流。关闭时不影响同一 SSH 连接上的其他用途。
+type forwardStream struct {
+	net.Conn
+	owner  *forward
+	cancel context.CancelFunc
+	once   sync.Once
+}
+
+func (s *forwardStream) CloseWrite() error {
+	if cw, ok := s.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
+}
+func (s *forwardStream) Close() (err error) {
+	s.once.Do(func() {
+		if s.cancel != nil {
+			s.cancel()
+		}
+		err = s.Conn.Close()
+		f := s.owner
+		f.mu.Lock()
+		delete(f.streams, s)
+		if s.cancel != nil {
+			f.active--
+			f.last = time.Now()
+		}
+		finish := f.draining && f.active == 0 && !f.closed
+		f.mu.Unlock()
+		if finish {
+			f.close()
+		}
+	})
+	return err
+}
+func (f *forward) track(c net.Conn, cancel context.CancelFunc) (net.Conn, error) {
+	f.mu.Lock()
+	if f.closed || (f.draining && cancel != nil) {
+		f.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		c.Close()
+		return nil, net.ErrClosed
+	}
+	if f.streams == nil {
+		f.streams = make(map[*forwardStream]struct{})
+	}
+	s := &forwardStream{Conn: c, owner: f, cancel: cancel}
+	f.streams[s] = struct{}{}
+	if cancel != nil {
+		f.active++
+		f.last = time.Now()
+	}
+	f.mu.Unlock()
+	return s, nil
+}
+
+func (f *forward) listenerDone() {
+	f.mu.Lock()
+	wait := f.draining && f.active > 0
+	f.mu.Unlock()
+	if !wait {
+		f.close()
+	}
+}
+func (f *forward) accept(handle func(context.Context, net.Conn)) {
+	defer f.listenerDone()
 	for {
-		rc, err := ln.Accept()
+		conn, err := f.ln.Accept()
 		if err != nil {
 			return
 		}
-		if onActive != nil {
-			onActive(1)
+		ctx, cancel := context.WithCancel(context.Background())
+		c, err := f.track(conn, cancel)
+		if err != nil {
+			return
 		}
-		safe.Go("反向转发连接", func() {
-			defer func() {
-				if onActive != nil {
-					onActive(-1)
-				}
-			}()
-			defer rc.Close()
-			lc, err := net.DialTimeout("tcp", localAddr, 10*time.Second)
-			if err != nil {
-				return
-			}
-			defer lc.Close()
-			copyTCP(rc, lc)
-		})
+		safe.Go("隧道连接", func() { defer c.Close(); handle(ctx, c) })
 	}
+}
+func (f *forward) bridge(c net.Conn, other net.Conn, err error) {
+	if err != nil {
+		return
+	}
+	r, err := f.track(other, nil)
+	if err != nil {
+		return
+	}
+	defer r.Close()
+	copyTCP(c, r)
+}
+func (f *forward) serveReverse() {
+	f.accept(func(ctx context.Context, c net.Conn) {
+		d := net.Dialer{Timeout: 10 * time.Second}
+		lc, err := d.DialContext(ctx, "tcp", f.spec.LocalAddr)
+		f.bridge(c, lc, err)
+	})
 }
 
 // OpenSocksForward 开启动态 SOCKS5 代理（-D）：本机监听 127.0.0.1:<localPort>，所有目标连接经 SSH 隧道从服务器发出。
@@ -331,6 +408,10 @@ func (e *Engine) OpenSocksForward(target string, localPort int) (*ForwardInfo, e
 	forwards.Unlock()
 	if existing != nil {
 		existing.mu.Lock()
+		if existing.draining && !existing.closed {
+			existing.mu.Unlock()
+			return nil, errors.New("隧道正在等待现有连接结束，请先断开或稍后重试")
+		}
 		ok := !existing.closed
 		existing.last = time.Now()
 		existing.mu.Unlock()
@@ -412,25 +493,15 @@ func (f *forward) dialRemoteAddr(ctx context.Context, addr string) (net.Conn, er
 }
 
 func (f *forward) serveSocks() {
-	for {
-		c, err := f.ln.Accept()
-		if err != nil {
-			return
-		}
-		f.mu.Lock()
-		f.active++
-		f.last = time.Now()
-		f.mu.Unlock()
-		safe.Go("SOCKS5 连接", func() {
-			defer func() {
-				f.mu.Lock()
-				f.active--
-				f.last = time.Now()
-				f.mu.Unlock()
-			}()
-			serveSocks5Conn(c, f.dialRemoteAddr)
+	f.accept(func(ctx context.Context, c net.Conn) {
+		serveSocks5Conn(c, func(_ context.Context, addr string) (net.Conn, error) {
+			r, err := f.dialRemoteAddr(ctx, addr)
+			if err != nil {
+				return nil, err
+			}
+			return f.track(r, nil)
 		})
-	}
+	})
 }
 
 // serveSocks5Conn 纯 Go RFC 1928 SOCKS5 服务端（仅监听本机回环，无认证，支持 IPv4 / 域名 / IPv6 CONNECT）。
@@ -607,31 +678,10 @@ func (f *forward) dial(ctx context.Context) (net.Conn, error) {
 }
 
 func (f *forward) serve() {
-	for {
-		c, err := f.ln.Accept()
-		if err != nil {
-			return
-		}
-		f.mu.Lock()
-		f.active++
-		f.last = time.Now()
-		f.mu.Unlock()
-		safe.Go("端口转发连接", func() {
-			defer func() {
-				f.mu.Lock()
-				f.active--
-				f.last = time.Now()
-				f.mu.Unlock()
-			}()
-			defer c.Close()
-			r, err := f.dial(context.Background())
-			if err != nil {
-				return
-			}
-			defer r.Close()
-			copyTCP(c, r)
-		})
-	}
+	f.accept(func(ctx context.Context, c net.Conn) {
+		r, err := f.dial(ctx)
+		f.bridge(c, r, err)
+	})
 }
 
 func copyTCP(a, b net.Conn) {
@@ -653,7 +703,21 @@ func copyTCP(a, b net.Conn) {
 // serveHTTP 按域名转发网站：nginx 按请求里的 Host 选网站，原样转 TCP 的话 Host 是本机的地址，只能看到默认站点。
 // 这里收 HTTP 请求，Host 换成网站的域名再经 SSH 发过去（WebSocket 也能用）；
 // 网站跳转到自己域名的地址、Cookie 写了域名的，换回本机的地址，不然浏览器会跳走、存不下 Cookie。
+type trackedListener struct {
+	net.Listener
+	f *forward
+}
+
+func (l trackedListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return l.f.track(c, func() {})
+}
+
 func (f *forward) serveHTTP() {
+	defer f.listenerDone()
 	vhost := f.spec.VHost
 	scheme := "http"
 	if f.spec.TLS {
@@ -664,7 +728,13 @@ func (f *forward) serveHTTP() {
 		hostPort = net.JoinHostPort(vhost, strconv.Itoa(f.spec.Port))
 	}
 	tr := &http.Transport{
-		DialContext:         func(ctx context.Context, _, _ string) (net.Conn, error) { return f.dial(ctx) },
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			c, err := f.dial(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return f.track(c, nil)
+		},
 		TLSClientConfig:     &tls.Config{ServerName: vhost, InsecureSkipVerify: true}, // 经 SSH 连服务器本机，证书多半是给域名签的或自签名的
 		MaxIdleConnsPerHost: 8,
 		IdleConnTimeout:     90 * time.Second,
@@ -705,19 +775,8 @@ func (f *forward) serveHTTP() {
 	srv := &http.Server{
 		Handler:           h,
 		ReadHeaderTimeout: 30 * time.Second,
-		ConnState: func(_ net.Conn, st http.ConnState) {
-			f.mu.Lock()
-			defer f.mu.Unlock()
-			switch st {
-			case http.StateNew:
-				f.active++
-			case http.StateClosed, http.StateHijacked:
-				f.active--
-			}
-			f.last = time.Now()
-		},
 	}
-	srv.Serve(f.ln)
+	srv.Serve(trackedListener{f.ln, f})
 	tr.CloseIdleConnections()
 }
 
@@ -783,9 +842,16 @@ func (f *forward) close() {
 		return
 	}
 	f.closed = true
+	streams := make([]*forwardStream, 0, len(f.streams))
+	for c := range f.streams {
+		streams = append(streams, c)
+	}
 	tn := f.tn
 	f.tn = nil
 	f.mu.Unlock()
+	for _, c := range streams {
+		c.Close()
+	}
 	if f.ln != nil {
 		f.ln.Close()
 	}
@@ -817,6 +883,7 @@ func (f *forward) info() *ForwardInfo {
 		Config:     f.config,
 		Since:      f.since,
 		Active:     f.active,
+		Draining:   f.draining,
 	}
 }
 
@@ -858,6 +925,36 @@ func CloseForwards(local int) int {
 		f.close()
 	}
 	return len(list)
+}
+
+// DrainForward 停止接入并保留现有连接，最后一条退出时释放隧道。
+func DrainForward(id string) error {
+	forwards.Lock()
+	var f *forward
+	for _, entry := range forwards.m {
+		if id != "" && entry.id == id {
+			f = entry
+			break
+		}
+	}
+	forwards.Unlock()
+	if f == nil {
+		return errors.New("隧道不存在")
+	}
+	f.mu.Lock()
+	if f.closed || f.draining {
+		f.mu.Unlock()
+		return nil
+	}
+	f.draining = true
+	empty := f.active == 0
+	f.mu.Unlock()
+	if empty {
+		f.close()
+	} else {
+		f.ln.Close()
+	}
+	return nil
 }
 
 // CloseForwardByID 按隧道唯一 ID 关掉转发（支持 local / reverse / socks）。

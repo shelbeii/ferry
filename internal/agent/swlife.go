@@ -152,6 +152,9 @@ func (a *Agent) swrestore() int {
 	fail := func(format string, args ...any) int {
 		msg := fmt.Sprintf(format, args...)
 		a.fail(proto.EvFail, name, "%s", msg)
+		if a.lastSELinux != nil {
+			return a.result(proto.CodeFailed, msg, proto.FailDetail{SELinux: a.lastSELinux})
+		}
 		return a.result(proto.CodeFailed, msg, nil)
 	}
 	unit := swUnit(name)
@@ -196,9 +199,20 @@ func (a *Agent) swrestore() int {
 			a.Sys.Systemctl("daemon-reload")
 		}
 	}()
-	if t := k.SELinux; t != nil && t.Types != nil {
-		pl := &proto.SoftwarePlan{Name: name, Dir: k.Dir, Ports: k.AllPorts, Exec: lastUnitValue(k.UnitText, "ExecStart"), SELinux: t.Types}
-		in.SELinux = a.swSELinux(pl)
+	if k.SELinux != nil || strings.HasPrefix(k.Dir, "/home/") {
+		var types *proto.PlanSELinux
+		if k.SELinux != nil {
+			types = k.SELinux.Types
+		}
+		var env map[string]string
+		if _, err := os.Stat(swEnvFile(k.Dir)); err == nil {
+			env = map[string]string{"_": ""}
+		}
+		pl := &proto.SoftwarePlan{Name: name, Dir: k.Dir, Ports: k.AllPorts, Exec: lastUnitValue(k.UnitText, "ExecStart"), Env: env, SELinux: types}
+		in.SELinux, _ = a.swSELinux(pl)
+		if in.SELinux != nil && types != nil {
+			in.SELinux.Types = types
+		}
 	}
 	in.Logrotate = ""
 	if k.LogrotateText != "" {
@@ -212,12 +226,15 @@ func (a *Agent) swrestore() int {
 	}
 	a.info(proto.EvStart, name, "启动 %s", unit)
 	if err := a.Sys.Systemctl("enable", "--now", unit); err != nil {
+		a.instSELinuxDiag("swrestore", &in)
 		return fail("%v", err)
 	}
 	spec := readySpecForInstance(&in, 300)
 	if err := a.waitReady(spec, unit); err != nil {
 		a.diag(spec, unit)
-		a.selinuxHint(name)
+		if a.instSELinuxDiag("swrestore", &in) == nil {
+			a.selinuxHint(name)
+		}
 		return fail("恢复后启动失败：%v", err)
 	}
 	b, _ := json.MarshalIndent(in, "", "  ")
@@ -288,6 +305,9 @@ func (a *Agent) swupgrade() int {
 	fail := func(format string, args ...any) int {
 		msg := fmt.Sprintf(format, args...)
 		a.fail(proto.EvFail, name, "%s", msg)
+		if a.lastSELinux != nil {
+			return a.result(proto.CodeFailed, msg, proto.FailDetail{SELinux: a.lastSELinux})
+		}
 		return a.result(proto.CodeFailed, msg, nil)
 	}
 	src := filepath.Join(stage, pk.File)
@@ -364,11 +384,13 @@ func (a *Agent) swupgrade() int {
 	if err := a.chownTree(cur, uid, gid); err != nil {
 		return restore(fmt.Sprintf("把新程序交给 %s 失败：%v", in.User, err))
 	}
+	a.restoreSELinuxLabels(in)
 	a.info(proto.EvStart, name, "启动 %s", in.Unit)
 	a.Sys.Systemctl("start", in.Unit)
 	spec := readySpecForInstance(in, 300)
 	if err := a.waitReady(spec, in.Unit); err != nil {
 		a.diag(spec, in.Unit)
+		a.instSELinuxDiag("swupgrade", in)
 		a.Sys.Systemctl("stop", in.Unit)
 		return restore(fmt.Sprintf("%s 起不来：%v", pl.Version, err))
 	}
@@ -523,6 +545,9 @@ func (a *Agent) swservice() int {
 			}
 		}
 		if err := a.checkSoftwareExec(pl); err != nil {
+			if a.lastSELinux != nil {
+				return a.result(proto.CodeFailed, err.Error(), proto.FailDetail{SELinux: a.lastSELinux})
+			}
 			return a.result(proto.CodeFailed, err.Error(), nil)
 		}
 		newUnit := swUnitText(pl)
@@ -568,6 +593,9 @@ func (a *Agent) swservice() int {
 			}
 			_ = a.Sys.Systemctl("daemon-reload")
 			_ = a.Sys.Systemctl("restart", in.Unit)
+			if a.lastSELinux != nil {
+				return a.result(proto.CodeFailed, why+"；已自动回滚到修改前的服务配置", proto.FailDetail{SELinux: a.lastSELinux})
+			}
 			return a.result(proto.CodeFailed, why+"；已自动回滚到修改前的服务配置", nil)
 		}
 		if err := writeEnv(ed.Env); err != nil {
@@ -584,12 +612,14 @@ func (a *Agent) swservice() int {
 			spec := readySpecForPlan(pl)
 			spec.UnitText = newUnit
 			a.diag(spec, in.Unit)
+			a.instSELinuxDiag("swservice", in)
 			return rollback(err.Error())
 		}
 		spec := readySpecForPlan(pl)
 		spec.UnitText = newUnit
 		if err := a.waitReady(spec, in.Unit); err != nil {
 			a.diag(spec, in.Unit)
+			a.instSELinuxDiag("swservice", in)
 			return rollback("重启验证失败：" + err.Error())
 		}
 		in.ServiceType = ed.ServiceType

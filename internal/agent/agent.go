@@ -53,6 +53,7 @@ type Agent struct {
 	errorLines  int                  // 最近一次启动期间服务输出里的错误行数
 	cmd         string               // 正在执行的命令（deploy、rollback……）
 	lastMsg     string               // 最近一次返回结果的说明
+	lastSELinux *proto.SELinuxBlock  // 本次命令最近一次检测到的 SELinux 拦截详情
 	installTask *proto.SoftwareTask
 
 	// props 本次命令里批量读到的单元属性（status 用）；没读到的还是走 Sys.UnitProps。
@@ -86,6 +87,7 @@ func (a *Agent) Run(cmd string, req *proto.Request) (code int) {
 	}()
 	a.req = req
 	a.cmd = cmd
+	a.lastSELinux = nil
 	if req.Proto != proto.Version {
 		return a.result(proto.CodeBadInput, fmt.Sprintf("协议版本不一致（引擎 %d，agent %d）", req.Proto, proto.Version), nil)
 	}
@@ -231,6 +233,8 @@ func (a *Agent) dispatch(cmd string) int {
 		return a.backup()
 	case "audit":
 		return a.auditCmd()
+	case "selinux":
+		return a.selinuxCmd()
 	}
 	return a.result(proto.CodeBadInput, "未知命令："+cmd, nil)
 }

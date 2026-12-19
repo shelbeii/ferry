@@ -2,7 +2,7 @@ package agent
 
 import (
 	"context"
-	"encoding/json"
+
 	"fmt"
 	"io"
 	"net/http"
@@ -26,23 +26,97 @@ import (
 
 // appHealth 部署成功时记下的健康检查：<部署目录>/.ferry/apps/<应用>/health.json。
 type appHealth struct {
-	Unit   string       `json:"unit"`
-	Health proto.Health `json:"health"`
+	Unit    string       `json:"unit"`
+	Health  proto.Health `json:"health"`
+	Release string       `json:"release,omitempty"`
+	Unknown bool         `json:"unknown,omitempty"`
 }
 
 func healthFile(meta, app string) string { return filepath.Join(meta, "apps", app, "health.json") }
 
-// saveAppHealth 部署（或不停机发布切换）成功后记下这个应用现在用的单元和健康检查；没有健康检查时删掉。
-func (a *Agent) saveAppHealth(app, unit string, h proto.Health) {
-	p := healthFile(a.meta(), app)
-	if h.TCP == "" && h.HTTP == "" {
-		os.Remove(p)
-		return
+// 显式记录空探针，防止回退到配置中另一个版本的端口。
+func (a *Agent) saveAppHealth(app, unit string, h proto.Health) error {
+	return a.saveCurrentProbe(app, appHealth{Unit: unit, Health: h})
+}
+
+func (a *Agent) saveCurrentProbe(app string, probe appHealth) error {
+	probe.Release = a.current(app)
+	return saveJSON0600(healthFile(a.meta(), app), probe)
+}
+
+func (a *Agent) clearAppHealth(app string) error {
+	err := os.Remove(healthFile(a.meta(), app))
+	if os.IsNotExist(err) {
+		return nil
 	}
-	b, _ := json.Marshal(appHealth{Unit: unit, Health: h})
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err == nil {
-		writeFileAtomic(p, b, 0o644)
+	return err
+}
+
+func readProbe(path string) (appHealth, bool, error) {
+	// 不接受缺字段或 null。只有明确写出的 health 对象才可表示无探针。
+	var row struct {
+		Unit    *string       `json:"unit"`
+		Health  *proto.Health `json:"health"`
+		Release string        `json:"release"`
+		Unknown bool          `json:"unknown"`
 	}
+	found, err := readOptionalJSON(path, "版本探针", &row)
+	if err != nil || !found {
+		return appHealth{}, found, err
+	}
+	if row.Unit == nil || row.Health == nil {
+		return appHealth{}, true, fmt.Errorf("版本探针 %s 缺少单元或检查配置", path)
+	}
+	return appHealth{Unit: *row.Unit, Health: *row.Health, Release: row.Release, Unknown: row.Unknown}, true, nil
+}
+
+func (a *Agent) releaseProbe(s *proto.AppSpec, id string) (appHealth, error) {
+	unknown := appHealth{Unit: s.Unit, Unknown: true}
+	if id == "" {
+		return unknown, nil
+	}
+	// 双槽回滚可能把同一版本启动到另一单元，探针必须和已提交的活动槽位一致。
+	if s.ZD != nil {
+		return a.currentProbe(s, id)
+	}
+	info, found, err := readProbe(a.verFile(s.Name, id, "probe.json"))
+	if err != nil {
+		return unknown, err
+	}
+	if found {
+		if info.Unit != s.Unit || (info.Release != "" && info.Release != id) {
+			return unknown, fmt.Errorf("版本 %s 的探针单元不匹配", id)
+		}
+		return info, nil
+	}
+	if v, ok := a.backendHTTPSRelease(s.Name, id); ok {
+		return appHealth{Unit: s.Unit, Health: v.Health}, nil
+	}
+	return a.currentProbe(s, id)
+}
+
+func (a *Agent) currentProbe(s *proto.AppSpec, id string) (appHealth, error) {
+	unknown := appHealth{Unit: s.Unit, Unknown: true}
+	if id != a.current(s.Name) {
+		return unknown, nil
+	}
+	info, found, err := readProbe(healthFile(a.meta(), s.Name))
+	if err != nil || !found || info.Unit != s.Unit || (info.Release != "" && info.Release != id) {
+		return unknown, err
+	}
+	return info, nil
+}
+
+// 老版本可能只有一份当前探针。覆盖它前先保留该版本的配置，不改动已有记录。
+func (a *Agent) preserveProbe(s *proto.AppSpec, id string, p appHealth) error {
+	if id == "" || p.Unknown || s.ZD != nil || !realDir(a.verMetaDir(s.Name, id)) {
+		return nil
+	}
+	if _, err := os.Lstat(a.verFile(s.Name, id, "probe.json")); !os.IsNotExist(err) {
+		return err
+	}
+	p.Release = id
+	return saveJSON0600(filepath.Join(a.verMetaDir(s.Name, id), "probe.json"), p)
 }
 
 // healthOf 这个单元平时要通过的健康检查：先看部署时记下的，没有再看打开告警时 Ferry 传来的。

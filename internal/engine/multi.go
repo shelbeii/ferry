@@ -119,6 +119,10 @@ func shouldAbortContinue(err error) bool {
 	if errors.Is(err, ErrCanceled) || errors.Is(err, remote.ErrCanceled) || errors.Is(err, context.Canceled) {
 		return true
 	}
+	var se *SELinuxBlockedError
+	if errors.As(err, &se) {
+		return false
+	}
 	var uh *remote.UnknownHostError
 	var detail interface{ JSONDetail() map[string]any }
 	return errors.As(err, &uh) || errors.As(err, &detail)

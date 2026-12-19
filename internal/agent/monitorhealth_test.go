@@ -50,7 +50,7 @@ func TestMonitorHealthCheck(t *testing.T) {
 	var sent []notify.Event
 	send := func(_ []proto.MonitorChannel, ev notify.Event) map[string]string {
 		sent = append(sent, ev)
-		return nil
+		return map[string]string{"群": ""}
 	}
 	a.monitorRun(send)
 	if len(sent) != 0 || sys.probes.Load() != 1 {
@@ -72,7 +72,7 @@ func TestMonitorHealthCheck(t *testing.T) {
 
 	// 部署时记下的健康检查优先（换了单元：用新的那个；记下的单元不是它时用打开告警时传来的）
 	a.saveAppHealth("api", unit, proto.Health{TCP: "127.0.0.1:9000"})
-	cfg, _ := a.loadMonitor()
+	cfg, _ := mustLoadMonitor(t, a)
 	if got, ok := healthOf(cfg.Entries[0], "api", unit); !ok || got.TCP != "127.0.0.1:9000" {
 		t.Fatalf("%+v", got)
 	}
@@ -80,12 +80,9 @@ func TestMonitorHealthCheck(t *testing.T) {
 	if got, _ := healthOf(cfg.Entries[0], "api", unit); got.HTTP != h.HTTP {
 		t.Fatalf("记下的是别的槽位：%+v", got)
 	}
-	// 没有健康检查：删掉记录，也不用告警时传来的以外的
+	// 明确没有探针时不应再回退到启用监控时保存的旧地址。
 	a.saveAppHealth("api", unit, proto.Health{})
-	if exists(healthFile(a.meta(), "api")) {
-		t.Fatal("没有健康检查时应删掉记录")
-	}
-	if _, ok := healthOf(monitorEntry{Root: f.root}, "api", unit); ok {
+	if _, ok := healthOf(cfg.Entries[0], "api", unit); ok {
 		t.Fatal("什么都没有时不检查")
 	}
 }
@@ -155,14 +152,14 @@ func TestMonitorPing(t *testing.T) {
 	}
 	fail = true
 	a.monitorRun(send)
-	cfg, st := a.loadMonitor()
+	cfg, st := mustLoadMonitor(t, a)
 	s := a.monitorStatus(cfg, st, "shop/prod")
 	if s.PingURL != "https://hc-ping.com/abc" || s.PingError != "心跳地址返回 503" || s.MemPct != 90 || s.LoadX != 2 {
 		t.Fatalf("%+v", s)
 	}
 	fail = false
 	a.monitorRun(send)
-	_, st = a.loadMonitor()
+	_, st = mustLoadMonitor(t, a)
 	if s := a.monitorStatus(cfg, st, "shop/prod"); s.PingError != "" {
 		t.Fatalf("成功后清掉错误：%+v", s)
 	}

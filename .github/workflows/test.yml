@@ -30,6 +30,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  race:
+    name: Go 竞态检查
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: go test -race -count=1 ./internal/agent ./internal/engine ./internal/remote
+
   test:
     name: Go (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

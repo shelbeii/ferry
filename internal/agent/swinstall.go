@@ -380,6 +380,9 @@ func (a *Agent) swinstallRun() int {
 	fail := func(format string, args ...any) int {
 		msg := fmt.Sprintf(format, args...)
 		a.fail(proto.EvFail, name, "%s", msg)
+		if a.lastSELinux != nil {
+			return a.result(proto.CodeFailed, msg, proto.FailDetail{SELinux: a.lastSELinux})
+		}
 		return a.result(proto.CodeFailed, msg, nil)
 	}
 	// 名称、单元、目录、端口都不能已被占用
@@ -475,6 +478,16 @@ func (a *Agent) swinstallRun() int {
 		}
 		var err error
 		if packages, err = a.systemInstall(name, s, proxyEnvPrefix(pl), pl.Package != nil && s.Bundle == "" && s.Single == "", offline...); err != nil {
+			var pc *pkgChangesError
+			if errors.As(err, &pc) {
+				a.warn(proto.EvWarn, name, "%v", err)
+				return a.result(proto.CodeConfirm, err.Error(), proto.SwChanges{Packages: pc.pkgs, Changes: pc.changes})
+			}
+			return fail("%v", err)
+		}
+	}
+	if a.needSEManage(pl) {
+		if _, err := a.ensureSEManage(name, pl.System, pl.AllowChanges, proxyEnvPrefix(pl), pl.Dir); err != nil {
 			var pc *pkgChangesError
 			if errors.As(err, &pc) {
 				a.warn(proto.EvWarn, name, "%v", err)
@@ -587,7 +600,14 @@ func (a *Agent) swinstallRun() int {
 		}
 		a.Sys.Lchown(swEnvFile(pl.Dir), 0, 0)
 	}
-	se = a.swSELinux(pl)
+	se, seErr := a.swSELinux(pl)
+	if seErr != nil {
+		var pc *pkgChangesError
+		if errors.As(seErr, &pc) {
+			a.warn(proto.EvWarn, name, "%v", seErr)
+			return a.result(proto.CodeConfirm, seErr.Error(), proto.SwChanges{Packages: pc.pkgs, Changes: pc.changes})
+		}
+	}
 	if se != nil {
 		se.Types = pl.SELinux
 	}
@@ -618,11 +638,14 @@ func (a *Agent) swinstallRun() int {
 	spec.UnitText = unitText
 	if err := a.Sys.Systemctl("enable", "--now", unit); err != nil {
 		a.diag(spec, unit)
+		a.softwareSELinuxDiag(pl, unit)
 		return fail("%v", err)
 	}
 	if err := a.waitReady(spec, unit); err != nil {
 		a.diag(spec, unit)
-		a.softwareSELinuxDiag(pl, unit)
+		if seBlock := a.softwareSELinuxDiag(pl, unit); seBlock != nil {
+			return a.result(proto.CodeFailed, "启动失败："+err.Error(), proto.FailDetail{SELinux: seBlock})
+		}
 		return a.result(proto.CodeFailed, "启动失败："+err.Error(), nil)
 	}
 	notes := append([]string{}, pl.Notes...)
@@ -725,7 +748,18 @@ func (a *Agent) checkSoftwareExec(pl *proto.SoftwarePlan) error {
 		return fmt.Errorf("启动程序 %s 所在挂载点设置了 noexec", executable)
 	}
 	if pl.SELinux != nil && pl.SELinux.Exec != "" && a.selinuxEnforcing() && !a.hasSELinuxType(executable, pl.SELinux.Exec) {
-		return fmt.Errorf("启动程序 %s 缺少 SELinux 标签 %s，请检查策略工具及安装目录", executable, pl.SELinux.Exec)
+		msg := fmt.Sprintf("启动程序 %s 缺少 SELinux 标签 %s，请检查策略工具及安装目录", executable, pl.SELinux.Exec)
+		a.detectSELinuxBlock(selinuxDiagInput{
+			Operation:  "swinstall",
+			Subject:    pl.Name,
+			Unit:       swUnit(pl.Name),
+			Dir:        pl.Dir,
+			Exec:       pl.Exec,
+			PlanTypes:  pl.SELinux,
+			ForceCause: "missing-label",
+			ForceMsg:   msg,
+		})
+		return errors.New(msg)
 	}
 	if ok, err := a.Sys.AccessAs(pl.User, executable, 'x'); err == nil && !ok {
 		return fmt.Errorf("运行用户 %s 无法执行 %s，请检查权限和上级目录", pl.User, executable)
@@ -1927,12 +1961,20 @@ func (a *Agent) swcontrol() int {
 	}
 	if err := a.Sys.Systemctl(args...); err != nil {
 		a.fail(proto.EvFail, in.Name, "%v", err)
+		if action != "stop" {
+			if seBlock := a.instSELinuxDiag("swcontrol", in); seBlock != nil {
+				return a.result(proto.CodeFailed, err.Error(), proto.FailDetail{SELinux: seBlock})
+			}
+		}
 		return a.result(proto.CodeFailed, err.Error(), nil)
 	}
 	if action != "stop" {
 		spec := readySpecForInstance(in, 240)
 		if err := a.waitReady(spec, in.Unit); err != nil {
 			a.diag(spec, in.Unit)
+			if seBlock := a.instSELinuxDiag("swcontrol", in); seBlock != nil {
+				return a.result(proto.CodeFailed, err.Error(), proto.FailDetail{SELinux: seBlock})
+			}
 			return a.result(proto.CodeFailed, err.Error(), nil)
 		}
 	}

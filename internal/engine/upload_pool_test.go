@@ -56,6 +56,30 @@ func startTinySSH(t *testing.T) (*net.TCPAddr, ssh.PublicKey) {
 	return ln.Addr().(*net.TCPAddr), signer.PublicKey()
 }
 
+func TestUploadPreflightFailureReturnsActiveConnection(t *testing.T) {
+	addr, key := startTinySSH(t) // 主连接允许登录但不提供 SFTP
+	dial := func() *remote.Client {
+		c, err := remote.Dial(remote.Options{Host: "127.0.0.1", Port: addr.Port, User: "root", Auth: "password",
+			Password: func() (string, error) { return "p", nil }, HostKey: ssh.FingerprintSHA256(key), Timeout: 3 * time.Second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		return c
+	}
+	primary, extra := dial(), dial()
+	cn := &conn{c: primary, uploadPool: []*remote.Client{extra}}
+	defer cn.closeUploadPool()
+	clients := cn.takeUploadExtras(1)
+	if len(clients) != 1 || len(cn.uploadActive) != 1 {
+		t.Fatal("not borrowed")
+	}
+	err := remote.UploadParallelWithOptions(t.Context(), primary, remote.UploadOptions{Extra: clients, OnExtraDone: cn.releaseUploadExtra}, nil, nil, nil)
+	if err == nil || len(cn.uploadActive) != 0 || len(cn.uploadPool) != 1 || cn.uploadPool[0] != extra {
+		t.Fatalf("err=%v active=%d idle=%d", err, len(cn.uploadActive), len(cn.uploadPool))
+	}
+}
+
 func TestConnUploadPoolReuseIdleAndPorts(t *testing.T) {
 	addr, key := startTinySSH(t)
 	dial := func() *remote.Client {

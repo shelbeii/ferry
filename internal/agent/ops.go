@@ -91,9 +91,7 @@ func (a *Agent) rollback() int {
 			return a.result(proto.CodeFailed, err.Error(), nil)
 		}
 	}
-	if s.Type == proto.TypeStatic && to != LegacyID {
-		a.loadNginxRuntime(s, to)
-	}
+	nginxRuntime := s.Type == proto.TypeStatic && to != LegacyID && a.loadNginxRuntime(s, to)
 
 	var rerr error
 	switch {
@@ -105,15 +103,25 @@ func (a *Agent) rollback() int {
 		}
 		a.finishLogArchives(s)
 	case to == LegacyID:
-		a.leaveZD(s)
-		rerr = a.toLegacy(s)
+		if rerr = a.leaveZD(s); rerr == nil {
+			rerr = a.toLegacy(s)
+		}
 	case s.Type == proto.TypeStatic && !servedStatic(s):
+		probe, err := a.releaseProbe(s, to)
+		if err != nil {
+			rerr = err
+			break
+		}
+		if !probe.Unknown || !nginxRuntime {
+			s.Health = probe.Health
+		}
 		if res, msg := a.switchStatic(s, to, cur); res != "OK" {
 			rerr = errors.New(msg)
 		}
 	default:
-		a.leaveZD(s)
-		rerr = a.rollbackService(s, to, cur)
+		if rerr = a.leaveZD(s); rerr == nil {
+			rerr = a.rollbackService(s, to, cur)
+		}
 		a.finishLogArchives(s)
 	}
 	meta := a.readMeta(s.Name, to)
@@ -151,69 +159,107 @@ func (a *Agent) rollback() int {
 	return a.result(proto.CodeOK, "", proto.AppOutcome{App: s.Name, Release: to, Result: "OK"})
 }
 
-// rollbackService 切到版本 to（单元文件用该版本记录的），启动并等待；失败切回 cur。
+// rollbackService 只在主动切换到目标版本时执行 runOnDeploy。失败时按现场快照恢复，
+// 不能再走一次正常启动流程，否则会重放旧任务、打开手动暂停的调度。
 func (a *Agent) rollbackService(s *proto.AppSpec, to, cur string) error {
-	start := func(id string) error {
-		text, err := os.ReadFile(a.verFile(s.Name, id, "unit.service"))
-		if err != nil {
-			text = []byte(s.UnitText)
-		}
-		text = []byte(rewriteOldPaths(a.appDir(s.Name), filepath.Join(a.appMetaDir(s.Name), "nginx.conf"), string(text), servedStatic(s))) // 以前的结构下部署的版本
-		a.ensureDataFor(s, string(text))
-		a.Sys.Systemctl("stop", s.Unit)
-		a.rotateLogs(s, a.current(s.Name))
-		if err := a.activate(s, id); err != nil {
-			return err
-		}
-		a.info(proto.EvSwitch, s.Name, "running → %s", id)
-		a.markRun(s, id)
-		if err := a.syncNginxConf(s, id); err != nil {
-			return err
-		}
-		if err := a.tlsPrepare(s); err != nil {
-			return err
-		}
-		if err := a.installUnit(s.Name, s.Unit, text); err != nil {
-			return err
-		}
-		a.markStopped(s.Name, false)
-		if j := a.jobFor(s, id); j != nil {
-			// 那个版本是定时任务：换上它的定时器（时间表随版本），不启动服务
-			js := *s
-			js.Job = j
-			return a.applyJob(&js, id)
-		}
-		a.removeJobTimer(s.Unit)
-		a.autostart(s, s.Unit)
-		a.info(proto.EvStart, s.Name, "%s", s.Unit)
-		if err := a.Sys.Systemctl("restart", s.Unit); err != nil {
-			return err
-		}
-		spec := *s
-		if release, ok := a.backendHTTPSRelease(s.Name, id); ok {
-			spec.Health = release.Health
-		}
-		if err := a.waitReady(&spec, s.Unit); err != nil {
-			a.diag(&spec, s.Unit)
-			return err
-		}
-		if s.HTTPS != nil {
-			a.saveAppHealth(s.Name, s.Unit, spec.Health)
-		}
-		return nil
+	text, err := os.ReadFile(a.verFile(s.Name, to, "unit.service"))
+	if errors.Is(err, os.ErrNotExist) {
+		text = []byte(s.UnitText)
+	} else if err != nil {
+		return err
 	}
-	err := start(to)
+	target := *s
+	probe, err := a.releaseProbe(s, to)
+	if err != nil {
+		return err
+	}
+	target.Health = probe.Health
+	target.Job = a.jobFor(s, to)
+	if jobUnitText(text) != isJob(&target) || (target.Job != nil && (!strings.HasPrefix(target.Job.TimerText, ManagedMarker) ||
+		!strings.Contains(target.Job.TimerText, "\nOnCalendar=") || !strings.Contains(target.Job.TimerText, "\nUnit="+s.Unit+"\n"))) {
+		return fmt.Errorf("版本 %s 的服务单元与定时器记录不匹配，请检查 %s", to, jobTimerFile)
+	}
+	return a.switchRollbackTarget(&target, to, cur, func() error {
+		if err := a.startRollbackTarget(&target, to, text); err != nil {
+			return err
+		}
+		if isJob(&target) {
+			return a.clearAppHealth(target.Name)
+		}
+		return a.saveCurrentProbe(target.Name, probe)
+	})
+}
+
+// 版本回滚和回到接管前都可能在清理定时器或启动旧服务后失败。
+func (a *Agent) switchRollbackTarget(s *proto.AppSpec, to, cur string, start func() error) error {
+	old, err := a.serviceBefore(s)
+	if err != nil {
+		return fmt.Errorf("读取回滚前的单元状态失败：%w", err)
+	}
+	if err := a.pauseSchedule(old); err != nil {
+		return fmt.Errorf("暂停旧定时器失败：%w", err)
+	}
+	err = start()
+	if err == nil {
+		err = a.markStopped(s.Name, false)
+	}
 	if err == nil {
 		return nil
 	}
-	if cur == "" {
+	a.warn(proto.EvRollback, s.Name, "%s 切换失败，恢复回滚前的状态", to)
+	if err2 := a.restoreService(s, to, cur, old, nil); err2 != nil {
+		return fmt.Errorf("%v；恢复回滚前状态也失败：%w", err, err2)
+	}
+	return fmt.Errorf("%w（已恢复回滚前状态，版本 %s）", err, orNone(cur))
+}
+
+func (a *Agent) startRollbackTarget(s *proto.AppSpec, id string, text []byte) error {
+	text = []byte(rewriteOldPaths(a.appDir(s.Name), filepath.Join(a.appMetaDir(s.Name), "nginx.conf"), string(text), servedStatic(s)))
+	a.ensureDataFor(s, string(text))
+	if isRunning(a.Sys.UnitProps(s.Unit)) {
+		if err := a.Sys.Systemctl("stop", s.Unit); err != nil {
+			return err
+		}
+	}
+	a.rotateLogs(s, a.current(s.Name))
+	if err := a.activate(s, id); err != nil {
 		return err
 	}
-	a.warn(proto.EvRollback, s.Name, "%s 无法启动，切回 %s", to, cur)
-	if err2 := start(cur); err2 != nil {
-		return fmt.Errorf("%v；切回 %s 也失败：%v", err, cur, err2)
+	a.info(proto.EvSwitch, s.Name, "running → %s", id)
+	a.markRun(s, id)
+	if err := a.syncNginxConf(s, id); err != nil {
+		return err
 	}
-	return fmt.Errorf("%v（已切回 %s）", err, cur)
+	if err := a.tlsPrepare(s); err != nil {
+		return err
+	}
+	if err := a.installUnit(s.Name, s.Unit, text); err != nil {
+		return err
+	}
+	if isJob(s) {
+		if err := a.installJob(s); err != nil {
+			return err
+		}
+		if err := a.runJobOnDeploy(s); err != nil {
+			return err
+		}
+		return a.startJob(s)
+	}
+	if err := a.removeJobTimer(s.Unit); err != nil {
+		return fmt.Errorf("清理旧定时器失败：%w", err)
+	}
+	if err := a.autostart(s, s.Unit); err != nil {
+		return err
+	}
+	a.info(proto.EvStart, s.Name, "%s", s.Unit)
+	if err := a.Sys.Systemctl("restart", s.Unit); err != nil {
+		return err
+	}
+	if err := a.waitReady(s, s.Unit); err != nil {
+		a.diag(s, s.Unit)
+		return err
+	}
+	return nil
 }
 
 func (a *Agent) hasLegacy(s *proto.AppSpec) bool {
@@ -250,8 +296,31 @@ func (a *Agent) toLegacy(s *proto.AppSpec) error {
 	if !a.hasLegacy(s) {
 		return errors.New("没有接管前的服务可恢复")
 	}
-	a.Sys.Systemctl("stop", s.Unit)
-	a.removeJobTimer(s.Unit)
+	target := *s
+	target.Job = nil
+	target.Health = proto.Health{}
+	return a.switchRollbackTarget(&target, LegacyID, a.current(s.Name), func() error {
+		if err := a.startLegacy(&target); err != nil {
+			return err
+		}
+		return a.clearAppHealth(target.Name)
+	})
+}
+
+func (a *Agent) startLegacy(s *proto.AppSpec) error {
+	// 接管前的进程不应使用本次部署的容器、Compose 或端口检查。
+	legacy := proto.AppSpec{Name: s.Name, Unit: s.Unit}
+	// 先清理调度，成功后才能让同名单元指向接管前的服务。
+	for _, timer := range []string{jobTimer(s.Unit), bootTimer(s.Unit)} {
+		if err := a.removeManagedTimer(timer); err != nil {
+			return fmt.Errorf("清理旧定时器 %s 失败：%w", timer, err)
+		}
+	}
+	if isRunning(a.Sys.UnitProps(s.Unit)) {
+		if err := a.Sys.Systemctl("stop", s.Unit); err != nil {
+			return err
+		}
+	}
 	a.rotateLogs(s, a.current(s.Name))
 	a.markRun(s, "")
 	saved := filepath.Join(a.legacyDir(s.Name), s.Unit)
@@ -259,34 +328,49 @@ func (a *Agent) toLegacy(s *proto.AppSpec) error {
 		if err := a.installUnit(s.Name, s.Unit, text); err != nil {
 			return err
 		}
-		a.deactivate(s.Name)
-		a.removeBootTimer(s.Unit) // 接管前的单元文件是原来的，开机自启也按原来的
-		a.Sys.Systemctl("enable", s.Unit)
+		if err := a.deactivate(s.Name); err != nil {
+			return err
+		}
+		if err := a.Sys.Systemctl("enable", s.Unit); err != nil {
+			return err
+		}
 		if err := a.Sys.Systemctl("restart", s.Unit); err != nil {
 			return err
 		}
-		if err := a.waitReady(s, s.Unit); err != nil {
-			a.diag(s, s.Unit)
+		if err := a.waitReady(&legacy, s.Unit); err != nil {
+			a.diag(&legacy, s.Unit)
 			return err
 		}
 		return nil
+	} else if !os.IsNotExist(err) {
+		return err
 	}
-	a.Sys.Systemctl("disable", s.Unit)
-	a.removeBootTimer(s.Unit)
-	os.Remove(a.unitPath(s.Unit))
-	a.Sys.Systemctl("daemon-reload")
-	a.deactivate(s.Name)
+	if err := a.disableUnit(s.Unit, false); err != nil {
+		return err
+	}
+	if err := os.Remove(a.unitPath(s.Unit)); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err := a.Sys.Systemctl("daemon-reload"); err != nil {
+		return err
+	}
+	if err := a.deactivate(s.Name); err != nil {
+		return err
+	}
 	for _, c := range s.Conflict {
 		if _, err := os.Stat(a.unitPath(c)); err != nil {
 			continue
 		}
 		a.info(proto.EvStart, s.Name, "%s", c)
-		a.Sys.Systemctl("enable", c)
+		if err := a.Sys.Systemctl("enable", c); err != nil {
+			return err
+		}
 		if err := a.Sys.Systemctl("restart", c); err != nil {
 			return err
 		}
-		if err := a.waitReady(s, c); err != nil {
-			a.diag(s, c)
+		legacy.Unit = c
+		if err := a.waitReady(&legacy, c); err != nil {
+			a.diag(&legacy, c)
 			return err
 		}
 	}
@@ -310,9 +394,12 @@ func (a *Agent) control() int {
 	}
 	defer unlock()
 
-	apps := a.req.Apps
+	apps := append([]proto.AppSpec(nil), a.req.Apps...)
 	for i := range apps {
 		if err := a.reconcileZD(&apps[i]); err != nil {
+			return a.result(proto.CodeFailed, err.Error(), nil)
+		}
+		if err := a.useInstalledJob(&apps[i]); err != nil {
 			return a.result(proto.CodeFailed, err.Error(), nil)
 		}
 	}
@@ -337,30 +424,24 @@ func (a *Agent) control() int {
 			}
 			a.info(proto.EvStop, s.Name, "%s", s.Unit)
 			res := "OK"
+			var stopErr, bootErr error
 			if isJob(s) {
-				// 定时任务：关掉定时器，到点不再运行
-				if err := a.stopJob(s); err != nil {
-					a.fail(proto.EvFail, s.Name, "%v", err)
-					res = "FAILED"
-				} else {
-					a.markStopped(s.Name, true)
-				}
-				a.addHistory(proto.HistoryEntry{Action: "stop", App: s.Name, Release: a.current(s.Name), Result: res})
-				out.Apps = append(out.Apps, proto.AppOutcome{App: s.Name, Result: res})
-				continue
-			}
-			if err := a.Sys.Systemctl("stop", s.Unit); err != nil {
-				a.fail(proto.EvFail, s.Name, "%v", err)
-				res = "FAILED"
+				stopErr = a.stopJob(s)
 			} else {
-				// 手动停的：开机不再自己起来，告警也不报它停了；「启动」、部署后恢复
-				a.markStopped(s.Name, true)
-				if err := a.bootOff(s.Unit); err != nil {
-					a.warn(proto.EvWarn, s.Name, "取消开机自启失败：%v", err)
-				}
+				// 先停延迟定时器，防止服务刚停就又被到期的 OnBootSec 唤起。
+				bootErr = a.bootOff(s.Unit)
+				stopErr = a.Sys.Systemctl("stop", s.Unit)
 			}
-			a.addHistory(proto.HistoryEntry{Action: "stop", App: s.Name, Release: a.current(s.Name), Result: res})
-			out.Apps = append(out.Apps, proto.AppOutcome{App: s.Name, Result: res})
+			if stopErr == nil {
+				stopErr = a.markStopped(s.Name, true)
+			}
+			var msg string
+			if err := errors.Join(bootErr, stopErr); err != nil {
+				a.fail(proto.EvFail, s.Name, "%v", err)
+				res, msg = "FAILED", err.Error()
+			}
+			a.addHistory(proto.HistoryEntry{Action: "stop", App: s.Name, Release: a.current(s.Name), Result: res, Msg: msg})
+			out.Apps = append(out.Apps, proto.AppOutcome{App: s.Name, Result: res, Msg: msg})
 		}
 		return a.finishControl(out)
 	}
@@ -401,6 +482,7 @@ func (a *Agent) control() int {
 		out.Apps = append(out.Apps, proto.AppOutcome{App: s.Name, Result: res, Msg: msg})
 	}
 	if failed != "" {
+		out.SELinux = a.lastSELinux
 		var skipped []string
 		for _, o := range out.Apps {
 			if o.Result == "SKIPPED" {
@@ -450,14 +532,22 @@ func (a *Agent) startOne(s *proto.AppSpec, action string) error {
 		a.fail(proto.EvFail, s.Name, "%v", err)
 		return err
 	}
-	a.markStopped(s.Name, false)
 	if isJob(s) {
-		return a.startJob(s) // 启动、重启 = 打开定时器（不马上运行）
+		if err := a.startJob(s); err != nil {
+			return err
+		}
+		return a.markStopped(s.Name, false)
 	}
 	if action == "start" && isRunning(a.Sys.UnitProps(s.Unit)) {
 		a.info(proto.EvReady, s.Name, "已在运行")
-		a.autostart(s, s.Unit)
-		return nil
+		if err := a.autostart(s, s.Unit); err != nil {
+			return err
+		}
+		return a.markStopped(s.Name, false)
+	}
+	probe, err := a.releaseProbe(s, current)
+	if err != nil {
+		return err
 	}
 	for _, c := range s.Conflict {
 		if isRunning(a.Sys.UnitProps(c)) {
@@ -469,44 +559,46 @@ func (a *Agent) startOne(s *proto.AppSpec, action string) error {
 	if err := a.Sys.Systemctl(action, s.Unit); err != nil {
 		a.fail(proto.EvFail, s.Name, "%v", err)
 		a.diag(s, s.Unit)
+		a.appSELinuxDiag("control", s, s.Unit)
 		return err
 	}
-	a.autostart(s, s.Unit) // 没起来也设：应用是要运行的，开机时再试
-	spec := *s
-	if s.ZD == nil {
-		if release, ok := a.backendHTTPSRelease(s.Name, current); ok {
-			spec.Health = release.Health
-		}
+	if err := a.autostart(s, s.Unit); err != nil {
+		return err
 	}
+	spec := *s
+	spec.Health = probe.Health
 	if err := a.waitReady(&spec, s.Unit); err != nil {
 		a.diag(&spec, s.Unit)
+		a.appSELinuxDiag("control", &spec, s.Unit)
 		return err
 	}
-	return nil
+	return a.markStopped(s.Name, false)
 }
 
 // stoppedFile 手动停止的标记（.ferry/apps/<app>/stopped）：服务器告警不报这个应用停了；启动、部署、回滚后去掉。
 func stoppedFile(meta, app string) string { return filepath.Join(meta, "apps", app, "stopped") }
 
-func (a *Agent) markStopped(app string, on bool) {
+func (a *Agent) markStopped(app string, on bool) error {
 	p := stoppedFile(a.meta(), app)
 	if !on {
-		os.Remove(p)
-		return
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("清除手动停止标记失败：%w", err)
+		}
+		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err == nil {
-		writeFileAtomic(p, []byte(a.Sys.Now().Format(time.RFC3339)+"\n"), 0o644)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return err
 	}
+	return writeFileAtomic(p, []byte(a.Sys.Now().Format(time.RFC3339)+"\n"), 0o644)
 }
 
 func (a *Agent) isStopped(app string) bool { return exists(stoppedFile(a.meta(), app)) }
 
 // autostart 部署、启动后按配置设开机自启：autostart: false 时关掉（以前设过的也关掉）。
 // 写了 autostartDelay 时开机自启交给定时器（开机后等一会儿再启动），服务本身不 enable。
-func (a *Agent) autostart(s *proto.AppSpec, unit string) {
+func (a *Agent) autostart(s *proto.AppSpec, unit string) error {
 	if s.NoAutostart {
-		a.bootOff(unit)
-		return
+		return a.bootOff(unit)
 	}
 	if s.BootDelaySec > 0 {
 		err := a.installBootTimer(s.Name, unit, s.BootDelaySec)
@@ -514,16 +606,13 @@ func (a *Agent) autostart(s *proto.AppSpec, unit string) {
 			err = a.Sys.Systemctl("enable", bootTimer(unit))
 		}
 		if err == nil {
-			a.Sys.Systemctl("disable", unit) // 开机由定时器启动
-			return
+			return a.disableUnit(unit, false) // 开机由定时器启动
 		}
 		a.warn(proto.EvWarn, s.Name, "设置开机后延迟启动失败（改成开机马上启动）：%v", err)
-	} else {
-		a.removeBootTimer(unit)
+	} else if err := a.removeManagedTimer(bootTimer(unit)); err != nil {
+		return fmt.Errorf("清理延迟启动定时器失败：%w", err)
 	}
-	if err := a.Sys.Systemctl("enable", unit); err != nil {
-		a.warn(proto.EvWarn, s.Name, "设置开机自启失败：%v", err)
-	}
+	return a.Sys.Systemctl("enable", unit)
 }
 
 // bootTimer 开机后延迟启动用的定时器：shop-api.service → shop-api.timer。
@@ -557,25 +646,16 @@ WantedBy=timers.target
 	return a.installUnit(app, bootTimer(unit), []byte(text))
 }
 
-// removeBootTimer 去掉开机延迟启动的定时器（不再写 autostartDelay、不用这个单元了）。
-func (a *Agent) removeBootTimer(unit string) {
-	if !a.hasBootTimer(unit) {
-		return
-	}
-	a.Sys.Systemctl("disable", "--now", bootTimer(unit))
-	os.Remove(a.unitPath(bootTimer(unit)))
-	a.Sys.Systemctl("daemon-reload")
-}
-
 // bootOff 开机不自启：服务和开机延迟启动的定时器都关掉（定时器文件留着，「启动」、部署后再打开）。
 func (a *Agent) bootOff(unit string) error {
-	err := a.Sys.Systemctl("disable", unit)
-	if a.hasBootTimer(unit) {
-		if e := a.Sys.Systemctl("disable", bootTimer(unit)); err == nil {
-			err = e
-		}
+	timer := bootTimer(unit)
+	text, err := os.ReadFile(a.unitPath(timer))
+	if os.IsNotExist(err) {
+		err = nil
+	} else if err == nil && strings.HasPrefix(string(text), ManagedMarker) {
+		err = a.disableTimer(timer)
 	}
-	return err
+	return errors.Join(err, a.disableUnit(unit, false))
 }
 
 // prefetchProps 把 status 要看的单元属性一次读出来（各应用、开机定时器、冲突单元）。
@@ -777,9 +857,29 @@ func (a *Agent) appStatus(s *proto.AppSpec, nginx func() (string, error)) proto.
 	st := proto.AppStatus{Name: s.Name, Type: s.Type, Unit: s.Unit, Releases: len(a.listReleases(s.Name))}
 	if cur := a.current(s.Name); cur != "" {
 		st.Current = a.readMeta(s.Name, cur)
-		if s.ZD == nil && s.Type != proto.TypeStatic {
-			if release, ok := a.backendHTTPSRelease(s.Name, cur); ok {
-				s.Health = release.Health
+		if err := a.useInstalledJob(s); err != nil {
+			st.Problem = err.Error()
+		}
+		if isJob(s) {
+			s.Health = proto.Health{}
+		} else {
+			probe, err := a.releaseProbe(s, cur)
+			if err != nil {
+				st.Problem = err.Error()
+			}
+			// 旧的托管站点使用同版本 nginx-runtime.json 中的探针。
+			if err == nil && probe.Unknown && s.NginxInstance != "" && a.loadNginxRuntime(s, cur) {
+				probe = appHealth{Health: s.Health}
+			}
+			s.Health = probe.Health
+			if probe.Unknown {
+				st.ProbeState = proto.ProbeUnknown
+			}
+		}
+		if st.ProbeState == "" && !isJob(s) {
+			st.ProbeState = proto.ProbeNone
+			if s.Health.HTTP != "" || s.Health.TCP != "" {
+				st.ProbeState = proto.ProbeRequired
 			}
 		}
 	} else {
@@ -967,7 +1067,10 @@ func (a *Agent) preflight() int {
 			p.Systemd, _ = strconv.Atoi(f[1])
 		}
 	}
-	if out, err := exec.Command("getenforce").Output(); err == nil {
+	if seInfo := a.probeSELinux(); seInfo != nil {
+		p.SELinuxInfo = seInfo
+		p.SELinux = seInfo.Runtime
+	} else if out, err := exec.Command("getenforce").Output(); err == nil {
 		p.SELinux = strings.TrimSpace(string(out))
 	}
 	need := map[string]bool{}
@@ -1058,7 +1161,32 @@ func (a *Agent) preflight() int {
 		p.Problems = append(p.Problems, "agent 需要以 root 运行（非 root 登录请在目标上设置 sudo: true）")
 	}
 	if p.SELinux == "Enforcing" {
-		p.Warnings = append(p.Warnings, "SELinux 为 Enforcing：若服务因权限无法启动，检查部署目录的安全上下文")
+		homeDeploy := strings.HasPrefix(a.req.Root, "/home/")
+		for _, r := range a.appRoots {
+			if strings.HasPrefix(r, "/home/") {
+				homeDeploy = true
+				break
+			}
+		}
+		if homeDeploy {
+			if p.SELinuxInfo != nil && p.SELinuxInfo.StrictInit {
+				p.Warnings = append(p.Warnings, "SELinux 为 Enforcing 且部署目录位于 /home 下：该系统对 systemd（init_t）策略极严，/home 下的程序、环境文件读写与服务联网极易被拦截，建议改用 /opt 或将 SELinux 切换为 Permissive（并持久化）")
+			} else {
+				p.Warnings = append(p.Warnings, "SELinux 为 Enforcing 且部署目录位于 /home 下：/home 下文件默认是 user_home_t，systemd 执行程序或读取环境文件可能被拦截，建议改用 /opt 或调整 SELinux 策略")
+			}
+		} else {
+			p.Warnings = append(p.Warnings, "SELinux 为 Enforcing：若服务因权限无法启动，检查部署目录的安全上下文")
+		}
+	}
+	if p.SELinuxInfo != nil && p.SELinuxInfo.Mismatch {
+		switch p.SELinuxInfo.MismatchKind {
+		case "reboot-enforcing":
+			p.Warnings = append(p.Warnings, fmt.Sprintf("高危：当前 SELinux 运行态为 %s，但 %s 仍为 SELINUX=enforcing——服务器重启后会恢复 Enforcing，可能导致服务与软件自启失败，请及时同步配置", p.SELinuxInfo.Runtime, p.SELinuxInfo.ConfigPath))
+		case "lsm-inactive-enforcing":
+			p.Warnings = append(p.Warnings, fmt.Sprintf("提示：当前内核未激活 SELinux LSM（运行态 Disabled），但 %s 仍写着 SELINUX=enforcing；升级内核或修改 GRUB 时需注意", p.SELinuxInfo.ConfigPath))
+		case "reboot-permissive", "reboot-disabled":
+			p.Warnings = append(p.Warnings, fmt.Sprintf("SELinux 运行态（%s）与 %s（%s）不一致，重启后模式会变化", p.SELinuxInfo.Runtime, p.SELinuxInfo.ConfigPath, p.SELinuxInfo.Config))
+		}
 	}
 
 	a.checkJavas(&p)
@@ -1180,6 +1308,38 @@ func osRelease() string {
 	return runtime.GOOS
 }
 
+// 跨类型回滚后，项目配置可能仍然描述另一个版本。按已安装的单元启停、展示，
+// 防止「启动」直接执行 oneshot，或「停止」留下正在计时的任务。
+func (a *Agent) useInstalledJob(s *proto.AppSpec) error {
+	if !isService(s) || s.ZD != nil || s.Unit == "" {
+		return nil
+	}
+	text, err := os.ReadFile(a.unitPath(s.Unit))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !strings.HasPrefix(string(text), ManagedMarker) {
+		return nil
+	}
+	if !jobUnitText(text) {
+		s.Job = nil
+		return nil
+	}
+	job := &proto.JobSpec{Timer: jobTimer(s.Unit)}
+	if timer, err := os.ReadFile(a.unitPath(job.Timer)); err == nil {
+		for _, line := range strings.Split(string(timer), "\n") {
+			if schedule, ok := strings.CutPrefix(strings.TrimSpace(line), "OnCalendar="); ok {
+				job.Schedule = append(job.Schedule, schedule)
+			}
+		}
+	}
+	s.Job = job
+	return nil
+}
+
 // jobFor 版本 id 是定时任务时它的定时器（配置里现在的 job，或那个版本保存的定时器）；不是定时任务时为 nil。
 func (a *Agent) jobFor(s *proto.AppSpec, id string) *proto.JobSpec {
 	text := a.jobTimerText(s, id)
@@ -1191,5 +1351,5 @@ func (a *Agent) jobFor(s *proto.AppSpec, id string) *proto.JobSpec {
 		j.TimerText = string(text)
 		return &j
 	}
-	return &proto.JobSpec{Timer: strings.TrimSuffix(s.Unit, ".service") + "-schedule.timer", TimerText: string(text)}
+	return &proto.JobSpec{Timer: jobTimer(s.Unit), TimerText: string(text)}
 }

@@ -209,7 +209,11 @@ func (a *Agent) verFile(app, id, name string) string {
 		return p
 	}
 	dir := a.releaseDir(app, id)
-	for _, c := range []string{filepath.Join(dir, dirMeta, name), filepath.Join(dir, oldVerFiles[name])} {
+	candidates := []string{filepath.Join(dir, dirMeta, name)}
+	if old := oldVerFiles[name]; old != "" {
+		candidates = append(candidates, filepath.Join(dir, old))
+	}
+	for _, c := range candidates {
 		if exists(c) {
 			return c
 		}

@@ -351,3 +351,14 @@ t "安装 tar.zst v1 自定义软件" ok "已安装" -- Ftpl "$ZST_V1_TPL" softw
 t "验证 zstapp v1 响应" ok "v1" -- dx "curl -sf http://127.0.0.1:19095/health"
 t "无模板情况下通过 --package 原地升级到 v2" ok "已升级" -- F software upgrade e2e-sw zstapp --package nested-v2.tar.zst --version v2
 t "验证 zstapp 升级后响应 v2" ok "v2" -- dx "curl -sf http://127.0.0.1:19095/health"
+
+step "8. SELinux 状态探测、错配告警、配置同步备份与审计日志端到端验证"
+dx 'mkdir -p /etc/selinux; printf "# e2e selinux config\nSELINUX=enforcing\nSELINUXTYPE=targeted\n" > /etc/selinux/config'
+t "ferry selinux 探测到运行态与重启配置错配" ok '"mismatchKind":"lsm-inactive-enforcing"' -- F selinux e2e-sw --json
+t "ferry server-info 携带结构化 SELinux 错配快照" ok '"mismatchKind":"lsm-inactive-enforcing"' -- F server-info e2e-sw --json
+t "ferry software 携带结构化 SELinux 错配快照" ok '"mismatchKind":"lsm-inactive-enforcing"' -- F software e2e-sw --json
+t "Disabled 状态下拒绝热切换为 Enforcing" fail "Disabled" -- F selinux enforcing e2e-sw -y
+t "ferry selinux sync 原子备份并同步 /etc/selinux/config" ok '"config":"disabled"' -- F selinux sync e2e-sw -y --json
+t "验证已生成 .ferry-bak-* 备份且保留 SELINUXTYPE=targeted" ok "SELINUXTYPE=targeted" -- dx 'ls /etc/selinux/config.ferry-bak-* >/dev/null && grep -E "^SELINUX=disabled$" /etc/selinux/config >/dev/null && cat /etc/selinux/config'
+t_lacks "同步后再次探测不再报 SELinux 错配" '"config":"disabled"' '"mismatch":true' -- F selinux e2e-sw --json
+t "服务器审计日志已记录 selinux 同步操作" ok '"kind":"selinux"' -- F audit e2e-sw --kind selinux --json

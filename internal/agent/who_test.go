@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -158,13 +159,16 @@ func TestWhoProbeCommandOptimization(t *testing.T) {
 	proc := t.TempDir()
 	os.WriteFile(filepath.Join(proc, "stat"), []byte("btime 1000\n"), 0o644)
 	var cmds []string
+	var mu sync.Mutex
 	p := &whoProbe{
 		proc: proc,
 		pts:  t.TempDir(),
 		self: 1,
 		now:  func() time.Time { return time.Unix(2000, 0) },
 		run: func(cmd string, _ time.Duration) (string, error) {
+			mu.Lock()
 			cmds = append(cmds, cmd)
+			mu.Unlock()
 			return "", nil
 		},
 	}

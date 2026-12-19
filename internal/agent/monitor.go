@@ -2,6 +2,7 @@ package agent
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -41,7 +42,13 @@ type monitorConfig struct {
 	Entries []monitorEntry `json:"entries"`
 }
 
+type noticeLine struct {
+	Key  string // 空键为一次性事件，不和别的事件合并
+	Text string
+}
+
 type pendingNotice struct {
+	Keys      []string          `json:"keys,omitempty"`      // 与 Lines 一一对应，旧版只有 Lines
 	Remaining map[string]string `json:"remaining,omitempty"` // 渠道标识 → 名称，不保存凭据
 	Attempts  int               `json:"attempts,omitempty"`
 	Next      time.Time         `json:"next,omitzero"`
@@ -75,63 +82,141 @@ func readJSON(p string, v any) bool {
 	return err == nil && json.Unmarshal(b, v) == nil
 }
 
-func (a *Agent) loadMonitor() (monitorConfig, monitorState) {
+// 只有文件确实不存在，才能按首次使用处理。解析错误不能带出通知凭据。
+func readOptionalJSON(path, kind string, dst any) (bool, error) {
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("读取%s失败：%w", kind, err)
+	}
+	if !info.Mode().IsRegular() {
+		return false, fmt.Errorf("%s %s 不是普通文件，请检查", kind, path)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false, fmt.Errorf("读取%s失败：%w", kind, err)
+	}
+	if err := json.Unmarshal(data, dst); err != nil {
+		return false, fmt.Errorf("%s %s 损坏，请修复后重试", kind, path)
+	}
+	return true, nil
+}
+
+func (a *Agent) loadMonitor() (monitorConfig, monitorState, error) {
 	var c monitorConfig
 	var st monitorState
-	readJSON(filepath.Join(a.monitorDir(), "config.json"), &c)
-	for i := range c.Entries {
-		distinguishChannels(c.Entries[i].Channels)
+	path := filepath.Join(a.monitorDir(), "config.json")
+	found, err := readOptionalJSON(path, "监控配置", &c)
+	if err != nil {
+		return monitorConfig{}, monitorState{}, err
 	}
-	readJSON(filepath.Join(a.monitorDir(), "state.json"), &st)
-	if st.Problems == nil {
+	if !found {
+		// 定时器仍在运行时丢了配置，也不能当作从未启用。
+		if p := a.Sys.UnitProps(monitorUnit + ".timer"); isRunning(p) || p.Enabled == "enabled" || p.Enabled == "enabled-runtime" {
+			return monitorConfig{}, monitorState{}, fmt.Errorf("监控定时器仍在使用，配置 %s 缺失，请恢复原文件", path)
+		}
+	} else if c.Entries == nil {
+		return monitorConfig{}, monitorState{}, fmt.Errorf("监控配置 %s 缺少有效的 entries 列表，请修复后重试", path)
+	}
+	keys := make(map[string]bool, len(c.Entries))
+	for i, e := range c.Entries {
+		key := entryKey(e.Project, e.Target)
+		if strings.TrimSpace(e.Project) == "" || strings.TrimSpace(e.Target) == "" || strings.TrimSpace(e.Root) == "" || keys[key] {
+			return monitorConfig{}, monitorState{}, fmt.Errorf("监控配置 %s 第 %d 项信息不完整或重复，请修复后重试", path, i+1)
+		}
+		keys[key] = true
+		if err := validateMonitorChannels(e.Channels); err != nil {
+			return monitorConfig{}, monitorState{}, fmt.Errorf("监控配置 %s 第 %d 项错误：%w", path, i+1, err)
+		}
+	}
+	path = filepath.Join(a.monitorDir(), "state.json")
+	found, err = readOptionalJSON(path, "监控状态", &st)
+	if err != nil {
+		return monitorConfig{}, monitorState{}, err
+	}
+	if !found {
 		st.Problems = map[string]proto.MonitorProblem{}
-	}
-	if st.UnitSince == nil {
 		st.UnitSince = map[string]string{}
+	} else if st.Problems == nil || st.UnitSince == nil {
+		return monitorConfig{}, monitorState{}, fmt.Errorf("监控状态 %s 缺少问题记录或单元状态，请修复后重试", path)
 	}
-	return c, st
+	return c, st, nil
+}
+
+// 所有项目和 monitor-run 共用同一对文件。读改写期间互斥，防止旧快照覆盖另一项目的变更。
+func (a *Agent) lockMonitor() (func(), error) {
+	if err := os.MkdirAll(a.monitorDir(), 0o700); err != nil {
+		return nil, err
+	}
+	return a.Sys.Lock(filepath.Join(a.monitorDir(), "lock"), 5*time.Second)
 }
 
 func (a *Agent) saveMonitor(c *monitorConfig, st *monitorState) error {
-	if err := os.MkdirAll(a.monitorDir(), 0o700); err != nil {
+	// 监控采集、通知可能耗时较长，保留期间被外部改坏的原件。
+	if _, _, err := a.loadMonitor(); err != nil {
 		return err
 	}
 	if c != nil {
-		b, _ := json.MarshalIndent(c, "", "  ")
-		if err := writeFileAtomic(filepath.Join(a.monitorDir(), "config.json"), b, 0o600); err != nil {
+		if err := saveJSON0600(filepath.Join(a.monitorDir(), "config.json"), c); err != nil {
 			return err
 		}
 	}
 	if st != nil {
-		b, _ := json.MarshalIndent(st, "", "  ")
-		return writeFileAtomic(filepath.Join(a.monitorDir(), "state.json"), b, 0o600)
+		return saveJSON0600(filepath.Join(a.monitorDir(), "state.json"), st)
 	}
 	return nil
 }
 
 func entryKey(project, target string) string { return project + "/" + target }
 
+// 配置加载和开启监控使用同一套验证，避免写出自己无法读取的配置。
+func validateMonitorChannels(channels []proto.MonitorChannel) error {
+	if len(channels) == 0 {
+		return fmt.Errorf("没有选告警发到哪（在设置 → 通知里添加）")
+	}
+	distinguishChannels(channels)
+	ids := map[string]bool{}
+	for _, c := range channels {
+		if strings.TrimSpace(c.Name) == "" || strings.TrimSpace(c.Kind) == "" || strings.TrimSpace(c.URL) == "" {
+			return fmt.Errorf("告警渠道信息不完整，请检查通知设置")
+		}
+		if ids[noticeKey(c)] {
+			return fmt.Errorf("告警渠道标识重复，请检查通知设置")
+		}
+		ids[noticeKey(c)] = true
+	}
+	return nil
+}
+
 // monitor 命令：开、关、查看、立即检查、发测试告警。
 func (a *Agent) monitor() int {
 	m := a.req.Monitor
-	if m == nil || m.Project == "" || m.Target == "" {
+	if m == nil || strings.TrimSpace(m.Project) == "" || strings.TrimSpace(m.Target) == "" {
 		return a.result(proto.CodeBadInput, "缺少监控的设置", nil)
 	}
-	cfg, st := a.loadMonitor()
+	switch m.Action {
+	case "on", "off", "silence", "unsilence":
+		unlock, err := a.lockMonitor()
+		if err != nil {
+			return a.result(proto.CodeFailed, "监控配置加锁失败："+err.Error(), nil)
+		}
+		defer unlock()
+	}
+	cfg, st, err := a.loadMonitor()
+	if err != nil {
+		return a.result(proto.CodeFailed, err.Error(), nil)
+	}
 	key := entryKey(m.Project, m.Target)
 	idx := slices.IndexFunc(cfg.Entries, func(e monitorEntry) bool { return entryKey(e.Project, e.Target) == key })
 	switch m.Action {
 	case "on":
-		distinguishChannels(m.Channels)
-		ids := map[string]bool{}
-		for _, c := range m.Channels {
-			if ids[noticeKey(c)] {
-				return a.result(proto.CodeBadInput, "告警渠道标识重复，请检查通知设置", nil)
-			}
-			ids[noticeKey(c)] = true
+		if strings.TrimSpace(a.req.Root) == "" {
+			return a.result(proto.CodeBadInput, "缺少监控的部署目录", nil)
 		}
-		if len(m.Channels) == 0 {
-			return a.result(proto.CodeBadInput, "没有选告警发到哪（在设置 → 通知里添加）", nil)
+		if err := validateMonitorChannels(m.Channels); err != nil {
+			return a.result(proto.CodeBadInput, err.Error(), nil)
 		}
 		if m.PingURL != "" && !validPingURL(m.PingURL) {
 			return a.result(proto.CodeBadInput, "心跳地址要以 http:// 或 https:// 开头", nil)
@@ -169,12 +254,17 @@ func (a *Agent) monitor() int {
 					delete(st.Suppressed, k)
 				}
 			}
-			if err := a.saveMonitor(&cfg, &st); err != nil {
+			// 定时器更新失败时保留原项目及其待发通知，允许重试关闭。
+			if err := a.installMonitorTimer(cfg); err != nil {
 				return a.result(proto.CodeFailed, err.Error(), nil)
 			}
-		}
-		if err := a.installMonitorTimer(cfg); err != nil {
-			return a.result(proto.CodeFailed, err.Error(), nil)
+			if err := a.saveMonitor(&cfg, &st); err != nil {
+				// 文件写入可能只完成了一部分，按当前磁盘配置恢复调度。
+				if actual, _, readErr := a.loadMonitor(); readErr == nil {
+					err = errors.Join(err, a.installMonitorTimer(actual))
+				}
+				return a.result(proto.CodeFailed, err.Error(), nil)
+			}
 		}
 		a.info(proto.EvInfo, "", "监控已关闭")
 	case "check":
@@ -263,6 +353,7 @@ func (a *Agent) monitorStatus(cfg monitorConfig, st monitorState, key string) pr
 	for _, e := range cfg.Entries {
 		if entryKey(e.Project, e.Target) == key {
 			out.On, out.IntervalMin, out.DiskPct, out.CertDays = true, e.IntervalMin, e.DiskPct, e.CertDays
+			out.TimerError = timerFault(a.Sys.UnitProps(monitorUnit + ".timer"))
 			out.InodePct = clamp(e.InodePct, 90, 50, 99)
 			out.AllMounts = e.AllMounts
 			out.MemPct, out.LoadX, out.PingURL = clamp(e.MemPct, 90, 50, 99), clamp(e.LoadX, 2, 1, 100), e.PingURL
@@ -296,8 +387,7 @@ func (a *Agent) monitorStatus(cfg monitorConfig, st monitorState, key string) pr
 // installMonitorTimer 装上（或去掉）定时器：间隔取各项目里最短的。没有项目开着就停掉。
 func (a *Agent) installMonitorTimer(cfg monitorConfig) error {
 	if len(cfg.Entries) == 0 {
-		a.Sys.Systemctl("disable", "--now", monitorUnit+".timer")
-		return nil
+		return a.disableTimer(monitorUnit + ".timer")
 	}
 	interval := 1440
 	for _, e := range cfg.Entries {
@@ -318,8 +408,16 @@ func (a *Agent) installMonitorTimer(cfg monitorConfig) error {
 	if err := a.installUnit("", monitorUnit+".timer", []byte(timer)); err != nil {
 		return err
 	}
-	a.Sys.Systemctl("restart", monitorUnit+".timer") // 间隔改了：重新开始计时
-	return a.Sys.Systemctl("enable", "--now", monitorUnit+".timer")
+	if err := a.Sys.Systemctl("restart", monitorUnit+".timer"); err != nil { // 间隔改了，重新开始计时
+		return err
+	}
+	if err := a.Sys.Systemctl("enable", "--now", monitorUnit+".timer"); err != nil {
+		return err
+	}
+	if msg := timerFault(a.Sys.UnitProps(monitorUnit + ".timer")); msg != "" {
+		return fmt.Errorf("%s", msg)
+	}
+	return nil
 }
 
 // selfCopy 把自己复制成 <ferryDir>/<name>（定时器用固定的路径；agent 按内容命名、旧的会被清理）。
@@ -644,7 +742,7 @@ func (a *Agent) monitorCheckFull(entries []monitorEntry, st *monitorState) ([]fi
 	}
 	// 4. 数据备份失败了
 	for _, e := range entries {
-		for _, p := range backupProblems(e.Root, e.Project, e.Target) {
+		for _, p := range backupProblemsAt(e.Root, e.Project, e.Target, a.Sys) {
 			out = append(out, finding{p, entryKey(e.Project, e.Target)})
 		}
 	}
@@ -717,7 +815,17 @@ func MonitorRun(sys System, out io.Writer) int {
 // monitorRun 检查一次，采集轻量指标，新出现/恢复的问题带可靠重试投递并写入事件历史，静默期抑制外部通知。
 func (a *Agent) monitorRun(send func([]proto.MonitorChannel, notify.Event) map[string]string) int {
 	out := a.Out
-	cfg, st := a.loadMonitor()
+	unlock, err := a.lockMonitor()
+	if err != nil {
+		fmt.Fprintln(out, "监控加锁失败：", err)
+		return 1
+	}
+	defer unlock()
+	cfg, st, err := a.loadMonitor()
+	if err != nil {
+		fmt.Fprintln(out, err)
+		return 1
+	}
 	if len(cfg.Entries) == 0 {
 		return 0
 	}
@@ -726,7 +834,7 @@ func (a *Agent) monitorRun(send func([]proto.MonitorChannel, notify.Event) map[s
 	sys := a.Sys
 	now := sys.Now()
 	// 按「项目 / 目标」分：新出现的问题、恢复了的问题、一次性的事
-	newBy, goneBy := map[string][]string{}, map[string][]string{}
+	newBy, goneBy := map[string][]noticeLine{}, map[string][]noticeLine{}
 	current := map[string]proto.MonitorProblem{}
 	suppressed := map[string]bool{}
 	silent := map[string]bool{}
@@ -738,7 +846,7 @@ func (a *Agent) monitorRun(send func([]proto.MonitorChannel, notify.Event) map[s
 				continue
 			}
 			if f.Key == "" {
-				newBy[ek] = append(newBy[ek], f.Text)
+				newBy[ek] = append(newBy[ek], noticeLine{f.Key, f.Text})
 				continue
 			}
 			k := ek + "|" + f.Key
@@ -746,11 +854,11 @@ func (a *Agent) monitorRun(send func([]proto.MonitorChannel, notify.Event) map[s
 			if old, ok := st.Problems[k]; ok {
 				p.Since = old.Since
 				if st.Suppressed[k] && !now.Before(e.SilenceUntil) {
-					newBy[ek] = append(newBy[ek], f.Text)
+					newBy[ek] = append(newBy[ek], noticeLine{f.Key, f.Text})
 				}
 			} else {
 				p.Since = now
-				newBy[ek] = append(newBy[ek], f.Text)
+				newBy[ek] = append(newBy[ek], noticeLine{f.Key, f.Text})
 			}
 			if _, existed := st.Problems[k]; now.Before(e.SilenceUntil) && (!existed || st.Suppressed[k]) {
 				suppressed[k] = true
@@ -760,15 +868,26 @@ func (a *Agent) monitorRun(send func([]proto.MonitorChannel, notify.Event) map[s
 	}
 	for k, p := range st.Problems {
 		if _, ok := current[k]; !ok {
-			ek, _, _ := strings.Cut(k, "|")
+			ek, key, _ := strings.Cut(k, "|")
+			// 历史读不到时无法判断上次失败的备份是否恢复，保留原告警和静默状态。
+			_, badConfig := current[ek+"|backup-config"]
+			_, badState := current[ek+"|backup-state"]
+			if (badConfig && strings.HasPrefix(key, "backup")) || (badState && strings.HasPrefix(key, "backup:")) {
+				current[k] = p
+				if st.Suppressed[k] {
+					suppressed[k] = true
+				}
+				continue
+			}
 			if st.Suppressed[k] && !silent[ek] {
 				continue
 			}
-			goneBy[ek] = append(goneBy[ek], "已恢复："+p.Text)
+			goneBy[ek] = append(goneBy[ek], noticeLine{key, "已恢复：" + p.Text})
 		}
 	}
 
 	st.Suppressed = suppressed
+	restoreNoticeKeys(st.Pending, st.Problems)
 	st.Pending = a.deliverNotices(cfg.Entries, st.Pending, newBy, goneBy, now, send)
 
 	// 采集并持久化轻量时序指标（metrics.jsonl）

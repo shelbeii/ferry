@@ -231,7 +231,7 @@ func TestBackupRunKeepRestore(t *testing.T) {
 	if rc := a.backup(); rc == 0 {
 		t.Fatal("备份失败时要返回失败")
 	}
-	probs := backupProblems(f.root, "shop", "prod")
+	probs := backupProblemsAt(f.root, "shop", "prod", f)
 	if len(probs) != 1 || !strings.Contains(probs[0].Text, "Access denied") {
 		t.Fatalf("监控要看到失败：%+v", probs)
 	}
@@ -240,6 +240,48 @@ func TestBackupRunKeepRestore(t *testing.T) {
 	a.req.Backup.File = "../../etc/passwd"
 	if rc := a.backup(); rc == 0 {
 		t.Fatal("不该恢复别的文件")
+	}
+}
+
+func TestBrokenBackupConfigBlocksDeploy(t *testing.T) {
+	for _, data := range []string{"{", "", "{}", "null", `{"on":null}`, `{"on":"false"}`, `{"on":true}`, "directory"} {
+		t.Run(data, func(t *testing.T) {
+			f, a := backupAgent(t)
+			it := proto.BackupItem{Name: "data", Kind: "command", Command: "dump", OnCalendar: "daily", Keep: 2, BeforeDeploy: true}
+			b := &proto.BackupSpec{Project: "demo", Target: "prod", Items: []proto.BackupItem{it}}
+			a.req.Backup = b
+			p := backupConfigPath(f.root)
+			if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if data == "directory" {
+				if err := os.Mkdir(p, 0700); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.WriteFile(p, []byte(data), 0600); err != nil {
+				t.Fatal(err)
+			}
+			for _, action := range []string{"before", "status", "off", "on"} {
+				b.Action = action
+				if rc := a.backup(); rc != proto.CodeFailed || !strings.Contains(a.lastMsg, "config.json") {
+					t.Fatalf("%s: rc=%d msg=%q", action, rc, a.lastMsg)
+				}
+			}
+			var out bytes.Buffer
+			if BackupRun(f, &out, f.root, it.Name) == 0 || !strings.Contains(out.String(), "config.json") {
+				t.Fatalf("定时器未报告配置错误：%s", out.String())
+			}
+			if problems := backupProblems(f.root, b.Project, b.Target); len(problems) != 1 || problems[0].Level != "bad" {
+				t.Fatalf("备份配置告警：%+v", problems)
+			}
+			b.Action = "list"
+			if rc := a.backup(); rc != 0 {
+				t.Fatalf("应允许查看已有归档：%d", rc)
+			}
+			if got, _ := os.ReadFile(p); data != "directory" && string(got) != data {
+				t.Fatalf("损坏的配置被覆盖：%q", got)
+			}
+		})
 	}
 }
 
@@ -304,6 +346,10 @@ func TestBackupOnOffBeforeDeploy(t *testing.T) {
 		t.Fatal("已有的备份文件留着")
 	}
 	// 定时器运行时：关着就不备份
+	a.req.Backup = spec("before", it)
+	if rc := a.backup(); rc != 0 || len(listBackupFiles(f.root, "")) != 1 {
+		t.Fatal("明确关闭后部署前不备份")
+	}
 	if rc := BackupRun(f, io.Discard, f.root, "files"); rc != 0 || len(listBackupFiles(f.root, "files")) != 0 {
 		t.Fatal("关着时定时器不备份")
 	}

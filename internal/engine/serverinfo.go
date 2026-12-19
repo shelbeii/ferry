@@ -59,6 +59,12 @@ echo @@inodes
 if command -v timeout >/dev/null 2>&1; then timeout 8 df -a -P -i 2>/dev/null; else df -a -P -i 2>/dev/null; fi
 echo @@addresses
 ip -o address show 2>/dev/null
+echo @@selinux
+if [ -r /sys/fs/selinux/enforce ]; then printf 'enforce\t%s\n' "$(cat /sys/fs/selinux/enforce 2>/dev/null)"; fi
+if command -v getenforce >/dev/null 2>&1; then printf 'getenforce\t%s\n' "$(getenforce 2>/dev/null)"; fi
+if [ -r /sys/kernel/security/lsm ]; then printf 'lsm\t%s\n' "$(cat /sys/kernel/security/lsm 2>/dev/null)"; fi
+if command -v semanage >/dev/null 2>&1; then printf 'semanage\t1\n'; fi
+if [ -r /etc/selinux/config ]; then printf 'config_exists\t1\n'; awk -F= '/^[[:space:]]*SELINUX[[:space:]]*=/{gsub(/[[:space:]"\047]/,"",$2); sub(/#.*/,"",$2); val=$2} END{if(val!="") printf "config\t%s\n", val}' /etc/selinux/config 2>/dev/null; fi
 echo @@end
 `
 
@@ -276,7 +282,89 @@ func parseServerInfoWith(lines []string, prev []string, age time.Duration) (*Ser
 			r.Addresses = append(r.Addresses, ServerAddr{Interface: strings.TrimSuffix(f[1], ":"), Family: f[2], Address: f[3]})
 		}
 	}
+	r.SELinux = parseServerSELinux(sections["selinux"], os["ID"], r.OS)
 	return r, after, nil
+}
+
+func parseServerSELinux(lines []string, osID, osPretty string) *proto.SELinuxStatus {
+	if len(lines) == 0 {
+		return nil
+	}
+	kv := map[string]string{}
+	for _, line := range lines {
+		k, v, ok := strings.Cut(line, "\t")
+		if ok {
+			kv[strings.TrimSpace(k)] = strings.TrimSpace(v)
+		}
+	}
+	rt := ""
+	switch kv["enforce"] {
+	case "1":
+		rt = "Enforcing"
+	case "0":
+		rt = "Permissive"
+	}
+	if rt == "" {
+		switch strings.ToLower(kv["getenforce"]) {
+		case "enforcing":
+			rt = "Enforcing"
+		case "permissive":
+			rt = "Permissive"
+		case "disabled":
+			rt = "Disabled"
+		}
+	}
+	cfg := strings.ToLower(kv["config"])
+	if cfg != "enforcing" && cfg != "permissive" && cfg != "disabled" {
+		cfg = ""
+	}
+	lsmActive := kv["enforce"] == "0" || kv["enforce"] == "1"
+	if !lsmActive && kv["lsm"] != "" {
+		for _, tok := range strings.Split(kv["lsm"], ",") {
+			if strings.TrimSpace(tok) == "selinux" {
+				lsmActive = true
+				break
+			}
+		}
+	}
+	if rt == "" && cfg == "" && !lsmActive {
+		return nil
+	}
+	if rt == "" && cfg != "" {
+		rt = "Disabled"
+	}
+	st := &proto.SELinuxStatus{
+		Runtime:     rt,
+		Config:      cfg,
+		LSMActive:   lsmActive,
+		HasSemanage: kv["semanage"] == "1",
+		StrictInit:  strings.EqualFold(osID, "openEuler"),
+		OS:          osPretty,
+	}
+	if kv["config_exists"] == "1" || cfg != "" {
+		st.ConfigPath = "/etc/selinux/config"
+	}
+	rtLow := strings.ToLower(st.Runtime)
+	if rtLow != "" && cfg != "" && rtLow != cfg {
+		switch cfg {
+		case "enforcing":
+			st.Mismatch = true
+			if st.LSMActive {
+				st.MismatchKind = "reboot-enforcing"
+			} else {
+				st.MismatchKind = "lsm-inactive-enforcing"
+			}
+		case "permissive":
+			if rtLow == "enforcing" {
+				st.Mismatch = true
+				st.MismatchKind = "reboot-permissive"
+			}
+		case "disabled":
+			st.Mismatch = true
+			st.MismatchKind = "reboot-disabled"
+		}
+	}
+	return st
 }
 
 func serverCPUUsage(before, after []string) *float64 {

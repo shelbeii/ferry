@@ -19,7 +19,6 @@ import (
 	"github.com/captain/ferry/internal/config"
 	"github.com/captain/ferry/internal/dbx"
 	"github.com/captain/ferry/internal/proto"
-	"github.com/captain/ferry/internal/secret"
 )
 
 // AIDBConn 给 AI 看的连接（没有密码）。
@@ -189,10 +188,10 @@ func aiDBPassword(e *Engine, cn *dbx.Conn) (string, bool, error) {
 		return "", true, nil
 	}
 	if cn.AIUser != "" {
-		return secret.Get(dbx.AIPasswordAccount(cn.ID))
+		return dbx.StoredPassword(cn.ID, true)
 	}
 	if cn.SavePassword {
-		v, ok, err := secret.Get(dbx.PasswordAccount(cn.ID))
+		v, ok, err := dbx.StoredPassword(cn.ID, false)
 		if err != nil || ok {
 			return v, ok, err
 		}

@@ -2,11 +2,13 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/captain/ferry/internal/appdir"
 	"github.com/captain/ferry/internal/dbx"
@@ -14,6 +16,76 @@ import (
 	"github.com/captain/ferry/internal/proto"
 	sqlite "github.com/ncruces/go-sqlite3/driver"
 )
+
+// 通过桌面协议取预览，再用临时 SQLite 验证通用导入引擎。
+// SQLite 只用作本地数据断言，桌面命令层的导入支持范围不变。
+func TestCSVStalePreviewBeforeTruncate(t *testing.T) {
+	dir := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+	sidecar := startMigrationSidecar(t, ctx, "")
+	path := filepath.Join(dir, "test.sqlite")
+	db, err := sqlite.Open(filepath.ToSlash(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec("CREATE TABLE people(id TEXT, name TEXT)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("INSERT INTO people VALUES ('1','old')"); err != nil {
+		t.Fatal(err)
+	}
+	cl, release, err := new(dbx.Manager).Open(t.Context(), &dbx.Conn{Kind: dbx.SQLite, File: path}, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	file := filepath.Join(dir, "input.csv")
+	preview := func(content string) dbx.CSVPreview {
+		t.Helper()
+		if err := os.WriteFile(file, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		r := sidecar.do([]string{"db", "csv-preview"}, map[string]string{
+			"FERRY_DB_REQ": migrationJSON(map[string]any{"csv": map[string]string{"file": file}}),
+		}, "")
+		var p dbx.CSVPreview
+		if !r.OK || json.Unmarshal(r.Data, &p) != nil || p.PreviewID == "" || len(p.Rows) == 0 {
+			t.Fatalf("无法预览：%+v", r)
+		}
+		return p
+	}
+	load := func(p dbx.CSVPreview) error {
+		var req dbReq
+		raw := migrationJSON(map[string]any{"csv": map[string]any{
+			"file": file, "previewId": p.PreviewID, "encoding": p.Encoding, "delimiter": p.Delimiter,
+			"header": true, "table": "people", "columns": p.Rows[0], "truncate": true,
+		}})
+		if err := json.Unmarshal([]byte(raw), &req); err != nil {
+			t.Fatal(err)
+		}
+		_, err := cl.ImportCSV(t.Context(), "main", *req.CSV, nil)
+		return err
+	}
+	check := func(want string) {
+		t.Helper()
+		var got string
+		if err := db.QueryRow("SELECT group_concat(id || ':' || name) FROM people").Scan(&got); err != nil || got != want {
+			t.Fatalf("实际数据 %q，期望 %q，错误 %v", got, want, err)
+		}
+	}
+	old := preview("id,name\n2,new\n")
+	current := preview("name,id\nnew,2\n")
+	if err := load(old); err == nil || !strings.Contains(err.Error(), "重新预览") {
+		t.Fatalf("旧预览没有被拒绝：%v", err)
+	}
+	check("1:old")
+	if err := load(current); err != nil {
+		t.Fatal(err)
+	}
+	check("2:new")
+}
 
 // 用桌面端的 JSON 协议跑通执行、落库、本机审计和 CSV 导出。
 func TestDBQueryBatch(t *testing.T) {

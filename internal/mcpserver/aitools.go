@@ -50,7 +50,7 @@ type swConfigEditIn struct {
 	NewText    string `json:"new_text,omitempty" jsonschema:"局部修改：替换后的新片段（支持 {{secret:名字}}）"`
 	ReplaceAll bool   `json:"replace_all,omitempty" jsonschema:"是否替换全部匹配项"`
 	Content    string `json:"content,omitempty" jsonschema:"完整替换：新配置文件完整内容（支持 {{secret:名字}}）"`
-	Apply      bool   `json:"apply,omitempty" jsonschema:"保存后立即重载或重启软件使配置生效"`
+	Apply      bool   `json:"apply,omitempty" jsonschema:"保存后尝试重载或重启软件，返回运行状态"`
 	Reason     string `json:"reason" jsonschema:"为什么要修改（显示在确认框里）"`
 }
 
@@ -192,7 +192,7 @@ func (s *server) addAITools(m *mcp.Server) {
 		}))
 
 	addTool(s, m, &mcp.Tool{Name: "software_config_edit", Title: "修改软件配置",
-		Description: "修改服务器上软件的配置文件（核对 revision、自动备份、校验语法/nginx -t，并可选 apply 立即重载/重启生效）。优先用 old_text + new_text 局部修改。" +
+		Description: "修改服务器上软件的配置文件（核对 revision、自动备份、校验语法/nginx -t，可选 apply 重载或重启并检查运行状态）。优先用 old_text + new_text 局部修改。" +
 			secrets + how,
 		Annotations: change()},
 		loggedReq(s, "software_config_edit", func(ctx context.Context, req *mcp.CallToolRequest, in swConfigEditIn) (any, error) {

@@ -327,6 +327,7 @@ func (a *Agent) software() int {
 	rep.FerryDir = meta.FerryDir
 	rep.Disks = meta.Disks
 	rep.Kept, rep.LastInstall = meta.Kept, meta.LastInstall
+	rep.SELinux = a.probeSELinux()
 	rep.PortUsers = meta.PortUsers
 	rep.Ports, rep.UDPPorts = meta.Ports, meta.UDPPorts
 	rep.Took["合计"] = time.Since(start).Milliseconds()

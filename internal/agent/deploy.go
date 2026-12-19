@@ -243,6 +243,7 @@ func (a *Agent) deploy() int {
 		}
 	}
 	if failed != "" {
+		out.SELinux = a.lastSELinux
 		if len(skipped) > 0 {
 			a.fail(proto.EvAbort, strings.Join(skipped, ","), "因 %s 失败未部署，保持原版本", failed)
 		}
@@ -471,7 +472,9 @@ func (a *Agent) deployOne(s *proto.AppSpec, rel proto.ReleaseSpec, stage string)
 		if s.ZD != nil {
 			res, msg = a.zdSwitch(s, rel.ID, prev, true)
 		} else {
-			a.leaveZD(s)
+			if err := a.leaveZD(s); err != nil {
+				return failNow(err)
+			}
 			res, msg = a.switchService(s, rel.ID, prev)
 		}
 		a.finishLogArchives(s)
@@ -569,6 +572,11 @@ func (a *Agent) placeRelease(s *proto.AppSpec, rel proto.ReleaseSpec, stage stri
 	}
 	if err := os.MkdirAll(meta, 0o750); err != nil {
 		return err
+	}
+	if s.ZD == nil {
+		if err := saveJSON0600(filepath.Join(meta, "probe.json"), appHealth{Unit: s.Unit, Health: s.Health, Release: rel.ID}); err != nil {
+			return err
+		}
 	}
 	if s.HTTPS != nil && s.ZD == nil {
 		b, _ := json.Marshal(backendHTTPSRelease{Upstream: s.HTTPS.Upstream, Health: s.Health})
@@ -745,18 +753,25 @@ func (a *Agent) switchService(s *proto.AppSpec, id, prev string) (string, string
 			return "FAILED", msg + "；没有切换"
 		}
 	}
-	unitFile := a.unitPath(s.Unit)
-	before, err := os.ReadFile(unitFile)
+	before, err := a.serviceBefore(s)
 	if err != nil {
-		before = nil
-	} else if !strings.HasPrefix(string(before), ManagedMarker) {
-		if err := a.saveLegacy(s.Unit, before, s.Name); err != nil {
+		a.fail(proto.EvFail, s.Name, "读取切换前的单元状态失败：%v", err)
+		a.markFailed(s.Name, id)
+		return "FAILED", err.Error()
+	}
+	if before.unit != nil && !strings.HasPrefix(string(before.unit), ManagedMarker) {
+		if err := a.saveLegacy(s.Unit, before.unit, s.Name); err != nil {
 			a.fail(proto.EvFail, s.Name, "保存接管前的单元文件失败：%v", err)
 			a.markFailed(s.Name, id)
 			return "FAILED", err.Error()
 		}
 	}
-	wasActive := isRunning(a.Sys.UnitProps(s.Unit))
+	if err := a.pauseSchedule(before); err != nil {
+		a.fail(proto.EvFail, s.Name, "暂停旧定时器失败：%v", err)
+		a.markFailed(s.Name, id)
+		return "FAILED", err.Error()
+	}
+	wasActive := isRunning(before.props)
 
 	var stopped []string
 	for _, c := range s.Conflict {
@@ -769,7 +784,7 @@ func (a *Agent) switchService(s *proto.AppSpec, id, prev string) (string, string
 		}
 	}
 	if wasActive {
-		if isJob(s) {
+		if before.job {
 			a.warn(proto.EvWarn, s.Name, "定时任务正在运行：这次运行会被停掉")
 		}
 		a.info(proto.EvStop, s.Name, "%s", s.Unit)
@@ -785,7 +800,7 @@ func (a *Agent) switchService(s *proto.AppSpec, id, prev string) (string, string
 			a.warn(proto.EvWarn, s.Name, "按 --no-rollback 保留失败版本")
 			return "FAILED", msg
 		}
-		if err := a.restoreService(s, id, prev, wasActive, before, stopped); err != nil {
+		if err := a.restoreService(s, id, prev, before, stopped); err != nil {
 			a.fail(proto.EvRollback, s.Name, "回滚失败：%v；请人工处理", err)
 			return "ROLLBACK_FAILED", msg + "；回滚失败：" + err.Error()
 		}
@@ -807,9 +822,10 @@ func (a *Agent) switchService(s *proto.AppSpec, id, prev string) (string, string
 		return fail(err.Error())
 	}
 	if isJob(s) {
-		// 定时任务：不启动服务，打开定时器（runOnDeploy 时马上运行一次）
-		a.markStopped(s.Name, false)
-		if err := a.applyJob(s, id); err != nil {
+		if err := a.installJob(s); err != nil {
+			return fail(err.Error())
+		}
+		if err := a.runJobOnDeploy(s); err != nil {
 			a.diag(s, s.Unit)
 			return fail(err.Error())
 		}
@@ -820,21 +836,35 @@ func (a *Agent) switchService(s *proto.AppSpec, id, prev string) (string, string
 				return fail(err.Error())
 			}
 		}
+		// 必需钩子通过才恢复调度，失败时原来的手动停止标记仍在。
+		if err := a.startJob(s); err != nil {
+			return fail(err.Error())
+		}
+		if err := a.clearAppHealth(s.Name); err != nil {
+			return fail(err.Error())
+		}
+		if err := a.markStopped(s.Name, false); err != nil {
+			return fail(err.Error())
+		}
 		return "OK", ""
 	}
-	a.removeJobTimer(s.Unit) // 以前是定时任务
-	a.autostart(s, s.Unit)
+	if err := a.removeJobTimer(s.Unit); err != nil {
+		return fail("清理旧定时器失败：" + err.Error())
+	}
+	if err := a.autostart(s, s.Unit); err != nil {
+		return fail("设置开机自启失败：" + err.Error())
+	}
 	a.info(proto.EvStart, s.Name, "%s", s.Unit)
 	if err := a.Sys.Systemctl("restart", s.Unit); err != nil {
 		a.diag(s, s.Unit)
+		a.appSELinuxDiag("deploy", s, s.Unit)
 		return fail(err.Error())
 	}
 	if err := a.waitReady(s, s.Unit); err != nil {
 		a.diag(s, s.Unit)
+		a.appSELinuxDiag("deploy", s, s.Unit)
 		return fail(err.Error())
 	}
-	// 告警平时也按它检查（进程在、接口不通时告警）
-	a.saveAppHealth(s.Name, s.Unit, s.Health)
 	a.tlsAfterStart(s) // 站点起来了：需要时申请 HTTPS 证书（失败只提示）
 	if s.Hooks != nil {
 		ph := hookPhase{name: "afterSwitch", label: "切换后的命令", dir: a.runningDir(s.Name)}
@@ -849,7 +879,12 @@ func (a *Agent) switchService(s *proto.AppSpec, id, prev string) (string, string
 			a.info(proto.EvInfo, s.Name, "已取消 %s 的开机自启", c)
 		}
 	}
-	a.markStopped(s.Name, false) // 部署上去就是要运行的
+	if err := a.saveAppHealth(s.Name, s.Unit, s.Health); err != nil {
+		return fail(err.Error())
+	}
+	if err := a.markStopped(s.Name, false); err != nil {
+		return fail(err.Error())
+	}
 	return "OK", ""
 }
 
@@ -890,8 +925,19 @@ func (a *Agent) saveLegacy(unit string, text []byte, app string) error {
 
 // restoreService 回到部署前：切回上一版本（或删掉 current）、还原单元文件、按部署前的状态拉起。
 // 失败版本 failed 这次的日志归档到它名下，便于排查。
-func (a *Agent) restoreService(s *proto.AppSpec, failed, prev string, wasActive bool, before []byte, stopped []string) error {
-	a.Sys.Systemctl("stop", s.Unit)
+func (a *Agent) restoreService(s *proto.AppSpec, failed, prev string, old serviceBeforeSwitch, stopped []string) error {
+	before := old.unit
+	wasActive := !old.job && !old.stopped && isRunning(old.props) // 不重放原来正在执行的 oneshot
+	if isJob(s) && isRunning(a.Sys.UnitProps(s.Job.Timer)) {
+		if err := a.Sys.Systemctl("stop", s.Job.Timer); err != nil {
+			return err
+		}
+	}
+	if isRunning(a.Sys.UnitProps(s.Unit)) {
+		if err := a.Sys.Systemctl("stop", s.Unit); err != nil {
+			return fmt.Errorf("停止失败版本 %s 失败：%w", s.Unit, err)
+		}
+	}
 	a.rotateLogs(s, failed)
 	if prev != "" {
 		if err := a.activate(s, prev); err != nil {
@@ -912,49 +958,71 @@ func (a *Agent) restoreService(s *proto.AppSpec, failed, prev string, wasActive 
 		a.ensureDataFor(s, string(before))
 	}
 	if before == nil {
-		a.Sys.Systemctl("disable", s.Unit)
-		a.removeBootTimer(s.Unit)
-		a.removeJobTimer(s.Unit)
-		os.Remove(a.unitPath(s.Unit))
-		a.Sys.Systemctl("daemon-reload")
-	} else if err := a.installUnit(s.Name, s.Unit, before); err != nil {
-		return err
-	} else if a.isStopped(s.Name) {
-		a.bootOff(s.Unit) // 部署前是手动停着的：部署时打开的开机自启再关掉
-	}
-	if s.Job != nil && before != nil {
-		if prev != "" && a.jobTimerText(s, prev) != nil {
-			old, j := *s, *s.Job
-			j.RunOnDeploy = false // 切回旧版本：不再运行一次
-			old.Job = &j
-			if err := a.applyJob(&old, prev); err != nil {
+		if _, err := os.Stat(a.unitPath(s.Unit)); err == nil {
+			if err := a.disableUnit(s.Unit, false); err != nil {
 				return err
 			}
-			wasActive = false // 定时任务不用启动服务
-		} else {
-			a.removeJobTimer(s.Unit)
+			if err := os.Remove(a.unitPath(s.Unit)); err != nil {
+				return err
+			}
+			if err := a.Sys.Systemctl("daemon-reload"); err != nil {
+				return err
+			}
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+	} else {
+		if err := a.installUnit(s.Name, s.Unit, before); err != nil {
+			return err
+		}
+		enabled := old.props.Enabled
+		if old.stopped {
+			enabled = "disabled"
+		}
+		if err := a.restoreEnabled(s.Unit, enabled); err != nil {
+			return err
+		}
+	}
+	for _, timer := range old.timers {
+		if err := a.restoreTimer(s.Name, timer); err != nil {
+			return fmt.Errorf("还原定时器 %s 失败：%w", timer.name, err)
 		}
 	}
 	if wasActive && before != nil {
 		if err := a.Sys.Systemctl("restart", s.Unit); err != nil {
 			return err
 		}
-		if err := a.waitReady(s, s.Unit); err != nil {
-			a.diag(s, s.Unit)
+		spec := *s
+		spec.Health = old.probe.Health
+		if prev == "" {
+			spec = proto.AppSpec{Name: s.Name, Unit: s.Unit}
+		}
+		if err := a.waitReady(&spec, s.Unit); err != nil {
+			a.diag(&spec, s.Unit)
 			return err
 		}
+	}
+	if prev != "" && !old.job {
+		if err := a.saveCurrentProbe(s.Name, old.probe); err != nil {
+			return err
+		}
+	} else if err := a.clearAppHealth(s.Name); err != nil {
+		return err
 	}
 	for _, c := range stopped {
 		a.info(proto.EvStart, s.Name, "恢复 %s", c)
 		if err := a.Sys.Systemctl("start", c); err != nil {
 			return err
 		}
-		if err := a.waitReady(s, c); err != nil {
-			a.diag(s, c)
+		legacy := proto.AppSpec{Name: s.Name, Unit: c}
+		if err := a.waitReady(&legacy, c); err != nil {
+			a.diag(&legacy, c)
 			return err
 		}
 	}
 	switch {
+	case prev != "" && old.job:
+		a.info(proto.EvRollback, s.Name, "已回滚到 %s 并恢复调度状态", prev)
 	case prev != "" && wasActive:
 		a.info(proto.EvRollback, s.Name, "已回滚到 %s 并恢复运行", prev)
 	case prev != "":
@@ -1440,7 +1508,21 @@ func exitHints(lines []string, unit string) []string {
 	case has("217/USER"):
 		out = append(out, "（217/USER：运行用户在服务器上不存在）")
 	case has("Failed to load environment files"):
-		out = append(out, "（环境变量文件不存在：检查配置里的 service.envFile）")
+		envPermDenied := false
+		for _, l := range lines {
+			if strings.Contains(l, "Failed to load environment files") {
+				low := strings.ToLower(l)
+				if strings.Contains(low, "permission denied") || strings.Contains(low, "eacces") {
+					envPermDenied = true
+					break
+				}
+			}
+		}
+		if envPermDenied {
+			out = append(out, "（读取环境变量文件被拒绝 Permission denied：常见原因是 SELinux 拦截了 systemd 读取 /home 等目录下的环境文件，或文件/上级目录权限不足）")
+		} else {
+			out = append(out, "（环境变量文件不存在：检查配置里的 service.envFile）")
+		}
 	}
 	if has("status=127") || has("203/EXEC") {
 		for _, v := range append(unitValues(unit, "ExecStartPre"), unitValues(unit, "ExecStart")...) {

@@ -342,7 +342,7 @@ func (e *Engine) switchAll(plans []*targetPlan, ups []uploaded, id string, git D
 			}
 			stop = first
 			if len(failed) > 1 {
-				stop = fmt.Errorf("%s（%v）", head, first)
+				stop = fmt.Errorf("%s（%w）", head, first)
 			}
 		case bi == canaryBatchIdx && bi < len(batches)-1:
 			left := rest(plans, batches[bi+1:])
@@ -386,7 +386,7 @@ func (e *Engine) switchAll(plans []*targetPlan, ups []uploaded, id string, git D
 		if len(allFailed) == 1 {
 			return collect(), firstAllErr
 		}
-		return collect(), fmt.Errorf("%s 失败（%v）", strings.Join(allFailed, "、"), firstAllErr)
+		return collect(), fmt.Errorf("%s 失败（%w）", strings.Join(allFailed, "、"), firstAllErr)
 	}
 	return collect(), nil
 }
@@ -819,14 +819,33 @@ func (e *Engine) confirmTargetVersions(p *targetPlan, expected map[string]string
 		if a.Current == nil || a.Current.ID != expected[sp.Name] {
 			return fmt.Errorf("%s 未确认运行版本 %s", sp.Name, expected[sp.Name])
 		}
-		if sp.Job != nil {
+		if a.Problem != "" || (a.Healthy != nil && !*a.Healthy) {
+			return fmt.Errorf("%s 健康检查未通过 %s", sp.Name, a.Problem)
+		}
+		// 失败回滚时本地计划可能是另一种服务。只有远端确认的定时任务
+		// 才能跳过常驻进程检查，手动暂停的调度仍保持暂停。
+		if a.Job != nil {
+			if !a.Stopped && !a.Job.TimerActive {
+				return fmt.Errorf("%s 定时器未运行", sp.Name)
+			}
 			continue
 		}
-		if (sp.Unit != "" || sp.NginxInstance != "") && (a.Active != "active" || a.Stopped) {
+		// 只有不依赖服务单元的静态站点没有进程状态。托管站点会返回 nginx 单元。
+		if a.Stopped || ((a.Unit != "" || a.Type != proto.TypeStatic) && a.Active != "active") {
 			return fmt.Errorf("%s 没在运行", sp.Name)
 		}
-		if a.Problem != "" || (a.Healthy != nil && !*a.Healthy) || (a.Healthy == nil && (sp.Health.HTTP != "" || sp.Health.TCP != "")) {
-			return fmt.Errorf("%s 健康检查未通过 %s", sp.Name, a.Problem)
+		switch a.ProbeState {
+		case proto.ProbeNone:
+		case proto.ProbeRequired:
+			if a.Healthy == nil {
+				return fmt.Errorf("%s 缺少实装版本的健康检查结果", sp.Name)
+			}
+		case "": // 旧 agent 只有明确返回探测成功，才足以确认健康。
+			if a.Healthy == nil {
+				return fmt.Errorf("%s 未确认健康检查结果", sp.Name)
+			}
+		default:
+			return fmt.Errorf("%s 无法确认实装版本的健康检查配置", sp.Name)
 		}
 	}
 	return nil

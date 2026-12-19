@@ -57,7 +57,10 @@ func (a *Agent) softwareConfig() int {
 		if err != nil {
 			return a.result(proto.CodeFailed, err.Error(), nil)
 		}
-		return a.result(proto.CodeOK, "", doc)
+		return a.result(proto.CodeOK, "", struct {
+			*filetext.Document
+			Apply string `json:"apply"`
+		}{doc, c.Apply})
 	}
 	if c.ReadOnly != "" {
 		return a.result(proto.CodeBadInput, c.ReadOnly, nil)
@@ -85,10 +88,32 @@ func (a *Agent) softwareConfig() int {
 		}
 		return a.result(proto.CodeOK, "配置已保存；需要生效时请执行相应操作", doc)
 	case "apply":
+		doc, _, _, err := a.readConfig(c)
+		if err != nil {
+			return a.result(proto.CodeFailed, err.Error(), nil)
+		}
+		if q.Revision == "" || doc.Revision != q.Revision {
+			return a.result(proto.CodeFailed, "配置版本已变化或未经审阅，请重新查看差异后操作", nil)
+		}
 		if err := a.applySoftwareConfig(it, in, c); err != nil {
 			return a.result(proto.CodeFailed, err.Error(), nil)
 		}
-		return a.result(proto.CodeOK, "配置已生效", nil)
+		pending, err := a.checkAppliedService(it)
+		if err != nil {
+			return a.result(proto.CodeFailed, "命令已接受，但"+err.Error(), nil)
+		}
+		after, _, _, err := a.readConfig(c)
+		if err != nil || after.Revision != q.Revision {
+			return a.result(proto.CodeFailed, "命令已接受，但配置在执行期间发生变化或无法读取，请重新核对", nil)
+		}
+		msg := "命令已接受，服务正在运行，尚未核实进程使用的具体配置值"
+		if pending != "" {
+			msg = "命令已接受，" + pending
+		}
+		if it.Kind == "nginx" || it.Kind == "openresty" {
+			msg = "配置语法通过校验，" + msg
+		}
+		return a.result(proto.CodeOK, msg, map[string]any{"message": msg, "running": pending == "", "pending": pending != "", "revision": after.Revision})
 	default:
 		return a.result(proto.CodeBadInput, "未知配置操作", nil)
 	}
@@ -631,9 +656,12 @@ func (a *Agent) saveConfig(c proto.SoftwareConfigFile, q *proto.SoftwareConfigRe
 	} else if err := os.Rename(tmp, target); err != nil {
 		return nil, err
 	}
-	result, _, _, err := a.readConfig(c)
+	result, written, actual, err := a.readConfig(c)
 	if err != nil {
 		return nil, fmt.Errorf("文件已写入，但重新读取失败，请刷新确认：%v", err)
+	}
+	if actual != target || !bytes.Equal(written, content) {
+		return nil, errors.New("文件已写入，但目标或内容在写入后发生变化，请重新核对")
 	}
 	return result, nil
 }
@@ -768,4 +796,34 @@ func (a *Agent) associateConfig(it proto.Software, p string) error {
 	paths = append(paths, p)
 	b, _ = json.Marshal(paths)
 	return writeFileAtomic(file, b, 0o644)
+}
+
+// 返回非空提示表示命令已接受，但还不能确认进程就绪。保留两次检查，
+// 避免 Docker 的长启动宽限期阻塞配置锁。
+func (a *Agent) checkAppliedService(it proto.Software) (string, error) {
+	var pending string
+	for range 2 {
+		a.Sys.Sleep(500 * time.Millisecond)
+		pending = ""
+		if it.Container != "" {
+			out, err := a.Sys.Shell("docker inspect -f '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' "+shellQuote(it.Container), 5*time.Second)
+			if err != nil {
+				return "", errors.New("无法读取容器状态，请检查容器和日志")
+			}
+			switch strings.TrimSpace(out) {
+			case "running", "running healthy":
+			case "running starting":
+				pending = "容器已启动，健康检查仍在进行，请稍后核对"
+			case "running unhealthy":
+				return "", errors.New("容器健康检查失败，请检查容器日志")
+			default:
+				return "", errors.New("尚未确认容器正常运行，请检查容器状态和日志")
+			}
+		} else if p := a.Sys.UnitProps(it.Unit); p.Active != "active" || p.Sub == "auto-restart" {
+			return "", fmt.Errorf("服务未稳定运行（%s / %s），请检查日志", p.Active, p.Sub)
+		} else if p.Sub == "exited" {
+			pending = "服务单元为 active (exited)，尚未核实实际服务进程，请检查对应实例"
+		}
+	}
+	return pending, nil
 }

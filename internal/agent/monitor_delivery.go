@@ -74,8 +74,100 @@ func noticeKey(c proto.MonitorChannel) string {
 
 type noticeSender func([]proto.MonitorChannel, notify.Event) map[string]string
 
-// 每个事件只保留未送达的渠道。旧版待发项代表全部失败，首次重试时展开。
-func (a *Agent) deliverNotices(entries []monitorEntry, pending map[string][]pendingNotice, added, gone map[string][]string, now time.Time, send noticeSender) map[string][]pendingNotice {
+// 旧版没有问题键。只在同一项目目标下有唯一的原文匹配时迁移，
+// 避免把同名现象或一次性事件错误地归入另一故障。
+func restoreNoticeKeys(pending map[string][]pendingNotice, problems map[string]proto.MonitorProblem) {
+	for target, list := range pending {
+		var known map[string]string
+		for i := range list {
+			pn := &list[i]
+			if len(pn.Keys) == len(pn.Lines) {
+				continue
+			}
+			if known == nil {
+				known = map[string]string{}
+				for k, p := range problems {
+					ek, key, ok := strings.Cut(k, "|")
+					if !ok || ek != target {
+						continue
+					}
+					if _, exists := known[p.Text]; exists {
+						key = ""
+					}
+					known[p.Text] = key
+				}
+			}
+			pn.Keys = make([]string, len(pn.Lines))
+			for j, line := range pn.Lines {
+				if pn.Action == "alert" {
+					pn.Keys[j] = known[line]
+				}
+				if pn.Keys[j] == "" {
+					pn.Lines[j] = "历史补发（当前状态未核实）：" + line
+				}
+			}
+		}
+	}
+}
+
+// 新状态先替换同一问题尚未投递的旧状态。对同批其他问题不改变原渠道、
+// 失败次数、事件时间和下次重试时间。静默期间也要执行合并。
+func mergeNoticeChanges(list []pendingNotice, changes []noticeLine, action string, now time.Time) ([]pendingNotice, pendingNotice) {
+	event := pendingNotice{At: now, Action: action}
+	indices := map[string]int{}
+	for _, line := range changes {
+		if line.Key != "" {
+			if i, ok := indices[line.Key]; ok {
+				event.Lines[i] = line.Text
+				continue
+			}
+			indices[line.Key] = len(event.Lines)
+		}
+		event.Keys = append(event.Keys, line.Key)
+		event.Lines = append(event.Lines, line.Text)
+	}
+	if len(indices) == 0 {
+		return list, event
+	}
+	replaced := map[string]pendingNotice{}
+	keep := list[:0]
+	for _, old := range list {
+		n := 0
+		for j, line := range old.Lines {
+			key := ""
+			if j < len(old.Keys) {
+				key = old.Keys[j]
+			}
+			if _, ok := indices[key]; ok {
+				replaced[key] = old
+				continue
+			}
+			old.Lines[n] = line
+			if n < len(old.Keys) {
+				old.Keys[n] = key
+			}
+			n++
+		}
+		if n == 0 {
+			continue
+		}
+		old.Lines = old.Lines[:n]
+		old.Keys = old.Keys[:min(n, len(old.Keys))]
+		keep = append(keep, old)
+	}
+	for key, old := range replaced {
+		i := indices[key]
+		if action == "recovered" && old.Action == "alert" {
+			event.Lines[i] = fmt.Sprintf("曾故障（%s），现已恢复（合并未送达的告警）：%s", old.At.Format(time.RFC3339), strings.TrimPrefix(event.Lines[i], "已恢复："))
+		} else if action == "alert" && old.Action == "recovered" {
+			event.Lines[i] = "再次发生（合并未送达的恢复通知）：" + event.Lines[i]
+		}
+	}
+	return keep, event
+}
+
+// 每个事件只保留尚未送达的渠道。新问题不继承同一渠道上其他问题的退避。
+func (a *Agent) deliverNotices(entries []monitorEntry, pending map[string][]pendingNotice, added, gone map[string][]noticeLine, now time.Time, send noticeSender) map[string][]pendingNotice {
 	next := map[string][]pendingNotice{}
 	for _, e := range entries {
 		key := entryKey(e.Project, e.Target)
@@ -98,12 +190,14 @@ func (a *Agent) deliverNotices(entries []monitorEntry, pending map[string][]pend
 			if len(lines) == 0 {
 				continue
 			}
-			fmt.Fprintf(a.Out, "%s %s：%s\n", key, action, strings.Join(lines, "；"))
+			var event pendingNotice
+			list, event = mergeNoticeChanges(list, lines, action, now)
+			fmt.Fprintf(a.Out, "%s %s：%s\n", key, action, strings.Join(event.Lines, "；"))
 			if silent {
-				record(proto.MonitorEvent{Action: action, Lines: lines, Silenced: true})
+				record(proto.MonitorEvent{Action: action, Lines: event.Lines, Silenced: true})
 				continue
 			}
-			list = append(list, pendingNotice{At: now, Action: action, Lines: lines})
+			list = append(list, event)
 		}
 		for _, pn := range list {
 			if pn.Remaining == nil {
@@ -158,9 +252,12 @@ func (a *Agent) deliverNotices(entries []monitorEntry, pending map[string][]pend
 				results[name] = msg
 				delete(pn.Remaining, id)
 			}
+			if len(results) == 0 {
+				errs = append(errs, "没有可用的告警渠道，未送达")
+			}
 			sort.Strings(errs)
-			record(proto.MonitorEvent{EventTime: pn.At, Action: pn.Action, Lines: pn.Lines, Channels: results, Delivered: len(errs) == 0, Error: strings.Join(errs, "；")})
-			if len(pn.Remaining) > 0 {
+			record(proto.MonitorEvent{EventTime: pn.At, Action: pn.Action, Lines: pn.Lines, Channels: results, Delivered: len(errs) == 0 && len(pn.Remaining) == 0, Error: strings.Join(errs, "；")})
+			if len(pn.Remaining) > 0 && len(todo) > 0 {
 				pn.Next = now.Add(time.Minute * time.Duration(1<<min(max(0, pn.Attempts), 6)))
 				pn.Attempts++
 				next[key] = append(next[key], pn)

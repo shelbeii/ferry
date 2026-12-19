@@ -255,6 +255,8 @@ func (p *serverInfoProbe) collect() *proto.ServerInfo {
 	if r.Addresses == nil {
 		r.Addresses = []proto.ServerAddr{}
 	}
+	// 仅读取 /sys/fs/selinux/enforce、/etc/selinux/config、/sys/kernel/security/lsm 与 os-release（零子进程开销）
+	r.SELinux = probeSELinuxWith(nil, false)
 	return r
 }
 

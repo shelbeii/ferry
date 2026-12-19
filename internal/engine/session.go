@@ -1001,7 +1001,7 @@ var changingCmds = map[string]string{
 	"secretset":        "",
 	"deploy":           "（失败时自动回滚）", "rollback": "（失败时切回原版本）", "control": "", "runtime": "", "runjob": "（定时任务在服务器上照常跑完）",
 	"swinstall": "", "swcontrol": "", "swremove": "", "portset": "", "fwenable": "（3 分钟内没确认会自动关掉防火墙）", "fwdisable": "", "fwinstall": "", "fwuninstall": "",
-	"jdkremove": "", "runtimeremove": "",
+	"jdkremove": "", "runtimeremove": "", "selinux": "",
 }
 
 // continuesNote 改动服务器的操作没拿到结果时说明：服务器上会继续做完，到哪里看结果。
@@ -1023,7 +1023,11 @@ func (s *session) callData(cmd string, req *proto.Request, out any) error {
 		return err
 	}
 	if r.RC != proto.CodeOK {
-		return &AgentError{Cmd: cmd, RC: r.RC, Msg: r.Msg}
+		ae := &AgentError{Cmd: cmd, RC: r.RC, Msg: r.Msg}
+		if seErr := extractSELinuxError(s.t.Name, r.Data, ae.Error()); seErr != nil {
+			return seErr
+		}
+		return ae
 	}
 	if out != nil && len(r.Data) > 0 {
 		return json.Unmarshal(r.Data, out)

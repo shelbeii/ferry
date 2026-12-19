@@ -29,7 +29,7 @@ func softwareConfigCmd(c *cli, cio *cliIO, e *engine.Engine, js *ui.JSON, fail f
 	if len(c.pos) > 3 {
 		q.Instance = c.pos[3]
 	}
-	if q.Operation == "save" || q.Operation == "restore" {
+	if q.Operation == "save" || q.Operation == "restore" || q.Operation == "apply" {
 		var value struct {
 			Revision string  `json:"revision"`
 			Content  *string `json:"content"`

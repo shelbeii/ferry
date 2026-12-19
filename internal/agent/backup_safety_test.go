@@ -77,7 +77,10 @@ func TestBackupOfflineRetentionAndSameSecond(t *testing.T) {
 	if len(listBackupFiles(f.root, it.Name)) != 5 {
 		t.Fatal("pending copies counted against keep")
 	}
-	_, st := loadBackup(f.root)
+	st, err := loadBackupState(f.root)
+	if err != nil {
+		t.Fatal(err)
+	}
 	status := a.backupStatus(f.root, cfg, st, cfg.Items)
 	if status.PendingUploads != 4 || len(status.Backlog) != 1 || status.Backlog[0].Bytes <= 0 || status.Backlog[0].Oldest == nil || status.Backlog[0].LastUpload == nil {
 		t.Fatalf("backlog %+v", status)

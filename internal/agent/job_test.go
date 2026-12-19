@@ -136,6 +136,107 @@ func TestJobToServiceRemovesTimer(t *testing.T) {
 	}
 }
 
+// 失败补偿要恢复切换前的运行意图，不能根据新版本的 Job 或自启设置猜测。
+func TestJobFailedSwitchRestoresSchedule(t *testing.T) {
+	job, next, svc := jobApp("daily"), jobApp("hourly"), javaApp("Report")
+	delayed := svc
+	delayed.BootDelaySec = 45
+	for _, tc := range []struct {
+		name     string
+		old, new proto.AppSpec
+		stop     bool
+	}{
+		{"job-to-service", job, svc, false},
+		{"job-to-delayed", job, delayed, false},
+		{"paused-job-to-job", job, next, true},
+		{"paused-job-to-service", job, svc, true},
+		{"service-to-job", svc, next, false},
+		{"delayed-to-job", delayed, next, false},
+		{"paused-service-to-job", svc, next, true},
+		{"inactive-enabled", job, next, false},
+		{"running-oneshot", job, next, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFake(t)
+			deploy := func(s proto.AppSpec, id string) run {
+				return exec1(t, f, "deploy", f.stage(t, []proto.AppSpec{s}, id, map[string][]byte{"Report": []byte(id)}))
+			}
+			if r := deploy(tc.old, id1); r.code != 0 {
+				t.Fatal(r.dump())
+			}
+			if tc.stop {
+				if r := exec1(t, f, "control", &proto.Request{Apps: []proto.AppSpec{tc.old}, Action: "stop"}); r.code != 0 {
+					t.Fatal(r.dump())
+				}
+			}
+			if tc.name == "inactive-enabled" {
+				f.Systemctl("stop", job.Job.Timer)
+			}
+			if tc.name == "running-oneshot" {
+				f.unit(job.Unit).active = "activating"
+			}
+			type state struct {
+				text            string
+				enabled, active bool
+			}
+			snapshot := func(unit string) state {
+				b, err := os.ReadFile(filepath.Join(f.unitDir, unit))
+				if err != nil && !os.IsNotExist(err) {
+					t.Fatal(err)
+				}
+				p := f.UnitProps(unit)
+				return state{string(b), p.Enabled == "enabled", isRunning(p)}
+			}
+			before := map[string]state{}
+			for _, u := range []string{svc.Unit, job.Job.Timer, bootTimer(svc.Unit)} {
+				before[u] = snapshot(u)
+			}
+			if tc.old.Job != nil {
+				old := before[svc.Unit]
+				old.active = false // 不得重新运行被中断的 oneshot
+				before[svc.Unit] = old
+			}
+			s := tc.new
+			s.Hooks = &proto.Hooks{AfterSwitch: []proto.Hook{{Run: "warmup.sh", User: "svc"}}}
+			f.hookFail = map[string]bool{"warmup.sh": true}
+			f.calls = nil
+			r := deploy(s, id2)
+			if r.code == 0 || !strings.Contains(string(r.result.Data), "ROLLED_BACK") || f.current("Report") != id1 {
+				t.Fatal(r.dump())
+			}
+			for u, want := range before {
+				if got := snapshot(u); got != want {
+					t.Errorf("%s 回滚后 %+v，期望 %+v", u, got, want)
+				}
+			}
+			a := &Agent{Sys: f, req: &proto.Request{Root: f.root}}
+			if a.isStopped("Report") != tc.stop {
+				t.Errorf("手动停止标记未恢复，原值 %v", tc.stop)
+			}
+			if tc.stop && strings.Contains(calls(f), "enable --now "+job.Job.Timer) {
+				t.Error("必需钩子失败前就打开了原本暂停的定时器")
+			}
+		})
+	}
+}
+
+func TestJobRollbackChecksReactivatedTimer(t *testing.T) {
+	f := newFake(t)
+	job := jobApp("daily")
+	if r := exec1(t, f, "deploy", f.stage(t, []proto.AppSpec{job}, id1, map[string][]byte{"Report": []byte("v1")})); r.code != 0 {
+		t.Fatal(r.dump())
+	}
+	// 模拟恢复时 systemctl 返回成功，定时器却没有回到 active。
+	f.unitBad[job.Job.Timer] = true
+	f.hookFail = map[string]bool{"warmup.sh": true}
+	svc := javaApp("Report")
+	svc.Hooks = &proto.Hooks{AfterSwitch: []proto.Hook{{Run: "warmup.sh", User: "svc"}}}
+	r := exec1(t, f, "deploy", f.stage(t, []proto.AppSpec{svc}, id2, map[string][]byte{"Report": []byte("v2")}))
+	if r.code == 0 || !strings.Contains(string(r.result.Data), "ROLLBACK_FAILED") || !strings.Contains(string(r.result.Data), job.Job.Timer) {
+		t.Fatal(r.dump())
+	}
+}
+
 // jobRunSys 现在运行：服务先「运行中」两次，然后结束（ok 决定成功、失败）。
 type jobRunSys struct {
 	*fakeSys

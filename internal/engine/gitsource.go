@@ -32,9 +32,6 @@ func appGits(f *config.File, plans []*targetPlan) DeployGit {
 	out := DeployGit{}
 	for _, p := range plans {
 		for _, it := range p.items {
-			if _, ok := out[it.app.Name]; ok {
-				continue
-			}
 			var dirs []string
 			if steps, err := build.Plan(f, p.t, []*config.App{it.app}); err == nil {
 				for _, s := range steps {
@@ -52,15 +49,32 @@ func appGits(f *config.File, plans []*targetPlan) DeployGit {
 				}
 			}
 			dirs = append(dirs, existingDir(it.local))
-			var g gitinfo.Info
-			for _, d := range dirs {
-				if d == "" {
+			g := out[it.app.Name]
+			for _, dir := range dirs {
+				if dir == "" {
 					continue
 				}
-				if x := read(d); x.Commit != "" {
+				x := read(dir)
+				if g.Commit == "" && x.Commit != "" {
+					prior := g.Unverified
 					g = x
-					break
+					if prior != "" {
+						g.Unverified = prior
+					}
+				} else if x.Dirty && (!g.Dirty || g.Top != x.Top) {
+					g.Dirty = true
+					for _, name := range x.Files {
+						if len(g.Files) < 20 {
+							g.Files = append(g.Files, x.Top+" "+name)
+						}
+					}
 				}
+				if x.Unverified != "" {
+					g.Unverified = dir + " " + x.Unverified
+				}
+			}
+			if g.Commit == "" && g.Unverified == "" {
+				g.Unverified = "找不到可核实的 Git 构建目录"
 			}
 			out[it.app.Name] = g
 		}
@@ -90,6 +104,10 @@ func (g DeployGit) Repos() (repos []repoGit, none []string) {
 		}
 		k := x.Top + "|" + x.Commit
 		if i, ok := at[k]; ok {
+			if x.Dirty && !repos[i].Dirty {
+				repos[i].Dirty = true
+				repos[i].Files = x.Files
+			}
 			repos[i].Apps = append(repos[i].Apps, n)
 			continue
 		}

@@ -143,7 +143,9 @@ func TestBackupUploadAndFetch(t *testing.T) {
 		t.Fatalf("%+v", r)
 	}
 	saveJSON0600(backupConfigPath(f.root), backupConfig{On: true, Project: "shop", Target: "prod", Items: []proto.BackupItem{it}})
-	a.recordRun(f.root, "files", r)
+	if err := a.recordRun(f.root, "files", r); err != nil {
+		t.Fatal(err)
+	}
 	probs := backupProblems(f.root, "shop", "prod")
 	if len(probs) != 1 || probs[0].Key != "backup-upload:files" || probs[0].Level != "warn" {
 		t.Fatalf("%+v", probs)
