@@ -134,19 +134,23 @@ unsafe fn open(hwnd: windows::Win32::Foundation::HWND) -> Result<(), String> {
 
 #[cfg(windows)]
 unsafe fn put(format: u32, bytes: &[u8]) -> Result<(), String> {
-    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Foundation::{GlobalFree, HANDLE};
     use windows::Win32::System::DataExchange::SetClipboardData;
     use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
     unsafe {
         let h = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1)).map_err(|e| e.to_string())?;
         let p = GlobalLock(h) as *mut u8;
         if p.is_null() {
+            let _ = GlobalFree(Some(h));
             return Err("复制失败".into());
         }
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
         let _ = GlobalUnlock(h);
-        // 交给剪贴板后由系统释放
-        SetClipboardData(format, Some(HANDLE(h.0))).map_err(|e| e.to_string())?;
+        // 交给剪贴板成功后由系统释放；失败时自行释放内存句柄
+        if let Err(e) = SetClipboardData(format, Some(HANDLE(h.0))) {
+            let _ = GlobalFree(Some(h));
+            return Err(e.to_string());
+        }
     }
     Ok(())
 }

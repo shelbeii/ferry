@@ -114,10 +114,10 @@ mod windows_shell {
         SHCNE_UPDATEITEM, SHCNF_FLUSH, SHCNF_PATHW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
-        SetForegroundWindow, SetWindowPos, ShowWindow, GUITHREADINFO, GUI_INMENUMODE,
-        GUI_INMOVESIZE, GUI_POPUPMENUMODE, GUI_SYSTEMMENUMODE, SWP_HIDEWINDOW, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_SHOWNA,
+        GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, IsChild, IsWindow,
+        IsWindowVisible, SetForegroundWindow, SetWindowPos, ShowWindow, GUITHREADINFO,
+        GUI_INMENUMODE, GUI_INMOVESIZE, GUI_POPUPMENUMODE, GUI_SYSTEMMENUMODE, SWP_HIDEWINDOW,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_SHOWNA,
     };
 
     const DARK_ICON: &[u8] = include_bytes!("../icons/themes/ferry-dark.ico");
@@ -449,7 +449,21 @@ mod windows_shell {
             if (gui.flags & interactive).0 != 0 || !gui.hwndCapture.is_invalid() {
                 return Ok(false);
             }
-            let was_foreground = GetForegroundWindow() == hwnd;
+            let fg = GetForegroundWindow();
+            let was_foreground = fg == hwnd || IsChild(hwnd, fg).as_bool();
+            if was_foreground {
+                // WebView2 子窗口位于独立进程（msedgewebview2.exe）的 UI 线程上；
+                // 额外检查当前前台活动 GUI 线程是否正处于滑块拖拽捕获、菜单或输入法态，避免打断交互。
+                let mut fg_gui = GUITHREADINFO {
+                    cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetGUIThreadInfo(0, &mut fg_gui).is_ok()
+                    && ((fg_gui.flags & interactive).0 != 0 || !fg_gui.hwndCapture.is_invalid())
+                {
+                    return Ok(false);
+                }
+            }
             // 在同一轮窗口消息里恢复可见性，保留最小化、最大化以及窗口位置。
             // 原先位于前台时显示阶段不再加 SWP_NOACTIVATE，避免失去前台后被系统锁住无法切回；
             // 原先不在前台时保持 SWP_NOACTIVATE，不抢占用户正在使用的其他窗口。
@@ -475,7 +489,8 @@ mod windows_shell {
             }
             // 前台与输入焦点尽力恢复，但不把跨进程 WebView2 焦点转发视为任务栏刷新失败，
             // 否则会触发前端整轮 3 次重复重建任务栏。
-            if was_foreground && GetForegroundWindow() != hwnd {
+            let cur_fg = GetForegroundWindow();
+            if was_foreground && cur_fg != hwnd && !IsChild(hwnd, cur_fg).as_bool() {
                 let _ = SetForegroundWindow(hwnd);
             }
             if was_foreground && !gui.hwndFocus.is_invalid() && GetFocus() != gui.hwndFocus {

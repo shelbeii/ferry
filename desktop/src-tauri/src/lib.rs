@@ -230,6 +230,30 @@ pub fn run() {
                 w = w.data_directory(d.join("webview"));
             }
             let win = w.build()?;
+            // 适配 1080p@125%/150% 等高分笔记本工作区：初始尺寸不超出当前屏幕可用区域，避免底边被任务栏挡住
+            if let Some(monitor) = win
+                .current_monitor()
+                .ok()
+                .flatten()
+                .or_else(|| win.primary_monitor().ok().flatten())
+            {
+                let scale = monitor.scale_factor().max(1.0);
+                let work = monitor.work_area();
+                let max_w = (work.size.width as f64 / scale - 24.0).max(760.0);
+                let max_h = (work.size.height as f64 / scale - 40.0).max(520.0);
+                if 1320.0 > max_w || 840.0 > max_h {
+                    let target_w = 1320.0_f64.min(max_w);
+                    let target_h = 840.0_f64.min(max_h);
+                    if target_w < 1000.0 || target_h < 620.0 {
+                        let _ = win.set_min_size(Some(tauri::LogicalSize::new(
+                            1000.0_f64.min(target_w),
+                            620.0_f64.min(target_h),
+                        )));
+                    }
+                    let _ = win.set_size(tauri::LogicalSize::new(target_w, target_h));
+                    let _ = win.center();
+                }
+            }
             #[cfg(windows)]
             if let Some(dir) = std::env::current_exe()
                 .ok()
@@ -240,7 +264,9 @@ pub fn run() {
                 });
             }
             #[cfg(windows)]
-            windowchrome::hide_branding(&win)?;
+            if let Err(e) = windowchrome::hide_branding(&win) {
+                eprintln!("隐藏窗口标题栏图标失败：{e}");
+            }
             {
                 use tauri::Manager;
                 // 内置浏览器的网页用单独的目录，能单独清理
@@ -279,18 +305,28 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("启动 Ferry 失败")
         .run(|app, event| {
-            // macOS 上窗口被隐藏（⌘H）或最小化后，点击 Dock 图标重新显示并聚焦主窗口
-            #[cfg(target_os = "macos")]
-            if let tauri::RunEvent::Reopen { .. } = event {
-                use tauri::Manager;
-                if let Some(w) = app.get_webview_window("main") {
-                    let _ = w.unminimize();
-                    let _ = w.show();
-                    let _ = w.set_focus();
+            match &event {
+                tauri::RunEvent::WindowEvent { label, event, .. } if label == "main" => match event {
+                    tauri::WindowEvent::ScaleFactorChanged { .. } => {
+                        browser::on_window_scale_changed(app);
+                    }
+                    tauri::WindowEvent::Moved(_) => {
+                        browser::on_window_moved(app);
+                    }
+                    _ => {}
+                },
+                // macOS 上窗口被隐藏（⌘H）或最小化后，点击 Dock 图标重新显示并聚焦主窗口
+                #[cfg(target_os = "macos")]
+                tauri::RunEvent::Reopen { .. } => {
+                    use tauri::Manager;
+                    if let Some(w) = app.get_webview_window("main") {
+                        let _ = w.unminimize();
+                        let _ = w.show();
+                        let _ = w.set_focus();
+                    }
                 }
+                _ => {}
             }
-            #[cfg(not(target_os = "macos"))]
-            let _ = (app, event);
         });
 }
 

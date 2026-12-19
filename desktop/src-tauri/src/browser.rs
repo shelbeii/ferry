@@ -114,6 +114,8 @@ struct Tabs {
     devtools: Option<Bounds>,
     /// 藏起来、已经挂起 / 降低内存的网页视图（标签）
     parked: HashSet<String>,
+    /// 正在异步创建开发者工具子视图的标签（防止连按 F12 重入建重名 WebView）
+    creating_devtools: HashSet<u32>,
     /// 打开时要自动登录的标签（「软件」页「打开网页」选了账号）：网页加载完时填好、点登录
     logins: HashMap<u32, Login>,
     /// 用户同意了证书不受信任也打开的网站（origin）：Ferry 这次运行期间有效
@@ -347,6 +349,42 @@ fn layout(app: &AppHandle) {
     }
 }
 
+/// 主窗口跨不同 DPI 显示器或缩放变化后，按新屏 DPI 强制重排活跃的子 WebView2（绕过逻辑坐标相等缓存）
+pub fn on_window_scale_changed(app: &AppHandle) {
+    layout(app);
+}
+
+/// 主窗口位置移动后，通知活跃子 WebView2 同步父窗口坐标，防止网页原生 <select>/日期弹框留在旧位置
+#[cfg(windows)]
+pub fn on_window_moved(app: &AppHandle) {
+    let Some(w) = app.get_window(MAIN) else {
+        return;
+    };
+    let (active, page_visible, show_devtools) = {
+        let t = lock(app);
+        let tab = t.list.iter().find(|x| x.id == t.active);
+        (t.active, t.page.is_some(), tab.is_some_and(|x| x.devtools))
+    };
+    if !page_visible {
+        return;
+    }
+    for v in w.webviews() {
+        let label = v.label();
+        let Some(id) = tab_id(label) else { continue };
+        if id != active {
+            continue;
+        }
+        if label.starts_with(TAB_PREFIX) || show_devtools {
+            let _ = v.with_webview(|pw| unsafe {
+                let _ = pw.controller().NotifyParentWindowPositionChanged();
+            });
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn on_window_moved(_: &AppHandle) {}
+
 /// 藏起来的网页省资源：网页挂起（脚本、定时器停下，不占 CPU），并让浏览器尽量少占内存；再显示时恢复。
 /// 开发者工具只降内存，不挂起（它和网页之间连着调试连接）
 #[cfg(windows)]
@@ -532,10 +570,13 @@ fn activate(app: &AppHandle, id: u32) {
     }
     layout(app);
     changed(app);
-    // 键盘焦点：有网页给网页，新标签页给界面（地址栏）
-    let target = if blank { MAIN.into() } else { tab_label(id) };
-    if let Some(v) = app.get_webview(&target) {
-        let _ = v.set_focus();
+    // 仅当抽屉已展开且网页区域可见时才把焦点切给子网页，避免重开抽屉动画未完前隐藏子 WebView 抢走焦点
+    let page_visible = lock(app).page.is_some();
+    if blank || page_visible {
+        let target = if blank { MAIN.into() } else { tab_label(id) };
+        if let Some(v) = app.get_webview(&target) {
+            let _ = v.set_focus();
+        }
     }
 }
 
@@ -595,19 +636,34 @@ fn toggle_devtools(app: &AppHandle) -> Result<(), String> {
         }
         return Ok(());
     }
-    let open = {
+    let (open, should_create) = {
         let mut t = lock(app);
         let tab = t.list.iter_mut().find(|x| x.id == id).ok_or("没有标签页")?;
         tab.devtools = !tab.devtools;
-        tab.devtools
+        let open = tab.devtools;
+        let should_create = open
+            && app.get_webview(&devtools_label(id)).is_none()
+            && t.creating_devtools.insert(id);
+        (open, should_create)
     };
-    if open && app.get_webview(&devtools_label(id)).is_none() {
-        if let Err(e) = create_devtools(app, id, &page) {
+    if should_create {
+        let res = create_devtools(app, id, &page);
+        let still_wanted = {
+            let mut t = lock(app);
+            t.creating_devtools.remove(&id);
+            t.list.iter().find(|x| x.id == id).map(|x| x.devtools).unwrap_or(false)
+        };
+        if let Err(e) = res {
             if let Some(tab) = lock(app).list.iter_mut().find(|x| x.id == id) {
                 tab.devtools = false;
             }
             changed(app);
             return Err(e);
+        }
+        if !still_wanted {
+            if let Some(v) = app.get_webview(&devtools_label(id)) {
+                let _ = v.close();
+            }
         }
     }
     layout(app);
@@ -1051,9 +1107,6 @@ pub async fn browser_layout(
     {
         let mut t = lock(&app);
         let devtools = devtools.filter(|_| page.is_some());
-        if t.page == page && t.devtools == devtools {
-            return Ok(());
-        }
         t.page = page;
         t.devtools = devtools;
     }
@@ -1079,7 +1132,9 @@ pub async fn browser_release(app: AppHandle, webview: Webview) -> Result<(), Str
     {
         let mut t = lock(&app);
         t.parked.clear();
+        t.creating_devtools.clear();
         t.logins.clear();
+        t.port = None;
         for tab in &mut t.list {
             tab.devtools = false;
             tab.loading = false;
