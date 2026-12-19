@@ -3,6 +3,7 @@
 // 鼠标或方向键在选项间移动时，液滴滑过去，移动得快时被拉长一点，到位后回弹。
 // 不用一个个改组件：全局监听指针、键盘、滚动，找到所在的弹出层，在弹出层里放一颗液滴、用弹簧移动。
 // 液态玻璃关着时用普通底色，悬停与键盘高亮仍按同样的规则清理。
+import { watch } from 'vue'
 import { createSprings } from './optics'
 import { glass, reducedMotion } from './runtime'
 
@@ -12,12 +13,21 @@ const POINTER = 'data-menu-pointer'
 const NAVIGATION_KEYS = ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown']
 
 interface Menu {
+  popper: HTMLElement
   pill: HTMLElement
   springs: ReturnType<typeof createSprings>
   item?: HTMLElement
   shown: boolean
+  observer?: MutationObserver
 }
 const menus = new WeakMap<HTMLElement, Menu>()
+const activeMenus = new Set<Menu>()
+
+function isPopperHidden(popper: HTMLElement): boolean {
+  if (!popper.isConnected || popper.getAttribute('aria-hidden') === 'true' || popper.style.display === 'none') return true
+  if (typeof getComputedStyle === 'function' && getComputedStyle(popper).display === 'none') return true
+  return false
+}
 
 function menuOf(popper: HTMLElement): Menu {
   let menu = menus.get(popper)
@@ -32,7 +42,19 @@ function menuOf(popper: HTMLElement): Menu {
     const stretch = 1 + Math.min(.35, Math.abs(velocity) / 2400)
     pill.style.transform = `translateY(${y.toFixed(2)}px) scaleY(${stretch.toFixed(4)})`
   })
-  menu = { pill, springs, shown: false }
+  menu = { popper, pill, springs, shown: false }
+  if (typeof MutationObserver === 'function') {
+    const observer = new MutationObserver(() => {
+      if (isPopperHidden(popper)) {
+        popper.removeAttribute(POINTER)
+        hide(popper)
+      } else if (menu?.shown && menu.item && !popper.contains(menu.item)) {
+        hide(popper)
+      }
+    })
+    observer.observe(popper, { attributes: true, attributeFilter: ['style', 'aria-hidden', 'class'], childList: true, subtree: true })
+    menu.observer = observer
+  }
   menus.set(popper, menu)
   return menu
 }
@@ -49,9 +71,25 @@ function moveTo(item: HTMLElement, jump = false) {
   const popper = item.closest<HTMLElement>(POPPER)
   if (!popper || !glass.enabled) return
   const menu = menuOf(popper)
-  if (item.classList.contains('is-disabled') || item.classList.contains('off')) { hide(popper); return }
+  if (item.matches(':disabled, [aria-disabled="true"], .is-disabled, .off')) { hide(popper); return }
+  // 若选项在可滚动列表容器内且已滚出可视区域，隐藏液滴避免越界飘到菜单标题/底栏上；半滚出时裁剪上下溢出部分
+  const scroller = item.closest<HTMLElement>('.el-scrollbar__wrap')
+  let clipPath = ''
+  if (scroller && popper.contains(scroller)) {
+    const sr = scroller.getBoundingClientRect()
+    const ir = item.getBoundingClientRect()
+    if (ir.bottom <= sr.top + 2 || ir.top >= sr.bottom - 2) { hide(popper); return }
+    const box = popper.getBoundingClientRect()
+    const scale = box.width / (popper.offsetWidth || box.width) || 1
+    const topClip = Math.max(0, (sr.top - ir.top) / scale)
+    const bottomClip = Math.max(0, (ir.bottom - sr.bottom) / scale)
+    if (topClip > 0.5 || bottomClip > 0.5) {
+      clipPath = `inset(${topClip.toFixed(1)}px 0px ${bottomClip.toFixed(1)}px 0px round 9px)`
+    }
+  }
   const { x, y, width, height } = place(popper, item)
   const { pill, springs } = menu
+  if (pill.style.clipPath !== clipPath) pill.style.clipPath = clipPath
   pill.style.left = `${x.toFixed(1)}px`
   pill.style.width = `${width.toFixed(1)}px`
   if (pill.style.height !== `${height.toFixed(1)}px`) pill.style.height = `${height.toFixed(1)}px`
@@ -59,7 +97,11 @@ function moveTo(item: HTMLElement, jump = false) {
   if (jump || !menu.shown || reducedMotion()) springs.jump(0, y)
   else springs.to(0, y)
   menu.item = item
-  if (!menu.shown) { menu.shown = true; pill.classList.add('is-on') }
+  if (!menu.shown) {
+    menu.shown = true
+    activeMenus.add(menu)
+    pill.classList.add('is-on')
+  }
 }
 function hide(popper: HTMLElement) {
   const menu = menus.get(popper)
@@ -67,6 +109,8 @@ function hide(popper: HTMLElement) {
   menu.springs.stop()
   menu.shown = false
   menu.item = undefined
+  activeMenus.delete(menu)
+  menu.pill.style.clipPath = ''
   menu.pill.classList.remove('is-on')
 }
 
@@ -108,16 +152,20 @@ function onFocusOut(event: FocusEvent) {
   if (!popper || popperFor(event.relatedTarget) === popper || popper.hasAttribute(POINTER)) return
   hide(popper)
 }
-// 选中后弹出层收起：液滴一起淡出，下次打开从新位置出现
+// 选中后弹出层收起：液滴一起淡出，下次打开从新位置出现（多选/复选框菜单不收起，保留液滴）
 function onClick(event: MouseEvent) {
   const item = (event.target as Element | null)?.closest?.<HTMLElement>(ITEM)
   const popper = item?.closest<HTMLElement>(POPPER)
-  if (popper) hide(popper)
+  if (!popper || !item) return
+  if (item.matches('.el-checkbox') || item.querySelector('input[type="checkbox"]') || item.closest('[aria-multiselectable="true"]')) return
+  popper.removeAttribute(POINTER)
+  hide(popper)
 }
 function onKey(event: KeyboardEvent) {
   const popper = popperFor(event.target)
   if (!popper) return
   if (event.key === 'Escape' || event.key === 'Enter') {
+    popper.removeAttribute(POINTER)
     hide(popper)
     return
   }
@@ -152,7 +200,9 @@ function onScroll(event: Event) {
   if (!(target instanceof Element)) return
   const popper = target.closest<HTMLElement>(POPPER)
   const menu = popper && menus.get(popper)
-  if (menu?.shown && menu.item?.isConnected) moveTo(menu.item, true)
+  if (!menu?.shown || !popper) return
+  if (menu.item && popper.contains(menu.item)) moveTo(menu.item, true)
+  else hide(popper)
 }
 
 let installed = false
@@ -167,4 +217,8 @@ export function installGlassMenus() {
   document.addEventListener('keydown', onKey, { capture: true, passive: true })
   document.addEventListener('input', onInput, { capture: true, passive: true })
   document.addEventListener('scroll', onScroll, { capture: true, passive: true })
+  watch(() => glass.enabled, (on) => {
+    if (on) return
+    for (const menu of [...activeMenus]) hide(menu.popper)
+  })
 }

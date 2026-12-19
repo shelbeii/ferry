@@ -1,4 +1,4 @@
-import { defineConfig } from 'vite'
+import { defineConfig } from 'vitest/config'
 import vue from '@vitejs/plugin-vue'
 import { existsSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
@@ -10,6 +10,7 @@ const pkg = JSON.parse(readFileSync('package.json', 'utf8')) as { version: strin
 export default defineConfig(({ command }) => ({
   plugins: [vue()],
   resolve: { alias: { 'vitest-environment-vue-client': fileURLToPath(new URL('./vitest-vue-client.mjs', import.meta.url)) } },
+  test: { server: { deps: { inline: ['element-plus'] } } },
   clearScreen: false,
   server: { port: 1420, strictPort: true },
   envPrefix: ['VITE_', 'TAURI_'],

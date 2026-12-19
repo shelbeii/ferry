@@ -41,3 +41,14 @@ export function useHoverTip<T>(read: (el: HTMLElement) => Omit<HoverTip<T>, 'el'
 
   return { tip, over, hide }
 }
+
+/** 表格/卡片通用纯文本单例悬停提示：节点设置 data-tip="..." 与可选 data-tip-pos="left|bottom|right" 即可零组件开销共享一个 Tooltip。 */
+export function useTextHoverTip() {
+  return useHoverTip<never>((el) => {
+    const text = el.dataset.tip
+    if (!text) return undefined
+    const pos = el.dataset.tipPos
+    const placement = pos === 'left' || pos === 'right' || pos === 'bottom' ? pos : 'top'
+    return { text, placement, effect: 'dark' }
+  })
+}

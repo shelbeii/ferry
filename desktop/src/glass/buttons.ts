@@ -1,7 +1,7 @@
 import { watch } from 'vue'
 import { cancelIdle, scheduleIdle, type IdleHandle } from '../idle'
 import { buttonPressScale, createSprings, fitButtonAxis, rubber } from './optics'
-import { glass, lensImage, reducedMotion, svgBackdropSupported } from './runtime'
+import { activeOverlay, glass, lensImage, reducedMotion, svgBackdropSupported, viewport } from './runtime'
 import './buttons.css'
 
 // 事件委托也覆盖挂在 body 上的 ElMessageBox、el-popconfirm 和按需渲染的按钮。
@@ -72,7 +72,9 @@ function visibleArea(parents: Motion['clips']) {
 
 /** 普通按钮只给当前按住的那一颗挂折射层，长表格里的其他按钮只画材质。 */
 function addLens(button: HTMLElement, effect: HTMLElement) {
-  const width = button.offsetWidth, height = button.offsetHeight
+  const rect = button.getBoundingClientRect()
+  const width = Math.ceil(rect.width || button.offsetWidth)
+  const height = Math.ceil(rect.height || button.offsetHeight)
   if (width < 2 || height < 2 || !glass.refraction || !svgBackdropSupported) return
   const radius = Math.min(width / 2, height / 2, parseFloat(getComputedStyle(button).borderTopLeftRadius) || 0)
   const bezel = Math.max(3, Math.min(18, Math.min(width, height) * .3))
@@ -199,9 +201,9 @@ function begin(button: HTMLElement, trigger: Trigger) {
   const px = 'x' in trigger ? (trigger.x - box.left) / box.width * 100 : 50
   const py = 'y' in trigger ? (trigger.y - box.top) / box.height * 100 : 50
   glow.style.backgroundPosition = `${100 - px}% ${100 - py}%`
-  if (effect && svgBackdropSupported) motion.idle = scheduleIdle(() => {
+  if (effect && svgBackdropSupported && !viewport.resizing) motion.idle = scheduleIdle(() => {
     motion.idle = undefined
-    if (active === motion && motion.trigger) addLens(button, effect)
+    if (active === motion && motion.trigger && !viewport.resizing) addLens(button, effect)
   }, 250)
   springs.to(0, 1)
 }
@@ -227,6 +229,8 @@ export function installGlassButtons() {
   window.addEventListener('pointermove', (event) => {
     const trigger = active?.trigger
     if (!trigger || !('pointerId' in trigger) || event.pointerId !== trigger.pointerId) return
+    // 鼠标拖到窗口外松开漏掉 pointerup 时，回到窗口内检测到主键未按即立刻释放，避免锁死全局按钮
+    if (event.pointerType === 'mouse' && (event.buttons & 1) === 0) { release(); return }
     const limit = active?.compact ? 4 : 8
     springs.to(1, rubber(event.clientX - trigger.x, limit))
     springs.to(2, rubber(event.clientY - trigger.y, limit))
@@ -253,4 +257,10 @@ export function installGlassButtons() {
   window.addEventListener('resize', refresh, { passive: true })
   window.addEventListener('blur', reset)
   watch(() => glass.enabled, (on) => { if (!on) reset() })
+  // 点击按钮打开弹窗/抽屉时立刻收尾被盖住的底层按钮回弹，避免它在磨砂弹窗后面持续 60fps 动画
+  watch(() => viewport.modalOpen, (open) => {
+    if (!open || !active) return
+    const cover = activeOverlay()
+    if (cover && !cover.contains(active.button) && !active.button.closest('.el-popper')) reset()
+  })
 }

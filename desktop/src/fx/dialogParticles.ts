@@ -11,23 +11,36 @@ import type { FromWorker, ToWorker } from './particleWorker'
 import type { ToInk } from './inkWorker'
 import { contentShapes, type Shape } from './contentShapes'
 import { currentResolvedTheme, themeDef } from '../theme'
+import { syncModalOverlay } from '../glass/runtime'
 
 let enabled = true
+let motionMedia: MediaQueryList | undefined
 
 function reducedMotion(): boolean {
   return typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches
 }
 
 /** 现在放不放粒子：设置里开着、系统没有要求减少动态效果 */
-function particlesOn(): boolean {
+export function particlesOn(): boolean {
   return enabled && !reducedMotion()
+}
+
+function syncParticlesClass() {
+  if (typeof document !== 'undefined') document.documentElement?.classList?.toggle('fx-particles', particlesOn())
+}
+
+function watchReducedMotion() {
+  if (motionMedia || typeof matchMedia !== 'function') return
+  motionMedia = matchMedia('(prefers-reduced-motion: reduce)')
+  motionMedia.addEventListener?.('change', syncParticlesClass)
 }
 
 /** 设置里的「粒子特效」开关（state.ts 读到设置时、设置窗口里切换时调用）。
  * html 上的 fx-particles 表示开着：下拉框不再缩放弹出，交给粒子（见 style.css、popperParticles.ts） */
 export function setParticles(on: boolean) {
   enabled = on
-  if (typeof document !== 'undefined') document.documentElement.classList.toggle('fx-particles', particlesOn())
+  watchReducedMotion()
+  syncParticlesClass()
 }
 
 export const OPEN_MS = 300 // 打开：窗口显出来用的时间（粒子差不多同时落完）
@@ -35,7 +48,7 @@ export const CLOSE_MS = 110 // 关闭：窗口淡出用的时间
 
 // 开发时调动画用：控制台里 __ferryFxSlow = 10 就慢放 10 倍
 export function slow(): number {
-  const v = import.meta.env.DEV ? Number((window as { __ferryFxSlow?: number }).__ferryFxSlow) : 1
+  const v = import.meta.env.DEV && typeof window !== 'undefined' ? Number((window as { __ferryFxSlow?: number }).__ferryFxSlow) : 1
   return v > 0 ? v : 1
 }
 
@@ -76,34 +89,39 @@ function newCanvas(): HTMLCanvasElement {
 
 function workerBackend(c: HTMLCanvasElement): Backend | null {
   if (noWorker || typeof Worker !== 'function' || typeof c.transferControlToOffscreen !== 'function') return null
-  let w: Worker
+  let w: Worker | null = null
+  let ink: Worker | null = null
   try {
     w = new Worker(new URL('./particleWorker.ts', import.meta.url), { type: 'module' })
     const off = c.transferControlToOffscreen()
     w.postMessage({ type: 'init', canvas: off } satisfies ToWorker, [off])
   } catch {
+    w?.terminate()
     noWorker = true
     return null
   }
+  const worker = w
   const fail = () => {
-    // canvas 已经交给了 Worker，主线程不能再画：换一块新的，下次在主线程里画
+    // canvas 已经交给了 Worker，主线程不能再画：换一块新的，下次在主线程里画，同时释放取点 Worker
     noWorker = true
-    w.terminate()
+    worker.terminate()
+    ink?.terminate()
+    ink = null
     if (canvas === c) { c.remove(); canvas = null; backend = null }
   }
-  w.onerror = fail
+  worker.onerror = fail
   // 取点的 Worker：起不来就让画粒子的 Worker 自己取点（会偶尔停一帧）
-  let ink: Worker | null = null
   try {
     ink = new Worker(new URL('./inkWorker.ts', import.meta.url), { type: 'module' })
     const ch = new MessageChannel()
     ink.postMessage({ type: 'port', port: ch.port1 } satisfies ToInk, [ch.port1])
-    w.postMessage({ type: 'inkPort', port: ch.port2 } satisfies ToWorker, [ch.port2])
+    worker.postMessage({ type: 'inkPort', port: ch.port2 } satisfies ToWorker, [ch.port2])
     ink.onerror = () => { ink?.terminate(); ink = null }
   } catch {
+    ink?.terminate()
     ink = null
   }
-  w.onmessage = (e: MessageEvent<FromWorker>) => {
+  worker.onmessage = (e: MessageEvent<FromWorker>) => {
     const m = e.data
     if (m.type === 'ready' && !m.ok) fail()
     if (m.type === 'idle') {
@@ -115,14 +133,14 @@ function workerBackend(c: HTMLCanvasElement): Backend | null {
     start: (spec, view) => {
       const shapes = spec.shapes
       if (ink && shapes) {
-        w.postMessage({ type: 'start', gen, spec: { ...spec, shapes: undefined, inkLater: true }, view } satisfies ToWorker)
+        worker.postMessage({ type: 'start', gen, spec: { ...spec, shapes: undefined, inkLater: true }, view } satisfies ToWorker)
         ink.postMessage({ type: 'ink', id: spec.id, shapes, w: spec.rect.width, h: spec.rect.height } satisfies ToInk)
-      } else w.postMessage({ type: 'start', gen, spec, view } satisfies ToWorker)
+      } else worker.postMessage({ type: 'start', gen, spec, view } satisfies ToWorker)
     },
-    track: (id, rect, view) => w.postMessage({ type: 'track', id, rect, view } satisfies ToWorker),
+    track: (id, rect, view) => worker.postMessage({ type: 'track', id, rect, view } satisfies ToWorker),
     retarget: (id, shapes, width, height) => {
       if (ink) ink.postMessage({ type: 'ink', id, shapes, w: width, h: height } satisfies ToInk)
-      else w.postMessage({ type: 'retarget', id, shapes } satisfies ToWorker)
+      else worker.postMessage({ type: 'retarget', id, shapes } satisfies ToWorker)
     },
   }
 }
@@ -175,6 +193,7 @@ interface Tracked {
   el: HTMLElement
   until: number
   last: Box
+  view: View
   watch?: { observer: MutationObserver; dirty: boolean; at: number; until: number; left: number }
 }
 const tracked = new Map<number, Tracked>()
@@ -183,15 +202,22 @@ function untrack(id: number) {
   tracked.get(id)?.watch?.observer.disconnect()
   tracked.delete(id)
 }
+function untrackElement(el: HTMLElement | null) {
+  if (!el) return
+  for (const [id, t] of tracked) if (t.el === el) untrack(id)
+}
 function trackLoop() {
   trackFrame = 0
   const now = performance.now()
+  const curView = viewNow()
   for (const [id, t] of tracked) {
     if (now > t.until || !t.el.isConnected) { untrack(id); continue }
     const r = boxOf(layoutRect(t.el))
-    if (r.width > 0 && (r.left !== t.last.left || r.top !== t.last.top || r.width !== t.last.width || r.height !== t.last.height)) {
+    const viewChanged = curView.width !== t.view.width || curView.height !== t.view.height || curView.dpr !== t.view.dpr
+    if (r.width > 0 && (viewChanged || r.left !== t.last.left || r.top !== t.last.top || r.width !== t.last.width || r.height !== t.last.height)) {
       t.last = r
-      backend?.track(id, r, viewNow())
+      t.view = curView
+      backend?.track(id, r, curView)
     }
     const w = t.watch
     if (w && now > w.until) { w.observer.disconnect(); t.watch = undefined }
@@ -224,7 +250,7 @@ function play(kind: 'open' | 'close', rect: DOMRect, radius: number, el?: HTMLEl
   b.start({ id, kind, rect: box, radius, min, density, pace, colors: pal.colors, maxAlpha: pal.maxAlpha, slow: slow(), closeMs: CLOSE_MS, shapes }, viewNow())
   if (el && kind === 'open') {
     const now = performance.now()
-    const t: Tracked = { el, until: now + 700 * pace * slow(), last: box }
+    const t: Tracked = { el, until: now + 700 * pace * slow(), last: box, view: viewNow() }
     if (shapes) {
       const observer = new MutationObserver(() => { if (t.watch) t.watch.dirty = true })
       observer.observe(el, { childList: true, subtree: true, characterData: true })
@@ -243,7 +269,11 @@ const running = new WeakMap<Element, Animation[]>()
 function stop(el: Element) {
   for (const a of running.get(el) ?? []) a.cancel()
   running.delete(el)
-  el.classList.remove('ferry-fx-mask')
+  el.classList.remove('ferry-fx-mask', 'ferry-fx-leaving')
+  ;(el as HTMLElement).style?.removeProperty?.('--ferry-fx-mask')
+  const dlg = dialogOf(el)
+  dlg?.classList?.remove?.('ferry-fx-condense')
+  untrackElement(dlg)
 }
 
 function dialogOf(el: Element) {
@@ -254,13 +284,19 @@ function radiusOf(dialog: HTMLElement) {
   return parseFloat(getComputedStyle(dialog).borderTopLeftRadius) || 12
 }
 
+function liveOpacity(el: Element | null, pseudo?: string): number {
+  if (!el || typeof getComputedStyle !== 'function') return 1
+  const v = parseFloat(getComputedStyle(el, pseudo).opacity)
+  return Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : 1
+}
+
 // 遮罩淡入淡出：遮罩外层的透明度不能动（里面玻璃的磨砂会失效，见 style.css），渐变底色又是主线程每帧算的，
 // 打开时主线程忙着生成窗口内容，遮罩就停在半截、再一下跳到底。
 // 改成动画期间把底色挪到遮罩的 ::before 上（同一个颜色），只渐变它的透明度：透明度动画由合成线程做，主线程忙也照常。
 // 颜色写在 --ferry-fx-mask 上，每次打开、关闭写一次（不是每帧，见 glass/runtime.ts 的 setVar）
 function fadeMask(overlay: HTMLElement, from: number, to: number, duration: number): Animation | undefined {
   const mask = getComputedStyle(overlay).backgroundColor
-  if (!mask || mask === 'transparent' || /^rgba\(.*,\s*0\)$/.test(mask)) return undefined // 没有遮罩（modal 为 false）
+  if (!mask || mask === 'transparent' || /(?:rgba?\([^)]*[,/]\s*0(?:\.0+)?\s*\)|color\([^)]*\/\s*0(?:\.0+)?\s*\))/i.test(mask)) return undefined // 没有遮罩（modal 为 false）
   overlay.style.setProperty('--ferry-fx-mask', mask)
   overlay.classList.add('ferry-fx-mask')
   return overlay.animate([{ opacity: from }, { opacity: to }], { duration, easing: 'ease-out', fill: 'forwards', pseudoElement: '::before' })
@@ -269,6 +305,8 @@ function fadeMask(overlay: HTMLElement, from: number, to: number, duration: numb
 function onEnter(el: Element, done: () => void) {
   const overlay = el as HTMLElement
   stop(overlay)
+  syncModalOverlay()
+  if (reducedMotion()) { done(); return }
   const dialog = dialogOf(overlay)
   const anims: Animation[] = []
   const mask = fadeMask(overlay, 0, 1, OPEN_MS)
@@ -276,6 +314,7 @@ function onEnter(el: Element, done: () => void) {
   const rect = dialog && layoutRect(dialog)
   const fancy = !!dialog && !!rect && rect.width > 0 && particlesOn() && play('open', rect, radiusOf(dialog), dialog)
   if (dialog) {
+    if (fancy) dialog.classList?.add?.('ferry-fx-condense')
     anims.push(fancy
       // 只淡入、不缩放：前面四成全透明，等粒子先聚到字上，字再跟着显出来。
       // 以前从 1.035 倍缩到原大，里面的字会先变大再缩回、动画结束时还从缩放的模糊状态跳回清晰，看起来字的大小和样式在变
@@ -286,6 +325,7 @@ function onEnter(el: Element, done: () => void) {
       ], { duration: OPEN_MS, easing: 'cubic-bezier(.25,.8,.3,1)', fill: 'backwards' })
       : dialog.animate([{ opacity: 0, translate: '0 -16px' }, { opacity: 1, translate: '0 0' }], { duration: 220, easing: 'ease-out', fill: 'backwards' }))
   }
+  if (!anims.length) { done(); return }
   for (const a of anims) a.playbackRate = 1 / slow()
   running.set(overlay, anims)
   // 放完把遮罩的底色还给外层（同一个颜色，看不出切换）
@@ -294,27 +334,44 @@ function onEnter(el: Element, done: () => void) {
 
 function onLeave(el: Element, done: () => void) {
   const overlay = el as HTMLElement
-  stop(overlay)
   const dialog = dialogOf(overlay)
+  // 在 stop 取消进场动画前采样实时透明度：进场前 120ms 被打断时避免从 opacity: 0 闪回 1 再淡出
+  const dialogStart = dialog ? liveOpacity(dialog) : 0
+  const maskStart = overlay.classList.contains('ferry-fx-mask') ? liveOpacity(overlay, '::before') : 1
+  stop(overlay)
+  if (reducedMotion()) {
+    done()
+    queueMicrotask(syncModalOverlay)
+    return
+  }
+  // 退场期间立刻释放遮罩的鼠标命中，让底层界面马上可点，同时让遮罩平滑淡出到 0（不再在 110ms 处截断闪灭）
+  overlay.classList.add('ferry-fx-leaving')
   const anims: Animation[] = []
   const rect = dialog?.getBoundingClientRect()
-  const fancy = !!dialog && !!rect && rect.width > 0 && particlesOn() && play('close', rect, radiusOf(dialog), dialog)
-  const duration = fancy ? CLOSE_MS : 200
-  const mask = fadeMask(overlay, 1, 0, 200)
-  if (mask) anims.push(mask)
-  if (dialog) {
+  const fancy = !!dialog && !!rect && rect.width > 0 && dialogStart > .05 && particlesOn() && play('close', rect, radiusOf(dialog), dialog)
+  const duration = fancy ? CLOSE_MS : 180
+  if (maskStart > .01) {
+    const mask = fadeMask(overlay, maskStart, 0, fancy ? 150 : 180)
+    if (mask) anims.push(mask)
+  }
+  if (dialog && dialogStart > .01) {
     anims.push(fancy
-      ? dialog.animate([{ opacity: 1 }, { opacity: 0 }], { duration, easing: 'ease-out', fill: 'forwards' })
-      : dialog.animate([{ opacity: 1, translate: '0 0' }, { opacity: 0, translate: '0 -16px' }], { duration, easing: 'ease-in', fill: 'forwards' }))
+      ? dialog.animate([{ opacity: dialogStart }, { opacity: 0 }], { duration, easing: 'ease-out', fill: 'forwards' })
+      : dialog.animate([{ opacity: dialogStart, translate: '0 0' }, { opacity: 0, translate: '0 -16px' }], { duration, easing: 'ease-in', fill: 'forwards' }))
+  }
+  if (!anims.length) {
+    done()
+    stop(overlay)
+    queueMicrotask(syncModalOverlay)
+    return
   }
   for (const a of anims) a.playbackRate = 1 / slow()
   running.set(overlay, anims)
-  // 窗口淡出就算关完，粒子在 canvas 上自己飞完；遮罩不等它（下面的界面早一点能点）
-  const last = anims[anims.length - 1]
-  last.finished.then(() => {
+  Promise.all(anims.map(a => a.finished)).then(() => {
     done()
     // 关完把 fill 留下的样式去掉，下次打开从干净的状态开始
     stop(overlay)
+    queueMicrotask(syncModalOverlay)
   }, () => {})
 }
 
@@ -345,6 +402,6 @@ export const dialogTransition: TransitionProps = {
   css: false,
   onEnter,
   onLeave,
-  onEnterCancelled: el => stop(el),
-  onLeaveCancelled: el => stop(el),
+  onEnterCancelled: (el) => { stop(el); queueMicrotask(syncModalOverlay) },
+  onLeaveCancelled: (el) => { stop(el); queueMicrotask(syncModalOverlay) },
 }

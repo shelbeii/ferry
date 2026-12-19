@@ -2,6 +2,9 @@
 // 实验页：项目标题、五个按钮、概况卡片、五项导航、浮动卡片，浮在一层会滚动、色彩丰富的内容上面，
 // 用来调材质参数、看折射和动效。
 import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { ElSlider, ElSwitch } from 'element-plus'
+import 'element-plus/es/components/slider/style/css'
+import 'element-plus/es/components/switch/style/css'
 import { Monitor, ChatDotRound, FolderOpened, EditPen, Refresh, Grid, Box, Connection, User, DataLine } from '@element-plus/icons-vue'
 import GlassPane from '../../components/glass/GlassPane.vue'
 import GlassButton from '../../components/glass/GlassButton.vue'

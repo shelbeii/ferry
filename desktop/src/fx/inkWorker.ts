@@ -16,7 +16,12 @@ self.onmessage = (e: MessageEvent<ToInk>) => {
     port = m.port
     try { warmUp() } catch { /* 预热失败不影响 */ }
   } else if (m.type === 'ink') {
-    const ink = inkPoints(m.shapes, m.w, m.h)
-    if (ink && port) port.postMessage({ id: m.id, ink }, [ink.idx.buffer])
+    let ink = null
+    try {
+      ink = inkPoints(m.shapes, m.w, m.h)
+    } catch {
+      ink = null
+    }
+    if (port) port.postMessage({ id: m.id, ink }, ink ? [ink.idx.buffer] : [])
   }
 }

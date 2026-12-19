@@ -30,6 +30,6 @@ self.onmessage = (e: MessageEvent<ToWorker>) => {
     engine?.retarget(m.id, m.shapes)
   } else if (m.type === 'inkPort') {
     // 取点的 Worker（inkWorker.ts）算好的落点直接从这里来
-    m.port.onmessage = (ev: MessageEvent<{ id: number; ink: Ink }>) => engine?.applyInk(ev.data.id, ev.data.ink)
+    m.port.onmessage = (ev: MessageEvent<{ id: number; ink: Ink | null }>) => engine?.applyInk(ev.data.id, ev.data.ink)
   }
 }

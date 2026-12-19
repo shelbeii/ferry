@@ -58,17 +58,29 @@ const springs = createSprings([
   RISE,
 ], render)
 
+let dropLayers: HTMLElement[] = []
+function setDropOpacity(value: string) {
+  // 不能在液滴宿主（GlassPane）上设 opacity < 1，否则建立 Backdrop Root 会截断子层 .cg-optic 的折射；
+  // 改在子图层（.cg-optic / .cg-tint / .cg-rim）上同步调节透明度，起落全程保持真实折射
+  if (!dropLayers.length) {
+    const droplet = drop.value?.el as HTMLElement | undefined
+    if (droplet) dropLayers = Array.from(droplet.querySelectorAll<HTMLElement>(':scope > .cg-layer'))
+  }
+  for (const layer of dropLayers) layer.style.opacity = value
+}
+
 function render([x, width, lift]: number[], [velocity]: number[]) {
   const droplet = drop.value?.el as HTMLElement | undefined
   if (!droplet || !pill.value || !base) return
   const shift = x + width / 2 - base / 2
   const stretch = Math.min(.16, Math.abs(velocity) / 2600) * Math.min(1, lift * 1.5)
   const grow = 1 + .12 * lift
+  const alpha = Math.max(0, Math.min(1, lift * 1.6)).toFixed(3)
+  const visibility = lift < .004 ? 'hidden' : 'visible'
   droplet.style.transform = `translateX(${shift.toFixed(2)}px) scale(${(width / base * grow * (1 + stretch)).toFixed(4)}, ${((1 + .34 * lift) * (1 - stretch * .45)).toFixed(4)})`
-  // 落下时缩小和变透明一起进行，不是缩到最后一下子消失
-  droplet.style.opacity = Math.max(0, Math.min(1, lift * 1.6)).toFixed(3)
-  droplet.style.visibility = lift < .004 ? 'hidden' : 'visible'
-  if (view.value) { view.value.style.opacity = droplet.style.opacity; view.value.style.visibility = droplet.style.visibility }
+  setDropOpacity(alpha)
+  droplet.style.visibility = visibility
+  if (view.value) { view.value.style.opacity = alpha; view.value.style.visibility = visibility }
   pill.value.style.transform = `translateX(${shift.toFixed(2)}px) scaleX(${(width / base).toFixed(4)})`
   pill.value.style.opacity = (1 - Math.min(1, lift * 1.6)).toFixed(3)
   magnify(shift, width / base * grow * (1 + stretch), (1 + .34 * lift) * (1 - stretch * .45), lift)
@@ -91,21 +103,35 @@ function magnify(shift: number, sx: number, sy: number, lift: number) {
     const px = (n: number) => `${n.toFixed(2)}px`
     view.value.style.clipPath = `inset(${px(cy - hh)} ${px(trackWidth - cx - hw)} ${px(trackHeight - cy - hh)} ${px(cx - hw)} round ${px(Math.min(hw, dropHeight / 2 * sx))} / ${px(hh)})`
   }
-  // 液滴底下的原文字隐去（边缘 6px 渐变）：只改遮罩，不用 CSS 变量
+  // 液滴底下的原文字隐去（边缘 6px 渐变）：只改遮罩，不用 CSS 变量，并兼容 WebKit 前缀
   if (!visible) {
-    if (masked) for (const s of slots) s.button.style.removeProperty('mask-image')
-    masked = false
+    clearMasks()
     return
   }
   const half = base * sx / 2
   const left = shift + base / 2 - half, right = shift + base / 2 + half
   const keep = `rgb(0 0 0 / ${(1 - Math.min(1, lift * 1.6)).toFixed(3)})`
   for (const s of slots) {
-    if (right <= s.left || left >= s.left + s.width) { s.button.style.removeProperty('mask-image'); continue }
+    if (right <= s.left || left >= s.left + s.width) {
+      s.button.style.removeProperty('mask-image')
+      s.button.style.removeProperty('-webkit-mask-image')
+      continue
+    }
     const a = left - s.left, b = right - s.left
-    s.button.style.maskImage = `linear-gradient(to right, #000 ${a.toFixed(1)}px, ${keep} ${(a + 6).toFixed(1)}px, ${keep} ${(b - 6).toFixed(1)}px, #000 ${b.toFixed(1)}px)`
+    const mask = `linear-gradient(to right, #000 ${a.toFixed(1)}px, ${keep} ${(a + 6).toFixed(1)}px, ${keep} ${(b - 6).toFixed(1)}px, #000 ${b.toFixed(1)}px)`
+    s.button.style.maskImage = mask
+    s.button.style.webkitMaskImage = mask
   }
   masked = true
+}
+
+function clearMasks() {
+  if (!masked) return
+  for (const s of slots) {
+    s.button.style.removeProperty('mask-image')
+    s.button.style.removeProperty('-webkit-mask-image')
+  }
+  masked = false
 }
 
 function measure() {
@@ -186,9 +212,10 @@ function cancel(event: PointerEvent) {
 }
 function keydown(event: KeyboardEvent) {
   if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
+  const count = props.options.length
+  if (!count) return
   event.preventDefault()
   const index = Math.max(0, props.options.findIndex((o) => o.value === model.value))
-  const count = props.options.length
   const next = event.key === 'Home' ? 0 : event.key === 'End' ? count - 1 : (index + (event.key === 'ArrowRight' ? 1 : -1) + count) % count
   choose(props.options[next].value)
   nextTick(() => trackEl()?.querySelectorAll<HTMLElement>(':scope > .cg-tab')[next]?.focus())
@@ -200,16 +227,35 @@ onMounted(() => {
   observer.observe(trackEl()!)
   go(model.value, false)
 })
-function settle() {
+function releasePointer() {
+  if (press && trackEl()?.hasPointerCapture(press.id)) trackEl()!.releasePointerCapture(press.id)
   press = undefined
+}
+function hideOverlay() {
+  clearMasks()
+  const droplet = drop.value?.el as HTMLElement | undefined
+  if (droplet) droplet.style.visibility = 'hidden'
+  setDropOpacity('0')
+  if (view.value) { view.value.style.visibility = 'hidden'; view.value.style.opacity = '0' }
+  if (pill.value) pill.value.style.opacity = '1'
+}
+function settle() {
+  releasePointer()
   landing = false
   clearTimeout(holdTimer)
   go(model.value, false)
 }
 onActivated(settle)
-onDeactivated(settle)
-onBeforeUnmount(() => { observer?.disconnect(); clearTimeout(holdTimer); springs.stop() })
+onDeactivated(() => {
+  releasePointer()
+  landing = false
+  clearTimeout(holdTimer)
+  springs.stop()
+  hideOverlay()
+})
+onBeforeUnmount(() => { releasePointer(); observer?.disconnect(); clearTimeout(holdTimer); springs.stop(); dropLayers = [] })
 watch(() => glass.enabled, settle)
+watch(() => props.options.map((o) => `${o.value}:${o.label}`).join('|'), () => nextTick(() => go(model.value, false)))
 watch(model, (value) => go(value))
 </script>
 
@@ -221,7 +267,7 @@ watch(model, (value) => go(value))
       :aria-checked="model === option.value" :tabindex="model === option.value ? 0 : -1" @click="choose(option.value)">
       <el-icon v-if="option.icon"><component :is="option.icon" /></el-icon>{{ option.label }}
     </button>
-    <GlassPane ref="drop" variant="clear" radius="pill" :dispersion="false" :adaptive="false" class="cg-drop cg-tabs-drop" aria-hidden="true" />
+    <GlassPane ref="drop" variant="clear" radius="pill" :dispersion="false" :adaptive="false" :lit="false" class="cg-drop cg-tabs-drop" aria-hidden="true" />
     <span ref="view" class="cg-tabs-view" aria-hidden="true">
       <span ref="lens" class="cg-tabs-lens">
         <span v-for="option in options" :key="option.value" class="cg-tab" :aria-checked="model === option.value">
@@ -251,6 +297,8 @@ watch(model, (value) => go(value))
 .cg-plain > .cg-tab[aria-checked="true"] { color: #fff; }
 html.dark .cg-plain > .cg-tab[aria-checked="true"] { color: var(--el-bg-color-page); }
 html.dark .cg-tabs-pill { background: rgb(255 255 255 / .12); }
+html:not(.dark) .cg-tabs[data-tone="dark"] > .cg-tabs-pill { background: rgb(255 255 255 / .18); }
+html.dark .cg-tabs[data-tone="light"] > .cg-tabs-pill { background: rgb(16 24 40 / .14); }
 .cg.cg-tabs-drop { visibility: hidden; overflow: hidden; box-shadow: 0 6px 18px -6px rgb(16 24 40 / .3); }
 /* 液滴里放大的那排文字：叠在液滴上面、铺满导航条，由 magnify() 设裁剪轮廓和放大 */
 .cg-tabs-view { position: absolute; inset: 0; visibility: hidden; pointer-events: none; }

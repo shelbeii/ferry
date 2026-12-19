@@ -6,3 +6,7 @@ declare module '*.vue' {
   export default component
 }
 
+declare module 'element-plus/es/components/*/style/css' {}
+
+
+

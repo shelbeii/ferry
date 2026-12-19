@@ -153,9 +153,11 @@ export function createSprings(
   const targets = configs.map(() => 0)
   let frame: number | undefined
   let previous: number | undefined
+  let stopped = false
   const emit = () => write(states.map((s) => s.value), states.map((s) => s.velocity))
   function tick(now: number) {
     frame = undefined
+    stopped = false
     const dt = previous === undefined ? 1 / 60 : (now - previous) / 1000
     previous = now
     let moving = false
@@ -169,14 +171,24 @@ export function createSprings(
         moving = true
       }
     })
-    emit() // write 里可能改了目标并已经申请了下一帧
-    if (frame !== undefined) return
+    emit() // write 里可能改了目标（已申请下一帧）或调用了 stop()
+    if (stopped || frame !== undefined) return
     if (moving) frame = clock.request(tick)
     else previous = undefined
   }
-  function wake() { if (frame === undefined) frame = clock.request(tick) }
+  function wake() {
+    stopped = false
+    if (frame === undefined) frame = clock.request(tick)
+  }
   return {
-    to(index: number, target: number) { if (targets[index] !== target) { targets[index] = target; wake() } },
+    to(index: number, target: number) {
+      const precision = configs[index].precision ?? .01
+      const state = states[index]
+      if (targets[index] !== target || Math.abs(state.value - target) >= precision || Math.abs(state.velocity) >= precision * 10) {
+        targets[index] = target
+        wake()
+      }
+    },
     jump(index: number, value: number) { targets[index] = value; states[index] = { value, velocity: 0 }; emit() },
     /** 换一组弹性参数（比如浮起快、落下慢），当前位置和速度不变 */
     tune(index: number, config: SpringConfig) { configs[index] = config },
@@ -184,6 +196,7 @@ export function createSprings(
     velocity: (index: number) => states[index].velocity,
     target: (index: number) => targets[index],
     stop() {
+      stopped = true
       if (frame !== undefined) clock.cancel(frame)
       frame = undefined
       previous = undefined

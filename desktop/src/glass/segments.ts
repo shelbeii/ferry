@@ -90,13 +90,20 @@ function segmentsOf(group: HTMLElement): Segments {
   return s
 }
 
+function prune() {
+  for (const s of [...all.values()]) {
+    if (!s.group.isConnected) remove(s)
+  }
+}
+
 function place(s: Segments, animate: boolean) {
   if (!s.group.isConnected) { remove(s); return }
   const button = s.group.querySelector<HTMLElement>(`:scope > ${BUTTON}.is-active`)
   if (!button || !button.offsetWidth) {
-    if (s.shown) { s.shown = false; s.drop.classList.remove('is-on') }
+    if (s.shown) { s.shown = false; s.drop.classList.remove('is-on', 'is-disabled') }
     return
   }
+  s.drop.classList.toggle('is-disabled', !!button.querySelector('input:disabled'))
   // 选中块在按钮里四边各缩进 2px（凹槽和按钮保持原来的大小）
   const left = button.offsetLeft + INSET
   const width = button.offsetWidth - INSET * 2
@@ -105,7 +112,8 @@ function place(s: Segments, animate: boolean) {
   const wrapped = s.drop.style.top !== top
   if (wrapped) s.drop.style.top = top
   if (s.drop.style.height !== height) s.drop.style.height = height
-  if (width !== s.base) { s.base = width; s.drop.style.width = `${width}px` }
+  const baseChanged = width !== s.base
+  if (baseChanged) { s.base = width; s.drop.style.width = `${width}px` }
   const { springs } = s
   // 第一次出现、换了一行、减少动画时直接到位，否则滑过去
   if (!animate || !s.shown || wrapped || reducedMotion()) {
@@ -116,6 +124,10 @@ function place(s: Segments, animate: boolean) {
     springs.to(0, left)
     springs.to(1, width)
     if (Math.abs(springs.value(0) - left) > 2) { s.landing = true; rise(s) }
+    // 基准宽度刚改完立刻同步一次 transform，避免下一帧 RAF 前按旧 scaleX 闪宽/闪窄一帧
+    if (baseChanged) render(s, [springs.value(0), springs.value(1), springs.value(2)], [springs.velocity(0)])
+  } else if (baseChanged) {
+    render(s, [springs.value(0), springs.value(1), springs.value(2)], [springs.velocity(0)])
   }
   if (!s.shown) { s.shown = true; s.drop.classList.add('is-on') }
 }
@@ -135,11 +147,13 @@ function groupOf(target: EventTarget | null): HTMLElement | undefined {
   return group?.classList.contains('el-radio-group') ? group : undefined
 }
 function onEnter(event: Event) {
+  prune()
   if (!glass.enabled) return
   const group = groupOf(event.target)
   if (group && !all.has(group)) place(segmentsOf(group), false)
 }
 function onDown(event: PointerEvent) {
+  prune()
   if (!glass.enabled || event.button !== 0) return
   const button = (event.target as Element | null)?.closest?.<HTMLElement>(BUTTON)
   const group = groupOf(event.target)
@@ -151,11 +165,15 @@ function onDown(event: PointerEvent) {
 }
 // 松手：点的是另一项时，place 会接着让液滴滑过去再落下；点的是已选中的一项，就在这里落下
 function onUp() {
+  prune()
   for (const s of all.values()) {
     if (!s.pressed) continue
     s.pressed = false
     if (!s.landing) land(s, HOLD)
   }
+}
+function onMove(event: PointerEvent) {
+  if (event.pointerType === 'mouse' && (event.buttons & 1) === 0) onUp()
 }
 
 let installed = false
@@ -165,7 +183,9 @@ export function installGlassSegments() {
   document.addEventListener('pointerover', onEnter, { capture: true, passive: true })
   document.addEventListener('focusin', onEnter, { capture: true, passive: true })
   document.addEventListener('pointerdown', onDown, { capture: true, passive: true })
-  document.addEventListener('pointerup', onUp, { capture: true, passive: true })
-  document.addEventListener('pointercancel', onUp, { capture: true, passive: true })
+  window.addEventListener('pointermove', onMove, { capture: true, passive: true })
+  window.addEventListener('pointerup', onUp, { capture: true, passive: true })
+  window.addEventListener('pointercancel', onUp, { capture: true, passive: true })
+  window.addEventListener('blur', onUp)
   watch(() => glass.enabled, (on) => { if (!on) for (const s of [...all.values()]) remove(s) })
 }

@@ -7,7 +7,7 @@
 export type Shape =
   | { k: 't'; s: string; x: number; y: number; w: number; h: number; font: string; a?: 'center' | 'right'; c?: Clip }
   | { k: 'b'; x: number; y: number; w: number; h: number; r: number; fill: boolean; c?: Clip }
-  | { k: 'p'; d: string[]; x: number; y: number; w: number; h: number; vb: [number, number, number, number]; c?: Clip }
+  | { k: 'p'; d: string[]; x: number; y: number; w: number; h: number; vb: [number, number, number, number]; stroke?: boolean; c?: Clip }
 export type Clip = [number, number, number, number]
 
 const MAX_SHAPES = 1500
@@ -29,6 +29,8 @@ export function contentShapes(el: HTMLElement, box: Box): Shape[] {
   const local = (r: { left: number; top: number; width: number; height: number }) => ({ x: (r.left - b.left) * sx, y: (r.top - b.top) * sy, w: r.width * sx, h: r.height * sy })
   const styles = new WeakMap<Element, CSSStyleDeclaration>()
   const style = (e: Element) => { let s = styles.get(e); if (!s) { s = getComputedStyle(e); styles.set(e, s) } return s }
+  const rectsCache = new WeakMap<Element, DOMRect>()
+  const rectOf = (e: Element) => { let r = rectsCache.get(e); if (!r) { r = e.getBoundingClientRect(); rectsCache.set(e, r) } return r }
   const clips = new WeakMap<Element, DOMRect | null>()
   // 往上找滚动区域、overflow 裁剪的容器（到窗口为止），取它们的交集：滚出去的表格行、折叠起来的内容不算
   const clipOf = (e: Element | null): DOMRect | null => {
@@ -38,18 +40,24 @@ export function contentShapes(el: HTMLElement, box: Box): Shape[] {
     const s = style(e)
     let mine: DOMRect | null = up
     if (s.overflowX !== 'visible' || s.overflowY !== 'visible') {
-      const r = e.getBoundingClientRect()
+      const r = rectOf(e)
       mine = up ? intersect(up, r) : r
     }
     clips.set(e, mine)
     return mine
   }
-  const shown = (e: Element) => {
+  const shownCache = new WeakMap<Element, boolean>()
+  // opacity 不继承，沿祖先链查到 el 为止（不含 el 本身，el 进场初始为 opacity: 0）
+  const shown = (e: Element): boolean => {
+    const cached = shownCache.get(e)
+    if (cached !== undefined) return cached
     const s = style(e)
-    return s.visibility !== 'hidden' && s.opacity !== '0'
+    const ok = s.visibility !== 'hidden' && s.opacity !== '0' && (!e.parentElement || e.parentElement === el || !el.contains(e.parentElement) || shown(e.parentElement))
+    shownCache.set(e, ok)
+    return ok
   }
   const rel = (c: DOMRect | null): Clip | undefined => { if (!c) return undefined; const l = local(c); return [l.x, l.y, l.w, l.h] }
-  const inside = (r: DOMRect, c: DOMRect | null) => r.width > 0 && r.height > 0 && r.right > b.left && r.left < b.right && r.bottom > b.top && r.top < b.bottom && (!c || (r.right > c.left && r.left < c.right && r.bottom > c.top && r.top < c.bottom))
+  const inside = (r: DOMRect, c: DOMRect | null) => r.width > 0 && r.height > 0 && r.right > b.left && r.left < b.right && r.bottom > b.top && r.top < b.bottom && (!c || (c.width > 0 && c.height > 0 && r.right > c.left && r.left < c.right && r.bottom > c.top && r.top < c.bottom))
   const fontOf = (s: CSSStyleDeclaration) => `${s.fontStyle} ${s.fontWeight} ${s.fontSize} ${s.fontFamily}`
   const addText = (s: string, r: DOMRect, font: string, c: DOMRect | null, a?: 'center' | 'right') => {
     if (shapes.length < MAX_SHAPES && inside(r, c)) shapes.push({ k: 't', s, ...local(r), font, a, c: rel(c) })
@@ -64,30 +72,91 @@ export function contentShapes(el: HTMLElement, box: Box): Shape[] {
     const parent = n.parentElement
     if (!parent || !shown(parent)) continue
     const c = clipOf(parent)
+    // 父元素整体已滚出可视裁剪区时直接跳过，避免对长表格隐藏行做昂贵的 Range 布局测量
+    if (c && (c.width <= 0 || c.height <= 0)) continue
+    const pr = rectOf(parent)
+    if (pr.width > 0 && pr.height > 0 && !inside(pr, c)) continue
     range.selectNodeContents(n)
     const rects = range.getClientRects()
     if (!rects.length) continue
     const font = fontOf(style(parent))
-    if (rects.length === 1) { addText(text.trim(), rects[0], font, c); continue }
-    // 折成几行：逐字看每个字在哪一行，同一行的字拼成一段
-    let line = '', lineRect: DOMRect | null = null
-    const flush = () => { if (line.trim() && lineRect) addText(line.trim(), lineRect, font, c); line = ''; lineRect = null }
-    const len = Math.min(text.length, MAX_CHARS)
-    for (let i = 0; i < len; i++) {
-      range.setStart(n, i); range.setEnd(n, i + 1)
-      const r = range.getBoundingClientRect()
-      if (!r.width && !r.height) { line += text[i]; continue }
-      if (lineRect && Math.abs(r.top - lineRect.top) > r.height / 2) flush()
-      lineRect = lineRect ? union(lineRect, r) : r
-      line += text[i]
+    if (rects.length === 1) {
+      const trimmed = text.trim()
+      let rect = rects[0]
+      if (trimmed.length !== text.length) {
+        const start = text.indexOf(trimmed)
+        range.setStart(n, start)
+        range.setEnd(n, start + trimmed.length)
+        const tight = range.getBoundingClientRect()
+        if (tight.width > 0 && tight.height > 0) rect = tight
+      }
+      addText(trimmed, rect, font, c)
+      continue
     }
-    flush()
+    // 折成多行：先收集码点边界（避免拆断 UTF-16 代理对），再用二分查找定位换行断点（从 ~400 次测量降到 O(K log N)）
+    const len = Math.min(text.length, MAX_CHARS)
+    const pts: number[] = []
+    for (let i = 0; i < len;) {
+      pts.push(i)
+      const code = text.charCodeAt(i)
+      const step = code >= 0xd800 && code <= 0xdbff && i + 1 < text.length ? 2 : 1
+      i = Math.min(i + step, len)
+    }
+    pts.push(len)
+    const totalChars = pts.length - 1
+    const charRect = (idx: number): DOMRect => {
+      range.setStart(n, pts[idx])
+      range.setEnd(n, pts[idx + 1])
+      return range.getBoundingClientRect()
+    }
+    let cur = 0
+    while (cur < totalChars && shapes.length < MAX_SHAPES) {
+      while (cur < totalChars && /^\s+$/.test(text.slice(pts[cur], pts[cur + 1]))) cur++
+      if (cur >= totalChars) break
+      const headRect = charRect(cur)
+      if (!headRect.width && !headRect.height) {
+        cur++
+        continue
+      }
+      const refTop = headRect.top
+      const tol = Math.max(2, headRect.height / 2)
+      let lo = cur + 1
+      let hi = totalChars
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1
+        // 若 mid 落在零宽空格上，向后找最近一个有尺寸的字符判定是否已换行
+        let probe = mid
+        let prRect = charRect(probe)
+        while (!prRect.width && !prRect.height && probe + 1 < hi) {
+          if (text.charCodeAt(pts[probe]) === 10) break
+          probe++
+          prRect = charRect(probe)
+        }
+        const wrapped = text.charCodeAt(pts[mid]) === 10 || ((prRect.width > 0 || prRect.height > 0) && Math.abs(prRect.top - refTop) > tol)
+        if (wrapped) hi = mid
+        else lo = probe + 1
+      }
+      let endIdx = lo
+      while (endIdx > cur + 1 && /^\s+$/.test(text.slice(pts[endIdx - 1], pts[endIdx]))) endIdx--
+      const lineStr = text.slice(pts[cur], pts[endIdx]).trim()
+      if (lineStr) {
+        range.setStart(n, pts[cur])
+        range.setEnd(n, pts[endIdx])
+        const lr = range.getBoundingClientRect()
+        if (lr.width > 0 && lr.height > 0) addText(lineStr, lr, font, c)
+      }
+      cur = lo
+      if (cur < totalChars && text.charCodeAt(pts[cur]) === 10) cur++
+    }
   }
   range.detach()
 
-  // 输入框里的字（不是文字节点）：填了的内容，没填时的提示
+  // 输入框里的字（不是文字节点）：填了的内容，没填时的提示；密码框绝不提取明文，改按屏幕显示的掩码圆点采样
   for (const input of el.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('input:not([type=hidden]):not([type=checkbox]):not([type=radio]), textarea')) {
-    const s = input.value || input.placeholder
+    const isPassword = input instanceof HTMLInputElement && input.type === 'password'
+    const s = isPassword
+      ? (input.value ? '•'.repeat(Math.min(input.value.length, 64)) : input.placeholder)
+      : (input.value || input.placeholder)
     if (!s || !shown(input) || shapes.length >= MAX_SHAPES) continue
     const r = input.getBoundingClientRect()
     const st = style(input)
@@ -108,9 +177,13 @@ export function contentShapes(el: HTMLElement, box: Box): Shape[] {
     const c = clipOf(svg.parentElement)
     if (!inside(r, c) || !shown(svg) || r.width > 64 || r.height > 64) continue
     const vb = svg.viewBox?.baseVal
-    const d = Array.from(svg.querySelectorAll('path'), (p) => p.getAttribute('d') ?? '').filter(Boolean)
+    const paths = Array.from(svg.querySelectorAll('path'))
+    const d = paths.map((p) => p.getAttribute('d') ?? '').filter(Boolean)
     if (!d.length || !vb?.width || !vb.height) continue
-    shapes.push({ k: 'p', d, ...local(r), vb: [vb.x, vb.y, vb.width, vb.height], c: rel(c) })
+    const svgStyle = style(svg)
+    const firstStyle = style(paths[0])
+    const stroke = (firstStyle.fill === 'none' || svgStyle.fill === 'none') && (firstStyle.stroke !== 'none' || svgStyle.stroke !== 'none')
+    shapes.push({ k: 'p', d, ...local(r), vb: [vb.x, vb.y, vb.width, vb.height], ...(stroke ? { stroke: true } : {}), c: rel(c) })
   }
 
   // 控件的方框、骨架条

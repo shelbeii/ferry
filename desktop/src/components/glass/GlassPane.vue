@@ -2,9 +2,9 @@
 // 玻璃材质本身。分四层：光学层（对背后的真实内容做磨砂 + 折射 + 提饱和）、染色层、
 // 边缘高光层、内容。内容是普通 DOM，不经过任何滤镜，文字始终清晰。
 // 设置里关掉「液态玻璃效果」时（glass.enabled 为 false）变成普通的实心底，不做任何计算和监听。
-import { computed, inject, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, useId, watch } from 'vue'
+import { computed, inject, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import { cancelIdle, scheduleIdle, type IdleHandle } from '../../idle'
-import { cachedLensImage, glass, lensImage, svgBackdropSupported, trackLight, trackTone, viewport, type LensImage } from '../../glass/runtime'
+import { acquireLensFilter, cachedLensImage, glass, invalidateLightRect, lensImage, notifyLayoutChanged, setVar, svgBackdropSupported, themeVersion, trackLight, trackTone, viewport, type LensImage } from '../../glass/runtime'
 import { glassMotionKey } from '../../glass/context'
 import type { LensSpec } from '../../glass/optics'
 
@@ -27,9 +27,10 @@ const props = withDefaults(defineProps<{
 
 const root = ref<HTMLElement>()
 const beam = ref<HTMLElement>()
-const id = `cg-${useId().replace(/[^\w-]/g, '')}`
 const size = ref({ width: 0, height: 0 })
 const image = ref<LensImage | null>(null)
+const sharedFilterId = ref('')
+let releaseSharedFilter: (() => void) | undefined
 const moving = inject(glassMotionKey, ref(false))
 const paused = computed(() => moving.value || viewport.resizing)
 
@@ -40,11 +41,36 @@ const radius = computed(() => {
 // 动画期间只暂停新贴图的计算，已有滤镜始终保留，避免每次打开都从磨砂切回折射。
 const scale = computed(() => (glass.enabled ? image.value?.scale ?? 0 : 0) * glass.refraction)
 const dispersed = computed(() => glass.dispersion && (props.dispersion ?? props.variant === 'clear'))
-const style = computed(() => ({
-  '--cg-r': props.radius === 'pill' && !size.value.height ? '999px' : `${radius.value}px`,
-  '--cg-frost-k': String(glass.frost),
-  '--cg-lens': image.value && scale.value > 0 ? `url(#${id})` : undefined,
-}))
+// 不通过 Vue :style 绑定自定义属性：Vue patchStyle 对 --* 不做旧值去重，缩放期间每次 size 变化都会重写全部变量，
+// 触发 WebView2 131 在 StyleCascade::Apply 中的崩溃风险；改为仅在字符串值真正变化时经 setVar 写入。
+const radiusCss = computed(() => (props.radius === 'pill' && !size.value.height ? '999px' : `${radius.value}px`))
+const frostCss = computed(() => String(glass.frost))
+const lensCss = computed(() => (sharedFilterId.value && scale.value > 0 ? `url(#${sharedFilterId.value})` : ''))
+
+function syncSharedFilter() {
+  releaseSharedFilter?.()
+  releaseSharedFilter = undefined
+  if (!active || !glass.enabled || !image.value || scale.value <= 0) {
+    sharedFilterId.value = ''
+    return
+  }
+  const spec = lensSpec()
+  const handle = spec && acquireLensFilter(spec, image.value, scale.value, dispersed.value)
+  if (!handle) {
+    sharedFilterId.value = ''
+    return
+  }
+  sharedFilterId.value = handle.id
+  releaseSharedFilter = handle.release
+}
+function syncStyle() {
+  const element = root.value
+  if (!element) return
+  setVar(element, '--cg-r', radiusCss.value)
+  setVar(element, '--cg-frost-k', frostCss.value)
+  if (lensCss.value) setVar(element, '--cg-lens', lensCss.value)
+  else if (element.style.getPropertyValue('--cg-lens')) element.style.removeProperty('--cg-lens')
+}
 
 function lensSpec(): LensSpec | null {
   const { width, height } = size.value
@@ -79,9 +105,11 @@ function queueRefresh() {
 
 let observer: ResizeObserver | undefined
 let untrack: (() => void) | undefined
+let active = true
+let seenTheme = themeVersion.value
 function start() {
   const element = root.value
-  if (!element || untrack || !glass.enabled) return
+  if (!active || !element || untrack || !glass.enabled) return
   const unlight = props.lit ? trackLight(element) : () => {}
   const untone = props.adaptive ? trackTone(element) : () => {}
   untrack = () => { unlight(); untone() }
@@ -92,22 +120,51 @@ function stop() {
 }
 onMounted(() => {
   const element = root.value!
-  observer = new ResizeObserver(() => {
-    // 用布局尺寸而不是 getBoundingClientRect：按压、液滴放大用的是 transform，不该触发重算
-    const width = element.offsetWidth, height = element.offsetHeight
+  syncStyle()
+  observer = new ResizeObserver((entries) => {
+    // 优先读取精确 borderBoxSize 并向上取整，消除 Windows 125%/150%/175% 分数倍 DPI 下 feImage 差 1px 产生的接缝；
+    // 同时保持布局尺寸语义（按压、液滴放大用的是 transform，不触发重算）
+    const box = entries[0]?.borderBoxSize?.[0]
+    const width = Math.ceil(box?.inlineSize || element.offsetWidth)
+    const height = Math.ceil(box?.blockSize || element.offsetHeight)
     // 抽屉用 display:none 隐藏时保留最后一次有效尺寸，滤镜和圆角下次打开可以直接复用。
     if (width < 2 || height < 2) return
-    if (width !== size.value.width || height !== size.value.height) size.value = { width, height }
+    invalidateLightRect(element)
+    if (width !== size.value.width || height !== size.value.height) {
+      size.value = { width, height }
+      if (props.adaptive) notifyLayoutChanged()
+    }
   })
   observer.observe(element)
   start()
 })
-// 项目页切走后组件还在（KeepAlive），不再跟着指针和滚动更新
-onActivated(start)
-onDeactivated(stop)
+// 项目页切走后组件还在（KeepAlive），不再跟着指针、滚动更新，也不参与全局开关重算；切回时如主题已变先清过期明暗
+onActivated(() => {
+  active = true
+  if (seenTheme !== themeVersion.value) {
+    seenTheme = themeVersion.value
+    delete root.value?.dataset.tone
+  }
+  start()
+  queueRefresh()
+  syncSharedFilter()
+  notifyLayoutChanged()
+})
+onDeactivated(() => {
+  active = false
+  cancelRefresh()
+  releaseSharedFilter?.()
+  releaseSharedFilter = undefined
+  sharedFilterId.value = ''
+  stop()
+})
 onBeforeUnmount(() => {
+  active = false
   observer?.disconnect()
   cancelRefresh()
+  releaseSharedFilter?.()
+  releaseSharedFilter = undefined
+  sharedFilterId.value = ''
   stop()
 })
 watch(size, ({ width, height }) => {
@@ -115,41 +172,41 @@ watch(size, ({ width, height }) => {
   const side = `${Math.ceil(Math.hypot(width, height)) + 2}px`
   if (beam.value && beam.value.style.width !== side) beam.value.style.width = beam.value.style.height = side
   // 优先复用已有贴图，未缓存的尺寸等滑动抽屉或拖动窗口结束再计算。
-  queueRefresh()
+  if (active) queueRefresh()
 })
 watch(paused, (value) => {
   if (value) cancelRefresh()
-  else queueRefresh()
+  else if (active) queueRefresh()
 })
-watch(() => [props.radius, props.bezel, props.magnify], queueRefresh)
+watch([image, scale, dispersed], syncSharedFilter)
+watch([radiusCss, frostCss, lensCss], syncStyle)
+watch(() => [props.radius, props.bezel, props.magnify], () => { if (active) queueRefresh() })
+watch(() => [props.adaptive, props.lit], () => {
+  stop()
+  if (!props.adaptive) delete root.value?.dataset.tone
+  start()
+})
 watch(() => glass.enabled, (on) => {
+  if (!on) {
+    cancelRefresh()
+    releaseSharedFilter?.()
+    releaseSharedFilter = undefined
+    sharedFilterId.value = ''
+    stop()
+    delete root.value?.dataset.tone
+    return
+  }
+  if (!active) return
   queueRefresh()
-  if (on) start()
-  else { stop(); delete root.value?.dataset.tone }
+  syncSharedFilter()
+  start()
 })
 
 defineExpose({ el: root })
 </script>
 
 <template>
-  <component :is="as" ref="root" class="cg" :class="[`cg-${variant}`, { 'cg-plain': !glass.enabled }]" :style="style">
-    <svg v-if="image && scale > 0" class="cg-defs" aria-hidden="true" focusable="false" width="0" height="0">
-      <filter :id="id" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB">
-        <feImage :href="image.url" x="0" y="0" :width="size.width" :height="size.height" preserveAspectRatio="none" result="map" />
-        <template v-if="dispersed">
-          <!-- 色散：三个通道折射量差 ±4%，边缘出现很淡的彩边 -->
-          <feDisplacementMap in="SourceGraphic" in2="map" :scale="scale * .96" xChannelSelector="R" yChannelSelector="G" result="shiftR" />
-          <feColorMatrix in="shiftR" type="matrix" values="1 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 1 0" result="red" />
-          <feDisplacementMap in="SourceGraphic" in2="map" :scale="scale" xChannelSelector="R" yChannelSelector="G" result="shiftG" />
-          <feColorMatrix in="shiftG" type="matrix" values="0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 1 0" result="green" />
-          <feDisplacementMap in="SourceGraphic" in2="map" :scale="scale * 1.04" xChannelSelector="R" yChannelSelector="G" result="shiftB" />
-          <feColorMatrix in="shiftB" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 1 0" result="blue" />
-          <feBlend in="red" in2="green" mode="screen" result="redGreen" />
-          <feBlend in="redGreen" in2="blue" mode="screen" />
-        </template>
-        <feDisplacementMap v-else in="SourceGraphic" in2="map" :scale="scale" xChannelSelector="R" yChannelSelector="G" />
-      </filter>
-    </svg>
+  <component :is="as" ref="root" class="cg" :class="[`cg-${variant}`, { 'cg-plain': !glass.enabled }]">
     <span class="cg-layer cg-optic" aria-hidden="true" />
     <span class="cg-layer cg-tint" aria-hidden="true" />
     <span class="cg-layer cg-rim" aria-hidden="true"><span class="cg-sheen"><span ref="beam" class="cg-beam" /></span></span>
@@ -178,9 +235,6 @@ defineExpose({ el: root })
 /* 饱和度提得比实际颜色高一些：透过玻璃看到的背景颜色更鲜，像真的液体（苹果原生也这样） */
 .cg-regular { --cg-frost: 7px; --cg-sat: 1.6; --cg-bright: 1.05; --cg-fill: linear-gradient(180deg, rgb(255 255 255 / calc(.5 * var(--cg-k, 1))), rgb(255 255 255 / calc(.32 * var(--cg-k, 1)))); }
 .cg-clear { --cg-frost: .5px; --cg-sat: 1.5; --cg-bright: 1.08; --cg-fill: linear-gradient(180deg, rgb(255 255 255 / calc(.14 * var(--cg-k, 1))), rgb(255 255 255 / calc(.05 * var(--cg-k, 1)))); }
-/* 浮起的液滴：完全不磨砂、几乎不染色，只靠折射和放大，像一颗水珠 */
-.cg.cg-drop { --cg-frost: 0px; --cg-sat: 1.15; --cg-bright: 1.02; --cg-fill: radial-gradient(120% 90% at 50% 0%, rgb(255 255 255 / min(.16, calc(.1 * var(--cg-k, 1)))), transparent 60%); --cg-rim-hi: .95; --cg-rim-back: .55; --cg-rim-lo: .18; }
-.cg.cg-drop > .cg-rim > .cg-sheen { opacity: 1 !important; }
 /* 深色主题：暗色磨砂底随透明度（--cg-k，最大 4）加实；顶层的浅色反光必须封顶，避免低透明度时把深色玻璃洗成亮灰块 */
 html.dark .cg { --cg-rim-hi: .62; --cg-rim-back: .26; --cg-rim-lo: .06; box-shadow: 0 12px 34px -12px rgb(0 0 0 / .6), 0 2px 6px -2px rgb(0 0 0 / .35), 0 0 0 .5px rgb(255 255 255 / .06); }
 html.dark .cg-regular { --cg-bright: .94; --cg-sat: 1.5; --cg-fill: linear-gradient(180deg, rgb(255 255 255 / min(.1, calc(.07 * var(--cg-k, 1)))), rgb(255 255 255 / min(.03, calc(.025 * var(--cg-k, 1))))), linear-gradient(rgb(20 28 43 / min(.92, calc(.46 * var(--cg-k, 1)))), rgb(15 22 36 / min(.88, calc(.38 * var(--cg-k, 1))))); }
@@ -200,16 +254,35 @@ html.dark[data-theme="obsidian"] .cg { --cg-rim-hi: .52; --cg-rim-back: .2; --cg
 html.dark[data-theme="obsidian"] .cg-regular { --cg-fill: linear-gradient(180deg, rgb(255 255 255 / min(.08, calc(.06 * var(--cg-k, 1)))), rgb(255 255 255 / min(.02, calc(.018 * var(--cg-k, 1))))), linear-gradient(rgb(18 20 27 / min(.95, calc(.56 * var(--cg-k, 1)))), rgb(10 12 16 / min(.92, calc(.48 * var(--cg-k, 1))))); }
 html.dark[data-theme="obsidian"] .cg-clear { --cg-fill: linear-gradient(180deg, rgb(255 255 255 / min(.1, calc(.07 * var(--cg-k, 1)))), rgb(255 255 255 / min(.03, calc(.02 * var(--cg-k, 1))))); }
 
+/* 浮起的液滴：置于全部主题规则之后并以更高优先级声明，防止 warm-paper / 暗色主题把透明水滴覆写成乳白块 */
+html .cg.cg-clear.cg-drop {
+  --cg-frost: 0px;
+  --cg-sat: 1.15;
+  --cg-bright: 1.02;
+  --cg-fill: radial-gradient(120% 90% at 50% 0%, rgb(255 255 255 / min(.16, calc(.1 * var(--cg-k, 1)))), transparent 60%);
+  --cg-rim-hi: .95;
+  --cg-rim-back: .55;
+  --cg-rim-lo: .18;
+}
+html.dark .cg.cg-clear.cg-drop {
+  --cg-bright: 1.04;
+  --cg-fill: radial-gradient(120% 90% at 50% 0%, rgb(255 255 255 / min(.14, calc(.09 * var(--cg-k, 1)))), transparent 60%);
+  --cg-rim-hi: .78;
+  --cg-rim-back: .38;
+  --cg-rim-lo: .12;
+}
+html .cg.cg-drop > .cg-rim > .cg-sheen { opacity: 1 !important; }
+
 /* 自适应：浅色主题里压在深色内容上，或深色主题里压在浅色内容上，玻璃和文字一起反过来 */
 html:not(.dark) .cg[data-tone="dark"] {
   --el-text-color-primary: #fff; --el-text-color-regular: rgb(255 255 255 / .88); --el-text-color-secondary: rgb(255 255 255 / .68);
-  --el-color-primary: #c7c4ff; --cg-rim-hi: .76; --cg-rim-back: .26; --cg-rim-lo: .09;
+  --el-color-primary: color-mix(in srgb, var(--el-color-primary) 55%, #fff); --cg-rim-hi: .76; --cg-rim-back: .26; --cg-rim-lo: .09;
 }
 html:not(.dark) .cg-regular[data-tone="dark"] { --cg-bright: .82; --cg-fill: linear-gradient(180deg, rgb(30 32 44 / min(.92, calc(.34 * var(--cg-k, 1)))), rgb(20 22 30 / min(.88, calc(.26 * var(--cg-k, 1))))); }
 html:not(.dark) .cg-clear[data-tone="dark"] { --cg-fill: linear-gradient(180deg, rgb(255 255 255 / min(.12, calc(.08 * var(--cg-k, 1)))), rgb(255 255 255 / min(.03, calc(.02 * var(--cg-k, 1))))); }
 html.dark .cg[data-tone="light"] {
   --el-text-color-primary: #111827; --el-text-color-regular: rgb(17 24 39 / .85); --el-text-color-secondary: rgb(17 24 39 / .6);
-  --el-color-primary: #4f46e5;
+  --el-color-primary: color-mix(in srgb, var(--el-color-primary) 75%, #111827);
 }
 html.dark .cg-regular[data-tone="light"] { --cg-bright: 1.05; --cg-fill: linear-gradient(180deg, rgb(255 255 255 / calc(.42 * var(--cg-k, 1))), rgb(255 255 255 / calc(.26 * var(--cg-k, 1)))); }
 html.dark .cg-clear[data-tone="light"] { --cg-fill: linear-gradient(180deg, rgb(255 255 255 / calc(.16 * var(--cg-k, 1))), rgb(255 255 255 / calc(.06 * var(--cg-k, 1)))); }
@@ -240,6 +313,19 @@ html.dark[data-theme="obsidian"] .cg.cg-strip { --cg-rim-hi: .28; --cg-rim-back:
 html.cg-resizing .cg-optic {
   -webkit-backdrop-filter: blur(var(--cg-blur)) saturate(var(--cg-sat)) brightness(var(--cg-bright));
   backdrop-filter: blur(var(--cg-blur)) saturate(var(--cg-sat)) brightness(var(--cg-bright));
+}
+/* 模态弹窗 / 抽屉打开期间，仅冻结底层 #app 与被压在下面的非顶层弹层（:not(.cg-top-overlay)）的玻璃；
+   顶层弹层（.cg-top-overlay）与挂在 body 下的 .el-popper 保持完整折射与过渡 */
+html.cg-modal-open #app .cg:not(.cg-top-overlay *) > .cg-optic,
+html.cg-modal-open .el-overlay:not(.cg-top-overlay) .cg > .cg-optic {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+html.cg-modal-open #app .cg:not(.cg-top-overlay *) > .cg-rim > .cg-sheen,
+html.cg-modal-open #app .cg:not(.cg-top-overlay *) > .cg-rim > .cg-sheen > .cg-beam,
+html.cg-modal-open .el-overlay:not(.cg-top-overlay) .cg > .cg-rim > .cg-sheen,
+html.cg-modal-open .el-overlay:not(.cg-top-overlay) .cg > .cg-rim > .cg-sheen > .cg-beam {
+  transition: none;
 }
 .cg-tint { background: var(--cg-fill); }
 /* 玻璃的厚度感：内沿一圈亮边，左上更亮；底部一点暗影 */
@@ -279,10 +365,13 @@ html.dark .cg.cg-strip > .cg-rim {
   border-radius: inherit;
   overflow: hidden;
   opacity: .62;
-  transition: opacity .4s ease-out;
+  transition: none;
   -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
   -webkit-mask-composite: xor;
   mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0);
+}
+.cg-sheen.cg-rest {
+  transition: opacity .4s ease-out;
 }
 .cg-beam {
   position: absolute;
@@ -292,7 +381,7 @@ html.dark .cg.cg-strip > .cg-rim {
   height: 200px;
   translate: -50% -50%;
   transform: rotate(-45deg);
-  transition: transform .4s cubic-bezier(.2, .8, .2, 1);
+  transition: none;
   background: conic-gradient(
     rgb(255 255 255 / var(--cg-rim-hi)) 0deg,
     rgb(255 255 255 / var(--cg-rim-lo)) 55deg,
@@ -301,6 +390,9 @@ html.dark .cg.cg-strip > .cg-rim {
     rgb(255 255 255 / var(--cg-rim-lo)) 235deg,
     rgb(255 255 255 / var(--cg-rim-lo)) 305deg,
     rgb(255 255 255 / var(--cg-rim-hi)) 360deg);
+}
+.cg-sheen.cg-rest > .cg-beam {
+  transition: transform .4s cubic-bezier(.2, .8, .2, 1);
 }
 /* 内容叠放顺序：子元素按出现先后排，后面的（如液滴）盖住前面的 */
 :where(.cg) > :where(:not(.cg-layer, .cg-defs)) { position: relative; }
@@ -311,7 +403,10 @@ html.dark .cg.cg-strip > .cg-rim {
 .cg-plain > .cg-tint { background: var(--ferry-surface, var(--el-bg-color)); box-shadow: inset 0 0 0 1px var(--ferry-stroke, var(--el-border-color)); }
 
 @media (prefers-reduced-transparency: reduce), (forced-colors: active) {
-  .cg-optic, html.cg-resizing .cg-optic { backdrop-filter: none; -webkit-backdrop-filter: none; }
+  .cg-optic, html.cg-resizing .cg-optic, html.cg-modal-open #app .cg > .cg-optic, html.cg-modal-open .el-overlay:not(.cg-top-overlay) .cg > .cg-optic {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
   .cg-tint { background: var(--el-bg-color); }
 }
 </style>

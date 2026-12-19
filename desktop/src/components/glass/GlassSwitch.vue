@@ -4,7 +4,7 @@
 // 用法和 el-switch 一样：v-model 或 :model-value + @change（开关状态由外面决定，比如要等服务器开好了才算开）；
 // size="small" 小一号；active-text / inactive-text 写在轨道里（滑块的另一侧）；loading 时滑块上转圈、不能点。
 // 关掉液态玻璃效果时滑块是普通的白色圆角块，没有浮起和变形。
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import { Loading } from '@element-plus/icons-vue'
 import GlassPane from './GlassPane.vue'
 import { createSprings } from '../../glass/optics'
@@ -26,10 +26,10 @@ const thumb = ref<InstanceType<typeof GlassPane>>()
 let travel = 20
 let press: { id: number; x: number; from: number; dragging: boolean } | undefined
 let landing = false
+let settling: boolean | undefined
 const blocked = computed(() => props.disabled || props.loading)
 const lifts = () => glass.enabled && !reducedMotion()
-// 轨道里的文字取长的那个撑开宽度，开、关时宽度不变
-const sizer = computed(() => (props.activeText.length >= props.inactiveText.length ? props.activeText : props.inactiveText))
+const hasText = computed(() => !!(props.activeText || props.inactiveText))
 
 // 位置（0 关、1 开）、浮起程度
 const springs = createSprings([
@@ -59,25 +59,40 @@ function measure() {
   const element = root.value, knob = thumb.value?.el as HTMLElement | undefined
   if (!element || !knob) return
   travel = Math.max(0, element.offsetWidth - knob.offsetWidth - 6)
-  springs.jump(0, props.modelValue ? 1 : 0)
+  // 拖动过程中不强行跳断位置，只更新新行程
+  if (!press) springs.jump(0, props.modelValue ? 1 : 0)
 }
 // 滑到 value 那一侧（外面的值变了、或者松手后外面没接受时滑回去）
 function slide(value: boolean, bounce: boolean) {
-  if (!lifts()) { springs.jump(0, value ? 1 : 0); springs.jump(1, 0); return }
-  springs.to(0, value ? 1 : 0)
-  if (bounce) { landing = true; springs.to(1, 1) }
-  else springs.to(1, 0)
+  if (!lifts()) { landing = false; springs.jump(0, value ? 1 : 0); springs.jump(1, 0); return }
+  const target = value ? 1 : 0
+  springs.to(0, target)
+  // 已经贴在目标侧时直接平稳落回（避免长按拖回原侧松手后 lift 永远停在 1）
+  if (bounce && Math.abs(springs.value(0) - target) >= .04) {
+    landing = true
+    springs.to(1, 1)
+  } else {
+    landing = false
+    springs.to(1, 0)
+  }
 }
 function settle(value: boolean) {
+  settling = value
   if (value !== props.modelValue) {
     emit('update:modelValue', value)
     emit('change', value)
   }
   slide(value, true)
   // 外面没改（要等服务器、或者拒绝了）：滑回当前的值；之后外面改了由下面的 watch 滑过去
-  nextTick(() => { if (props.modelValue !== value) slide(props.modelValue, false) })
+  nextTick(() => {
+    settling = undefined
+    if (props.modelValue !== value) slide(props.modelValue, false)
+  })
 }
-watch(() => props.modelValue, (value) => { if (!press) slide(value, false) })
+watch(() => props.modelValue, (value) => {
+  if (press || settling === value) return
+  slide(value, false)
+})
 
 function down(event: PointerEvent) {
   if (event.button !== 0 || press || blocked.value) return
@@ -94,9 +109,17 @@ function move(event: PointerEvent) {
 }
 function up(event: PointerEvent) {
   if (!press || event.pointerId !== press.id) return
-  const value = press.dragging ? springs.target(0) > .5 : !props.modelValue
+  const wasDragging = press.dragging
   if (root.value?.hasPointerCapture(event.pointerId)) root.value.releasePointerCapture(event.pointerId)
   press = undefined
+  if (!wasDragging && root.value) {
+    const r = root.value.getBoundingClientRect()
+    if (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom) {
+      slide(props.modelValue, false)
+      return
+    }
+  }
+  const value = wasDragging ? springs.target(0) > .5 : !props.modelValue
   settle(value)
 }
 // 按下被系统打断（pointercancel）不算点击：滑回当前的值，不改
@@ -109,6 +132,20 @@ function cancel(event: PointerEvent) {
 // 键盘（空格、回车）触发的 click 的 detail 是 0；鼠标点击已经在 pointerup 里处理过
 function click(event: MouseEvent) { if (event.detail === 0 && !blocked.value) settle(!props.modelValue) }
 
+function releasePress() {
+  if (press && root.value?.hasPointerCapture(press.id)) root.value.releasePointerCapture(press.id)
+  press = undefined
+  landing = false
+  settling = undefined
+}
+function resetToValue() {
+  releasePress()
+  springs.jump(0, props.modelValue ? 1 : 0)
+  springs.jump(1, 0)
+}
+watch(blocked, (off) => { if (off && press) { releasePress(); slide(props.modelValue, false) } })
+watch(() => glass.enabled, resetToValue)
+
 let observer: ResizeObserver | undefined
 onMounted(() => {
   springs.jump(1, 0)
@@ -116,18 +153,23 @@ onMounted(() => {
   observer = new ResizeObserver(measure)
   observer.observe(root.value!)
 })
+onActivated(() => { measure(); springs.jump(1, 0) })
+onDeactivated(() => { releasePress(); springs.stop(); springs.jump(0, props.modelValue ? 1 : 0); springs.jump(1, 0) })
 watch(() => [props.size, props.activeText, props.inactiveText], () => nextTick(measure))
-onBeforeUnmount(() => { observer?.disconnect(); springs.stop() })
+onBeforeUnmount(() => { releasePress(); observer?.disconnect(); springs.stop() })
 </script>
 
 <template>
-  <button ref="root" type="button" class="cg-switch" :class="[`cg-switch-${size}`, { 'is-on': modelValue, 'has-text': sizer, 'is-loading': loading }]"
+  <button ref="root" type="button" class="cg-switch" :class="[`cg-switch-${size}`, { 'is-on': modelValue, 'has-text': hasText, 'is-loading': loading }]"
     role="switch" :aria-checked="modelValue" :disabled="disabled" :aria-busy="loading || undefined"
     @pointerdown="down" @pointermove="move" @pointerup="up" @pointercancel="cancel" @click="click">
     <span class="cg-switch-track" aria-hidden="true" />
     <span class="cg-switch-fill" aria-hidden="true" />
-    <template v-if="sizer">
-      <span class="cg-switch-sizer" aria-hidden="true">{{ sizer }}</span>
+    <template v-if="hasText">
+      <span class="cg-switch-sizers" aria-hidden="true">
+        <span class="cg-switch-sizer">{{ activeText }}</span>
+        <span class="cg-switch-sizer">{{ inactiveText }}</span>
+      </span>
       <span class="cg-switch-text cg-switch-on-text" aria-hidden="true">{{ activeText }}</span>
       <span class="cg-switch-text cg-switch-off-text" aria-hidden="true">{{ inactiveText }}</span>
     </template>
@@ -158,8 +200,9 @@ html.dark .cg-switch-fill { background: #30d158; }
 .cg-switch-solid { position: absolute; inset: 0; border-radius: inherit; background: #fff; }
 .cg-switch-spin { position: absolute; inset: 0; margin: auto; font-size: 13px; color: #8e8e93; }
 .cg-switch-small .cg-switch-spin { font-size: 11px; }
-/* 轨道里的文字：长的那个撑开宽度（不显示），开时文字在左、关时在右，都在滑块的另一侧 */
-.cg-switch-sizer { visibility: hidden; white-space: nowrap; font-size: 12px; padding: 0 10px 0 calc(34px + 3px + 8px); }
+/* 轨道里的文字：同时放开/关两段不可见文案叠加占位，按真实渲染最大宽撑开轨道（取代字符长度估算） */
+.cg-switch-sizers { display: inline-grid; visibility: hidden; }
+.cg-switch-sizer { grid-area: 1 / 1; white-space: nowrap; font-size: 12px; font-weight: 500; padding: 0 10px 0 calc(34px + 3px + 8px); }
 .cg-switch-small .cg-switch-sizer { font-size: 11px; padding: 0 8px 0 calc(25px + 3px + 6px); }
 .cg-switch-text { position: absolute; top: 0; bottom: 0; display: flex; align-items: center; white-space: nowrap; font-size: 12px; font-weight: 500; transition: opacity .2s; pointer-events: none; }
 .cg-switch-small .cg-switch-text { font-size: 11px; }

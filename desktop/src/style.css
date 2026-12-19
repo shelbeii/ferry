@@ -89,21 +89,21 @@ body {
   margin-top: 6px;
 }
 
-/* 编辑器的补全、悬停提示挂在 body 上，要盖过对话框 */
-.cm-tooltip {
-  z-index: 4000 !important;
-}
+/* 编辑器的补全、悬停提示挂在 body 上，由 runtime.ts 统一按 Element Plus 单调递增层级分配 z-index */
 
 /* Shared surfaces, typography and interaction states for the desktop workspace. */
 :root {
   --ferry-surface: #ffffff;
   --ferry-surface-raised: #ffffff;
+  --ferry-primary-fg: #ffffff;
   --ferry-stroke: #e3e8f0;
   --ferry-shadow: 0 3px 14px #23334d06, 0 1px 2px #23334d04;
   --ferry-radius: 12px;
   --ferry-card-radius: 12px;
   --ferry-ease: 160ms ease;
   --el-bg-color-page: #f2f5fa;
+  --el-mask-color: rgb(242 245 250 / .78);
+  --el-mask-color-extra-light: rgb(242 245 250 / .38);
   --el-text-color-primary: #19263b;
   --el-text-color-regular: #47576d;
   --el-text-color-secondary: #728096;
@@ -121,13 +121,17 @@ body {
 }
 html.dark {
   --ferry-surface: #141c2b;
+  --ferry-primary-fg: #10182b;
   --el-color-primary: #9297ff;
+  --el-color-primary-light-3: #a7abff;
   --ferry-surface-raised: #192337;
   --ferry-stroke: #29364b;
   --ferry-shadow: 0 4px 18px #00000018;
   --el-bg-color-page: #0d1421;
   --el-bg-color: #141c2b;
   --el-bg-color-overlay: #192337;
+  --el-mask-color: rgb(13 20 33 / .76);
+  --el-mask-color-extra-light: rgb(13 20 33 / .42);
   --el-text-color-primary: #e4ebf7;
   --el-text-color-regular: #b9c6da;
   --el-text-color-secondary: #8e9eb7;
@@ -135,6 +139,14 @@ html.dark {
   --el-border-color: #2d3b53;
   --el-border-color-light: #27344a;
   --el-border-color-lighter: #202d42;
+  --el-border-color-extra-light: #1b2638;
+  --el-fill-color: #243147;
+  --el-fill-color-light: #1d283b;
+  --el-fill-color-lighter: #182233;
+  --el-fill-color-extra-light: #121a29;
+  --el-fill-color-dark: #2b3a54;
+  --el-fill-color-darker: #334461;
+  --el-fill-color-blank: #141c2b;
   --el-fill-color: #223049;
   --el-fill-color-light: #1b273b;
   --el-fill-color-blank: #141c2b;
@@ -169,7 +181,15 @@ button { transition: background var(--ferry-ease), border-color var(--ferry-ease
 .el-select__input:focus-visible { outline: none; }
 .el-button { font-weight: 500; }
 .el-button--primary:not(.is-link, .is-text, .is-plain) { box-shadow: 0 3px 8px color-mix(in srgb, var(--el-color-primary) 22%, transparent); }
-html.dark .el-button--primary:not(.is-link, .is-text, .is-plain) { --el-button-text-color: var(--ferry-primary-fg, #10182b); --el-button-hover-text-color: var(--ferry-primary-fg, #10182b); }
+html.dark .el-button--primary:not(.is-link, .is-text, .is-plain) {
+  --el-button-text-color: var(--ferry-primary-fg, #10182b);
+  --el-button-hover-text-color: var(--ferry-primary-fg, #10182b);
+  --el-button-active-text-color: var(--ferry-primary-fg, #10182b);
+}
+html.dark .el-button--primary.is-plain {
+  --el-button-hover-text-color: var(--ferry-primary-fg, #10182b);
+  --el-button-active-text-color: var(--ferry-primary-fg, #10182b);
+}
 html.dark .el-radio-button.is-active .el-radio-button__inner { color: var(--ferry-primary-fg, #10182b); }
 html.dark .el-radio-button { --el-radio-button-checked-text-color: var(--ferry-primary-fg, #10182b); }
 .el-tag { border-radius: 5px; }
@@ -201,25 +221,60 @@ html.cg-on :is(.el-dialog, .el-drawer:not(.db-drawer, .browser-drawer)) .el-desc
   border-radius: 8px;
   overflow: hidden;
 }
-/* 横向滚动时，固定列仍要遮住从下方经过的文字。 */
-.settings-dialog .el-table:is(.is-scrolling-left, .is-scrolling-middle) .el-table__body-wrapper .el-table-fixed-column--right,
-.settings-dialog .el-table:is(.is-scrolling-right, .is-scrolling-middle) .el-table__body-wrapper .el-table-fixed-column--left {
+/* 横向滚动时，固定列的表头与数据行都要遮住从下方经过的文字。 */
+.settings-dialog .el-table:is(.is-scrolling-left, .is-scrolling-middle) :is(.el-table__header-wrapper, .el-table__body-wrapper) .el-table-fixed-column--right,
+.settings-dialog .el-table:is(.is-scrolling-right, .is-scrolling-middle) :is(.el-table__header-wrapper, .el-table__body-wrapper) .el-table-fixed-column--left {
   background: var(--el-bg-color-overlay);
 }
-html.cg-on :is(.el-dialog, .el-drawer:not(.db-drawer, .browser-drawer)) .el-table:is(.is-scrolling-left, .is-scrolling-middle) .el-table__body-wrapper .el-table-fixed-column--right,
-html.cg-on :is(.el-dialog, .el-drawer:not(.db-drawer, .browser-drawer)) .el-table:is(.is-scrolling-right, .is-scrolling-middle) .el-table__body-wrapper .el-table-fixed-column--left {
+html.cg-on :is(.el-dialog, .el-drawer:not(.db-drawer, .browser-drawer)) .el-table:is(.is-scrolling-left, .is-scrolling-middle) :is(.el-table__header-wrapper, .el-table__body-wrapper) .el-table-fixed-column--right,
+html.cg-on :is(.el-dialog, .el-drawer:not(.db-drawer, .browser-drawer)) .el-table:is(.is-scrolling-right, .is-scrolling-middle) :is(.el-table__header-wrapper, .el-table__body-wrapper) .el-table-fixed-column--left {
   background: var(--ferry-overlay-glass);
   -webkit-backdrop-filter: blur(12px);
   backdrop-filter: blur(12px);
 }
-/* 行号、折叠标记和代码共用底色，当前行的高亮贯穿两边。 */
-.cfg-dialog .cm-editor { background-color: transparent; color: var(--el-text-color-regular); }
-.cfg-dialog .cm-editor .cm-gutters {
+/* CodeMirror 6 全主题表面、行号分割线、当前行与选区语义适配（覆盖 CM6 默认冰蓝选区及 oneDark Atom 灰底与无边框） */
+html .cm-editor {
+  background-color: var(--el-bg-color);
+  color: var(--el-text-color-primary);
+}
+html .cm-editor .cm-gutters {
+  background-color: var(--el-fill-color-lighter);
+  color: var(--el-text-color-secondary);
+  border-right: 1px solid var(--ferry-stroke);
+}
+html .cm-editor .cm-activeLine {
+  background-color: color-mix(in srgb, var(--el-color-primary) 7%, transparent);
+}
+html .cm-editor .cm-activeLineGutter {
+  background-color: color-mix(in srgb, var(--el-color-primary) 11%, var(--el-fill-color-lighter));
+  color: var(--el-text-color-primary);
+}
+html .cm-editor .cm-selectionBackground,
+html .cm-editor.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground,
+html .cm-editor ::selection {
+  background-color: color-mix(in srgb, var(--el-color-primary) 24%, transparent) !important;
+}
+html:not(.cg-on) .cm-tooltip {
+  background-color: var(--el-bg-color-overlay);
+  color: var(--el-text-color-primary);
+  border: 1px solid var(--ferry-stroke);
+}
+html .cm-tooltip.cm-tooltip-autocomplete > ul > li[aria-selected] {
+  background: var(--el-color-primary-light-9);
+  color: var(--el-text-color-primary);
+}
+html.dark .cm-editor { background-color: #101725; }
+html.dark .cm-editor .cm-gutters { background-color: #0d1420; border-right: 1px solid var(--ferry-stroke); }
+/* 配置编辑器嵌在弹层内：行号、折叠标记和代码共用底色，当前行的高亮贯穿两边。 */
+html .cfg-dialog .cm-editor,
+html.dark .cfg-dialog .cm-editor { background-color: transparent; color: var(--el-text-color-regular); }
+html .cfg-dialog .cm-editor .cm-gutters,
+html.dark .cfg-dialog .cm-editor .cm-gutters {
   background-color: transparent;
   color: var(--el-text-color-secondary);
-  border-right-color: var(--ferry-stroke);
+  border-right: 1px solid var(--ferry-stroke);
 }
-.cfg-dialog .cm-editor :is(.cm-activeLine, .cm-activeLineGutter) {
+html .cfg-dialog .cm-editor :is(.cm-activeLine, .cm-activeLineGutter) {
   background-color: color-mix(in srgb, var(--el-color-primary) 8%, transparent);
 }
 /* 所有弹层共用材质和排版；包括挂在 body 上、由 ElMessageBox 创建的确认框和输入框。 */
@@ -268,6 +323,19 @@ html.dark {
 .el-drawer.ltr { border-radius: 0 var(--ferry-overlay-radius) var(--ferry-overlay-radius) 0; }
 .el-drawer.ttb { border-radius: 0 0 var(--ferry-overlay-radius) var(--ferry-overlay-radius); }
 .el-drawer.btt { border-radius: var(--ferry-overlay-radius) var(--ferry-overlay-radius) 0 0; }
+/* 统一 7 大抽屉的纯合成层阻尼弹簧曲线：移除 Element Plus 原生 transition: all 0.3s（避免展开宽度时引发连续布局重排），入场迅捷落定、退场干脆利落 */
+.el-drawer {
+  transition: transform 340ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 220ms ease;
+}
+.el-overlay.el-drawer-fade-enter-active {
+  transition: background-color 340ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.el-overlay.el-drawer-fade-leave-active {
+  transition: background-color 220ms cubic-bezier(0.4, 0, 1, 1);
+}
+.el-overlay.el-drawer-fade-leave-active .el-drawer {
+  transition: transform 220ms cubic-bezier(0.4, 0, 1, 1);
+}
 :is(.el-dialog__header, .el-message-box__header, .el-drawer__header) {
   flex: none;
   box-sizing: border-box;
@@ -479,6 +547,7 @@ html.cg-on .el-overlay {
 /* 对话框打开、关闭的动画期间，遮罩的底色挪到 ::before 上、只渐变它的透明度（fx/dialogParticles.ts 的 fadeMask） */
 .el-overlay.ferry-fx-mask { background-color: transparent !important; }
 .el-overlay.ferry-fx-mask::before { content: ''; position: fixed; inset: 0; background-color: var(--ferry-fx-mask); pointer-events: none; }
+.el-overlay.ferry-fx-leaving { pointer-events: none; }
 html.cg-on .el-overlay.dialog-fade-enter-active { animation: ferry-mask-in var(--el-transition-duration); }
 html.cg-on .el-overlay.dialog-fade-leave-active { animation: ferry-mask-in var(--el-transition-duration) reverse; }
 html.cg-on .el-overlay.fade-in-linear-enter-from,
@@ -491,16 +560,50 @@ html.cg-on :is(.dialog-fade-enter-active .el-dialog, .fade-in-linear-enter-activ
 html.cg-on :is(.dialog-fade-leave-active .el-dialog, .fade-in-linear-leave-active .el-message-box) { animation: ferry-pop-in var(--el-transition-duration) reverse both; }
 @keyframes ferry-mask-in { from { background-color: transparent; } }
 @keyframes ferry-pop-in { from { opacity: 0; translate: 0 -20px; } }
-html.cg-on :is(.el-dialog, .el-message-box, .el-drawer, .el-popper, .cm-tooltip) {
+html.cg-on :is(.el-dialog, .el-message-box, .el-drawer, .el-popper, .el-notification, .cm-tooltip) {
   background: var(--ferry-overlay-glass);
   border-color: rgb(255 255 255 / .56);
   -webkit-backdrop-filter: blur(max(18px, calc(28px * var(--cg-blur-k, 1)))) saturate(1.6);
   backdrop-filter: blur(max(18px, calc(28px * var(--cg-blur-k, 1)))) saturate(1.6);
   box-shadow: var(--ferry-overlay-shadow);
 }
-html.dark.cg-on :is(.el-dialog, .el-message-box, .el-drawer, .el-popper, .cm-tooltip) { border-color: rgb(207 223 255 / .16); }
+html.dark.cg-on :is(.el-dialog, .el-message-box, .el-drawer, .el-popper, .el-notification, .cm-tooltip) { border-color: rgb(207 223 255 / .16); }
+/* 弹窗粒子凝结完成瞬间（180ms–340ms）沿 1px 玻璃内高光环扫过一道极克制的镜面流光，形成「细尘凝成玻璃」的材质物理闭环 */
+html.cg-on .el-dialog.ferry-fx-condense { position: relative; }
+html.cg-on .el-dialog.ferry-fx-condense::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  padding: 1.2px;
+  border-radius: inherit;
+  pointer-events: none;
+  background: linear-gradient(122deg, transparent 15%, rgb(255 255 255 / .92) 48%, rgb(255 255 255 / .28) 62%, transparent 84%);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0);
+  opacity: 0;
+  animation: ferry-rim-sweep 320ms cubic-bezier(.22, 1, .36, 1) forwards;
+}
+html.dark.cg-on .el-dialog.ferry-fx-condense::after {
+  background: linear-gradient(122deg, transparent 15%, rgb(235 245 255 / .56) 48%, rgb(210 230 255 / .18) 62%, transparent 84%);
+}
+@keyframes ferry-rim-sweep {
+  0%, 42% { opacity: 0; }
+  74% { opacity: 1; }
+  100% { opacity: 0; }
+}
 .el-popper { box-sizing: border-box; max-width: calc(100vw - 24px); }
-html.cg-on :is(.el-popper, .cm-tooltip) { border-radius: 14px; color: var(--el-text-color-primary); }
+html.cg-on :is(.el-popper, .el-notification, .cm-tooltip) { border-radius: 14px; color: var(--el-text-color-primary); }
+html.cg-on :is(.el-dialog, .el-drawer) .el-pagination:not(.is-background) { --el-pagination-bg-color: transparent; }
+html.cg-on :is(.el-dialog, .el-drawer) .el-pagination:not(.is-background) :is(button, .el-pager li) { background-color: transparent; }
+html.dark .el-pagination.is-background :is(.btn-prev, .btn-next, .el-pager li).is-active,
+html.dark .el-badge__content--primary,
+html.dark .el-tag--dark.el-tag--primary {
+  color: var(--ferry-primary-fg, #10182b);
+}
+html.dark .el-tag--dark.el-tag--success { color: #062117; }
+html.dark .el-tag--dark.el-tag--warning { color: #231603; }
+html.dark .el-tag--dark.el-tag--danger { color: #240707; }
 html.cg-on .el-popper .el-popper__arrow { display: none; }
 html.cg-on .el-popover { line-height: 1.7; overflow-wrap: anywhere; }
 .el-popconfirm__main { align-items: flex-start; line-height: 1.6; }
@@ -515,21 +618,107 @@ html.cg-on .el-popover { line-height: 1.7; overflow-wrap: anywhere; }
   :is(.el-dialog__body, .el-message-box__content, .el-drawer__body) { padding-top: 18px; padding-bottom: 18px; }
 }
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-  html.cg-on :is(.el-dialog, .el-message-box, .el-drawer, .el-popper, .cm-tooltip, .db-grid-menu) { background: var(--el-bg-color-overlay) !important; }
+  html.cg-on :is(.el-dialog, .el-message-box, .el-drawer, .el-popper, .el-message, .el-notification, .cm-tooltip, .db-grid-menu) { background: var(--el-bg-color-overlay) !important; }
+  html.cg-on :is(.el-dialog, .el-drawer:not(.db-drawer, .browser-drawer)) .el-table:is(.is-scrolling-left, .is-scrolling-middle) :is(.el-table__header-wrapper, .el-table__body-wrapper) .el-table-fixed-column--right,
+  html.cg-on :is(.el-dialog, .el-drawer:not(.db-drawer, .browser-drawer)) .el-table:is(.is-scrolling-right, .is-scrolling-middle) :is(.el-table__header-wrapper, .el-table__body-wrapper) .el-table-fixed-column--left {
+    background: var(--el-bg-color-overlay) !important;
+  }
 }
 @media (prefers-reduced-transparency: reduce), (forced-colors: active) {
-  html.cg-on :is(.el-dialog, .el-message-box, .el-drawer, .el-popper, .cm-tooltip, .db-grid-menu) {
+  html.cg-on :is(.el-dialog, .el-message-box, .el-drawer, .el-popper, .el-message, .el-notification, .cm-tooltip, .db-grid-menu) {
     background: var(--el-bg-color-overlay) !important;
     -webkit-backdrop-filter: none !important;
     backdrop-filter: none !important;
-    border-color: var(--el-border-color);
+    border-color: var(--el-border-color) !important;
+  }
+  html.cg-on :is(.el-popper, .el-message, .el-notification, .db-grid-menu) {
+    border: 1px solid var(--el-border-color) !important;
+  }
+  html.cg-on :is(.el-dialog, .el-drawer:not(.db-drawer, .browser-drawer)) .el-table:is(.is-scrolling-left, .is-scrolling-middle) :is(.el-table__header-wrapper, .el-table__body-wrapper) .el-table-fixed-column--right,
+  html.cg-on :is(.el-dialog, .el-drawer:not(.db-drawer, .browser-drawer)) .el-table:is(.is-scrolling-right, .is-scrolling-middle) :is(.el-table__header-wrapper, .el-table__body-wrapper) .el-table-fixed-column--left {
+    background: var(--el-bg-color-overlay) !important;
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
   }
 }
 .el-alert { border-radius: 9px; }
 .el-empty__description p { max-width: 360px; line-height: 1.8; }
 * { scrollbar-width: thin; scrollbar-color: var(--el-border-color) transparent; }
+/* 全局动态数字等宽对齐：秒表、进度百分比、速率、徽标与用量跳动时两侧排版零抖动 */
+:is(.el-progress__text, .el-badge__content, .live-sub, .live-time, .log-summary, .log-notice, .loading-sub, .ai-drawer :is(.tool-dur, .tool-group-head, .usage, .usage-inline, .total, .thinking), .tunnel-card-top .small) {
+  font-variant-numeric: tabular-nums;
+}
+/* 横向无滚动条工具栏溢出边缘 24px 柔和羽化提示（由 scrollMask.ts 自动维护状态） */
+[data-scroll-mask="right"] {
+  -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 26px), transparent);
+  mask-image: linear-gradient(90deg, #000 calc(100% - 26px), transparent);
+}
+[data-scroll-mask="left"] {
+  -webkit-mask-image: linear-gradient(90deg, transparent, #000 26px);
+  mask-image: linear-gradient(90deg, transparent, #000 26px);
+}
+[data-scroll-mask="both"] {
+  -webkit-mask-image: linear-gradient(90deg, transparent, #000 26px, #000 calc(100% - 26px), transparent);
+  mask-image: linear-gradient(90deg, transparent, #000 26px, #000 calc(100% - 26px), transparent);
+}
+/* 主工作区与子标签切换的方向感知 150ms 空间轻过渡（减动效模式下由下方规则自动瞬切） */
+@keyframes ferry-view-enter {
+  from { opacity: 0.01; translate: 0 5px; }
+}
+@keyframes ferry-pane-in-right {
+  from { opacity: 0.01; translate: 9px 0; }
+}
+@keyframes ferry-pane-in-left {
+  from { opacity: 0.01; translate: -9px 0; }
+}
+.ferry-view-enter {
+  animation: ferry-view-enter 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.ferry-pane-in-right {
+  animation: ferry-pane-in-right 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.ferry-pane-in-left {
+  animation: ferry-pane-in-left 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+/* 已有数据原地刷新时的 120ms 宽限期顶栏液态流光细线（替代糊满整屏的 v-loading 遮罩闪屏） */
+.ferry-refresh-host {
+  position: relative;
+}
+.ferry-refresh-shimmer::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  border-radius: 999px;
+  z-index: 9;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent 0%, color-mix(in srgb, var(--el-color-primary) 35%, transparent) 25%, var(--el-color-primary) 50%, color-mix(in srgb, var(--el-color-primary) 35%, transparent) 75%, transparent 100%);
+  background-size: 200% 100%;
+  opacity: 0;
+  animation: ferry-shimmer-appear 120ms linear 120ms forwards, ferry-shimmer-glide 1.05s cubic-bezier(0.4, 0, 0.2, 1) 120ms infinite;
+}
+@keyframes ferry-shimmer-appear {
+  to { opacity: 0.95; }
+}
+@keyframes ferry-shimmer-glide {
+  0% { background-position: 130% 0; }
+  100% { background-position: -70% 0; }
+}
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; scroll-behavior: auto !important; }
+}
+/* 模态弹层打开时，暂停底层主壳层与非顶层弹层的装饰性无限循环动画及 FilePanel 表头磨砂，避免在顶层磨砂弹窗后制造高频脏矩形 */
+html.cg-modal-open #app :is(.cdot.connecting, .tdot.busy, .stat-wait, .ai-btn-dot.running, .ov-pulse-dot.pulse, .t-dot.pulse, .ov-conn-dot.connecting, .ov-progress-fill) {
+  animation-play-state: paused;
+}
+html.cg-modal-open #app .glass-head:not(.cg-top-overlay *) .file-head,
+html.cg-modal-open .el-overlay:not(.cg-top-overlay) .glass-head .file-head,
+html.cg-modal-open .el-overlay:not(.cg-top-overlay) .el-table .el-table-fixed-column--left,
+html.cg-modal-open .el-overlay:not(.cg-top-overlay) .el-table .el-table-fixed-column--right {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
 }
 /* 液态玻璃打开时（html.cg-on），顶部的提示（ElMessage）是一颗浮着的玻璃胶囊：磨砂透出下面的页面，内沿亮边，
    出现时从上面弹下来。图标保留成功、警告、错误的颜色，文字统一用正文色（玻璃上彩色字不好认）。
@@ -539,9 +728,9 @@ html.cg-on .el-message {
   padding: 10px 18px;
   border: 0;
   border-radius: 999px;
-  background: linear-gradient(180deg, rgb(255 255 255 / calc(.62 * var(--cg-k, 1))), rgb(255 255 255 / calc(.46 * var(--cg-k, 1))));
-  -webkit-backdrop-filter: blur(calc(14px * var(--cg-blur-k, 1))) saturate(1.6) brightness(1.05);
-  backdrop-filter: blur(calc(14px * var(--cg-blur-k, 1))) saturate(1.6) brightness(1.05);
+  background: linear-gradient(180deg, rgb(255 255 255 / max(.62, calc(.8 * var(--cg-k, 1)))), rgb(255 255 255 / max(.54, calc(.68 * var(--cg-k, 1)))));
+  -webkit-backdrop-filter: blur(max(10px, calc(16px * var(--cg-blur-k, 1)))) saturate(1.6) brightness(1.05);
+  backdrop-filter: blur(max(10px, calc(16px * var(--cg-blur-k, 1)))) saturate(1.6) brightness(1.05);
   box-shadow:
     inset 1.5px 2px 1px -1.5px rgb(255 255 255 / .85),
     inset -1px -1.5px 1px -1px rgb(255 255 255 / .4),
@@ -555,9 +744,9 @@ html.cg-on .el-message .el-message__badge { display: none; }
 html.cg-on .el-message-fade-enter-from,
 html.cg-on .el-message-fade-leave-to { opacity: 0; transform: translate(-50%, -14px) scale(.86); }
 html.dark.cg-on .el-message {
-  background: linear-gradient(180deg, rgb(40 46 64 / calc(.66 * var(--cg-k, 1))), rgb(26 31 46 / calc(.56 * var(--cg-k, 1))));
-  -webkit-backdrop-filter: blur(calc(14px * var(--cg-blur-k, 1))) saturate(1.4) brightness(.9);
-  backdrop-filter: blur(calc(14px * var(--cg-blur-k, 1))) saturate(1.4) brightness(.9);
+  background: linear-gradient(180deg, rgb(40 46 64 / max(.64, calc(.8 * var(--cg-k, 1)))), rgb(26 31 46 / max(.58, calc(.72 * var(--cg-k, 1)))));
+  -webkit-backdrop-filter: blur(max(10px, calc(16px * var(--cg-blur-k, 1)))) saturate(1.4) brightness(.9);
+  backdrop-filter: blur(max(10px, calc(16px * var(--cg-blur-k, 1)))) saturate(1.4) brightness(.9);
   box-shadow:
     inset 1.5px 2px 1px -1.5px rgb(255 255 255 / .3),
     inset -1px -1.5px 1px -1px rgb(255 255 255 / .12),
@@ -668,28 +857,39 @@ html.dark .cg-menu-pill {
     0 4px 14px -6px rgb(0 0 0 / .6),
     0 0 0 .5px rgb(255 255 255 / .1);
 }
-/* 打开：从触发的位置弹出、略带回弹；收起快一些、不回弹 */
+/* 打开：按 Popper 真实锚点方位弹出、略带回弹；收起快一些、不回弹 */
+.el-popper[data-popper-placement^="bottom"] { transform-origin: center top; }
+.el-popper[data-popper-placement="bottom-start"] { transform-origin: left top; }
+.el-popper[data-popper-placement="bottom-end"] { transform-origin: right top; }
+.el-popper[data-popper-placement^="top"] { transform-origin: center bottom; }
+.el-popper[data-popper-placement="top-start"] { transform-origin: left bottom; }
+.el-popper[data-popper-placement="top-end"] { transform-origin: right bottom; }
+.el-popper[data-popper-placement^="right"] { transform-origin: left center; }
+.el-popper[data-popper-placement^="left"] { transform-origin: right center; }
 html.cg-on :is(.el-select__popper, .el-dropdown__popper, .el-autocomplete__popper, .el-picker__popper, .cg-menu-popover, .db-grid-menu).el-zoom-in-top-enter-active {
-  transition: opacity .16s ease-out, transform .42s cubic-bezier(.3, 1.4, .5, 1);
+  transition: opacity .16s ease-out, transform .38s cubic-bezier(.22, 1, .36, 1);
 }
 html.cg-on :is(.el-select__popper, .el-dropdown__popper, .el-autocomplete__popper, .el-picker__popper, .cg-menu-popover, .db-grid-menu).el-zoom-in-top-leave-active {
   transition: opacity .14s ease-in, transform .16s ease-in;
 }
 html.cg-on :is(.el-select__popper, .el-dropdown__popper, .el-autocomplete__popper, .el-picker__popper, .cg-menu-popover, .db-grid-menu):is(.el-zoom-in-top-enter-from, .el-zoom-in-top-leave-active) {
   opacity: 0;
-  transform: translateY(-6px) scale(.9);
+  transform: translateY(-6px) scale(.92);
 }
 html.cg-on :is(.el-select__popper, .el-dropdown__popper, .el-autocomplete__popper, .el-picker__popper, .cg-menu-popover)[data-popper-placement^=top]:is(.el-zoom-in-top-enter-from, .el-zoom-in-top-leave-active) {
-  transform: translateY(6px) scale(.9);
+  transform: translateY(6px) scale(.92);
 }
 .db-grid-menu.el-zoom-in-top-leave-active { pointer-events: none; }
-/* 下拉框与右键菜单的粒子动画（html.fx-particles，见 fx/popperParticles.ts）：弹出层不再缩放弹出，改由粒子收拢、弹出层淡入 */
-html.fx-particles :is(:is(.el-select__popper, .el-dropdown__popper, .el-autocomplete__popper, .el-picker__popper, .el-popover).el-popper, .db-grid-menu):is(.el-zoom-in-top-enter-from, .el-zoom-in-top-leave-active) {
+/* 下拉框与右键菜单的粒子动画（html.fx-particles，见 fx/popperParticles.ts）：保留触发器方位锚点做 0.978 -> 1 的微幅舒展，不引发字体模糊跳变 */
+html.fx-particles :is(:is(.el-select__popper, .el-dropdown__popper, .el-autocomplete__popper, .el-picker__popper, .el-popover).el-popper, .db-grid-menu).el-zoom-in-top-enter-from {
+  transform: scale(.978);
+}
+html.fx-particles :is(:is(.el-select__popper, .el-dropdown__popper, .el-autocomplete__popper, .el-picker__popper, .el-popover).el-popper, .db-grid-menu).el-zoom-in-top-leave-active {
   transform: none;
 }
 /* 确认框也一样：不再下落（ferry-pop-in），由粒子收拢、淡入（popperParticles.ts 用 Web Animations 改透明度，盖过这里的 opacity: 0）。
    进场期间先藏着：遮罩的过渡要到下一帧才开始，那之前确认框已经画出来了，不藏会先闪一下 */
-html.fx-particles .el-overlay.is-message-box:is(.fade-in-linear-enter-active, .fade-in-linear-leave-active) .el-message-box {
+html.fx-particles .el-overlay.is-message-box:is(.fade-in-linear-enter-active, .fade-in-linear-leave-active) :is(.el-overlay-message-box, .el-message-box) {
   animation: none;
 }
 html.fx-particles .el-overlay.is-message-box.fade-in-linear-enter-active .el-message-box {
@@ -710,8 +910,8 @@ html.dark.cg-on .el-radio-group:has(> .el-radio-button) {
   background: rgb(0 0 0 / clamp(.16, calc(.26 * var(--cg-k, 1)), .3));
   box-shadow: inset 0 0 0 .5px rgb(255 255 255 / .08), inset 0 1px 2px rgb(0 0 0 / .25);
 }
-html.cg-on .settings-dialog .runtime-navigation:has(> .el-radio-button) {
-  background: var(--ferry-settings-fill);
+html.cg-on .settings-dialog .el-radio-group.runtime-navigation:has(> .el-radio-button) {
+  background: color-mix(in srgb, var(--ferry-surface-raised) 56%, var(--el-fill-color-light));
   box-shadow: inset 0 0 0 1px var(--ferry-stroke);
 }
 html.cg-on .el-radio-group:has(> .el-radio-button--small) { border-radius: 9px; }
@@ -732,7 +932,7 @@ html.cg-on .el-radio-group > .el-radio-button .el-radio-button__original-radio:d
 html.cg-on .el-radio-group > .el-radio-button.is-active .el-radio-button__original-radio:not(:disabled) + .el-radio-button__inner,
 html.dark.cg-on .el-radio-group > .el-radio-button.is-active .el-radio-button__original-radio:not(:disabled) + .el-radio-button__inner { color: var(--el-color-primary); }
 html.cg-on .el-radio-group > .el-radio-button .el-radio-button__original-radio:focus-visible + .el-radio-button__inner { outline: 2px solid var(--el-color-primary); outline-offset: -2px; }
-html.cg-on .el-radio-group:not(:has(> .cg-seg-drop.is-on)) > .el-radio-button.is-active:not(:has(input:disabled))::before {
+html.cg-on .el-radio-group:not(:has(> .cg-seg-drop.is-on)) > .el-radio-button.is-active::before {
   content: "";
   position: absolute;
   inset: 2px;
@@ -742,7 +942,7 @@ html.cg-on .el-radio-group:not(:has(> .cg-seg-drop.is-on)) > .el-radio-button.is
 html.cg-on .el-radio-group:has(> .el-radio-button--small) > .el-radio-button::before,
 html.cg-on .el-radio-group:has(> .el-radio-button--small) > .cg-seg-drop { border-radius: 7px; }
 /* 选中块：白色底 + 上沿亮边 + 一点投影。液滴（.cg-seg-drop 和里面的 .cg-seg-fill）静止时和它一模一样 */
-html.cg-on .el-radio-group:not(:has(> .cg-seg-drop.is-on)) > .el-radio-button.is-active:not(:has(input:disabled))::before,
+html.cg-on .el-radio-group:not(:has(> .cg-seg-drop.is-on)) > .el-radio-button.is-active::before,
 .cg-seg-fill {
   background: linear-gradient(180deg, rgb(255 255 255 / .98), rgb(246 247 252 / .92));
   box-shadow:
@@ -751,13 +951,17 @@ html.cg-on .el-radio-group:not(:has(> .cg-seg-drop.is-on)) > .el-radio-button.is
     0 1px 2px rgb(16 24 40 / .08),
     0 0 0 .5px rgb(16 24 40 / .06);
 }
-html.dark.cg-on .el-radio-group:not(:has(> .cg-seg-drop.is-on)) > .el-radio-button.is-active:not(:has(input:disabled))::before,
+html.dark.cg-on .el-radio-group:not(:has(> .cg-seg-drop.is-on)) > .el-radio-button.is-active::before,
 html.dark .cg-seg-fill {
   background: linear-gradient(180deg, rgb(255 255 255 / .2), rgb(255 255 255 / .12));
   box-shadow:
     inset 0 .5px 0 rgb(255 255 255 / .35),
     0 3px 8px -2px rgb(0 0 0 / .5),
     0 0 0 .5px rgb(255 255 255 / .08);
+}
+.cg-seg-drop.is-disabled,
+html.cg-on .el-radio-group:not(:has(> .cg-seg-drop.is-on)) > .el-radio-button.is-active:has(input:disabled)::before {
+  opacity: .58;
 }
 .cg-seg-drop {
   position: absolute;
@@ -791,13 +995,13 @@ html.dark .cg-seg-drop {
    免得看不出是输入框），上半部分一层亮光，细边框，圆角大一些；聚焦时主色边框外面再亮一圈。
    不做背景磨砂：输入框固定在弹窗、页面里，后面没有内容滑过，几十个输入框各自磨砂只会让显卡更忙。
    校验出错（红框）、禁用的样式仍用 Element Plus 自己的 */
-html.cg-on :is(.el-input, .el-textarea, .el-date-editor) {
+html.cg-on :is(.el-input, .el-select, .el-textarea, .el-date-editor) {
   --el-input-bg-color: rgb(255 255 255 / max(.32, calc(.7 * var(--cg-k, 1))));
   --el-input-border-color: rgb(16 24 40 / .12);
   --el-input-hover-border-color: rgb(16 24 40 / .24);
   --el-input-border-radius: 9px;
 }
-html.dark.cg-on :is(.el-input, .el-textarea, .el-date-editor) {
+html.dark.cg-on :is(.el-input, .el-select, .el-textarea, .el-date-editor) {
   --el-input-bg-color: rgb(8 12 22 / max(.24, calc(.5 * var(--cg-k, 1))));
   --el-input-border-color: rgb(255 255 255 / .12);
   --el-input-hover-border-color: rgb(255 255 255 / .24);
@@ -810,14 +1014,14 @@ html.dark.cg-on :is(.el-input__wrapper, .el-textarea__inner, .el-select__wrapper
   background-image: linear-gradient(180deg, rgb(255 255 255 / .04), rgb(255 255 255 / 0) 60%);
 }
 html.cg-on .el-select__wrapper {
-  border-radius: 9px;
+  border-radius: var(--el-input-border-radius, 9px);
   background-color: var(--el-input-bg-color, rgb(255 255 255 / max(.32, calc(.7 * var(--cg-k, 1)))));
-  box-shadow: 0 0 0 1px rgb(16 24 40 / .12) inset;
+  box-shadow: 0 0 0 1px var(--el-input-border-color, rgb(16 24 40 / .12)) inset;
 }
 html.cg-on .el-select--small .el-select__wrapper { border-radius: 7px; }
-html.cg-on .el-select__wrapper.is-hovering:not(.is-focused) { box-shadow: 0 0 0 1px rgb(16 24 40 / .24) inset; }
-html.dark.cg-on .el-select__wrapper { background-color: rgb(8 12 22 / max(.24, calc(.5 * var(--cg-k, 1)))); box-shadow: 0 0 0 1px rgb(255 255 255 / .12) inset; }
-html.dark.cg-on .el-select__wrapper.is-hovering:not(.is-focused) { box-shadow: 0 0 0 1px rgb(255 255 255 / .24) inset; }
+html.cg-on .el-select__wrapper.is-hovering:not(.is-focused, .is-disabled) {
+  box-shadow: 0 0 0 1px var(--el-input-hover-border-color, rgb(16 24 40 / .24)) inset;
+}
 html.cg-on :is(.el-input__wrapper.is-focus, .el-range-editor.is-active, .el-textarea__inner:focus, .el-select__wrapper.is-focused) {
   box-shadow: 0 0 0 1px var(--el-color-primary) inset, 0 0 0 3px color-mix(in srgb, var(--el-color-primary) 18%, transparent);
 }
@@ -860,11 +1064,35 @@ html[data-theme="warm-paper"] {
   --el-color-success-light-9: #e4f3ec;
   --el-color-success-dark-2: #176147;
   --el-color-warning: #b87414;
+  --el-color-warning-light-3: #ce9a4f;
+  --el-color-warning-light-5: #dcb67c;
+  --el-color-warning-light-7: #ead3af;
+  --el-color-warning-light-8: #f1e2ca;
+  --el-color-warning-light-9: #f8f0e4;
   --el-color-warning-dark-2: #965d0d;
   --el-color-danger: #c2413b;
+  --el-color-danger-light-3: #d47a76;
+  --el-color-danger-light-5: #e1a09d;
+  --el-color-danger-light-7: #edd0ce;
+  --el-color-danger-light-8: #f3dfde;
+  --el-color-danger-light-9: #f9efee;
+  --el-color-danger-dark-2: #9e332e;
+  --el-color-error: #c2413b;
+  --el-color-error-light-3: #d47a76;
+  --el-color-error-light-5: #e1a09d;
+  --el-color-error-light-7: #edd0ce;
+  --el-color-error-light-8: #f3dfde;
+  --el-color-error-light-9: #f9efee;
+  --el-color-error-dark-2: #9e332e;
+  --el-color-info: #7d7163;
+  --el-color-info-light-7: #d8cfc3;
+  --el-color-info-light-8: #e5ded5;
+  --el-color-info-light-9: #f2eee8;
   --el-bg-color-page: #f4efe4;
   --el-bg-color: #fcfaf4;
   --el-bg-color-overlay: #fffdf8;
+  --el-mask-color: rgb(252 250 244 / .8);
+  --el-mask-color-extra-light: rgb(252 250 244 / .42);
   --el-text-color-primary: #262019;
   --el-text-color-regular: #544a3e;
   --el-text-color-secondary: #7d7163;
@@ -872,10 +1100,13 @@ html[data-theme="warm-paper"] {
   --el-border-color: #ddd3c0;
   --el-border-color-light: #e7dfd0;
   --el-border-color-lighter: #efe8da;
+  --el-border-color-extra-light: #f4efe3;
   --el-fill-color: #e9e0cf;
   --el-fill-color-light: #f1eadc;
   --el-fill-color-lighter: #f6f1e6;
   --el-fill-color-extra-light: #faf6ee;
+  --el-fill-color-dark: #e1d6c1;
+  --el-fill-color-darker: #d7cab2;
   --el-fill-color-blank: #fcfaf4;
   --ferry-surface: #fcfaf4;
   --ferry-surface-raised: #fffdf8;
@@ -894,11 +1125,11 @@ html[data-theme="warm-paper"].cg-on {
   --ferry-overlay-footer: rgb(241 233 218 / .36);
   --ferry-overlay-backdrop: rgb(45 34 22 / .24);
 }
-html[data-theme="warm-paper"].cg-on :is(.el-dialog, .el-message-box, .el-drawer, .el-popper, .cm-tooltip) {
+html[data-theme="warm-paper"].cg-on :is(.el-dialog, .el-message-box, .el-drawer, .el-popper, .el-notification, .cm-tooltip) {
   border-color: rgb(255 252 245 / .68);
 }
 html[data-theme="warm-paper"].cg-on .el-message {
-  background: linear-gradient(180deg, rgb(255 252 245 / calc(.72 * var(--cg-k, 1))), rgb(248 242 229 / calc(.56 * var(--cg-k, 1))));
+  background: linear-gradient(180deg, rgb(255 252 245 / max(.66, calc(.82 * var(--cg-k, 1)))), rgb(248 242 229 / max(.58, calc(.72 * var(--cg-k, 1)))));
 }
 html[data-theme="warm-paper"].cg-on :is(:is(.el-select__popper, .el-dropdown__popper, .el-autocomplete__popper, .el-picker__popper, .cg-menu-popover).el-popper, .db-grid-menu) {
   background: linear-gradient(180deg, rgb(255 252 245 / max(.72, calc(.88 * var(--cg-k, 1)))), rgb(246 239 226 / max(.66, calc(.82 * var(--cg-k, 1)))));
@@ -915,29 +1146,19 @@ html[data-theme="warm-paper"] .cg-menu-pill {
 html[data-theme="warm-paper"].cg-on .el-radio-group:has(> .el-radio-button) {
   background: rgb(125 104 76 / clamp(.1, calc(.15 * var(--cg-k, 1)), .17));
 }
-html[data-theme="warm-paper"].cg-on .el-radio-group:not(:has(> .cg-seg-drop.is-on)) > .el-radio-button.is-active:not(:has(input:disabled))::before,
+html[data-theme="warm-paper"].cg-on .el-radio-group:not(:has(> .cg-seg-drop.is-on)) > .el-radio-button.is-active::before,
 html[data-theme="warm-paper"] .cg-seg-fill {
   background: linear-gradient(180deg, rgb(255 253 248 / .98), rgb(248 242 230 / .94));
 }
-html[data-theme="warm-paper"].cg-on :is(.el-input, .el-textarea, .el-date-editor) {
+html[data-theme="warm-paper"].cg-on :is(.el-input, .el-select, .el-textarea, .el-date-editor) {
   --el-input-bg-color: rgb(255 253 248 / max(.42, calc(.76 * var(--cg-k, 1))));
   --el-input-border-color: rgb(92 72 48 / .16);
   --el-input-hover-border-color: rgb(92 72 48 / .28);
 }
-html[data-theme="warm-paper"].cg-on .el-select__wrapper {
-  background-color: var(--el-input-bg-color, rgb(255 253 248 / max(.42, calc(.76 * var(--cg-k, 1)))));
-  box-shadow: 0 0 0 1px rgb(92 72 48 / .16) inset;
-}
-html[data-theme="warm-paper"].cg-on .el-select__wrapper.is-hovering:not(.is-focused) {
-  box-shadow: 0 0 0 1px rgb(92 72 48 / .28) inset;
-}
-html[data-theme="warm-paper"] :not(.cfg-dialog) > .cm-editor,
-html[data-theme="warm-paper"] .cm-editor {
-  background-color: #faf6ed;
-}
-html[data-theme="warm-paper"] .cfg-dialog .cm-editor {
-  background-color: transparent;
-}
+html[data-theme="warm-paper"] .cm-editor { background-color: #faf6ed; }
+html[data-theme="warm-paper"] .cm-editor .cm-gutters { background-color: #f3ecde; border-right: 1px solid var(--ferry-stroke); }
+html[data-theme="warm-paper"] .cfg-dialog .cm-editor,
+html[data-theme="warm-paper"] .cfg-dialog .cm-editor .cm-gutters { background-color: transparent; }
 
 /* 2. 夜航琥珀（深色基座：暖炭暗夜 + 航标琥珀） */
 html.dark[data-theme="warm-dusk"] {
@@ -955,11 +1176,28 @@ html.dark[data-theme="warm-dusk"] {
   --el-color-success-light-9: #162b22;
   --el-color-success-dark-2: #86d6b0;
   --el-color-warning: #f0b854;
+  --el-color-warning-light-7: #5a4420;
+  --el-color-warning-light-8: #433219;
+  --el-color-warning-light-9: #2c2214;
   --el-color-warning-dark-2: #f5cc7d;
   --el-color-danger: #e26d66;
+  --el-color-danger-light-7: #562c29;
+  --el-color-danger-light-8: #40221f;
+  --el-color-danger-light-9: #2b1817;
+  --el-color-danger-dark-2: #eb928d;
+  --el-color-error: #e26d66;
+  --el-color-error-light-7: #562c29;
+  --el-color-error-light-8: #40221f;
+  --el-color-error-light-9: #2b1817;
+  --el-color-error-dark-2: #eb928d;
+  --el-color-info: #918575;
+  --el-color-info-light-8: #2c2620;
+  --el-color-info-light-9: #221d19;
   --el-bg-color-page: #13110f;
   --el-bg-color: #1c1815;
   --el-bg-color-overlay: #241f1b;
+  --el-mask-color: rgb(28 24 21 / .78);
+  --el-mask-color-extra-light: rgb(28 24 21 / .44);
   --el-text-color-primary: #efe8dc;
   --el-text-color-regular: #c5baa9;
   --el-text-color-secondary: #918575;
@@ -967,10 +1205,13 @@ html.dark[data-theme="warm-dusk"] {
   --el-border-color: #362e26;
   --el-border-color-light: #2d261f;
   --el-border-color-lighter: #25201a;
+  --el-border-color-extra-light: #201b16;
   --el-fill-color: #2c2620;
   --el-fill-color-light: #241f1a;
   --el-fill-color-lighter: #1f1a16;
   --el-fill-color-extra-light: #181411;
+  --el-fill-color-dark: #352e27;
+  --el-fill-color-darker: #3e352d;
   --el-fill-color-blank: #1c1815;
   --ferry-surface: #1c1815;
   --ferry-surface-raised: #241f1b;
@@ -989,11 +1230,11 @@ html.dark[data-theme="warm-dusk"].cg-on {
   --ferry-overlay-footer: rgb(18 14 11 / .28);
   --ferry-overlay-backdrop: rgb(6 4 2 / .5);
 }
-html.dark[data-theme="warm-dusk"].cg-on :is(.el-dialog, .el-message-box, .el-drawer, .el-popper, .cm-tooltip) {
+html.dark[data-theme="warm-dusk"].cg-on :is(.el-dialog, .el-message-box, .el-drawer, .el-popper, .el-notification, .cm-tooltip) {
   border-color: rgb(245 215 180 / .16);
 }
 html.dark[data-theme="warm-dusk"].cg-on .el-message {
-  background: linear-gradient(180deg, rgb(48 39 31 / calc(.72 * var(--cg-k, 1))), rgb(31 25 20 / calc(.62 * var(--cg-k, 1))));
+  background: linear-gradient(180deg, rgb(48 39 31 / max(.66, calc(.82 * var(--cg-k, 1)))), rgb(31 25 20 / max(.6, calc(.74 * var(--cg-k, 1)))));
 }
 html.dark[data-theme="warm-dusk"].cg-on :is(:is(.el-select__popper, .el-dropdown__popper, .el-autocomplete__popper, .el-picker__popper, .cg-menu-popover).el-popper, .db-grid-menu) {
   background: linear-gradient(180deg, rgb(46 38 30 / max(.68, calc(.86 * var(--cg-k, 1)))), rgb(29 24 19 / max(.64, calc(.82 * var(--cg-k, 1)))));
@@ -1001,17 +1242,13 @@ html.dark[data-theme="warm-dusk"].cg-on :is(:is(.el-select__popper, .el-dropdown
 html.dark[data-theme="warm-dusk"] .cg-menu-pill {
   background: linear-gradient(180deg, rgb(255 230 198 / .17), rgb(255 220 180 / .09));
 }
-html.dark[data-theme="warm-dusk"].cg-on :is(.el-input, .el-textarea, .el-date-editor) {
+html.dark[data-theme="warm-dusk"].cg-on :is(.el-input, .el-select, .el-textarea, .el-date-editor) {
   --el-input-bg-color: rgb(14 11 9 / max(.28, calc(.54 * var(--cg-k, 1))));
   --el-input-border-color: rgb(245 215 180 / .13);
   --el-input-hover-border-color: rgb(245 215 180 / .24);
 }
-html.dark[data-theme="warm-dusk"].cg-on .el-select__wrapper {
-  background-color: rgb(14 11 9 / max(.28, calc(.54 * var(--cg-k, 1))));
-  box-shadow: 0 0 0 1px rgb(245 215 180 / .13) inset;
-}
 html.dark[data-theme="warm-dusk"] .cm-editor { background-color: #171310; }
-html.dark[data-theme="warm-dusk"] .cm-editor .cm-gutters { background-color: #14100d; border-right-color: var(--ferry-stroke); }
+html.dark[data-theme="warm-dusk"] .cm-editor .cm-gutters { background-color: #14100d; border-right: 1px solid var(--ferry-stroke); }
 html.dark[data-theme="warm-dusk"] .cfg-dialog .cm-editor,
 html.dark[data-theme="warm-dusk"] .cfg-dialog .cm-editor .cm-gutters { background-color: transparent; }
 
@@ -1031,11 +1268,28 @@ html.dark[data-theme="dimmed-sage"] {
   --el-color-success-light-9: #1a332b;
   --el-color-success-dark-2: #94dfb8;
   --el-color-warning: #e0b563;
+  --el-color-warning-light-7: #5c4f35;
+  --el-color-warning-light-8: #463e2f;
+  --el-color-warning-light-9: #312f2a;
   --el-color-warning-dark-2: #ebc987;
   --el-color-danger: #df7673;
+  --el-color-danger-light-7: #5c3a3c;
+  --el-color-danger-light-8: #463033;
+  --el-color-danger-light-9: #32272a;
+  --el-color-danger-dark-2: #ea9c9a;
+  --el-color-error: #df7673;
+  --el-color-error-light-7: #5c3a3c;
+  --el-color-error-light-8: #463033;
+  --el-color-error-light-9: #32272a;
+  --el-color-error-dark-2: #ea9c9a;
+  --el-color-info: #869c95;
+  --el-color-info-light-8: #2b383d;
+  --el-color-info-light-9: #243034;
   --el-bg-color-page: #1b2326;
   --el-bg-color: #232d31;
   --el-bg-color-overlay: #2b373c;
+  --el-mask-color: rgb(35 45 49 / .78);
+  --el-mask-color-extra-light: rgb(35 45 49 / .44);
   --el-text-color-primary: #e1ebe7;
   --el-text-color-regular: #b5c6c0;
   --el-text-color-secondary: #869c95;
@@ -1043,10 +1297,13 @@ html.dark[data-theme="dimmed-sage"] {
   --el-border-color: #394a51;
   --el-border-color-light: #303f45;
   --el-border-color-lighter: #29363b;
+  --el-border-color-extra-light: #243035;
   --el-fill-color: #303e44;
   --el-fill-color-light: #283439;
   --el-fill-color-lighter: #232e32;
   --el-fill-color-extra-light: #1e282c;
+  --el-fill-color-dark: #384950;
+  --el-fill-color-darker: #41545c;
   --el-fill-color-blank: #232d31;
   --ferry-surface: #232d31;
   --ferry-surface-raised: #2b373c;
@@ -1065,11 +1322,11 @@ html.dark[data-theme="dimmed-sage"].cg-on {
   --ferry-overlay-footer: rgb(22 30 33 / .26);
   --ferry-overlay-backdrop: rgb(10 16 18 / .44);
 }
-html.dark[data-theme="dimmed-sage"].cg-on :is(.el-dialog, .el-message-box, .el-drawer, .el-popper, .cm-tooltip) {
+html.dark[data-theme="dimmed-sage"].cg-on :is(.el-dialog, .el-message-box, .el-drawer, .el-popper, .el-notification, .cm-tooltip) {
   border-color: rgb(195 235 224 / .16);
 }
 html.dark[data-theme="dimmed-sage"].cg-on .el-message {
-  background: linear-gradient(180deg, rgb(46 61 66 / calc(.72 * var(--cg-k, 1))), rgb(31 42 46 / calc(.62 * var(--cg-k, 1))));
+  background: linear-gradient(180deg, rgb(46 61 66 / max(.66, calc(.82 * var(--cg-k, 1)))), rgb(31 42 46 / max(.6, calc(.74 * var(--cg-k, 1)))));
 }
 html.dark[data-theme="dimmed-sage"].cg-on :is(:is(.el-select__popper, .el-dropdown__popper, .el-autocomplete__popper, .el-picker__popper, .cg-menu-popover).el-popper, .db-grid-menu) {
   background: linear-gradient(180deg, rgb(45 59 64 / max(.68, calc(.86 * var(--cg-k, 1)))), rgb(31 42 46 / max(.64, calc(.82 * var(--cg-k, 1)))));
@@ -1077,17 +1334,13 @@ html.dark[data-theme="dimmed-sage"].cg-on :is(:is(.el-select__popper, .el-dropdo
 html.dark[data-theme="dimmed-sage"] .cg-menu-pill {
   background: linear-gradient(180deg, rgb(210 245 235 / .17), rgb(185 230 220 / .09));
 }
-html.dark[data-theme="dimmed-sage"].cg-on :is(.el-input, .el-textarea, .el-date-editor) {
+html.dark[data-theme="dimmed-sage"].cg-on :is(.el-input, .el-select, .el-textarea, .el-date-editor) {
   --el-input-bg-color: rgb(18 25 28 / max(.26, calc(.52 * var(--cg-k, 1))));
   --el-input-border-color: rgb(195 235 224 / .13);
   --el-input-hover-border-color: rgb(195 235 224 / .24);
 }
-html.dark[data-theme="dimmed-sage"].cg-on .el-select__wrapper {
-  background-color: rgb(18 25 28 / max(.26, calc(.52 * var(--cg-k, 1))));
-  box-shadow: 0 0 0 1px rgb(195 235 224 / .13) inset;
-}
 html.dark[data-theme="dimmed-sage"] .cm-editor { background-color: #192225; }
-html.dark[data-theme="dimmed-sage"] .cm-editor .cm-gutters { background-color: #161e21; border-right-color: var(--ferry-stroke); }
+html.dark[data-theme="dimmed-sage"] .cm-editor .cm-gutters { background-color: #161e21; border-right: 1px solid var(--ferry-stroke); }
 html.dark[data-theme="dimmed-sage"] .cfg-dialog .cm-editor,
 html.dark[data-theme="dimmed-sage"] .cfg-dialog .cm-editor .cm-gutters { background-color: transparent; }
 
@@ -1107,11 +1360,28 @@ html.dark[data-theme="obsidian"] {
   --el-color-success-light-9: #0a251d;
   --el-color-success-dark-2: #6ee7b7;
   --el-color-warning: #fbbf24;
+  --el-color-warning-light-7: #554215;
+  --el-color-warning-light-8: #3c3012;
+  --el-color-warning-light-9: #231d0e;
   --el-color-warning-dark-2: #fcd34d;
   --el-color-danger: #f87171;
+  --el-color-danger-light-7: #54282b;
+  --el-color-danger-light-8: #3b1e21;
+  --el-color-danger-light-9: #221417;
+  --el-color-danger-dark-2: #fca5a5;
+  --el-color-error: #f87171;
+  --el-color-error-light-7: #54282b;
+  --el-color-error-light-8: #3b1e21;
+  --el-color-error-light-9: #221417;
+  --el-color-error-dark-2: #fca5a5;
+  --el-color-info: #8490a3;
+  --el-color-info-light-8: #191c25;
+  --el-color-info-light-9: #12141b;
   --el-bg-color-page: #050507;
   --el-bg-color: #0d0e12;
   --el-bg-color-overlay: #14161c;
+  --el-mask-color: rgb(13 14 18 / .82);
+  --el-mask-color-extra-light: rgb(13 14 18 / .48);
   --el-text-color-primary: #f1f5f9;
   --el-text-color-regular: #cbd5e1;
   --el-text-color-secondary: #8490a3;
@@ -1119,10 +1389,13 @@ html.dark[data-theme="obsidian"] {
   --el-border-color: #252935;
   --el-border-color-light: #1d202a;
   --el-border-color-lighter: #161821;
+  --el-border-color-extra-light: #12141b;
   --el-fill-color: #1c1f29;
   --el-fill-color-light: #151720;
   --el-fill-color-lighter: #11131a;
   --el-fill-color-extra-light: #0b0c10;
+  --el-fill-color-dark: #232734;
+  --el-fill-color-darker: #2b3040;
   --el-fill-color-blank: #0d0e12;
   --ferry-surface: #0d0e12;
   --ferry-surface-raised: #14161c;
@@ -1141,11 +1414,11 @@ html.dark[data-theme="obsidian"].cg-on {
   --ferry-overlay-footer: rgb(6 7 11 / .34);
   --ferry-overlay-backdrop: rgb(0 0 0 / .62);
 }
-html.dark[data-theme="obsidian"].cg-on :is(.el-dialog, .el-message-box, .el-drawer, .el-popper, .cm-tooltip) {
+html.dark[data-theme="obsidian"].cg-on :is(.el-dialog, .el-message-box, .el-drawer, .el-popper, .el-notification, .cm-tooltip) {
   border-color: rgb(226 242 255 / .18);
 }
 html.dark[data-theme="obsidian"].cg-on .el-message {
-  background: linear-gradient(180deg, rgb(24 28 39 / calc(.74 * var(--cg-k, 1))), rgb(12 14 21 / calc(.66 * var(--cg-k, 1))));
+  background: linear-gradient(180deg, rgb(24 28 39 / max(.68, calc(.84 * var(--cg-k, 1)))), rgb(12 14 21 / max(.62, calc(.76 * var(--cg-k, 1)))));
 }
 html.dark[data-theme="obsidian"].cg-on :is(:is(.el-select__popper, .el-dropdown__popper, .el-autocomplete__popper, .el-picker__popper, .cg-menu-popover).el-popper, .db-grid-menu) {
   background: linear-gradient(180deg, rgb(24 28 39 / max(.72, calc(.88 * var(--cg-k, 1)))), rgb(11 13 20 / max(.68, calc(.84 * var(--cg-k, 1)))));
@@ -1153,16 +1426,12 @@ html.dark[data-theme="obsidian"].cg-on :is(:is(.el-select__popper, .el-dropdown_
 html.dark[data-theme="obsidian"] .cg-menu-pill {
   background: linear-gradient(180deg, rgb(210 238 255 / .17), rgb(175 220 250 / .09));
 }
-html.dark[data-theme="obsidian"].cg-on :is(.el-input, .el-textarea, .el-date-editor) {
+html.dark[data-theme="obsidian"].cg-on :is(.el-input, .el-select, .el-textarea, .el-date-editor) {
   --el-input-bg-color: rgb(5 6 10 / max(.34, calc(.6 * var(--cg-k, 1))));
   --el-input-border-color: rgb(226 242 255 / .13);
   --el-input-hover-border-color: rgb(226 242 255 / .26);
 }
-html.dark[data-theme="obsidian"].cg-on .el-select__wrapper {
-  background-color: rgb(5 6 10 / max(.34, calc(.6 * var(--cg-k, 1))));
-  box-shadow: 0 0 0 1px rgb(226 242 255 / .13) inset;
-}
 html.dark[data-theme="obsidian"] .cm-editor { background-color: #08090d; }
-html.dark[data-theme="obsidian"] .cm-editor .cm-gutters { background-color: #050609; border-right-color: var(--ferry-stroke); }
+html.dark[data-theme="obsidian"] .cm-editor .cm-gutters { background-color: #050609; border-right: 1px solid var(--ferry-stroke); }
 html.dark[data-theme="obsidian"] .cfg-dialog .cm-editor,
 html.dark[data-theme="obsidian"] .cfg-dialog .cm-editor .cm-gutters { background-color: transparent; }

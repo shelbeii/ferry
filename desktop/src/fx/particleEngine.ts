@@ -27,6 +27,7 @@ export interface EffectSpec {
 interface Particle {
   x: number; y: number // 现在的位置
   px: number; py: number // 上一帧的位置（画很短的拖尾）
+  inited: boolean // 是否已计算过首帧起点（避免未初始化的 0,0 坐标制造左上角飞入与越界上传）
   u: number; v: number // 在窗口里的相对位置（0～1）；边上的 u 是沿圆角边一圈的比例
   edge: boolean // 在窗口边上：收拢后勾出窗口的轮廓
   text: boolean // 落在窗口里的文字、图标、控件上（tx、ty 是相对窗口左上角的落点）
@@ -151,26 +152,47 @@ function inkPointsRaw(shapes: Shape[], w: number, h: number): Ink | null {
         g.translate(sh.x, sh.y)
         g.scale(sh.w / vw, sh.h / vh)
         g.translate(-vx, -vy)
-        for (const d of sh.d) g.fill(new Path2D(d))
+        if (sh.stroke) {
+          g.lineWidth = Math.max(vw, vh) / Math.max(1, Math.min(sh.w, sh.h)) * 1.5
+          for (const d of sh.d) g.stroke(new Path2D(d))
+        } else {
+          for (const d of sh.d) g.fill(new Path2D(d))
+        }
       }
     } catch { /* 画不了的跳过 */ }
     g.restore()
   }
-  // 只读画了东西的范围
+  // 只读画了东西的范围（若有裁剪框 sh.c，先按裁剪框收紧，避免长表格滚出视口的部分扩大扫描面积）
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity
   for (const sh of shapes) {
-    x0 = Math.min(x0, sh.x); y0 = Math.min(y0, sh.y)
-    x1 = Math.max(x1, sh.x + sh.w); y1 = Math.max(y1, sh.y + sh.h)
+    let sx0 = sh.x, sy0 = sh.y, sx1 = sh.x + sh.w, sy1 = sh.y + sh.h
+    if (sh.c) {
+      sx0 = Math.max(sx0, sh.c[0])
+      sy0 = Math.max(sy0, sh.c[1])
+      sx1 = Math.min(sx1, sh.c[0] + sh.c[2])
+      sy1 = Math.min(sy1, sh.c[1] + sh.c[3])
+      if (sx1 <= sx0 || sy1 <= sy0) continue
+    }
+    x0 = Math.min(x0, sx0); y0 = Math.min(y0, sy0)
+    x1 = Math.max(x1, sx1); y1 = Math.max(y1, sy1)
   }
+  if (!(x1 > x0 && y1 > y0)) return null
   const bx = Math.max(0, Math.floor(x0 * INK_SCALE) - 2), by = Math.max(0, Math.floor(y0 * INK_SCALE) - 2)
   const bw = Math.min(W, Math.ceil(x1 * INK_SCALE) + 2) - bx, bh = Math.min(H, Math.ceil(y1 * INK_SCALE) + 2) - by
-  if (bw <= 0 || bh <= 0) return null
+  if (!(bw > 0 && bh > 0)) return null
   const px = new Uint32Array(g.getImageData(bx, by, bw, bh).data.buffer)
   const LIMIT = 110 << 24 >>> 0 // 透明度大于 110 算有墨（小端：最高字节是透明度）
   if (inkIdx.length < px.length) inkIdx = new Uint32Array(px.length)
   let n = 0
   for (let i = 0; i < px.length; i++) if (px[i] > LIMIT) inkIdx[n++] = i
-  return n >= 40 ? { idx: inkIdx.slice(0, n), bx, by, bw } : null
+  const out = n >= 40 ? { idx: inkIdx.slice(0, n), bx, by, bw } : null
+  // 偶发的超大/全屏 4K 弹窗会撑大复用画布与索引数组（可达数十 MB），取完点后收缩回常规预热尺寸
+  if (g.canvas.width > 1600 || g.canvas.height > 1100) {
+    g.canvas.width = 1600
+    g.canvas.height = 1100
+    inkIdx = new Uint32Array(0)
+  }
+  return out
 }
 
 /** Worker 刚起来时空跑一次取点：建好画布、让扫描像素的代码先被优化，第一次打开窗口时不慢 */
@@ -204,7 +226,7 @@ function makeParticles(s: EffectSpec): Particle[] {
     // 离中心越远的越晚落下 / 越先散开，整体是从里到外的一层层
     const k = edge ? 1 : Math.min(1, Math.hypot(u - .5, v - .5) * 1.42)
     parts.push({
-      x: 0, y: 0, px: 0, py: 0, u, v, edge, text: false, tx: 0, ty: 0, ox: 0, oy: 0,
+      x: 0, y: 0, px: 0, py: 0, inited: false, u, v, edge, text: false, tx: 0, ty: 0, ox: 0, oy: 0,
       spread: kind === 'open' ? rand(1.18, 1.5) : rand(1.12, 1.45),
       jx: rand(-18, 18), jy: rand(-18, 18) + (kind === 'close' ? -rand(4, 22) : 0),
       delay: kind === 'open' ? (k * 45 + rand(0, 35)) * s.pace : (1 - k) * 25 + rand(0, 30),
@@ -237,7 +259,7 @@ function textParticles(s: EffectSpec, n: number, ink: Ink | null): Particle[] {
   const push = (p: Partial<Particle> & { u: number; v: number; k: number }) => {
     const { k, ...rest } = p
     parts.push({
-      x: 0, y: 0, px: 0, py: 0, edge: false, text: false, tx: 0, ty: 0, ox: 0, oy: 0,
+      x: 0, y: 0, px: 0, py: 0, inited: false, edge: false, text: false, tx: 0, ty: 0, ox: 0, oy: 0,
       spread: open ? rand(1.18, 1.5) : rand(1.12, 1.45),
       jx: rand(-18, 18), jy: rand(-18, 18) + (open ? 0 : -rand(4, 22)),
       delay: open ? (k * 45 + rand(0, 35)) * s.pace : (1 - k) * 25 + rand(0, 30),
@@ -278,7 +300,8 @@ function stepOpen(fx: Effect, t: number) {
     const e = 1 - easeOut(k)
     const x = hx + (p.text ? p.ox : (hx - cx) * (p.spread - 1) + p.jx) * e
     const y = hy + (p.text ? p.oy : (hy - cy) * (p.spread - 1) + p.jy) * e
-    p.px = k <= 0 ? x : p.x; p.py = k <= 0 ? y : p.y
+    if (!p.inited || k <= 0) { p.px = x; p.py = y; p.inited = true }
+    else { p.px = p.x; p.py = p.y }
     p.x = x; p.y = y
     // 一出现就淡淡地显出来，快落定时淡掉（窗口这时正好显出来，接上）；边上的多留一会儿，勾一下轮廓
     const fadeIn = clamp01(k / .25)
@@ -302,7 +325,8 @@ function stepClose(fx: Effect, t: number) {
     const m = easeOut(k)
     const x = hx + ((hx - cx) * (p.spread - 1) + p.jx) * m
     const y = hy + ((hy - cy) * (p.spread - 1) + p.jy) * m
-    p.px = k <= 0 ? x : p.x; p.py = k <= 0 ? y : p.y
+    if (!p.inited || k <= 0) { p.px = x; p.py = y; p.inited = true }
+    else { p.px = p.x; p.py = p.y }
     p.x = x; p.y = y
     // 窗口淡出的同时粒子淡淡地显出来，然后边散边淡
     const fadeIn = clamp01(t / (s.closeMs * .6))
@@ -318,8 +342,8 @@ export interface Engine {
   track(id: number, rect: Box, view: View): void
   /** 窗口里的内容变了（异步加载出来）：还没落定的粒子改落到新内容上 */
   retarget(id: number, shapes: Shape[]): void
-  /** 取点的 Worker 算好的落点（inkLater）：还没落定的粒子改落到这些点上 */
-  applyInk(id: number, ink: Ink): void
+  /** 取点的 Worker 算好的落点（inkLater）：还没落定的粒子改落到这些点上；null 表示无有效墨点、立刻解除等待 */
+  applyInk(id: number, ink: Ink | null): void
 }
 
 /** onIdle：动画都放完了（canvas 已经缩成 0），可以把 canvas 藏起来；stats 是这一轮的帧数和最长的一帧间隔（毫秒） */
@@ -336,7 +360,7 @@ export function createEngine(canvas: HTMLCanvasElement | OffscreenCanvas, onIdle
   let prevBox: [number, number, number, number] | null = null
   let frames = 0, lastAt = 0, maxGap = 0
   let lastStarted = 0
-  const pendingInk = new Map<number, Ink>()
+  const pendingInk = new Map<number, Ink | null>()
   const raf: (f: (t: number) => void) => number = typeof requestAnimationFrame === 'function'
     ? f => requestAnimationFrame(f)
     : f => setTimeout(() => f(performance.now()), 16) as unknown as number
@@ -355,6 +379,7 @@ export function createEngine(canvas: HTMLCanvasElement | OffscreenCanvas, onIdle
   function draw(now: number) {
     frame = 0
     frames++
+    const dtMs = lastAt > 0 ? Math.min(33.33, Math.max(4, now - lastAt)) : 16.67
     if (lastAt) maxGap = Math.max(maxGap, now - lastAt)
     lastAt = now
     sizeCanvas()
@@ -371,7 +396,7 @@ export function createEngine(canvas: HTMLCanvasElement | OffscreenCanvas, onIdle
       if (fx.spec.kind === 'open') stepOpen(fx, t)
       else stepClose(fx, t)
     }
-    if (img) drawParticles(img)
+    if (img) drawParticles(img, dtMs)
     if (effects.length) frame = raf(draw)
     else idle()
   }
@@ -379,8 +404,10 @@ export function createEngine(canvas: HTMLCanvasElement | OffscreenCanvas, onIdle
   // 画法：粒子多（大窗口上万颗），canvas 一颗颗描线太慢（1.6 万颗时一帧要 40 毫秒），
   // 改成直接往像素缓冲里写：每颗按亚像素位置分摊到相邻 4 个像素（边缘柔和、移动不跳格），带一小段渐淡的拖尾；
   // 只清空、回写粒子所在的那块区域。
-  function drawParticles(im: ImageData) {
+  function drawParticles(im: ImageData, dtMs = 16.67) {
     const W = im.width, H = im.height, data = im.data
+    // 按 60Hz 基准帧窗（16.67ms）归一化帧间位移：消除 120Hz/144Hz/240Hz 高刷屏下 p.x - p.px 随 dt 缩小导致的拖尾坍缩
+    const dtScale = 16.67 / Math.min(33.33, Math.max(4, dtMs))
     // 这一帧粒子占的范围（CSS 像素）
     let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity
     for (const fx of effects) for (const p of fx.parts) {
@@ -423,13 +450,13 @@ export function createEngine(canvas: HTMLCanvasElement | OffscreenCanvas, onIdle
       blend(j, r, g, b, a * (1 - fx) * fy)
       blend(j + 4, r, g, b, a * fx * fy)
     }
-    // 一颗粒子 1 个 CSS 像素见方（缩放 125% 时是 1.25×1.25 个设备像素），分摊到像素后按面积补回亮度
-    const gain = 1.3 * dpr * dpr
+    // 2×2 双线性亚像素核固定落在 4 个设备像素上：按受限缩放补回高分屏观感，避免 dpr=2 时 4 倍过曝截断渐隐曲线
+    const gain = 1.3 * Math.min(dpr, 1.5)
     for (const fx of effects) for (const p of fx.parts) {
       if (p.a <= .01) continue
       const [r, g, b] = fx.spec.colors[p.color] ?? [200, 220, 255]
       const x = p.x * dpr, y = p.y * dpr
-      let dx = (p.x - p.px) * dpr, dy = (p.y - p.py) * dpr
+      let dx = (p.x - p.px) * dpr * dtScale, dy = (p.y - p.py) * dpr * dtScale
       let len = Math.hypot(dx, dy)
       const max = TRAIL * dpr
       if (len > max) { dx *= max / len; dy *= max / len; len = max }
@@ -467,9 +494,11 @@ export function createEngine(canvas: HTMLCanvasElement | OffscreenCanvas, onIdle
       const now = performance.now()
       effects.push({ spec, start: now, end: longest + (spec.kind === 'open' ? 90 : 20), parts, rect: spec.rect, waiting: spec.kind === 'close' && spec.inkLater ? now : undefined })
       lastStarted = Math.max(lastStarted, spec.id)
-      const early = pendingInk.get(spec.id)
-      pendingInk.clear()
-      if (early) this.applyInk(spec.id, early)
+      const hasEarly = pendingInk.has(spec.id)
+      const early = pendingInk.get(spec.id) ?? null
+      pendingInk.delete(spec.id)
+      for (const staleId of pendingInk.keys()) if (staleId < spec.id - 16) pendingInk.delete(staleId)
+      if (hasEarly) this.applyInk(spec.id, early)
       if (!frame) frame = raf(draw)
     },
     track(id, rect, v) {
@@ -490,11 +519,12 @@ export function createEngine(canvas: HTMLCanvasElement | OffscreenCanvas, onIdle
       }
       const r = fx.rect
       if (fx.spec.kind === 'close') {
-        // 关闭：粒子从字上出发，落点到了才开始散
-        for (const p of fx.parts) if (p.text) [p.tx, p.ty] = pick(ink, r)
+        // 关闭：粒子从字上出发，落点到了（或确认无墨点）立刻开始散
+        if (ink) for (const p of fx.parts) if (p.text) [p.tx, p.ty] = pick(ink, r)
         if (fx.waiting !== undefined) { fx.waiting = undefined; fx.start = performance.now() }
         return
       }
+      if (!ink) return
       const t = (performance.now() - fx.start) / fx.spec.slow
       let longest = fx.end
       for (const p of fx.parts) {
@@ -502,8 +532,8 @@ export function createEngine(canvas: HTMLCanvasElement | OffscreenCanvas, onIdle
         const k = clamp01((t - p.delay) / p.dur)
         if (k >= 1) continue // 已经落定的不动
         const [tx, ty] = pick(ink, r)
-        if (k <= 0) {
-          // 还没出发：直接换落点，起点按新落点算
+        if (k <= 0 || !p.inited) {
+          // 还没出发或首帧未绘制：直接换落点，起点按新落点算（绝不拿未初始化的 0,0 算偏移）
           p.ox = (tx - r.width / 2) * (p.spread - 1) + p.jx
           p.oy = (ty - r.height / 2) * (p.spread - 1) + p.jy
         } else {

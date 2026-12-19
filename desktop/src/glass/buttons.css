@@ -1,4 +1,9 @@
-[data-glass-moving] { z-index: 2; isolation: isolate; }
+/* 按压弹簧直接驱动 translate / scale：禁用 Element Plus .el-button 默认 transition: all .1s 对位移和缩放的滞后干扰 */
+[data-glass-moving] {
+  z-index: 2;
+  isolation: isolate;
+  transition-property: color, background-color, border-color, box-shadow !important;
+}
 
 .cg-native-button-effect {
   position: absolute;
@@ -69,10 +74,10 @@ html.dark .cg-glow {
   html.cg-on :is(.cg-button--primary, .cg-button--danger, .el-button--primary, .el-button--success, .el-button--warning, .el-button--danger, .el-button--info) {
     --cg-action-ink: color-mix(in srgb, var(--cg-action-accent) 55%, var(--el-text-color-primary));
   }
-  html.cg-on :where(button, .el-button, [role="button"], .install-template-card):is(:hover, :focus-visible, [aria-pressed="true"], [aria-expanded="true"]):not(:disabled, .is-disabled, .off) {
+  html.cg-on :where(button, .el-button, [role="button"], .install-template-card):is(:hover, :focus-visible, [aria-pressed="true"], [aria-expanded="true"]):not(:disabled, [aria-disabled="true"], .is-disabled, .is-loading, .off) {
     --cg-action-hover: 7%;
   }
-  html.cg-on [aria-haspopup]:active:not([aria-haspopup="false"], :disabled, .is-disabled, .off) {
+  html.cg-on [aria-haspopup]:active:not([aria-haspopup="false"], :disabled, [aria-disabled="true"], .is-disabled, .is-loading, .off) {
     --cg-action-hover: 13%;
   }
 
@@ -85,6 +90,19 @@ html.dark .cg-glow {
     --cg-rim-back: .22;
     --cg-rim-lo: .05;
     box-shadow: 0 0 0 1px var(--cg-action-edge), var(--cg-action-shadow);
+  }
+  /* 自适应反色（data-tone）：避免浅色主题深底白字配白色表面（白底白字）或暗色主题浅底黑字配暗色表面 */
+  html:not(.dark).cg-on .cg:not(.cg-plain)[data-tone="dark"]:is(.cg-button, .cg-capsule) {
+    --cg-action-surface: rgb(28 32 46);
+    --cg-action-tint: clamp(28%, calc(22% + 12% * var(--cg-k, 1)), 58%);
+    --cg-action-highlight: rgb(255 255 255 / .22);
+    --cg-action-edge: rgb(255 255 255 / .18);
+  }
+  html.dark.cg-on .cg:not(.cg-plain)[data-tone="light"]:is(.cg-button, .cg-capsule) {
+    --cg-action-surface: rgb(255 255 255);
+    --cg-action-tint: clamp(32%, calc(28% + 12% * var(--cg-k, 1)), 64%);
+    --cg-action-highlight: rgb(255 255 255 / .68);
+    --cg-action-edge: rgb(16 24 40 / .14);
   }
   html.cg-on .cg:not(.cg-plain).cg-button { color: var(--cg-action-ink); }
   html.dark.cg-on .cg:not(.cg-plain):is(.cg-button, .cg-capsule) { --cg-rim-hi: .38; }
@@ -116,7 +134,7 @@ html.dark .cg-glow {
     background: var(--cg-action-fill);
     box-shadow: inset 0 1px 1px var(--cg-action-highlight);
   }
-  html.cg-on :where(button:not(.el-button, .cg-button, .cg-switch, .cg-tab, .el-collapse-item__header, .theme-card, .effect-card), [role="button"]:not(.project-scene, .tool-group-head), .install-template-card):is(:hover, :focus-visible, [data-glass-moving]):not(:disabled, [aria-disabled="true"]) {
+  html.cg-on :where(button:not(.el-button, .cg-button, .cg-switch, .cg-tab, .el-collapse-item__header, .theme-card, .effect-card), [role="button"]:not(.project-scene, .tool-group-head), .install-template-card):is(:hover, :focus-visible, [data-glass-moving]):not(:disabled, [aria-disabled="true"], .is-disabled, .is-loading, .off) {
     background-image: var(--cg-action-sheen);
     box-shadow: inset 0 1px 1px var(--cg-action-highlight);
   }
@@ -128,5 +146,11 @@ html.dark .cg-glow {
     -webkit-backdrop-filter: blur(calc(2px * var(--cg-blur-k, 1))) saturate(1.12);
     backdrop-filter: blur(calc(2px * var(--cg-blur-k, 1))) var(--cg-pressed-lens,) saturate(1.12);
     content: '';
+  }
+  html.cg-resizing .cg-native-button-effect::before,
+  html.cg-modal-open #app .cg-native-button-effect:not(.cg-top-overlay *)::before,
+  html.cg-modal-open .el-overlay:not(.cg-top-overlay) .cg-native-button-effect::before {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
   }
 }

@@ -150,6 +150,29 @@ describe('弹簧', () => {
     expect(springs.value(0)).toBe(0)
   })
 
+  it('write 回调内部调用 stop() 后不再额外预约下一帧 RAF，且 to() 能唤醒被中途停下的同目标弹簧', () => {
+    const queue: FrameRequestCallback[] = []
+    const clock = { request: (fn: FrameRequestCallback) => { queue.push(fn); return queue.length }, cancel: () => {} }
+    let stopOnFirst = true
+    const springs = createSprings([{ stiffness: 300, damping: 24, precision: .005 }], () => {
+      if (stopOnFirst) { stopOnFirst = false; springs.stop() }
+    }, clock)
+
+    springs.to(0, 1)
+    expect(queue.length).toBe(1)
+    queue.shift()!(16)
+    expect(queue.length).toBe(0)
+    expect(springs.running).toBe(false)
+    expect(springs.value(0)).toBeLessThan(1)
+
+    // 同一目标 1 尚未到达时再次 to(0, 1) 必须能重新唤醒并收敛到位
+    springs.to(0, 1)
+    expect(springs.running).toBe(true)
+    let t = 32
+    while (queue.length) queue.shift()!(t += 16)
+    expect(springs.value(0)).toBe(1)
+  })
+
   it('橡皮筋不超过上限', () => {
     expect(rubber(1000, 8)).toBeLessThanOrEqual(8)
     expect(rubber(-1000, 8)).toBeGreaterThanOrEqual(-8)
