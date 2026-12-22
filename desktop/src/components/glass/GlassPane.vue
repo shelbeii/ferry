@@ -4,7 +4,7 @@
 // 设置里关掉「液态玻璃效果」时（glass.enabled 为 false）变成普通的实心底，不做任何计算和监听。
 import { computed, inject, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import { cancelIdle, scheduleIdle, type IdleHandle } from '../../idle'
-import { acquireLensFilter, cachedLensImage, glass, invalidateLightRect, lensImage, notifyLayoutChanged, setVar, svgBackdropSupported, themeVersion, trackLight, trackTone, viewport, type LensImage } from '../../glass/runtime'
+import { acquireLensFilter, cachedLensImage, glass, lensImage, notifyLayoutChanged, setVar, svgBackdropSupported, themeVersion, trackTone, viewport, type LensImage } from '../../glass/runtime'
 import { glassMotionKey } from '../../glass/context'
 import type { LensSpec } from '../../glass/optics'
 
@@ -21,12 +21,9 @@ const props = withDefaults(defineProps<{
   /** 边缘色散：要多算两遍折射。不填时只有 clear（按钮这类小块）有；regular 的大面板（工具栏条、标签栏）没有，
    *  列表在它们下面滚动时每帧都要重算，色散让滚动的开销多一半，而磨砂后彩边也看不太出来。液滴上关掉：文字边上出彩边会显得糊 */
   dispersion?: boolean
-  /** 边缘高光跟着指针转；被别的东西盖住的（开关的滑块静止时盖着白色的面）不需要 */
-  lit?: boolean
-}>(), { as: 'div', variant: 'regular', radius: 20, magnify: 0, adaptive: true, dispersion: undefined, lit: true })
+}>(), { as: 'div', variant: 'regular', radius: 20, magnify: 0, adaptive: true, dispersion: undefined })
 
 const root = ref<HTMLElement>()
-const beam = ref<HTMLElement>()
 const size = ref({ width: 0, height: 0 })
 const image = ref<LensImage | null>(null)
 const sharedFilterId = ref('')
@@ -110,9 +107,7 @@ let seenTheme = themeVersion.value
 function start() {
   const element = root.value
   if (!active || !element || untrack || !glass.enabled) return
-  const unlight = props.lit ? trackLight(element) : () => {}
-  const untone = props.adaptive ? trackTone(element) : () => {}
-  untrack = () => { unlight(); untone() }
+  untrack = props.adaptive ? trackTone(element) : () => {}
 }
 function stop() {
   untrack?.()
@@ -129,7 +124,6 @@ onMounted(() => {
     const height = Math.ceil(box?.blockSize || element.offsetHeight)
     // 抽屉用 display:none 隐藏时保留最后一次有效尺寸，滤镜和圆角下次打开可以直接复用。
     if (width < 2 || height < 2) return
-    invalidateLightRect(element)
     if (width !== size.value.width || height !== size.value.height) {
       size.value = { width, height }
       if (props.adaptive) notifyLayoutChanged()
@@ -167,10 +161,7 @@ onBeforeUnmount(() => {
   sharedFilterId.value = ''
   stop()
 })
-watch(size, ({ width, height }) => {
-  // 高光的锥形渐变要盖住整块玻璃：边长取对角线（尺寸变化时才改，不是每帧）
-  const side = `${Math.ceil(Math.hypot(width, height)) + 2}px`
-  if (beam.value && beam.value.style.width !== side) beam.value.style.width = beam.value.style.height = side
+watch(size, () => {
   // 优先复用已有贴图，未缓存的尺寸等滑动抽屉或拖动窗口结束再计算。
   if (active) queueRefresh()
 })
@@ -181,7 +172,7 @@ watch(paused, (value) => {
 watch([image, scale, dispersed], syncSharedFilter)
 watch([radiusCss, frostCss, lensCss], syncStyle)
 watch(() => [props.radius, props.bezel, props.magnify], () => { if (active) queueRefresh() })
-watch(() => [props.adaptive, props.lit], () => {
+watch(() => props.adaptive, () => {
   stop()
   if (!props.adaptive) delete root.value?.dataset.tone
   start()
@@ -209,7 +200,7 @@ defineExpose({ el: root })
   <component :is="as" ref="root" class="cg" :class="[`cg-${variant}`, { 'cg-plain': !glass.enabled }]">
     <span class="cg-layer cg-optic" aria-hidden="true" />
     <span class="cg-layer cg-tint" aria-hidden="true" />
-    <span class="cg-layer cg-rim" aria-hidden="true"><span class="cg-sheen"><span ref="beam" class="cg-beam" /></span></span>
+    <span class="cg-layer cg-rim" aria-hidden="true"><span class="cg-sheen" /></span>
     <slot />
   </component>
 </template>
@@ -220,7 +211,7 @@ defineExpose({ el: root })
    崩在 StyleCascade::Apply / CSSVariableParser）。跟着指针、按压这类每帧变化的只改 transform、opacity */
 .cg {
   --cg-blur: calc(var(--cg-frost) * var(--cg-frost-k, 1) * var(--cg-blur-k, 1));
-  /* 高光强度的上限；离指针远近由 .cg-sheen 的 opacity 调 */
+  /* 静态斜角高光各方向强度 */
   --cg-rim-hi: 1;
   --cg-rim-back: .45;
   --cg-rim-lo: .16;
@@ -241,9 +232,10 @@ html.dark .cg-regular { --cg-bright: .94; --cg-sat: 1.5; --cg-fill: linear-gradi
 html.dark .cg-clear { --cg-bright: 1.06; --cg-fill: linear-gradient(180deg, rgb(255 255 255 / min(.12, calc(.08 * var(--cg-k, 1)))), rgb(255 255 255 / min(.04, calc(.025 * var(--cg-k, 1))))); }
 
 /* 四套主题的液态玻璃专属着色 */
-html[data-theme="warm-paper"] .cg { box-shadow: 0 10px 28px -12px rgb(68 52 32 / .22), 0 2px 6px -2px rgb(68 52 32 / .09), 0 0 0 .5px rgb(105 84 54 / .12); }
-html[data-theme="warm-paper"] .cg-regular { --cg-fill: linear-gradient(180deg, rgb(255 252 245 / min(.95, calc(.58 * var(--cg-k, 1)))), rgb(248 242 229 / min(.9, calc(.38 * var(--cg-k, 1))))); }
-html[data-theme="warm-paper"] .cg-clear { --cg-fill: linear-gradient(180deg, rgb(255 253 248 / min(.72, calc(.2 * var(--cg-k, 1)))), rgb(250 244 232 / min(.5, calc(.08 * var(--cg-k, 1))))); }
+/* 暖纸白页面底色本身带有较高暖黄饱和度，收敛 --cg-sat / --cg-bright 避免 .cg-regular 透过底色时被提纯发黄，并补齐细描边与顶栏胶囊呼应 */
+html[data-theme="warm-paper"] .cg:not(.cg-drop) { box-shadow: 0 10px 26px -12px rgb(68 52 32 / .18), 0 2px 6px -2px rgb(68 52 32 / .08), 0 0 0 1px rgb(125 104 76 / .15); }
+html[data-theme="warm-paper"] .cg-regular { --cg-sat: 1.06; --cg-bright: 1.01; --cg-fill: linear-gradient(180deg, rgb(255 254 250 / min(.95, calc(.76 * var(--cg-k, 1)))), rgb(252 249 243 / min(.9, calc(.52 * var(--cg-k, 1))))); }
+html[data-theme="warm-paper"] .cg-clear { --cg-sat: 1.08; --cg-bright: 1.015; --cg-fill: linear-gradient(180deg, rgb(255 253 249 / min(.72, calc(.22 * var(--cg-k, 1)))), rgb(252 248 240 / min(.5, calc(.09 * var(--cg-k, 1))))); }
 html.dark[data-theme="warm-dusk"] .cg { --cg-rim-hi: .56; --cg-rim-back: .22; box-shadow: 0 12px 34px -12px rgb(0 0 0 / .68), 0 2px 6px -2px rgb(0 0 0 / .4), 0 0 0 .5px rgb(255 224 186 / .08); }
 html.dark[data-theme="warm-dusk"] .cg-regular { --cg-fill: linear-gradient(180deg, rgb(255 232 200 / min(.09, calc(.065 * var(--cg-k, 1)))), rgb(255 220 180 / min(.025, calc(.02 * var(--cg-k, 1))))), linear-gradient(rgb(34 28 23 / min(.93, calc(.5 * var(--cg-k, 1)))), rgb(24 19 16 / min(.9, calc(.42 * var(--cg-k, 1))))); }
 html.dark[data-theme="warm-dusk"] .cg-clear { --cg-fill: linear-gradient(180deg, rgb(255 232 200 / min(.11, calc(.075 * var(--cg-k, 1)))), rgb(255 224 185 / min(.035, calc(.025 * var(--cg-k, 1))))); }
@@ -321,68 +313,51 @@ html.cg-modal-open .el-overlay:not(.cg-top-overlay) .cg > .cg-optic {
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
 }
-html.cg-modal-open #app .cg:not(.cg-top-overlay *) > .cg-rim > .cg-sheen,
-html.cg-modal-open #app .cg:not(.cg-top-overlay *) > .cg-rim > .cg-sheen > .cg-beam,
-html.cg-modal-open .el-overlay:not(.cg-top-overlay) .cg > .cg-rim > .cg-sheen,
-html.cg-modal-open .el-overlay:not(.cg-top-overlay) .cg > .cg-rim > .cg-sheen > .cg-beam {
-  transition: none;
-}
 .cg-tint { background: var(--cg-fill); }
-/* 玻璃的厚度感：内沿一圈亮边，左上更亮；底部一点暗影 */
+/* 玻璃的厚度感：细窄内沿亮边，左上略亮；底部一点暗影 */
 .cg-rim {
   box-shadow:
-    inset 1.5px 2px 1px -1.5px rgb(255 255 255 / .75),
-    inset -1px -1.5px 1px -1px rgb(255 255 255 / .35),
-    inset 0 0 10px 1px rgb(255 255 255 / .1),
+    inset 1px 1.25px .75px -1px rgb(255 255 255 / .68),
+    inset -.75px -1px .75px -.75px rgb(255 255 255 / .28),
+    inset 0 0 10px 1px rgb(255 255 255 / .08),
     inset 0 -8px 16px -12px rgb(16 24 40 / .12);
 }
 html.dark .cg-rim {
   box-shadow:
-    inset 1.5px 2px 1px -1.5px rgb(255 255 255 / .28),
-    inset -1px -1.5px 1px -1px rgb(255 255 255 / .11),
-    inset 0 0 12px 1px rgb(255 255 255 / .03),
+    inset 1px 1.25px .75px -1px rgb(255 255 255 / .22),
+    inset -.75px -1px .75px -.75px rgb(255 255 255 / .09),
+    inset 0 0 12px 1px rgb(255 255 255 / .025),
     inset 0 -8px 16px -12px rgb(0 0 0 / .4);
 }
 html.dark[data-theme="obsidian"] .cg-rim {
   box-shadow:
-    inset 1.5px 2px 1px -1.5px rgb(226 242 255 / .2),
-    inset -1px -1.5px 1px -1px rgb(226 242 255 / .08),
+    inset 1px 1.25px .75px -1px rgb(226 242 255 / .16),
+    inset -.75px -1px .75px -.75px rgb(226 242 255 / .06),
     inset 0 0 12px 1px rgb(226 242 255 / .02),
     inset 0 -8px 16px -12px rgb(0 0 0 / .5);
 }
 html.dark .cg.cg-strip > .cg-rim {
   box-shadow:
-    inset 0 1px 0 rgb(255 255 255 / .1),
-    inset 0 -1px 0 rgb(0 0 0 / .28);
+    inset 0 1px 0 rgb(255 255 255 / .08),
+    inset 0 -1px 0 rgb(0 0 0 / .24);
 }
-/* 外沿的镜面高光：朝向光源（指针）的一侧最亮，对侧有一道较弱的反光。
-   .cg-sheen 是 1px 的圆角环（遮罩出来），里面的 .cg-beam 是一块以玻璃中心为圆心的锥形渐变，
-   转动它（transform）改高光方向，改 .cg-sheen 的 opacity 表示指针远近 */
+/* 静态外沿镜面高光：固定左上角（-45deg）主高光 + 右下微弱回光，不随指针移动重绘。
+   通过 200% 画布配合 scale(.5) 将 1px 遮罩环缩放为 0.5px 极细发丝亮边，在 1×～2× DPI 下均清晰锐利。 */
 .cg-sheen {
   position: absolute;
-  inset: 0;
+  left: 0;
+  top: 0;
+  width: 200%;
+  height: 200%;
+  box-sizing: border-box;
   padding: 1px;
-  border-radius: inherit;
+  border-radius: calc(var(--cg-r, 0px) * 2);
+  transform: scale(.5);
+  transform-origin: 0 0;
   overflow: hidden;
-  opacity: .62;
-  transition: none;
-  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
-  -webkit-mask-composite: xor;
-  mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0);
-}
-.cg-sheen.cg-rest {
-  transition: opacity .4s ease-out;
-}
-.cg-beam {
-  position: absolute;
-  left: 50%;
-  top: 50%;
-  width: 200px;
-  height: 200px;
-  translate: -50% -50%;
-  transform: rotate(-45deg);
-  transition: none;
+  opacity: .72;
   background: conic-gradient(
+    from -45deg,
     rgb(255 255 255 / var(--cg-rim-hi)) 0deg,
     rgb(255 255 255 / var(--cg-rim-lo)) 55deg,
     rgb(255 255 255 / var(--cg-rim-lo)) 125deg,
@@ -390,9 +365,9 @@ html.dark .cg.cg-strip > .cg-rim {
     rgb(255 255 255 / var(--cg-rim-lo)) 235deg,
     rgb(255 255 255 / var(--cg-rim-lo)) 305deg,
     rgb(255 255 255 / var(--cg-rim-hi)) 360deg);
-}
-.cg-sheen.cg-rest > .cg-beam {
-  transition: transform .4s cubic-bezier(.2, .8, .2, 1);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0);
 }
 /* 内容叠放顺序：子元素按出现先后排，后面的（如液滴）盖住前面的 */
 :where(.cg) > :where(:not(.cg-layer, .cg-defs)) { position: relative; }

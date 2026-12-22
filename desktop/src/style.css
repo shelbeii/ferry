@@ -180,6 +180,9 @@ button { transition: background var(--ferry-ease), border-color var(--ferry-ease
 /* 下拉框由外层圆角容器显示焦点，内部输入框不再叠加矩形描边。 */
 .el-select__input:focus-visible { outline: none; }
 .el-button { font-weight: 500; }
+/* Element Plus 默认 .el-button.is-loading::before 使用 inset: -1px，在无实心边框或分数倍 DPI 下会向外溢出 1px，
+   导致单行横向滚动工具栏 scrollHeight > clientHeight 并闪现纵向滚动条；统一收紧至按钮自身边界内 */
+.el-button.is-loading::before { inset: 0; }
 .el-button--primary:not(.is-link, .is-text, .is-plain) { box-shadow: 0 3px 8px color-mix(in srgb, var(--el-color-primary) 22%, transparent); }
 html.dark .el-button--primary:not(.is-link, .is-text, .is-plain) {
   --el-button-text-color: var(--ferry-primary-fg, #10182b);
@@ -661,7 +664,7 @@ html.cg-on .el-popover { line-height: 1.7; overflow-wrap: anywhere; }
   -webkit-mask-image: linear-gradient(90deg, transparent, #000 26px, #000 calc(100% - 26px), transparent);
   mask-image: linear-gradient(90deg, transparent, #000 26px, #000 calc(100% - 26px), transparent);
 }
-/* 主工作区与子标签切换的方向感知 150ms 空间轻过渡（减动效模式下由下方规则自动瞬切） */
+/* 主工作区与子标签切换的空间轻过渡 + 列表对角波淡入（方案 A：从上到下、从左到右；减动效模式下由下方规则自动瞬切） */
 @keyframes ferry-view-enter {
   from { opacity: 0.01; translate: 0 5px; }
 }
@@ -671,6 +674,14 @@ html.cg-on .el-popover { line-height: 1.7; overflow-wrap: anywhere; }
 @keyframes ferry-pane-in-left {
   from { opacity: 0.01; translate: -9px 0; }
 }
+@keyframes ferry-cascade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
 .ferry-view-enter {
   animation: ferry-view-enter 160ms cubic-bezier(0.22, 1, 0.36, 1);
 }
@@ -679,6 +690,10 @@ html.cg-on .el-popover { line-height: 1.7; overflow-wrap: anywhere; }
 }
 .ferry-pane-in-left {
   animation: ferry-pane-in-left 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+/* 纯透明度对角波淡入：不引入 transform 与 will-change，避免独立 GPU 合成层拆层时卡片边框与文字发生亚像素/ClearType 跳动，且不影响表格 fixed 固定列 */
+.ferry-cascade-in {
+  animation: ferry-cascade-in 280ms cubic-bezier(0.22, 1, 0.36, 1) var(--ferry-cascade-delay, 0ms) backwards;
 }
 /* 已有数据原地刷新时的 120ms 宽限期顶栏液态流光细线（替代糊满整屏的 v-loading 遮罩闪屏） */
 .ferry-refresh-host {

@@ -267,7 +267,7 @@ watch(model, (value) => go(value))
       :aria-checked="model === option.value" :tabindex="model === option.value ? 0 : -1" @click="choose(option.value)">
       <el-icon v-if="option.icon"><component :is="option.icon" /></el-icon>{{ option.label }}
     </button>
-    <GlassPane ref="drop" variant="clear" radius="pill" :dispersion="false" :adaptive="false" :lit="false" class="cg-drop cg-tabs-drop" aria-hidden="true" />
+    <GlassPane ref="drop" variant="clear" radius="pill" :dispersion="false" :adaptive="false" class="cg-drop cg-tabs-drop" aria-hidden="true" />
     <span ref="view" class="cg-tabs-view" aria-hidden="true">
       <span ref="lens" class="cg-tabs-lens">
         <span v-for="option in options" :key="option.value" class="cg-tab" :aria-checked="model === option.value">

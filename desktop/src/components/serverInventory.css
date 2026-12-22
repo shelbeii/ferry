@@ -16,6 +16,7 @@
   min-width: 0;
   gap: 10px;
   overflow-x: auto;
+  overflow-y: hidden;
 }
 .software-toolbar > .toolbar-scroll > * { flex-shrink: 0; }
 .software-toolbar > .toolbar-scroll > .software-search { flex: 0 1 300px; min-width: 120px; }

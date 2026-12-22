@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { glassFactors, syncModalOverlay, trackLight, trackTone, viewport } from './runtime'
+import { glassFactors, syncModalOverlay, trackTone, viewport } from './runtime'
 
 afterEach(() => {
   vi.useRealTimers()
@@ -28,18 +28,9 @@ class FakeElement {
   parentElement: FakeElement | null = null
   private childSet = new Set<FakeElement>()
   private rect: { left: number; top: number; right: number; bottom: number; width: number; height: number }
-  private sheen?: FakeElement
-  private beam?: FakeElement
 
   constructor(rect = { left: 0, top: 0, width: 100, height: 40 }) {
     this.rect = { ...rect, right: rect.left + rect.width, bottom: rect.top + rect.height }
-  }
-
-  attachGlassParts() {
-    this.sheen = new FakeElement()
-    this.beam = new FakeElement()
-    this.sheen.beam = this.beam
-    return { sheen: this.sheen, beam: this.beam }
   }
 
   append(child: FakeElement) {
@@ -53,9 +44,7 @@ class FakeElement {
     return false
   }
 
-  querySelector(selector: string): FakeElement | null {
-    if (selector === ':scope > .cg-rim > .cg-sheen') return this.sheen ?? null
-    if (selector === '.cg-beam') return this.beam ?? null
+  querySelector(): FakeElement | null {
     return null
   }
 
@@ -122,10 +111,8 @@ function setupDom() {
     root,
     overlays,
     pageBg,
+    listeners,
     setStack: (fn: (x: number, y: number) => FakeElement[]) => { stackForPoint = fn },
-    pointerMove: (x: number, y: number) => {
-      for (const fn of listeners.get('pointermove') ?? []) fn({ clientX: x, clientY: y })
-    },
   }
 }
 
@@ -151,58 +138,22 @@ describe('玻璃透明度', () => {
 })
 
 describe('模态弹层冻结底层玻璃', () => {
-  it('打开弹窗时立刻取消待触发的延迟高光转动，并保持底层玻璃静止、弹层内玻璃照常响应', () => {
-    vi.useFakeTimers()
+  it('打开与关闭弹窗时正确切换 cg-modal-open，且运行时不挂载任何全局 pointermove 追光监听', () => {
     const env = setupDom()
 
-    // 底层远处的玻璃（在 220px 外，会预约 REST 250ms 后的延迟高光转动）
-    const bgGlass = new FakeElement({ left: 600, top: 220, width: 300, height: 50 })
-    const bgParts = bgGlass.attachGlassParts()
-    const unBg = trackLight(bgGlass as unknown as HTMLElement)
-
-    // 先在左侧移动鼠标（类似点「+」下拉菜单里的「新建项目…」），此时尚未打开弹窗
-    env.pointerMove(100, 150)
-    vi.advanceTimersByTime(20)
-    expect(bgParts.beam.style.transform).toBeUndefined()
-
-    // 250ms 到点之前弹窗打开：必须立刻取消延迟转动并打上 cg-modal-open
     const overlay = new FakeElement({ left: 0, top: 0, width: 1920, height: 1080 })
     overlay.style.zIndex = '2010'
-    const modalGlass = new FakeElement({ left: 800, top: 180, width: 120, height: 36 })
-    const modalParts = modalGlass.attachGlassParts()
-    overlay.append(modalGlass)
     env.overlays.push(overlay)
-    const unModal = trackLight(modalGlass as unknown as HTMLElement)
 
     syncModalOverlay()
     expect(viewport.modalOpen).toBe(true)
     expect(env.root.classList.contains('cg-modal-open')).toBe(true)
+    expect(env.listeners.get('pointermove')?.size ?? 0).toBe(0)
 
-    // 推进超过 REST(250ms)，底层玻璃不能被延迟高光驱动
-    vi.advanceTimersByTime(400)
-    expect(bgParts.beam.style.transform).toBeUndefined()
-    expect(bgParts.sheen.style.opacity).toBeUndefined()
-
-    // 鼠标移到弹窗上时，底层玻璃依然静止，弹窗内的玻璃照常跟随高光
-    env.pointerMove(820, 190)
-    vi.advanceTimersByTime(30)
-    expect(bgParts.beam.style.transform).toBeUndefined()
-    expect(bgParts.sheen.style.opacity).toBeUndefined()
-    expect(modalParts.beam.style.transform).toMatch(/^rotate\(/)
-    expect(modalParts.sheen.style.opacity).toBe('1.00')
-
-    // 关闭弹窗后解除冻结，恢复底层玻璃响应
     overlay.style.display = 'none'
     syncModalOverlay()
     expect(viewport.modalOpen).toBe(false)
     expect(env.root.classList.contains('cg-modal-open')).toBe(false)
-
-    env.pointerMove(650, 230)
-    vi.advanceTimersByTime(30)
-    expect(bgParts.beam.style.transform).toMatch(/^rotate\(/)
-
-    unModal()
-    unBg()
   })
 
   it('弹窗打开期间跳过底层玻璃的自适应明暗探测，关掉后自动补测', () => {
@@ -347,7 +298,7 @@ describe('模态弹层冻结底层玻璃', () => {
     expect(Number(tip2.style.zIndex)).toBeGreaterThan(Number(tip1.style.zIndex))
   })
 
-  it('同规格 GlassPane 共享同一 SVG <filter> 节点，近距追光直驱无 .cg-rest 过渡且静止态零轮询探测', async () => {
+  it('同规格 GlassPane 共享同一 SVG <filter> 节点，静止态零轮询探测且零 pointermove 追光监听', async () => {
     vi.useFakeTimers()
     const env = setupDom()
     env.root.style.setProperty = (() => {}) as unknown as string
@@ -395,44 +346,18 @@ describe('模态弹层冻结底层玻璃', () => {
     h2.release()
     expect(mod.sharedFilterStats().activeRefs).toBe(0)
 
-    // 近距实时追光（<220px）不挂 .cg-rest，停稳 250ms 后的远距补齐才挂 .cg-rest
-    const nearGlass = new FakeElement({ left: 100, top: 100, width: 100, height: 36 })
-    const nearParts = nearGlass.attachGlassParts()
-    const farGlass = new FakeElement({ left: 700, top: 500, width: 100, height: 36 })
-    const farParts = farGlass.attachGlassParts()
-    const unNear = mod.trackLight(nearGlass as unknown as HTMLElement)
-    const unFar = mod.trackLight(farGlass as unknown as HTMLElement)
-
-    let rectReads = 0
-    const origNearRect = nearGlass.getBoundingClientRect.bind(nearGlass)
-    nearGlass.getBoundingClientRect = () => { rectReads++; return origNearRect() }
-
-    env.pointerMove(120, 115)
-    vi.advanceTimersByTime(20)
-    expect(nearParts.sheen.classList.contains('cg-rest')).toBe(false)
-    expect(rectReads).toBe(1)
-
-    // 连续第二次移动复用缓存的包围盒，0 次额外 getBoundingClientRect
-    env.pointerMove(135, 118)
-    vi.advanceTimersByTime(20)
-    expect(rectReads).toBe(1)
-
-    // 停稳 250ms 后远距玻璃开启 .cg-rest 平滑过渡
-    vi.advanceTimersByTime(260)
-    expect(farParts.sheen.classList.contains('cg-rest')).toBe(true)
-
-    // trackTone 静止 10 秒不再产生 1.5s 轮询 elementsFromPoint 调用
+    // trackTone 静止 10 秒不再产生 1.5s 轮询 elementsFromPoint 调用，且全局不注册 pointermove
+    const glassEl = new FakeElement({ left: 100, top: 100, width: 100, height: 36 })
     let probeHits = 0
-    docObj.elementsFromPoint = () => { probeHits++; return [nearGlass, env.pageBg] }
-    nearGlass.classList.add('cg')
-    const unTone = mod.trackTone(nearGlass as unknown as HTMLElement)
+    docObj.elementsFromPoint = () => { probeHits++; return [glassEl, env.pageBg] }
+    glassEl.classList.add('cg')
+    const unTone = mod.trackTone(glassEl as unknown as HTMLElement)
     vi.advanceTimersByTime(120)
     const initialHits = probeHits
     vi.advanceTimersByTime(10_000)
     expect(probeHits).toBe(initialHits)
+    expect(env.listeners.get('pointermove')?.size ?? 0).toBe(0)
 
     unTone()
-    unNear()
-    unFar()
   })
 })

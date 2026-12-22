@@ -1,4 +1,4 @@
-// 液态玻璃在浏览器里的部分：全局参数、位移图缓存、跟随指针的高光、自适应明暗。
+// 液态玻璃在浏览器里的部分：全局参数、位移图缓存、自适应明暗与弹层冻结。
 import { reactive, ref, watchEffect } from 'vue'
 import { supportsSvgBackdropFilter } from '../os'
 import { nextOverlayZIndex } from '../overlayZIndex'
@@ -44,7 +44,7 @@ export function glassFactors(transparency: number): { tint: number; blur: number
  * （GPU 进程几乎占满一个核，内容跟不上窗口边缘）。拖动期间 html 上加 cg-resizing，只留磨砂；
  * 停下 0.2 秒后恢复折射、重新生成位移图、重看明暗。
  * modalOpen 表示当前有可见的模态弹窗 / 抽屉（.el-overlay）：打开期间 html 上加 cg-modal-open，
- * 底层被遮挡的玻璃暂停高光转动、明暗探测与 backdrop-filter，避免嵌套 backdrop-filter 局部重绘在
+ * 底层被遮挡的玻璃暂停明暗探测与 backdrop-filter，避免嵌套 backdrop-filter 局部重绘在
  * Chromium / WebView2 的磨砂弹窗里留下局部矩形残影，同时减少被遮挡区域的无效重绘。
  */
 export const viewport = reactive({ resizing: false, modalOpen: false })
@@ -80,7 +80,6 @@ function onResize() {
   resizeTimer = window.setTimeout(() => {
     viewport.resizing = false
     document.documentElement.classList.remove('cg-resizing')
-    invalidateLightRects()
     if (pendingGlassVars) {
       pendingGlassVars = false
       applyGlassVars(glass.transparency)
@@ -193,7 +192,7 @@ function ensureOverlayObserver() {
   }
 }
 
-/** 同步当前是否有可见模态弹层：标记唯一顶层 .cg-top-overlay，取消挂起的延迟高光转动并冻结底层玻璃。 */
+/** 同步当前是否有可见模态弹层：标记唯一顶层 .cg-top-overlay 并冻结底层玻璃的 backdrop-filter 与明暗探测。 */
 export function syncModalOverlay(): HTMLElement | undefined {
   ensureOverlayObserver()
   const cover = activeOverlay()
@@ -201,12 +200,9 @@ export function syncModalOverlay(): HTMLElement | undefined {
     topOverlayEl?.classList?.remove('cg-top-overlay')
     cover?.classList?.add('cg-top-overlay')
     topOverlayEl = cover
-    invalidateLightRects()
   }
   if (cover) {
     watchOverlay(cover)
-    clearTimeout(rest)
-    rest = undefined
   }
   const open = !!cover
   if (viewport.modalOpen !== open) {
@@ -417,117 +413,6 @@ export function sharedFilterStats() {
   return { totalFilters: filterPool.size, activeFilters, activeRefs }
 }
 
-// 高光方向跟着指针：玻璃边缘朝向指针的一侧最亮，指针靠近时整体更亮。
-// 所有玻璃共用一个 pointermove 监听，按帧合并更新。只改 transform 和 opacity，
-// 不改 CSS 变量（WebView2 131 每帧改 CSS 变量、同时拖动窗口时会崩溃，见 GlassPane 的样式说明）。
-// 高光一变，浏览器就要把这块玻璃的磨砂、折射整个重算一遍（实测指针移动时 GPU 进程占满一个多核，关掉高光后不到十分之一）。
-// 所以只有指针附近（220px 内）的玻璃实时跟着转；远处的等指针停下 0.25 秒后一起转过去（有 0.4 秒过渡）；
-// 指针在弹窗、抽屉上时，被它们盖住的玻璃不动
-const lit = new Map<HTMLElement, { angle: number; near: number; rect?: DOMRect; sheen?: HTMLElement; beam?: HTMLElement }>()
-let pointer: { x: number; y: number } | undefined
-let frame: number | undefined
-let rest: number | undefined
-let lightScrollListening = false
-const REACH = 220
-const REST = 250
-
-export function invalidateLightRect(element: HTMLElement) {
-  const st = lit.get(element)
-  if (st) st.rect = undefined
-}
-
-export function invalidateLightRects() {
-  for (const st of lit.values()) st.rect = undefined
-}
-
-function onLightScroll() {
-  invalidateLightRects()
-}
-
-function paint(all = false) {
-  frame = undefined
-  if (!pointer) return
-  // 已挂载 bodyObserver 时直接复用实时维护的 topOverlayEl，避免 pointermove 每帧全量 querySelectorAll('.el-overlay')
-  const cover = bodyObserver
-    ? (topOverlayEl && topOverlayEl.isConnected && isVisibleOverlay(topOverlayEl) ? topOverlayEl : (viewport.modalOpen ? syncModalOverlay() : undefined))
-    : syncModalOverlay()
-  const vw = typeof window !== 'undefined' ? window.innerWidth : 0
-  const vh = typeof window !== 'undefined' ? window.innerHeight : 0
-  let waiting = false
-  // 读写分离：先批量读取未缓存的包围盒，再统一写入合成层 transform / opacity
-  const tasks: Array<{
-    state: { angle: number; near: number; rect?: DOMRect; sheen?: HTMLElement; beam?: HTMLElement }
-    box: DOMRect
-    near: number
-  }> = []
-  for (const [element, state] of lit) {
-    if (cover && !cover.contains(element) && !element.closest?.('.el-popper')) continue
-    const box = (state.rect ??= element.getBoundingClientRect())
-    if (!box.width || (vw > 0 && vh > 0 && (box.right <= 0 || box.left >= vw || box.bottom <= 0 || box.top >= vh))) continue
-    const dx = Math.max(box.left - pointer.x, 0, pointer.x - box.right)
-    const dy = Math.max(box.top - pointer.y, 0, pointer.y - box.bottom)
-    const near = Math.round(Math.max(0, 1 - Math.hypot(dx, dy) / REACH) * 50) / 50
-    if (!near && !state.near && !all) { waiting = true; continue }
-    state.sheen ??= element.querySelector<HTMLElement>(':scope > .cg-rim > .cg-sheen') ?? undefined
-    state.beam ??= state.sheen?.querySelector<HTMLElement>('.cg-beam') ?? undefined
-    if (!state.sheen || !state.beam) continue
-    tasks.push({ state, box, near })
-  }
-  for (const { state, box, near } of tasks) {
-    const cx = box.left + box.width / 2, cy = box.top + box.height / 2
-    let angle = Math.atan2(pointer!.x - cx, cy - pointer!.y) * 180 / Math.PI
-    while (angle - state.angle > 180) angle -= 360
-    while (angle - state.angle < -180) angle += 360
-    // 近距离实时追光零延迟直驱（不每帧打断 400ms CSS 过渡）；仅在指针停稳 0.25s 后的远距补齐开启 .cg-rest 缓动
-    state.sheen!.classList?.toggle?.('cg-rest', all && !near)
-    if (Math.abs(angle - state.angle) >= 1) {
-      state.angle = angle
-      state.beam!.style.transform = `rotate(${angle.toFixed(1)}deg)`
-    }
-    if (near !== state.near) {
-      state.near = near
-      state.sheen!.style.opacity = (.62 + .38 * near).toFixed(2)
-    }
-  }
-  clearTimeout(rest)
-  rest = waiting ? window.setTimeout(() => paint(true), REST) : undefined
-}
-
-function move(event: PointerEvent) {
-  pointer = { x: event.clientX, y: event.clientY }
-  if (frame === undefined) frame = requestAnimationFrame(() => paint())
-}
-
-export function trackLight(element: HTMLElement): () => void {
-  syncModalOverlay()
-  if (!lit.size) {
-    window.addEventListener('pointermove', move, { passive: true })
-    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
-      document.addEventListener('scroll', onLightScroll, { capture: true, passive: true })
-      lightScrollListening = true
-    }
-  }
-  // KeepAlive 重激活或重开玻璃时清理旧内联高光状态，避免角度差超 360° 狂转或亮度卡在 1.0
-  const sheen = element.querySelector<HTMLElement>(':scope > .cg-rim > .cg-sheen') ?? undefined
-  const beam = sheen?.querySelector<HTMLElement>('.cg-beam') ?? undefined
-  sheen?.classList?.remove?.('cg-rest')
-  sheen?.style?.removeProperty?.('opacity')
-  beam?.style?.removeProperty?.('transform')
-  lit.set(element, { angle: -45, near: 0, sheen, beam })
-  return () => {
-    lit.delete(element)
-    if (lit.size) return
-    window.removeEventListener('pointermove', move)
-    if (lightScrollListening && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
-      document.removeEventListener('scroll', onLightScroll, { capture: true })
-      lightScrollListening = false
-    }
-    if (frame !== undefined) cancelAnimationFrame(frame)
-    clearTimeout(rest)
-    frame = rest = undefined
-  }
-}
-
 // 自适应明暗：看玻璃背后内容的亮度，深色内容上换成深色玻璃、浅色字，反之亦然（苹果原生也这样做）。
 // 取玻璃上几个点下面的元素，向上找第一个有背景色或渐变的，取颜色平均亮度。滚动、尺寸变化时重新看。
 const toned = new Set<HTMLElement>()
@@ -639,9 +524,8 @@ export function trackTone(element: HTMLElement): () => void {
 }
 export function retone() { queueProbe() }
 
-/** 视图、页签或局部布局切换后通知玻璃层失效几何缓存并按需补测背后明暗 */
+/** 视图、页签或局部布局切换后按需补测背后明暗 */
 export function notifyLayoutChanged() {
-  invalidateLightRects()
   if (!viewport.resizing && !viewport.modalOpen && toned.size) queueProbe()
 }
 

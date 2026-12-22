@@ -173,7 +173,7 @@ onBeforeUnmount(() => { releasePress(); observer?.disconnect(); springs.stop() }
       <span class="cg-switch-text cg-switch-on-text" aria-hidden="true">{{ activeText }}</span>
       <span class="cg-switch-text cg-switch-off-text" aria-hidden="true">{{ inactiveText }}</span>
     </template>
-    <GlassPane ref="thumb" variant="clear" radius="pill" :magnify=".24" :adaptive="false" :lit="false" class="cg-drop cg-switch-thumb" aria-hidden="true">
+    <GlassPane ref="thumb" variant="clear" radius="pill" :magnify=".24" :adaptive="false" class="cg-drop cg-switch-thumb" aria-hidden="true">
       <span class="cg-switch-solid" />
       <el-icon v-if="loading" class="cg-switch-spin is-loading"><Loading /></el-icon>
     </GlassPane>
