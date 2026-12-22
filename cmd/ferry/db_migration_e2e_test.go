@@ -335,6 +335,29 @@ func testDatabaseMigration(t *testing.T, name, addr string) {
 	wantOK(run(planSub, dataOnly))
 	wantError(run(runSub, dataOnly), "复制数据")
 	checkMigrationValue(t, failed, "SELECT count(*) FROM simple", "0")
+	// 一张非空表已经跳过，另一张因约束失败。事务回滚不应抹去跳过项，也不能把回滚的行记为提交。
+	migrationExec(t, failed, "CREATE TABLE stream (id int PRIMARY KEY, payload text NOT NULL)", "INSERT INTO stream VALUES (1,'kept')")
+	skipFailure := dataOnly
+	skipFailure.IfExists = "skip"
+	skipFailure.Tables = []dbx.MigrationTable{simple, {Name: "stream"}}
+	failure := run(runSub, skipFailure)
+	wantError(failure, "复制数据")
+	var failedDetail struct{ Migration dbx.MigrationResult }
+	if err := json.Unmarshal(failure.ErrorDetail, &failedDetail); err != nil {
+		t.Fatal(err)
+	}
+	failedResult := failedDetail.Migration
+	if len(failedResult.Skipped) != 1 || failedResult.Skipped[0].Name != "stream" || len(failedResult.Completed) != 0 || failedResult.Rows != 0 {
+		t.Fatalf("失败后跳过项或已提交数错误：%s", failure.ErrorDetail)
+	}
+	const failedCounts = "已提交 0 张表、0 行，跳过 1 张非空表"
+	failedAudit := s.do([]string{"audit", "--local", "--kind", "db-migrate", "--limit", "1"}, nil, "")
+	wantOK(failedAudit)
+	if !strings.Contains(strings.Join(failure.Logs, " "), failedCounts) || !strings.Contains(string(failedAudit.Data), failedCounts) {
+		t.Fatalf("失败后审计或警告计数错误 %s %v", failedAudit.Data, failure.Logs)
+	}
+	checkMigrationValue(t, failed, "SELECT count(*) FROM simple", "0")
+	checkMigrationValue(t, failed, "SELECT payload FROM stream WHERE id=1", "kept")
 
 	migrationExec(t, locked, "CREATE TABLE simple (id int PRIMARY KEY, n int NOT NULL)")
 	dataOnly.TargetDB = lockedDB
@@ -410,6 +433,16 @@ func testDatabaseMigration(t *testing.T, name, addr string) {
 	if err := json.Unmarshal(skipRun.Data, &skipRes); err != nil || !hasSkippedChild(skipRes.Skipped) || hasSkippedChild(skipRes.Completed) {
 		t.Fatalf("skip 模式应明确跳过 a_child 等已有数据表：%s %v", skipRun.Data, err)
 	}
+	checkSkipped := func(w migrationWireResult, r dbx.MigrationResult) {
+		t.Helper()
+		summary := fmt.Sprintf("已提交 %d 张表、%d 行，跳过 %d 张非空表", len(r.Completed), r.Rows, len(r.Skipped))
+		audit := s.do([]string{"audit", "--local", "--kind", "db-migrate", "--limit", "1"}, nil, "")
+		wantOK(audit)
+		if !strings.Contains(strings.Join(w.Logs, " "), "迁移完成，"+summary) || !strings.Contains(string(audit.Data), summary) {
+			t.Fatalf("跳过数与实际结果不一致：%s，审计 %s，日志 %v", summary, audit.Data, w.Logs)
+		}
+	}
+	checkSkipped(skipRun, skipRes)
 	checkMigrationValue(t, autoConn, "SELECT note FROM a_child WHERE id=1", "target-kept-sentinel")
 	checkMigrationValue(t, autoConn, "SELECT n FROM simple WHERE id=1", "7")
 	checkMigrationValue(t, autoConn, "SELECT n FROM simple WHERE id=2", "10")
@@ -421,6 +454,7 @@ func testDatabaseMigration(t *testing.T, name, addr string) {
 	if json.Unmarshal(partial.Data, &partialResult) != nil || len(partialResult.Skipped) != 1 || len(partialResult.Completed) != 0 {
 		t.Fatalf("半表应为未核验的跳过项 %s", partial.Data)
 	}
+	checkSkipped(partial, partialResult)
 	checkMigrationValue(t, autoConn, "SELECT count(*) FROM simple", "1")
 
 	// 覆盖模式（replace）：改坏 simple 数据，重跑 replace，应覆盖恢复为源数据
@@ -474,24 +508,130 @@ func testDatabaseMigration(t *testing.T, name, addr string) {
 		t.Fatalf("覆盖计数错误 %s", replaced.Data)
 	}
 	checkMigrationValue(t, restoreConn, "SELECT n FROM simple WHERE id=1", "100")
-	// 真实驱动的 COPY / LOAD DATA 错误通过桌面协议保存后，正文和缓存列表都不能回显单元格。
+	// 真实驱动的 COPY / LOAD DATA / INSERT IGNORE 回退路径错误通过桌面协议保存后，正文和缓存列表都不能回显单元格；
+	// 且在 conflict=skip/replace（含 local_infile=OFF 回退与 batchCommit 跨批次）下也必须严格报错，绝不静默写成 0。
 	const marker = "private_csv_review_marker"
 	if err := os.WriteFile(csvFile, []byte("id,n\n22,"+marker+"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	failedCSV := s.do([]string{"db", "import-csv", dest.ID, restoreDB}, csvReq("fail"), "")
-	if failedCSV.OK || !bytes.Contains(failedCSV.ErrorDetail, []byte("csv-write")) || bytes.Contains(failedCSV.ErrorDetail, []byte(marker)) {
-		t.Fatalf("CSV 驱动失败未返回安全分类：%s", failedCSV.ErrorDetail)
-	}
-	checkMigrationValue(t, restoreConn, "SELECT count(*) FROM simple WHERE id=22", "0")
-	record := migrationJSON(map[string]any{"id": "csv-e2e", "operation": "db import-csv", "status": "failed", "title": "导入 CSV 到 demo", "error": failedCSV.Error, "detail": failedCSV.ErrorDetail, "lines": failedCSV.Logs})
-	wantOK(s.do([]string{"task-history", "save"}, map[string]string{"FERRY_TASK_VALUE": record}, ""))
-	for _, args := range [][]string{{"task-history", "list"}, {"task-history", "show", "csv-e2e"}} {
-		history := s.do(args, nil, "")
-		wantOK(history)
-		if bytes.Contains(history.Data, []byte(marker)) || !bytes.Contains(history.Data, []byte("CSV 写入失败")) {
-			t.Fatalf("CSV 任务历史异常 %s", history.Data)
+	for _, conflict := range []string{"fail", "skip", "replace"} {
+		failedCSV := s.do([]string{"db", "import-csv", dest.ID, restoreDB}, csvReq(conflict), "")
+		if failedCSV.OK || !bytes.Contains(failedCSV.ErrorDetail, []byte("csv-write")) || bytes.Contains(failedCSV.ErrorDetail, []byte(marker)) {
+			t.Fatalf("CSV conflict=%s 驱动失败未返回安全分类：%s (err=%s)", conflict, failedCSV.ErrorDetail, failedCSV.Error)
 		}
+		checkMigrationValue(t, restoreConn, "SELECT count(*) FROM simple WHERE id=22", "0")
+		recID := "csv-e2e-" + conflict
+		record := migrationJSON(map[string]any{"id": recID, "operation": "db import-csv", "status": "failed", "title": "导入 CSV 到 demo", "error": failedCSV.Error, "detail": failedCSV.ErrorDetail, "lines": failedCSV.Logs})
+		wantOK(s.do([]string{"task-history", "save"}, map[string]string{"FERRY_TASK_VALUE": record}, ""))
+		for _, args := range [][]string{{"task-history", "list"}, {"task-history", "show", recID}} {
+			history := s.do(args, nil, "")
+			wantOK(history)
+			if bytes.Contains(history.Data, []byte(marker)) || !bytes.Contains(history.Data, []byte("CSV 写入失败")) {
+				t.Fatalf("CSV conflict=%s 任务历史异常 %s", conflict, history.Data)
+			}
+		}
+	}
+	// 混合文件（1 条新有效行 + 1 条重复主键 1062 + 1 条非法整型 1366）在 conflict=skip 下必须整事务回滚，新有效行不得残留。
+	mixedCSVFile := dumpDir + "/mixed_skip.csv"
+	if err := os.WriteFile(mixedCSVFile, []byte("id,n\n21,210\n1,999\n22,"+marker+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mixedSkipEnv := map[string]string{
+		dbx.PasswordEnv(dest.ID): s.pass,
+		"FERRY_DB_REQ": migrationJSON(map[string]any{"csv": map[string]any{
+			"file": mixedCSVFile, "header": true, "table": "simple", "columns": []string{"id", "n"}, "emptyNull": true, "conflict": "skip",
+		}}),
+	}
+	mixedFailed := s.do([]string{"db", "import-csv", dest.ID, restoreDB}, mixedSkipEnv, "")
+	if mixedFailed.OK || !bytes.Contains(mixedFailed.ErrorDetail, []byte("csv-write")) || bytes.Contains(mixedFailed.ErrorDetail, []byte(marker)) {
+		t.Fatalf("混合 valid+duplicate+invalid CSV skip 未按严格模式失败：%s (err=%s)", mixedFailed.ErrorDetail, mixedFailed.Error)
+	}
+	checkMigrationValue(t, restoreConn, "SELECT count(*) FROM simple WHERE id IN (21, 22)", "0")
+	// 跨批次（batchCommit=true）：超过 5000 条合法行后在第 2 批次出现非法整型值，验证 fail/skip/replace 均返回 csv-write 且 committedRows=5000，无静默 0 行写入，且任务历史脱敏。
+	migrationExec(t, restoreConn, "CREATE TABLE csv_batch_strict(id int primary key, n int not null)")
+	var batchBuf bytes.Buffer
+	batchBuf.WriteString("id,n\n")
+	for i := 1; i <= 5000; i++ {
+		fmt.Fprintf(&batchBuf, "%d,%d\n", i, i*2)
+	}
+	fmt.Fprintf(&batchBuf, "999999,%s\n", marker)
+	batchCSVFile := dumpDir + "/batch_strict.csv"
+	if err := os.WriteFile(batchCSVFile, batchBuf.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, conflict := range []string{"fail", "skip", "replace"} {
+		migrationExec(t, restoreConn, "DELETE FROM csv_batch_strict")
+		batchEnv := map[string]string{
+			dbx.PasswordEnv(dest.ID): s.pass,
+			"FERRY_DB_REQ": migrationJSON(map[string]any{"csv": map[string]any{
+				"file": batchCSVFile, "header": true, "table": "csv_batch_strict", "columns": []string{"id", "n"},
+				"emptyNull": true, "conflict": conflict, "batchCommit": true,
+			}}),
+		}
+		batchFailed := s.do([]string{"db", "import-csv", dest.ID, restoreDB}, batchEnv, "")
+		if batchFailed.OK || !bytes.Contains(batchFailed.ErrorDetail, []byte("csv-write")) || bytes.Contains(batchFailed.ErrorDetail, []byte(marker)) {
+			t.Fatalf("CSV batchCommit conflict=%s 失败明细异常：%s (err=%s)", conflict, batchFailed.ErrorDetail, batchFailed.Error)
+		}
+		var bDetail struct {
+			Kind          string `json:"kind"`
+			CommittedRows int64  `json:"committedRows"`
+		}
+		if err := json.Unmarshal(batchFailed.ErrorDetail, &bDetail); err != nil || bDetail.Kind != "csv-write" || bDetail.CommittedRows != 5000 {
+			t.Fatalf("CSV batchCommit conflict=%s committedRows 应为 5000：%+v (%v)", conflict, bDetail, err)
+		}
+		checkMigrationValue(t, restoreConn, "SELECT count(*) FROM csv_batch_strict WHERE id=999999", "0")
+		checkMigrationValue(t, restoreConn, "SELECT count(*) FROM csv_batch_strict", "5000")
+		recID := "csv-e2e-batch-" + conflict
+		rec := migrationJSON(map[string]any{"id": recID, "operation": "db import-csv", "status": "failed", "title": "导入 CSV 到 csv_batch_strict", "error": batchFailed.Error, "detail": batchFailed.ErrorDetail, "lines": batchFailed.Logs})
+		wantOK(s.do([]string{"task-history", "save"}, map[string]string{"FERRY_TASK_VALUE": rec}, ""))
+		hist := s.do([]string{"task-history", "show", recID}, nil, "")
+		wantOK(hist)
+		if bytes.Contains(hist.Data, []byte(marker)) || !bytes.Contains(hist.Data, []byte(`"committedRows":5000`)) {
+			t.Fatalf("CSV batchCommit 任务历史未脱敏或丢 committedRows：%s", hist.Data)
+		}
+	}
+	// local_infile=OFF（fallback）连接下的 skip/replace 严格失败验证（由 test/e2e/database-migration.sh 注入 FERRY_MIGRATION_MYSQL_FALLBACK）。
+	if fbAddr := os.Getenv("FERRY_MIGRATION_MYSQL_FALLBACK"); kind == dbx.MySQL && fbAddr != "" {
+		fbAdmin := migrationTestDB(t, ctx, kind, fbAddr, "root", s.pass, "")
+		t.Cleanup(func() { _ = fbAdmin.Close() })
+		fbDB, fbConn := mkDB("csv_fb", fbAddr, fbAdmin)
+		fbDest := s.save(kind, fbAddr, "fb-dest", "root", false)
+		migrationExec(t, fbConn, "CREATE TABLE simple (id int PRIMARY KEY, n int NOT NULL)", "INSERT INTO simple VALUES (1, 7)")
+		for _, conflict := range []string{"skip", "replace"} {
+			fbEnv := map[string]string{
+				dbx.PasswordEnv(fbDest.ID): s.pass,
+				"FERRY_DB_REQ": migrationJSON(map[string]any{"csv": map[string]any{
+					"file": csvFile, "header": true, "table": "simple", "columns": []string{"id", "n"}, "emptyNull": true, "conflict": conflict,
+				}}),
+			}
+			fbFailed := s.do([]string{"db", "import-csv", fbDest.ID, fbDB}, fbEnv, "")
+			if fbFailed.OK || !bytes.Contains(fbFailed.ErrorDetail, []byte("csv-write")) || bytes.Contains(fbFailed.ErrorDetail, []byte(marker)) {
+				t.Fatalf("MySQL fallback conflict=%s 失败明细异常：%s (err=%s)", conflict, fbFailed.ErrorDetail, fbFailed.Error)
+			}
+			checkMigrationValue(t, fbConn, "SELECT count(*) FROM simple WHERE id=22", "0")
+		}
+		// 多块（>500 行）在 local_infile=OFF 回退路径下，第 2 块出现脏值时整事务必须回滚
+		var fbMultiBuf bytes.Buffer
+		fbMultiBuf.WriteString("id,n\n")
+		for i := 100; i < 610; i++ {
+			fmt.Fprintf(&fbMultiBuf, "%d,%d\n", i, i)
+		}
+		fmt.Fprintf(&fbMultiBuf, "1,999\n700,%s\n", marker)
+		fbMultiFile := dumpDir + "/fb_multi.csv"
+		if err := os.WriteFile(fbMultiFile, fbMultiBuf.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fbMultiEnv := map[string]string{
+			dbx.PasswordEnv(fbDest.ID): s.pass,
+			"FERRY_DB_REQ": migrationJSON(map[string]any{"csv": map[string]any{
+				"file": fbMultiFile, "header": true, "table": "simple", "columns": []string{"id", "n"}, "emptyNull": true, "conflict": "skip",
+			}}),
+		}
+		fbMultiFailed := s.do([]string{"db", "import-csv", fbDest.ID, fbDB}, fbMultiEnv, "")
+		if fbMultiFailed.OK || !bytes.Contains(fbMultiFailed.ErrorDetail, []byte("csv-write")) || bytes.Contains(fbMultiFailed.ErrorDetail, []byte(marker)) {
+			t.Fatalf("MySQL fallback 多块 skip 失败明细异常：%s (err=%s)", fbMultiFailed.ErrorDetail, fbMultiFailed.Error)
+		}
+		checkMigrationValue(t, fbConn, "SELECT count(*) FROM simple", "1")
 	}
 	migrationExec(t, restoreConn, "CREATE TABLE review_cells(id int primary key, label text)")
 	if err := os.WriteFile(csvFile, []byte("id,label\n1,\n2,\\N\n3,\\\\N\n"), 0600); err != nil {
@@ -529,6 +669,96 @@ func testDatabaseMigration(t *testing.T, name, addr string) {
 		}, ""))
 		checkMigrationValue(t, restoreConn, "SELECT label FROM copy_e2e WHERE id=1", "O'Brien")
 		checkMigrationValue(t, restoreConn, "SELECT label FROM copy_e2e WHERE id=2", "中文")
+		for _, keepGoing := range []bool{false, true} {
+			if err := os.WriteFile(copyFile, []byte("SELECT 1;\nCOPY copy_e2e FROM stdin;\n3\tprivate_copy_marker\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			importEnv["FERRY_DB_REQ"] = migrationJSON(map[string]any{"file": copyFile, "continue": keepGoing})
+			failed := s.do([]string{"db", "import-sql", dest.ID, restoreDB}, importEnv, "")
+			wantError(failed, `COPY 数据缺少结束标记 \.`)
+			var detail struct {
+				StopReason                                 string
+				LastSuccessfulStatement, Attempted, Failed int
+			}
+			if json.Unmarshal(failed.ErrorDetail, &detail) != nil || detail.StopReason != "copy-end" || detail.LastSuccessfulStatement != 1 || detail.Attempted != 2 || detail.Failed != 1 || strings.Contains(strings.Join(failed.Logs, " "), "private_copy_marker") {
+				t.Fatalf("COPY 中止状态错误或泄露数据：%s", failed.ErrorDetail)
+			}
+			checkMigrationValue(t, restoreConn, "SELECT count(*) FROM copy_e2e", "2")
+		}
+
+		// #16 真实 PG 序列推进 E2E：覆盖 serial、GENERATED BY DEFAULT AS IDENTITY、独立/共享 sequence、
+		// 跳过表+新表混合、并发复制（Concurrency: 2）及失败回滚，每次迁移后直接 INSERT ... RETURNING id 不出现 23505。
+		seqSrcDB, seqSrcConn := mkDB("seq_src", addr, admin)
+		migrationExec(t, seqSrcConn,
+			"CREATE TABLE seq_serial (id serial PRIMARY KEY, name text NOT NULL)",
+			"INSERT INTO seq_serial(name) VALUES ('a'), ('b'), ('c')",
+			"CREATE TABLE seq_ident (id int GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, name text NOT NULL)",
+			"INSERT INTO seq_ident(name) VALUES ('x'), ('y'), ('z')",
+			"CREATE SEQUENCE shared_seq START 10",
+			"CREATE TABLE seq_shared (id int DEFAULT nextval('shared_seq') PRIMARY KEY, name text NOT NULL)",
+			"INSERT INTO seq_shared(name) VALUES ('s1'), ('s2'), ('s3')",
+			"CREATE TABLE seq_existing (id serial PRIMARY KEY, name text NOT NULL)",
+			"INSERT INTO seq_existing(name) VALUES ('e1'), ('e2'), ('e3')",
+		)
+		runSeq := func(o dbx.MigrationOptions) migrationWireResult {
+			return s.migrate(runSub, source, dest, seqSrcDB, o, "")
+		}
+		// 1) 指定单表 serial
+		seqT1DB, seqT1Conn := mkDB("seq_t1", otherAddr, otherAdmin)
+		wantOK(runSeq(dbx.MigrationOptions{TargetDB: seqT1DB, Tables: []dbx.MigrationTable{{Schema: "public", Name: "seq_serial"}}}))
+		checkMigrationValue(t, seqT1Conn, "INSERT INTO seq_serial(name) VALUES ('next') RETURNING id", "4")
+		// 2) 指定单表 GENERATED BY DEFAULT AS IDENTITY
+		seqT2DB, seqT2Conn := mkDB("seq_t2", otherAddr, otherAdmin)
+		wantOK(runSeq(dbx.MigrationOptions{TargetDB: seqT2DB, Tables: []dbx.MigrationTable{{Schema: "public", Name: "seq_ident"}}}))
+		checkMigrationValue(t, seqT2Conn, "INSERT INTO seq_ident(name) VALUES ('next') RETURNING id", "4")
+		// 3) 整库 skip + 混合已有非空表 + 并发复制（Concurrency: 2）+ 独立/共享序列
+		seqMixDB, seqMixConn := mkDB("seq_mix", otherAddr, otherAdmin)
+		migrationExec(t, seqMixConn,
+			"CREATE TABLE seq_existing (id serial PRIMARY KEY, name text NOT NULL)",
+			"INSERT INTO seq_existing(name) VALUES ('target-only')",
+		)
+		mixRes := runSeq(dbx.MigrationOptions{TargetDB: seqMixDB, Whole: true, IfExists: "skip", Concurrency: 2})
+		wantOK(mixRes)
+		var mixOut dbx.MigrationResult
+		if err := json.Unmarshal(mixRes.Data, &mixOut); err != nil || len(mixOut.Skipped) != 1 || mixOut.Skipped[0].Name != "seq_existing" {
+			t.Fatalf("混合跳过结果异常：%s (%v)", mixRes.Data, err)
+		}
+		checkMigrationValue(t, seqMixConn, "INSERT INTO seq_serial(name) VALUES ('next') RETURNING id", "4")
+		checkMigrationValue(t, seqMixConn, "INSERT INTO seq_ident(name) VALUES ('next') RETURNING id", "4")
+		checkMigrationValue(t, seqMixConn, "INSERT INTO seq_shared(name) VALUES ('next') RETURNING id", "13")
+		checkMigrationValue(t, seqMixConn, "SELECT count(*) FROM seq_existing", "1")
+		// 被跳过表的序列不得被误推进（目标表原有 1 行，下一 id 必须仍为 2）
+		checkMigrationValue(t, seqMixConn, "INSERT INTO seq_existing(name) VALUES ('target-next') RETURNING id", "2")
+		// 4) 再次整库 skip（表均已存在），不得重置已推进的序列
+		wantOK(runSeq(dbx.MigrationOptions{TargetDB: seqMixDB, Whole: true, IfExists: "skip"}))
+		checkMigrationValue(t, seqMixConn, "INSERT INTO seq_serial(name) VALUES ('next2') RETURNING id", "5")
+		checkMigrationValue(t, seqMixConn, "INSERT INTO seq_ident(name) VALUES ('next2') RETURNING id", "5")
+		checkMigrationValue(t, seqMixConn, "INSERT INTO seq_shared(name) VALUES ('next2') RETURNING id", "14")
+		// 4b) 已有表 DataOnly 与 IfExists=replace（覆盖清空重导）后序列必须同步推进（覆盖 RESTART WITH / setval 路径）
+		seqPreDB, seqPreConn := mkDB("seq_pre", otherAddr, otherAdmin)
+		migrationExec(t, seqPreConn,
+			"CREATE TABLE seq_serial (id serial PRIMARY KEY, name text NOT NULL)",
+			"CREATE TABLE seq_ident (id int GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, name text NOT NULL)",
+		)
+		wantOK(runSeq(dbx.MigrationOptions{TargetDB: seqPreDB, DataOnly: true, Tables: []dbx.MigrationTable{{Schema: "public", Name: "seq_serial"}, {Schema: "public", Name: "seq_ident"}}}))
+		checkMigrationValue(t, seqPreConn, "INSERT INTO seq_serial(name) VALUES ('after-dataonly') RETURNING id", "4")
+		checkMigrationValue(t, seqPreConn, "INSERT INTO seq_ident(name) VALUES ('after-dataonly') RETURNING id", "4")
+		wantOK(runSeq(dbx.MigrationOptions{TargetDB: seqPreDB, IfExists: "replace", Tables: []dbx.MigrationTable{{Schema: "public", Name: "seq_serial"}, {Schema: "public", Name: "seq_ident"}}}))
+		checkMigrationValue(t, seqPreConn, "INSERT INTO seq_serial(name) VALUES ('after-replace') RETURNING id", "4")
+		checkMigrationValue(t, seqPreConn, "INSERT INTO seq_ident(name) VALUES ('after-replace') RETURNING id", "4")
+		// 5) 事务中途失败回滚：预建空表 seq_serial（序列在 1）与带 CHECK 约束的 seq_ident，COPY 第 1 张表成功后第 2 张表因约束失败回滚，
+		// 必须验证：第 1 张表数据为 0，且其序列未被提前推进（首次 INSERT RETURNING id 仍为 1）。
+		seqFailDB, seqFailConn := mkDB("seq_fail", otherAddr, otherAdmin)
+		migrationExec(t, seqFailConn,
+			"CREATE TABLE seq_serial (id serial PRIMARY KEY, name text NOT NULL)",
+			"CREATE TABLE seq_ident (id int GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, name text NOT NULL CHECK (name <> 'z'))",
+		)
+		failSeqRes := runSeq(dbx.MigrationOptions{TargetDB: seqFailDB, DataOnly: true, Tables: []dbx.MigrationTable{{Schema: "public", Name: "seq_serial"}, {Schema: "public", Name: "seq_ident"}}})
+		if failSeqRes.OK {
+			t.Fatal("CHECK 约束冲突时事务必须失败回滚")
+		}
+		checkMigrationValue(t, seqFailConn, "SELECT count(*) FROM seq_serial", "0")
+		checkMigrationValue(t, seqFailConn, "INSERT INTO seq_serial(name) VALUES ('after-rollback') RETURNING id", "1")
 	}
 }
 

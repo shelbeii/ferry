@@ -1,9 +1,12 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"os/signal"
 	"regexp"
 	"strconv"
 	"strings"
@@ -23,7 +26,7 @@ var forwardUsage = errors.New(`用法：
                                   反向转发（-R）：在服务器监听端口，转到本机开发服务（如 127.0.0.1:3000）
   ferry forward socks <目标> [--local-port 1080]
                                   动态 SOCKS5 代理（-D）：经 SSH 访问服务器内网
-  ferry forward list              开着的转发（桌面版）
+  ferry forward list [--include-failed]  活跃的转发，可包含最近的监听异常（桌面版）
   ferry forward drain <隧道ID>  停止接入，等待存量连接结束
   ferry forward close [<本机端口|隧道ID>]  立即断开（不写 = 全部）
   ferry forward probe <目标> <端口>…  从这台电脑直接连服务器的这些端口，看能不能连上
@@ -51,7 +54,7 @@ func forwardCmd(c *cli, cio *cliIO, e *engine.Engine, js *ui.JSON, con *ui.Conso
 	}
 	switch c.pos[0] {
 	case "list":
-		return ok(engine.Forwards())
+		return ok(engine.ListForwards(c.has("include-failed")))
 	case "drain":
 		if len(c.pos) != 2 {
 			return fail(forwardUsage)
@@ -87,13 +90,7 @@ func forwardCmd(c *cli, cio *cliIO, e *engine.Engine, js *ui.JSON, con *ui.Conso
 		if err != nil {
 			return fail(err)
 		}
-		if cio.served {
-			return ok(info)
-		}
-		con.OK("已开启反向转发：%s（经 %s），按 Ctrl+C 停止", info.To, info.Server)
-		<-cio.ctx.Done()
-		engine.CloseForwardByID(info.ID)
-		return 0
+		return waitForward(cio, js, con, fail, ok, info, fmt.Sprintf("已开启反向转发：%s（经 %s），按 Ctrl+C 停止", info.To, info.Server))
 	case "socks":
 		if len(c.pos) < 2 {
 			return fail(forwardUsage)
@@ -106,13 +103,7 @@ func forwardCmd(c *cli, cio *cliIO, e *engine.Engine, js *ui.JSON, con *ui.Conso
 		if err != nil {
 			return fail(err)
 		}
-		if cio.served {
-			return ok(info)
-		}
-		con.OK("已开启 SOCKS5 代理：socks5://127.0.0.1:%d（经 %s），按 Ctrl+C 停止", info.Local, info.Server)
-		<-cio.ctx.Done()
-		engine.CloseForwardByID(info.ID)
-		return 0
+		return waitForward(cio, js, con, fail, ok, info, fmt.Sprintf("已开启 SOCKS5 代理：socks5://127.0.0.1:%d（经 %s），按 Ctrl+C 停止", info.Local, info.Server))
 	case "accounts", "save-account", "forget-account":
 		// 网页登录用的账号（带密码）：只给桌面版
 		if !cio.served {
@@ -201,12 +192,34 @@ func forwardCmd(c *cli, cio *cliIO, e *engine.Engine, js *ui.JSON, con *ui.Conso
 	if err != nil {
 		return fail(err)
 	}
+	return waitForward(cio, js, con, fail, ok, info, fmt.Sprintf("已转发：127.0.0.1:%d → %s（经 %s），按 Ctrl+C 停止", info.Local, info.To, info.Server))
+}
+
+var waitForwardInfo = func(info *engine.ForwardInfo, ctx context.Context) error {
+	return info.Wait(ctx)
+}
+
+func waitForward(cio *cliIO, js *ui.JSON, con *ui.Console, fail func(error) int, ok func(any) int, info *engine.ForwardInfo, readyMsg string) int {
 	if cio.served {
 		return ok(info)
 	}
-	// 命令行：一直转发到被打断
-	con.OK("已转发：127.0.0.1:%d → %s（经 %s），按 Ctrl+C 停止", info.Local, info.To, info.Server)
-	<-cio.ctx.Done()
-	engine.CloseForwardByID(info.ID)
+	// 命令行：一直转发到被打断；--json 模式下 con 为空，改由结构化日志与结束结果输出。
+	if js != nil {
+		js.Info("%s", readyMsg)
+	} else {
+		con.OK("%s", readyMsg)
+	}
+	ctx := cio.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, stop := signal.NotifyContext(ctx, os.Interrupt)
+	defer stop()
+	if err := waitForwardInfo(info, ctx); err != nil {
+		return fail(err)
+	}
+	if js != nil {
+		return ok(info)
+	}
 	return 0
 }

@@ -10,7 +10,7 @@ import (
 	"github.com/captain/ferry/internal/ui"
 )
 
-const keepUsage = "用法：ferry keep scan <目标> <应用> [--dir <目录>] [--keep-files <JSON>] | keep set <应用> <JSON> | keep set-many <JSON>"
+const keepUsage = "用法：ferry keep scan <目标> <应用> [--dir <目录>] [--keep-files <JSON>] | keep set <应用> <JSON> [--review-digest <摘要>] | keep set-many <JSON> [--review-digest <摘要>]"
 
 // keepCmd ferry keep scan|set：部署时保留服务器上的（artifact.keep）。
 func keepCmd(c *cli, e *engine.Engine, js *ui.JSON, con *ui.Console, fail func(error) int) int {
@@ -78,11 +78,12 @@ func keepCmd(c *cli, e *engine.Engine, js *ui.JSON, con *ui.Console, fail func(e
 		if err := json.Unmarshal([]byte(c.pos[1]), &edits); err != nil || len(edits) == 0 {
 			return fail(errors.New("需要以应用名为键的保留文件清单"))
 		}
-		if err := e.SetKeeps(edits); err != nil {
+		newDigest, err := e.SetKeepsWithReview(edits, c.flags["review-digest"])
+		if err != nil {
 			return fail(err)
 		}
 		if js != nil {
-			return ok(map[string]int{"updated": len(edits)})
+			return ok(map[string]any{"updated": len(edits), "reviewDigest": newDigest})
 		}
 		con.OK("已将 %d 个应用的保留文件设置写入 ferry.yaml", len(edits))
 		return 0
@@ -94,11 +95,12 @@ func keepCmd(c *cli, e *engine.Engine, js *ui.JSON, con *ui.Console, fail func(e
 		if err := json.Unmarshal([]byte(c.pos[2]), &keep); err != nil {
 			return fail(fmt.Errorf("要保留的不是有效的 JSON：%v", err))
 		}
-		if err := e.SetKeep(c.pos[1], keep); err != nil {
+		newDigest, err := e.SetKeepsWithReview(map[string][]*config.KeepItem{c.pos[1]: keep}, c.flags["review-digest"])
+		if err != nil {
 			return fail(err)
 		}
 		if js != nil {
-			return ok(map[string]any{"app": c.pos[1], "keep": keep})
+			return ok(map[string]any{"app": c.pos[1], "keep": keep, "reviewDigest": newDigest})
 		}
 		con.OK("已写进 ferry.yaml：%s 的 artifact.keep", c.pos[1])
 		return 0

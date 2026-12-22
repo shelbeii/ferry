@@ -61,4 +61,6 @@ export FERRY_MIGRATION_TARGET_POSTGRES="$(docker port "$pg_target" 5432/tcp)"
 export FERRY_MIGRATION_TARGET_MYSQL="$(docker port "$mysql_target" 3306/tcp)"
 export FERRY_MIGRATION_MYSQL_FALLBACK="$(docker port "$fallback" 3306/tcp)"
 export FERRY_MIGRATION_PASSWORD="$password"
+export FERRY_REVIEW_POSTGRES="$(docker port "$pg" 5432/tcp)"
+go test -count=1 -v ./internal/dbx -run '^TestPostgresReviewE2E$'
 go test -count=1 -v ./cmd/ferry -run '^TestDatabaseMigrationE2E$'

@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -124,6 +125,10 @@ func printMonitor(con *ui.Console, action string, st proto.MonitorStatus) {
 		return
 	}
 	if !st.On {
+		if st.TimerError != "" {
+			con.Warn("%s", st.TimerError)
+			return
+		}
 		fmt.Println("监控：没开")
 		return
 	}
@@ -139,6 +144,9 @@ func printMonitor(con *ui.Console, action string, st proto.MonitorStatus) {
 		}
 		fmt.Printf("维护静默：至 %s%s\n", st.SilencedUntil.Local().Format("2006-01-02 15:04"), reason)
 	}
+	if st.Next != "" {
+		fmt.Printf("下次检查：%s\n", st.Next)
+	}
 	if !st.LastRun.IsZero() {
 		fmt.Printf("上次检查：%s\n", st.LastRun.Local().Format("2006-01-02 15:04"))
 	}
@@ -147,7 +155,18 @@ func printMonitor(con *ui.Console, action string, st proto.MonitorStatus) {
 	}
 	for _, ev := range st.RecentEvents {
 		if ev.Error != "" {
-			con.Warn("%s 投递记录：%s", ev.Time.Local().Format("01-02 15:04"), ev.Error)
+			var okCh []string
+			for name, errMsg := range ev.Channels {
+				if errMsg == "" {
+					okCh = append(okCh, name)
+				}
+			}
+			if len(okCh) > 0 {
+				sort.Strings(okCh)
+				con.Warn("%s 投递记录（已送达：%s）：%s", ev.Time.Local().Format("01-02 15:04"), strings.Join(okCh, "、"), ev.Error)
+			} else {
+				con.Warn("%s 投递记录：%s", ev.Time.Local().Format("01-02 15:04"), ev.Error)
+			}
 		}
 	}
 	if len(st.Problems) == 0 {

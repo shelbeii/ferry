@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -80,20 +81,32 @@ func auditQuery(c *cli) (proto.AuditQuery, error) {
 	return q, nil
 }
 
+func auditOut(cio *cliIO) io.Writer {
+	if cio != nil && cio.stdout != nil {
+		return cio.stdout
+	}
+	return os.Stdout
+}
+
 // auditExportEnvCmd 直接把前端已加载并筛选好的审计记录写入 CSV，避免导出时再次连接服务器重拉。
-func auditExportEnvCmd(c *cli, cio *cliIO, js *ui.JSON, fail func(error) int) int {
+func auditExportEnvCmd(ctx context.Context, c *cli, cio *cliIO, js *ui.JSON, fail func(error) int) int {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return fail(err)
+		}
+	}
 	out := c.flags["out"]
 	var list []proto.AuditEntry
 	if err := json.Unmarshal([]byte(cio.getenv("FERRY_AUDIT_CSV")), &list); err != nil {
 		return fail(fmt.Errorf("解析待导出审计记录失败：%v", err))
 	}
-	if err := writeAuditCSV(out, list); err != nil {
+	if err := writeAuditCSV(ctx, out, list); err != nil {
 		return fail(err)
 	}
 	if js != nil {
 		return ok0(js, map[string]any{"path": out, "count": len(list)})
 	}
-	fmt.Printf("已导出 %d 条到 %s\n", len(list), out)
+	fmt.Fprintf(auditOut(cio), "已导出 %d 条到 %s\n", len(list), out)
 	return 0
 }
 
@@ -106,39 +119,40 @@ func localPage(ctx context.Context, c *cli, js *ui.JSON, q proto.AuditQuery, pro
 	return engine.LocalAuditPageContext(ctx, q, project, target, preview)
 }
 
-func auditLocalCmd(ctx context.Context, c *cli, js *ui.JSON, fail func(error) int) int {
+func auditLocalCmd(ctx context.Context, c *cli, cio *cliIO, js *ui.JSON, fail func(error) int) int {
 	q, err := auditQuery(c)
 	if err != nil {
 		return fail(err)
 	}
+	w := auditOut(cio)
 	if q.Page {
-		return auditPageCmd(c, q, func(q proto.AuditQuery) (proto.AuditPage, error) {
+		return auditPageCmd(ctx, c, q, func(q proto.AuditQuery) (proto.AuditPage, error) {
 			return localPage(ctx, c, js, q, c.flags["project"], c.flags["target"])
-		}, js, fail)
+		}, js, w, fail)
 	}
-	list, err := engine.LocalAuditLog(q, c.flags["project"], c.flags["target"])
+	list, err := engine.LocalAuditLogContext(ctx, q, c.flags["project"], c.flags["target"])
 	if err != nil {
 		return fail(err)
 	}
 	if out := c.flags["out"]; out != "" {
-		if err := writeAuditCSV(out, list); err != nil {
+		if err := writeAuditCSV(ctx, out, list); err != nil {
 			return fail(err)
 		}
 		if js != nil {
 			return ok0(js, map[string]any{"path": out, "count": len(list)})
 		}
-		fmt.Printf("已导出 %d 条到 %s\n", len(list), out)
+		fmt.Fprintf(w, "已导出 %d 条到 %s\n", len(list), out)
 		return 0
 	}
 	if js != nil {
 		return ok0(js, list)
 	}
-	printAudit(list)
+	printAudit(w, list)
 	return 0
 }
 
 // auditCmd ferry audit <目标>：服务器上的审计记录（团队里所有人做的）；加 --local 只看这台电脑上记的这台服务器的。
-func auditCmd(c *cli, e *engine.Engine, js *ui.JSON, fail func(error) int) int {
+func auditCmd(c *cli, cio *cliIO, e *engine.Engine, js *ui.JSON, fail func(error) int) int {
 	if len(c.pos) == 0 {
 		return fail(errors.New(auditUsage))
 	}
@@ -146,17 +160,18 @@ func auditCmd(c *cli, e *engine.Engine, js *ui.JSON, fail func(error) int) int {
 	if err != nil {
 		return fail(err)
 	}
+	w := auditOut(cio)
 	var list []proto.AuditEntry
 	if c.has("local") {
 		if q.Page {
-			return auditPageCmd(c, q, func(q proto.AuditQuery) (proto.AuditPage, error) {
+			return auditPageCmd(e.Ctx, c, q, func(q proto.AuditQuery) (proto.AuditPage, error) {
 				return localPage(e.Ctx, c, js, q, e.File.Project, c.pos[0])
-			}, js, fail)
+			}, js, w, fail)
 		}
-		list, err = engine.LocalAuditLog(q, e.File.Project, c.pos[0])
+		list, err = engine.LocalAuditLogContext(e.Ctx, q, e.File.Project, c.pos[0])
 	} else {
 		if q.Page {
-			return auditPageCmd(c, q, func(q proto.AuditQuery) (proto.AuditPage, error) { return e.AuditPage(c.pos[0], q) }, js, fail)
+			return auditPageCmd(e.Ctx, c, q, func(q proto.AuditQuery) (proto.AuditPage, error) { return e.AuditPage(c.pos[0], q) }, js, w, fail)
 		}
 		list, err = e.AuditLog(c.pos[0], q)
 	}
@@ -164,23 +179,26 @@ func auditCmd(c *cli, e *engine.Engine, js *ui.JSON, fail func(error) int) int {
 		return fail(err)
 	}
 	if out := c.flags["out"]; out != "" {
-		if err := writeAuditCSV(out, list); err != nil {
+		if err := writeAuditCSV(e.Ctx, out, list); err != nil {
 			return fail(err)
 		}
 		if js != nil {
 			return ok0(js, map[string]any{"path": out, "count": len(list)})
 		}
-		fmt.Printf("已导出 %d 条到 %s\n", len(list), out)
+		fmt.Fprintf(w, "已导出 %d 条到 %s\n", len(list), out)
 		return 0
 	}
 	if js != nil {
 		return ok0(js, list)
 	}
-	printAudit(list)
+	printAudit(w, list)
 	return 0
 }
 
-func printAudit(list []proto.AuditEntry) {
+func printAudit(w io.Writer, list []proto.AuditEntry) {
+	if w == nil {
+		w = os.Stdout
+	}
 	t := &ui.Table{Header: []string{"时间", "操作人", "做了什么", "对象", "细节", "结果"}}
 	for _, a := range list {
 		d := strings.Join(strings.Fields(a.Detail), " ")
@@ -197,15 +215,18 @@ func printAudit(list []proto.AuditEntry) {
 		t.Rows = append(t.Rows, []string{a.Time.Local().Format("2006-01-02 15:04:05"), a.Actor, proto.AuditKindText(a.Kind), a.Object, d, res})
 	}
 	if len(list) == 0 {
-		fmt.Println("没有审计记录")
+		fmt.Fprintln(w, "没有审计记录")
 		return
 	}
-	t.Write(os.Stdout)
+	t.Write(w)
 }
 
 type auditRead func(proto.AuditQuery) (proto.AuditPage, error)
 
-func auditPageCmd(c *cli, q proto.AuditQuery, read auditRead, js *ui.JSON, fail func(error) int) int {
+func auditPageCmd(ctx context.Context, c *cli, q proto.AuditQuery, read auditRead, js *ui.JSON, w io.Writer, fail func(error) int) int {
+	if w == nil {
+		w = os.Stdout
+	}
 	p := c.flags["out"]
 	if p == "" {
 		if c.has("all") {
@@ -218,7 +239,7 @@ func auditPageCmd(c *cli, q proto.AuditQuery, read auditRead, js *ui.JSON, fail 
 		if js != nil {
 			return ok0(js, page)
 		}
-		printAudit(page.Items)
+		printAudit(w, page.Items)
 		return 0
 	}
 	if c.has("all") {
@@ -234,26 +255,35 @@ func auditPageCmd(c *cli, q proto.AuditQuery, read auditRead, js *ui.JSON, fail 
 		}
 		return page, err
 	}
-	n, err := streamAuditCSV(p, q, c.has("all"), fetch)
+	n, err := streamAuditCSV(ctx, p, q, c.has("all"), fetch)
 	if err != nil {
 		return fail(err)
 	}
 	if js != nil {
 		return ok0(js, map[string]any{"path": p, "count": n})
 	}
-	fmt.Printf("已导出 %d 条到 %s\n", n, p)
+	fmt.Fprintf(w, "已导出 %d 条到 %s\n", n, p)
 	return 0
 }
 
-func writeAuditCSV(p string, list []proto.AuditEntry) error {
-	_, err := streamAuditCSV(p, proto.AuditQuery{}, false, func(proto.AuditQuery) (proto.AuditPage, error) {
+func writeAuditCSV(ctx context.Context, p string, list []proto.AuditEntry) error {
+	_, err := streamAuditCSV(ctx, p, proto.AuditQuery{}, false, func(proto.AuditQuery) (proto.AuditPage, error) {
 		return proto.AuditPage{Items: list, Total: len(list)}, nil
 	})
 	return err
 }
 
-// 流式写入同目录临时文件。快照失效、网络中断或写盘失败时保留原文件。
-func streamAuditCSV(p string, q proto.AuditQuery, all bool, read auditRead) (int, error) {
+// beforeAuditRename 仅测试用：在最终 os.Rename 前注入取消等边界条件。
+var beforeAuditRename func()
+
+// 流式写入同目录临时文件。快照失效、取消、网络中断或写盘失败时保留原文件。
+func streamAuditCSV(ctx context.Context, p string, q proto.AuditQuery, all bool, read auditRead) (int, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	f, err := os.CreateTemp(filepath.Dir(p), ".ferry-audit-*.tmp")
 	if err != nil {
 		return 0, err
@@ -272,11 +302,17 @@ func streamAuditCSV(p string, q proto.AuditQuery, all bool, read auditRead) (int
 	loaded := !all && q.Page && q.Cursor != "" && remaining > 0
 	start := ""
 	for {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 		if loaded {
 			q.Limit = min(500, remaining)
 		}
 		page, err := read(q)
 		if err != nil {
+			return 0, err
+		}
+		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
 		if total < 0 {
@@ -286,6 +322,9 @@ func streamAuditCSV(p string, q proto.AuditQuery, all bool, read auditRead) (int
 			return 0, errors.New("审计快照发生变化，请重新导出")
 		}
 		for _, a := range page.Items {
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
 			res := "成功"
 			if a.Result == "failed" {
 				res = "失败"
@@ -294,6 +333,9 @@ func streamAuditCSV(p string, q proto.AuditQuery, all bool, read auditRead) (int
 				return 0, err
 			}
 			n++
+		}
+		if err := ctx.Err(); err != nil {
+			return 0, err
 		}
 		w.Flush()
 		if err := w.Error(); err != nil {
@@ -314,7 +356,16 @@ func streamAuditCSV(p string, q proto.AuditQuery, all bool, read auditRead) (int
 	if all && n != total {
 		return 0, fmt.Errorf("审计快照有 %d 条，仅收到 %d 条，已取消导出", total, n)
 	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	if err := f.Close(); err != nil {
+		return 0, err
+	}
+	if beforeAuditRename != nil {
+		beforeAuditRename()
+	}
+	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
 	if err := os.Rename(f.Name(), p); err != nil {

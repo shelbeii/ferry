@@ -89,7 +89,7 @@ func TestAuditExportAbortKeepsDestination(t *testing.T) {
 	if err := os.WriteFile(p, []byte("original"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	_, err := streamAuditCSV(p, proto.AuditQuery{}, true, func(q proto.AuditQuery) (proto.AuditPage, error) {
+	_, err := streamAuditCSV(t.Context(), p, proto.AuditQuery{}, true, func(q proto.AuditQuery) (proto.AuditPage, error) {
 		if q.Cursor != "" {
 			return proto.AuditPage{}, errors.New("断开")
 		}

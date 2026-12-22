@@ -112,10 +112,12 @@ const usage = `ferry —— 后端 / 前端部署工具
                                 --dir 列出运行中的版本里这个目录下的（"." = 最上层），--keep-files 用这份代替配置里的
   keep     set <应用> <JSON>    把要保留的写回 ferry.yaml（如 [{"path":"config.js"},{"path":"uploads","shared":true}]，[] = 去掉）
   keep     set-many <JSON>     一次写入多个应用的保留项（如 {"api":[{"path":"config.js"}],"web":[]}）
-  monitor  <目标> [status | on [--notify ID,…] [--interval 5] [--disk 90] [--cert-days 14] [--mem 90] [--load 2] [--ping URL] | off | check | test]
-                                服务器监控：服务器上每隔几分钟检查应用停了 / 反复重启、磁盘快满、证书快到期、防火墙被关、
+  monitor  <目标> [status | on [--notify ID,…] [--interval 5] [--disk 90] [--inode 90] [--cert-days 14] [--mem 90] [--load 2] [--ping URL] | off | check | test | metrics [--range 24h|7d] | silence <时长> [--reason 原因] | unsilence]
+                                服务器监控：服务器上每隔几分钟检查应用停了 / 反复重启、磁盘与 inode 快满、证书快到期、防火墙被关、
                                 新出现对外开放的端口，出现、恢复时各发一次通知（发到设置 → 通知里的地方）
-  backup   <目标> [status | on | off | run [名字] | list [名字] | restore <名字> <文件> [--force] | delete <名字> <文件> | download <名字> <文件> [本机目录]]
+  backup   <目标> [status | on | off | run [名字] [--require-upload] | list [名字] | verify [名字 [文件]] | retry-upload [名字] [--retry-policy 令牌]
+                   | keep-local <名字> <文件> --confirm-local 令牌 | restore <名字> <文件> [--force] | delete <名字> <文件>
+                   | download <名字> <文件> [本机目录] | remote <名字> | fetch <名字> <文件>]
                                 数据备份（配置里的 backups：MySQL、PostgreSQL、目录、自己写的命令）：打开后服务器上按时备份、
                                 部署前备份（beforeDeploy），随时可以关；恢复前先自动备份一份现在的
   rollback <目标> <应用> [--to <版本ID|legacy>]
@@ -165,7 +167,7 @@ const usage = `ferry —— 后端 / 前端部署工具
   files    size <目标> <路径>      按需统计文件或目录的逻辑大小，目录内部链接不展开
   files    save <目标> <文件>      保存文本；版本及内容从 FERRY_FILE_VALUE 的 JSON 读取
   files    compress <目标> --to <远程ZIP> <远程路径…> | extract <目标> --to <新远程目录> <远程压缩包>
-  files    upload <目标> --dir <远程目录> [--overwrite] <本机文件…> | download <目标> --to <本机目录> [--overwrite] <远程路径…>
+  files    upload <目标> --dir <远程目录> [--overwrite] <本机文件…> | download <目标> --to <本机目录> [--keep-paths] [--overwrite | --skip-existing] <远程路径…>
                                 --as-sudo 使用提权文件会话；mkdir --owner login|run-as 指定新目录属主
                                 save --sudo-if-needed 在保存权限不足时用已启用的 sudo 重试
   files    access <目标> <路径> [--as-sudo]     按实际执行身份检查读、写、执行或进入权限
@@ -207,8 +209,8 @@ var valueFlags = map[string]bool{"pid": true, "c": true, "config": true, "to": t
 	"release": true, "run": true, "log": true, "java": true, "arch": true, "nginx": true, "nginx-version": true,
 	"version": true, "channel": true, "component": true, "name": true, "dir": true, "port": true, "console-port": true, "memory": true, "grep": true, "context": true, "line": true, "unit": true, "container": true, "host": true, "vhost": true,
 	"variant": true, "package": true, "user": true, "java-dir": true, "in": true, "set": true, "cols": true, "rows": true, "kill": true, "conv": true, "scope": true, "mode": true, "decide": true, "approval": true, "days": true, "max-mb": true, "keep": true, "target": true, "network": true, "model": true, "effort": true, "rewind": true, "out": true, "create-user": true, "note": true, "timeout": true, "allow": true, "id": true, "notify": true, "interval": true, "disk": true, "cert-days": true, "mem": true, "load": true, "ping": true, "keep-files": true, "query": true,
-	"batch": true, "canary": true, "observe": true, "on-failure": true, "kind": true, "actor": true, "project": true, "action": true, "snapshot": true, "app": true, "restore-id": true, "retry-policy": true,
-	"conf": true, "owner": true, "method": true, "challenge-id": true, "service": true, "spec": true, "var": true,
+	"batch": true, "canary": true, "observe": true, "on-failure": true, "kind": true, "actor": true, "project": true, "action": true, "snapshot": true, "app": true, "restore-id": true, "retry-policy": true, "confirm-local": true,
+	"conf": true, "owner": true, "method": true, "challenge-id": true, "service": true, "spec": true, "var": true, "review-digest": true,
 	"range": true, "reason": true, "inode": true, "local-port": true, "depth": true, "source": true,
 	"streams": true, "duration": true}
 
@@ -216,6 +218,9 @@ var valueFlags = map[string]bool{"pid": true, "c": true, "config": true, "to": t
 var repeatFlags = map[string]bool{"conf": true, "var": true}
 var boolFlags = map[string]bool{
 	"require-upload":       true,
+	"keep-paths":           true,
+	"skip-existing":        true,
+	"include-failed":       true,
 	"with-files":           true,
 	"audit-preview":        true,
 	"share-data":           true,
@@ -488,9 +493,9 @@ func run(argv []string, cio *cliIO) int {
 	case cmd == "mcp-downloads":
 		return mcpDownloadsCmd(c, cio, js, st, fail)
 	case cmd == "audit" && c.flags["out"] != "" && cio.getenv("FERRY_AUDIT_CSV") != "":
-		return auditExportEnvCmd(c, cio, js, fail)
+		return auditExportEnvCmd(cio.ctx, c, cio, js, fail)
 	case cmd == "audit" && len(c.pos) == 0 && c.has("local"):
-		return auditLocalCmd(cio.ctx, c, js, fail)
+		return auditLocalCmd(cio.ctx, c, cio, js, fail)
 	case cmd == "mcp-tools":
 		return mcpToolsCmd(cio, js)
 	case cmd == "task-history":
@@ -514,7 +519,9 @@ func run(argv []string, cio *cliIO) int {
 		// 编辑器实时校验：内容来自环境变量（ferry serve 内为内存 map，无 Windows 32KB 上限），相对路径仍按 -c 指定的文件位置计算
 		f, err = config.LoadContent([]byte(cio.getenv("FERRY_CONFIG_CONTENT")), path)
 		if err == nil && f.Kind != config.KindConnections {
-			if l, lerr := config.ReadLocal(f.Project, f.Path); lerr == nil {
+			if l, lerr := config.ReadLocal(f.Project, f.Path); lerr != nil {
+				err = lerr
+			} else {
 				f.ApplyLocal(l)
 			}
 		}
@@ -529,7 +536,9 @@ func run(argv []string, cio *cliIO) int {
 		}
 		f, err = config.LoadContent(raw, path)
 		if err == nil && f.Kind != config.KindConnections {
-			if l, lerr := config.ReadLocal(f.Project, f.Path); lerr == nil {
+			if l, lerr := config.ReadLocal(f.Project, f.Path); lerr != nil {
+				err = lerr
+			} else {
 				f.ApplyLocal(l)
 			}
 		}
@@ -835,7 +844,7 @@ func run(argv []string, cio *cliIO) int {
 		if err != nil {
 			return fail(err)
 		}
-		o := engine.DeployOptions{SkipBuild: c.has("skip-build"), Full: c.has("full"), NoRollback: c.has("no-rollback"), KeepPerms: c.has("keep-perms")}
+		o := engine.DeployOptions{SkipBuild: c.has("skip-build"), Full: c.has("full"), NoRollback: c.has("no-rollback"), KeepPerms: c.has("keep-perms"), ReviewDigest: c.flags["review-digest"]}
 		if o.Rollout, err = rolloutFlags(c.flags); err != nil {
 			return fail(err)
 		}
@@ -1116,7 +1125,7 @@ func run(argv []string, cio *cliIO) int {
 		return localCmd(c, cio, e, js, con, fail)
 
 	case "audit":
-		return auditCmd(c, e, js, fail)
+		return auditCmd(c, cio, e, js, fail)
 
 	case "history":
 		t, apps, err := targetArgs()
@@ -1359,10 +1368,24 @@ func filesCmd(e *engine.Engine, c *cli, cio *cliIO, js *ui.JSON, con *ui.Console
 		if len(rest) == 0 || c.flags["to"] == "" {
 			return fail(usage)
 		}
-		if err := e.Download(target, rest, c.flags["to"], c.has("overwrite")); err != nil {
+		mappings, err := e.DownloadWithOptions(target, rest, c.flags["to"], remote.DownloadOptions{
+			Overwrite: c.has("overwrite"), SkipExisting: c.has("skip-existing"), KeepPaths: c.has("keep-paths"),
+		})
+		if err != nil {
 			return fail(err)
 		}
-		return done(map[string]any{"to": c.flags["to"], "files": rest}, "下载完成")
+		if js == nil {
+			for _, m := range mappings {
+				state := "已保存"
+				if m.Skipped {
+					state = "已跳过"
+				} else if m.Renamed {
+					state = "已改名"
+				}
+				con.Info("%s %s → %s", state, m.Remote, m.Local)
+			}
+		}
+		return done(map[string]any{"to": c.flags["to"], "files": rest, "mappings": mappings}, "下载完成")
 	case "compress":
 		dst := c.flags["to"]
 		if len(rest) == 0 || dst == "" {
@@ -1981,7 +2004,7 @@ func inspect(f *config.File) map[string]any {
 		problems = []config.MachineProblem{}
 	}
 	out := map[string]any{"project": f.Project, "path": f.Path, "dir": f.Dir, "targets": targets, "apps": apps,
-		"localVars": f.LocalVars, "problems": problems}
+		"localVars": f.LocalVars, "problems": problems, "reviewDigest": f.ReviewDigest()}
 	if r := f.Rollout; r != nil { // 部署到多台时的切换方式（部署对话框的初值）
 		ro := map[string]any{"batch": r.Batch, "canary": r.Canary, "onFailure": r.OnFailure}
 		if r.Observe != nil {

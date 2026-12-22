@@ -12,7 +12,7 @@ import (
 	"github.com/captain/ferry/internal/ui"
 )
 
-const backupUsage = "用法：ferry backup <目标> [status | on | off | run [名字] [--require-upload] | list [名字] | verify [名字 [文件]] | retry-upload [名字] | restore <名字> <文件> [--force] | delete <名字> <文件> | download <名字> <文件> [本机目录] | remote <名字> | fetch <名字> <文件>]"
+const backupUsage = "用法：ferry backup <目标> [status | on | off | run [名字] [--require-upload] | list [名字] | verify [名字 [文件]] | retry-upload [名字] [--retry-policy 令牌] | keep-local <名字> <文件> --confirm-local 令牌 | restore <名字> <文件> [--force] | delete <名字> <文件> | download <名字> <文件> [本机目录] | remote <名字> | fetch <名字> <文件>]"
 
 // backupCmd 数据备份：配置里的 backups 在服务器上打开后按时备份；手动备份、校验、恢复、下载到本机。
 func backupCmd(c *cli, e *engine.Engine, js *ui.JSON, con *ui.Console, fail func(error) int) int {
@@ -22,6 +22,9 @@ func backupCmd(c *cli, e *engine.Engine, js *ui.JSON, con *ui.Console, fail func
 	action := "status"
 	if len(c.pos) > 1 {
 		action = c.pos[1]
+	}
+	if c.has("require-upload") && action != "run" {
+		return fail(errors.New("--require-upload 仅用于 backup run"))
 	}
 	arg := func(i int) string {
 		if len(c.pos) > i {
@@ -45,6 +48,11 @@ func backupCmd(c *cli, e *engine.Engine, js *ui.JSON, con *ui.Console, fail func
 		}
 	case "remote":
 		if o.Name == "" || len(c.pos) > 3 {
+			return fail(errors.New(backupUsage))
+		}
+	case "keep-local":
+		o.ConfirmLocal = c.flags["confirm-local"]
+		if len(c.pos) != 4 || o.Name == "" || o.File == "" || o.ConfirmLocal == "" {
 			return fail(errors.New(backupUsage))
 		}
 	case "restore", "delete", "fetch":
@@ -71,12 +79,9 @@ func backupCmd(c *cli, e *engine.Engine, js *ui.JSON, con *ui.Console, fail func
 	default:
 		return fail(errors.New(backupUsage))
 	}
-	if c.has("require-upload") && action != "run" {
-		return fail(errors.New("--require-upload 仅用于 backup run"))
-	}
 	st, err := e.Backup(c.pos[0], action, o)
 	if err == nil && c.has("require-upload") {
-		err = requireUploaded(st)
+		err = requireUploaded(st, o.Name)
 	}
 	if err != nil {
 		if js != nil && (len(st.Verified) > 0 || st.RestoreFailure != nil || len(st.Items) > 0) {
@@ -151,6 +156,13 @@ func printBackup(con *ui.Console, st proto.BackupStatus) {
 			con.Warn("%s", b.SpaceWarning)
 		}
 	}
+	for _, choice := range st.LocalChoices {
+		warning := "本地文件将按保留策略轮换"
+		if choice.Missing {
+			warning = "本地文件不可用，可能没有可恢复的副本"
+		}
+		con.Warn("如决定放弃补传（%s），确认后可执行 ferry backup <目标> keep-local %s %s --confirm-local %s", warning, choice.Item, choice.File, choice.Token)
+	}
 	if len(st.Items) == 0 {
 		fmt.Println("配置里没有 backups（要备份什么）：见 docs/config.md 的「数据备份」")
 		return
@@ -183,6 +195,9 @@ func printBackup(con *ui.Console, st proto.BackupStatus) {
 			when += "、部署前"
 		}
 		fmt.Printf("\n%s（%s）：%s，留 %d 份；现在有 %d 份（%s）\n", it.Name, what, when, it.Keep, it.Count, human(it.Bytes))
+		if it.TimerError != "" {
+			con.Warn("%s：%s", it.Name, it.TimerError)
+		}
 		if !it.LastScheduled.IsZero() {
 			fmt.Printf("  上次按计划成功 %s\n", it.LastScheduled.Local().Format("2006-01-02 15:04"))
 		}
@@ -256,13 +271,31 @@ func calendarText(c string) string {
 	return c
 }
 
-func requireUploaded(st proto.BackupStatus) error {
+func requireUploaded(st proto.BackupStatus, selected string) error {
+	check := func(name string) error {
+		r, ok := st.ManualRuns[name]
+		if !ok {
+			return fmt.Errorf("无法核实 %s 本次异地备份结果", name)
+		}
+		if !r.OK || r.Uploaded == "" || r.UploadError != "" {
+			return fmt.Errorf("%s 未确认异地备份完成，请检查异地配置和补传队列", name)
+		}
+		return nil
+	}
+	if selected != "" {
+		return check(selected)
+	}
 	if len(st.ManualRuns) == 0 {
 		return errors.New("无法核实本次异地备份结果")
 	}
-	for name, r := range st.ManualRuns {
-		if !r.OK || r.Uploaded == "" || r.UploadError != "" {
-			return fmt.Errorf("%s 未确认异地备份完成，请检查异地配置和补传队列", name)
+	for _, item := range st.Items {
+		if _, ok := st.ManualRuns[item.Name]; !item.Removed && !ok {
+			return fmt.Errorf("无法核实 %s 本次异地备份结果", item.Name)
+		}
+	}
+	for name := range st.ManualRuns {
+		if err := check(name); err != nil {
+			return err
 		}
 	}
 	return nil

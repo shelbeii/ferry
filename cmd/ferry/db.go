@@ -364,7 +364,11 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 			} else {
 				object += " / " + m.TargetDB
 			}
-			worker.Audit(m.Worker.Target, "db-native-migration", strings.TrimPrefix(object, " / "), "源连接 "+src.Name+"，范围 "+m.Scope, err)
+			auditErr := err
+			if auditErr != nil {
+				auditErr = errors.New("数据库原生迁移失败，详见本次执行结果")
+			}
+			worker.Audit(m.Worker.Target, "db-native-migration", strings.TrimPrefix(object, " / "), "源连接 "+src.Name+"，范围 "+m.Scope, auditErr)
 		}
 		if err != nil {
 			return fail(err)
@@ -419,9 +423,12 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 		object := dest.Name + " / " + o.TargetDB
 		detail := "从 " + source.Name + " / " + db + " 迁移数据库"
 		if r != nil {
-			detail += fmt.Sprintf("，已提交 %d 张表、%d 行", len(r.Completed), r.Rows)
-			if err != nil {
-				rep.Warn("已提交 %d 张表、%d 行，已建表 %d 张。请根据任务结果检查目标库。", len(r.Completed), r.Rows, len(r.Created))
+			summary := fmt.Sprintf("已提交 %d 张表、%d 行，跳过 %d 张非空表", len(r.Completed), r.Rows, len(r.Skipped))
+			detail += "，" + summary
+			if err == nil {
+				rep.Info("迁移完成，%s", summary)
+			} else {
+				rep.Warn("%s，已建表 %d 张。请根据任务结果检查目标库。", summary, len(r.Created))
 				if len(r.Created) > 0 {
 					rep.Warn("已建表 %v", r.Created)
 				}
@@ -434,15 +441,18 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 		if dest.Via != nil {
 			remoteAudit, _ = newEngine(dest.Via)
 		}
+		auditErr := err
+		if auditErr != nil {
+			auditErr = errors.New("数据库迁移失败，详见本次执行结果")
+		}
 		if remoteAudit == nil {
-			engine.AuditLocal((&engine.Engine{Settings: st, Getenv: cio.getenv}).Actor(), kind, object, detail, err)
+			engine.AuditLocal((&engine.Engine{Settings: st, Getenv: cio.getenv}).Actor(), kind, object, detail, auditErr)
 		} else {
-			remoteAudit.Audit(dest.Via.Target, kind, object, detail, err)
+			remoteAudit.Audit(dest.Via.Target, kind, object, detail, auditErr)
 		}
 		if err != nil {
 			return fail(err)
 		}
-		rep.Info("迁移完成，已提交 %d 张表、%d 行", len(r.Completed), r.Rows)
 		return out(r)
 	case "list":
 		cs, status, err := dbx.ListWithCleanup()

@@ -199,7 +199,7 @@ func TestDBQueryBatch(t *testing.T) {
 				t.Fatalf("audit detail=%s", e.Detail)
 			}
 			csv := filepath.Join(home, "audit.csv")
-			if err := writeAuditCSV(csv, entries); err != nil {
+			if err := writeAuditCSV(t.Context(), csv, entries); err != nil {
 				t.Fatal(err)
 			}
 			for _, p := range []string{csv, filepath.Join(home, "audit.jsonl")} {

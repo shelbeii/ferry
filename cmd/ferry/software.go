@@ -59,7 +59,7 @@ var softwareUsage = errors.New(`用法：
   ferry software password <目标> <名称>              安装时保存的密码
   ferry software config list <目标> [名称] [--unit 服务 | --container 容器 | --pid PID]
   ferry software config read|save|restore|apply <目标> [名称] --id 配置ID [--unit 服务 | --container 容器 | --pid PID]
-      save、restore 从 FERRY_FILE_VALUE 读取 JSON {revision, content}，restore 只需 revision
+      save、restore、apply 从 FERRY_FILE_VALUE 读取 JSON {revision, content}，其中 restore 与 apply 只需 {"revision":"..."}
   ferry software config associate <目标> [名称] [--unit 服务 | --container 容器 | --pid PID]
       从 FERRY_FILE_VALUE 读取 JSON {path}，关联此软件目录或持久化挂载内的配置
   ferry software templates                           全部模板（内置 + 自己的）
@@ -271,7 +271,7 @@ func softwareCmd(c *cli, cio *cliIO, e *engine.Engine, js *ui.JSON, con *ui.Cons
 			}
 			return ok(view)
 		case "save":
-			raw := os.Getenv("FERRY_FILE_VALUE")
+			raw := cio.getenv("FERRY_FILE_VALUE")
 			if raw == "" {
 				return fail(errors.New("请通过环境变量 FERRY_FILE_VALUE 提供服务设置 JSON"))
 			}

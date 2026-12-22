@@ -35,6 +35,9 @@ func softwareConfigCmd(c *cli, cio *cliIO, e *engine.Engine, js *ui.JSON, fail f
 			Content  *string `json:"content"`
 		}
 		if err := json.Unmarshal([]byte(cio.getenv("FERRY_FILE_VALUE")), &value); err != nil {
+			if q.Operation == "restore" || q.Operation == "apply" {
+				return fail(errors.New(`请通过 FERRY_FILE_VALUE 提供配置版本 JSON（例如 {"revision":"..."}）`))
+			}
 			return fail(errors.New("请通过 FERRY_FILE_VALUE 提供配置版本与内容"))
 		}
 		q.Revision, q.Content = value.Revision, value.Content

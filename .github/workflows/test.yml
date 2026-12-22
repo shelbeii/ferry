@@ -39,7 +39,12 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - run: go test -race -count=1 ./internal/agent ./internal/engine ./internal/remote
+      - name: 预编译内嵌 agent
+        run: bash scripts/build.sh
+      - name: Go 全仓竞态检查
+        run: go test -race -count=1 ./...
+      - name: 隔离 OpenSSH 转发、排空与 SFTP 下载
+        run: bash test/e2e/forward-ssh.sh
 
   test:
     name: Go (${{ matrix.os }})

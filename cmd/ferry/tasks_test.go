@@ -23,6 +23,26 @@ func TestTaskHistoryCSVSafeOutput(t *testing.T) {
 	}
 }
 
+func TestTaskHistoryProtectedWarning(t *testing.T) {
+	t.Setenv("FERRY_HOME", t.TempDir())
+	appdir.Reset()
+	defer appdir.Reset()
+	raw := `{"id":"active-001","status":"running","title":"test","lines":[{"msg":"` + strings.Repeat("x", 1<<20) + `"}]}`
+	if out, code := runCLI(t, map[string]string{"FERRY_TASK_VALUE": raw}, "task-history", "save", "--json"); code != 0 {
+		t.Fatal(out)
+	}
+	for _, flags := range [][]string{{"--json"}, {"--all", "--json"}, {}} {
+		args := append([]string{"task-history", "clean", "--max-mb", "1"}, flags...)
+		out, code := runCLI(t, nil, args...)
+		if code != 0 || !strings.Contains(out, "超过 1 MB") || (len(flags) > 0 && (!strings.Contains(out, `"overLimit":true`) || !strings.Contains(out, `"removed":0`))) {
+			t.Fatalf("%v: %s", args, out)
+		}
+	}
+	if out, code := runCLI(t, nil, "task-history", "list", "--json"); code != 0 || !strings.Contains(out, "active-001") || strings.Contains(out, `"warning"`) {
+		t.Fatal(out)
+	}
+}
+
 func TestTaskHistory(t *testing.T) {
 	t.Setenv("FERRY_HOME", t.TempDir())
 	appdir.Reset()

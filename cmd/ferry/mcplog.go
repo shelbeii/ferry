@@ -19,7 +19,11 @@ func mcpLogCmd(c *cli, cio *cliIO, js *ui.JSON, st settings.Settings, fail func(
 		action = c.pos[0]
 	}
 	usage := func(pg mcpserver.CallPage) map[string]any {
-		return map[string]any{"count": pg.Count, "bytes": pg.Bytes, "keepDays": st.MCP.LogKeepDays, "maxMB": st.MCP.LogMaxMB, "lockWaitMs": pg.LockWaitMS, "merged": pg.Merged, "pending": pg.Pending}
+		m := map[string]any{"count": pg.Count, "bytes": pg.Bytes, "keepDays": st.MCP.LogKeepDays, "maxMB": st.MCP.LogMaxMB, "lockWaitMs": pg.LockWaitMS, "merged": pg.Merged, "pending": pg.Pending, "corrupt": pg.Corrupt}
+		if pg.Warning != "" {
+			m["warning"] = pg.Warning
+		}
+		return m
 	}
 	var res map[string]any
 	switch action {
