@@ -117,58 +117,77 @@ func (a *Agent) reloadHosting(in *proto.SoftwareInstance) error {
 }
 
 func (a *Agent) switchNginxInstance(s *proto.AppSpec, id, prev string, binding nginxSiteBinding) (string, string) {
+	failEarly := func(msg string) (string, string) {
+		if a.cmd == "deploy" {
+			a.markFailed(s.Name, id)
+		}
+		return "FAILED", msg
+	}
 	old, err := a.loadHostingInstance(binding.Instance)
 	if err != nil || old == nil || old.Hosting == nil {
-		return "FAILED", fmt.Sprintf("无法读取原 Nginx 实例 %s：%v", binding.Instance, err)
+		return failEarly(fmt.Sprintf("无法读取原 Nginx 实例 %s：%v", binding.Instance, err))
 	}
 	next, err := a.hostingInstance(s)
 	if err != nil {
-		return "FAILED", err.Error()
+		return failEarly(err.Error())
 	}
 	previous := *s
 	previous.NginxInstance = binding.Instance
 	if binding.File != a.nginxSitePath(&previous, old) {
-		return "FAILED", "原站点绑定的位置不匹配，未修改任何站点"
+		return failEarly("原站点绑定的位置不匹配，未修改任何站点")
 	}
 	file := a.nginxSitePath(s, next)
 	if file == binding.File {
-		return "FAILED", "两个实例引用了相同的站点目录，无法确认是独立运行环境"
+		return failEarly("两个实例引用了相同的站点目录，无法确认是独立运行环境")
 	}
 	unlock, err := a.lockNginxInstances(old.Name, next.Name)
 	if err != nil {
-		return "FAILED", err.Error()
+		return failEarly(err.Error())
 	}
 	defer unlock()
 	before, oldErr := os.ReadFile(binding.File)
 	if oldErr != nil && !os.IsNotExist(oldErr) {
-		return "FAILED", oldErr.Error()
+		return failEarly(oldErr.Error())
 	}
 	if oldErr == nil && !strings.HasPrefix(string(before), ManagedMarker) {
-		return "FAILED", "原站点不是 Ferry 管理的配置，拒绝迁移"
+		return failEarly("原站点不是 Ferry 管理的配置，拒绝迁移")
 	}
 	targetBefore, targetErr := os.ReadFile(file)
 	if targetErr != nil && !os.IsNotExist(targetErr) {
-		return "FAILED", targetErr.Error()
+		return failEarly(targetErr.Error())
 	}
 	if targetErr == nil && !strings.HasPrefix(string(targetBefore), ManagedMarker) {
-		return "FAILED", "目标站点不是 Ferry 管理的配置，拒绝覆盖"
+		return failEarly("目标站点不是 Ferry 管理的配置，拒绝覆盖")
 	}
 	bindingBefore, err := os.ReadFile(a.siteBindingFile(s.Name))
 	if err != nil {
-		return "FAILED", err.Error()
+		return failEarly(err.Error())
 	}
+	oldWasRunning := isRunning(a.Sys.UnitProps(old.Unit))
 	disabled := exists(filepath.Join(a.appMetaDir(s.Name), "site-disabled"))
 	if !a.loadNginxRuntime(&previous, prev) {
-		for _, server := range parseNginx(string(before)) {
+		previous.Health = proto.Health{}
+		conf := before
+		if len(conf) == 0 {
+			if raw, rerr := os.ReadFile(a.verFile(s.Name, prev, "nginx.conf")); rerr == nil {
+				conf = raw
+			}
+		}
+		for _, server := range parseNginx(string(conf)) {
 			if len(server.listen) > 0 {
 				previous.SitePort = strings.TrimPrefix(server.listen[0], "*:")
 			}
 			previous.SiteNames = server.names
 			break
 		}
-		if err := a.saveNginxRuntime(&previous, prev); err != nil {
-			return "FAILED", err.Error()
+		if probe, perr := a.releaseProbe(&previous, prev); perr == nil && !probe.Unknown {
+			previous.Health = probe.Health
 		}
+		if err := a.saveNginxRuntime(&previous, prev); err != nil {
+			return failEarly(err.Error())
+		}
+	} else if probe, perr := a.releaseProbe(&previous, prev); perr == nil && !probe.Unknown {
+		previous.Health = probe.Health
 	}
 	// 恢复时尝试所有步骤，任何一个失败都明确报告，不掩盖配置或重载错误。
 	restore := func() error {
@@ -241,6 +260,12 @@ func (a *Agent) switchNginxInstance(s *proto.AppSpec, id, prev string, binding n
 	}
 	if rollbackErr := restore(); rollbackErr != nil {
 		return "ROLLBACK_FAILED", fmt.Sprintf("%v；恢复原 Nginx 失败：%v", err, rollbackErr)
+	}
+	if oldWasRunning && !disabled && (previous.Health.TCP != "" || previous.Health.HTTP != "") {
+		if perr := a.waitProbe(&previous); perr != nil {
+			a.fail(proto.EvRollback, s.Name, "恢复原 Nginx %s 后健康检查失败：%v", old.Name, perr)
+			return "ROLLBACK_FAILED", fmt.Sprintf("%v；恢复原 Nginx 后健康检查失败：%v", err, perr)
+		}
 	}
 	a.info(proto.EvRollback, s.Name, "已恢复 Nginx %s 和版本 %s", old.Name, prev)
 	return "ROLLED_BACK", err.Error()

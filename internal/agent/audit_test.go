@@ -272,7 +272,7 @@ func TestAuditTailReadFiltersOffsetAndJournalSince(t *testing.T) {
 	a := &Agent{Sys: f, req: &proto.Request{Root: f.root, FerryDir: dir, Project: "p", Target: "t"}}
 	since := base.Add(10 * time.Minute)
 	until := base.Add(20 * time.Minute)
-	_ = a.loginAudit(proto.AuditQuery{Since: since, Until: until})
+	_, _ = a.loginAudit(proto.AuditQuery{Since: since, Until: until})
 	joined := strings.Join(f.calls, "\n")
 	if !strings.Contains(joined, fmt.Sprintf("--since @%d", since.Unix())) ||
 		!strings.Contains(joined, fmt.Sprintf("--until @%d", until.Unix())) {

@@ -122,7 +122,7 @@ func (a *Agent) zdSwitch(s *proto.AppSpec, id, prev string, hooks bool) (string,
 	for _, d := range s.DiagLogs {
 		spec.DiagLogs = append(spec.DiagLogs, strings.Replace(d, a.runningDir(s.Name)+string(filepath.Separator), a.slotDir(s.Name, sl.Name)+string(filepath.Separator), 1))
 	}
-	pending := zdPending{ID: id, Prev: prev, Slot: free, Unit: sl.Unit, Port: sl.Port, OldUnit: oldUnit, OldPort: zd.Slots[1-free].Port, Proxy: zd.ProxyUnit}
+	pending := zdPending{ID: id, Prev: prev, Slot: free, Unit: sl.Unit, Port: sl.Port, OldUnit: oldUnit, OldPort: zd.Slots[1-free].Port, Proxy: zd.ProxyUnit, OldActiveZD: act >= 0}
 	uncertain := func(msg string) (string, string) {
 		a.fail(proto.EvFail, s.Name, "%s", msg)
 		return "ROLLBACK_FAILED", msg
@@ -137,7 +137,18 @@ func (a *Agent) zdSwitch(s *proto.AppSpec, id, prev string, hooks bool) (string,
 			return uncertain(msg + "；清理切换记录失败：" + err.Error())
 		}
 		if oldUnit != "" {
-			if a.Sys.UnitProps(oldUnit).Active != "active" || (act >= 0 && a.Sys.Probe(zd.Slots[act].Health) != nil) {
+			oldHealth := proto.Health{}
+			if act >= 0 {
+				oldHealth = zd.Slots[act].Health
+			}
+			oldSpec := *s
+			oldSpec.Unit = oldUnit
+			if cur, perr := a.currentProbe(&oldSpec, prev); perr != nil {
+				return uncertain(msg + "；无法核实旧版本健康检查配置：" + perr.Error())
+			} else if !cur.Unknown {
+				oldHealth = cur.Health
+			}
+			if a.Sys.UnitProps(oldUnit).Active != "active" || ((oldHealth.TCP != "" || oldHealth.HTTP != "") && a.Sys.Probe(oldHealth) != nil) {
 				return uncertain(msg + "；旧版本未正常运行")
 			}
 			a.info(proto.EvRollback, s.Name, "新版本 %s 已停止；旧版本一直在运行，没有中断", id)
@@ -320,8 +331,11 @@ func (a *Agent) zdProxy(s *proto.AppSpec, port int) error {
 		if err := a.Sys.Systemctl("start", zd.ProxyUnit); err != nil {
 			return err
 		}
-		ps := *s
-		ps.Health = proto.Health{TimeoutSec: 30, StableSec: 2}
+		ps := proto.AppSpec{
+			Name:   s.Name,
+			Unit:   zd.ProxyUnit,
+			Health: proto.Health{TimeoutSec: 30, StableSec: 2},
+		}
 		keep, keepErr := a.readySec, a.errorLines // 记下的是应用的启动用时、错误行数，不是 nginx 的
 		defer func() { a.readySec, a.errorLines = keep, keepErr }()
 		return a.waitReady(&ps, zd.ProxyUnit)

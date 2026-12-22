@@ -121,7 +121,11 @@ type blockSys struct {
 }
 
 func (b blockSys) ShellContext(ctx context.Context, cmd string, _ time.Duration) (string, error) {
-	b.started <- cmd
+	select {
+	case b.started <- cmd:
+	case <-ctx.Done():
+		return "", errCanceled
+	}
 	<-ctx.Done()
 	return "", errCanceled
 }
@@ -191,7 +195,8 @@ func TestServeCancelAndQueues(t *testing.T) {
 		t.Fatalf("取消了的请求不该再运行命令：%s", cmd)
 	default:
 	}
-	for i := 1; i <= serveHeavy; i++ {
+	// 先取消等候者，再取消发起扫描的请求。两种情况都必须收到明确的取消结果。
+	for i := serveHeavy; i >= 1; i-- {
 		send(proto.ServeRequest{ID: fmt.Sprint("p", i), Cancel: true})
 		waitEnd(fmt.Sprint("p", i))
 	}
@@ -200,5 +205,22 @@ func TestServeCancelAndQueues(t *testing.T) {
 	case <-done:
 	case <-time.After(3 * time.Second):
 		t.Fatal("输入结束后应该退出")
+	}
+	cancelled := map[string]bool{}
+	for _, line := range strings.Split(out.b.String(), "\n") {
+		id, body, _ := strings.Cut(line, " ")
+		if !strings.HasPrefix(id, "p") && id != "queued" {
+			continue
+		}
+		var r proto.Result
+		if json.Unmarshal([]byte(body), &r) == nil && r.T == "result" {
+			if r.RC != proto.CodeFailed || r.Msg != "已取消" || cancelled[id] {
+				t.Errorf("请求 %s 取消结果错误 rc=%d msg=%q", id, r.RC, r.Msg)
+			}
+			cancelled[id] = true
+		}
+	}
+	if len(cancelled) != serveHeavy+1 {
+		t.Fatalf("取消结果不完整 %v", cancelled)
 	}
 }

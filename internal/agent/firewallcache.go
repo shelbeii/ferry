@@ -155,16 +155,22 @@ func (c *fwCache) scanShared(ctx context.Context, runtimeOnly bool, gen string, 
 	c.inflight[idx] = fl
 	c.mu.Unlock()
 
+	defer func() {
+		c.mu.Lock()
+		if c.inflight[idx] == fl {
+			c.inflight[idx] = nil
+		}
+		c.mu.Unlock()
+		close(fl.done)
+	}()
+
 	st := scan()
+	// 命令被取消也可能返回拼装出的空规则，不能把这种结果当成一次成功扫描。
+	if ctx != nil && ctx.Err() != nil {
+		st = nil
+	}
 	fl.st = st
 	c.store(runtimeOnly, gen, st)
-
-	c.mu.Lock()
-	if c.inflight[idx] == fl {
-		c.inflight[idx] = nil
-	}
-	c.mu.Unlock()
-	close(fl.done)
 	return st
 }
 
@@ -206,21 +212,28 @@ func (a *Agent) firewallState(runtimeOnly bool) *fwState {
 	if a.fw == nil {
 		return sc.firewall()
 	}
-	gen := readFirewallGen(a.ferryDir())
+	ctx := a.reqCtx()
 	fresh := fwFullFresh
 	if runtimeOnly {
 		fresh = fwStatusFresh
 	}
-	if st, at, ok := a.fw.lookup(runtimeOnly, gen); ok {
-		if time.Since(at) <= fresh {
+	for ctx == nil || ctx.Err() == nil {
+		gen := readFirewallGen(a.ferryDir())
+		if st, at, ok := a.fw.lookup(runtimeOnly, gen); ok {
+			if time.Since(at) <= fresh {
+				return st
+			}
+			if runtimeOnly {
+				a.refreshFirewall(gen)
+				return st
+			}
+		}
+		if st := a.fw.scanShared(ctx, runtimeOnly, gen, sc.firewall); st != nil {
 			return st
 		}
-		if runtimeOnly {
-			a.refreshFirewall(gen)
-			return st
-		}
+		// 共享扫描的发起者已取消。仍有效的等待者重新核对版本并合并下一次扫描。
 	}
-	return a.fw.scanShared(a.reqCtx(), runtimeOnly, gen, sc.firewall)
+	return nil
 }
 
 // refreshFirewall 后台重读应用状态要的防火墙（只读运行时）；同一时间只跑一个。

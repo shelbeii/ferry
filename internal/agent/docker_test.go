@@ -92,6 +92,7 @@ func TestDockerDeployRollbackPruneAndHooks(t *testing.T) {
 	inspectCmd := func(ref string) string {
 		return "docker image inspect --format '{{.Id}}\t{{.Size}}\t{{.Architecture}}\t{{.Os}}' " + shellQuote(ref) + " 2>&1"
 	}
+	inspectCtr := "docker inspect --type container --format " + shellQuote(dockerInspectTmpl) + " " + shellQuote("shop-api") + " 2>/dev/null"
 	f.shellOut = map[string]string{
 		inspectCmd("myapp:v1"): imgV1 + "\t123456\tamd64\tlinux\n",
 		inspectCmd(imgV1):      imgV1 + "\t123456\tamd64\tlinux\n",
@@ -99,6 +100,7 @@ func TestDockerDeployRollbackPruneAndHooks(t *testing.T) {
 		inspectCmd(imgV2):      imgV2 + "\t234567\tamd64\tlinux\n",
 		inspectCmd("myapp:v3"): imgV3 + "\t345678\tamd64\tlinux\n",
 		inspectCmd(imgV3):      imgV3 + "\t345678\tamd64\tlinux\n",
+		inspectCtr:             `{"id":"ctr1","name":"/shop-api","image":"` + imgV1 + `","state":{"Status":"running","Running":true}}`,
 	}
 
 	deployVer := func(id, image string) {
@@ -224,7 +226,7 @@ func TestDockerStatusAppInfoNoSecretEnvLeak(t *testing.T) {
 	inspectCtr := "docker inspect --type container --format " + shellQuote(ctrTmpl) + " " + shellQuote("shop-api") + " 2>/dev/null"
 	f.shellOut = map[string]string{
 		inspectImg: imgV1 + "\t52428800\tamd64\tlinux\n",
-		inspectCtr: `{"id":"abcdef1234567890","name":"/shop-api","image":"` + imgV1 + `","configImage":"` + imgV1 + `","state":{"Status":"running","Running":true,"OOMKilled":false,"ExitCode":0,"Health":{"Status":"unhealthy"}},"restartCount":2,"networkMode":"bridge","ports":{"8080/tcp":[{"HostIp":"127.0.0.1","HostPort":"8080"}]},"mounts":[{"Type":"bind","Source":"/opt/shop/apps/api/data/uploads","Destination":"/app/uploads","RW":true}]}`,
+		inspectCtr: `{"id":"abcdef1234567890","name":"/shop-api","image":"` + imgV1 + `","configImage":"` + imgV1 + `","state":{"Status":"running","Running":true,"OOMKilled":false,"ExitCode":0,"Health":{"Status":"healthy"}},"restartCount":0,"networkMode":"bridge","ports":{"8080/tcp":[{"HostIp":"127.0.0.1","HostPort":"8080"}]},"mounts":[{"Type":"bind","Source":"/opt/shop/apps/api/data/uploads","Destination":"/app/uploads","RW":true}]}`,
 	}
 
 	rc, res, _ := runAgentJSON(t, f, "prepare", &proto.Request{Root: f.root, Project: "shop", Target: "prod", Apps: []proto.AppSpec{spec}})
@@ -244,6 +246,9 @@ func TestDockerStatusAppInfoNoSecretEnvLeak(t *testing.T) {
 	if rc != proto.CodeOK {
 		t.Fatalf("deploy 失败：%s", res.Msg)
 	}
+
+	// 部署完成后模拟容器运行期间健康检查变为 unhealthy
+	f.shellOut[inspectCtr] = `{"id":"abcdef1234567890","name":"/shop-api","image":"` + imgV1 + `","configImage":"` + imgV1 + `","state":{"Status":"running","Running":true,"OOMKilled":false,"ExitCode":0,"Health":{"Status":"unhealthy"}},"restartCount":2,"networkMode":"bridge","ports":{"8080/tcp":[{"HostIp":"127.0.0.1","HostPort":"8080"}]},"mounts":[{"Type":"bind","Source":"/opt/shop/apps/api/data/uploads","Destination":"/app/uploads","RW":true}]}`
 
 	// 检查 status
 	rc, res, _ = runAgentJSON(t, f, "status", &proto.Request{Root: f.root, Project: "shop", Target: "prod", Apps: []proto.AppSpec{spec}})
@@ -491,6 +496,8 @@ func TestDockerSaveIncrementalStreamLoadFastPathAndLRU(t *testing.T) {
 		}
 	}}
 
+	inspectCtr := "docker inspect --type container --format " + shellQuote(dockerInspectTmpl) + " " + shellQuote("shop-api") + " 2>/dev/null"
+	f.shellOut[inspectCtr] = `{"id":"ctr-save","name":"/shop-api","image":"` + imgV1 + `","state":{"Status":"running","Running":true}}`
 	rc, res, _ = runAgentJSON(t, sysWrap, "deploy", &proto.Request{
 		Root: f.root, Project: "shop", Target: "prod", Stage: prep.Stage,
 		Apps: []proto.AppSpec{spec},

@@ -84,6 +84,8 @@ type failMoveOnce struct {
 	*fakeSys
 	cmd, unit string
 	health    bool
+	failHTTP  string
+	probed    []string
 	failed    bool
 }
 
@@ -102,7 +104,8 @@ func (f *failMoveOnce) Systemctl(args ...string) error {
 	return f.fakeSys.Systemctl(args...)
 }
 func (f *failMoveOnce) Probe(h proto.Health) error {
-	if f.health {
+	f.probed = append(f.probed, h.HTTP)
+	if f.health && (f.failHTTP == "" || h.HTTP == f.failHTTP) {
 		f.failed = true
 		return errors.New("new site unhealthy")
 	}
@@ -116,6 +119,10 @@ func TestNginxMoveFailuresRestoreOldInstance(t *testing.T) {
 			oldFile := a.nginxSitePath(&s, &old)
 			before, _ := os.ReadFile(oldFile)
 			broken := &failMoveOnce{fakeSys: f}
+			s.NginxInstance = next.Name
+			s.SitePort = "45124"
+			s.Health.HTTP = "http://127.0.0.1:45124/"
+			s.NginxConf = ManagedMarker + "\nserver { listen 45124; root /site; }\n"
 			switch phase {
 			case "config":
 				broken.cmd = nginxCheckCommand(next.Hosting) + " 2>&1"
@@ -123,9 +130,9 @@ func TestNginxMoveFailuresRestoreOldInstance(t *testing.T) {
 				broken.unit = next.Unit
 			case "health":
 				broken.health = true
+				broken.failHTTP = s.Health.HTTP
 			}
 			a.Sys = broken
-			s.NginxInstance = next.Name
 			s.Health.TimeoutSec = 1
 			result := execConfigured(t, a, "deploy", f.stage(t, []proto.AppSpec{s}, id2, map[string][]byte{s.Name: []byte("v2")}))
 			if result.code == 0 || !broken.failed {
@@ -144,5 +151,86 @@ func TestNginxMoveFailuresRestoreOldInstance(t *testing.T) {
 				t.Fatal(result.dump())
 			}
 		})
+	}
+}
+
+func TestStaticSameInstanceRollbackPreservesRuntimeAndChecksOldProbe(t *testing.T) {
+	for _, oldHealthy := range []bool{true, false} {
+		name := "old-healthy"
+		if !oldHealthy {
+			name = "old-unhealthy"
+		}
+		t.Run(name, func(t *testing.T) {
+			f, a, _, s := hostedFixture(t)
+			if res := execConfigured(t, a, "deploy", f.stage(t, []proto.AppSpec{s}, id1, map[string][]byte{s.Name: []byte("v1")})); res.code != 0 {
+				t.Fatal(res.dump())
+			}
+			broken := &failMoveOnce{fakeSys: f, health: true}
+			if oldHealthy {
+				broken.failHTTP = "http://127.0.0.1:45124/"
+			}
+			a.Sys = broken
+
+			v2 := s
+			v2.SitePort = "45124"
+			v2.SiteNames = []string{"v2.example.com"}
+			v2.Health = proto.Health{HTTP: "http://127.0.0.1:45124/", TimeoutSec: 1}
+			v2.NginxConf = ManagedMarker + "\nserver { listen 45124; server_name v2.example.com; root /site; }\n"
+
+			res := execConfigured(t, a, "deploy", f.stage(t, []proto.AppSpec{v2}, id2, map[string][]byte{s.Name: []byte("v2")}))
+			if res.code == 0 {
+				t.Fatal("v2 探针失败时不应成功")
+			}
+			var outcome struct {
+				Apps []proto.AppOutcome `json:"apps"`
+			}
+			if err := json.Unmarshal(res.result.Data, &outcome); err != nil || len(outcome.Apps) != 1 {
+				t.Fatalf("结果格式不对：%v %s", err, res.dump())
+			}
+			wantRes := "ROLLED_BACK"
+			if !oldHealthy {
+				wantRes = "ROLLBACK_FAILED"
+			}
+			if outcome.Apps[0].Result != wantRes {
+				t.Fatalf("result=%s want=%s dump=%s", outcome.Apps[0].Result, wantRes, res.dump())
+			}
+			// v1 的 nginx-runtime.json 绝不能被 v2 的端口或域名覆写。
+			var rt nginxRuntimeRecord
+			raw, err := os.ReadFile(filepath.Join(a.verMetaDir(s.Name, id1), "nginx-runtime.json"))
+			if err != nil || json.Unmarshal(raw, &rt) != nil {
+				t.Fatalf("读取 v1 nginx-runtime.json 失败：%v", err)
+			}
+			if rt.Port != "45123" || rt.Health.HTTP != "http://127.0.0.1:45123/" {
+				t.Fatalf("v1 运行态被污染：%+v", rt)
+			}
+			// 回滚必须实际复核旧版本探针。
+			sawOldProbe := false
+			for _, u := range broken.probed {
+				if u == "http://127.0.0.1:45123/" {
+					sawOldProbe = true
+				}
+			}
+			if !sawOldProbe {
+				t.Fatalf("回滚未校验旧版本探针：probed=%v", broken.probed)
+			}
+		})
+	}
+}
+
+func TestNginxMoveRollbackFailsWhenOldProbeUnhealthy(t *testing.T) {
+	f, a, _, next, s := movingNginxFixture(t)
+	broken := &failMoveOnce{fakeSys: f, health: true} // 新旧探针同时失败
+	a.Sys = broken
+	s.NginxInstance = next.Name
+	s.SitePort = "45124"
+	s.Health = proto.Health{HTTP: "http://127.0.0.1:45124/", TimeoutSec: 1}
+	s.NginxConf = ManagedMarker + "\nserver { listen 45124; root /site; }\n"
+
+	res := execConfigured(t, a, "deploy", f.stage(t, []proto.AppSpec{s}, id2, map[string][]byte{s.Name: []byte("v2")}))
+	var outcome struct {
+		Apps []proto.AppOutcome `json:"apps"`
+	}
+	if err := json.Unmarshal(res.result.Data, &outcome); err != nil || len(outcome.Apps) != 1 || outcome.Apps[0].Result != "ROLLBACK_FAILED" {
+		t.Fatalf("旧实例探针失败必须返回 ROLLBACK_FAILED：%+v %s", outcome, res.dump())
 	}
 }

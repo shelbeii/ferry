@@ -219,10 +219,17 @@ func (a *Agent) updateAppSecrets(s *proto.AppSpec, id string) (string, error) {
 }
 
 func (a *Agent) restartWithAppSecrets(s *proto.AppSpec) error {
+	spec := *s
+	if spec.Type == proto.TypeCompose {
+		composeSpec, err := a.installedComposeSpec(s, a.current(s.Name))
+		if err != nil {
+			return err
+		}
+		spec.Compose = composeSpec
+	}
 	if err := a.Sys.Systemctl("restart", s.Unit); err != nil {
 		return err
 	}
-	spec := *s
 	var deployed appHealth
 	if readJSON(healthFile(a.meta(), s.Name), &deployed) && deployed.Unit == s.Unit {
 		spec.Health = deployed.Health

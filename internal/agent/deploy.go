@@ -993,9 +993,15 @@ func (a *Agent) restoreService(s *proto.AppSpec, failed, prev string, old servic
 			return err
 		}
 		spec := *s
-		spec.Health = old.probe.Health
 		if prev == "" {
 			spec = proto.AppSpec{Name: s.Name, Unit: s.Unit}
+		} else {
+			var rerr error
+			spec, rerr = a.installedRuntimeSpec(s, prev, before)
+			if rerr != nil {
+				return rerr
+			}
+			spec.Health = old.probe.Health
 		}
 		if err := a.waitReady(&spec, s.Unit); err != nil {
 			a.diag(&spec, s.Unit)
@@ -1035,55 +1041,87 @@ func (a *Agent) restoreService(s *proto.AppSpec, failed, prev string, old servic
 	return nil
 }
 
+// staticRollbackSpec 预先捕获回滚目标 prev 的实际运行态（端口、域名、Nginx 实例和实装探针），
+// 避免新版本变更端口或探针失败回滚时拿新配置检查端口、覆写旧版本 nginx-runtime.json 或跳过旧版本探针校验。
+func (a *Agent) staticRollbackSpec(s *proto.AppSpec, prev string) proto.AppSpec {
+	prevSpec := *s
+	if prev == "" {
+		prevSpec.Health = proto.Health{}
+		return prevSpec
+	}
+	hasRuntime := a.loadNginxRuntime(&prevSpec, prev)
+	if !hasRuntime {
+		prevSpec.Health = proto.Health{}
+		if prevSpec.NginxInstance != "" {
+			if conf, err := os.ReadFile(a.verFile(s.Name, prev, "nginx.conf")); err == nil {
+				for _, server := range parseNginx(string(conf)) {
+					if len(server.listen) > 0 {
+						prevSpec.SitePort = strings.TrimPrefix(server.listen[0], "*:")
+					}
+					prevSpec.SiteNames = server.names
+					break
+				}
+			}
+		}
+	}
+	if probe, err := a.releaseProbe(&prevSpec, prev); err == nil && (!probe.Unknown || !hasRuntime) {
+		prevSpec.Health = probe.Health
+	}
+	return prevSpec
+}
+
 // switchStatic 切换 current、维护额外链接、reload、可选健康检查；失败切回。
 func (a *Agent) switchStatic(s *proto.AppSpec, id, prev string) (string, string) {
 	if binding := a.readSiteBinding(s.Name); s.NginxInstance != "" && prev != "" && binding.Instance != "" && binding.Instance != s.NginxInstance {
 		return a.switchNginxInstance(s, id, prev, binding)
 	}
-	apply := func(target string) error {
+	prevSpec := a.staticRollbackSpec(s, prev)
+	disabled := s.NginxInstance != "" && exists(filepath.Join(a.appMetaDir(s.Name), "site-disabled"))
+	published := false
+	applySpec := func(spec *proto.AppSpec, target string, saveRuntime, publishNginx bool) error {
 		if target == "" {
-			if err := a.deactivate(s.Name); err != nil {
+			if err := a.deactivate(spec.Name); err != nil {
 				return err
 			}
-		} else if err := a.activate(s, target); err != nil {
+		} else if err := a.activate(spec, target); err != nil {
 			return err
 		}
-		if s.Link != "" && target != "" {
-			want := a.runningDir(s.Name)
-			if got, err := a.Sys.ReadLink(s.Link); err != nil || got != want {
-				if err := os.MkdirAll(filepath.Dir(s.Link), 0o755); err != nil {
+		if spec.Link != "" && target != "" {
+			want := a.runningDir(spec.Name)
+			if got, err := a.Sys.ReadLink(spec.Link); err != nil || got != want {
+				if err := os.MkdirAll(filepath.Dir(spec.Link), 0o755); err != nil {
 					return err
 				}
-				if err := a.Sys.SwitchLink(s.Link, want); err != nil {
+				if err := a.Sys.SwitchLink(spec.Link, want); err != nil {
 					return err
 				}
-				a.info(proto.EvSwitch, s.Name, "%s → %s", s.Link, want)
+				a.info(proto.EvSwitch, spec.Name, "%s → %s", spec.Link, want)
 			}
 		}
-		if s.SiteDir != "" {
+		if spec.SiteDir != "" {
 			if target != "" {
-				if err := a.publishSiteDir(s, a.runningDir(s.Name)); err != nil {
+				if err := a.publishSiteDir(spec, a.runningDir(spec.Name)); err != nil {
 					return err
 				}
-			} else if _, ok := a.readSiteDirRecord(s.Name); ok {
+			} else if _, ok := a.readSiteDirRecord(spec.Name); ok {
 				// 第一次部署失败：网站目录换回接管前的
-				if err := a.restoreSiteDir(s); err != nil {
+				if err := a.restoreSiteDir(spec); err != nil {
 					return err
 				}
 			}
 		}
-		if s.Reload != "" {
-			out, err := a.Sys.Shell(s.Reload, 60*time.Second)
+		if spec.Reload != "" {
+			out, err := a.Sys.Shell(spec.Reload, 60*time.Second)
 			if err != nil {
 				for _, l := range lastLines(out, 8) {
-					a.fail(proto.EvDiag, s.Name, "%s", l)
+					a.fail(proto.EvDiag, spec.Name, "%s", l)
 				}
 				return fmt.Errorf("reload 失败：%v", err)
 			}
-			a.info(proto.EvReload, s.Name, "%s", s.Reload)
+			a.info(proto.EvReload, spec.Name, "%s", spec.Reload)
 		}
-		if s.NginxInstance != "" {
-			return a.publishNginxSite(s, target)
+		if spec.NginxInstance != "" && publishNginx {
+			return a.publishNginxSiteMode(spec, target, saveRuntime)
 		}
 		return nil
 	}
@@ -1101,8 +1139,11 @@ func (a *Agent) switchStatic(s *proto.AppSpec, id, prev string) (string, string)
 			}
 		}
 	}
-	err := apply(id)
+	err := applySpec(s, id, true, true)
 	if err == nil {
+		if s.NginxInstance != "" {
+			published = true
+		}
 		a.info(proto.EvSwitch, s.Name, "running → %s", id)
 		if s.Health.TCP != "" || s.Health.HTTP != "" {
 			err = a.waitProbe(s)
@@ -1121,27 +1162,92 @@ func (a *Agent) switchStatic(s *proto.AppSpec, id, prev string) (string, string)
 	if a.req.NoRollback {
 		return "FAILED", err.Error()
 	}
+	clearSiteBinding := func() error {
+		if rerr := os.Remove(a.siteBindingFile(s.Name)); rerr != nil && !os.IsNotExist(rerr) {
+			return rerr
+		}
+		return nil
+	}
 	if len(old) > 0 {
-		// 旧版本是自带 nginx 运行的：撤下实例里的站点，换回旧版本，再启动原来的服务
-		a.publishNginxSite(s, "")
+		// 旧版本是自带 nginx 运行的：仅当新站点已实际发布到实例时才撤下它并清理绑定，随后换回旧版本、重启原来的服务并校验就绪状态。
+		if published {
+			if rerr := a.publishNginxSiteMode(s, "", false); rerr != nil {
+				a.fail(proto.EvRollback, s.Name, "撤下实例站点失败：%v", rerr)
+				return "ROLLBACK_FAILED", fmt.Sprintf("%v；撤下实例站点失败：%v", err, rerr)
+			}
+			if rerr := clearSiteBinding(); rerr != nil {
+				a.fail(proto.EvRollback, s.Name, "清理实例站点绑定失败：%v", rerr)
+				return "ROLLBACK_FAILED", fmt.Sprintf("%v；清理实例站点绑定失败：%v", err, rerr)
+			}
+		}
 		if prev != "" {
 			if rerr := a.activate(s, prev); rerr != nil {
 				a.fail(proto.EvRollback, s.Name, "切回 %s 失败：%v", prev, rerr)
 				return "ROLLBACK_FAILED", err.Error()
 			}
+		} else if rerr := a.deactivate(s.Name); rerr != nil {
+			a.fail(proto.EvRollback, s.Name, "撤销首次切换失败：%v", rerr)
+			return "ROLLBACK_FAILED", err.Error()
 		}
 		for _, u := range stopped {
 			if rerr := a.Sys.Systemctl("start", u); rerr != nil {
 				a.fail(proto.EvRollback, s.Name, "启动原来的服务 %s 失败：%v", u, rerr)
 				return "ROLLBACK_FAILED", err.Error()
 			}
+			standaloneSpec := proto.AppSpec{Name: s.Name, Unit: u}
+			if prev != "" {
+				if p, perr := a.releaseProbe(&standaloneSpec, prev); perr == nil && !p.Unknown {
+					standaloneSpec.Health = p.Health
+				}
+			}
+			if rerr := a.waitReady(&standaloneSpec, u); rerr != nil {
+				a.diag(&standaloneSpec, u)
+				a.fail(proto.EvRollback, s.Name, "恢复原服务 %s 后健康检查失败：%v", u, rerr)
+				return "ROLLBACK_FAILED", fmt.Sprintf("%v；恢复原服务 %s 失败：%v", err, u, rerr)
+			}
 		}
 		a.info(proto.EvRollback, s.Name, "已切回 %s，仍由原来自带的 nginx 运行", orNone(prev))
 		return "ROLLED_BACK", err.Error()
 	}
-	if rerr := apply(prev); rerr != nil {
+	if prev != "" && disabled {
+		if rerr := applySpec(&prevSpec, prev, false, false); rerr != nil {
+			a.fail(proto.EvRollback, s.Name, "切回 %s 失败：%v", prev, rerr)
+			return "ROLLBACK_FAILED", err.Error()
+		}
+		if published {
+			if rerr := a.publishNginxSiteMode(&prevSpec, "", false); rerr != nil {
+				a.fail(proto.EvRollback, s.Name, "恢复站点停用状态失败：%v", rerr)
+				return "ROLLBACK_FAILED", fmt.Sprintf("%v；恢复站点停用状态失败：%v", err, rerr)
+			}
+		}
+		if rerr := writeFileAtomic(filepath.Join(a.appMetaDir(s.Name), "site-disabled"), []byte("disabled\n"), 0o644); rerr != nil {
+			a.fail(proto.EvRollback, s.Name, "恢复站点停用标记失败：%v", rerr)
+			return "ROLLBACK_FAILED", fmt.Sprintf("%v；恢复站点停用标记失败：%v", err, rerr)
+		}
+		a.info(proto.EvRollback, s.Name, "已切回 %s（保持部署前已停用状态）", prev)
+		return "ROLLED_BACK", err.Error()
+	}
+	if rerr := applySpec(&prevSpec, prev, false, published); rerr != nil {
 		a.fail(proto.EvRollback, s.Name, "切回 %s 失败：%v", orNone(prev), rerr)
 		return "ROLLBACK_FAILED", err.Error()
+	}
+	if prev == "" && published {
+		if rerr := clearSiteBinding(); rerr != nil {
+			a.fail(proto.EvRollback, s.Name, "清理实例站点绑定失败：%v", rerr)
+			return "ROLLBACK_FAILED", fmt.Sprintf("%v；清理实例站点绑定失败：%v", err, rerr)
+		}
+	}
+	checkPrevProbe := prev != "" && (prevSpec.Health.TCP != "" || prevSpec.Health.HTTP != "")
+	if checkPrevProbe && !published && prevSpec.NginxInstance != "" {
+		if in, herr := a.loadHostingInstance(prevSpec.NginxInstance); herr != nil || in == nil || !isRunning(a.Sys.UnitProps(in.Unit)) {
+			checkPrevProbe = false
+		}
+	}
+	if checkPrevProbe {
+		if perr := a.waitProbe(&prevSpec); perr != nil {
+			a.fail(proto.EvRollback, s.Name, "切回 %s 后健康检查失败：%v", prev, perr)
+			return "ROLLBACK_FAILED", fmt.Sprintf("%v；切回 %s 后健康检查失败：%v", err, prev, perr)
+		}
 	}
 	a.info(proto.EvRollback, s.Name, "已切回 %s", orNone(prev))
 	return "ROLLED_BACK", err.Error()
@@ -1212,6 +1318,25 @@ func (a *Agent) waitReady(s *proto.AppSpec, unit string) error {
 			pid0 = p.PID
 		}
 		healthy := p.Active == "active"
+		if healthy && s.Type == proto.TypeDocker {
+			if ctr := dockerContainerName(s); ctr != "" {
+				info, err := a.inspectDockerContainer(ctr)
+				if ok, starting, prob := checkDockerContainerHealth(info, err); !ok {
+					if !starting && info != nil {
+						status := strings.ToLower(strings.TrimSpace(info.State.Status))
+						if (!info.State.Running || (status != "" && status != "running")) && status != "created" && status != "restarting" {
+							a.fail(proto.EvCrash, s.Name, "%s", prob)
+							return errors.New(prob)
+						}
+						if info.State.Health != nil && strings.EqualFold(info.State.Health.Status, "unhealthy") {
+							a.fail(proto.EvFail, s.Name, "%s", prob)
+							return errors.New(prob)
+						}
+					}
+					healthy, lastErr = false, errors.New(prob)
+				}
+			}
+		}
 		if healthy && s.Type == proto.TypeCompose && s.Compose != nil {
 			if _, ok, prob := a.checkComposeHealth(s.Compose, expected); !ok {
 				healthy, lastErr = false, errors.New(prob)

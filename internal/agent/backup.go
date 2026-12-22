@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/captain/ferry/internal/proto"
+	"github.com/captain/ferry/internal/zipx"
 )
 
 // 数据备份（ferry backup）：配置里的 backups 在服务器上打开后，各项有自己的定时器
@@ -131,6 +132,9 @@ func checkedBackupMeta(filePath string) (backupFileMeta, error) {
 		if m.Item != "" && m.Item != filepath.Base(filepath.Dir(filePath)) || m.File != "" && m.File != filepath.Base(filePath) {
 			return backupFileMeta{}, errors.New("元数据中的备份项或文件名不匹配")
 		}
+		if !zipx.IsSHA256(strings.ToLower(m.SHA256)) {
+			return backupFileMeta{}, errors.New("备份元数据缺少有效的 SHA-256 摘要")
+		}
 		return *m, nil
 	}
 	return backupFileMeta{}, nil
@@ -140,16 +144,32 @@ func findItem(items []proto.BackupItem, name string) int {
 	return slices.IndexFunc(items, func(it proto.BackupItem) bool { return it.Name == name })
 }
 
-// 未配置时允许首次部署，已有配置读不出来时不能把零值当成「已关闭」。
+// 未配置时允许首次部署，已有配置读不出来或定时器仍在使用但配置缺失时，不能把零值当成「已关闭」。
 func loadBackupConfig(root string) (backupConfig, error) {
+	return loadBackupConfigWithSys(nil, root)
+}
+
+func loadBackupConfigWithSys(sys System, root string) (backupConfig, error) {
 	p := backupConfigPath(root)
 	var saved struct {
 		backupConfig
 		Enabled *bool `json:"on"` // 严格区分 false、缺失和 null
 	}
 	found, err := readOptionalJSON(p, "备份配置", &saved)
-	if err != nil || !found {
+	if err != nil {
 		return backupConfig{}, err
+	}
+	if !found {
+		if sys != nil {
+			stray, rerr := strayBackupTimers(sys, root)
+			if rerr != nil {
+				return backupConfig{}, rerr
+			}
+			if len(stray) > 0 {
+				return backupConfig{}, fmt.Errorf("备份定时器 %s 仍在使用，配置 %s 缺失，请恢复原文件", stray[0], p)
+			}
+		}
+		return backupConfig{}, nil
 	}
 	if saved.Enabled == nil || (*saved.Enabled && (saved.Project == "" || saved.Target == "")) {
 		return backupConfig{}, fmt.Errorf("备份配置 %s 缺少开关或项目、目标信息，请修复后重试", p)
@@ -259,7 +279,7 @@ func (a *Agent) backup() int {
 			return a.result(proto.CodeBadInput, "备份的名字不对："+it.Name, nil)
 		}
 	}
-	cfg, err := loadBackupConfig(root)
+	cfg, err := loadBackupConfigWithSys(a.Sys, root)
 	if err != nil {
 		switch b.Action {
 		case "list", "verify", "remote", "fetch", "restore", "run":
@@ -327,6 +347,7 @@ func (a *Agent) backup() int {
 				return a.result(proto.CodeFailed, err.Error(), nil)
 			}
 			if !r.OK {
+				a.auditErr = fmt.Sprintf("部署前备份 %s 失败（未部署）", it.Name)
 				return a.result(proto.CodeFailed, fmt.Sprintf("部署前备份 %s 失败：%s（没有部署。不想在部署前备份的话去掉 beforeDeploy，或关闭数据备份）", it.Name, r.Error), nil)
 			}
 			a.info(proto.EvInfo, "", "已备份 %s：%s（%s，%.1f 秒）", it.Name, r.File, sizeText(r.Size), r.Sec)
@@ -375,6 +396,7 @@ func (a *Agent) backup() int {
 		out := a.backupStatus(root, cfg, st, b.Items)
 		out.ManualRuns = runs
 		if len(failed) > 0 {
+			a.auditErr = fmt.Sprintf("备份失败（%d 项失败）", len(failed))
 			return a.result(proto.CodeFailed, "备份失败："+strings.Join(failed, "、"), out)
 		}
 		return a.result(proto.CodeOK, "", out)
@@ -382,6 +404,8 @@ func (a *Agent) backup() int {
 		return a.backupVerify(root, cfg, st, b)
 	case "retry-upload":
 		return a.backupRetryUpload(root, cfg, b)
+	case "keep-local":
+		return a.backupKeepLocal(root, b)
 	case "restore":
 		return a.backupRestore(root, cfg, b)
 	case "remote", "fetch":
@@ -409,7 +433,7 @@ func (a *Agent) backup() int {
 			files = append(listBackupFiles(root, it.Name), files...) // 取回的那份在服务器上了
 		}
 		out := proto.BackupStatus{On: cfg.On, Dir: backupDir(root), Items: []proto.BackupItemStatus{}, Files: files}
-		populateBacklog(root, st, &out)
+		populateBacklog(root, st, &out, nil)
 		return a.result(proto.CodeOK, "", out)
 	case "delete":
 		unlock, err := lockBackup(a.Sys, root)
@@ -435,7 +459,7 @@ func (a *Agent) backup() int {
 		// 主动删除也不能将未送达的记录标为成功。
 		a.info(proto.EvInfo, "", "已删除 %s", p)
 		out := proto.BackupStatus{On: cfg.On, Dir: backupDir(root), Items: []proto.BackupItemStatus{}, Files: listBackupFiles(root, b.Name)}
-		populateBacklog(root, st, &out)
+		populateBacklog(root, st, &out, nil)
 		return a.result(proto.CodeOK, "", out)
 	default:
 		return a.result(proto.CodeBadInput, "未知的操作："+b.Action, nil)
@@ -473,9 +497,40 @@ func calendarText(c string) string {
 	return c
 }
 
+// strayBackupTimers 检查是否存在仍处于启用或运行状态的本目录备份定时器。
+func strayBackupTimers(sys System, root string) ([]string, error) {
+	if sys == nil {
+		return nil, nil
+	}
+	prefix := backupUnitPrefix + rootHash(root) + "-"
+	ents, err := os.ReadDir(sys.UnitDir())
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("无法读取系统单元目录 %s：%w", sys.UnitDir(), err)
+	}
+	var active []string
+	for _, e := range ents {
+		name := e.Name()
+		if strings.HasPrefix(name, prefix) && strings.HasSuffix(name, ".timer") {
+			if monitorTimerInUse(sys.UnitProps(name)) {
+				active = append(active, name)
+			}
+		}
+	}
+	sort.Strings(active)
+	return active, nil
+}
+
 // applyBackup 保存设置，装上开着的各项的定时器、去掉其余的（这个部署目录的）。
 func (a *Agent) applyBackup(root string, cfg backupConfig) error {
-	prev, err := loadBackupConfig(root)
+	unlock, err := lockBackup(a.Sys, root)
+	if err != nil {
+		return fmt.Errorf("等别的备份结束超时：%w", err)
+	}
+	defer unlock()
+	prev, err := loadBackupConfigWithSys(a.Sys, root)
 	if err != nil {
 		return err
 	}
@@ -582,7 +637,14 @@ func (a *Agent) backupStatus(root string, cfg backupConfig, st backupState, req 
 		Dir:   backupDir(root),
 		Items: []proto.BackupItemStatus{},
 	}
-	populateBacklog(root, st, &out)
+	decisions := proto.BackupSpec{Project: cfg.Project, Target: cfg.Target, Items: req}
+	if a.req != nil && a.req.Backup != nil {
+		decisions.Project, decisions.Target = a.req.Backup.Project, a.req.Backup.Target
+	}
+	if len(decisions.Items) == 0 {
+		decisions.Items = cfg.Items
+	}
+	populateBacklog(root, st, &out, &decisions)
 	items := req
 	if cfg.On {
 		items = cfg.Items
@@ -633,18 +695,21 @@ func (a *Agent) backupStatus(root string, cfg backupConfig, st backupState, req 
 			}
 		}
 		if cfg.On {
-			tu := backupUnitBase(root, it.Name) + ".timer"
-			s.TimerError = timerFault(timerProps[tu])
+			managed := findItem(cfg.Items, it.Name) >= 0
 			s.LastScheduled = scheduledSuccess(st, it.Name)
-			if s.TimerError != "" && findItem(cfg.Items, it.Name) >= 0 {
-				out.TimerError += it.Name + " " + s.TimerError + " "
-			}
-			if p, ok := timerProps[tu]; ok && p.NextElapse != "" {
-				s.Next = sdNext(p.NextElapse)
-			} else if p.Load == "" {
-				// 极老或模拟系统未提供 NextElapse 字段时兼容回退
-				if v, err := a.Sys.Shell("systemctl show -p NextElapseUSecRealtime --value "+tu+" 2>/dev/null", 10*time.Second); err == nil {
-					s.Next = sdNext(v)
+			if managed {
+				tu := backupUnitBase(root, it.Name) + ".timer"
+				s.TimerError = timerFault(timerProps[tu])
+				if s.TimerError != "" {
+					out.TimerError += it.Name + " " + s.TimerError + " "
+				}
+				if p, ok := timerProps[tu]; ok && p.NextElapse != "" {
+					s.Next = sdNext(p.NextElapse)
+				} else if p.Load == "" {
+					// 极老或模拟系统未提供 NextElapse 字段时兼容回退
+					if v, err := a.Sys.Shell("systemctl show -p NextElapseUSecRealtime --value "+tu+" 2>/dev/null", 10*time.Second); err == nil {
+						s.Next = sdNext(v)
+					}
 				}
 			}
 			if i := findItem(req, it.Name); i < 0 {
@@ -666,14 +731,14 @@ func (a *Agent) backupStatus(root string, cfg backupConfig, st backupState, req 
 				out.Items = append(out.Items, s)
 			}
 		}
-	}
-	if q, err := loadPendingUploads(root); err == nil {
-		active := req
-		if len(active) == 0 {
-			active = cfg.Items
+	} else {
+		if stray, err := strayBackupTimers(a.Sys, root); err != nil {
+			out.TimerError += err.Error() + " "
+		} else if len(stray) > 0 {
+			out.TimerError += fmt.Sprintf("数据备份已关闭，但定时器 %s 仍在使用 ", strings.Join(stray, "、"))
 		}
-		out.RetryPolicy, out.PolicyChanges = deliveryChanges(q, active)
 	}
+	out.TimerError = strings.TrimSpace(out.TimerError)
 	return out
 }
 
@@ -940,7 +1005,7 @@ func (a *Agent) runBackup(root string, it proto.BackupItem, reason, suffix, prot
 	r.File, r.Size, r.SHA256 = name, info.Size(), hex.EncodeToString(hash.Sum(nil))
 	upload := it.Upload != nil && uploadReasons[reason]
 	if upload {
-		if err := registerUpload(root, it, r); err != nil {
+		if err := registerUploadWithMtime(root, it, r, info.ModTime().UnixNano()); err != nil {
 			return fail(err)
 		}
 	}
@@ -1435,6 +1500,7 @@ func (a *Agent) backupRestore(root string, cfg backupConfig, b *proto.BackupSpec
 		a.info(proto.EvInfo, "", "已备份现在的 %s：%s", it.Name, r.File)
 	} else if !b.Force || b.RestoreID == "" {
 		failure := &proto.BackupRestoreFailure{Code: "snapshot_failed", Target: b.Target, Item: it.Name, File: b.File, SHA256: digest, RestoreID: restoreID}
+		a.auditErr = fmt.Sprintf("恢复前备份 %s 失败（未执行恢复）", it.Name)
 		return a.result(proto.CodeFailed, "恢复前备份现在的数据失败："+r.Error+"（没有恢复。确定不要这份的话加 --force 再恢复）", proto.BackupStatus{RestoreFailure: failure})
 	} else {
 		a.warn(proto.EvInfo, "", "恢复前备份现在的数据失败（%s），照样恢复", r.Error)
@@ -1472,9 +1538,12 @@ func (a *Agent) backupRestore(root string, cfg backupConfig, b *proto.BackupSpec
 	}
 	if err != nil {
 		msg := "恢复失败：" + err.Error()
+		auditMsg := fmt.Sprintf("恢复 %s（%s）失败，详情请核查当前会话或数据库日志", it.Name, it.Kind)
 		if r.OK {
 			msg += "（恢复前的数据在 " + r.File + "）"
+			auditMsg += "（恢复前的数据在 " + r.File + "）"
 		}
+		a.auditErr = auditMsg
 		return a.result(proto.CodeFailed, msg, nil)
 	}
 	a.info(proto.EvInfo, "", "已恢复 %s（%.1f 秒）", it.Name, a.Sys.Now().Sub(start).Seconds())
@@ -1569,13 +1638,14 @@ func (a *Agent) checkRestoreSource(f *os.File, it proto.BackupItem, digest *stri
 
 // BackupRun ferry-backup backup-run <部署目录> <名字>：定时器按时运行。
 func BackupRun(sys System, out io.Writer, root, name string) int {
+	root = filepath.Clean(root)
 	exe, err := os.Executable()
 	if err != nil {
 		fmt.Fprintln(out, err)
 		return 1
 	}
 	a := &Agent{Sys: sys, Out: out, Plain: true, req: &proto.Request{FerryDir: filepath.Dir(exe), Root: root}, appRoots: map[string]string{}}
-	cfg, err := loadBackupConfig(root)
+	cfg, err := loadBackupConfigWithSys(sys, root)
 	if err != nil {
 		fmt.Fprintln(out, err)
 		return 1
@@ -1619,11 +1689,21 @@ func backupProblems(root, project, target string) []proto.MonitorProblem {
 	return backupProblemsAt(root, project, target, nil)
 }
 func backupProblemsAt(root, project, target string, sys System) []proto.MonitorProblem {
-	cfg, err := loadBackupConfig(root)
+	cfg, err := loadBackupConfigWithSys(sys, root)
 	if err != nil {
 		return []proto.MonitorProblem{{Key: "backup-config", Level: "bad", Text: err.Error()}}
 	}
-	if !cfg.On || cfg.Project != project || cfg.Target != target {
+	if !cfg.On {
+		if sys != nil && (cfg.Project == "" || cfg.Project == project) && (cfg.Target == "" || cfg.Target == target) {
+			if stray, rerr := strayBackupTimers(sys, root); rerr != nil {
+				return []proto.MonitorProblem{{Key: "backup-timer-stray", Level: "bad", Text: rerr.Error()}}
+			} else if len(stray) > 0 {
+				return []proto.MonitorProblem{{Key: "backup-timer-stray", Level: "bad", Text: fmt.Sprintf("数据备份已关闭，但定时器 %s 仍在使用", strings.Join(stray, "、"))}}
+			}
+		}
+		return nil
+	}
+	if cfg.Project != project || cfg.Target != target {
 		return nil
 	}
 	st, err := loadBackupState(root)
@@ -1632,7 +1712,7 @@ func backupProblemsAt(root, project, target string, sys System) []proto.MonitorP
 		out = append(out, proto.MonitorProblem{Key: "backup-state", Level: "bad", Text: err.Error()})
 	}
 	var status proto.BackupStatus
-	populateBacklog(root, st, &status)
+	populateBacklog(root, st, &status, nil)
 	if status.QueueError != "" {
 		out = append(out, proto.MonitorProblem{Key: "backup-queue", Level: "bad", Text: status.QueueError})
 	}

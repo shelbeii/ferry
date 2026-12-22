@@ -63,6 +63,10 @@ func (a *Agent) nginxSitePath(s *proto.AppSpec, in *proto.SoftwareInstance) stri
 }
 
 func (a *Agent) publishNginxSite(s *proto.AppSpec, id string) error {
+	return a.publishNginxSiteMode(s, id, true)
+}
+
+func (a *Agent) publishNginxSiteMode(s *proto.AppSpec, id string, saveRuntime bool) error {
 	in, err := a.hostingInstance(s)
 	if err != nil {
 		return err
@@ -88,6 +92,9 @@ func (a *Agent) publishNginxSite(s *proto.AppSpec, id string) error {
 		return err
 	}
 	if id == "" {
+		if os.IsNotExist(readErr) {
+			return nil
+		}
 		if err := os.Remove(file); err != nil && !os.IsNotExist(err) {
 			return err
 		}
@@ -147,12 +154,21 @@ func (a *Agent) publishNginxSite(s *proto.AppSpec, id string) error {
 		return fmt.Errorf("重新加载 nginx 失败，已重新加载原配置：%v", err)
 	}
 	if id != "" {
-		if err := a.saveNginxRuntime(s, id); err != nil {
-			return err
+		rollbackLive := func(cause error) error {
+			revert()
+			if rerr := a.Sys.Systemctl("reload", in.Unit); rerr != nil {
+				return fmt.Errorf("%v；已还原配置文件，但重新加载原配置失败：%v", cause, rerr)
+			}
+			return cause
+		}
+		if saveRuntime || !exists(filepath.Join(a.verMetaDir(s.Name, id), "nginx-runtime.json")) {
+			if err := a.saveNginxRuntime(s, id); err != nil {
+				return rollbackLive(err)
+			}
 		}
 		b, _ := json.Marshal(nginxSiteBinding{Instance: in.Name, File: file})
 		if err := writeFileAtomic(a.siteBindingFile(s.Name), b, 0o644); err != nil {
-			return err
+			return rollbackLive(err)
 		}
 		os.Remove(filepath.Join(a.appMetaDir(s.Name), "site-disabled"))
 		if s.TLS != nil {
@@ -302,7 +318,7 @@ func (a *Agent) nginxSiteStatus(s *proto.AppSpec, st *proto.AppStatus) {
 	}
 	st.Listen = []string{s.SitePort}
 	st.Sites = []proto.Site{{Listen: []string{s.SitePort}, Names: s.SiteNames, File: a.nginxSitePath(s, in)}}
-	if isRunning(p) {
+	if isRunning(p) && (s.Health.TCP != "" || s.Health.HTTP != "") {
 		ok := a.Sys.Probe(s.Health) == nil
 		st.Healthy = &ok
 	}

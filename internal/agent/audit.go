@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -68,7 +70,14 @@ func (a *Agent) auditCmd() int {
 	if err != nil {
 		return a.result(proto.CodeFailed, "读审计记录失败："+err.Error(), nil)
 	}
-	if login := a.loginAudit(q); len(login) > 0 {
+	login, loginErr := a.loginAudit(q)
+	if a.canceled() || (loginErr != nil && errors.Is(loginErr, context.Canceled)) {
+		if loginErr == nil {
+			loginErr = context.Canceled
+		}
+		return a.result(proto.CodeFailed, "读审计记录失败："+loginErr.Error(), nil)
+	}
+	if len(login) > 0 {
 		out = append(out, login...)
 		sort.SliceStable(out, func(i, j int) bool { return out[i].Time.After(out[j].Time) })
 	}
@@ -87,10 +96,10 @@ func auditLimit(limit int) int {
 	return min(limit, 2000)
 }
 
-func (a *Agent) loginAudit(q proto.AuditQuery) []proto.AuditEntry {
+func (a *Agent) loginAudit(q proto.AuditQuery) ([]proto.AuditEntry, error) {
 	var out []proto.AuditEntry
-	_ = a.scanLoginAudit(q, func(e proto.AuditEntry) error { out = append(out, e); return nil })
-	return out
+	err := a.scanLoginAudit(q, func(e proto.AuditEntry) error { out = append(out, e); return nil })
+	return out, err
 }
 
 func (a *Agent) appendAudit(e proto.AuditEntry) error {
@@ -233,7 +242,7 @@ func readAuditWindow(dir string, q proto.AuditQuery, canceled func() bool) ([]pr
 	files := append([]string{filepath.Join(dir, auditFile)}, rotatedAudit(dir)...)
 	for i, p := range files {
 		if canceled != nil && canceled() {
-			break
+			return nil, context.Canceled
 		}
 		remain := need - len(out)
 		if remain <= 0 {
@@ -241,6 +250,9 @@ func readAuditWindow(dir string, q proto.AuditQuery, canceled func() bool) ([]pr
 		}
 		got, older, err := readAuditFileBack(p, q, pre, remain, canceled)
 		if err != nil {
+			if errors.Is(err, context.Canceled) {
+				return nil, err
+			}
 			if os.IsNotExist(err) {
 				continue
 			}
@@ -253,6 +265,9 @@ func readAuditWindow(dir string, q proto.AuditQuery, canceled func() bool) ([]pr
 		if len(out) >= need || older {
 			break
 		}
+	}
+	if canceled != nil && canceled() {
+		return nil, context.Canceled
 	}
 	if offset >= len(out) {
 		return []proto.AuditEntry{}, nil
@@ -376,7 +391,7 @@ func readAuditFileBack(p string, q proto.AuditQuery, pre auditPrefilter, need in
 	ringStart := 0
 	for sc.Scan() {
 		if canceled != nil && canceled() {
-			break
+			return nil, false, context.Canceled
 		}
 		line := sc.Bytes()
 		if !pre.quick(line) {
@@ -407,6 +422,9 @@ func readAuditFileBack(p string, q proto.AuditQuery, pre auditPrefilter, need in
 			ring[ringStart] = e
 			ringStart = (ringStart + 1) % need
 		}
+	}
+	if canceled != nil && canceled() {
+		return nil, false, context.Canceled
 	}
 	if len(ring) == 0 {
 		return nil, older, sc.Err()
@@ -481,7 +499,11 @@ func (a *Agent) auditRun(cmd string, code int) {
 		e.TaskID = a.req.Install.TaskID
 	}
 	if code != proto.CodeOK {
-		e.Result, e.Error = "failed", a.lastMsg
+		msg := a.lastMsg
+		if a.auditErr != "" {
+			msg = a.auditErr
+		}
+		e.Result, e.Error = "failed", msg
 	}
 	if err := a.appendAudit(e); err != nil {
 		fmt.Fprintf(os.Stderr, "ferry-agent：写审计记录失败：%v\n", err)

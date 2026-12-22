@@ -542,6 +542,109 @@ func dockerContainerName(s *proto.AppSpec) string {
 	return name
 }
 
+// parseDockerContainerFromUnit 从 Ferry 生成的 systemd 单元中提取 docker run --name 后的容器名。
+func parseDockerContainerFromUnit(unitBytes []byte) string {
+	for _, l := range strings.Split(string(unitBytes), "\n") {
+		l = strings.TrimSpace(l)
+		if !strings.HasPrefix(l, "ExecStart=") {
+			continue
+		}
+		if !strings.Contains(l, "docker") || !strings.Contains(l, " run ") {
+			continue
+		}
+		fields := strings.Fields(strings.TrimPrefix(l, "ExecStart="))
+		for i := 0; i < len(fields)-1; i++ {
+			if fields[i] == "--name" {
+				return strings.Trim(fields[i+1], `"'`)
+			}
+		}
+	}
+	return ""
+}
+
+// installedRuntimeSpec 根据目标版本实际落盘的元数据与单元文件解析其真实运行态（容器/非容器、Compose 项目、Docker 容器名），
+// 避免跨类型变更失败回滚、手工回滚或未部署新配置查状态时误用新配置的容器类型或新容器名。
+func (a *Agent) installedRuntimeSpec(s *proto.AppSpec, id string, unitBytes []byte) (proto.AppSpec, error) {
+	spec := *s
+	if id == "" {
+		return spec, nil
+	}
+	if len(unitBytes) == 0 {
+		if b, err := os.ReadFile(a.verFile(s.Name, id, "unit.service")); err == nil {
+			unitBytes = b
+		} else if s.Unit != "" {
+			if b, err := os.ReadFile(a.unitPath(s.Unit)); err == nil {
+				unitBytes = b
+			}
+		}
+	}
+	if exists(a.verFile(s.Name, id, composeCheckFile)) {
+		spec.Type = proto.TypeCompose
+		spec.Docker = nil
+		cs, err := a.installedComposeSpec(&spec, id)
+		if err != nil {
+			return spec, err
+		}
+		spec.Compose = cs
+		return spec, nil
+	}
+	if hdr := parseComposeUnitHeader(unitBytes); hdr.Project != "" {
+		spec.Type = proto.TypeCompose
+		spec.Docker = nil
+		var cp proto.ComposeSpec
+		if s.Compose != nil && s.Compose.Project == hdr.Project {
+			cp = *s.Compose
+		} else {
+			cp = hdr
+		}
+		cp.Project = hdr.Project
+		spec.Compose = &cp
+		return spec, nil
+	}
+	dm := a.readDockerImageMeta(s.Name, id)
+	unitCtr := parseDockerContainerFromUnit(unitBytes)
+	isDockerRelease := (dm != nil && len(dm.Services) == 0 && (dm.ImageID != "" || dm.AnchorTag != "" || dm.Container != "")) || unitCtr != ""
+	if isDockerRelease {
+		spec.Type = proto.TypeDocker
+		spec.Compose = nil
+		var ds proto.DockerSpec
+		if s.Docker != nil {
+			ds = *s.Docker
+		}
+		switch {
+		case dm != nil && dm.Container != "":
+			ds.Container = dm.Container
+		case unitCtr != "":
+			if spec.ZD != nil {
+				if spec.Unit == spec.ZD.Slots[1].Unit {
+					ds.Container = strings.TrimSuffix(unitCtr, "-b")
+				} else {
+					ds.Container = strings.TrimSuffix(unitCtr, "-a")
+				}
+			} else {
+				ds.Container = unitCtr
+			}
+		}
+		spec.Docker = &ds
+		return spec, nil
+	}
+	if proto.IsContainer(spec.Type) && len(unitBytes) > 0 {
+		// 实装版本既无 compose/docker 元数据，其单元文件也不含容器启动命令：按非容器服务处理。
+		spec.Type = proto.TypeBinary
+		spec.Docker = nil
+		spec.Compose = nil
+		return spec, nil
+	}
+	if spec.Type == proto.TypeCompose && spec.Compose != nil {
+		cs, err := a.installedComposeSpec(&spec, id)
+		if err != nil {
+			return spec, err
+		}
+		spec.Compose = cs
+	}
+	return spec, nil
+}
+
 // parseNumericUser 解析容器的 --user（如 "1000"、"1000:1000"），仅当为纯数字 UID 时返回 ok=true。
 func parseNumericUser(u string) (uid, gid int, ok bool) {
 	u = strings.TrimSpace(u)
@@ -931,10 +1034,15 @@ func (a *Agent) placeDockerRelease(s *proto.AppSpec, rel proto.ReleaseSpec, stag
 	if localID == "" && dr.FastPath {
 		localID = dr.ImageID
 	}
+	containerName := ""
+	if s.Docker != nil {
+		containerName = s.Docker.Container
+	}
 	dm := &proto.ReleaseDockerMeta{
 		ImageID:      img.ID,
 		LocalImageID: localID,
 		AnchorTag:    anchorTag,
+		Container:    containerName,
 		SourceImage:  dr.SourceImage,
 		Transfer:     dr.Transfer,
 		Arch:         img.Arch,
@@ -1150,6 +1258,34 @@ func (a *Agent) inspectDockerContainer(name string) (*dockerContainerInfo, error
 		return nil, err
 	}
 	return &info, nil
+}
+
+// checkDockerContainerHealth 校验单个 Docker 容器的实际运行与健康状态。
+// starting 返回 true 表示容器正在运行但内建 HEALTHCHECK 尚处于启动宽限期（starting）。
+func checkDockerContainerHealth(info *dockerContainerInfo, err error) (ok, starting bool, problem string) {
+	if err != nil || info == nil {
+		return false, false, "无法确认容器运行状态"
+	}
+	status := strings.ToLower(strings.TrimSpace(info.State.Status))
+	if !info.State.Running || (status != "" && status != "running") {
+		if info.State.OOMKilled {
+			return false, false, fmt.Sprintf("容器已因 OOM 退出（%s，退出码 %d）", info.State.Status, info.State.ExitCode)
+		}
+		return false, false, fmt.Sprintf("容器未运行（%s，退出码 %d）", info.State.Status, info.State.ExitCode)
+	}
+	if info.State.Health != nil {
+		switch strings.ToLower(strings.TrimSpace(info.State.Health.Status)) {
+		case "", "none", "healthy":
+			return true, false, ""
+		case "starting":
+			return false, true, "容器健康检查启动中（starting）"
+		case "unhealthy":
+			return false, false, "容器健康检查未通过（unhealthy）"
+		default:
+			return false, false, fmt.Sprintf("容器健康状态异常（%s）", info.State.Health.Status)
+		}
+	}
+	return true, false, ""
 }
 
 // inspectDockerContainers 批量一次 docker inspect 查询多个容器信息，避免多容器应用 status() 反复启动子进程。

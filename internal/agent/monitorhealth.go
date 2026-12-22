@@ -97,7 +97,7 @@ func (a *Agent) releaseProbe(s *proto.AppSpec, id string) (appHealth, error) {
 
 func (a *Agent) currentProbe(s *proto.AppSpec, id string) (appHealth, error) {
 	unknown := appHealth{Unit: s.Unit, Unknown: true}
-	if id != a.current(s.Name) {
+	if id == "" || id != a.current(s.Name) {
 		return unknown, nil
 	}
 	info, found, err := readProbe(healthFile(a.meta(), s.Name))
@@ -122,7 +122,7 @@ func (a *Agent) preserveProbe(s *proto.AppSpec, id string, p appHealth) error {
 // healthOf 这个单元平时要通过的健康检查：先看部署时记下的，没有再看打开告警时 Ferry 传来的。
 func healthOf(e monitorEntry, app, unit string) (proto.Health, bool) {
 	var h appHealth
-	if readJSON(healthFile(filepath.Join(e.Root, dirMeta), app), &h) && h.Unit == unit {
+	if readJSON(healthFile(filepath.Join(e.Root, dirMeta), app), &h) && h.Unit == unit && !h.Unknown {
 		return h.Health, h.Health.TCP != "" || h.Health.HTTP != ""
 	}
 	for _, x := range e.Apps {

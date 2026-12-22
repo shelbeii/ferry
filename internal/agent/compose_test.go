@@ -368,3 +368,33 @@ func TestComposeCompletionAndReplicaGate(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestComposeServiceTailFollowUsesResolvedProject(t *testing.T) {
+	f := newFake(t)
+	a := &Agent{Sys: f, Out: io.Discard, req: &proto.Request{Root: f.root}}
+	if err := os.MkdirAll(a.verMetaDir("stack", id1), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(a.releaseDir("stack", id1), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.writeRunning("stack", id1); err != nil {
+		t.Fatal(err)
+	}
+	chk, _ := json.Marshal(composeReleaseCheck{Project: "installed-proj", Files: []string{"docker-compose.yml"}})
+	if err := os.WriteFile(a.verFile("stack", id1, composeCheckFile), chk, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.shellOut = map[string]string{
+		"docker compose -p 'installed-proj' logs --no-color --timestamps --tail 20 -- 'web' 2>&1": "2026-12-22T01:00:00Z ok\n",
+	}
+	s := &proto.AppSpec{Name: "stack", Type: proto.TypeCompose, Unit: "demo-stack.service", Compose: &proto.ComposeSpec{Project: "next-proj"}}
+	tail, err := a.composeServiceTail(s, "web", proto.LogRun{Current: true}, 20, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantFollow := "docker compose -p 'installed-proj' logs --no-color --timestamps -f --tail 0 -- 'web'"
+	if tail.Follow != wantFollow {
+		t.Fatalf("Follow=%q want=%q", tail.Follow, wantFollow)
+	}
+}

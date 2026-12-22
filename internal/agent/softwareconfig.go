@@ -811,7 +811,7 @@ func (a *Agent) checkAppliedService(it proto.Software) (string, error) {
 				return "", errors.New("无法读取容器状态，请检查容器和日志")
 			}
 			switch strings.TrimSpace(out) {
-			case "running", "running healthy":
+			case "running", "running healthy", "running none":
 			case "running starting":
 				pending = "容器已启动，健康检查仍在进行，请稍后核对"
 			case "running unhealthy":

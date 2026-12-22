@@ -237,20 +237,44 @@ func (a *Agent) deliverNotices(entries []monitorEntry, pending map[string][]pend
 					}
 				}
 			}
+			droppedNow := map[string]bool{}
 			for id, name := range pn.Remaining {
 				if attempted[id] {
 					continue
 				}
-				if _, reused := results[name]; reused {
-					name += "（原渠道）"
-				}
+				key := uniqueDroppedKey(results, pn.Dropped, name)
 				msg := "渠道已移除，未送达"
 				if expired {
 					msg = "超过 24 小时，未送达"
 				}
-				errs = append(errs, name+"："+msg)
-				results[name] = msg
+				errs = append(errs, key+"："+msg)
+				results[key] = msg
+				if !expired {
+					if pn.Dropped == nil {
+						pn.Dropped = map[string]string{}
+					}
+					pn.Dropped[key] = msg
+					droppedNow[key] = true
+				}
 				delete(pn.Remaining, id)
+			}
+			// 若先前已有被移除的渠道永久未送达，剩余渠道补发成功时仍需在事件记录中明确体现部分未送达；
+			// 即使现存渠道后来改成了同名的名称，也要区分展示，不能覆盖已移除渠道的失败记录。
+			if len(pn.Remaining) == 0 && len(pn.Dropped) > 0 {
+				names := make([]string, 0, len(pn.Dropped))
+				for name := range pn.Dropped {
+					names = append(names, name)
+				}
+				sort.Strings(names)
+				for _, name := range names {
+					if droppedNow[name] {
+						continue
+					}
+					key := uniqueResultKey(results, name)
+					reason := pn.Dropped[name]
+					results[key] = reason
+					errs = append(errs, key+"："+reason)
+				}
 			}
 			if len(results) == 0 {
 				errs = append(errs, "没有可用的告警渠道，未送达")
@@ -265,4 +289,31 @@ func (a *Agent) deliverNotices(entries []monitorEntry, pending map[string][]pend
 		}
 	}
 	return next
+}
+
+func uniqueResultKey(results map[string]string, name string) string {
+	return uniqueDroppedKey(results, nil, name)
+}
+
+func uniqueDroppedKey(results, dropped map[string]string, name string) string {
+	taken := func(k string) bool {
+		if _, ok := results[k]; ok {
+			return true
+		}
+		_, ok := dropped[k]
+		return ok
+	}
+	if !taken(name) {
+		return name
+	}
+	cand := name + "（原渠道）"
+	if !taken(cand) {
+		return cand
+	}
+	for n := 2; ; n++ {
+		cand = fmt.Sprintf("%s（原渠道 %d）", name, n)
+		if !taken(cand) {
+			return cand
+		}
+	}
 }

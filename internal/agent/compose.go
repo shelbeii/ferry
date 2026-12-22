@@ -347,7 +347,66 @@ func (a *Agent) placeComposeRelease(s *proto.AppSpec, rel proto.ReleaseSpec, sta
 	if err := os.WriteFile(filepath.Join(metaDir, proto.DockerImageMetaFile), append(b, '\n'), 0o644); err != nil {
 		return nil, fmt.Errorf("写入 %s 失败：%w", proto.DockerImageMetaFile, err)
 	}
+	// 保存与当前版本绑定的 Compose 就绪检查配置（不含环境变量与密钥），供状态检查与回滚按实装版本核对。
+	chk := composeReleaseCheck{
+		Project:            s.Compose.Project,
+		Files:              append([]string(nil), s.Compose.Files...),
+		Profiles:           append([]string(nil), s.Compose.Profiles...),
+		OneShotServices:    append([]string(nil), s.Compose.OneShotServices...),
+		CompletionServices: append([]string(nil), s.Compose.CompletionServices...),
+		OptionalServices:   append([]string(nil), s.Compose.OptionalServices...),
+		AllServices:        append([]string(nil), s.Compose.AllServices...),
+	}
+	if err := saveJSON0600(filepath.Join(metaDir, composeCheckFile), chk); err != nil {
+		return nil, fmt.Errorf("写入 %s 失败：%w", composeCheckFile, err)
+	}
 	return dm, nil
+}
+
+const composeCheckFile = "compose-check.json"
+
+type composeReleaseCheck struct {
+	Project            string   `json:"project,omitempty"`
+	Files              []string `json:"files,omitempty"`
+	Profiles           []string `json:"profiles,omitempty"`
+	OneShotServices    []string `json:"oneShotServices,omitempty"`
+	CompletionServices []string `json:"completionServices,omitempty"`
+	OptionalServices   []string `json:"optionalServices,omitempty"`
+	AllServices        []string `json:"allServices,omitempty"`
+}
+
+func (a *Agent) installedComposeSpec(s *proto.AppSpec, id string) (*proto.ComposeSpec, error) {
+	if id == "" {
+		id = a.current(s.Name)
+	}
+	if id == "" {
+		return s.Compose, nil
+	}
+	var chk composeReleaseCheck
+	found, err := readOptionalJSON(a.verFile(s.Name, id, composeCheckFile), "Compose 检查记录", &chk)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return s.Compose, nil
+	}
+	if strings.TrimSpace(chk.Project) == "" || len(chk.Files) == 0 {
+		return nil, fmt.Errorf("版本 %s 的 Compose 检查记录不完整", id)
+	}
+	var cp proto.ComposeSpec
+	if s.Compose != nil {
+		cp = *s.Compose
+	}
+	cp.Project = chk.Project
+	cp.Files = chk.Files
+	cp.Profiles = chk.Profiles
+	cp.OneShotServices = chk.OneShotServices
+	cp.CompletionServices = chk.CompletionServices
+	cp.OptionalServices = chk.OptionalServices
+	if len(chk.AllServices) > 0 {
+		cp.AllServices = chk.AllServices
+	}
+	return &cp, nil
 }
 
 func buildComposeCommand(c *proto.ComposeSpec, dir string) string {
@@ -597,24 +656,28 @@ func (a *Agent) composeDiagHints(s *proto.AppSpec) []string {
 func (a *Agent) composeRuntimeDetails(s *proto.AppSpec, f *infoFields, r *proto.AppInfo) {
 	f.add("运行环境", "Docker Compose 栈")
 	if s.Compose != nil {
-		f.add("Compose 项目名", s.Compose.Project)
-		if len(s.Compose.Files) > 0 {
-			f.add("Compose 文件", strings.Join(s.Compose.Files, "、"))
+		cs := s.Compose
+		if installed, err := a.installedComposeSpec(s, a.current(s.Name)); err == nil && installed != nil {
+			cs = installed
 		}
-		if len(s.Compose.Profiles) > 0 {
-			f.add("启用 Profiles", strings.Join(s.Compose.Profiles, "、"))
+		f.add("Compose 项目名", cs.Project)
+		if len(cs.Files) > 0 {
+			f.add("Compose 文件", strings.Join(cs.Files, "、"))
 		}
-		if len(s.Compose.OneShotServices) > 0 {
-			f.add("允许退出的服务", strings.Join(s.Compose.OneShotServices, "、"))
+		if len(cs.Profiles) > 0 {
+			f.add("启用 Profiles", strings.Join(cs.Profiles, "、"))
 		}
-		if len(s.Compose.CompletionServices) > 0 {
-			f.add("须完成的服务", strings.Join(s.Compose.CompletionServices, "、"))
+		if len(cs.OneShotServices) > 0 {
+			f.add("允许退出的服务", strings.Join(cs.OneShotServices, "、"))
 		}
-		if len(s.Compose.OptionalServices) > 0 {
-			f.add("可选服务", strings.Join(s.Compose.OptionalServices, "、"))
+		if len(cs.CompletionServices) > 0 {
+			f.add("须完成的服务", strings.Join(cs.CompletionServices, "、"))
 		}
-		if len(s.Compose.SecretsServices) > 0 {
-			f.add("密钥注入服务", strings.Join(s.Compose.SecretsServices, "、"))
+		if len(cs.OptionalServices) > 0 {
+			f.add("可选服务", strings.Join(cs.OptionalServices, "、"))
+		}
+		if len(cs.SecretsServices) > 0 {
+			f.add("密钥注入服务", strings.Join(cs.SecretsServices, "、"))
 		}
 	}
 	if cur := a.current(s.Name); cur != "" {
@@ -660,19 +723,25 @@ var reComposeService = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 
 // composeServiceTail 读取 Compose 栈内指定子服务的容器日志末尾 n 行（可选按 run.Start 限定本次运行起始时间）。
 func (a *Agent) composeServiceTail(s *proto.AppSpec, service string, run proto.LogRun, n int, follow bool) (proto.LogTail, error) {
-	if s.Type != proto.TypeCompose || s.Compose == nil || strings.TrimSpace(s.Compose.Project) == "" {
-		return proto.LogTail{}, fmt.Errorf("service 参数仅支持 Docker Compose 应用")
-	}
 	if !reComposeService.MatchString(service) {
 		return proto.LogTail{}, fmt.Errorf("Compose 子服务名无效：%q", service)
-	}
-	if len(s.Compose.AllServices) > 0 && !slices.Contains(s.Compose.AllServices, service) {
-		return proto.LogTail{}, fmt.Errorf("Compose 应用 %s 中没有子服务 %q（可用：%s）", s.Name, service, strings.Join(s.Compose.AllServices, "、"))
 	}
 	if !run.Current {
 		return proto.LogTail{}, fmt.Errorf("按子服务查看容器日志仅支持当前运行版本；查看历史运行日志请不指定 service")
 	}
-	cmd := fmt.Sprintf("docker compose -p %s logs --no-color --timestamps --tail %d", shellQuote(s.Compose.Project), n)
+	cur := a.current(s.Name)
+	runtimeSpec, err := a.installedRuntimeSpec(s, cur, nil)
+	if err != nil {
+		return proto.LogTail{}, err
+	}
+	if runtimeSpec.Type != proto.TypeCompose || runtimeSpec.Compose == nil || strings.TrimSpace(runtimeSpec.Compose.Project) == "" {
+		return proto.LogTail{}, fmt.Errorf("service 参数仅支持 Docker Compose 应用")
+	}
+	cs := runtimeSpec.Compose
+	if len(cs.AllServices) > 0 && !slices.Contains(cs.AllServices, service) {
+		return proto.LogTail{}, fmt.Errorf("Compose 应用 %s 中没有子服务 %q（可用：%s）", s.Name, service, strings.Join(cs.AllServices, "、"))
+	}
+	cmd := fmt.Sprintf("docker compose -p %s logs --no-color --timestamps --tail %d", shellQuote(cs.Project), n)
 	if !run.Start.IsZero() {
 		cmd += " --since " + shellQuote(run.Start.Truncate(time.Second).UTC().Format(time.RFC3339))
 	}
@@ -690,7 +759,7 @@ func (a *Agent) composeServiceTail(s *proto.AppSpec, service string, run proto.L
 		Text: proto.LogText{File: service, Lines: lines, Truncated: len(lines) >= n},
 	}
 	if follow {
-		res.Follow = fmt.Sprintf("docker compose -p %s logs --no-color --timestamps -f --tail 0 -- %s", shellQuote(s.Compose.Project), shellQuote(service))
+		res.Follow = fmt.Sprintf("docker compose -p %s logs --no-color --timestamps -f --tail 0 -- %s", shellQuote(cs.Project), shellQuote(service))
 	}
 	return res, nil
 }
@@ -701,6 +770,10 @@ func unitComposeInfo(unitPath string) (c proto.ComposeSpec) {
 	if err != nil {
 		return c
 	}
+	return parseComposeUnitHeader(b)
+}
+
+func parseComposeUnitHeader(b []byte) (c proto.ComposeSpec) {
 	for i, l := range strings.Split(string(b), "\n") {
 		if i > 3 {
 			break

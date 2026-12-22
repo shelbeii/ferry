@@ -33,6 +33,7 @@ const monitorUnit = "ferry-monitor"
 
 type monitorEntry struct {
 	proto.MonitorSpec
+	EnabledAt     time.Time `json:"enabledAt,omitzero"`
 	Root          string    `json:"root"`
 	SilenceUntil  time.Time `json:"silenceUntil,omitzero"`
 	SilenceReason string    `json:"silenceReason,omitempty"`
@@ -50,6 +51,7 @@ type noticeLine struct {
 type pendingNotice struct {
 	Keys      []string          `json:"keys,omitempty"`      // 与 Lines 一一对应，旧版只有 Lines
 	Remaining map[string]string `json:"remaining,omitempty"` // 渠道标识 → 名称，不保存凭据
+	Dropped   map[string]string `json:"dropped,omitempty"`   // 已移除/永久放弃的渠道名 → 原因
 	Attempts  int               `json:"attempts,omitempty"`
 	Next      time.Time         `json:"next,omitzero"`
 	Action    string            `json:"action"` // alert | recovered
@@ -114,7 +116,7 @@ func (a *Agent) loadMonitor() (monitorConfig, monitorState, error) {
 	}
 	if !found {
 		// 定时器仍在运行时丢了配置，也不能当作从未启用。
-		if p := a.Sys.UnitProps(monitorUnit + ".timer"); isRunning(p) || p.Enabled == "enabled" || p.Enabled == "enabled-runtime" {
+		if monitorTimerInUse(a.Sys.UnitProps(monitorUnit + ".timer")) {
 			return monitorConfig{}, monitorState{}, fmt.Errorf("监控定时器仍在使用，配置 %s 缺失，请恢复原文件", path)
 		}
 	} else if c.Entries == nil {
@@ -221,7 +223,7 @@ func (a *Agent) monitor() int {
 		if m.PingURL != "" && !validPingURL(m.PingURL) {
 			return a.result(proto.CodeBadInput, "心跳地址要以 http:// 或 https:// 开头", nil)
 		}
-		e := monitorEntry{MonitorSpec: *m, Root: a.req.Root}
+		e := monitorEntry{MonitorSpec: *m, Root: a.req.Root, EnabledAt: a.Sys.Now()}
 		e.Action = ""
 		e.IntervalMin = clamp(e.IntervalMin, 5, 1, 1440)
 		e.DiskPct = clamp(e.DiskPct, 90, 50, 99)
@@ -263,6 +265,11 @@ func (a *Agent) monitor() int {
 				if actual, _, readErr := a.loadMonitor(); readErr == nil {
 					err = errors.Join(err, a.installMonitorTimer(actual))
 				}
+				return a.result(proto.CodeFailed, err.Error(), nil)
+			}
+		} else if cfg.Entries != nil && len(cfg.Entries) == 0 && monitorTimerInUse(a.Sys.UnitProps(monitorUnit+".timer")) {
+			// 只有成功读取了空配置才可清理残留。配置缺失、损坏由 loadMonitor 拦截。
+			if err := a.installMonitorTimer(cfg); err != nil {
 				return a.result(proto.CodeFailed, err.Error(), nil)
 			}
 		}
@@ -349,11 +356,31 @@ func channelNames(cs []proto.MonitorChannel) string {
 func (a *Agent) monitorStatus(cfg monitorConfig, st monitorState, key string) proto.MonitorStatus {
 	now := a.Sys.Now()
 	out := proto.MonitorStatus{Problems: []proto.MonitorProblem{}, LastRun: st.LastRun}
+	if cfg.Entries != nil && len(cfg.Entries) == 0 && monitorTimerInUse(a.Sys.UnitProps(monitorUnit+".timer")) {
+		out.TimerError = "没有启用监控的项目，但监控定时器仍在使用，请重试关闭"
+	}
 	project, target, _ := strings.Cut(key, "/")
 	for _, e := range cfg.Entries {
 		if entryKey(e.Project, e.Target) == key {
 			out.On, out.IntervalMin, out.DiskPct, out.CertDays = true, e.IntervalMin, e.DiskPct, e.CertDays
-			out.TimerError = timerFault(a.Sys.UnitProps(monitorUnit + ".timer"))
+			p := a.Sys.UnitProps(monitorUnit + ".timer")
+			out.TimerError = timerFault(p)
+			if out.TimerError == "" {
+				out.Next = monitorNext(p, now, sinceBoot)
+				base := st.LastRun
+				if e.EnabledAt.After(base) {
+					base = e.EnabledAt
+				}
+				if base.IsZero() {
+					if fi, err := os.Stat(filepath.Join(a.monitorDir(), "config.json")); err == nil {
+						base = fi.ModTime()
+					}
+				}
+				interval := time.Duration(monitorInterval(cfg)) * time.Minute
+				if !base.IsZero() && now.After(base.Add(interval+max(interval, 2*time.Minute))) {
+					out.TimerError = "监控检查已逾期，请检查定时器和监控服务日志"
+				}
+			}
 			out.InodePct = clamp(e.InodePct, 90, 50, 99)
 			out.AllMounts = e.AllMounts
 			out.MemPct, out.LoadX, out.PingURL = clamp(e.MemPct, 90, 50, 99), clamp(e.LoadX, 2, 1, 100), e.PingURL
@@ -384,15 +411,40 @@ func (a *Agent) monitorStatus(cfg monitorConfig, st monitorState, key string) pr
 	return out
 }
 
+func monitorTimerInUse(p UnitProps) bool {
+	return isRunning(p) || p.Enabled == "enabled" || p.Enabled == "enabled-runtime"
+}
+
+func monitorNext(p UnitProps, now time.Time, readUptime func() (time.Duration, bool)) string {
+	if next := sdNext(p.NextElapse); next != "" {
+		return next
+	}
+	if us, ok := sdTimespan(p.NextMonotonic); ok && us > 0 {
+		if uptime, ok := readUptime(); ok {
+			return now.Add(time.Duration(us)*time.Microsecond - uptime).Local().Format("Mon 2006-01-02 15:04:05 MST")
+		}
+	}
+	return ""
+}
+
+func monitorInterval(cfg monitorConfig) int {
+	interval := 1440
+	for _, e := range cfg.Entries {
+		interval = min(interval, clamp(e.IntervalMin, 5, 1, 1440))
+	}
+	return interval
+}
+
 // installMonitorTimer 装上（或去掉）定时器：间隔取各项目里最短的。没有项目开着就停掉。
 func (a *Agent) installMonitorTimer(cfg monitorConfig) error {
 	if len(cfg.Entries) == 0 {
+		p := a.Sys.UnitProps(monitorUnit + ".timer")
+		if !monitorTimerInUse(p) && !exists(a.unitPath(monitorUnit+".timer")) {
+			return nil
+		}
 		return a.disableTimer(monitorUnit + ".timer")
 	}
-	interval := 1440
-	for _, e := range cfg.Entries {
-		interval = min(interval, e.IntervalMin)
-	}
+	interval := monitorInterval(cfg)
 	bin, err := a.selfCopy(monitorUnit)
 	if err != nil {
 		return err
@@ -869,10 +921,13 @@ func (a *Agent) monitorRun(send func([]proto.MonitorChannel, notify.Event) map[s
 	for k, p := range st.Problems {
 		if _, ok := current[k]; !ok {
 			ek, key, _ := strings.Cut(k, "|")
-			// 历史读不到时无法判断上次失败的备份是否恢复，保留原告警和静默状态。
+			// 历史或队列读不到时无法判断上次失败/逾期/待补传的备份是否恢复，保留原告警和静默状态。
 			_, badConfig := current[ek+"|backup-config"]
 			_, badState := current[ek+"|backup-state"]
-			if (badConfig && strings.HasPrefix(key, "backup")) || (badState && strings.HasPrefix(key, "backup:")) {
+			_, badQueue := current[ek+"|backup-queue"]
+			if (badConfig && strings.HasPrefix(key, "backup")) ||
+				(badState && (strings.HasPrefix(key, "backup:") || strings.HasPrefix(key, "backup-overdue:") || strings.HasPrefix(key, "backup-calendar:"))) ||
+				(badQueue && strings.HasPrefix(key, "backup-upload:")) {
 				current[k] = p
 				if st.Suppressed[k] {
 					suppressed[k] = true

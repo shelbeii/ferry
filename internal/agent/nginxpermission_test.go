@@ -17,6 +17,7 @@ type nginxPermissionSys struct {
 	checks     []string
 	owners     map[string][2]int
 	badHealth  bool
+	failHTTP   string
 	probedHTTP string
 }
 
@@ -44,7 +45,7 @@ func (f *nginxPermissionSys) Lchown(file string, uid, gid int) error {
 
 func (f *nginxPermissionSys) Probe(h proto.Health) error {
 	f.probedHTTP = h.HTTP
-	if f.badHealth {
+	if f.badHealth && (f.failHTTP == "" || h.HTTP == f.failHTTP) {
 		return errors.New("new site unhealthy")
 	}
 	return f.fakeSys.Probe(h)
@@ -92,9 +93,12 @@ func TestNginxMoveRollbackRestoresLogOwner(t *testing.T) {
 		}
 		return nil, os.ErrNotExist
 	}
-	sys := &nginxPermissionSys{fakeSys: f, owners: map[string][2]int{}, badHealth: true}
+	sys := &nginxPermissionSys{fakeSys: f, owners: map[string][2]int{}, badHealth: true, failHTTP: "http://127.0.0.1:45124/"}
 	a.Sys = sys
 	s.NginxInstance = next.Name
+	s.SitePort = "45124"
+	s.Health.HTTP = "http://127.0.0.1:45124/"
+	s.NginxConf = ManagedMarker + "\nserver { listen 45124; root /site; }\n"
 	s.Health.TimeoutSec = 1
 	r := execConfigured(t, a, "deploy", f.stage(t, []proto.AppSpec{s}, id2, map[string][]byte{s.Name: []byte("v2")}))
 	if r.code == 0 || !r.has(proto.EvRollback, "已恢复 Nginx "+old.Name) || a.readSiteBinding(s.Name).Instance != old.Name || f.current(s.Name) != id1 {

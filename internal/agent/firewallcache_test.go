@@ -107,6 +107,60 @@ func TestFirewallCacheCrossProcessInvalidation(t *testing.T) {
 	}
 }
 
+// 等到请求确实进入共享扫描的等待分支，再释放发起者。
+type fwWaitingContext struct {
+	context.Context
+	once    sync.Once
+	waiting chan struct{}
+}
+
+func (c *fwWaitingContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.waiting) })
+	return c.Context.Done()
+}
+
+func TestFirewallCacheCancelledLeader(t *testing.T) {
+	for _, runtimeOnly := range []bool{true, false} {
+		cache := &fwCache{}
+		started := make(chan struct{})
+		ctx, cancel := context.WithCancel(t.Context())
+		leader := make(chan *fwState, 1)
+		go func() {
+			leader <- cache.scanShared(ctx, runtimeOnly, "", func() *fwState {
+				close(started)
+				<-ctx.Done()
+				// 被取消的命令也可能拼出一个非空的、不完整的状态。
+				return &fwState{Firewall: proto.Firewall{Kind: "incomplete"}}
+			})
+		}()
+		<-started
+		f := newFake(t)
+		wait := &fwWaitingContext{Context: t.Context(), waiting: make(chan struct{})}
+		a := &Agent{Sys: ctxSys{System: f, ctx: wait}, fw: cache, Out: io.Discard, req: &proto.Request{Root: f.root, FerryDir: f.root}}
+		next := make(chan *fwState, 1)
+		go func() { next <- a.firewallState(runtimeOnly) }()
+		select {
+		case <-wait.waiting:
+		case <-time.After(2 * time.Second):
+			cancel()
+			t.Fatal("未合并扫描")
+		}
+		cancel()
+		if st := <-leader; st != nil {
+			t.Error("发起者收到了取消后的扫描结果")
+		}
+		select {
+		case st := <-next:
+			got, _, ok := cache.lookup(runtimeOnly, "")
+			if st == nil || st.Kind == "incomplete" || !ok || got != st {
+				t.Errorf("仍在等待的请求未获得新扫描结果，缓存命中=%v", ok)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("等待者未结束")
+		}
+	}
+}
+
 func TestStatusFWMarkRespectsTimeoutAndCancel(t *testing.T) {
 	oldWait := statusFWWait
 	statusFWWait = 60 * time.Millisecond

@@ -19,6 +19,7 @@ type zdPending struct {
 	Slot, Port, OldPort            int
 	Started                        time.Time
 	Finishing                      bool
+	OldActiveZD                    bool
 }
 
 func (a *Agent) zdPendingFile(app string) string {
@@ -75,8 +76,21 @@ func (a *Agent) restoreZDRoute(s *proto.AppSpec, p zdPending) error {
 	if old.Unit != p.OldUnit || old.Port != p.OldPort || a.Sys.UnitProps(old.Unit).Active != "active" {
 		return errors.New("旧单元未确认在运行")
 	}
-	if err := a.Sys.Probe(old.Health); err != nil {
-		return err
+	oldHealth := proto.Health{}
+	if p.OldActiveZD || (p.Prev != "" && a.activeSlot(s) >= 0) {
+		oldHealth = old.Health
+	}
+	oldSpec := *s
+	oldSpec.Unit = old.Unit
+	if cur, err := a.currentProbe(&oldSpec, p.Prev); err != nil {
+		return fmt.Errorf("无法核实旧槽位健康检查配置：%w", err)
+	} else if !cur.Unknown {
+		oldHealth = cur.Health
+	}
+	if oldHealth.TCP != "" || oldHealth.HTTP != "" {
+		if err := a.Sys.Probe(oldHealth); err != nil {
+			return err
+		}
 	}
 	if s.ZD.ProxyUnit != "" {
 		if err := a.switchZDProxy(s, old.Port); err != nil {

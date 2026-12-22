@@ -53,6 +53,7 @@ type Agent struct {
 	errorLines  int                  // 最近一次启动期间服务输出里的错误行数
 	cmd         string               // 正在执行的命令（deploy、rollback……）
 	lastMsg     string               // 最近一次返回结果的说明
+	auditErr    string               // 可选：写入审计与 syslog 的脱敏失败摘要（为空时回退 lastMsg）
 	lastSELinux *proto.SELinuxBlock  // 本次命令最近一次检测到的 SELinux 拦截详情
 	installTask *proto.SoftwareTask
 
@@ -87,6 +88,7 @@ func (a *Agent) Run(cmd string, req *proto.Request) (code int) {
 	}()
 	a.req = req
 	a.cmd = cmd
+	a.auditErr = ""
 	a.lastSELinux = nil
 	if req.Proto != proto.Version {
 		return a.result(proto.CodeBadInput, fmt.Sprintf("协议版本不一致（引擎 %d，agent %d）", req.Proto, proto.Version), nil)
@@ -422,6 +424,9 @@ func (a *Agent) fail(code, app, format string, args ...any) {
 
 func (a *Agent) result(code int, msg string, data any) int {
 	r := proto.Result{T: "result", RC: code, Msg: msg}
+	if code != proto.CodeOK && a.auditErr != "" {
+		r.AuditErr = a.auditErr
+	}
 	a.lastMsg = msg
 	if data != nil {
 		b, err := json.Marshal(data)

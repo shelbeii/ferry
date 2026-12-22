@@ -30,6 +30,9 @@ func (a *Agent) auditPage(q proto.AuditQuery) (proto.AuditPage, error) {
 }
 
 func (a *Agent) scanAuditFiles(dir string, emit auditpage.Emit) error {
+	if a.canceled() {
+		return context.Canceled
+	}
 	// 在锁内固定文件集合及文件长度，扫描时不阻止其他请求追加审计。
 	unlock, err := a.Sys.Lock(filepath.Join(dir, "audit.lock"), 5*time.Second)
 	if err != nil {
@@ -64,15 +67,24 @@ func (a *Agent) scanAuditFiles(dir string, emit auditpage.Emit) error {
 	}
 	unlock()
 	for i, f := range opened {
-		if err := auditpage.ScanReader(io.LimitReader(f, sizes[i]), strings.HasSuffix(f.Name(), ".gz"), emit); err != nil {
+		if a.canceled() {
+			return context.Canceled
+		}
+		if err := auditpage.ScanReader(cancelReader{r: io.LimitReader(f, sizes[i]), canceled: a.canceled}, strings.HasSuffix(f.Name(), ".gz"), emit); err != nil {
 			return err
 		}
+	}
+	if a.canceled() {
+		return context.Canceled
 	}
 	return nil
 }
 
 // 只接受登录通道的结构化标记，普通审计的 syslog 副本不重复计入。
 func (a *Agent) scanLoginAudit(q proto.AuditQuery, emit auditpage.Emit) error {
+	if a.canceled() {
+		return context.Canceled
+	}
 	args := []string{"-t", "ferry-audit", "--no-pager", "-o", "json"}
 	if !q.Since.IsZero() {
 		args = append(args, "--since", fmt.Sprintf("@%d", q.Since.Unix()))
@@ -145,12 +157,33 @@ func (a *Agent) scanLoginAudit(q proto.AuditQuery, emit auditpage.Emit) error {
 		if err != nil {
 			return err
 		}
+		if a.canceled() {
+			return context.Canceled
+		}
 		return waitErr
 	default:
 		text, err := a.Sys.Shell("journalctl "+strings.Join(args, " "), 30*time.Second)
 		if err != nil {
 			return err
 		}
-		return scan(strings.NewReader(text))
+		if err := scan(strings.NewReader(text)); err != nil {
+			return err
+		}
+		if a.canceled() {
+			return context.Canceled
+		}
+		return nil
 	}
+}
+
+type cancelReader struct {
+	r        io.Reader
+	canceled func() bool
+}
+
+func (c cancelReader) Read(p []byte) (int, error) {
+	if c.canceled() {
+		return 0, context.Canceled
+	}
+	return c.r.Read(p)
 }

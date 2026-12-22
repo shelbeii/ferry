@@ -2,7 +2,9 @@ package agent
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -278,15 +280,24 @@ func readHistoryCtx(path string, apps []string, q proto.HistoryQuery, total bool
 	}
 	// 当前 history.jsonl 读完后，若还需继续统计或凑满本页（且未取消），按从新到旧顺序继续读轮转的 .jsonl.gz。
 	for _, rp := range rotated {
-		if stopped || (canceled != nil && canceled()) {
+		if stopped {
 			break
+		}
+		if canceled != nil && canceled() {
+			return page, context.Canceled
 		}
 		if !total && n-q.Offset >= q.Limit && (!q.Facets || facetSeenLines >= historyFacetLines) {
 			break
 		}
 		if err := cache.eachBlock(rp, q, &n, canceled, processLine); err != nil {
+			if errors.Is(err, context.Canceled) || (canceled != nil && canceled()) {
+				return page, context.Canceled
+			}
 			page.Incomplete = append(page.Incomplete, filepath.Base(rp))
 		}
+	}
+	if canceled != nil && canceled() {
+		return page, context.Canceled
 	}
 	page.Total = n
 	if q.Preview && len(page.Items) >= q.Limit {

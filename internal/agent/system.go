@@ -45,7 +45,8 @@ type UnitProps struct {
 	// ExecStart 单元启动命令的原始属性（systemctl 的 { path=... ; argv[]=... }）
 	ExecStart string
 	// NextElapse 定时器单元下次触发时间（NextElapseUSecRealtime，兼容 systemd 219）
-	NextElapse string
+	NextElapse    string
+	NextMonotonic string // OnUnitActiveSec 等相对定时器
 }
 
 // System 对操作系统的全部依赖。真实实现见 realSystem；测试用假实现。
@@ -203,7 +204,7 @@ const unitPropsTimeout = 5 * time.Second
 var unitPropsFields = []string{
 	"Id", "LoadState", "ActiveState", "SubState", "MainPID", "ActiveEnterTimestamp",
 	"UnitFileState", "Restart", "RestartUSec", "NRestarts", "Result", "ExecMainStatus",
-	"FragmentPath", "DropInPaths", "ExecStart", "NextElapseUSecRealtime",
+	"FragmentPath", "DropInPaths", "ExecStart", "NextElapseUSecRealtime", "NextElapseUSecMonotonic",
 }
 
 // systemctlShow 读这些单元的属性；多个单元的输出按空行分段。
@@ -308,6 +309,8 @@ func parseProps(s string) UnitProps {
 			p.ExecStart = v
 		case "NextElapseUSecRealtime":
 			p.NextElapse = v
+		case "NextElapseUSecMonotonic":
+			p.NextMonotonic = v
 		}
 	}
 	return p

@@ -92,6 +92,17 @@ func (a *Agent) rollback() int {
 		}
 	}
 	nginxRuntime := s.Type == proto.TypeStatic && to != LegacyID && a.loadNginxRuntime(s, to)
+	if s.Type == proto.TypeStatic && to != LegacyID && !nginxRuntime && s.NginxInstance != "" {
+		if conf, err := os.ReadFile(a.verFile(s.Name, to, "nginx.conf")); err == nil {
+			for _, server := range parseNginx(string(conf)) {
+				if len(server.listen) > 0 {
+					s.SitePort = strings.TrimPrefix(server.listen[0], "*:")
+				}
+				s.SiteNames = server.names
+				break
+			}
+		}
+	}
 
 	var rerr error
 	switch {
@@ -168,8 +179,11 @@ func (a *Agent) rollbackService(s *proto.AppSpec, to, cur string) error {
 	} else if err != nil {
 		return err
 	}
-	target := *s
-	probe, err := a.releaseProbe(s, to)
+	target, err := a.installedRuntimeSpec(s, to, text)
+	if err != nil {
+		return err
+	}
+	probe, err := a.releaseProbe(&target, to)
 	if err != nil {
 		return err
 	}
@@ -209,6 +223,9 @@ func (a *Agent) switchRollbackTarget(s *proto.AppSpec, to, cur string, start fun
 	a.warn(proto.EvRollback, s.Name, "%s 切换失败，恢复回滚前的状态", to)
 	if err2 := a.restoreService(s, to, cur, old, nil); err2 != nil {
 		return fmt.Errorf("%v；恢复回滚前状态也失败：%w", err, err2)
+	}
+	if errors.Is(err, errConflictCleanup) {
+		return fmt.Errorf("%w（原服务已重新启动，但冲突服务未完全还原，请核对服务器状态）", err)
 	}
 	return fmt.Errorf("%w（已恢复回滚前状态，版本 %s）", err, orNone(cur))
 }
@@ -345,37 +362,79 @@ func (a *Agent) startLegacy(s *proto.AppSpec) error {
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	if err := a.disableUnit(s.Unit, false); err != nil {
-		return err
-	}
-	if err := os.Remove(a.unitPath(s.Unit)); err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	if err := a.Sys.Systemctl("daemon-reload"); err != nil {
+	if _, err := os.Stat(a.unitPath(s.Unit)); err == nil {
+		if err := a.disableUnit(s.Unit, false); err != nil {
+			return err
+		}
+		if err := os.Remove(a.unitPath(s.Unit)); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		if err := a.Sys.Systemctl("daemon-reload"); err != nil {
+			return err
+		}
+	} else if !os.IsNotExist(err) {
 		return err
 	}
 	if err := a.deactivate(s.Name); err != nil {
 		return err
 	}
+	type conflictBefore struct {
+		unit    string
+		running bool
+		enabled string
+	}
+	var startedConflicts []conflictBefore
+	cleanupConflicts := func(cause error) error {
+		var cleanupErrs []error
+		for i := len(startedConflicts) - 1; i >= 0; i-- {
+			c := startedConflicts[i]
+			if !c.running {
+				if err := a.Sys.Systemctl("stop", c.unit); err != nil {
+					cleanupErrs = append(cleanupErrs, fmt.Errorf("停止冲突服务 %s 失败：%w", c.unit, err))
+				}
+			}
+			if err := a.restoreEnabled(c.unit, c.enabled); err != nil {
+				cleanupErrs = append(cleanupErrs, fmt.Errorf("恢复冲突服务 %s 自启状态失败：%w", c.unit, err))
+			}
+		}
+		if len(cleanupErrs) > 0 {
+			return errors.Join(cause, errConflictCleanup, errors.Join(cleanupErrs...))
+		}
+		return cause
+	}
 	for _, c := range s.Conflict {
 		if _, err := os.Stat(a.unitPath(c)); err != nil {
-			continue
+			if os.IsNotExist(err) {
+				continue
+			}
+			return cleanupConflicts(err)
 		}
+		prevProps := a.Sys.UnitProps(c)
 		a.info(proto.EvStart, s.Name, "%s", c)
+		startedConflicts = append(startedConflicts, conflictBefore{
+			unit:    c,
+			running: isRunning(prevProps),
+			enabled: prevProps.Enabled,
+		})
 		if err := a.Sys.Systemctl("enable", c); err != nil {
-			return err
+			return cleanupConflicts(err)
 		}
 		if err := a.Sys.Systemctl("restart", c); err != nil {
-			return err
+			return cleanupConflicts(err)
 		}
 		legacy.Unit = c
 		if err := a.waitReady(&legacy, c); err != nil {
 			a.diag(&legacy, c)
-			return err
+			return cleanupConflicts(err)
 		}
+	}
+	if len(startedConflicts) == 0 {
+		return errors.New("未找到可恢复的原服务单元")
 	}
 	return nil
 }
+
+var errConflictCleanup = errors.New("冲突服务清理未完成")
 
 // ---------------------------------------------------------------- control
 
@@ -545,10 +604,15 @@ func (a *Agent) startOne(s *proto.AppSpec, action string) error {
 		}
 		return a.markStopped(s.Name, false)
 	}
-	probe, err := a.releaseProbe(s, current)
+	spec, err := a.installedRuntimeSpec(s, current, nil)
 	if err != nil {
 		return err
 	}
+	probe, err := a.releaseProbe(&spec, current)
+	if err != nil {
+		return err
+	}
+	spec.Health = probe.Health
 	for _, c := range s.Conflict {
 		if isRunning(a.Sys.UnitProps(c)) {
 			a.info(proto.EvStop, s.Name, "停止冲突的服务 %s", c)
@@ -558,15 +622,13 @@ func (a *Agent) startOne(s *proto.AppSpec, action string) error {
 	a.info(proto.EvStart, s.Name, "%s", s.Unit)
 	if err := a.Sys.Systemctl(action, s.Unit); err != nil {
 		a.fail(proto.EvFail, s.Name, "%v", err)
-		a.diag(s, s.Unit)
-		a.appSELinuxDiag("control", s, s.Unit)
+		a.diag(&spec, s.Unit)
+		a.appSELinuxDiag("control", &spec, s.Unit)
 		return err
 	}
 	if err := a.autostart(s, s.Unit); err != nil {
 		return err
 	}
-	spec := *s
-	spec.Health = probe.Health
 	if err := a.waitReady(&spec, s.Unit); err != nil {
 		a.diag(&spec, s.Unit)
 		a.appSELinuxDiag("control", &spec, s.Unit)
@@ -855,16 +917,31 @@ func (a *Agent) appStatus(s *proto.AppSpec, nginx func() (string, error)) proto.
 	actual := a.deployedStaticSpec(*s)
 	s = &actual
 	st := proto.AppStatus{Name: s.Name, Type: s.Type, Unit: s.Unit, Releases: len(a.listReleases(s.Name))}
+	var runtimeErr error
 	if cur := a.current(s.Name); cur != "" {
+		if s.Type != proto.TypeStatic {
+			resolved, rerr := a.installedRuntimeSpec(s, cur, nil)
+			if rerr != nil {
+				runtimeErr = rerr
+			}
+			actual = resolved
+			s = &actual
+			st.Type = s.Type
+		}
 		st.Current = a.readMeta(s.Name, cur)
-		if err := a.useInstalledJob(s); err != nil {
+		if runtimeErr != nil {
+			unhealthy := false
+			st.Healthy = &unhealthy
+			st.Problem = runtimeErr.Error()
+		}
+		if err := a.useInstalledJob(s); err != nil && st.Problem == "" {
 			st.Problem = err.Error()
 		}
 		if isJob(s) {
 			s.Health = proto.Health{}
 		} else {
 			probe, err := a.releaseProbe(s, cur)
-			if err != nil {
+			if err != nil && st.Problem == "" {
 				st.Problem = err.Error()
 			}
 			// 旧的托管站点使用同版本 nginx-runtime.json 中的探针。
@@ -940,37 +1017,49 @@ func (a *Agent) appStatus(s *proto.AppSpec, nginx func() (string, error)) proto.
 					if listen := info.listenAddrs(); len(listen) > 0 {
 						st.Listen = listen
 					}
-					if info.State.Health != nil && info.State.Health.Status == "unhealthy" {
-						unhealthy := false
-						st.Healthy = &unhealthy
-						if st.Problem == "" {
-							st.Problem = "容器健康检查未通过（unhealthy）"
-						}
-					}
 				}
-			}
-		}
-		if s.Type == proto.TypeCompose && s.Compose != nil {
-			st.Container = s.Compose.Project
-			if p.Active == "active" {
-				expected, configErr := a.composeExpected(s)
-				svcs, ok, prob := a.checkComposeHealth(s.Compose, expected)
-				if configErr != nil {
-					ok, prob = false, configErr.Error()
-				}
-				st.ComposeServices = svcs
-				if listen := composeListenAddrs(svcs); len(listen) > 0 {
-					st.Listen = listen
-				}
-				if !ok {
+				if ok, _, prob := checkDockerContainerHealth(info, err); !ok {
 					unhealthy := false
 					st.Healthy = &unhealthy
 					if st.Problem == "" {
 						st.Problem = prob
 					}
 				}
-			} else if svcs, err := a.composePS(s.Compose.Project); err == nil && len(svcs) > 0 {
-				st.ComposeServices = svcs
+			}
+		}
+		if s.Type == proto.TypeCompose && s.Compose != nil {
+			composeSpec, composeSpecErr := a.installedComposeSpec(s, a.current(s.Name))
+			if composeSpecErr != nil {
+				st.Container = s.Compose.Project
+				unhealthy := false
+				st.Healthy = &unhealthy
+				if st.Problem == "" {
+					st.Problem = composeSpecErr.Error()
+				}
+			} else {
+				st.Container = composeSpec.Project
+				if p.Active == "active" {
+					checkSpec := *s
+					checkSpec.Compose = composeSpec
+					expected, configErr := a.composeExpected(&checkSpec)
+					svcs, ok, prob := a.checkComposeHealth(composeSpec, expected)
+					if configErr != nil {
+						ok, prob = false, configErr.Error()
+					}
+					st.ComposeServices = svcs
+					if listen := composeListenAddrs(svcs); len(listen) > 0 {
+						st.Listen = listen
+					}
+					if !ok {
+						unhealthy := false
+						st.Healthy = &unhealthy
+						if st.Problem == "" {
+							st.Problem = prob
+						}
+					}
+				} else if svcs, err := a.composePS(composeSpec.Project); err == nil && len(svcs) > 0 {
+					st.ComposeServices = svcs
+				}
 			}
 		}
 		if p.Load == "not-found" {
@@ -978,7 +1067,9 @@ func (a *Agent) appStatus(s *proto.AppSpec, nginx func() (string, error)) proto.
 		}
 		if p.Active == "active" && (s.Health.TCP != "" || s.Health.HTTP != "") {
 			ok := a.Sys.Probe(s.Health) == nil
-			st.Healthy = &ok
+			if st.Healthy == nil || *st.Healthy {
+				st.Healthy = &ok
+			}
 		}
 		if st.Current == nil {
 			for _, c := range s.Conflict {

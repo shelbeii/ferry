@@ -2,8 +2,6 @@ package agent
 
 import (
 	"fmt"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -11,7 +9,8 @@ import (
 	"github.com/captain/ferry/internal/proto"
 )
 
-func populateBacklog(root string, st backupState, out *proto.BackupStatus) {
+// 操作选项、策略确认和统计必须来自同一次队列读取，避免定时补传并发更新时显示互相矛盾的状态。
+func populateBacklog(root string, st backupState, out *proto.BackupStatus, decisions *proto.BackupSpec) {
 	out.RecoveryPending = exists(restoreJournalPath(root))
 	list, err := loadPendingUploads(root)
 	if err != nil {
@@ -19,6 +18,9 @@ func populateBacklog(root string, st backupState, out *proto.BackupStatus) {
 		return
 	}
 	out.PendingUploads = len(list)
+	if decisions != nil {
+		out.RetryPolicy, out.PolicyChanges = deliveryChanges(list, decisions.Items)
+	}
 	stats := map[string]*proto.BackupBacklog{}
 	get := func(name string) *proto.BackupBacklog {
 		if stats[name] == nil {
@@ -46,12 +48,14 @@ func populateBacklog(root string, st backupState, out *proto.BackupStatus) {
 		if b.Oldest == nil || q.FirstFailed.Before(*b.Oldest) {
 			b.Oldest = &q.FirstFailed
 		}
-		info, err := os.Lstat(filepath.Join(backupItemDir(root, q.Item), q.File))
-		if err != nil || !info.Mode().IsRegular() {
-			b.Missing = append(b.Missing, q.File)
-			continue
+		unusable, size, _ := localBackupState(root, q, false, decisions != nil)
+		b.Bytes += size
+		if decisions != nil {
+			out.LocalChoices = append(out.LocalChoices, localUploadChoice(root, decisions, q, unusable))
 		}
-		b.Bytes += info.Size()
+		if unusable {
+			b.Missing = append(b.Missing, q.File)
+		}
 	}
 	for _, b := range stats {
 		if b.Count > 0 {

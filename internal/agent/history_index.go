@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -187,7 +188,7 @@ func (counts *historyCount) eachBlock(path string, q proto.HistoryQuery, matched
 	stopped := false
 	for i := len(idx.Blocks) - 1; i >= 0 && !stopped; i-- {
 		if canceled != nil && canceled() {
-			return nil
+			return context.Canceled
 		}
 		block := idx.Blocks[i]
 		if counts.Valid && !q.Facets && len(hits) == len(idx.Blocks) && hits[i] >= 0 && hits[i] <= q.Offset-*matched {

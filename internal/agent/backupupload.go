@@ -45,6 +45,9 @@ var uploadReasons = map[string]bool{"定时": true, "手动": true}
 
 type pendingUpload struct {
 	SHA256      string    `json:"sha256,omitempty"`
+	Size        int64     `json:"size,omitempty"`
+	ModTime     int64     `json:"modTime,omitempty"`
+	Corrupt     bool      `json:"corrupt,omitempty"`
 	Policy      string    `json:"policy,omitempty"`
 	Destination string    `json:"destination,omitempty"`
 	Item        string    `json:"item"`
@@ -91,11 +94,24 @@ func savePendingUploads(root string, list []pendingUpload) error {
 
 // 在本地文件发布前登记。进程在上传中退出也不会让轮换误删唯一副本。
 func registerUpload(root string, it proto.BackupItem, r proto.BackupRun) error {
+	return registerUploadWithMtime(root, it, r, 0)
+}
+
+func registerUploadWithMtime(root string, it proto.BackupItem, r proto.BackupRun, modTime int64) error {
 	list, err := loadPendingUploads(root)
 	if err != nil {
 		return err
 	}
-	list = append(list, pendingUpload{Policy: deliveryPolicy(it.Upload), Destination: deliveryLabel(it.Upload), Item: it.Name, File: r.File, FirstFailed: r.Time, SHA256: r.SHA256})
+	list = append(list, pendingUpload{
+		Policy:      deliveryPolicy(it.Upload),
+		Destination: deliveryLabel(it.Upload),
+		Item:        it.Name,
+		File:        r.File,
+		FirstFailed: r.Time,
+		SHA256:      r.SHA256,
+		Size:        r.Size,
+		ModTime:     modTime,
+	})
 	return savePendingUploads(root, list)
 }
 
@@ -197,6 +213,116 @@ func (a *Agent) uploadBackup(root string, it proto.BackupItem, r *proto.BackupRu
 	a.info(proto.EvInfo, "", "已传到异地：%s（%.1f 秒）", where, a.Sys.Now().Sub(start).Seconds())
 }
 
+var maxBacklogHashBytes int64 = 32 << 20
+
+// localBackupState 检查待补传归档在本地是否仍完整可用。
+// verifyHash=true 时始终完整校验 SHA-256（无记录摘要的历史条目则校验 gzip 完整性，用于放弃补传确认）；
+// verifyHash=false 时仅做 O(1) 尺寸/元数据与已记录损坏标记检查，若 hashSmall=true 则对 <=32MB 或 mtime 已变更的文件补做 SHA-256，
+// 避免定时监控或状态查询在队列有多个数 GB 归档时反复全盘哈希。
+func localBackupState(root string, q pendingUpload, verifyHash, hashSmall bool) (unusable bool, size int64, reason string) {
+	p := filepath.Join(backupItemDir(root, q.Item), q.File)
+	fi, err := os.Lstat(p)
+	if err != nil || !fi.Mode().IsRegular() {
+		return true, 0, "missing"
+	}
+	if fi.Size() == 0 {
+		return true, 0, "empty"
+	}
+	if q.Corrupt || strings.Contains(q.LastError, "副本摘要已变化") {
+		return true, fi.Size(), "corrupt"
+	}
+	if q.Size > 0 && fi.Size() != q.Size {
+		return true, fi.Size(), "corrupt"
+	}
+	m, metaErr := checkedBackupMeta(p)
+	if metaErr != nil {
+		return true, fi.Size(), "corrupt"
+	}
+	if m.Size > 0 && fi.Size() != m.Size {
+		return true, fi.Size(), "corrupt"
+	}
+	expectedSHA := q.SHA256
+	if expectedSHA == "" {
+		expectedSHA = m.SHA256
+	}
+	if expectedSHA != "" {
+		needHash := verifyHash || (hashSmall && (fi.Size() <= maxBacklogHashBytes || (q.ModTime > 0 && fi.ModTime().UnixNano() != q.ModTime)))
+		if needHash {
+			got, err := fileSHA256(p)
+			if err != nil || !strings.EqualFold(got, expectedSHA) {
+				return true, fi.Size(), "corrupt"
+			}
+		}
+	} else if verifyHash {
+		if err := checkGzip(p); err != nil {
+			return true, fi.Size(), "corrupt"
+		}
+	}
+	return false, fi.Size(), ""
+}
+
+// 放弃补传和批准迁移是两个不同决定。绑定目标、归档、原策略和当前目的地，
+// 以及本地副本是否仍完整可用；重试次数变化不影响对同一份文件的确认。
+func localUploadChoice(root string, b *proto.BackupSpec, q pendingUpload, missing bool) proto.LocalUploadChoice {
+	var next string
+	if i := findItem(b.Items, q.Item); i >= 0 {
+		next = deliveryPolicy(b.Items[i].Upload)
+	}
+	data, _ := json.Marshal([]any{"keep-local", root, b.Project, b.Target, q.Item, q.File, q.SHA256, q.FirstFailed, q.Policy, next, missing})
+	return proto.LocalUploadChoice{Item: q.Item, File: q.File, Missing: missing, Token: fmt.Sprintf("%x", sha256.Sum256(data))}
+}
+
+func (a *Agent) backupKeepLocal(root string, b *proto.BackupSpec) int {
+	if b.ConfirmLocal == "" || !proto.ValidBackupFile(b.Name, b.File) {
+		return a.result(proto.CodeBadInput, "请先查看备份状态并确认要放弃补传的文件", nil)
+	}
+	unlock, err := lockBackup(a.Sys, root)
+	if err != nil {
+		return a.result(proto.CodeFailed, err.Error(), nil)
+	}
+	defer unlock()
+	cfg, err := loadBackupConfigWithSys(a.Sys, root)
+	if err != nil {
+		return a.result(proto.CodeFailed, err.Error(), nil)
+	}
+	st, err := loadBackupState(root)
+	if err != nil {
+		return a.result(proto.CodeFailed, err.Error(), nil)
+	}
+	list, err := loadPendingUploads(root)
+	if err != nil {
+		return a.result(proto.CodeFailed, err.Error(), nil)
+	}
+	decision := *b
+	if len(decision.Items) == 0 {
+		decision.Items = cfg.Items
+	}
+	for i, entry := range list {
+		if entry.Item != b.Name || entry.File != b.File {
+			continue
+		}
+		unusable, _, reason := localBackupState(root, entry, true, true)
+		if localUploadChoice(root, &decision, entry, unusable).Token != b.ConfirmLocal {
+			// 若大文件静默损坏导致状态页未做哈希而此处检出损坏，记入队列，下次刷新状态即可给出匹配的确认令牌。
+			if reason == "corrupt" && !entry.Corrupt {
+				list[i].Corrupt = true
+				_ = savePendingUploads(root, list)
+			}
+			break
+		}
+		if err := savePendingUploads(root, append(list[:i], list[i+1:]...)); err != nil {
+			return a.result(proto.CodeFailed, err.Error(), nil)
+		}
+		if unusable {
+			a.info(proto.EvInfo, "", "本地副本已缺失或损坏（%s），已按操作人选择放弃 %s/%s 的补传，未记作异地成功", reason, b.Name, b.File)
+		} else {
+			a.info(proto.EvInfo, "", "已按操作人选择放弃 %s/%s 的补传，未记作异地成功。现有本地归档仍按保留策略轮换", b.Name, b.File)
+		}
+		return a.result(proto.CodeOK, "", a.backupStatus(root, cfg, st, b.Items))
+	}
+	return a.result(proto.CodeBadInput, "文件、队列、完整性或策略已变更，请刷新备份状态并重新确认", nil)
+}
+
 // retryPendingUploads 缺少配置、文件丢失和上传失败都保留记录，不能当作送达。
 func (a *Agent) retryPendingUploads(root string, items []proto.BackupItem, filterName string) (retried, succeeded int, lastErr error) {
 	if _, err := loadBackupState(root); err != nil {
@@ -217,18 +343,25 @@ func (a *Agent) retryPendingUploads(root string, items []proto.BackupItem, filte
 		}
 		retried++
 		i := findItem(items, entry.Item)
-		p, err := backupFilePath(root, entry.Item, entry.File)
+		_, err := backupFilePath(root, entry.Item, entry.File)
 		if err == nil && (i < 0 || items[i].Upload == nil) {
 			err = errors.New("已停用上传或找不到备份项")
 		}
 		if err == nil && entry.Policy != deliveryPolicy(items[i].Upload) && !confirmed {
 			err = errors.New("备份目的地或加密策略变化，需在备份状态中确认后补传")
 		}
-		if err == nil && entry.SHA256 != "" {
-			var got string
-			got, err = fileSHA256(p)
-			if err == nil && got != entry.SHA256 {
-				err = errors.New("副本摘要已变化，停止补传")
+		if err == nil {
+			if unusable, _, reason := localBackupState(root, entry, true, true); unusable {
+				switch reason {
+				case "missing":
+					err = errors.New("本地备份副本缺失，无法补传")
+				case "empty":
+					entry.Corrupt = true
+					err = errors.New("本地备份副本为空，停止补传")
+				default:
+					entry.Corrupt = true
+					err = errors.New("副本摘要已变化或已损坏，停止补传")
+				}
 			}
 		}
 		var where, mode string

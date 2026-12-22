@@ -185,6 +185,12 @@ func (a *Agent) ports() int {
 	sc := a.fwScanner()
 	sc.cached = a.firewallState
 	rep, _ := sc.report()
+	if ctx := a.reqCtx(); ctx != nil && ctx.Err() != nil {
+		return a.result(proto.CodeFailed, "已取消", nil)
+	}
+	if rep == nil {
+		return a.result(proto.CodeFailed, "未能读取防火墙状态", nil)
+	}
 	return a.result(proto.CodeOK, "", rep)
 }
 
@@ -224,6 +230,10 @@ func (sc *fwScan) report() (*proto.PortReport, *fwState) {
 			}
 		}
 	})
+	if st == nil {
+		// 端口页取消等待共享扫描后没有可用状态，不能继续生成报告。
+		return nil, nil
+	}
 	rep.Firewall = st.Firewall
 	if dockerNote != "" {
 		rep.Notes = append(rep.Notes, dockerNote)

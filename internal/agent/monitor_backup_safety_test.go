@@ -395,3 +395,174 @@ func TestMonitorBackupReadErrorDoesNotResolveFailure(t *testing.T) {
 		t.Fatalf("不应在无法读取时误报恢复或再次告警 %v", notices)
 	}
 }
+
+func TestWorkstream3BackupMonitorAndUploadHardening(t *testing.T) {
+	t.Run("corrupt-state-and-queue-preserve-overdue-and-upload-problems", func(t *testing.T) {
+		f, a := backupAgent(t)
+		if monitorAction(a, "alpha", "on") != 0 {
+			t.Fatal(a.lastMsg)
+		}
+		cfg := backupConfig{
+			Project: "alpha", Target: "qa", On: true,
+			Items:     []proto.BackupItem{{Name: "db", OnCalendar: "daily"}},
+			EnabledAt: map[string]time.Time{"db": f.Now().Add(-72 * time.Hour)},
+		}
+		if err := saveJSON0600(backupConfigPath(f.root), cfg); err != nil {
+			t.Fatal(err)
+		}
+		if err := savePendingUploads(f.root, []pendingUpload{{Item: "db", File: "db-20261220-010000.sql.gz", FirstFailed: f.Now().Add(-time.Hour), LastError: "s3 down"}}); err != nil {
+			t.Fatal(err)
+		}
+		var recovered []string
+		check := func() {
+			t.Helper()
+			if rc := a.monitorRun(func(_ []proto.MonitorChannel, e notify.Event) map[string]string {
+				if e.Action == "recovered" {
+					recovered = append(recovered, e.Lines...)
+				}
+				return map[string]string{"stub": ""}
+			}); rc != 0 {
+				t.Fatal(rc)
+			}
+		}
+		// 首次监控应同时触发 backup-overdue:db 与 backup-upload:db。
+		check()
+		// 同时损坏 state.json 与 pending-uploads.json，绝不能误报恢复。
+		if err := os.WriteFile(backupStatePath(f.root), []byte("{bad"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(pendingUploadsPath(f.root), []byte("{bad"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		check()
+		if len(recovered) != 0 {
+			t.Fatalf("状态/队列损坏时不得误发恢复通知：%v", recovered)
+		}
+	})
+
+	t.Run("missing-config-with-active-timer-fails-loudly", func(t *testing.T) {
+		f, _ := backupAgent(t)
+		timer := backupUnitBase(f.root, "db") + ".timer"
+		if err := os.WriteFile(filepath.Join(f.unitDir, timer), []byte("[Timer]\nOnCalendar=daily\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		f.unit(timer).active = "active"
+		if _, err := loadBackupConfigWithSys(f, f.root); err == nil || !strings.Contains(err.Error(), timer) {
+			t.Fatalf("缺失 config.json 且定时器活跃时必须报错：%v", err)
+		}
+	})
+
+	t.Run("unsynced-new-item-has-no-timer-error", func(t *testing.T) {
+		f, a := backupAgent(t)
+		cfg := backupConfig{Project: "alpha", Target: "qa", On: true, Items: []proto.BackupItem{{Name: "db1", OnCalendar: "daily"}}}
+		if err := saveJSON0600(backupConfigPath(f.root), cfg); err != nil {
+			t.Fatal(err)
+		}
+		t1 := backupUnitBase(f.root, "db1") + ".timer"
+		f.unit(t1).active = "active"
+		f.unit(t1).enabled = true
+		reqItems := []proto.BackupItem{{Name: "db1", OnCalendar: "daily"}, {Name: "db_new", OnCalendar: "daily"}}
+		out := a.backupStatus(f.root, cfg, backupState{}, reqItems)
+		if out.TimerError != "" {
+			t.Fatalf("未同步新备份项不应产生整体 TimerError：%q", out.TimerError)
+		}
+		var foundNew bool
+		for _, it := range out.Items {
+			if it.Name == "db_new" {
+				foundNew = true
+				if it.TimerError != "" || !it.Changed {
+					t.Fatalf("未同步新备份项应标 Changed 且无 TimerError：%+v", it)
+				}
+			}
+		}
+		if !foundNew {
+			t.Fatal("未返回新增备份项状态")
+		}
+	})
+
+	t.Run("localBackupState-corrupt-empty-large-and-legacy-sha", func(t *testing.T) {
+		oldMax := maxBacklogHashBytes
+		maxBacklogHashBytes = 64
+		t.Cleanup(func() { maxBacklogHashBytes = oldMax })
+
+		f, _ := backupAgent(t)
+		dir := backupItemDir(f.root, "db")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// 1. 合法小文件 + 同体积原地篡改
+		name := "db-20261222-010000.sql.gz"
+		p := filepath.Join(dir, name)
+		orig := bytes.Repeat([]byte("A"), 32)
+		if err := os.WriteFile(p, orig, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sha, err := fileSHA256(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fi, _ := os.Stat(p)
+		q := pendingUpload{Item: "db", File: name, Size: fi.Size(), SHA256: sha, ModTime: fi.ModTime().UnixNano()}
+		if bad, _, _ := localBackupState(f.root, q, false, true); bad {
+			t.Fatal("原始完好文件不应判为损坏")
+		}
+		// 原地等长篡改
+		if err := os.WriteFile(p, bytes.Repeat([]byte("B"), 32), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if bad, _, reason := localBackupState(f.root, q, false, true); !bad || reason != "corrupt" {
+			t.Fatalf("等长原地篡改应判为 corrupt：bad=%v reason=%s", bad, reason)
+		}
+		// 2. 0 字节截断
+		if err := os.WriteFile(p, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if bad, _, reason := localBackupState(f.root, q, false, true); !bad || reason != "empty" {
+			t.Fatalf("0 字节文件应判为 empty：bad=%v reason=%s", bad, reason)
+		}
+		// 3. 超出 maxBacklogHashBytes 的大文件：verifyHash=true 必须检出篡改
+		big := bytes.Repeat([]byte("X"), 128)
+		if err := os.WriteFile(p, big, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		bigSHA, _ := fileSHA256(p)
+		fi, _ = os.Stat(p)
+		qBig := pendingUpload{Item: "db", File: name, Size: fi.Size(), SHA256: bigSHA, ModTime: fi.ModTime().UnixNano()}
+		if err := os.WriteFile(p, bytes.Repeat([]byte("Y"), 128), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// 还原 mtime 模拟大文件静默位翻转，verifyHash=true 必须检出
+		_ = os.Chtimes(p, fi.ModTime(), fi.ModTime())
+		if bad, _, reason := localBackupState(f.root, qBig, true, false); !bad || reason != "corrupt" {
+			t.Fatalf("大文件 verifyHash=true 应检出损坏：bad=%v reason=%s", bad, reason)
+		}
+		// 4. 历史空 q.SHA256：无 meta 时 verifyHash=true 用 checkGzip 校验；坏 meta 时直接判 corrupt
+		qLegacy := pendingUpload{Item: "db", File: name, Size: int64(len(big))}
+		if bad, _, reason := localBackupState(f.root, qLegacy, true, false); !bad || reason != "corrupt" {
+			t.Fatalf("历史空 SHA 非法 gzip 应判为 corrupt：bad=%v reason=%s", bad, reason)
+		}
+		if err := os.WriteFile(p+".meta.json", []byte("{corrupt"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if bad, _, reason := localBackupState(f.root, qLegacy, false, false); !bad || reason != "corrupt" {
+			t.Fatalf("损坏 meta.json 应判为 corrupt：bad=%v reason=%s", bad, reason)
+		}
+	})
+
+	t.Run("uniqueDroppedKey-disambiguates-existing-dropped", func(t *testing.T) {
+		results := map[string]string{"ops": ""}
+		dropped := map[string]string{"ops（原渠道）": "渠道已移除，未送达"}
+		if got := uniqueDroppedKey(results, dropped, "ops"); got != "ops（原渠道 2）" {
+			t.Fatalf("got=%q want=ops（原渠道 2）", got)
+		}
+	})
+
+	t.Run("retry-upload-policy-audit-omits-token", func(t *testing.T) {
+		act, target, detail, ok := proto.AuditOf("backup", &proto.Request{
+			Backup: &proto.BackupSpec{Action: "retry-upload", Name: "db", RetryPolicy: "secret-policy-token-xyz"},
+		})
+		if !ok || act != "backup-retry-upload" || target != "db" || strings.Contains(detail, "secret-policy-token-xyz") {
+			t.Fatalf("audit=(%q,%q,%q,%v)", act, target, detail, ok)
+		}
+	})
+}
