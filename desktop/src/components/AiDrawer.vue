@@ -1,6 +1,5 @@
 <script setup lang="ts">
-// AI 助手：在一台服务器上和大模型对话。只读的查看自动执行；打开「允许改动」后，模型也能改动服务器
-// （执行命令、写文件、启停应用、装软件、保存软件模板），但每个改动都先停下来给用户看，用户同意后才执行。
+// AI 助手默认只读。允许改动后，有限自动确认仅适用于符合条件的非生产项目应用操作。
 // 每句话（或每次确认）调用一次 ferry ai，对话的上下文和待确认的操作保存在 ferry 那边（按对话 ID 接着来）。
 // 能看图片的模型可以附图片：粘贴截图、选文件、拖进输入框。
 import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, toRaw, watch } from 'vue'
@@ -16,7 +15,7 @@ import { defaultEffort, effortLabel, effortOptions, modelEffort, addUsage, zeroU
 import { supportsImages, prepareImage, base64Blob, imageUrl, MAX_IMAGES, type AiImage } from '../ai'
 import { renderMarkdownIncremental, classifyAiError, type AiErrorKind, type IncrementalMarkdownState } from '../aiMarkdown'
 import { buildDisplayEntries, formatDuration } from '../aiGrouping'
-import { useAiAccess, type AiAccessServer } from '../aiAccess'
+import { approvalHint, canAutoConfirm, useAiAccess, type AiAccessServer } from '../aiAccess'
 import { loadAiRunbooks, saveAiRunbooks, type AiRunbook } from '../aiRunbooks'
 import GlassPane from './glass/GlassPane.vue'
 import { glass, reducedMotion, setVar } from '../glass/runtime'
@@ -164,7 +163,8 @@ let kill: (() => Promise<void>) | undefined
 const liveEls = new Map<string, HTMLElement>()
 
 const { allowChange, shareData, autoConfirm } = useAiAccess(props, () => open.value)
-const autoConfirmAvailable = computed(() => !props.production && !props.noChanges && !props.plain)
+const autoConfirmAvailable = computed(() => canAutoConfirm(props))
+const changeHint = computed(() => approvalHint(props, autoConfirm.value))
 
 const DIRECT_DB_KEY = 'ferry.ai.includeDirectDB'
 const includeDirectDB = ref((() => {
@@ -352,17 +352,33 @@ let unlisten: (() => void) | undefined
 onMounted(async () => {
   unlisten = await onFileDrop(
     (x, y) => {
-      const r = composerEl.value?.getBoundingClientRect()
-      return open.value && !!r && r.width > 0 && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+      const el = composerEl.value
+      const r = el?.getBoundingClientRect()
+      if (!open.value || !el || !r || r.width <= 0 || x < r.left || x > r.right || y < r.top || y > r.bottom) return false
+      if (typeof document !== 'undefined' && typeof document.elementFromPoint === 'function') {
+        const hit = document.elementFromPoint(x, y)
+        if (hit && !el.contains(hit)) return false
+      }
+      return true
     },
     async (paths) => {
       if (!canImages.value) return cannotSee()
+      const conversation = conversationSeq
+      let images: AiImage[] | undefined
+      adding.value++
       try {
         const r = await call<{ images: AiImage[] }>(['ai-image', ...paths])
-        await addImages((r.images ?? []).map(base64Blob))
+        images = r.images ?? []
       } catch (e) {
-        ElMessage.error((e as Error).message)
+        if (!disposed && conversation === conversationSeq) {
+          ElMessage.error((e as Error).message)
+        }
+        return
+      } finally {
+        adding.value--
       }
+      if (disposed || conversation !== conversationSeq) return
+      await addImages(images.map(base64Blob))
     },
     (over) => (dropOver.value = over),
   )
@@ -1385,7 +1401,7 @@ function copy(text: string) {
                 noChanges
                   ? '配置里设成了不允许 AI 改动这台服务器（aiChanges: false），只能查看'
                   : allowChange
-                    ? 'Ferry 会根据自动确认设置处理应用启停，其余改动逐项确认'
+                    ? changeHint
                     : '只使用 Ferry 内置的查看工具和固定诊断命令'
               "
               placement="bottom"
@@ -1435,8 +1451,8 @@ function copy(text: string) {
                   <el-checkbox value="warning" class="cg-menu-item"><span class="ai-auto-dot warning" aria-hidden="true" />黄色 · 启动、重启应用</el-checkbox>
                   <el-checkbox value="danger" class="cg-menu-item"><span class="ai-auto-dot danger" aria-hidden="true" />红色 · 停止应用</el-checkbox>
                 </el-checkbox-group>
-                <p>默认逐项确认。非生产项目目标开启「允许改动」并选择动作后，明确指定一个受管应用的启停或重启，每条消息最多自动确认一次并记入审计。生产目标和独立连接不可用。数据库写入仍需逐次确认，外部编辑器的审批渠道由 MCP 设置控制。</p>
-                <p>自定义命令、对外探测、删除和数据库改动逐项确认。需要凭据时会提示填写。</p>
+                <p>默认逐项确认。非生产项目目标开启「允许改动」并选择动作后，明确指定一个受管应用的启停或重启，每条消息最多自动确认一次并记入审计。生产目标和独立连接不支持自动确认。数据库写入不适用应用自动确认（生产目标与高危语句始终逐次审批；非生产且非高危语句可在确认卡片内按需选择 5 分钟同目标相同语句不再询问），外部编辑器的审批渠道由 MCP 设置控制。</p>
+                <p>自定义命令、对外探测和删除始终逐项确认；数据库改动除上述非生产非高危 5 分钟同语句复用外均逐项确认。需要凭据时会提示填写。</p>
               </div>
             </el-popover>
           </div>
@@ -1465,7 +1481,7 @@ function copy(text: string) {
       <div v-if="loadingConversation" class="ai-empty muted" role="status"><el-icon class="is-loading"><Loading /></el-icon> 正在读取对话…</div>
       <div v-else-if="!items.length" class="ai-empty">
         <div class="muted">
-          {{ allowChange ? `说说要做什么。助手会先在 ${title} 上查看，要改动时停下来给你确认。` : `说说要查什么，助手会在 ${title} 上执行只读命令查看，然后告诉你结果。` }}
+          {{ allowChange ? `说说要在 ${title} 上做什么。${changeHint}` : `说说要查什么，助手会在 ${title} 上执行只读命令查看，然后告诉你结果。` }}
         </div>
         <div class="examples">
           <el-button v-for="e in examples" :key="e" size="small" round @click="send(e)">{{ e }}</el-button>

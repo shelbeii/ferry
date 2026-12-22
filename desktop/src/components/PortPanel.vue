@@ -38,6 +38,7 @@ import { readCall, ReadCanceled, useReadRequests } from '../readRequests'
 import { useManualRefresh } from '../manualRefresh'
 import { useInteractionScope } from '../interactionScope'
 import { filterIndexed, portSearchText } from '../searchFilter'
+import { useCascade } from '../cascade'
 
 const props = defineProps<{
   config: string
@@ -786,6 +787,12 @@ defineExpose({ load, refresh, refreshing, loading, error, counts, shownCount, te
 
 const focused = ref<number>()
 const box = ref<HTMLElement>()
+const cascade = useCascade(box, '.table-box .el-table__body tbody > tr.el-table__row')
+watch(
+  [key, () => !!(report.value && fw.value)],
+  ([, ready]) => { if (ready) cascade.play() },
+  { immediate: true, flush: 'post' },
+)
 const rowTip = useTextHoverTip()
 onDeactivated(() => rowTip.hide())
 onBeforeUnmount(() => rowTip.hide())
@@ -1397,6 +1404,7 @@ const fwName = computed(() => {
   gap: 10px;
   white-space: nowrap;
   overflow-x: auto;
+  overflow-y: hidden;
 }
 .fw-line > .toolbar-scroll > * { flex-shrink: 0; }
 .fw-line > .toolbar-scroll > .port-search { flex: 0 1 320px; min-width: 120px; }

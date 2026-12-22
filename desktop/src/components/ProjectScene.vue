@@ -271,8 +271,7 @@ const description = computed(() => {
   return `${props.name}：${caption.value}（${configured}${status}），点击打开任务中心`
 })
 
-function onTrigger(e?: Event) {
-  ;(e?.currentTarget as HTMLElement | null)?.blur?.()
+function onTrigger() {
   emit('openTasks')
 }
 </script>
@@ -413,9 +412,13 @@ function onTrigger(e?: Event) {
   transition: border-color 0.18s ease;
 }
 
-.project-scene:hover,
-.project-scene:focus-visible {
+.project-scene:hover {
   border-color: color-mix(in srgb, var(--accent) 44%, transparent);
+}
+.project-scene:focus-visible {
+  border-color: var(--el-color-primary);
+  outline: 2px solid var(--el-color-primary);
+  outline-offset: -2px;
 }
 .project-scene:active {
   border-color: color-mix(in srgb, var(--accent) 60%, transparent);

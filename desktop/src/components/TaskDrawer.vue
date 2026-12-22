@@ -1,12 +1,12 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, h, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Loading, RefreshRight, Search } from '@element-plus/icons-vue'
-import { tasks, drawerOpen, selectedTaskId as selectedId, loadTaskDetail, reconcileInstallTask, removeTasks, askFixParents, askPkgChanges, aiAskRequest, currentPath, selectProject, selinuxRequest, taskLineMeta, type Task } from '../state'
+import { tasks, taskHistoryWarning, drawerOpen, selectedTaskId as selectedId, loadTaskDetail, reconcileInstallTask, removeTasks, askFixParents, askPkgChanges, aiAskRequest, currentPath, selectProject, selinuxRequest, taskLineMeta, type Task } from '../state'
 import { bytes, call, evLabel, padWidth, type FerryLine, type DeployReport, type AppOutcome } from '../ferry'
 import { selinuxCauseTitle } from '../selinux'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage, ElMessageBox, ElRadio, ElRadioGroup } from 'element-plus'
 import { useTaskList } from '../taskList'
-import { cancelEffect, diagnosticTargets, diagnosticText } from '../taskPolicy'
+import { cancelEffect, dbImportFailureHint, importKind, taskBadge, taskPhase, diagnosticTargets, diagnosticText, sqlImportSummary, progressPercent } from '../taskPolicy'
 
 const { query, statusFilter, filteredTasks, visibleTasks, hasMore, reset, loadMore, reveal, ensureVisible } = useTaskList(tasks)
 const selected = computed<Task | undefined>(() => {
@@ -20,6 +20,7 @@ const selected = computed<Task | undefined>(() => {
   }
   return visibleTasks.value[0]
 })
+const sqlSummary = computed(() => sqlImportSummary(selected.value))
 const listBox = ref<HTMLElement>()
 let listResize: ResizeObserver | undefined
 let listReady = false
@@ -287,14 +288,21 @@ async function askAI(t: Task) {
   if (t.loaded === false) await loadTaskDetail(t)
   if (t.loaded === false) return
   const { options, unknown } = diagnosticTargets(t)
-  if (!options.length) return
+  if (!options.length) return ElMessage.info('没有需要核对的服务器')
   let target = options[0]
   if (unknown || options.length > 1) {
-    const answer = await ElMessageBox.prompt(options.join('、'), unknown ? '结果待核对，请输入要排查的服务器名' : '多台失败，请输入其中一台服务器名', {
-      inputValidator: value => options.includes(value.trim()) || '请选择列表中的服务器',
-    }).catch(() => null)
-    if (!answer) return
-    target = answer.value.trim()
+    const choice = ref('')
+    const picked = await ElMessageBox.confirm(() => h(ElRadioGroup, {
+      modelValue: choice.value, 'onUpdate:modelValue': value => { choice.value = String(value) },
+    }, () => options.map(value => h(ElRadio, { key: value, value }, () => value))),
+    unknown ? '结果待核对，请选择要排查的服务器' : '多台失败，请选择要排查的服务器', {
+      confirmButtonText: '预览日志', beforeClose(action, _instance, done) {
+        if (action === 'confirm' && !options.includes(choice.value)) return ElMessage.warning('请选择服务器')
+        done()
+      },
+    }).then(() => true, () => false)
+    if (!picked || !options.includes(choice.value)) return
+    target = choice.value
   }
   const text = diagnosticText(t, target, lineText)
   const confirmed = await ElMessageBox.confirm(text, `发给 AI 前确认 · ${target}`, {
@@ -348,28 +356,7 @@ function speedText(p: NonNullable<Task['progress']>): string {
   return `${bytes(p.speed)}/s${eta ? ' · ' + eta : ''}`
 }
 
-const targetPhaseLabel: Record<string, string> = {
-  pending: '等待中',
-  connecting: '连接中',
-  preflight: '预检中',
-  runtime: '装环境',
-  uploading: '上传中',
-  switching: '切换中',
-  ok: '已完成',
-  failed: '失败',
-  reverted: '已回滚',
-  skipped: '未部署',
-}
-function targetPhaseText(phase: string): string {
-  return targetPhaseLabel[phase] ?? phase
-}
-function targetPhaseClass(phase: string): string {
-  if (phase === 'ok') return 'ok'
-  if (phase === 'failed') return 'bad'
-  if (phase === 'reverted' || phase === 'skipped') return 'warn'
-  if (phase === 'pending') return 'idle'
-  return 'active'
-}
+
 
 // 部署结果：每个目标一张表
 const reports = computed<DeployReport[]>(() => {
@@ -444,6 +431,7 @@ async function clearFinished() {
   <el-drawer v-model="drawerOpen" title="任务中心" size="min(1080px, 94vw)" direction="rtl" append-to-body @opened="onDrawerOpened">
     <div class="wrap">
       <div class="list">
+        <el-alert v-if="taskHistoryWarning" type="warning" :title="taskHistoryWarning" :closable="false" />
         <div class="list-head">
           <span class="muted task-count" aria-live="polite">已加载 {{ visibleTasks.length }} / {{ filteredTasks.length }} 个</span>
           <el-button text size="small" :disabled="clearingFinished || !tasks.some((t) => t.status !== 'running')" @click="clearFinished">清除已完成</el-button>
@@ -465,11 +453,7 @@ async function clearFinished() {
           >
             <div class="item-title">{{ t.title }}</div>
             <div class="item-meta">
-              <el-tag v-if="t.status === 'running'" size="small" class="running-tag"><el-icon class="spin"><Loading /></el-icon>进行中</el-tag>
-              <el-tag v-else-if="t.status === 'ok'" size="small" type="success">完成</el-tag>
-              <el-tag v-else-if="t.cancelled" size="small" type="warning">取消后待核对</el-tag>
-              <el-tag v-else-if="t.status === 'interrupted'" size="small" type="warning">中断</el-tag>
-              <el-tag v-else size="small" type="danger">失败</el-tag>
+              <el-tag size="small" :type="taskBadge(t).type"><el-icon v-if="taskBadge(t).state === 'running'" class="spin"><Loading /></el-icon>{{ taskBadge(t).label }}</el-tag>
               <span class="muted">{{ clock(t.startedAt) }} · {{ elapsed(t) }}</span>
             </div>
           </div>
@@ -493,8 +477,9 @@ async function clearFinished() {
             @click="cancelTask(selected)"
           >{{ selected.canceling || cancelling.has(selected.id) ? '正在停止…' : '取消任务' }}</el-button>
         </div>
-        <div class="detail-meta"><el-tag :type="selected.status === 'ok' ? 'success' : selected.status === 'failed' ? 'danger' : selected.status === 'interrupted' ? 'warning' : 'primary'" size="small">{{ { running: '进行中', ok: '完成', failed: '失败', interrupted: '中断' }[selected.status] }}</el-tag><span>{{ clock(selected.startedAt) }} · 用时 {{ elapsed(selected) }}</span><span v-if="selected.target" class="mono">{{ selected.target }}</span></div>
+        <div class="detail-meta"><el-tag :type="taskBadge(selected).type" size="small">{{ taskBadge(selected).label }}</el-tag><span>{{ clock(selected.startedAt) }} · 用时 {{ elapsed(selected) }}</span><span v-if="selected.target" class="mono">{{ selected.target }}</span></div>
         <div v-if="selected.release" class="mono">部署版本 {{ selected.release }}</div>
+        <div v-if="sqlSummary" class="tip">{{ sqlSummary }}</div>
         <el-alert v-if="selected.saveError" type="warning" :title="selected.saveError" :closable="false" />
         <el-alert v-if="selected.detailLoadError" :title="selected.detailLoadError" type="error" :closable="false"><el-button link type="primary" @click="loadTaskDetail(selected)">重新读取</el-button></el-alert>
         <el-button v-if="selected.installId && (selected.status === 'interrupted' || selected.status === 'failed')" link type="primary" @click="reconcileInstallTask(selected)">查询服务器安装状态</el-button>
@@ -523,8 +508,8 @@ async function clearFinished() {
           </div>
           <template v-if="selected.progress">
             <el-progress
-              v-if="selected.progress.total"
-              :percentage="Math.floor((selected.progress.done * 100) / selected.progress.total)"
+              v-if="selected.progress.total > 0"
+              :percentage="progressPercent(selected.progress.done, selected.progress.total)"
               :stroke-width="16"
               text-inside
               striped
@@ -546,13 +531,13 @@ async function clearFinished() {
             v-for="ts in selected.targetStates"
             :key="ts.target"
             :show-after="HOVER_DELAY"
-            :content="ts.msg || targetPhaseText(ts.phase)"
+            :content="ts.msg || taskPhase(selected, ts.phase).label"
             placement="top"
           >
-            <span class="target-chip" :class="targetPhaseClass(ts.phase)">
+            <span class="target-chip" :class="taskPhase(selected, ts.phase).tone">
               <i class="dot" />
               <b class="mono">{{ ts.target }}</b>
-              <span>{{ targetPhaseText(ts.phase) }}</span>
+              <span>{{ taskPhase(selected, ts.phase).label }}</span>
             </span>
           </el-tooltip>
         </div>
@@ -575,14 +560,14 @@ async function clearFinished() {
         </div>
         <el-alert
           v-if="selected.error"
-          :type="selected.status === 'interrupted' ? 'warning' : 'error'"
+          :type="selected.cancelled || selected.status === 'interrupted' ? 'warning' : 'error'"
           :title="selected.error"
           :closable="false"
           show-icon
           class="tip"
         />
         <el-alert v-if="selected.reviewHint" :title="selected.reviewHint" type="info" :closable="false" />
-        <el-alert v-if="selected.status === 'failed' && selected.operation?.startsWith('db import-') && !selected.cancelled" :title="cancelEffect({ ...selected, status: 'interrupted' })" type="warning" :closable="false" />
+        <el-alert v-if="selected.status === 'failed' && !!importKind(selected) && !selected.cancelled" :title="dbImportFailureHint(selected)" type="warning" :closable="false" />
         <div v-if="(selected.status === 'failed' || selected.status === 'interrupted') && (selected.review || selected.editRetry || selected.retry || (selected.config && selected.target))" class="tip">
           <!-- 自定义安装失败后：带回全部表单参数和诊断信息，修改后再装 -->
           <el-button v-if="selected.editRetry" size="small" type="primary" @click="selected.editRetry()">修改配置并重新安装</el-button>
@@ -653,7 +638,7 @@ async function clearFinished() {
 
 <style scoped>
 .result .bad { color: var(--el-color-danger); }
-.task-stages { display: flex; overflow-x: auto; border: 1px solid var(--ferry-stroke); border-radius: 9px; background: var(--el-fill-color-light); padding: 12px; gap: 12px; }
+.task-stages { display: flex; overflow-x: auto; overflow-y: hidden; border: 1px solid var(--ferry-stroke); border-radius: 9px; background: var(--el-fill-color-light); padding: 12px; gap: 12px; }
 .task-stages > div { display: flex; flex: 1; flex-direction: column; min-width: 90px; gap: 7px; color: var(--el-text-color-secondary); }
 .task-stages span { font-size: 10px; letter-spacing: 1px; }
 .task-stages b { font-size: 11px; font-weight: 500; line-height: 1.5; }
@@ -679,6 +664,10 @@ async function clearFinished() {
 }
 .list > .el-input, .task-filter, .list-head { flex-shrink: 0; }
 .task-list { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.task-list:focus-visible, .item:focus-visible, .log:focus-visible {
+  outline: 2px solid var(--el-color-primary);
+  outline-offset: -2px;
+}
 .task-count { font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .list-end { display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 12px 4px; font-size: 12px; color: var(--el-text-color-secondary); }
 .list-head {

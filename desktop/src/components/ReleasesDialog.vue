@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import LoadingBlock from './LoadingBlock.vue'
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { bytes, shortCommit, time, type AppReleases, type ReleaseInfo } from '../ferry'
 import { readCall, ReadCanceled, useReadRequests } from '../readRequests'
 import { startTask } from '../state'
 import { previousRelease } from '../deploymentReview'
+import { useCascade } from '../cascade'
 
 const props = defineProps<{ config: string; target: string; app: string; confirm: boolean; production?: boolean }>()
 const emit = defineEmits<{ close: []; finished: []; logs: [release: string] }>()
@@ -61,12 +62,19 @@ const hasKept = computed(() => (data.value?.releases ?? []).some((r) => r.kept?.
 function rowClass({ row }: { row: ReleaseInfo }) {
   return row.current ? 'active-release-row' : ''
 }
+const contentEl = ref<HTMLElement>()
+const cascade = useCascade(contentEl, '.releases .el-table__body tbody > tr.el-table__row')
+watch(
+  () => !!data.value && !loading.value && !choice.value,
+  (shown) => { if (shown) cascade.play() },
+  { immediate: true, flush: 'post' },
+)
 </script>
 
 <template>
   <el-dialog v-model="visible" :title="`${app} 的版本（${target}）`" width="min(1120px, 94vw)" top="6vh" append-to-body @closed="emit('close')">
     <!-- 加载前后同样的最小高度：对话框不会先撑大再缩小 -->
-    <div class="content">
+    <div ref="contentEl" class="content">
       <LoadingBlock v-if="loading" :text="`正在连接 ${target}，读取 ${app} 的版本…`" :rows="6" min-height="300px" />
       <el-alert v-if="error" type="error" :title="error" :closable="false" show-icon><el-button link type="primary" @click="load">重新读取</el-button></el-alert>
       <div v-if="choice" class="rollback-review">

@@ -1,4 +1,5 @@
 // 全局工作台总览（OverviewView）的纯展示与筛选辅助逻辑。
+import { complete, detected as hasSample, expired, type Coverage } from './projectCoverage'
 import type { Connection } from './ferry'
 import type { Project, Task } from './state'
 
@@ -79,33 +80,46 @@ export interface ProjectHealthSummary {
   total: number
   detected: number
   projectCount: number
+  partial?: boolean
   state: 'healthy' | 'degraded' | 'unknown'
 }
 
 export function computeProjectHealth(
   projects: readonly Pick<Project, 'path'>[],
-  summary: Record<string, { up: number; total: number; checked?: number; expected?: number; at?: number; failed?: number } | undefined>,
+  summary: Record<string, (Pick<Coverage, 'up' | 'total'> & Partial<Coverage>) | undefined>,
   now = Date.now(),
 ): ProjectHealthSummary {
   let up = 0
   let total = 0
   let detected = 0
   let partial = false
+  let knownDegraded = false
   for (const p of projects) {
     const s = summary[p.path]
-    if (!s || !s.total || s.checked !== s.expected || s.failed || (s.at && now - s.at > 300_000)) partial = true
-    if (!s) continue
+    // 兼容旧版本仅提供 up/total 的摘要。新摘要配置完成时尚未探测。
+    if (!s) { partial = true; continue }
+    let fresh = true
+    if (s.checked !== undefined || s.expected !== undefined || s.failed !== undefined) {
+      const coverage = { checked: 0, failed: 0, expected: 0, at: 0, ...s }
+      if (!complete(coverage, now)) partial = true
+      fresh = !coverage.at || !expired(coverage, now)
+      if (!hasSample(coverage)) continue
+    }
+    if (!s.total) partial = true
+    if (fresh && s.total > 0 && s.up < s.total) knownDegraded = true
     detected++
     up += s.up
     total += s.total
   }
   const state: ProjectHealthSummary['state'] =
-    partial || detected === 0 || total === 0
-      ? 'unknown'
-      : up === total
-        ? 'healthy'
-        : 'degraded'
-  return { up, total, detected, projectCount: projects.length, state }
+    knownDegraded
+      ? 'degraded'
+      : partial || detected === 0 || total === 0
+        ? 'unknown'
+        : up === total
+          ? 'healthy'
+          : 'degraded'
+  return { up, total, detected, projectCount: projects.length, partial, state }
 }
 
 export type ConnFilterMode = 'all' | 'online' | 'jump' | 'key'

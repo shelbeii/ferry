@@ -53,6 +53,15 @@ export interface DbMigrationOptions {
   ifExists?: 'fail' | 'skip' | 'replace'
   tables?: DbMigrationTable[]
 }
+export function migrationTargetHelp(runner: 'server' | 'direct', mode: 'whole' | 'tables', policy: DbMigrationOptions['ifExists']) {
+  if (runner === 'direct') {
+    if (policy === 'skip') return '跳过非空目标表，不校验已有数据是否完整，也不补齐缺行。空表仍会迁移。'
+    if (policy === 'replace') return '将清空并覆盖本次迁移涉及的非空目标表，请先备份目标数据。'
+    if (mode === 'tables') return '已有目标表必须为空，遇到非空表会停止迁移。'
+  }
+  return mode === 'whole' ? '整库迁移需要空目标库（或新建目标库）。' : '指定表要求目标库没有同名表。'
+}
+
 export interface DbMigrationPlan {
   method: string
   tables: (DbMigrationTable & { create: boolean; skip?: boolean; replace?: boolean })[]

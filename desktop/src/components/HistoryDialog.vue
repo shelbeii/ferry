@@ -4,6 +4,7 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { shortCommit, time, type HistoryEntry } from '../ferry'
 import { readCall, ReadCanceled, useReadRequests } from '../readRequests'
 import { PAGE_SIZES } from '../pager'
+import { useCascade } from '../cascade'
 import { ElDatePicker, ElPagination, type TableInstance } from 'element-plus'
 import 'element-plus/es/components/date-picker/style/css'
 import 'element-plus/es/components/pagination/style/css'
@@ -19,6 +20,8 @@ const loading = computed(() => reads.loading.value.history === true)
 const actors = ref<string[]>([])
 const apps = ref<string[]>([])
 const table = ref<TableInstance>()
+const bodyEl = ref<HTMLElement>()
+const cascade = useCascade(bodyEl, '.el-table__body tbody > tr.el-table__row')
 const page = ref(1)
 const pageSize = ref(50)
 const total = ref(0)
@@ -60,6 +63,7 @@ async function load() {
     snapshot = result.snapshot
     total.value = result.total
     rows.value = result.items
+    if (result.items.length) cascade.play()
     if (result.actors) actors.value = result.actors
     if (result.apps) apps.value = result.apps
     table.value?.setScrollTop(0)
@@ -142,7 +146,7 @@ function resultType(r: string): 'success' | 'danger' | 'warning' | 'info' {
 
 <template>
   <el-dialog v-model="visible" :title="`部署历史（${target}）`" width="1000px" class="history-dialog" append-to-body @close="reads.cancelAll" @closed="emit('close')">
-    <div>
+    <div ref="bodyEl">
       <el-alert v-if="error" type="error" :title="error" :closable="false" show-icon><el-button link type="primary" @click="reload">重新读取</el-button></el-alert>
       <el-alert v-if="partial" type="warning" :title="partial" :closable="false" show-icon><el-button link type="primary" @click="reload">重新读取</el-button></el-alert>
       <form class="filters" @submit.prevent="search">

@@ -1,9 +1,10 @@
 <script setup lang="ts">
 // 文件管理先用登录用户列目录，权限不足时可用目标配置的 sudo 重试。
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, useId, watch } from 'vue'
-import { ElMessage, ElMessageBox, ElNotification, type DropdownInstance } from 'element-plus'
+import { computed, defineAsyncComponent, h, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, useId, watch } from 'vue'
+import { ElMessage, ElMessageBox, ElNotification, ElRadio, ElRadioGroup, type DropdownInstance } from 'element-plus'
 import { ArrowLeft, ArrowRight, Box, Close, CopyDocument, Delete, Document, DocumentAdd, Download, EditPen, Folder, FolderAdd, Hide, HomeFilled, Link, Lock, Refresh, Right, Search, Top, Upload, View } from '@element-plus/icons-vue'
 import { bytes, call, ferry, FerryError, isSecretKind, type DirListing, type ErrorDetail, type FileAccess, type FileEntry, type FileSearchMatch, type FileSearchResult } from '../ferry'
+import { downloadFeedback, fileEffect, trackTransfer, type DownloadResult, type FileJob } from '../fileTransfer'
 import { readCall, ReadCanceled, useReadRequests } from '../readRequests'
 import { validRemoteName } from '../fileNames'
 import { filePermissions, type FilePermissionInfo } from '../filePermissions'
@@ -92,8 +93,7 @@ const working = ref('')
 const deleting = shallowRef(new Set<string>())
 const isDeleting = (row: FileEntry) => deleting.value.has(join(path.value, row.name))
 const busy = computed(() => loading.value || sorting.value || !!working.value || !!xfer.value)
-type FileJob = 'upload' | 'download' | 'compress' | 'extract'
-const xfer = ref<{ kind: FileJob; what: string; file: string; done: number; total: number; kill: () => Promise<void> }>()
+const xfer = ref<ReturnType<typeof trackTransfer>>()
 const fileMenu = ref<DropdownInstance>()
 const fileMenuLabel = useId()
 const fileMenuVisible = ref(false)
@@ -964,53 +964,75 @@ async function download(rows: FileEntry[], remoteDir = path.value, asSudo = fals
   }
   const what = rows.length === 1 ? rows[0].name : `${rows.length} 项`
   const first = rows[0].name
-  transfer('download', ['files', 'download', props.target, '--to', dir, ...(asSudo && !elevated.value ? ['--as-sudo'] : []), ...rows.map((r) => join(remoteDir, r.name))], `下载 ${what}`, () => {
+  transfer<DownloadResult>('download', ['files', 'download', props.target, '--to', dir, ...(asSudo && !elevated.value ? ['--as-sudo'] : []), ...rows.map((r) => join(remoteDir, r.name))], `下载 ${what}`, (data) => {
+    const result = downloadFeedback(data, what, dir, dir.replace(/[\\/]$/, '') + (dir.includes('\\') ? '\\' : '/') + first)
     ElNotification({
       type: 'success',
-      title: '下载完成',
-      message: `${what} 保存在 ${dir}（点这里打开文件夹）`,
-      onClick: () => reveal(dir.replace(/[\\/]$/, '') + (dir.includes('\\') ? '\\' : '/') + first),
+      title: result.title,
+      message: result.message,
+      onClick: () => reveal(result.first),
     })
   })
 }
 
 /** 文件传输和归档任务共用进度与取消，上传和下载可以在确认后覆盖。 */
-function transfer(kind: FileJob, args: string[], what: string, done: () => void, overwrite = false) {
+function transfer<T = unknown>(kind: FileJob, args: string[], what: string, done: (data?: T) => void, mode: 'skip' | 'overwrite' | undefined = undefined) {
   if (xfer.value) return
   const seq = ++transferSeq
   const at = context
-  const r = ferry(fileArgs([...args, '-c', props.config, ...(overwrite ? ['--overwrite'] : [])]), (l) => {
-    if (seq === transferSeq && l.kind === 'progress' && xfer.value) {
+  const flags = mode === 'overwrite' ? ['--overwrite'] : mode === 'skip' ? ['--skip-existing'] : []
+  const r = ferry<T>(fileArgs([...args, '-c', props.config, ...flags]), (l) => {
+    if (seq === transferSeq && l.kind === 'progress' && xfer.value && !xfer.value.canceling) {
       xfer.value.file = l.label ?? ''
       xfer.value.done = l.done ?? 0
       xfer.value.total = l.total ?? 0
     }
   })
-  xfer.value = { kind, what, file: '', done: 0, total: 0, kill: r.kill }
+  const job = trackTransfer(kind, what, r, msg => { if (seq === transferSeq) ElMessage.error(msg) })
+  xfer.value = job
   r.done.then(async (res) => {
     if (seq !== transferSeq) return
     xfer.value = undefined
-    if (res.ok) return done()
-    if (res.error === '已取消') return ElMessage.info('已取消')
-    if ((kind === 'upload' || kind === 'download') && res.detail?.kind === 'files-exist') {
+    if (res.ok) return done(res.data)
+    if (res.detail?.kind !== 'files-exist' && (job.killDelivered || res.error === '已取消')) {
+      return ElMessage.warning({ message: fileEffect(kind, 'cancelled'), duration: 8000 })
+    }
+    if (!mode && (kind === 'upload' || kind === 'download') && res.detail?.kind === 'files-exist') {
+      const action = ref('skip')
       try {
         const names = res.detail.names ?? []
-        await ElMessageBox.confirm(
-          `${kind === 'upload' ? '服务器上' : '本机'}已经有 ${names.slice(0, 5).join('、')}${names.length > 5 ? ` 等 ${names.length} 项` : ''}，${kind === 'upload' && identityText.value ? `以 ${identityText.value} ` : ''}覆盖吗？`,
-          '已经存在',
-          { type: 'warning', confirmButtonText: '覆盖' },
-        )
+        const list = names.slice(0, 5).join('、') + (names.length > 5 ? ` 等 ${names.length} 项` : '')
+        if (kind === 'download') {
+          await ElMessageBox.confirm(() => h('div', [
+            h('p', `本机已经有 ${list}。跳过目录会同时跳过其全部内容。`),
+            h(ElRadioGroup, {
+              modelValue: action.value, 'onUpdate:modelValue': value => { action.value = String(value) },
+            }, () => [
+              h(ElRadio, { value: 'skip' }, () => '跳过已有项'),
+              h(ElRadio, { value: 'overwrite' }, () => '覆盖同名文件'),
+            ]),
+          ]), '选择下载方式', { type: 'warning', confirmButtonText: '继续下载' })
+        } else {
+          await ElMessageBox.confirm(`服务器上已经有 ${list}，${identityText.value ? '以 ' + identityText.value + ' ' : ''}覆盖吗？`,
+            '已经存在', { type: 'warning', confirmButtonText: '覆盖' })
+        }
       } catch {
         return
       }
-      if (seq === transferSeq) return transfer(kind, args, what, done, true)
+      if (seq !== transferSeq) return
+      return transfer(kind, args, what, done, kind === 'download' && action.value === 'skip' ? 'skip' : 'overwrite')
     }
     const err = new FerryError(res.error ?? '未知错误', res.detail)
-    ElMessage.error({ message: handle(err, () => { if (at === context && seq === transferSeq) transfer(kind, args, what, done, overwrite) }), duration: 6000 })
+    ElMessage.error({ message: handle(err, () => { if (at === context && seq === transferSeq) transfer(kind, args, what, done, mode) }), duration: 6000 })
+  }, (err: Error) => {
+    if (seq !== transferSeq) return
+    xfer.value = undefined
+    if (job.killDelivered) ElMessage.warning(fileEffect(kind, 'cancelled'))
+    else ElMessage.error(err.message)
   })
 }
 
-function time(t: string): string {
+function time(t: string) {
   const d = new Date(t)
   const p = (n: number) => String(n).padStart(2, '0')
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
@@ -1334,8 +1356,9 @@ function toggleRemoteSearch() {
     <div v-if="xfer" class="xfer">
       <div class="xfer-head">
         <span class="xfer-what">{{ xfer.what }}</span>
-        <el-button link size="small" @click="xfer.kill()">取消</el-button>
+        <el-button link size="small" :disabled="xfer.canceling" @click="xfer.kill()">{{ xfer.canceling ? '正在取消…' : '取消' }}</el-button>
       </div>
+      <div class="muted small" role="status">{{ fileEffect(xfer.kind, xfer.canceling ? 'canceling' : 'running') }}</div>
       <el-progress :percentage="percent" :stroke-width="6" :indeterminate="xfer.kind === 'compress' || xfer.kind === 'extract'" :show-text="xfer.kind === 'upload' || xfer.kind === 'download'" />
       <div class="muted small mono">{{ xfer.file }} {{ xfer.total ? `${bytes(xfer.done)} / ${bytes(xfer.total)}` : '' }}</div>
     </div>
@@ -1364,7 +1387,7 @@ function toggleRemoteSearch() {
     backdrop-filter: none !important;
   }
 }
-.file-breadcrumbs { display: flex; align-items: center; gap: 2px; flex: 1; min-width: 0; overflow-x: auto; white-space: nowrap; font-size: 16px; line-height: 24px; }
+.file-breadcrumbs { display: flex; align-items: center; gap: 2px; flex: 1; min-width: 0; overflow-x: auto; overflow-y: hidden; white-space: nowrap; font-size: 16px; line-height: 24px; }
 .file-breadcrumbs .file-crumb-separator { flex-shrink: 0; color: var(--el-text-color-placeholder); font-size: 12px; }
 .file-breadcrumbs button { flex-shrink: 0; border: 0; background: none; color: var(--el-text-color-regular); cursor: pointer; padding: 4px 7px; border-radius: 5px; font: inherit; }
 .file-breadcrumbs button.current { color: var(--el-text-color-primary); font-weight: 600; }
@@ -1389,6 +1412,7 @@ function toggleRemoteSearch() {
   background: var(--el-color-primary-light-9);
   border: 1px solid var(--el-color-primary-light-7);
   overflow-x: auto;
+  overflow-y: hidden;
   scrollbar-width: none;
 }
 .batch-bar::-webkit-scrollbar { display: none; }
@@ -1418,6 +1442,7 @@ function toggleRemoteSearch() {
   gap: 6px;
   flex-shrink: 0;
   overflow-x: auto;
+  overflow-y: hidden;
 }
 .bar > *:not(.path, .file-breadcrumbs) { flex-shrink: 0; }
 .bar .el-button + .el-button {

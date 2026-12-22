@@ -23,6 +23,7 @@ interface Problem {
 }
 interface Status {
   timerError?: string
+  next?: string
   on: boolean
   intervalMin?: number
   diskPct?: number
@@ -54,6 +55,11 @@ function setChannel(id: string, enabled: boolean) {
   form.channels = enabled ? [...new Set([...form.channels, id])] : form.channels.filter((c) => c !== id)
 }
 
+function deliveredChannels(ev: MonitorEvent): string[] {
+  if (!ev.channels) return []
+  return Object.entries(ev.channels).filter(([, err]) => !err).map(([name]) => name)
+}
+
 async function run<T>(action: string, extra: string[] = []): Promise<T | undefined> {
   if (busy.value) return
   const current = captureContext()
@@ -70,10 +76,11 @@ async function run<T>(action: string, extra: string[] = []): Promise<T | undefin
   }
 }
 
-async function load() {
+async function load(restoreForm = true) {
   const s = await run<Status>('status')
   if (!s) return
   status.value = s
+  if (!restoreForm) return
   if (s.on) {
     form.interval = s.intervalMin ?? 5
     form.disk = s.diskPct ?? 90
@@ -87,7 +94,14 @@ async function load() {
     form.channels = channels.value.map((c) => c.id)
   }
 }
-onMounted(load)
+onMounted(() => load())
+
+async function refreshAfterToggle(success: boolean) {
+  const current = captureContext()
+  const message = error.value
+  await load(success)
+  if (current() && message) error.value = [message, error.value].filter(Boolean).join('。')
+}
 
 async function turnOn() {
   if (!form.channels.length) {
@@ -99,19 +113,20 @@ async function turnOn() {
     ElMessage.warning('心跳地址要以 http:// 或 https:// 开头')
     return
   }
+  const current = captureContext()
   const s = await run<Status>('on', ['--notify', form.channels.join(','), '--interval', String(form.interval), '--disk', String(form.disk), '--inode', String(form.inode), '--cert-days', String(form.certDays),
     '--mem', String(form.mem), '--load', String(form.load), '--ping', ping])
-  if (s) {
-    ElMessage.success(status.value?.on ? '设置已保存' : '告警已打开')
-    await load()
-  }
+  if (!current()) return
+  if (s) ElMessage.success(status.value?.on ? '设置已保存' : '告警已打开')
+  await refreshAfterToggle(!!s)
 }
 
 async function turnOff() {
-  if (await run('off')) {
-    ElMessage.success('告警已关闭')
-    await load()
-  }
+  const current = captureContext()
+  const result = await run('off')
+  if (!current()) return
+  if (result) ElMessage.success('告警已关闭')
+  await refreshAfterToggle(!!result)
 }
 
 async function checkNow() {
@@ -162,6 +177,7 @@ const when = (t?: string) => (t ? new Date(t).toLocaleString('zh-CN', { month: '
         <el-tag :type="status.timerError ? 'danger' : status.on ? 'success' : 'info'" effect="plain">{{ status.timerError || (status.on ? '开着' : '没开') }}</el-tag>
         <span v-if="status.on" class="muted small">每 {{ status.intervalMin }} 分钟检查一次，发到 {{ status.channels?.join('、') }}</span>
         <span v-if="status.lastRun" class="muted small">· 上次检查 {{ when(status.lastRun) }}</span>
+        <span v-if="status.on && status.next" class="muted small">· 下次检查 {{ status.next }}</span>
       </div>
       <el-alert v-if="status.on && status.pingError" type="warning" :closable="false" show-icon class="block" :title="`上次心跳没发出去：${status.pingError}`" />
       <el-alert
@@ -189,9 +205,15 @@ const when = (t?: string) => (t ? new Date(t).toLocaleString('zh-CN', { month: '
         <summary class="small muted">最近告警历史（{{ status.recentEvents.length }} 条）</summary>
         <div class="events-list">
           <div v-for="(ev, i) in status.recentEvents" :key="i" class="event-row small">
-            <span class="muted">{{ when(ev.time) }}</span>
-            <el-tag size="small" :type="ev.action === 'recovered' ? 'success' : ev.silenced ? 'info' : 'danger'" effect="plain">{{ ev.action === 'recovered' ? '恢复' : ev.silenced ? '已静默' : '告警' }}</el-tag>
+            <span class="muted event-time">{{ when(ev.time) }}</span>
+            <el-tag
+              class="event-tag"
+              size="small"
+              :type="ev.silenced ? 'info' : ev.action === 'recovered' ? 'success' : 'danger'"
+              effect="plain"
+            >{{ ev.silenced ? (ev.action === 'recovered' ? '恢复（已静默）' : '已静默') : ev.action === 'recovered' ? '恢复' : '告警' }}</el-tag>
             <span>{{ ev.lines.join('；') }}</span>
+            <span v-if="!ev.silenced && deliveredChannels(ev).length" class="muted">（已送达：{{ deliveredChannels(ev).join('、') }}）</span>
             <span v-if="ev.error" class="warn">{{ ev.error }}</span>
           </div>
         </div>
@@ -249,7 +271,7 @@ const when = (t?: string) => (t ? new Date(t).toLocaleString('zh-CN', { month: '
     <template #footer>
       <el-button :loading="busy === 'check'" :disabled="!status" @click="checkNow">现在检查一次</el-button>
       <el-button v-if="status?.on" :loading="busy === 'test'" @click="test">发测试告警</el-button>
-      <el-button v-if="status?.on" type="danger" plain :loading="busy === 'off'" @click="turnOff">关闭告警</el-button>
+      <el-button v-if="status?.on || status?.timerError" type="danger" plain :loading="busy === 'off'" :disabled="!!busy" @click="turnOff">{{ status.on ? '关闭告警' : '重试关闭' }}</el-button>
       <el-button type="primary" :loading="busy === 'on'" :disabled="!status || !channels.length" @click="turnOn">{{ status?.on ? '保存设置' : '打开告警' }}</el-button>
     </template>
   </el-dialog>
@@ -287,6 +309,7 @@ const when = (t?: string) => (t ? new Date(t).toLocaleString('zh-CN', { month: '
 .state {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
 }
 .problems {
@@ -326,6 +349,12 @@ const when = (t?: string) => (t ? new Date(t).toLocaleString('zh-CN', { month: '
 .event-row {
   display: flex;
   align-items: baseline;
+  flex-wrap: wrap;
   gap: 6px;
+}
+.event-time,
+.event-tag {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 </style>

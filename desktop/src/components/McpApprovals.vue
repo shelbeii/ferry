@@ -504,7 +504,13 @@ function execute(r: McpRequest, opts?: { openDrawer?: boolean }) {
               : apps.join('、')
     title = `${VERBS[r.action]} ${r.target}：${what}（${clientOf(r)} 请求）`
   }
-  const task: Task = startTask(title, mcpExecArgs(r), (t) => finish(r, t), mcpExecEnv(r), opts)
+  const task: Task = startTask(
+    title,
+    mcpExecArgs(r),
+    (t) => finish(r, t),
+    mcpExecEnv(r),
+    { ...opts, operation: r.action === 'db-exec' ? 'mcp db-exec' : undefined },
+  )
   runningTasks.set(r.id, task)
   watchProgress(r, task)
 }

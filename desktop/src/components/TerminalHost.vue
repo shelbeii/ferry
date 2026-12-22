@@ -229,6 +229,7 @@ onBeforeUnmount(() => {
   gap: 2px;
   min-width: 0;
   overflow-x: auto;
+  overflow-y: hidden;
 }
 .tab {
   display: flex;

@@ -9,6 +9,7 @@ import { call, time } from '../ferry'
 import { reveal } from '../platform'
 import GlassButton from './glass/GlassButton.vue'
 import { readCall, ReadCanceled, useReadRequests } from '../readRequests'
+import { useCascade } from '../cascade'
 
 const props = defineProps<{ dataDir?: string }>()
 const emit = defineEmits<{ close: [] }>()
@@ -313,6 +314,15 @@ async function openDir() {
 }
 
 const pretty = (v: unknown) => JSON.stringify(v, null, 2)
+const tableWrap = ref<HTMLElement>()
+const cascade = useCascade(tableWrap, '.el-table__body tbody > tr.el-table__row')
+watch(
+  [loading, page, pageSize, groupByOp],
+  ([isLoading]) => {
+    if (!isLoading && !error.value && displayRows.value.length > 0) cascade.play()
+  },
+  { flush: 'post' },
+)
 </script>
 
 <template>
@@ -350,6 +360,7 @@ const pretty = (v: unknown) => JSON.stringify(v, null, 2)
       <GlassButton size="small" :icon="Refresh" :loading="loading" @click="load">刷新</GlassButton>
     </div>
     <el-alert v-if="error" type="error" :title="error" :closable="false" show-icon class="mb" />
+    <div ref="tableWrap">
     <el-table
       v-loading="loading"
       :data="displayRows"
@@ -401,6 +412,7 @@ const pretty = (v: unknown) => JSON.stringify(v, null, 2)
         </template>
       </el-table-column>
     </el-table>
+    </div>
     <div class="foot">
       <span class="muted small">
         <template v-if="filtered">符合筛选 {{ total }} 条，</template>共 {{ allCount }} 条记录。点行首的箭头看完整参数。

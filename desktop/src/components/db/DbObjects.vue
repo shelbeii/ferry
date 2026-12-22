@@ -271,7 +271,15 @@ defineExpose({ reload: () => load(true) })
     <div class="bar">
       <template v-if="isTables && limitedDesktop">
         <el-button size="small" :icon="FolderOpened" :disabled="!current" @click="current && emit('open', current)">打开</el-button>
-        <el-button v-if="!isMongo" size="small" :icon="Download" :disabled="!current" @click="act('export-csv')">导出 CSV</el-button>
+        <el-dropdown v-if="!isMongo" trigger="click" :disabled="!current" @command="act">
+          <el-button size="small" :icon="Download" :disabled="!current">导出 CSV</el-button>
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item command="export-csv">{{ exportLabels.csv }}</el-dropdown-item>
+              <el-dropdown-item command="export-csv-null">{{ exportLabels['csv-null'] }}</el-dropdown-item>
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
       </template>
       <template v-else-if="isTables">
         <el-button size="small" :icon="FolderOpened" :disabled="!current" @click="current && emit('open', current)">{{ what === 'view' ? '打开视图' : '打开表' }}</el-button>
@@ -297,6 +305,7 @@ defineExpose({ reload: () => load(true) })
               <el-dropdown-item command="export-struct" :disabled="!current">选中的：{{ current?.kind === 'view' ? '视图定义' : exportLabels.struct }}</el-dropdown-item>
               <el-dropdown-item command="export-dump" :disabled="!current || current.kind !== 'table'">选中的：{{ exportLabels.dump }}</el-dropdown-item>
               <el-dropdown-item command="export-csv" :disabled="!current">选中的：{{ exportLabels.csv }}</el-dropdown-item>
+              <el-dropdown-item command="export-csv-null" :disabled="!current">选中的：{{ exportLabels['csv-null'] }}</el-dropdown-item>
               <el-dropdown-item command="export-insert" :disabled="!current">选中的：{{ exportLabels.insert }}</el-dropdown-item>
               <el-dropdown-item command="db-export-struct" divided>{{ schema ? '整个模式' : '整个库' }}：全部表的结构</el-dropdown-item>
               <el-dropdown-item command="db-export-dump">{{ schema ? '整个模式' : '整个库' }}：全部表的结构和数据</el-dropdown-item>

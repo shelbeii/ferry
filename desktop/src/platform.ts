@@ -14,7 +14,10 @@ const BRIDGE = 'http://127.0.0.1:1421'
 export interface Proc {
   /** 命令结束，返回退出码 */
   done: Promise<number | null>
-  kill: () => Promise<void>
+  /** 发送取消信号；若进程在此之前已结束或未能送达则返回 false（兼容旧 mock 的 void 返回值）。 */
+  kill: (mode?: 'report-failure') => Promise<boolean | void>
+  /** 取消帧是否已在进程退出前送达后台（用于避免快速退出导致 done 先于 kill() 5s 宽限返回）。 */
+  wasCancelDelivered?: () => boolean
   /** 终端请求的其他操作：input（键盘输入）、resize（窗口大小）、flow（暂停 / 继续输出） */
   post: (op: 'input' | 'resize' | 'flow', fields: Record<string, unknown>) => void
 }
@@ -36,6 +39,7 @@ export function spawnFerry(
   let resolve!: (c: number | null) => void
   const done = new Promise<number | null>((r) => (resolve = r))
   const srv = isTauri ? tauriServer() : bridgeServer()
+  let cancelDelivered = false
   pending.set(id, { onOut, onErr, onTty, resolve, srv })
   srv.send({ id, op: 'run', args, env }).catch((e) => {
     if (pending.delete(id)) {
@@ -45,11 +49,20 @@ export function spawnFerry(
   })
   return {
     done,
-    kill: async () => {
-      if (!pending.has(id)) return
-      await srv.send({ id, op: 'cancel' }).catch(() => undefined)
+    wasCancelDelivered: () => cancelDelivered,
+    kill: async mode => {
+      if (!pending.has(id)) return false
+      try {
+        await srv.send({ id, op: 'cancel' })
+      } catch (e) {
+        // 用户主动停止时允许重试。卸载组件等后台清理路径仍按原方式尽力取消，但未送达时不视作已取消。
+        if (mode === 'report-failure' && pending.has(id)) throw e
+        return false
+      }
+      cancelDelivered = true
       // 等它收尾（关闭这次操作的远程命令、上传或构建），最多 5 秒
       await Promise.race([done, new Promise((r) => setTimeout(r, 5000))])
+      return true
     },
     post: (op, fields) => {
       if (pending.has(id)) srv.send({ ...fields, id, op }).catch((e) => onErr(String(e)))

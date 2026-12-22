@@ -9,6 +9,7 @@ import { auditArgs, auditExportArgs, type AuditPage, type AuditSnapshot } from '
 import { readCall, ReadCanceled, useReadRequests } from '../readRequests'
 import { pickSaveFile, reveal } from '../platform'
 import { PAGE_SIZES, usePager } from '../pager'
+import { useCascade } from '../cascade'
 
 const props = defineProps<{ config: string; target: string }>()
 const emit = defineEmits<{ close: [] }>()
@@ -61,7 +62,9 @@ async function load(more = false) {
     if (!prev && where.value === 'local') cmd.push('--audit-preview')
     const data = await reads.run('audit', (s, control) => readCall<AuditPage>(cmd, s, {}, line => {
       control.onLine(line)
-      if (seq === request && !prev && line.kind === 'audit-preview' && Array.isArray(line.data)) rows.value = line.data
+      if (!s.aborted && seq === request && loading.value && !prev && where.value === 'local' && line.kind === 'audit-preview' && Array.isArray(line.data)) {
+        rows.value = line.data
+      }
     }))
     if (seq !== request) return
     if (!data?.start || (prev && prev.start !== data.start)) throw Error('审计快照已失效，请刷新')
@@ -74,7 +77,9 @@ async function load(more = false) {
     for (const r of data.items) if (r.actor) nextActors.add(r.actor)
     knownActors.value = [...nextActors].sort()
   } catch (e) {
-    if (e instanceof ReadCanceled || seq !== request) return
+    if (seq !== request) return
+    if (!prev) rows.value = []
+    if (e instanceof ReadCanceled) return
     snapshot.value = undefined
     error.value = (e as Error).message
   } finally {
@@ -104,7 +109,16 @@ watch(query, () => {
 
 const actors = computed(() => knownActors.value)
 const table = ref<TableInstance>()
+const bodyEl = ref<HTMLElement>()
 const { page, pageSize, total, paged } = usePager(rows, [], table)
+const cascade = useCascade(bodyEl, '.el-table__body tbody > tr.el-table__row')
+watch(
+  [loading, page, pageSize],
+  ([isLoading]) => {
+    if (!isLoading && !error.value && paged.value.length > 0) cascade.play()
+  },
+  { flush: 'post' },
+)
 
 async function exportCsv(all: boolean) {
   const current = snapshot.value
@@ -128,7 +142,7 @@ async function exportCsv(all: boolean) {
 
 <template>
   <el-dialog v-model="visible" :title="`审计记录（${target}）`" width="1080px" append-to-body @closed="emit('close')">
-    <div class="audit">
+    <div ref="bodyEl" class="audit">
       <div class="filters">
         <el-radio-group v-model="where" size="small">
           <el-radio-button value="server">服务器上（团队）</el-radio-button>

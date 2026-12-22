@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { reactive, ref } from 'vue'
-import { useAiAccess } from './aiAccess'
+import { approvalHint, canAutoConfirm, useAiAccess } from './aiAccess'
 
 const storage = vi.hoisted(() => new Map<string, string>())
 vi.mock('./state', () => ({
@@ -14,6 +14,23 @@ const target = () => reactive({
   server: { host: 'test-server', port: 22, user: 'tester', hostKey: '' },
   production: false,
   noChanges: false,
+})
+
+describe('自动确认的说明和可用条件', () => {
+  it.each([{ production: true }, { plain: true }, { noChanges: true }])('受限目标不能套用历史等级 %o', flags => {
+    expect(canAutoConfirm(flags)).toBe(false)
+    expect(approvalHint(flags, ['warning', 'danger'])).not.toContain('最多自动确认一次')
+    expect(approvalHint(flags, ['warning', 'danger'])).toMatch(/生产目标|独立连接|只允许查看/)
+  })
+  it('按实际选择区分启动重启与停止，并保留数据库写入限制', () => {
+    expect(canAutoConfirm({})).toBe(true)
+    expect(approvalHint({}, [])).toContain('默认需要确认')
+    expect(approvalHint({}, ['warning'])).toContain('启动或重启')
+    expect(approvalHint({}, ['warning'])).not.toContain('停止')
+    expect(approvalHint({}, ['danger'])).toContain('停止')
+    expect(approvalHint({}, ['danger'])).not.toContain('重启')
+    expect(approvalHint({}, ['warning', 'danger'])).toMatch(/每条消息最多自动确认一次.*数据库写入须逐次确认/)
+  })
 })
 
 describe('AI 助手开关偏好', () => {

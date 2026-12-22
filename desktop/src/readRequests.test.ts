@@ -255,3 +255,45 @@ describe('连接页面的只读请求', () => {
     expect(vi.getTimerCount()).toBe(0)
   })
 })
+
+it('有效审计预览只重置空闲超时，最大等待时间和结束后的隔离保持生效', async () => {
+  vi.useFakeTimers()
+  const reads = useReadRequests()
+  const activity = vi.fn()
+  let emit!: import('./readRequests').ReadControl['onLine']
+  const pending = reads.run('audit', (_, control) => {
+    emit = control.onLine
+    return new Promise<void>(() => {})
+  }, { timeout: 60_000, maxTimeout: 120_000, onActivity: activity })
+  const timedOut = expect(pending).rejects.toThrow('120 秒')
+  await vi.advanceTimersByTimeAsync(50_000)
+  emit({ kind: 'audit-preview', data: [{}] })
+  await vi.advanceTimersByTimeAsync(50_000)
+  expect(reads.loading.value.audit).toBe(true)
+  emit({ kind: 'audit-preview', data: [{}] })
+  await vi.advanceTimersByTimeAsync(20_000)
+  await timedOut
+  emit({ kind: 'audit-preview', data: [{}] })
+  expect(activity).toHaveBeenCalledTimes(2)
+  expect(vi.getTimerCount()).toBe(0)
+})
+
+it('审计预览格式不正确或来自旧请求时不延长重试的空闲时间', async () => {
+  vi.useFakeTimers()
+  const reads = useReadRequests()
+  const callbacks: import('./readRequests').ReadControl['onLine'][] = []
+  const read = () => reads.run('audit', (_, c) => {
+    callbacks.push(c.onLine)
+    return new Promise<void>(() => {})
+  })
+  const first = expect(read()).rejects.toBeInstanceOf(ReadCanceled)
+  await Promise.resolve()
+  reads.cancel('audit')
+  await first
+  const second = expect(read()).rejects.toThrow('60 秒')
+  await vi.advanceTimersByTimeAsync(50_000)
+  callbacks[0]({ kind: 'audit-preview', data: [{}] })
+  callbacks[1]({ kind: 'audit-preview' })
+  await vi.advanceTimersByTimeAsync(10_000)
+  await second
+})

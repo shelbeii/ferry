@@ -5,7 +5,7 @@ import { ElMessage, ElMessageBox, type TableInstance } from 'element-plus'
 import { Refresh, Upload, VideoPlay, VideoPause, RefreshRight, Clock, EditPen, Key, Monitor, ChatDotRound, Grid, List, SwitchButton, Setting, ArrowDown, Tools, Bell, Box, Connection, User, DataLine, Document, Cpu } from '@element-plus/icons-vue'
 import { call, FerryError, latencyInfo, latencyTip, shortCommit, time, type AppStatus, type JobRun, type ConnStatus, type LockHolder, type ExtraPort, type Inspect, type InspectTarget } from '../ferry'
 import { addProject, addTerminal, aiAskRequest, deployReviewRequest, configWritten, startTask, trustRequest, trustedTick, secretRequest, localRequest, appSettings, tasks, projectSummary, projectTraits, type Project } from '../state'
-import { beginSample, configureCoverage, forgetCoverage } from '../projectCoverage'
+import { authorizedTargets, beginSample, configureCoverage, forgetCoverage, isTargetDisconnected, markTargetDisconnected } from '../projectCoverage'
 import type { AiQuestion } from '../ai'
 import RowActions from './RowActions.vue'
 import type { RowAction } from '../rowActions'
@@ -25,6 +25,7 @@ import GlassTabs from './glass/GlassTabs.vue'
 import GlassPane from './glass/GlassPane.vue'
 import { glass, notifyLayoutChanged, setVar } from '../glass/runtime'
 import { useTextHoverTip } from '../hoverTip'
+import { useCascade } from '../cascade'
 
 // 用到时才加载（编辑器、终端、AI 助手、次级工作台页签和各个对话框不放进启动时加载的代码里）
 const loadSoftwarePanel = () => import('./SoftwarePanel.vue')
@@ -52,6 +53,8 @@ const FilesDrawer = defineAsyncComponent(() => import('./FilesDrawer.vue'))
 const props = defineProps<{ project: Project }>()
 
 const info = ref<Inspect>()
+// 每次进入项目都先校验当前配置，再允许读取服务器。切回时保留已显示的数据。
+const pageReady = ref(false)
 watch(info, (project) => {
   if (project) projectTraits[props.project.path] = { types: project.apps.map((app) => app.type), servers: project.targets.length }
 })
@@ -108,19 +111,18 @@ function measureFloat() {
   measureCut()
   measureBar()
 }
-// 列表的滚动条从盖在列表上面的工具栏下沿开始，不从功能切换那里开始、也不被工具栏挡住（见 .list::-webkit-scrollbar-track）。
-// 盖在上面的：液态玻璃时页面的工具栏（应用、登录用户、服务器信息）；端口、软件贴在列表顶上的工具栏（开不开液态玻璃都是）。
-// 工具栏在列表上方、没盖住时是 0
+// 列表的滚动条从盖在列表上面的吸顶工具栏下沿开始，不从功能切换那里开始、也不被工具栏挡住（见 .list::-webkit-scrollbar-track）。
+// 六个页签（应用、软件、运行环境、端口、登录用户、服务器信息）的工具栏统一贴在列表顶上（开不开液态玻璃都一致）。
 function measureBar() {
   const body = bodyEl.value
   const list = body?.querySelector<HTMLElement>(':scope > .list')
   if (!body || !body.isConnected || !list) return
-  const bar = body.querySelector<HTMLElement>(':scope > .toolbar') ?? list.querySelector<HTMLElement>('.fw-line, .software-toolbar')
+  const bar = list.querySelector<HTMLElement>(':scope > .toolbar, .fw-line, .software-toolbar')
   const end = bar ? Math.round(bar.getBoundingClientRect().bottom - list.getBoundingClientRect().top) : 0
   setVar(body, '--bar-end', `${Math.max(0, end)}px`)
 }
 // 列表内容滚过工具栏上沿就不再显示：从列表上沿（= 功能切换上沿）到工具栏上沿这段遮掉。
-// 应用、登录用户、服务器信息是页面的工具栏；端口、软件是面板自己贴在顶上的工具栏（停在 height - 3px 处），
+// 六个页签的工具栏都贴在列表顶上（停在 height - 3px 处），
 // 渐变 4px 落在 [height - 7, height - 3] 的空隙内，既遮住滚出的行又不羽化吸顶栏自身的顶部圆角与高光边。
 function measureCut() {
   const body = bodyEl.value
@@ -128,9 +130,7 @@ function measureCut() {
   const tabs = body?.querySelector<HTMLElement>(':scope > .workspace-tabs > .workspace-switch')
   if (!body || !body.isConnected || !list || !tabs || !glass.enabled) return
   const height = parseFloat(body.style.getPropertyValue('--float-h')) || 0
-  const bar = body.querySelector<HTMLElement>(':scope > .toolbar')
-  const cut = bar ? Math.round(bar.getBoundingClientRect().top - tabs.getBoundingClientRect().top)
-    : list.querySelector('.fw-line, .software-toolbar') ? height - 7 : height
+  const cut = list.querySelector(':scope > .toolbar, .fw-line, .software-toolbar') ? height - 7 : height
   setVar(body, '--float-cut', `${Math.max(0, cut)}px`)
 }
 let cutFrame: number | undefined
@@ -142,15 +142,15 @@ function observeFloat() {
   listObserver?.disconnect()
   const body = bodyEl.value
   if (!body || !body.isConnected) return
-  // 不开液态玻璃时也要量：滚动条从端口、软件的工具栏下面开始
+  // 不开液态玻璃时也要量：滚动条从吸顶工具栏下面开始
   floatResize = new ResizeObserver(measureFloat)
-  for (const element of body.querySelectorAll(':scope > .workspace-tabs, :scope > .toolbar, :scope > .list .fw-line, :scope > .list .software-toolbar')) floatResize.observe(element)
-  // 异步面板（SoftwarePanel）挂载滞后于 view 切换：监听 .list 直接子节点变化，一挂载立刻补测 --bar-end / --float-cut
+  for (const element of body.querySelectorAll(':scope > .workspace-tabs, :scope > .list > .toolbar, :scope > .list .fw-line, :scope > .list .software-toolbar')) floatResize.observe(element)
+  // 异步面板（SoftwarePanel 等）挂载滞后于 view 切换：监听 .list 直接子节点变化，一挂载立刻补测 --bar-end / --float-cut
   const list = body.querySelector<HTMLElement>(':scope > .list')
   if (list && typeof MutationObserver === 'function') {
     listObserver = new MutationObserver(() => {
       floatResize?.disconnect()
-      for (const element of body.querySelectorAll(':scope > .workspace-tabs, :scope > .toolbar, :scope > .list .fw-line, :scope > .list .software-toolbar')) floatResize?.observe(element)
+      for (const element of body.querySelectorAll(':scope > .workspace-tabs, :scope > .list > .toolbar, :scope > .list .fw-line, :scope > .list .software-toolbar')) floatResize?.observe(element)
       measureFloat()
     })
     listObserver.observe(list, { childList: true })
@@ -165,6 +165,7 @@ const inspectReads = useReadRequests()
 const connReads = useReadRequests()
 const loadingTargets = statusReads.loading
 const loadingStatus = computed(() => !!loadingTargets.value[activeTarget.value])
+const checkingConfig = computed(() => !pageReady.value && !!inspectReads.loading.value.inspect)
 // 勾选的应用（按名字记）：表格切到「软件」再切回来、刷新状态时会重建，这里记住、重建后再勾回去
 const selection = ref<string[]>([])
 const table = ref<TableInstance>()
@@ -390,10 +391,7 @@ const editorFocus = ref<string[] | undefined>()
 
 // 服务器下的标签：应用 / 软件 / 运行环境 / 端口 / 登录用户 / 服务器信息
 const view = ref<'apps' | 'software' | 'runtimes' | 'ports' | 'ssh' | 'server'>('apps')
-const TAB_ORDER: (typeof view.value)[] = ['apps', 'software', 'runtimes', 'ports', 'ssh', 'server']
-const tabAnimClass = ref('')
-watch(view, (next, prev) => {
-  tabAnimClass.value = TAB_ORDER.indexOf(next) >= TAB_ORDER.indexOf(prev) ? 'ferry-pane-in-right' : 'ferry-pane-in-left'
+watch(view, () => {
   void nextTick(notifyLayoutChanged)
 })
 function prepareTab(event: Event) {
@@ -506,21 +504,27 @@ async function loadInspect(signal?: AbortSignal) {
   try {
     return await inspectReads.run('inspect', async (s) => {
       const inspected = await readCall<Inspect>(['inspect', '-c', props.project.path], s)
-      if (info.value && JSON.stringify(info.value.targets) !== JSON.stringify(inspected.targets)) {
+      // 与项目统计使用相同的失效条件。读取过程中换机或调整应用时，不能复用旧请求。
+      if (info.value && statusConfigKey(info.value) !== statusConfigKey(inspected)) {
+        statusReads.cancelAll()
         statuses.value = {}
         statusAt.value = {}
         statusError.value = {}
+        selection.value = []
       }
       projectSummary[props.project.path] = configureCoverage(props.project.path, inspected)
       info.value = inspected
       loadError.value = ''
       if (!inspected.targets.some((t) => t.name === activeTarget.value)) activeTarget.value = inspected.targets[0]?.name ?? ''
+      pageReady.value = active
       if (inspected.project !== props.project.name) await addProject({ path: props.project.path, name: inspected.project })
       loadSetFields()
       return true
     }, { signal })
   } catch (e) {
     if (e instanceof ReadCanceled) return false
+    pageReady.value = false
+    statusReads.cancelAll()
     forgetCoverage(props.project.path)
     delete projectSummary[props.project.path]
     loadError.value = (e as Error).message
@@ -528,18 +532,26 @@ async function loadInspect(signal?: AbortSignal) {
   }
 }
 
+function statusConfigKey(project: Inspect) {
+  return JSON.stringify([project.targets, project.apps.map(a => a.name)])
+}
+
 // background：定时的自动刷新（间隔见设置 → 连接）。只用已有的连接、不推迟空闲断开；读不到（连接刚好断开）就算了，不显示错误
 async function loadStatus(background = false, t = activeTarget.value, signal?: AbortSignal, onActivity?: () => void) {
-  if (!t) return
-  const sample = beginSample(props.project.path, t, projectSummary)
+  if (!active || !pageReady.value || !t || t !== target.value?.name) return false
+  let sample: ReturnType<typeof beginSample> | undefined
   try {
-    await statusReads.run(t, async (s, { onLine }) => {
+    return await statusReads.run(t, async (s, { onLine }) => {
+      // 只有真正发出请求的调用才分配编号，复用同一 Promise 不得使它过期。
+      sample = beginSample(props.project.path, t, projectSummary)
       const rows = await readCall<AppStatus[]>(['status', t, '-c', props.project.path, ...(background ? ['--background'] : [])], s, {}, onLine)
-      if (!sample(rows ?? [])) return
+      if (!Array.isArray(rows)) throw new Error('服务器没有返回有效的应用状态，请刷新重试')
+      if (!sample(rows)) return false
       statuses.value[t] = rows
       statusAt.value[t] = Date.now()
       now.value = Date.now()
       delete statusError.value[t]
+      return true
     }, {
       signal,
       onActivity,
@@ -547,8 +559,10 @@ async function loadStatus(background = false, t = activeTarget.value, signal?: A
       onWarn: background ? undefined : (msg) => ElMessage.warning({ message: msg, duration: 10000 }),
     })
   } catch (e) {
-    if (e instanceof ReadCanceled || signal?.aborted || background || !sample()) return
-    const err = e as FerryError
+    // 整页读取超时会取消子请求。仅把超时记作失败，切页、换目标、被新请求取代均不计。
+    const failure = signal?.aborted ? signal.reason : e
+    if (failure instanceof ReadCanceled || background || !sample?.()) return false
+    const err = failure as FerryError
     const keyMissing = err instanceof FerryError && err.keyMissing
     // 私钥不在：下面有按钮，不用列命令行的办法
     const msg = keyMissing
@@ -558,8 +572,9 @@ async function loadStatus(background = false, t = activeTarget.value, signal?: A
     if (active && activeTarget.value === t && err instanceof FerryError && err.needSecret && err.detail) {
       secretRequest.value = { detail: err.detail, config: props.project.path, retry: () => loadStatus(false, t) }
     }
+    return false
   } finally {
-    if (active) loadConns()
+    if (active && sample && activeTarget.value === t) void loadConns()
   }
 }
 
@@ -571,22 +586,29 @@ const refreshing = computed(() => !!refreshReads.loading.value[activeTarget.valu
 async function refresh() {
   if (refreshing.value) return
   const t = activeTarget.value
-  if (!t) return
+  if (!t) {
+    // 初次读取配置失败或没有目标时也能重试。选中目标后的首次读取由下方监听统一触发。
+    await loadInspect()
+    return
+  }
   const panels = { software: swPanel, runtimes: runtimePanel, ports: portPanel, ssh: sshPanel, server: serverPanel }
   const panel = view.value === 'apps' ? undefined : panels[view.value].value
   const started = Date.now()
   statusReads.cancel(t)
+  // 配置读取也可能先超时。真正启动状态读取后，它的新编号会使这里的登记自动失效。
+  const inspectFailed = beginSample(props.project.path, t, projectSummary)
   try {
     const ok = await refreshReads.run(t, async (signal, { touch }) => {
       if (!await loadInspect(signal) || signal.aborted) return false
-      await Promise.all([loadStatus(false, t, signal, touch), panel?.load(false, signal, touch)])
+      const [statusOK] = await Promise.all([loadStatus(false, t, signal, touch), panel?.load(false, signal, touch)])
       // 复用连接时至少显示半秒，避免一闪而过。
       await new Promise((r) => setTimeout(r, Math.max(0, 500 - (Date.now() - started))))
-      return !loadError.value && !(panel ? panel.error : statusError.value[t])
+      return statusOK && !loadError.value && !panel?.error
     }, { timeoutMessage: `刷新 ${t} 超时（60 秒无进展），已保留上次读取的数据，请检查网络后重试` })
     if (ok && active && activeTarget.value === t) ElMessage.success({ message: '已刷新', duration: 1500 })
   } catch (e) {
     if (e instanceof ReadCanceled) return
+    inspectFailed()
     const msg = (e as Error).message
     if (!panel) statusError.value[t] = { msg, unknownHost: false }
     if (active && activeTarget.value === t) ElMessage.error(msg)
@@ -598,12 +620,14 @@ async function refresh() {
 const appsManual = useManualRefresh(() => `${props.project.path}|${activeTarget.value}`)
 const appsRefreshing = appsManual.refreshing
 function refreshApps() {
+  if (!pageReady.value) return refresh()
   const t = activeTarget.value
   if (!t || refreshing.value) return
+  let ok = false
   return appsManual.run('应用状态', async () => {
     statusReads.cancel(t) // 正在后台自动读取的那次可能不重连，换成这次
-    await loadStatus(false, t)
-  }, () => active && activeTarget.value === t && !statusError.value[t])
+    ok = await loadStatus(false, t)
+  }, () => ok && active && activeTarget.value === t)
 }
 // 当前这一页正在点刷新：上面的四格概览跟着变淡
 const tabRefreshing = computed(() => {
@@ -647,8 +671,13 @@ async function loadConns() {
 }
 
 async function disconnect() {
+  const target = activeTarget.value
+  const path = props.project.path
+  if (!target) return
+  statusReads.cancel(target)
   try {
-    await call(['disconnect', activeTarget.value, '-c', props.project.path])
+    await call(['disconnect', target, '-c', path])
+    markTargetDisconnected(path, target, projectSummary)
   } catch (e) {
     ElMessage.error((e as Error).message)
   }
@@ -668,7 +697,6 @@ const connTip = computed(() => {
 
 // 项目页切走后保留（KeepAlive）：切回来先显示上次的状态，再在后台刷新；连接本来就一直保持（直到空闲超时）
 let connTimer: ReturnType<typeof setInterval> | undefined
-let mounted = false
 let active = true // 切到别的项目后，这一页的后台刷新暂停
 const stopTimer = () => {
   clearInterval(connTimer)
@@ -727,32 +755,18 @@ const readTip = computed(() =>
         : '已建立 SSH 连接，服务器组件尚未就绪；点右上角的刷新准备组件并读取'
       : '连接已断开，不再自动读取（下次操作时自动连接）；点右上角的刷新重新读',
 )
-onMounted(async () => {
+function enterProject() {
   document.addEventListener('visibilitychange', onVisibilityChange)
   startTimer()
-  await loadInspect()
-  if (!active) { mounted = true; return }
-  await connsFirst() // 先知道是不是已经连着，加载提示才说得准
-  if (active) await loadStatus()
-  mounted = true
-})
-// connsFirst 读状态前先看连接：通常本机马上答复；网络慢、量延迟要等时最多等一小会儿，不拖着状态一起等
-function connsFirst() {
-  return Promise.race([loadConns(), new Promise((r) => setTimeout(r, 800))])
+  void loadInspect()
 }
-onActivated(async () => {
+onMounted(enterProject)
+onActivated(() => {
+  if (active) return // KeepAlive 首次挂载也会触发 activated
   active = true
-  document.addEventListener('visibilitychange', onVisibilityChange)
   void nextTick(observeFloat)
-  if (!mounted) return // 第一次显示时 onMounted 已经在加载
-  startTimer()
-  await connsFirst()
-  if (!active) return
-  await loadInspect() // 配置可能在别处改过
-  if (!active) return
-  const t = activeTarget.value
-  if (t && Date.now() - (statusAt.value[t] ?? 0) < statusFreshMs) return
-  await loadStatus()
+  if (view.value === 'apps' && rows.value.length > 0) appsCascade.play()
+  enterProject()
 })
 onDeactivated(() => {
   targetDetails.value = false
@@ -774,6 +788,7 @@ onDeactivated(() => {
   localOpen.value = false
   keygenOpen.value = false
   active = false
+  pageReady.value = false
   if (cutFrame !== undefined) { cancelAnimationFrame(cutFrame); cutFrame = undefined }
   document.removeEventListener('visibilitychange', onVisibilityChange)
   stopTimer()
@@ -808,7 +823,7 @@ watch(finishedHere, () => active && loadStatus())
 // 版本 / 历史 / 日志窗口打开后（连接已建立）、关闭后刷新
 watch([releasesApp, logsApp, historyOpen, appInfoRequest, runtimeSwitchRequest], () => setTimeout(loadConns, 1500))
 watch(trustedTick, () => { if (active) loadStatus() })
-watch(activeTarget, (t, previous) => {
+watch(activeTarget, (_, previous) => {
   refreshReads.cancel(previous)
   statusReads.cancel(previous)
   releasesApp.value = logsApp.value = logsRelease.value = ''
@@ -818,9 +833,23 @@ watch(activeTarget, (t, previous) => {
   filesPath.value = ''
   selection.value = []
   filter.value = swFilter.value = portFilter.value = 'all'
-  if (t && !statuses.value[t]) loadStatus()
 })
 
+// 首次进入、切回项目和切换服务器共用一个入口。连接探测只更新连接灯，不再触发第二次状态读取。
+watch([pageReady, activeTarget, info], ([ready, t], [wasReady, previous]) => {
+  if (!active || !ready || !target.value) return
+  const changed = !wasReady || previous !== t
+  if (changed) void loadConns()
+  if (refreshing.value) return // 整页刷新会在检查完配置后自行读取
+  // 读取配置失败或连接已断开时，恢复进入不能单凭本地缓存跳过读取。
+  const disconnected = isTargetDisconnected(props.project.path, t)
+  const cached = !disconnected && statuses.value[t] && authorizedTargets(props.project.path).includes(t)
+  const unread = !cached && (changed || disconnected || !statusError.value[t])
+  const expired = !wasReady && Date.now() - (statusAt.value[t] ?? 0) >= statusFreshMs
+  if (unread || expired) void loadStatus(false, t)
+})
+
+const hasStatus = computed(() => statuses.value[activeTarget.value] !== undefined)
 const rows = computed<AppStatus[]>(() => statuses.value[activeTarget.value] ?? [])
 // 「端口」里用：应用的单元 → 应用名；不宜对外开放的附加端口 → 用途
 const appUnits = computed(() => Object.fromEntries(rows.value.filter((r) => r.unit).map((r) => [r.unit!, r.name])))
@@ -837,16 +866,26 @@ const selectedNames = computed(() => {
 })
 
 function stateType(s: AppStatus): 'success' | 'danger' | 'warning' | 'info' {
-  if (s.type === 'static' && !s.unit) return s.current ? 'success' : 'info'
+  if (s.type === 'static' && !s.unit) {
+    if (!s.current) return 'info'
+    if (s.healthy === false) return 'danger'
+    if (s.serving || shownProblem(s) || s.https?.problem) return 'warning'
+    return 'success'
+  }
   if (s.job) {
     // 定时任务：平时服务就是停着的，看定时器开没开、上次运行成没成功
+    if (s.healthy === false) return 'danger'
+    if (shownProblem(s) || s.https?.problem) return 'warning'
     if (s.job.running) return 'success'
     if (s.job.last && !s.job.last.ok) return 'danger'
     return s.job.timerActive ? 'success' : 'info'
   }
-  if (s.active === 'active' && s.healthy !== false) return 'success'
   if (s.active === 'failed' || s.healthy === false) return 'danger'
   if (s.active === 'activating' || s.sub === 'auto-restart') return 'warning'
+  if (s.active === 'active') {
+    if (shownProblem(s) || s.https?.problem) return 'warning'
+    return 'success'
+  }
   return 'info'
 }
 
@@ -861,13 +900,15 @@ const notFerry = (s: AppStatus) => s.problem === '未部署' && !s.current && !!
 // 这台服务器上还没部署过、也没在运行：不算异常，状态显示「未部署」
 const notDeployed = (s: AppStatus) => (s.problem === '单元不存在' || s.problem === '未部署') && !s.current && !notFerry(s)
 const shownProblem = (s: AppStatus) => (notDeployed(s) || notFerry(s) ? '' : (s.problem ?? ''))
-const isAbnormal = (s: AppStatus) => stateType(s) === 'danger' || stateType(s) === 'warning' || !!shownProblem(s)
+const isAbnormal = (s: AppStatus) => stateType(s) === 'danger' || stateType(s) === 'warning' || !!shownProblem(s) || !!s.https?.problem
 const needsAttention = (s: AppStatus) => isAbnormal(s) || riskyPorts(s).length > 0
 type Filter = 'all' | 'up' | 'down' | 'attention'
 const filter = ref<Filter>('all')
 const appQuery = ref('')
 const sessionQuery = ref('')
 const filterLabel: Record<Filter, string> = { all: '', up: '运行中', down: '已停止', attention: '需要留意' }
+const emptyAppsText = computed(() => appQuery.value.trim() ? '没有匹配的应用，请调整搜索条件'
+  : filter.value === 'all' ? '这台服务器上没有应用' : `没有${filterLabel[filter.value]}的应用`)
 function setFilter(f: Filter) {
   filter.value = filter.value === f ? 'all' : f
 }
@@ -1015,6 +1056,19 @@ const panelStats = computed<{ ready: boolean; busy: boolean; cards: StatCard[] }
 const viewMode = ref<'card' | 'list'>('card')
 const swViewMode = ref<'card' | 'list'>('card')
 const runtimeViewMode = ref<'card' | 'list'>('card')
+const appsCascade = useCascade(
+  bodyEl,
+  () => viewMode.value === 'card'
+    ? ':scope > .list > .apps-pane > .cards > .card'
+    : ':scope > .list > .apps-pane > .table-box .el-table__body tbody > tr.el-table__row',
+)
+watch(
+  [() => view.value === 'apps', activeTarget, viewMode, () => rows.value.length > 0],
+  ([isApps, , , hasRows]) => {
+    if (isApps && hasRows) appsCascade.play()
+  },
+  { immediate: true, flush: 'post' },
+)
 
 // 状态的小圆点颜色
 function stateDot(s: AppStatus): string {
@@ -1428,7 +1482,8 @@ watch(deployReviewRequest, async request => {
                 ? 'AI 助手：有一项操作等待确认'
                 : aiStatus[target.name]?.running
                   ? 'AI 助手：正在后台处理中'
-                  : (compact ? 'AI 助手：' : '') + '让 AI 查看、排查这台服务器；允许改动时，每个改动都先问你'
+                  : (compact ? 'AI 助手：' : '') + (target.aiChanges === false ? '只读排查，已禁止 AI 改动'
+                    : target.production ? '生产目标默认只读，改动需要确认' : '改动默认需要确认，可为单个受管应用的启停或重启开启有限自动确认')
             "
             placement="bottom"
           >
@@ -1441,7 +1496,7 @@ watch(deployReviewRequest, async request => {
           <GlassButton :icon="EditPen" aria-label="编辑配置" @click="openEditor()">编辑配置</GlassButton>
         </el-tooltip>
         <el-tooltip :show-after="HOVER_DELAY" content="刷新整页：重新读配置、连接、应用状态和当前这一页（只刷新某一页用那一页工具栏上的刷新）" placement="bottom">
-          <GlassButton :icon="Refresh" :loading="loadingStatus || refreshing" aria-label="刷新" @click="refresh" />
+          <GlassButton :icon="Refresh" :loading="loadingStatus || refreshing || checkingConfig" aria-label="刷新" @click="refresh" />
         </el-tooltip>
       </div>
     </div>
@@ -1449,6 +1504,7 @@ watch(deployReviewRequest, async request => {
     <el-alert v-if="loadError" type="error" :closable="false" show-icon title="配置有错误">
       <pre class="mono err">{{ loadError }}</pre>
     </el-alert>
+    <LoadingBlock v-else-if="!info" text="正在读取项目配置…" />
 
     <template v-if="info">
       <!-- 部署参数放在浮层中，打开时不改变信息栏和概览的位置。 -->
@@ -1548,7 +1604,7 @@ watch(deployReviewRequest, async request => {
         }"
       >
       <!-- 概览：点一下只看这些应用，再点一次恢复全部 -->
-      <div v-if="view === 'apps' && statuses[activeTarget] !== undefined" class="stats">
+      <div v-if="view === 'apps' && hasStatus" class="stats">
         <button class="stat" :class="{ on: filter === 'up' }" :aria-pressed="filter === 'up'" @click="setFilter('up')">
           <span class="stat-label stat-head">运行中<span class="stat-hint">点击筛选查看</span></span>
           <span class="stat-num ok">{{ stats.up }}<small> / {{ stats.total }}</small></span>
@@ -1625,6 +1681,9 @@ watch(deployReviewRequest, async request => {
         <GlassTabs v-model="view" :options="workspaceTabs" class="workspace-switch" label="切换服务器功能" />
         <el-tag v-if="filterTag" closable class="filter-tag" @close="filterTag.clear()">{{ filterTag.text }}</el-tag>
       </nav>
+
+      <!-- 列表：内容多时只有这里滚动，六个页签的工具栏统一贴在列表顶上（sticky），宽度、间距与液态玻璃材质完全一致 -->
+      <div class="list" @scroll.passive="onListScroll">
       <div v-if="view !== 'software' && view !== 'runtimes' && view !== 'ports'" class="toolbar">
         <GlassPane v-if="glass.enabled" class="cg-strip" :radius="14" :adaptive="false" aria-hidden="true" />
         <div class="toolbar-scroll">
@@ -1693,13 +1752,9 @@ watch(deployReviewRequest, async request => {
         </template>
         </div>
       </div>
-
-      <!-- 列表：内容多时只有这里滚动，上面的服务器信息、概览、工具栏不动 -->
-      <div class="list" @scroll.passive="onListScroll">
       <ServerInfoPanel
         v-if="view === 'server' && activeTarget"
         ref="serverPanel"
-        :class="tabAnimClass"
         :config="project.path"
         :target="activeTarget"
         :connected="!!(conn?.connected && conn?.agentReady)"
@@ -1712,7 +1767,6 @@ watch(deployReviewRequest, async request => {
         v-else-if="view === 'software' && activeTarget"
         ref="swPanel"
         v-model:filter="swFilter"
-        :class="tabAnimClass"
         :config="project.path"
         :target="activeTarget"
         :host="target?.host ?? ''"
@@ -1726,7 +1780,6 @@ watch(deployReviewRequest, async request => {
         v-else-if="view === 'runtimes' && activeTarget"
         ref="runtimePanel"
         v-model:mode="runtimeViewMode"
-        :class="tabAnimClass"
         :config="project.path"
         :target="activeTarget"
         :connected="!!(conn?.connected && conn?.agentReady)"
@@ -1737,7 +1790,6 @@ watch(deployReviewRequest, async request => {
         ref="sshPanel"
         v-model:query="sessionQuery"
         v-model:filter="sshFilter"
-        :class="tabAnimClass"
         :config="project.path"
         :target="activeTarget"
         :connected="!!(conn?.connected && conn?.agentReady)"
@@ -1747,7 +1799,6 @@ watch(deployReviewRequest, async request => {
         v-else-if="view === 'ports' && activeTarget"
         ref="portPanel"
         v-model:filter="portFilter"
-        :class="tabAnimClass"
         :config="project.path"
         :target="activeTarget"
         :connected="!!(conn?.connected && conn?.agentReady)"
@@ -1758,9 +1809,9 @@ watch(deployReviewRequest, async request => {
       />
       <!-- 应用列表切到别的页时只隐藏、不销毁：每张卡片都带勾选框、下拉菜单和几个提示，十几个应用重新生成一次要一两百毫秒，
            切回来时标签的液滴动画会顿一下。隐藏时数据照常更新（不显示就不排版，很省）。没有选服务器时各页都显示这里的提示 -->
-      <div v-show="!panelView" class="apps-pane" :class="!panelView ? tabAnimClass : ''">
+      <div v-show="!panelView" class="apps-pane">
 
-        <el-alert v-if="statusError[activeTarget]" type="error" :closable="false" show-icon class="status-err">
+        <el-alert v-if="statusError[activeTarget] && !loadingStatus" type="error" :closable="false" show-icon class="status-err">
           <template #title>{{
             statusError[activeTarget].unknownHost ? '还没有核对这台服务器的主机公钥' : statusError[activeTarget].keyMissing ? '这台电脑上没有登录用的私钥' : '读取状态失败'
           }}</template>
@@ -1777,13 +1828,19 @@ watch(deployReviewRequest, async request => {
         </el-alert>
 
         <LoadingBlock
-          v-if="loadingStatus && rows.length === 0 && !statusError[activeTarget]"
+          v-if="!rows.length && (loadingStatus || (!hasStatus && !loadError && (!pageReady || refreshing)))"
           :text="statusHint?.text || (conn?.connected && conn?.agentReady ? `正在读取 ${activeTarget} 上各应用的状态（复用已有连接）…` : conn?.connected && conn?.agentBusy ? `正在准备 ${activeTarget} 的服务器组件…` : `正在连接 ${activeTarget}，读取各应用状态…`)"
           :progress="statusHint?.percent"
           :rows="6"
           min-height="220px"
           class="status-loading"
         />
+        <template v-else-if="!rows.length && (!hasStatus || statusError[activeTarget] || loadError)">
+          <el-empty v-if="!statusError[activeTarget] && !loadError"
+            :description="target ? '尚未读取应用状态' : '项目尚未配置服务器'" :image-size="60">
+            <el-button v-if="target" :icon="Refresh" aria-label="读取应用状态" @click="refresh">读取应用状态</el-button>
+          </el-empty>
+        </template>
         <!-- 卡片：点卡片勾选 / 取消 -->
         <div v-else-if="viewMode === 'card'" class="cards">
           <article
@@ -1868,14 +1925,14 @@ watch(deployReviewRequest, async request => {
               <RowActions :key="`${activeTarget}:${row.name}`" :actions="appActions(row)" :label="row.name" :inline-count="0" />
             </div>
           </article>
-          <el-empty v-if="!visibleRows.length && !statusError[activeTarget]" :description="appQuery.trim() ? '没有匹配的应用，请调整搜索条件' : filter === 'all' ? '这台服务器上没有应用' : `没有${filterLabel[filter]}的应用`" :image-size="60" class="cards-empty" />
+          <el-empty v-if="!visibleRows.length && !statusError[activeTarget]" :description="emptyAppsText" :image-size="60" class="cards-empty" />
         </div>
         <div v-else class="table-box" @mouseover="rowTip.over" @focusin="rowTip.over" @mouseleave="rowTip.hide" @focusout="rowTip.hide" @scroll.capture.passive="rowTip.hide">
           <el-table
             :data="visibleRows"
             row-key="name"
             ref="table"
-            :empty-text="appQuery.trim() ? '没有匹配的应用，请调整搜索条件' : filter === 'all' ? '暂无数据' : `没有${filterLabel[filter]}的应用`"
+            :empty-text="emptyAppsText"
             @select="onSelectionChange"
             @select-all="onSelectionChange"
           >
@@ -2050,7 +2107,7 @@ watch(deployReviewRequest, async request => {
 
 <style scoped>
 /* 上下多留出地方：按住时浮起的液滴比导航条高，不能被裁掉 */
-.workspace-tabs { display: flex; align-items: center; gap: 12px; overflow-x: auto; flex-shrink: 0; padding: 10px 6px; margin: -10px -6px; }
+.workspace-tabs { display: flex; align-items: center; gap: 12px; overflow-x: auto; overflow-y: hidden; flex-shrink: 0; padding: 10px 6px; margin: -10px -6px; }
 .workspace-switch { flex-shrink: 0; }
 .deployment-toggle.active { color: var(--el-color-primary); }
 .deployment-chevron.open { transform: rotate(180deg); }
@@ -2085,6 +2142,10 @@ watch(deployReviewRequest, async request => {
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+/* 与软件、运行环境、端口、登录用户面板内部间距（10px）统一，六个页签工具栏下方内容起始线完全对齐 */
+.list {
+  gap: 10px;
 }
 /* 页面占满右侧、不整页滚动：列表放不下时只有列表滚动。
    窗口太矮、列表连 200px 都留不出时，才让整页滚动 */
@@ -2156,17 +2217,11 @@ watch(deployReviewRequest, async request => {
   margin: -6px 2px 0;
   z-index: 5;
 }
-/* 液态玻璃：列表往上延伸到功能切换、工具栏下面（高度 --float-h 由 measureFloat 量出），
+/* 液态玻璃：列表往上延伸到功能切换下面（高度 --float-h 由 measureFloat 量出），
    滚动时卡片和行从磨砂的工具栏下面经过，过了工具栏上沿就不再显示（--float-cut） */
-.body.float-glass > .workspace-tabs,
-.body.float-glass > .toolbar {
+.body.float-glass > .workspace-tabs {
   position: relative;
   z-index: 2;
-}
-/* 上下多留 3px 给磨砂条；左右和原来一样是 3px，不能超出列表和页面（否则会出横向滚动条） */
-.body.float-glass > .toolbar {
-  padding: 6px 3px;
-  margin: -6px -3px;
 }
 .body.float-glass > .list {
   margin-top: calc(-3px - var(--float-h, 0px));
@@ -2175,8 +2230,9 @@ watch(deployReviewRequest, async request => {
   -webkit-mask-image: linear-gradient(to bottom, transparent var(--float-cut, 0px), #000 calc(var(--float-cut, 0px) + 4px));
   mask-image: linear-gradient(to bottom, transparent var(--float-cut, 0px), #000 calc(var(--float-cut, 0px) + 4px));
 }
-/* 端口、软件页自己的工具栏原来贴在列表顶上（sticky）：现在列表顶在功能切换下面，
-   改成贴在功能切换下方、不随滚动移动，实心底换成磨砂玻璃 */
+/* 六个页签的工具栏（应用/登录用户/服务器信息的 .toolbar、软件/运行环境的 .software-toolbar、端口的 .fw-line）
+   统一贴在列表顶上（sticky）：列表顶在功能切换下方，不随滚动移动，实心底换成磨砂玻璃，共享同一 Backdrop Root 与宽度边界 */
+.body.float-glass > .list > .toolbar,
 .body.float-glass > .list :deep(.fw-line),
 .body.float-glass > .list :deep(.software-toolbar) {
   /* sticky 从列表的上内边距（已含 --float-h）往下算：和负外边距相同，就停在不滚动时的位置 */
@@ -2184,7 +2240,7 @@ watch(deployReviewRequest, async request => {
   padding: 6px 3px;
   margin: -6px -3px;
   border-radius: 14px;
-  /* 实色底去掉：底下垫的是和应用页工具栏一样的玻璃条（面板里的 GlassPane .cg-strip，样式见 GlassPane.vue） */
+  /* 实色底去掉：底下垫的是所有页签共用的玻璃条（GlassPane .cg-strip，样式见 GlassPane.vue） */
   background: transparent;
 }
 /* 各页工具栏上的刷新：上面的四格概览和应用列表变淡（软件、端口等面板自己把内容变淡），读完恢复 */
@@ -2392,6 +2448,7 @@ watch(deployReviewRequest, async request => {
   color: var(--el-text-color-secondary);
   white-space: nowrap;
   overflow-x: auto;
+  overflow-y: hidden;
   padding: 4px;
   margin: -8px -4px -4px;
 }
@@ -2552,14 +2609,18 @@ button.stat:hover {
 .stat-num.off {
   color: var(--el-text-color-regular);
 }
-/* ---- 工具栏：外层承载不滚动的 .cg-strip 玻璃背景，内层 .toolbar-scroll 负责窄屏横向滚动，避免玻璃条随按钮滚走 */
+/* ---- 工具栏：与软件/运行环境/端口面板保持一致，贴在列表顶上（sticky）；外层承载不滚动的 .cg-strip 玻璃背景，内层 .toolbar-scroll 负责窄屏横向滚动 */
 .toolbar {
-  position: relative;
+  position: sticky;
+  top: -3px;
+  z-index: 2;
   display: flex;
+  min-height: 32px;
   flex-shrink: 0;
   padding: 3px;
   margin: -3px;
   min-width: 0;
+  background: var(--el-bg-color-page);
 }
 .toolbar-scroll {
   display: flex;
@@ -2570,6 +2631,7 @@ button.stat:hover {
   align-items: center;
   white-space: nowrap;
   overflow-x: auto;
+  overflow-y: hidden;
 }
 /* 优先压缩搜索和提示；更窄时收起次要按钮文字，极窄区域横向滚动。 */
 .toolbar-scroll > * {
@@ -2811,6 +2873,8 @@ button.stat:hover {
 }
 /* ---- 列表 */
 .table-box {
+  /* 固定操作列的层级只在表格内生效，滚动时不能盖过吸顶工具栏（与 SoftwarePanel / RuntimePanel / PortPanel 一致）。 */
+  isolation: isolate;
   border: 1px solid var(--el-border-color-lighter);
   border-radius: var(--ferry-card-radius);
   overflow: hidden;

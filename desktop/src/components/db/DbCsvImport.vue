@@ -154,7 +154,8 @@ async function run() {
   startTask(`导入 CSV 到 ${t.conn.name} / ${t.db} / ${t.table}`, ['db', 'import-csv', t.id, t.db], (task) => {
     if (task.status === 'ok') {
       const r = task.data as { rows?: number; readRows?: number; skipped?: number; mixed?: boolean; unknown?: boolean }
-      const message = r?.mixed || r?.unknown ? `处理 ${r.readRows ?? 0} 行，具体新增与覆盖数量无法确认` : `新增 ${r?.rows ?? 0} 行，跳过 ${r?.skipped ?? 0} 行`
+      const message = r?.unknown ? `已读取 ${r.readRows ?? 0} 行，数据库未返回可靠写入数`
+        : r?.mixed ? `处理 ${r.readRows ?? 0} 行，新增与覆盖数量无法分开统计` : `新增 ${r?.rows ?? 0} 行，跳过 ${r?.skipped ?? 0} 行`
       ElMessage.success({ message, duration: 4000 })
       emit('done')
     }

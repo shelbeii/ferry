@@ -6,6 +6,7 @@ import {
   dbCall,
   dbConns,
   dbNativePlan,
+  migrationTargetHelp,
   type DbConn,
   type DbDatabase,
   type DbMigrationOptions,
@@ -525,10 +526,7 @@ function run() {
         </el-form-item>
       </div>
 
-      <p v-if="mode === 'whole'" class="migration-help">整库迁移需要空目标库（或新建目标库）。迁移期间请保持 Ferry 运行。</p>
-      <p v-else class="migration-help">
-        {{ runner === 'direct' ? '已有目标表必须为空，迁移期间请保持 Ferry 运行。' : '指定表要求目标库没有同名表，迁移期间请保持 Ferry 运行。' }}
-      </p>
+      <p class="migration-help">{{ migrationTargetHelp(runner, mode, ifExists) }}迁移期间请保持 Ferry 运行。</p>
     </el-form>
 
     <el-alert v-if="problem" type="error" :title="problem" :closable="false" show-icon />

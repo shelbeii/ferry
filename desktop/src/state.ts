@@ -374,6 +374,7 @@ export interface Task {
 }
 
 export const tasks = reactive<Task[]>([])
+export const taskHistoryWarning = ref('')
 export const drawerOpen = ref(false)
 /** 内置浏览器的抽屉（BrowserDrawer.vue） */
 export const browserOpen = ref(false)
@@ -398,11 +399,11 @@ export function startTask(
   args: string[],
   onDone?: (t: Task) => void,
   env: Record<string, string> = {},
-  opts: { openDrawer?: boolean } = {},
+  opts: { openDrawer?: boolean; operation?: string } = {},
 ): Task {
   const now = Date.now()
   const migration = args[0] === 'db' && args[1] === 'migrate-run'
-  const operation = taskOperation(args)
+  const operation = opts.operation ?? taskOperation(args)
   const hid = now.toString(36) + '-' + Math.random().toString(36).slice(2, 8)
   const task = reactive<Task>({ id: nextId++, hid, title, operation, sqlFile: args[0] === 'db' && args[1] === 'import-sql', status: 'running', lines: [], startedAt: now, lastAt: now, step: { text: '启动 ferry', at: now } }) as Task
   if (operation === 'deploy') task.targetStates = args[1].split(',').filter(Boolean).map(target => ({ target, phase: 'pending' }))
@@ -431,7 +432,7 @@ export function startTask(
       task.lastAt = t
       if (l.kind === 'progress') {
         if (task.canceling) return
-        if (l.done === undefined || l.total === undefined || (!l.total && !migration) || (l.label === '' && l.done === l.total)) {
+        if (l.done === undefined || l.total === undefined || (!l.total && !migration && !task.sqlFile) || (l.label === '' && l.done === l.total)) {
           task.progress = undefined
           sample = undefined
           return
@@ -444,7 +445,7 @@ export function startTask(
           speed = speed ? speed * 0.6 + v * 0.4 : v
           sample = { t, done: l.done }
         }
-        const eta = l.total && speed && speed > 0 ? (l.total - l.done) / speed : undefined
+        const eta = l.total && l.total > l.done && speed && speed > 0 ? (l.total - l.done) / speed : undefined
         task.progress = { label: l.label ?? '', done: l.done, total: l.total, speed, eta }
         const label = l.label ?? ''
         if (label.startsWith('已执行 ')) task.step = { text: label, at: task.step?.at ?? t }
@@ -512,15 +513,22 @@ export function startTask(
     },
     args[0] === 'software' && args[1] === 'install' ? { FERRY_TASK_ID: hid, ...env } : env,
   )
+  let killDelivered = false
   task.kill = async () => {
     if (task.canceling || task.status !== 'running') return
     task.canceling = true
+    const previousStep = task.step
     task.step = { text: '正在取消任务…', at: Date.now() }
     saveTask(task)
     try {
-      await run.kill()
+      await run.kill('report-failure')
+      if (!run.wasCancelDelivered || run.wasCancelDelivered()) killDelivered = true
     } catch (e) {
-      if (task.status === 'running') task.canceling = false
+      if (task.status === 'running') {
+        task.canceling = false
+        task.step = previousStep
+        saveTask(task)
+      }
       throw e
     }
   }
@@ -561,7 +569,7 @@ export function startTask(
     task.data = r.data
     task.endedAt = Date.now()
     if (r.ok) task.progress = undefined
-    task.cancelled = !r.ok && task.canceling
+    task.cancelled = !r.ok && (r.error === '已取消' || killDelivered || !!run.wasCancelDelivered?.())
     task.canceling = false
     task.kill = undefined
     saveTask(task)
@@ -570,6 +578,11 @@ export function startTask(
       const took = Math.round((task.endedAt - task.startedAt) / 1000)
       if (r.ok) notifyUser(`${title}：完成`, `用时 ${took} 秒`)
       else notifyUser(`${title}：${task.cancelled ? '取消后待核对' : '失败'}`, taskFailureMessage(task), true)
+    }
+    // 用户已要求停止时，迟到的交互请求不能再次弹出或恢复任务。
+    if (task.cancelled) {
+      onDone?.(task)
+      return
     }
     const d = r.detail
     if (d?.kind === 'unknown-host' || (!d && r.error?.includes('未知主机'))) {
@@ -774,8 +787,8 @@ function saveTask(t: Task) {
     }),
   }
   s.chain = s.chain
-    .then(() => call<{ removed: string[] }>(['task-history', 'save'], { FERRY_TASK_VALUE: JSON.stringify(rec) }))
-    .then((r) => { t.saveError = undefined; dropTasks(r.removed ?? []) })
+    .then(() => call<{ removed: string[]; warning?: string }>(['task-history', 'save'], { FERRY_TASK_VALUE: JSON.stringify(rec) }))
+    .then((r) => { t.saveError = undefined; taskHistoryWarning.value = r.warning ?? ''; dropTasks(r.removed ?? []) })
     .catch((e) => { t.saveError = '任务记录保存失败，请检查可用空间。' + (e as Error).message })
   saved.set(t.hid, s)
   saveTimer ??= window.setInterval(() => {
@@ -815,7 +828,8 @@ interface TaskSummary {
 
 /** 桌面版启动时读以前的任务（只读概要，输出在打开时才读）；上次没跑完的标成中断。 */
 export async function loadTaskHistory(interrupt = false) {
-  const r = await call<{ items: TaskSummary[] }>(['task-history', 'list', ...(interrupt ? ['--interrupt'] : [])])
+  const r = await call<{ items: TaskSummary[]; warning?: string }>(['task-history', 'list', ...(interrupt ? ['--interrupt'] : [])])
+  taskHistoryWarning.value = r.warning ?? ''
   const have = new Set(tasks.map((t) => t.hid))
   for (const s of r.items ?? []) {
     if (have.has(s.id)) continue
@@ -865,6 +879,7 @@ export async function reconcileInstallTask(t: Task) {
     if (state.status === 'running') {
       const changedPhase = t.step?.text !== state.phase
       t.status = 'running'
+      t.cancelled = false
       t.error = undefined
       t.endedAt = undefined
       t.step = { text: state.phase, at: t.step?.text === state.phase ? t.step.at : Date.now() }
@@ -879,8 +894,12 @@ export async function reconcileInstallTask(t: Task) {
       return
     }
     reconcileWaits.delete(t.hid)
-    if (t.status === 'failed' && state.status === 'failed') return // 保留当前任务的完整失败原因
+    if (!t.cancelled && t.status === 'failed' && state.status === 'failed') return // 保留当前任务的完整失败原因
     await loadTaskDetail(t)
+    if (t.cancelled && state.status !== 'interrupted') {
+      t.cancelled = false
+      t.error = undefined
+    }
     t.status = state.status === 'needs-confirmation' ? 'failed' : state.status
     t.endedAt = Date.now()
     t.error = t.status === 'ok' ? undefined : (t.error?.startsWith('桌面版关闭') || !t.error
@@ -922,10 +941,12 @@ export async function loadTaskDetail(t: Task) {
 
 /** 从面板和记录里删掉这些任务（「清除已完成」） */
 export async function removeTasks(list: Task[]) {
-  const hids = list.map((t) => t.hid)
-  if (hids.length) await call(['task-history', 'delete', ...hids])
-  const gone = new Set(hids)
-  for (let i = tasks.length - 1; i >= 0; i--) if (gone.has(tasks[i].hid)) tasks.splice(i, 1)
+  const hids = list.filter(t => t.status !== 'running').map(t => t.hid)
+  if (hids.length) {
+    const result = await call<{ warning?: string }>(['task-history', 'delete', ...hids])
+    taskHistoryWarning.value = result.warning ?? ''
+  }
+  dropTasks(hids)
 }
 
 function guessTarget(args: string[]): string {

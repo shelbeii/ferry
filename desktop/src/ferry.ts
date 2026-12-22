@@ -162,7 +162,9 @@ export interface FerryResult<T> {
 
 export interface Running<T> {
   done: Promise<FerryResult<T>>
-  kill: () => Promise<void>
+  kill: (mode?: 'report-failure') => Promise<void>
+  /** 取消请求是否已经送达后台进程（早于 kill() 的 5s 退出宽限生效） */
+  wasCancelDelivered?: () => boolean
   /** 回答中途的提问（输出里 kind=ask 的行，如「先发的已上线，继续部署剩下的？」） */
   answer?: (yes: boolean) => void
 }
@@ -184,7 +186,9 @@ export function clearSessionCredential(key: string) {
 /** 运行 ferry <args> --json，逐行回调，返回最终结果。 */
 export function ferry<T = unknown>(args: string[], onLine?: (l: FerryLine) => void, env: Record<string, string> = {}): Running<T> {
   let result: FerryResult<T> | undefined
+  let exited = false
   let killed = false
+  let killState: Promise<boolean> | undefined
   const stderr: string[] = []
   const proc = spawnFerry(
     [...args, '--json'],
@@ -204,15 +208,28 @@ export function ferry<T = unknown>(args: string[], onLine?: (l: FerryLine) => vo
     (l) => l.trim() && stderr.push(l.trim()),
     { ...sessionEnv, ...env },
   )
-  const done = proc.done.then((code): FerryResult<T> => {
+  const done = proc.done.then(async (code): Promise<FerryResult<T>> => {
+    exited = true
     if (result) return result
-    return { ok: false, error: killed ? '已取消' : stderr.join('\n') || `ferry 异常退出（退出码 ${code}）` }
+    const wasKilled = killed || !!proc.wasCancelDelivered?.() || (killState ? await killState : false)
+    return { ok: false, error: wasKilled ? '已取消' : stderr.join('\n') || `ferry 异常退出（退出码 ${code}）` }
   })
   return {
     done,
-    kill: async () => {
-      killed = true
-      await proc.kill()
+    wasCancelDelivered: () => killed || !!proc.wasCancelDelivered?.(),
+    kill: async mode => {
+      if (exited || result) return
+      let err: unknown
+      const p = proc.kill(mode).then(
+        (ok) => {
+          const delivered = ok !== false
+          if (delivered) killed = true
+          return delivered
+        },
+        (e) => { err = e; return false },
+      )
+      killState = killState ? Promise.all([killState, p]).then(([a, b]) => a || b) : p
+      if (!(await p) && err !== undefined) throw err
     },
     answer: (yes) => proc.post('input', { data: yes ? 'yes\n' : 'no\n' }),
   }
@@ -227,17 +244,32 @@ export async function call<T = unknown>(args: string[], env: Record<string, stri
 
 /** 非 JSON 模式（日志）：原样逐行输出。 */
 export function ferryRaw(args: string[], onLine: (line: string) => void): Running<void> {
+  let exited = false
   let killed = false
+  let killState: Promise<boolean> | undefined
   const stderr: string[] = []
   const proc = spawnFerry(args, onLine, (l) => l.trim() && stderr.push(l.trim()), { ...sessionEnv })
-  const done = proc.done.then((code): FerryResult<void> =>
-    code === 0 || killed ? { ok: true } : { ok: false, error: stderr.join('\n') || `退出码 ${code}` },
-  )
+  const done = proc.done.then(async (code): Promise<FerryResult<void>> => {
+    exited = true
+    const wasKilled = killed || !!proc.wasCancelDelivered?.() || (killState ? await killState : false)
+    return code === 0 || wasKilled ? { ok: true } : { ok: false, error: stderr.join('\n') || `退出码 ${code}` }
+  })
   return {
     done,
-    kill: async () => {
-      killed = true
-      await proc.kill()
+    wasCancelDelivered: () => killed || !!proc.wasCancelDelivered?.(),
+    kill: async mode => {
+      if (exited) return
+      let err: unknown
+      const p = proc.kill(mode).then(
+        (ok) => {
+          const delivered = ok !== false
+          if (delivered) killed = true
+          return delivered
+        },
+        (e) => { err = e; return false },
+      )
+      killState = killState ? Promise.all([killState, p]).then(([a, b]) => a || b) : p
+      if (!(await p) && err !== undefined) throw err
     },
   }
 }
@@ -406,6 +438,7 @@ export interface ForwardInfo {
   since: string
   active: number
   draining?: boolean
+  failure?: string
 }
 
 export class FerryError extends Error {
@@ -599,6 +632,8 @@ export interface Inspect {
   localVars?: string[]
   /** 这台电脑上缺的东西 */
   problems?: MachineProblem[]
+  /** 整份已合并配置的确定性摘要，用于审阅提交与后端防漂移校验 */
+  reviewDigest?: string
   /** 部署到多台时怎么切换（ferry.yaml 的 rollout） */
   rollout?: { batch?: number; canary?: number; observeSec?: number; onFailure?: '' | 'stop' | 'rollback' | 'continue'; drain?: string }
 }
@@ -1372,7 +1407,7 @@ export interface AppChange {
   rollbackPoints?: string[]
   app: string
   online?: Pick<ReleaseMeta, 'id' | 'commit' | 'branch' | 'deployedAt' | 'deployedBy' | 'kept'>
-  local: { commit: string; branch: string; dirty: boolean }
+  local: { commit: string; branch: string; dirty: boolean; unverified?: string }
   known: boolean
   ahead: number
   behind: number
@@ -1395,7 +1430,7 @@ export interface AppChange {
 export interface DeployReport {
   target: string
   release: string
-  git: { commit: string; branch: string; dirty: boolean }
+  git: { commit: string; branch: string; dirty: boolean; unverified?: string }
   apps: AppOutcome[] | null
   upload: number
   total: number
@@ -1668,6 +1703,7 @@ export interface MonitorEvent {
   lines: string[]
   silenced?: boolean
   delivered: boolean
+  channels?: Record<string, string>
   error?: string
 }
 
@@ -1790,6 +1826,7 @@ export const AUDIT_GROUPS: { label: string; kinds: Record<string, string> }[] = 
     kinds: {
       'monitor-on': '打开告警', 'monitor-off': '关闭告警', 'backup-on': '打开数据备份', 'backup-off': '关闭数据备份', 'backup-run': '现在备份',
       'backup-restore': '恢复备份', 'backup-fetch': '取回异地备份', 'backup-delete': '删除备份',
+      'backup-keep-local': '放弃异地补传', 'backup-retry-upload': '补传异地备份',
     },
   },
 ]

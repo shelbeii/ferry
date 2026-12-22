@@ -11,6 +11,9 @@ import type { PaletteItem } from './commandPalette'
 import { appSecretsRequest, connectionsPath as connPath, CONN_PREFIX, formatConnectionTip, pageTerminals, loadTaskHistory, selinuxRequest, selinuxTick } from './state'
 import { projects, currentPath, loadProjects, addProject, removeProject, relocateProject, selectProject, connGen, hangupConnection, tasks, drawerOpen, browserOpen, browserRequest, localRequest, trustRequest, trustedTick, secretRequest, busyRequest, settingsRequest, onboardingRequest, appSettings, settingsInfo, terminals, terminalShown, terminalHeight, connections, loadConnections, projectSummary, projectTraits, uiPref, setUiPref } from './state'
 import ProjectScene from './components/ProjectScene.vue'
+import { complete, coverageLabel, useCoverageClock } from './projectCoverage'
+import { closeWarning } from './taskPolicy'
+import { activeFileJobs } from './fileTransfer'
 import FerryLogo from './components/FerryLogo.vue'
 import { completeRequest, requestKey } from './requestQueue'
 import { dbOpen, dbRequest } from './db'
@@ -247,17 +250,22 @@ onMounted(async () => {
   if (isTauri) {
     // 有任务进行中时关闭窗口先确认（设置 → 界面）
     await getCurrentWindow().onCloseRequested(async (e) => {
-      const n = tasks.filter((t) => t.status === 'running').length
-      const nt = [...terminals, ...pageTerminals].filter((t) => t.state === 'open').length
-      if ((n === 0 && nt === 0) || appSettings.value?.ui.confirmClose === false) return
-      const what = [n ? `还有 ${n} 个任务在进行中。关闭后本机这一侧会停止（服务器上已经开始的切换会继续完成）。` : '', nt ? `还有 ${nt} 个终端连着，关闭后里面正在运行的命令会被结束。` : '']
-      const ok = await ask(`${what.join('')}确定关闭？`, { title: 'Ferry', kind: 'warning' })
+      if (appSettings.value?.ui.confirmClose === false) return
+      const nt = [...terminals, ...pageTerminals].filter(t => t.state === 'open').length
+      const message = closeWarning(tasks, activeFileJobs(), nt)
+      if (!message) return
+      const ok = await ask(message, { title: 'Ferry', kind: 'warning' })
       if (!ok) e.preventDefault()
     })
   }
 })
 
 const current = computed(() => projects.value.find((p) => p.path === currentPath.value))
+const coverageNow = useCoverageClock(projectSummary)
+const currentCoverage = computed(() => {
+  const s = current.value && projectSummary[current.value.path]
+  return s && complete(s, coverageNow.value) ? s : undefined
+})
 watch(currentPath, () => {
   void nextTick(notifyLayoutChanged)
 })
@@ -448,12 +456,12 @@ async function moveConfig(path: string) {
     <!-- 最左边的图标栏：收起 / 展开项目列表、添加、数据库、浏览器、任务、设置 -->
     <nav class="rail" aria-label="主导航">
       <FerryLogo class="logo" />
-      <el-tooltip :show-after="HOVER_DELAY" content="全局总览" placement="right">
+      <el-tooltip :show-after="HOVER_DELAY" :trigger-keys="[]" content="全局总览" placement="right">
         <button class="rail-btn" :class="{ on: overviewOpen }" aria-label="全局总览" @click="selectProject(OVERVIEW_PATH)">
           <el-icon :size="18"><Odometer /></el-icon>
         </button>
       </el-tooltip>
-      <el-tooltip :show-after="HOVER_DELAY" :content="listOpen ? '收起项目列表' : '展开项目列表'" placement="right">
+      <el-tooltip :show-after="HOVER_DELAY" :trigger-keys="[]" :content="listOpen ? '收起项目列表' : '展开项目列表'" placement="right">
         <button class="rail-btn" :class="{ on: listOpen }" :aria-label="listOpen ? '收起项目列表' : '展开项目列表'" @click="listOpen = !listOpen">
           <el-icon :size="18"><Fold v-if="listOpen" /><Expand v-else /></el-icon>
         </button>
@@ -471,36 +479,36 @@ async function moveConfig(path: string) {
         </template>
       </el-dropdown>
       <span class="rail-gap" />
-      <el-tooltip :show-after="HOVER_DELAY" content="SSH 隧道" placement="right">
+      <el-tooltip :show-after="HOVER_DELAY" :trigger-keys="[]" content="SSH 隧道" placement="right">
         <button class="rail-btn" :class="{ on: tunnelOpen }" aria-label="SSH 隧道" @click="tunnelOpen = !tunnelOpen">
           <el-icon :size="18"><Share /></el-icon>
         </button>
       </el-tooltip>
-      <el-tooltip :show-after="HOVER_DELAY" content="数据库" placement="right">
+      <el-tooltip :show-after="HOVER_DELAY" :trigger-keys="[]" content="数据库" placement="right">
         <button class="rail-btn" :class="{ on: dbOpen }" aria-label="数据库" @click="dbOpen = !dbOpen">
           <el-icon :size="18"><Coin /></el-icon>
         </button>
       </el-tooltip>
-      <el-tooltip :show-after="HOVER_DELAY" content="浏览器" placement="right">
+      <el-tooltip :show-after="HOVER_DELAY" :trigger-keys="[]" content="浏览器" placement="right">
         <button class="rail-btn" :class="{ on: browserOpen }" aria-label="浏览器" @click="browserOpen = !browserOpen">
           <el-icon :size="18"><Compass /></el-icon>
         </button>
       </el-tooltip>
-      <el-tooltip :show-after="HOVER_DELAY" :content="running ? `任务：${running} 个进行中` : '任务'" placement="right">
+      <el-tooltip :show-after="HOVER_DELAY" :trigger-keys="[]" :content="running ? `任务：${running} 个进行中` : '任务'" placement="right">
         <button class="rail-btn" aria-label="任务" @click="drawerOpen = true">
           <el-badge :value="running" :hidden="running === 0" type="primary" class="rail-badge">
             <el-icon :size="18"><List /></el-icon>
           </el-badge>
         </button>
       </el-tooltip>
-      <el-tooltip v-if="updater.info?.newer || updater.mismatch" :show-after="HOVER_DELAY" :content="updater.info?.newer ? `有新版本 ${updater.info.latest}，点这里更新` : '组件版本不一致，点这里修复更新'" placement="right">
+      <el-tooltip v-if="updater.info?.newer || updater.mismatch" :show-after="HOVER_DELAY" :trigger-keys="[]" :content="updater.info?.newer ? `有新版本 ${updater.info.latest}，点这里更新` : '组件版本不一致，点这里修复更新'" placement="right">
         <button class="rail-btn rail-update" :aria-label="updater.info?.newer ? '有新版本' : '修复更新'" @click="openUpdateDialog">
           <el-badge is-dot class="rail-badge">
             <el-icon :size="18"><Download /></el-icon>
           </el-badge>
         </button>
       </el-tooltip>
-      <el-tooltip :show-after="HOVER_DELAY" content="设置" placement="right">
+      <el-tooltip :show-after="HOVER_DELAY" :trigger-keys="[]" content="设置" placement="right">
         <button class="rail-btn" aria-label="设置" @click="settingsOpen = true">
           <el-icon :size="18"><Setting /></el-icon>
         </button>
@@ -513,7 +521,7 @@ async function moveConfig(path: string) {
         :name="current?.name ?? currentConn?.title ?? ''"
         :mode="current ? 'project' : currentConn ? 'connection' : 'welcome'"
         :traits="current ? projectTraits[current.path] : undefined"
-        :summary="current && projectSummary[current.path]?.checked === projectSummary[current.path]?.expected && !projectSummary[current.path]?.failed ? projectSummary[current.path] : undefined"
+        :summary="currentCoverage"
         :connected="!!(currentConn && connState[currentConn.name]?.open)"
         :running="running"
         @open-tasks="drawerOpen = true"
@@ -526,20 +534,22 @@ async function moveConfig(path: string) {
           v-for="p in matchingProjects"
           :key="p.path"
           :class="{ active: p.path === currentPath }"
-          @click="selectProject(p.path)"
-          role="button"
-          tabindex="0"
-          @keydown.enter="selectProject(p.path)"
-          @keydown.space.prevent="selectProject(p.path)"
           @contextmenu.prevent="openMenu(p.path)"
         >
-          <span class="pavatar" :style="avatarStyle(p.name)" aria-hidden="true">{{ initial(p.name) }}</span>
-          <el-tooltip :show-after="HOVER_DELAY" :content="p.path" placement="right">
-            <span class="ptext">
-              <span class="pname">{{ p.name }}</span>
-              <span class="psub">{{ projectSummary[p.path] ? `已查 ${projectSummary[p.path].checked}/${projectSummary[p.path].expected} 台 · ${projectSummary[p.path].up}/${projectSummary[p.path].total} 运行中` : folderOf(p.path) }}</span>
-            </span>
-          </el-tooltip>
+          <button
+            type="button"
+            class="prow-btn"
+            :aria-current="p.path === currentPath ? 'page' : undefined"
+            @click="selectProject(p.path)"
+          >
+            <span class="pavatar" :style="avatarStyle(p.name)" aria-hidden="true">{{ initial(p.name) }}</span>
+            <el-tooltip :show-after="HOVER_DELAY" :trigger-keys="[]" :content="projectSummary[p.path] ? p.path + ' · ' + coverageLabel(projectSummary[p.path], coverageNow) : p.path" placement="right">
+              <span class="ptext">
+                <span class="pname">{{ p.name }}</span>
+                <span class="psub">{{ projectSummary[p.path] ? coverageLabel(projectSummary[p.path], coverageNow) : folderOf(p.path) }}</span>
+              </span>
+            </el-tooltip>
+          </button>
           <el-dropdown
             :ref="(el: unknown) => setMenu(p.path, el)"
             trigger="click"
@@ -549,7 +559,7 @@ async function moveConfig(path: string) {
             @visible-change="(v: boolean) => (menuOpen = v ? p.path : menuOpen === p.path ? '' : menuOpen)"
             @command="(c: string) => (c === 'move' ? moveConfig(p.path) : remove(p.path))"
           >
-            <el-button :icon="MoreFilled" text size="small" aria-label="更多操作" @click.stop />
+            <el-button :icon="MoreFilled" text size="small" :aria-label="`${p.name} 更多操作`" @click.stop />
             <template #dropdown>
               <el-dropdown-menu>
                 <el-dropdown-item command="move" :icon="FolderOpened">移动配置文件…</el-dropdown-item>
@@ -566,29 +576,31 @@ async function moveConfig(path: string) {
             v-for="c in matchingConnections"
             :key="CONN_PREFIX + c.name"
             :class="{ active: CONN_PREFIX + c.name === currentPath }"
-            @click="selectProject(CONN_PREFIX + c.name)"
-            role="button"
-            tabindex="0"
-            @keydown.enter="selectProject(CONN_PREFIX + c.name)"
-            @keydown.space.prevent="selectProject(CONN_PREFIX + c.name)"
             @contextmenu.prevent="openMenu(CONN_PREFIX + c.name)"
           >
-            <span class="pavatar conn" aria-hidden="true">
-              <el-icon><Monitor /></el-icon>
-              <span v-if="connState[c.name]" class="cdot" :class="connState[c.name].open ? 'on' : 'connecting'" />
-            </span>
-            <el-tooltip :show-after="HOVER_DELAY" placement="right">
-              <template #content>
-                <div class="conn-tip">
-                  <div class="conn-tip-title">{{ connTip(c).title }}</div>
-                  <div class="conn-tip-meta">{{ connTip(c).detail }}</div>
-                </div>
-              </template>
-              <span class="ptext">
-                <span class="pname">{{ c.title }}</span>
-                <span class="psub mono">{{ c.user }}@{{ c.host }}</span>
+            <button
+              type="button"
+              class="prow-btn"
+              :aria-current="CONN_PREFIX + c.name === currentPath ? 'page' : undefined"
+              @click="selectProject(CONN_PREFIX + c.name)"
+            >
+              <span class="pavatar conn" aria-hidden="true">
+                <el-icon><Monitor /></el-icon>
+                <span v-if="connState[c.name]" class="cdot" :class="connState[c.name].open ? 'on' : 'connecting'" />
               </span>
-            </el-tooltip>
+              <el-tooltip :show-after="HOVER_DELAY" :trigger-keys="[]" placement="right">
+                <template #content>
+                  <div class="conn-tip">
+                    <div class="conn-tip-title">{{ connTip(c).title }}</div>
+                    <div class="conn-tip-meta">{{ connTip(c).detail }}</div>
+                  </div>
+                </template>
+                <span class="ptext">
+                  <span class="pname">{{ c.title }}</span>
+                  <span class="psub mono">{{ c.user }}@{{ c.host }}</span>
+                </span>
+              </el-tooltip>
+            </button>
             <el-dropdown
               :ref="(el: unknown) => setMenu(CONN_PREFIX + c.name, el)"
               trigger="click"
@@ -598,7 +610,7 @@ async function moveConfig(path: string) {
               @visible-change="(v: boolean) => (menuOpen = v ? CONN_PREFIX + c.name : menuOpen === CONN_PREFIX + c.name ? '' : menuOpen)"
               @command="(cmd: string) => (cmd === 'speedtest' ? (speedTestDialog = { config: connPath, target: c.name, title: c.title }) : cmd === 'edit' ? (connEdit = c) : cmd === 'hangup' ? hangupConnection(c.name, c.title) : removeConn(c))"
             >
-              <el-button :icon="MoreFilled" text size="small" aria-label="更多操作" @click.stop />
+              <el-button :icon="MoreFilled" text size="small" :aria-label="`${c.title} 更多操作`" @click.stop />
               <template #dropdown>
                 <el-dropdown-menu>
                   <el-dropdown-item command="speedtest" :icon="Odometer">网络测速…</el-dropdown-item>
@@ -790,6 +802,28 @@ async function moveConfig(path: string) {
   border-right: 1px solid var(--el-border-color-lighter);
   overflow-y: auto;
   padding: 12px 10px;
+  /* 重置全局 scrollbar-width: thin 以便自定义 5px 细滚动条（约为原先一半宽度，释放侧栏横向空间） */
+  scrollbar-width: auto;
+  scrollbar-color: auto;
+}
+.aside::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+.aside::-webkit-scrollbar-track {
+  background: transparent;
+  margin-block: 4px;
+}
+.aside::-webkit-scrollbar-thumb {
+  background: var(--el-border-color) padding-box;
+  border: 1px solid transparent;
+  border-radius: 999px;
+}
+.aside::-webkit-scrollbar-thumb:hover {
+  background-color: var(--el-text-color-placeholder);
+}
+.aside::-webkit-scrollbar-corner {
+  background: transparent;
 }
 .aside-title {
   display: flex;
@@ -817,11 +851,29 @@ async function moveConfig(path: string) {
 .projects li {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 7px 6px 7px 8px;
+  gap: 2px;
+  padding: 0 6px 0 0;
   border: 1px solid transparent;
   border-radius: 8px;
+}
+.prow-btn {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 4px 7px 8px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
   cursor: pointer;
+}
+.prow-btn:focus-visible {
+  outline: 2px solid var(--el-color-primary);
+  outline-offset: -1px;
 }
 .projects li:hover {
   background: var(--el-fill-color-light);
@@ -896,15 +948,17 @@ async function moveConfig(path: string) {
     opacity: 0.35;
   }
 }
-/* 「⋯」只在鼠标移上来、菜单打开时显示；不占名字的位置 */
+/* 「⋯」只在鼠标移上来、焦点进入或菜单打开时显示；使用 opacity 避免 visibility:hidden 阻断 Shift+Tab 键盘焦点 */
 .pmore {
-  visibility: hidden;
+  opacity: 0;
   flex-shrink: 0;
+  transition: opacity 0.12s ease;
 }
 .projects li:hover .pmore,
 .projects li:focus-within .pmore,
+.pmore:focus-visible,
 .pmore.open {
-  visibility: visible;
+  opacity: 1;
 }
 :global(.danger-item) {
   color: var(--el-color-danger) !important;

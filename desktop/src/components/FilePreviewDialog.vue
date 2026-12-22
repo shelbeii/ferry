@@ -13,7 +13,10 @@ import { diffHunks } from '../editor/configDoc'
 import { secretRequest, trustRequest, trustedTick } from '../state'
 import { readCall, ReadCanceled, useReadRequests } from '../readRequests'
 
+import { fileEffect } from '../fileTransfer'
+
 export interface PreviewTransfer {
+  canceling?: boolean
   what: string
   file: string
   done: number
@@ -386,8 +389,9 @@ onBeforeUnmount(() => {
     <div v-if="transfer" class="preview-xfer">
       <div class="preview-xfer-head">
         <span>{{ transfer.what }}</span>
-        <el-button link size="small" @click="transfer.kill()">取消下载</el-button>
+        <el-button link size="small" :disabled="transfer.canceling" @click="transfer.kill()">{{ transfer.canceling ? '正在取消…' : '取消下载' }}</el-button>
       </div>
+      <div class="muted small" role="status">{{ fileEffect('download', transfer.canceling ? 'canceling' : 'running') }}</div>
       <el-progress :percentage="transferPercent" :stroke-width="6" />
       <div class="muted small mono">{{ transfer.file }} {{ transfer.total ? `${bytes(transfer.done)} / ${bytes(transfer.total)}` : '' }}</div>
     </div>

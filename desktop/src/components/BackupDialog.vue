@@ -11,6 +11,7 @@ import LoadingBlock from './LoadingBlock.vue'
 import GlassSwitch from './glass/GlassSwitch.vue'
 import { readCall, ReadCanceled, useReadRequests } from '../readRequests'
 import { useInteractionScope } from '../interactionScope'
+import { useCascade } from '../cascade'
 
 const props = defineProps<{ config: string; target: string; production?: boolean }>()
 const emit = defineEmits<{ close: [] }>()
@@ -70,9 +71,11 @@ interface Backlog {
   missing?: string[]
   spaceWarning?: string
 }
+interface LocalChoice { item: string; file: string; token: string; missing?: boolean }
 interface Status {
+  localChoices?: LocalChoice[]
   timerError?: string
-  manualRuns?: Record<string, { uploaded?: string; uploadError?: string }>
+  manualRuns?: Record<string, Run>
   retryPolicy?: string
   policyChanges?: string[]
   on: boolean
@@ -189,6 +192,8 @@ async function long<T>(key: string, args: string[], onFailure?: (data?: T) => vo
       return
     }
     return r.data ?? ({} as T)
+  } catch (e) {
+    if (current()) error.value = (e as Error).message
   } finally {
     busy.value = ''
     progress.value = undefined
@@ -208,25 +213,49 @@ async function toggle(on: boolean) {
   if (!current()) return
   if (await long(on ? 'on' : 'off', ['backup', props.target, on ? 'on' : 'off'])) {
     ElMessage.success(on ? '数据备份已打开' : '数据备份已关闭')
-    await load()
   }
+  if (current()) await reloadAfterChange()
+}
+
+async function reloadAfterChange() {
+  const current = captureContext()
+  const message = error.value
+  reads.cancel('backups')
+  await load()
+  if (current() && message) error.value = [message, error.value].filter(Boolean).join('。')
+}
+
+// 手动备份只汇总本次执行。旧积压和队列故障由状态区单独展示。
+function showManualResult(result: Status, name: string) {
+  const runs = new Map(Object.entries(result.manualRuns ?? {}))
+  const items = new Map((result.items ?? []).filter(it => !it.removed).map(it => [it.name, it]))
+  const names = name ? [name] : [...new Set([...items.keys(), ...runs.keys()])]
+  let uploaded = 0
+  let uncertain = 0
+  let missing = 0
+  for (const key of names) {
+    const run = runs.get(key)
+    const item = items.get(key)
+    if (!run?.ok) missing++
+    else if (run.uploadError || (!run.uploaded && item?.upload && !item.changed)) uncertain++
+    else if (run.uploaded) uploaded++
+  }
+  if (!names.length || missing) {
+    ElMessage.warning('本次备份结果不完整，请核对备份记录')
+    return
+  }
+  const message = '本地备份已完成' + (uploaded ? '，本次已上传异地 ' + uploaded + ' 份' : '')
+  if (uncertain) ElMessage.warning(message + '，本次有 ' + uncertain + ' 份异地结果待核对')
+  else ElMessage.success(message)
 }
 
 async function runNow(name = '') {
+  if (busy.value) return
+  const current = captureContext()
   const result = await long<Status>('run:' + name, ['backup', props.target, 'run', ...(name ? [name] : [])])
-  if (result) {
-    const runs = Object.values(result.manualRuns ?? {})
-    const latest = result.backlog?.filter(b => !name || b.item === name).map(b => b.lastUpload || '').sort().at(-1)
-    const whenLast = latest ? '，最近异地成功 ' + when(latest) : '，暂无异地成功记录'
-    if (result.queueError || runs.some(r => r.uploadError) || result.pendingUploads) {
-      const state = result.pendingUploads ? '异地待补传 ' + result.pendingUploads + ' 份' : '异地结果待核对'
-      ElMessage.warning('本地备份已完成，' + state + whenLast)
-    } else {
-      const uploaded = runs.filter(r => r.uploaded).length
-      ElMessage.success('本地备份已完成' + (uploaded ? '，已上传异地 ' + uploaded + ' 份' : ''))
-    }
-    await load()
-  }
+  if (!current()) return
+  if (result) showManualResult(result, name)
+  await reloadAfterChange()
 }
 
 async function changeBackup(action: 'restore' | 'delete' | 'force', f: BackupSelection) {
@@ -283,16 +312,36 @@ async function verifyFile(f?: BFile) {
   else ElMessage.success(summary)
 }
 
+async function keepLocal(choice: LocalChoice) {
+  const current = captureContext()
+  const valid = () => current() && !busy.value && status.value?.localChoices?.some(c => c.token === choice.token)
+  const message = `放弃补传 ${props.target} 上的 ${choice.item}/${choice.file}？未确认异地送达。` +
+    (choice.missing ? '本地文件不可用，可能没有可恢复的副本。' : '现有文件不会立即删除，今后会按本地保留策略轮换，可能被删除。')
+  try {
+    await ElMessageBox.confirm(message, '确认放弃这份备份的补传', {
+      type: 'warning', confirmButtonText: '移出补传队列', cancelButtonText: '保留原队列',
+    })
+  } catch { return }
+  if (!valid() || (props.production && !await confirmProduction(message, props.target)) || !valid()) return
+  if (await long('keep-local', ['backup', props.target, 'keep-local', choice.item, choice.file, '--confirm-local', choice.token, '--yes'])) {
+    ElMessage.success('已移出补传队列，未记作异地送达')
+  }
+  if (current()) await reloadAfterChange()
+}
+
 async function retryUploads() {
   const current = captureContext()
   const token = status.value?.retryPolicy
   if (token) {
+    const message = (status.value?.policyChanges ?? []).join('。') + '。确认后会将这些旧归档按新策略补传。'
     try {
-      await ElMessageBox.confirm((status.value?.policyChanges ?? []).join('。') + '。确认后会将这些旧归档按新策略补传。', '确认变更补传目的地', { type: 'warning', confirmButtonText: '按新策略补传', cancelButtonText: '保留原队列' })
+      await ElMessageBox.confirm(message, '确认变更补传目的地', { type: 'warning', confirmButtonText: '按新策略补传', cancelButtonText: '保留原队列' })
     } catch { return }
     if (!current() || token !== status.value?.retryPolicy) return
+    if (props.production && !await confirmProduction(message, props.target)) return
+    if (!current() || token !== status.value?.retryPolicy) return
   }
-  if (await long<Status>('retry-upload', ['backup', props.target, 'retry-upload', ...(token ? ['--retry-policy', token] : [])], (data) => {
+  if (await long<Status>('retry-upload', ['backup', props.target, 'retry-upload', ...(token ? ['--retry-policy', token, '--yes'] : [])], (data) => {
     if (data?.items) status.value = data
   })) {
     ElMessage.success('待补传队列已处理')
@@ -344,10 +393,29 @@ const example = `backups:
       # envFile 里再写 S3_ACCESS_KEY_ID=…、S3_SECRET_ACCESS_KEY=…、FERRY_BACKUP_PASSWORD=…
   - name: uploads
     paths: [/srv/shop/uploads]`
+const bodyEl = ref<HTMLElement>()
+const itemsCascade = useCascade(bodyEl, '.items .el-table__body tbody > tr.el-table__row')
+const filesCascade = useCascade(bodyEl, '.backup-files-table .el-table__body tbody > tr.el-table__row')
+const remoteCascade = useCascade(bodyEl, '.remote-files-table .el-table__body tbody > tr.el-table__row')
+watch(
+  () => !!status.value && status.value.items.length > 0,
+  (ready) => {
+    if (!ready) return
+    itemsCascade.play()
+    filesCascade.play()
+  },
+  { flush: 'post' },
+)
+watch(
+  () => remoteFiles.value,
+  (list) => { if (list?.length) remoteCascade.play() },
+  { flush: 'post' },
+)
 </script>
 
 <template>
   <el-dialog v-model="visible" :title="`数据备份（${target}）`" width="820px" append-to-body @closed="emit('close')">
+    <div ref="bodyEl">
     <LoadingBlock v-if="!status && !error" :text="`正在连接 ${target}…`" :rows="4" min-height="200px" />
     <el-alert v-if="error" type="error" :title="error" :closable="false" show-icon class="block">
       <el-button v-if="retry" size="small" type="danger" plain :disabled="!!busy" @click="forceRestore">强制恢复 {{ retry.file }}</el-button>
@@ -356,6 +424,7 @@ const example = `backups:
       <el-alert v-if="status.recoveryPending" type="error" :closable="false" title="上次目录恢复未完成。请暂停相关写入，下次持锁操作会先处理恢复记录。" />
       <el-alert v-if="status.queueError" type="error" :closable="false" :title="status.queueError" />
       <el-alert v-if="status.pendingUploads" type="warning" :closable="false" show-icon class="block" :title="`有 ${status.pendingUploads} 份异地备份未确认送达`">
+        <div v-for="change in status.policyChanges" :key="change" class="warn err">策略变更 · {{ change }}</div>
         <div v-for="b in status.backlog?.filter(b => b.count)" :key="b.item">
           {{ b.item }} · {{ b.count }} 份 · 占用 {{ size(b.bytes) }}
           <span v-if="b.oldest"> · 最早 {{ when(b.oldest) }}，已积压 {{ age(b.oldest) }}</span>
@@ -363,6 +432,16 @@ const example = `backups:
           <div v-if="b.spaceWarning" class="bad">{{ b.spaceWarning }}</div>
         </div>
         <el-button size="small" type="warning" plain :loading="busy === 'retry-upload'" :disabled="!!busy" @click="retryUploads">立即补传</el-button>
+        <details v-if="status.localChoices?.length">
+          <summary>逐份放弃补传</summary>
+          <div class="small">移出后不再补传，现有文件按本地保留策略轮换。</div>
+          <div v-for="choice in status.localChoices" :key="choice.token">
+            {{ choice.item }}/{{ choice.file }}
+            <el-button size="small" type="danger" plain :disabled="!!busy" @click="keepLocal(choice)">
+              {{ choice.missing ? '文件不可用，移出队列' : '仅保留本地' }}
+            </el-button>
+          </div>
+        </details>
       </el-alert>
       <template v-if="!status.items.length">
         <p class="muted small">配置里还没写这台服务器要备份什么。在「编辑配置」的表单里点「数据备份 → 新增备份」，或在 ferry.yaml 里加上 backups（MySQL、PostgreSQL、目录、自己写的备份命令），例如：</p>
@@ -384,6 +463,7 @@ const example = `backups:
             <template #default="{ row }">
               {{ calendar(row.onCalendar) }}<span v-if="row.beforeDeploy">、部署前</span>
               <div v-if="row.timerError" class="warn err">{{ row.timerError }}</div>
+              <div v-if="status.on && row.next" class="small">下次备份 {{ row.next }}</div>
               <div v-if="status.on" class="small">上次按计划成功 {{ row.lastScheduled ? new Date(row.lastScheduled).toLocaleString() : '暂无记录' }}</div>
               <div class="muted">留 {{ row.keep }} 份</div>
               <div v-if="row.upload" class="muted">{{ uploadDesc(row.upload) }}</div>
@@ -424,7 +504,7 @@ const example = `backups:
             </el-select>
           </div>
         </div>
-        <el-table :data="shown" size="small" max-height="260" :empty-text="issuesOnly ? '没有符合条件的校验结果' : '还没有备份文件'">
+        <el-table :data="shown" size="small" max-height="260" class="backup-files-table" :empty-text="issuesOnly ? '没有符合条件的校验结果' : '还没有备份文件'">
           <el-table-column label="文件" min-width="250">
             <template #default="{ row }">
               <div>{{ row.name }}</div>
@@ -460,9 +540,9 @@ const example = `backups:
               <el-button size="small" :loading="remoteLoading" :disabled="!!busy" @click="listRemote">列出</el-button>
             </div>
           </div>
-          <p class="muted small">服务器坏了、数据丢了时，在新服务器上配好同样的 ferry.yaml 和 envFile（访问密钥、加密的密码），在这里把异地的一份取回服务器，再在「备份文件」里恢复。</p>
+          <p class="muted small">服务器坏了、数据丢了时，在新服务器上配好同样的 ferry.yaml 和 envFile（访问密钥、加密密码；使用 age 公钥加密时需在本机提供环境变量 FERRY_BACKUP_AGE_IDENTITY），在这里把异地的一份取回服务器，再在「备份文件」里恢复。</p>
           <el-alert v-if="remoteError" type="error" :title="remoteError" :closable="false" show-icon class="block" />
-          <el-table v-if="remoteFiles" :data="remoteFiles" size="small" max-height="220" empty-text="异地还没有备份">
+          <el-table v-if="remoteFiles" :data="remoteFiles" size="small" max-height="220" class="remote-files-table" empty-text="异地还没有备份">
             <el-table-column label="文件" prop="name" min-width="250" />
             <el-table-column label="大小" width="90">
               <template #default="{ row }">{{ size(row.size) }}</template>
@@ -482,6 +562,7 @@ const example = `backups:
       <el-progress v-if="progress" :percentage="progress.pct" class="block" />
       <pre v-if="log.length" class="log">{{ log.join('\n') }}</pre>
     </template>
+    </div>
     <template #footer>
       <el-button :disabled="!!busy" @click="load">刷新</el-button>
       <el-button v-if="status?.items.length" type="primary" :loading="busy === 'run:'" :disabled="!!busy" @click="runNow()">全部现在备份</el-button>

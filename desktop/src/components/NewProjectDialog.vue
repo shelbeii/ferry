@@ -603,21 +603,25 @@ async function probe(t: TargetForm) {
 }
 
 async function createUser(t: TargetForm) {
-  if (t.creatingUser || probeStale(t)) return
+  if (t.creatingUser || t.probing || probeStale(t)) return
   const current = captureContext()
   const key = targetKey(t)
   t.creatingUser = true
   let operationPath = t.probePath
   try {
-    if (!operationPath) operationPath = await prepareTargetProbe(t)
+    if (!operationPath) {
+      operationPath = await prepareTargetProbe(t)
+      if (!current() || key !== targetKey(t) || !targets.value.includes(t)) return
+    }
     await call(['probe', t.name.trim(), '-c', operationPath, '--create-user', t.runAs.trim()])
+    if (!current() || key !== targetKey(t) || !targets.value.includes(t)) return
     ElMessage.success(`已创建运行用户 ${t.runAs.trim()}`)
     await probe(t)
   } catch (e) {
-    if (current() && key === targetKey(t)) {
+    if (current() && key === targetKey(t) && targets.value.includes(t)) {
       ElMessage.error(
         handleConnError(e, operationPath, t.name.trim(), () => {
-          if (current() && key === targetKey(t)) void createUser(t)
+          if (current() && key === targetKey(t) && targets.value.includes(t)) void createUser(t)
         }),
       )
     }
@@ -1506,7 +1510,7 @@ const levelIcon = { ok: CircleCheckFilled, warn: WarningFilled, error: CircleClo
 
             <div class="probe">
               <div class="row probe-bar">
-                <el-button :icon="ConnIcon" :loading="t.probing" :disabled="!t.host.trim()" @click="probe(t)">{{ t.probe ? '重新测试' : '测试连接并检查服务器' }}</el-button>
+                <el-button :icon="ConnIcon" :loading="t.probing" :disabled="!t.host.trim() || t.creatingUser" @click="probe(t)">{{ t.probe ? '重新测试' : '测试连接并检查服务器' }}</el-button>
                 <span v-if="probeStale(t)" class="warn-text small">测试之后改过设置，建议重新测试</span>
                 <span v-else-if="!t.probe && !t.probeError" class="muted small">连上服务器看看权限、运行用户、端口、磁盘空间、运行环境等，只查看、不改动服务器</span>
               </div>
@@ -1595,7 +1599,7 @@ const levelIcon = { ok: CircleCheckFilled, warn: WarningFilled, error: CircleClo
                     type="primary"
                     size="small"
                     :loading="t.creatingUser"
-                    :disabled="probeStale(t)"
+                    :disabled="probeStale(t) || t.probing"
                     @click="createUser(t)"
                   >
                     {{ probeStale(t) ? '请先重新测试' : '现在创建' }}

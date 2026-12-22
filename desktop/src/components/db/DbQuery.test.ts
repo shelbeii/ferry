@@ -3,8 +3,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { h, nextTick, reactive } from 'vue'
 import { all, node, renderer, text } from './testRenderer'
 import { call, ferry, type FerryResult } from '../../ferry'
-import { closeDbConn, sqlConfirm, type DbConn } from '../../db'
+import { closeDbConn, exportTo, sqlConfirm, type DbConn } from '../../db'
 import { queryHistory } from '../../dbQueryHistory'
+import { startTask } from '../../state'
+import { pickSaveFile } from '../../platform'
 import DbQuery from './DbQuery.vue'
 
 const editor = vi.hoisted(() => ({ run: (_text: string) => {}, sql: 'UPDATE items SET value=1' }))
@@ -68,6 +70,32 @@ afterEach(() => {
 })
 
 describe('查询窗口', () => {
+  it.each(['csv', 'csv-null'] as const)('从表导出 %s 时保留当前筛选和 NULL 选项', async kind => {
+    vi.mocked(pickSaveFile).mockResolvedValue('items.csv')
+    const conn = { id: 'db1', name: '测试库', kind: 'sqlite' } as DbConn
+    await exportTo(conn, 'A', { table: 'items' }, kind, { where: 'id > 1' })
+    expect(pickSaveFile).toHaveBeenCalledWith('导出 items', 'items.csv', 'CSV 表格', ['csv'])
+    const [, args, , env] = vi.mocked(startTask).mock.calls[0]
+    expect(args).toEqual(['db', 'export', 'db1', 'A'])
+    expect(JSON.parse(env!.FERRY_DB_REQ)).toMatchObject({
+      table: 'items', out: 'items.csv', where: 'id > 1', format: 'csv', nullMarker: kind === 'csv-null',
+    })
+  })
+  it.each(['csv', 'csv-null'])('重新执行查询导出 %s 时保留 CSV 扩展名和 NULL 选项', async kind => {
+    const page = mount()
+    const sql = 'SELECT 1'
+    vi.mocked(ferry).mockReturnValue({ kill: vi.fn(), done: Promise.resolve({ ok: true, data: { results: [
+      { sql, state: 'success', canExport: true, columns: [{}], rows: [[1]], ms: 1 },
+    ] } }) })
+    vi.mocked(pickSaveFile).mockResolvedValue('example.csv')
+    editor.run(sql)
+    await vi.waitFor(() => expect(page.text()).toContain('导出全部'))
+    const exportResult = page.find('el-dropdown', '导出全部').onCommand as (f: string) => Promise<void>
+    await exportResult(kind)
+    expect(pickSaveFile).toHaveBeenCalledWith('导出查询结果', '查询结果.csv', 'CSV 表格', ['csv'])
+    const env = vi.mocked(startTask).mock.calls[0][3]!
+    expect(JSON.parse(env.FERRY_DB_REQ)).toMatchObject({ sql, format: 'csv', nullMarker: kind === 'csv-null' })
+  })
   it('预检期间双击、全部执行和快捷键连按只提交一次，使用初始目标和 SQL', async () => {
     const pending = deferred<unknown>()
     check.mockReturnValue(pending.promise)

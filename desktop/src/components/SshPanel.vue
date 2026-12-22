@@ -21,6 +21,7 @@ import LoadingBlock from './LoadingBlock.vue'
 import { readCall, ReadCanceled, useReadRequests } from '../readRequests'
 import { useManualRefresh } from '../manualRefresh'
 import { useInteractionScope } from '../interactionScope'
+import { useCascade } from '../cascade'
 import {
   buildKickWarningLines,
   filterSessions,
@@ -189,10 +190,17 @@ const manual = useManualRefresh(() => key.value)
 const refreshing = manual.refreshing
 const refresh = () => manual.run('登录用户', () => load(), () => !error.value)
 defineExpose({ load, refresh, refreshing, loading, error, counts, shownCount, selected, kicking, kickSelected })
+const rootEl = ref<HTMLElement>()
+const cascade = useCascade(rootEl, '.table-box .el-table__body tbody > tr.el-table__row')
+watch(
+  [key, () => !!report.value],
+  ([, hasReport]) => { if (hasReport) cascade.play() },
+  { immediate: true, flush: 'post' },
+)
 </script>
 
 <template>
-  <div class="sp" :class="{ refreshing }">
+  <div ref="rootEl" class="sp" :class="{ refreshing }">
     <div v-if="bar" class="sp-bar">
       <el-input v-model="sessionQuery" class="session-search" placeholder="搜索用户、归属、IP、密钥备注或命令" clearable aria-label="搜索登录会话" />
       <el-radio-group v-model="sessionFilter" size="small" aria-label="按来源筛选">
@@ -377,6 +385,7 @@ defineExpose({ load, refresh, refreshing, loading, error, counts, shownCount, se
   align-items: center;
   gap: 8px;
   overflow-x: auto;
+  overflow-y: hidden;
   white-space: nowrap;
   padding: 3px;
   margin: -3px;
@@ -558,6 +567,8 @@ defineExpose({ load, refresh, refreshing, loading, error, counts, shownCount, se
   color: var(--el-color-success);
 }
 .table-box {
+  /* 固定操作列的层级只在表格内生效，滚动时不能盖过吸顶工具栏。 */
+  isolation: isolate;
   border: 1px solid var(--el-border-color-lighter);
   border-radius: var(--ferry-card-radius);
   overflow: hidden;

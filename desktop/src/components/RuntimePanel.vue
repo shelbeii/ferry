@@ -26,6 +26,7 @@ import GlassPane from './glass/GlassPane.vue'
 import InstallRuntimeDialog from './InstallRuntimeDialog.vue'
 import LoadingBlock from './LoadingBlock.vue'
 import RowActions from './RowActions.vue'
+import { useCascade } from '../cascade'
 
 const FilesDrawer = defineAsyncComponent(() => import('./FilesDrawer.vue'))
 
@@ -161,10 +162,20 @@ async function copyPath(path: string) {
 }
 
 defineExpose({ load, loading, refreshing, error, counts })
+const rootEl = ref<HTMLElement>()
+const cascade = useCascade(
+  rootEl,
+  () => mode.value === 'card' ? '.cards > .card' : '.table-box .el-table__body tbody > tr.el-table__row',
+)
+watch(
+  [key, mode, () => !!rows.value],
+  ([, , hasRows]) => { if (hasRows) cascade.play() },
+  { immediate: true, flush: 'post' },
+)
 </script>
 
 <template>
-  <div class="runtime-panel" :class="{ refreshing }">
+  <div ref="rootEl" class="runtime-panel" :class="{ refreshing }">
     <div class="software-toolbar" role="group" aria-label="运行环境操作">
       <GlassPane v-if="glass.enabled" class="cg-strip" :radius="14" :adaptive="false" aria-hidden="true" />
       <div class="toolbar-scroll">

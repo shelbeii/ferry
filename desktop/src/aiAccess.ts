@@ -6,6 +6,25 @@ export type AiAccessServer = Pick<Connection, 'host' | 'port' | 'user' | 'hostKe
 const autoLevels = ['warning', 'danger'] as const
 type AutoLevel = typeof autoLevels[number]
 
+interface ApprovalTarget {
+  production?: boolean
+  plain?: boolean
+  noChanges?: boolean
+}
+
+export function canAutoConfirm(target: ApprovalTarget) {
+  return !target.production && !target.plain && !target.noChanges
+}
+
+export function approvalHint(target: ApprovalTarget, levels: readonly AutoLevel[]) {
+  if (target.noChanges) return '此目标只允许查看。'
+  if (target.production) return '生产目标不支持自动确认，改动需要确认。'
+  if (target.plain) return '独立连接不支持自动确认，改动需要确认。'
+  const actions = [levels.includes('warning') && '启动或重启', levels.includes('danger') && '停止'].filter(Boolean)
+  if (!actions.length) return '改动默认需要确认。可在「自动确认」中选择允许自动执行的应用操作。'
+  return `明确要求${actions.join('、')}单个符合条件的受管应用时，每条消息最多自动确认一次。其他改动需要确认，数据库写入须逐次确认（非生产且非高危可在确认卡片内选择 5 分钟同目标相同语句免重复询问）。`
+}
+
 interface AiAccessTarget {
   config: string
   target: string

@@ -14,7 +14,7 @@ import AiModels from './AiModels.vue'
 import NotifyChannels from './NotifyChannels.vue'
 import DnsKeys from './DnsKeys.vue'
 import CliMcp from './CliMcp.vue'
-import { appSettings, applyTheme, dropTasks, loadSettings, onboardingRequest, saveSettings, settingsInfo, settingsRequest, startTask, tasks } from '../state'
+import { appSettings, applyTheme, dropTasks, taskHistoryWarning, loadSettings, loadTaskHistory, onboardingRequest, saveSettings, settingsInfo, settingsRequest, startTask, tasks } from '../state'
 import { appIconPath } from '../appIcon'
 import { THEMES } from '../theme'
 import { normalizeAiStreamEffect } from '../aiStreamEffect'
@@ -199,12 +199,14 @@ async function cleanUiCache() {
 
 // ---------------------------------------------------------------- 任务记录
 
-const taskUsage = ref<{ count: number; bytes: number }>()
+type TaskUsage = { count: number; bytes: number; warning?: string }
+const taskUsage = ref<TaskUsage>()
 const taskCleaning = ref(false)
 
 async function loadTaskUsage() {
   try {
-    taskUsage.value = await call<{ count: number; bytes: number }>(['task-history', 'list'])
+    taskUsage.value = await call<TaskUsage>(['task-history', 'list'])
+    taskHistoryWarning.value = taskUsage.value.warning ?? ''
   } catch {
     taskUsage.value = undefined
   }
@@ -223,13 +225,15 @@ async function cleanTasks(all: boolean) {
   try {
     const ui = form.value.ui
     const args = all
-      ? ['task-history', 'clean', '--all']
+      ? ['task-history', 'clean', '--all', '--max-mb', String(ui.taskMaxMB)]
       : ['task-history', 'clean', '--days', String(ui.taskKeepDays), '--max-mb', String(ui.taskMaxMB), '--keep', String(ui.taskKeep)]
-    const r = await call<{ removed: number; ids?: string[]; count: number; bytes: number }>(args)
+    const r = await call<TaskUsage & { removed: number; ids?: string[] }>(args)
     taskUsage.value = r
-    // 任务面板里也去掉
-    dropTasks(all ? tasks.map((t) => t.hid) : (r.ids ?? []))
-    ElMessage.success(r.removed ? `删除了 ${r.removed} 个任务记录` : '没有要清理的任务记录')
+    taskHistoryWarning.value = r.warning ?? ''
+    // 任务面板里仅移除后端实际删除的记录，保留受保护或损坏文件可见
+    dropTasks(r.ids ?? (all ? tasks.filter((t) => t.status !== 'running').map((t) => t.hid) : []))
+    if (r.warning) ElMessage.warning(r.warning)
+    else ElMessage.success(r.removed ? `删除了 ${r.removed} 个任务记录` : '没有要清理的任务记录')
   } catch (e) {
     ElMessage.error((e as Error).message)
   } finally {
@@ -704,11 +708,15 @@ async function save() {
       ...(notifyChannels.value?.getSecretChanges() ?? []),
       ...(dnsKeys.value?.getSecretChanges() ?? []),
     ]
+    const prevMaxMB = appSettings.value?.ui.taskMaxMB
     await saveSettings(s, changes)
     themeSaved = true
     aiModels.value?.acceptSecretChanges()
     notifyChannels.value?.acceptSecretChanges()
     dnsKeys.value?.acceptSecretChanges()
+    if (s.ui.taskMaxMB !== prevMaxMB || taskHistoryWarning.value) {
+      void loadTaskHistory().catch(() => {})
+    }
     ElMessage.success('设置已保存')
     visible.value = false
   } catch (e) {
@@ -875,6 +883,7 @@ async function pickKeyDir() {
           </el-form-item>
           <el-form-item>
             <div class="usage">
+              <el-alert v-if="taskUsage?.warning" type="warning" :closable="false" :title="taskUsage.warning" />
               <span class="muted small">{{ taskUsage ? `现有 ${taskUsage.count} 个任务记录，占用 ${bytes(taskUsage.bytes)}` : '' }}</span>
               <GlassButton size="small" :loading="taskCleaning" @click="cleanTasks(false)">按上面的设置清理</GlassButton>
               <GlassButton size="small" tone="danger" :disabled="!taskUsage?.count" @click="cleanTasks(true)">全部删除</GlassButton>
@@ -1308,7 +1317,7 @@ async function pickKeyDir() {
 
       <!-- 界面 -->
       <el-tab-pane label="AI" name="ai" lazy>
-        <p class="muted small">项目和连接里的「AI 助手」用这里的模型。服务器上的命令输出、日志会发送给这个模型服务；助手改动服务器前，每一步都要你确认。</p>
+        <p class="muted small">项目和连接里的「AI 助手」用这里的模型。共享的命令输出和日志会发送给这个模型服务。改动默认需要确认。非生产项目可为单个受管应用的启停或重启开启有限自动确认。生产目标、独立连接和数据库写入不适用。</p>
         <h4>模型</h4>
         <AiModels v-if="form" ref="aiModels" :ai="form.ai" />
         <p class="muted small">

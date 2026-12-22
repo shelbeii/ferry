@@ -136,7 +136,7 @@ onBeforeUnmount(() => tabs.forEach(drop))
         </el-tooltip>
         <el-tooltip
           :show-after="HOVER_DELAY"
-          :content="aiStatus.pending ? 'AI 助手：有一项操作等待确认' : aiStatus.running ? 'AI 助手：正在后台处理中' : '让 AI 查看、排查这台服务器；允许改动时，每个改动都先问你'"
+          :content="aiStatus.pending ? 'AI 助手：有一项操作等待确认' : aiStatus.running ? 'AI 助手：正在后台处理中' : '让 AI 查看、排查这台服务器；独立连接不支持自动确认，允许改动时需经你确认'"
           placement="bottom"
         >
           <GlassButton :icon="ChatDotRound" @click="(aiUsed = true), (aiOpen = true)">

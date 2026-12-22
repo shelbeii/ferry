@@ -25,7 +25,7 @@ import DbNativeMigration from './DbNativeMigration.vue'
 import {
   dbOpen, dbConns, closeOnOutside, dbOpened, isDbOpened, markDbOpened, refreshDbOpened, dbRequest, dbPasswordRequest, loadDbConns, dbCall, fetchDbTables, invalidateDbTables, saveDbConn, removeDbConn, closeDbConn, confirmSql, passwordEnv,
   pendingCredentials, retryCredentialCleanup,
-  humanSize, kindLabel, formatDbConnTitle, dbCapabilities, exportTo, routineCallSql, buildTriggerTemplate, nextQueryTitle, type ExportKind, type DbConn, type DbDatabase, type DbTable, type DbResult, type DbFrom,
+  humanSize, kindLabel, formatDbConnTitle, dbCapabilities, exportTo, exportLabels, routineCallSql, buildTriggerTemplate, nextQueryTitle, type ExportKind, type DbConn, type DbDatabase, type DbTable, type DbResult, type DbFrom,
   type DbRoutine, type DbTrigger, type DbFileItem, type DbObjItem, type DbObjWhat, type DbMigrationTable,
 } from '../../db'
 import { edgeScrollSpeed, moveTab, resolveTabDropIndex } from '../../dbTabs'
@@ -231,8 +231,12 @@ async function retryCleanup() {
 
 async function refreshAll() {
   invalidateDbTables()
-  await loadDbConns()
-  treeKey.value++
+  try {
+    await loadDbConns()
+    treeKey.value++
+  } catch (e) {
+    ElMessage.error((e as Error).message || '刷新数据库连接失败')
+  }
 }
 watch(filter, (v) => tree.value?.filter(v))
 function filterNode(v: string, d: TreeData) {
@@ -1120,7 +1124,7 @@ const menuItems = computed<{ k: string; t: string; sep?: boolean; off?: boolean;
         return [{ k: 'refresh', t: '刷新' }]
       default:
         return [{ k: 'open', t: '打开' }, { k: 'copy-name', t: '复制名称' },
-          ...(caps.sql ? [{ k: 'select', t: '新建查询（SELECT）' }, { k: 'export-csv', t: '导出数据为 CSV' }] : []),
+          ...(caps.sql ? [{ k: 'select', t: '新建查询（SELECT）' }, { k: 'export-csv', t: '导出数据为 CSV' }, { k: 'export-csv-null', t: exportLabels['csv-null'] }] : []),
         ]
     }
   }
@@ -1198,7 +1202,8 @@ const menuItems = computed<{ k: string; t: string; sep?: boolean; off?: boolean;
         { k: 'rename', t: '重命名…', off: ro, sep: true }, { k: 'copy-name', t: '复制名称' },
         ...(d.type === 'table' ? [{ k: 'migrate', t: '数据库迁移…', sep: true }] : []),
         ...(d.type === 'table' ? [{ k: 'export-struct', t: '导出结构', sep: true }, { k: 'export-dump', t: '导出结构和数据' }] : [{ k: 'export-struct', t: '导出视图定义', sep: true }]),
-        { k: 'export-csv', t: '导出数据为 CSV' }, { k: 'export-insert', t: '导出数据为 SQL（INSERT）' },
+        { k: 'export-csv', t: '导出数据为 CSV' }, { k: 'export-csv-null', t: exportLabels['csv-null'] },
+        { k: 'export-insert', t: '导出数据为 SQL（INSERT）' },
         ...(d.type === 'table' ? [{ k: 'import-csv', t: '导入 CSV…', off: ro }] : []),
         ...(d.type === 'table' ? [{ k: 'truncate', t: '清空表…', danger: true, off: ro, sep: true }, { k: 'drop-table', t: '删除表…', danger: true, off: ro }] : [{ k: 'drop-view', t: '删除视图…', danger: true, off: ro, sep: true }]),
       ]
@@ -1444,6 +1449,7 @@ async function doAction(d: TreeData, k: string) {
     case 'select': return openQuery(d.conn, d.db, d.conn.kind === 'sqlserver'
       ? `SELECT TOP (100) * FROM ${qualified(d)};\n` : `SELECT * FROM ${qualified(d)} LIMIT 100;\n`)
     case 'export-csv': return exportNode(d, 'csv')
+    case 'export-csv-null': return exportNode(d, 'csv-null')
     case 'export-insert': return exportNode(d, 'insert')
     case 'export-struct': return exportNode(d, 'struct')
     case 'export-dump': return exportNode(d, 'dump')

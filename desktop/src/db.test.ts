@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { buildTriggerTemplate, connFromSoftware, dbRequestFromSoftware, formatDbConnTitle, formatReply, isDbSoftware, nextQueryTitle, parseTriggerHead, passwordEnv, ttlText, type DbConn } from './db'
+import { migrationTargetHelp, buildTriggerTemplate, connFromSoftware, dbRequestFromSoftware, formatDbConnTitle, formatReply, isDbSoftware, nextQueryTitle, parseTriggerHead, passwordEnv, ttlText, type DbConn } from './db'
 import { statementAt } from './editor/sqlEditor'
 import type { Software } from './ferry'
 
@@ -180,4 +180,16 @@ describe('parseTriggerHead & buildTriggerTemplate', () => {
     expect(pgSql).toContain('EXECUTE FUNCTION')
     expect(parseTriggerHead(pgSql)).toEqual({ name: 'trg_orders_del', table: 'orders', schema: 'audit' })
   })
+})
+
+it.each(['tables', 'whole'] as const)('迁移目标说明跟随策略并区分服务器迁移 · %s', mode => {
+  const skip = migrationTargetHelp('direct', mode, 'skip')
+  expect(skip).toContain('跳过非空目标表')
+  expect(skip).toContain('不补齐')
+  expect(skip).not.toMatch(/必须为空|需要空目标库/)
+  expect(migrationTargetHelp('direct', mode, 'replace')).toContain('清空并覆盖')
+  expect(migrationTargetHelp('direct', mode, 'fail')).toContain(mode === 'whole' ? '空目标库' : '必须为空')
+  for (const policy of ['skip', 'replace', 'fail'] as const) {
+    expect(migrationTargetHelp('server', mode, policy)).toContain(mode === 'whole' ? '空目标库' : '没有同名表')
+  }
 })

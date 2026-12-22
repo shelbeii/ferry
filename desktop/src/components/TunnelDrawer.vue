@@ -5,11 +5,21 @@ import 'element-plus/es/components/card/style/css'
 import { CopyDocument, Delete, Plus, Refresh } from '@element-plus/icons-vue'
 import { call, FerryError, isSecretKind, type ForwardInfo, type Inspect } from '../ferry'
 import { connections, connectionsPath, projects, secretRequest, trustRequest } from '../state'
+import { useCascade } from '../cascade'
 
 const open = defineModel<boolean>({ required: true })
 
 const list = ref<ForwardInfo[]>([])
+const listEl = ref<HTMLElement>()
 const loading = ref(false)
+const cascade = useCascade(listEl, ':scope > .tunnel-card')
+watch(
+  [open, loading],
+  ([isOpen, isLoading], [wasOpen, wasLoading]) => {
+    if (isOpen && !isLoading && list.value.length > 0 && (!wasOpen || wasLoading)) cascade.play()
+  },
+  { flush: 'post' },
+)
 const creating = ref(false)
 const showForm = ref(false)
 
@@ -50,7 +60,7 @@ const form = ref({
 async function refresh(silent = false) {
   if (!silent) loading.value = true
   try {
-    list.value = (await call<ForwardInfo[]>(['forward', 'list'])) ?? []
+    list.value = (await call<ForwardInfo[]>(['forward', 'list', '--include-failed'])) ?? []
   } catch (e) {
     if (!silent) ElMessage.error((e as Error).message)
   } finally {
@@ -126,7 +136,8 @@ async function copyEndpoint(t: ForwardInfo) {
 async function drain(t: ForwardInfo) {
   if (!t.id) return
   try {
-    list.value = (await call<ForwardInfo[]>(['forward', 'drain', t.id])) ?? []
+    await call(['forward', 'drain', t.id])
+    await refresh(true)
     ElMessage.success('已停止接入，现有连接结束后自动关闭')
   } catch (e) {
     ElMessage.error((e as Error).message)
@@ -218,7 +229,7 @@ async function createTunnel() {
       </el-button>
       <el-button size="small" :icon="Refresh" :loading="loading" @click="refresh()">刷新</el-button>
       <span class="spacer" />
-      <el-button v-if="list.length" size="small" type="danger" plain @click="closeAll">立即断开全部</el-button>
+      <el-button v-if="list.some(t => !t.failure)" size="small" type="danger" plain @click="closeAll">立即断开全部</el-button>
     </div>
 
     <el-card v-if="showForm" shadow="never" class="tunnel-form-card">
@@ -274,6 +285,7 @@ async function createTunnel() {
     </el-card>
 
     <div
+      ref="listEl"
       v-loading="loading && !list.length"
       class="tunnel-list ferry-refresh-host"
       :class="{ 'ferry-refresh-shimmer': loading && list.length > 0 }"
@@ -286,15 +298,19 @@ async function createTunnel() {
           <el-tag size="small" :type="kindTagType(t.kind)">{{ kindLabel(t.kind) }}</el-tag>
           <span class="mono tunnel-ep">{{ endpointText(t) }}</span>
           <span class="spacer" />
-          <span class="muted small">{{ t.draining ? '已停止接入，剩余连接' : '活跃连接' }} {{ t.active }}</span>
-          <el-button v-if="t.id && !t.draining && t.active" size="small" link @click="drain(t)">停止接入</el-button>
-          <el-button link size="small" :icon="CopyDocument" title="复制地址" @click="copyEndpoint(t)" />
-          <el-button link size="small" type="danger" :icon="Delete" title="立即断开全部现有连接并关闭隧道" @click="closeOne(t)">立即断开</el-button>
+          <el-tag v-if="t.failure" type="danger" size="small">监听异常，已关闭</el-tag>
+          <template v-else>
+            <span class="muted small">{{ t.draining ? '已停止接入，剩余连接' : '活跃连接' }} {{ t.active }}</span>
+            <el-button v-if="t.id && !t.draining && t.active" size="small" link @click="drain(t)">停止接入</el-button>
+            <el-button v-if="!t.draining" link size="small" :icon="CopyDocument" title="复制地址" @click="copyEndpoint(t)" />
+            <el-button link size="small" type="danger" :icon="Delete" title="立即断开全部现有连接并关闭隧道" @click="closeOne(t)">立即断开</el-button>
+          </template>
         </div>
         <div class="tunnel-card-meta">
           <span class="mono">{{ t.to }}</span>
           <span class="muted small">经 {{ t.server || t.target }}</span>
         </div>
+        <div v-if="t.failure" class="small">{{ t.failure }}。请检查连接后重新建立隧道。</div>
       </div>
     </div>
   </el-drawer>

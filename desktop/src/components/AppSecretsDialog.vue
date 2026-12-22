@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { appSecretBlocksDeployment, appSecretStatus, call, type AppSecretStatus, type TeamSecretsStatus } from '../ferry'
 import { startTask } from '../state'
+import { useCascade } from '../cascade'
 
 const props = defineProps<{
   config: string
@@ -153,6 +154,15 @@ async function push() {
 
 onMounted(load)
 onBeforeUnmount(() => { disposed = true; value.value = '' })
+const tableWrap = ref<HTMLElement>()
+const cascade = useCascade(tableWrap, '.el-table__body tbody > tr.el-table__row')
+watch(
+  loading,
+  (isLoading, wasLoading) => {
+    if (wasLoading && !isLoading && rows.value.length > 0) cascade.play()
+  },
+  { flush: 'post' },
+)
 </script>
 
 <template>
@@ -185,6 +195,7 @@ onBeforeUnmount(() => { disposed = true; value.value = '' })
         </el-form>
       </template>
     </details>
+    <div ref="tableWrap">
     <el-table v-loading="loading" :data="rows" empty-text="此目标没有声明应用密钥">
       <el-table-column v-if="apps.length !== 1" prop="app" label="应用" min-width="100" />
       <el-table-column prop="name" label="变量" min-width="180">
@@ -204,6 +215,7 @@ onBeforeUnmount(() => { disposed = true; value.value = '' })
         </template>
       </el-table-column>
     </el-table>
+    </div>
     <el-form v-if="selection" class="secret-form" label-position="top" @submit.prevent="save()">
       <el-form-item :label="`${selection.app} / ${selection.name}`">
         <el-input v-model="value" type="password" show-password autocomplete="new-password" :disabled="saving" />

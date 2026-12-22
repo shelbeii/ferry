@@ -9,7 +9,7 @@ import { CaretRight, VideoPlay, CircleClose, Clock, Download, Delete, DocumentCh
 import DbGrid from './DbGrid.vue'
 import { createSqlEditor, type SqlEditor } from '../../editor/sqlEditor'
 import {
-  dbCall, dbRun, confirmSql, sqlCheck, closeDbSession, dbCapabilities, QueryBatchError,
+  dbCall, dbRun, confirmSql, sqlCheck, closeDbSession, dbCapabilities, QueryBatchError, exportLabels,
   type DbConn, type DbResult, type DbDatabase, type DbTable, type DbTableInfo, type DbExplainResult,
 } from '../../db'
 import { startTask } from '../../state'
@@ -276,8 +276,9 @@ function canExport(r: DbResult) {
 }
 const hasAnyOutput = computed(() => results.value.length > 0 || !!explainResult.value)
 
-async function exportResult(r: DbResult, format: 'csv' | 'sql') {
+async function exportResult(r: DbResult, kind: 'csv' | 'csv-null' | 'sql') {
   if (!canExport(r)) return
+  const format = kind === 'sql' ? 'sql' : 'csv'
   const seq = requestSeq
   const { id, name } = props.conn
   const db = resultDb.value
@@ -288,7 +289,7 @@ async function exportResult(r: DbResult, format: 'csv' | 'sql') {
       ElMessage.success({ message: `已导出到 ${out}`, duration: 4000 })
       void reveal(out)
     }
-  }, { FERRY_DB_REQ: JSON.stringify({ sql: r.sql, format, out, table: '导出' }) })
+  }, { FERRY_DB_REQ: JSON.stringify({ sql: r.sql, format, nullMarker: kind === 'csv-null', out, table: '导出' }) })
 }
 
 let stopSplitDrag: (() => void) | undefined
@@ -434,11 +435,12 @@ defineExpose({ focus: () => editor?.focus(), insert: (s: string) => { if (editor
               <div class="rbar">
                 <code class="rsql" :title="x.r.sql">{{ shortSql(x.r.sql) }}</code>
                 <span class="meta">{{ x.r.ms }} 毫秒</span>
-                <el-dropdown v-if="canExport(x.r)" trigger="click" @command="(f: 'csv' | 'sql') => exportResult(x.r, f)">
+                <el-dropdown v-if="canExport(x.r)" trigger="click" @command="(f: 'csv' | 'csv-null' | 'sql') => exportResult(x.r, f)">
                   <el-button link size="small" :icon="Download">导出全部</el-button>
                   <template #dropdown>
                     <el-dropdown-menu>
                       <el-dropdown-item command="csv">导出为 CSV（重新执行，不限行数）</el-dropdown-item>
+                      <el-dropdown-item command="csv-null">{{ exportLabels['csv-null'] }}（重新执行，不限行数）</el-dropdown-item>
                       <el-dropdown-item v-if="!limitedSQL" command="sql">导出为 SQL（INSERT 语句）</el-dropdown-item>
                     </el-dropdown-menu>
                   </template>

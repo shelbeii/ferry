@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, h, nextTick, shallowRef } from 'vue'
 import type { DbConn } from '../../db'
 import DbCsvImport from './DbCsvImport.vue'
+import { ElMessage } from 'element-plus'
 import { all, node, renderer, text } from './testRenderer'
 
 const mock = vi.hoisted(() => ({
@@ -65,6 +66,17 @@ beforeEach(() => {
 afterEach(() => { unmount?.(); vi.resetAllMocks() })
 
 describe('CSV 导入预览', () => {
+  it.each(['mixed', 'unknown'])('导入后区分覆盖和写入数不明 · %s', async field => {
+    const result = pending()
+    mock.ferry.mockReturnValueOnce(result)
+    const page = await mount()
+    result.resolve(preview('N', ['id', 'name']))
+    await page.choose('n.csv')
+    page.submit()
+    mock.startTask.mock.calls[0][2]({ status: 'ok', data: { [field]: true, readRows: 9 } })
+    const expected = field === 'mixed' ? '处理 9 行，新增与覆盖数量无法分开统计' : '已读取 9 行，数据库未返回可靠写入数'
+    expect(ElMessage.success).toHaveBeenCalledWith(expect.objectContaining({ message: expected }))
+  })
   it.each([true, false])('旧文件迟到的回包不会覆盖新文件的列或状态，旧请求成功 %s', async ok => {
     const a = pending(), b = pending()
     mock.ferry.mockReturnValueOnce(a).mockReturnValueOnce(b)

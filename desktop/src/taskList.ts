@@ -11,7 +11,7 @@ export function useTaskList(tasks: readonly Task[]) {
   const filteredTasks = computed(() => {
     const text = query.value.trim().toLowerCase()
     return tasks.filter((t) =>
-      (statusFilter.value === 'all' || (statusFilter.value === 'finished' ? t.status !== 'running' : t.status === statusFilter.value)) &&
+      (statusFilter.value === 'all' || (statusFilter.value === 'finished' ? t.status !== 'running' : t.status === statusFilter.value && !(t.status === 'failed' && t.cancelled))) &&
       `${t.title} ${t.target ?? ''} ${t.error ?? ''}`.toLowerCase().includes(text),
     )
   })

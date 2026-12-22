@@ -93,6 +93,8 @@ export function useReadRequests() {
           total,
           label: line.label,
         }
+      } else if (line.kind === 'audit-preview' && Array.isArray(line.data)) {
+        touch()
       } else if (line.kind === 'warn') {
         touch()
         if (line.msg && !seenWarns.has(line.msg)) {

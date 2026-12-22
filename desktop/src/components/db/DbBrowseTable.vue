@@ -4,7 +4,7 @@ import { ElMessage } from 'element-plus'
 import { Refresh } from '@element-plus/icons-vue'
 import DbGrid from './DbGrid.vue'
 import DbFilterBar from './DbFilterBar.vue'
-import { dbCall, dbRun, exportTo, type DbConn, type DbFilter, type DbResult, type DbSort, type DbTableInfo } from '../../db'
+import { dbCall, dbRun, exportTo, exportLabels, type DbConn, type DbFilter, type DbResult, type DbSort, type DbTableInfo } from '../../db'
 
 const props = defineProps<{ conn: DbConn; db: string; schema?: string; table: string }>()
 const emit = defineEmits<{ query: [sql: string] }>()
@@ -159,7 +159,14 @@ defineExpose({ reload: () => load() })
         @apply="applyBrowse"
       />
       <el-button size="small" :disabled="!result?.sql" @click="result?.sql && emit('query', result.sql)">在查询窗口打开</el-button>
-      <el-button size="small" @click="exportTo(conn, db, { schema, table }, 'csv', canFilter ? { filters, sorts, where } : {})">导出 CSV</el-button>
+      <el-dropdown trigger="click" @command="(kind: 'csv' | 'csv-null') => exportTo(conn, db, { schema, table }, kind, canFilter ? { filters, sorts, where } : {})">
+        <el-button size="small">导出 CSV</el-button>
+        <template #dropdown><el-dropdown-menu>
+          <el-dropdown-item v-for="kind in (['csv', 'csv-null'] as const)" :key="kind" :command="kind">
+            {{ exportLabels[kind] }}{{ canFilter && (filters.length || where) ? '，按当前筛选' : '' }}
+          </el-dropdown-item>
+        </el-dropdown-menu></template>
+      </el-dropdown>
       <el-tag v-if="isRemoteSQLite" size="small" type="warning">远端只读快照</el-tag>
       <span v-if="mode === 'columns' && info?.engine" class="muted">引擎 {{ info.engine }}</span>
     </div>

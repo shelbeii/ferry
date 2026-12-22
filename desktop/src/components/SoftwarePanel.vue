@@ -31,6 +31,7 @@ import { readCall, ReadCanceled, useReadRequests } from '../readRequests'
 import { useManualRefresh } from '../manualRefresh'
 import { useInteractionScope } from '../interactionScope'
 import { filterIndexed, softwareSearchText } from '../searchFilter'
+import { useCascade } from '../cascade'
 const FilesDrawer = defineAsyncComponent(() => import('./FilesDrawer.vue'))
 const SoftwareWebDialog = defineAsyncComponent(() => import('./SoftwareWebDialog.vue'))
 
@@ -456,6 +457,16 @@ function stateTip(s: Software): string {
 const portOf = (l: string) => l.slice(l.lastIndexOf(':') + 1)
 const isLocal = (l: string) => l.startsWith('127.') || l.startsWith('[::1]')
 const rowTip = useTextHoverTip()
+const rootEl = ref<HTMLElement>()
+const cascade = useCascade(
+  rootEl,
+  () => mode.value === 'card' ? '.cards > .card' : '.table-box .el-table__body tbody > tr.el-table__row',
+)
+watch(
+  [key, mode, () => !!report.value],
+  ([, , hasReport]) => { if (hasReport) cascade.play() },
+  { immediate: true, flush: 'post' },
+)
 onDeactivated(() => rowTip.hide())
 onBeforeUnmount(() => rowTip.hide())
 function listenTip(l: string): string {
@@ -467,7 +478,7 @@ function listenTip(l: string): string {
 </script>
 
 <template>
-  <div class="sw" :class="{ refreshing }">
+  <div ref="rootEl" class="sw" :class="{ refreshing }">
     <div class="software-toolbar" role="group" aria-label="软件操作">
       <GlassPane v-if="glass.enabled" class="cg-strip" :radius="14" :adaptive="false" aria-hidden="true" />
       <div class="toolbar-scroll">

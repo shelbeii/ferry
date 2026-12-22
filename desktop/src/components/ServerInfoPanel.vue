@@ -22,6 +22,7 @@ import { capacity, percentText, serverInfoCards, uptimeText, usageClass, usagePe
 import LoadingBlock from './LoadingBlock.vue'
 import ResourceTrend from './ResourceTrend.vue'
 import ServerClock from './ServerClock.vue'
+import { useCascade } from '../cascade'
 const SpeedTestCard = defineAsyncComponent(() => import('./SpeedTestCard.vue'))
 
 const props = defineProps<{ config: string; target: string; connected: boolean; active: boolean; bar?: boolean; canEditStreams?: boolean }>()
@@ -148,10 +149,20 @@ const manual = useManualRefresh(() => key.value)
 const refreshing = manual.refreshing
 const refresh = () => manual.run('服务器信息', () => load(), () => !error.value)
 defineExpose({ load, refresh, refreshing, loading, error, report, cards, readAt, readTime, autoTip })
+const rootEl = ref<HTMLElement>()
+const cascade = useCascade(
+  rootEl,
+  ':scope > .system-details, :scope > .overview > .overview-card, :scope > .resource-charts > *, :scope > .memory-grid > .section, :scope > .section',
+)
+watch(
+  [key, () => props.active, () => !!report.value],
+  ([, isActive, hasReport]) => { if (isActive && hasReport) cascade.play() },
+  { immediate: true, flush: 'post' },
+)
 </script>
 
 <template>
-  <div class="server-info" :class="{ refreshing }">
+  <div ref="rootEl" class="server-info" :class="{ refreshing }">
     <div v-if="bar" class="panel-bar">
       <el-tooltip :show-after="HOVER_DELAY" content="只重新读这一页的服务器信息" placement="bottom"><el-button :icon="Refresh" :loading="loading || refreshing" circle aria-label="刷新服务器信息" @click="refresh()" /></el-tooltip>
       <div class="panel-status">

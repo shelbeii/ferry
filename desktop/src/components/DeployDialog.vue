@@ -238,8 +238,13 @@ async function start() {
     const edited = editedApps.value
     const keepJSON = edited.length ? JSON.stringify(Object.fromEntries(edited.map((app) => [app, chosen(app)]))) : ''
     if (keepJSON) args.push('--keep-files', keepJSON)
+    let deployDigest = props.info.reviewDigest ?? ''
     const persist = keepJSON && saveKeep.value
-      ? () => call(['keep', 'set-many', keepJSON, '-c', config])
+      ? async () => {
+        const keepArgs = ['keep', 'set-many', keepJSON, '-c', config, ...(deployDigest ? ['--review-digest', deployDigest] : [])]
+        const saved = await call<{ updated: number; reviewDigest?: string }>(keepArgs)
+        if (saved.reviewDigest) deployDigest = saved.reviewDigest
+      }
       : undefined
     const requests = plans.value.map((p) => ({
       target: p.target.name,
@@ -261,6 +266,7 @@ async function start() {
           visible.value = false
           return false
         }
+        if (current.reviewDigest) deployDigest = current.reviewDigest
         const selected = [...targets.value]
         await Promise.all(selected.map(loadChanges))
         if (!visible.value || props.runtimeRefreshing || baseline !== reviewedConfig || JSON.stringify(props.info) !== baseline || !prodOK.value || scope !== JSON.stringify([targets.value, props.apps, skipBuild.value, full.value, noRollback.value, overrides.value,
@@ -275,7 +281,8 @@ async function start() {
       if (missingSecrets.value.length) manageSecretsFor.value = missingSecrets.value[0]
       return !missingSecrets.value.length
     }, persist, () => {
-      const task = startTask(title, args, () => emit('finished'))
+      const finalArgs = deployDigest ? [...args, '--review-digest', deployDigest] : args
+      const task = startTask(title, finalArgs, () => emit('finished'))
       emit('started', task.id)
       visible.value = false
     })
