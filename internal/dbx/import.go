@@ -76,10 +76,35 @@ type ImportSQLStoppedError struct {
 	Cause  error
 }
 
+var errMissingCopyEnd = errors.New(`COPY 数据缺少结束标记 \.`)
+
+// 只返回固定分类和文案。驱动错误、文件路径及 SQL 数据不能进入任务摘要。
+func (e *ImportSQLStoppedError) reason() (string, string) {
+	switch {
+	case e.Cause == nil:
+		return "", ""
+	case errors.Is(e.Cause, errMissingCopyEnd):
+		return "copy-end", errMissingCopyEnd.Error()
+	case errors.Is(e.Cause, context.Canceled):
+		return "canceled", "已取消"
+	case errors.Is(e.Cause, context.DeadlineExceeded):
+		return "timeout", "执行超时"
+	case errors.Is(e.Cause, gzip.ErrChecksum), errors.Is(e.Cause, gzip.ErrHeader):
+		return "gzip", "gzip 文件头或校验失败"
+	case errors.Is(e.Cause, io.ErrUnexpectedEOF):
+		return "truncated", "文件意外截断"
+	default:
+		return "read", "读取或解析 SQL 文件失败"
+	}
+}
+
 func (e *ImportSQLStoppedError) Error() string {
 	state := "执行中止"
 	if !e.Result.Stopped {
 		state = "已读完，部分失败"
+	}
+	if _, reason := e.reason(); reason != "" {
+		state += "（" + reason + "）"
 	}
 	return fmt.Sprintf("SQL 文件%s，尝试 %d 条，成功返回 %d 条，失败 %d 条。提交状态请在数据库核对", state, e.Result.Stmts, e.Result.Stmts-e.Result.Failed, e.Result.Failed)
 }
@@ -91,14 +116,20 @@ func (e *ImportSQLStoppedError) JSONDetail() map[string]any {
 	if !e.Result.Stopped {
 		kind = "sql-import-partial"
 	}
-	return map[string]any{"kind": kind, "phase": "执行 SQL 文件", "attempted": e.Result.Stmts, "failed": e.Result.Failed, "lastSuccessfulStatement": e.Result.LastSuccessfulStatement}
+	detail := map[string]any{"kind": kind, "phase": "执行 SQL 文件", "attempted": e.Result.Stmts, "failed": e.Result.Failed, "lastSuccessfulStatement": e.Result.LastSuccessfulStatement}
+	if code, _ := e.reason(); code != "" {
+		detail["stopReason"] = code
+	}
+	return detail
 }
 
 // ErrImportReadOnly 只读连接不能导入。
 var ErrImportReadOnly = errors.New("这个连接设成了只读，不能导入")
 
 // ImportSQL 执行 SQL 文件：边读边按语句拆开执行（文件可以很大），用同一条连接（文件里的 SET、USE、关外键检查对后面的语句有效）。
-// progress 报告已成功执行到的字节和尝试执行的语句数。
+// progress 按解析器使用的字节计数，解压或转码时读完前总量未知（total=0）。
+// 语句级执行失败会记录到 res.Failed/res.Errors（遇错停止时同时置 res.Stopped=true）；
+// 仅在文件读取、解析、取消或 COPY 结束标记缺失等流式中止时返回 *ImportSQLStoppedError。
 func (cl *Client) ImportSQL(ctx context.Context, dbName string, o ImportSQLOptions, progress func(done, total, stmts int64)) (*ImportResult, error) {
 	if cl.Conn.ReadOnly {
 		return nil, ErrImportReadOnly
@@ -131,15 +162,25 @@ func (cl *Client) ImportSQL(ctx context.Context, dbName string, o ImportSQLOptio
 	start := time.Now()
 	res := &ImportResult{}
 	kind := cl.Conn.Kind
-	rd, closeReader, read, err := openSQLReader(f, o.StartOffset)
+	rd, err := openSQLReader(f)
 	if err != nil {
-		return nil, err
+		res.Stopped = true
+		return res, &ImportSQLStoppedError{Result: *res, Cause: err}
 	}
-	if closeReader != nil {
-		defer closeReader()
+	if rd.gz != nil {
+		defer rd.gz.Close()
 	}
+	read := rd.bom
 	last := time.Now()
-	batchInserts := o.BatchInserts && !o.Continue && (kind == MySQL || kind == Postgres)
+	report := func(final bool) {
+		if progress == nil || (!final && time.Since(last) < 300*time.Millisecond) {
+			return
+		}
+		last = time.Now()
+		done, size := rd.progress(res.LastSuccessfulOffset, total, read, final && !res.Stopped)
+		progress(done, size, res.Stmts)
+	}
+	batchInserts := o.BatchInserts && !o.Continue && (kind == MySQL || postgresProtocol(kind))
 	batchBytes := maxImportBatchBytes
 	if batchInserts && kind == MySQL {
 		var packet int64
@@ -178,10 +219,7 @@ func (cl *Client) ImportSQL(ctx context.Context, dbName string, o ImportSQLOptio
 				res.LastSuccessfulOffset = offsets[i+n-1]
 			}
 			i += n
-			if progress != nil && time.Since(last) > 300*time.Millisecond {
-				last = time.Now()
-				progress(res.LastSuccessfulOffset, total, res.Stmts)
-			}
+			report(false)
 		}
 		return true
 	}
@@ -190,7 +228,7 @@ func (cl *Client) ImportSQL(ctx context.Context, dbName string, o ImportSQLOptio
 			return false
 		}
 		res.Stmts++
-		err := runPGCopyFrom(ctx, conn, stmt, data)
+		_, err := runPGCopyFrom(ctx, conn, stmt, data)
 		if err != nil {
 			res.Failed++
 			if len(res.Errors) < 20 {
@@ -204,32 +242,23 @@ func (cl *Client) ImportSQL(ctx context.Context, dbName string, o ImportSQLOptio
 		}
 		res.LastSuccessfulStatement = res.Stmts
 		res.LastSuccessfulOffset = endOffset()
-		if progress != nil && time.Since(last) > 300*time.Millisecond {
-			last = time.Now()
-			progress(res.LastSuccessfulOffset, total, res.Stmts)
-		}
+		report(false)
 		return true
 	}
 	err = eachStatementWithCopy(ctx, kind, rd, 1<<20, &read, run, runCopy)
 	res.Bytes = read
-	// 压缩或转码后的字节位置仅用于内部读进度，不是源文件断点。
-	if closeReader != nil {
-		res.LastSuccessfulOffset = 0
-	}
-	res.Ms = time.Since(start).Milliseconds()
 	if ctx.Err() != nil {
 		err = ctx.Err()
 	}
-	if err != nil {
-		res.Stopped = true
-		return res, &ImportSQLStoppedError{Result: *res, Cause: err}
+	res.Stopped = res.Stopped || err != nil
+	report(true)
+	// 压缩或转码后的字节位置仅用于内部进度，不是源文件断点。
+	if rd.transformed {
+		res.LastSuccessfulOffset = 0
 	}
-	if progress != nil {
-		done := read
-		if res.Stopped {
-			done = res.LastSuccessfulOffset
-		}
-		progress(done, total, res.Stmts)
+	res.Ms = time.Since(start).Milliseconds()
+	if err != nil {
+		return res, &ImportSQLStoppedError{Result: *res, Cause: err}
 	}
 	return res, nil
 }
@@ -420,6 +449,8 @@ func csvFormatError(line, committed int64, err error) error {
 	return &csvImportError{cause: fmt.Errorf("%s：%w", msg, err), kind: "csv-format", first: line, last: line, committed: committed}
 }
 
+var csvProgressInterval = 300 * time.Millisecond
+
 func csvWriteError(first, last, committed int64, err error) error {
 	// 认证等可交互错误继续交给原来的处理入口。
 	var detail interface{ JSONDetail() map[string]any }
@@ -465,7 +496,7 @@ func (cl *Client) ImportCSV(ctx context.Context, dbName string, o CSVImport, pro
 	if len(pick) == 0 {
 		return nil, errors.New("没有选要导入的列")
 	}
-	if kind == Postgres && o.Conflict == "replace" && len(ti.PrimaryKey) == 0 {
+	if postgresProtocol(kind) && o.Conflict == "replace" && len(ti.PrimaryKey) == 0 {
 		return nil, errors.New("PostgreSQL 覆盖冲突行需要目标表有主键")
 	}
 	rr, f, cr, source, err := openCSV(o.CSVOptions)
@@ -477,7 +508,7 @@ func (cl *Client) ImportCSV(ctx context.Context, dbName string, o CSVImport, pro
 	total := source.Size
 	start := time.Now()
 	if !o.BatchCommit {
-		if kind == Postgres && (o.Conflict == "" || o.Conflict == "fail") {
+		if postgresProtocol(kind) && (o.Conflict == "" || o.Conflict == "fail") {
 			return cl.importCSVPostgresCopy(ctx, dbName, o, rr, cr, total, pick, names, start, progress)
 		}
 		if kind == MySQL {
@@ -487,11 +518,27 @@ func (cl *Client) ImportCSV(ctx context.Context, dbName string, o CSVImport, pro
 		}
 	}
 
-	db, err := cl.DB(ctx, dbName)
-	if err != nil {
-		return nil, err
+	var tx *sql.Tx
+	var beginTx func() (*sql.Tx, error)
+	if kind == MySQL {
+		// 使用独立非池化连接设置严格模式与警告缓冲，避免污染共享连接池，同时确保 skip/replace/fail 均不静默截断或改写脏值。
+		conn, err := migrationConn(ctx, cl, dbName)
+		if err != nil {
+			return nil, err
+		}
+		defer conn.Close()
+		if err := enableMySQLStrictCSVSession(ctx, conn, o.Conflict); err != nil {
+			return nil, csvWriteError(0, 0, 0, fmt.Errorf("启用 MySQL 严格模式失败：%w", cl.explain(err)))
+		}
+		beginTx = func() (*sql.Tx, error) { return conn.BeginTx(ctx, nil) }
+	} else {
+		db, err := cl.DB(ctx, dbName)
+		if err != nil {
+			return nil, err
+		}
+		beginTx = func() (*sql.Tx, error) { return db.BeginTx(ctx, nil) }
 	}
-	tx, err := db.BeginTx(ctx, nil)
+	tx, err = beginTx()
 	if err != nil {
 		return nil, cl.explain(err)
 	}
@@ -503,7 +550,7 @@ func (cl *Client) ImportCSV(ctx context.Context, dbName string, o CSVImport, pro
 	tableSQL := TableName(kind, dbName, o.Schema, o.Table)
 	if o.Truncate {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM "+tableSQL); err != nil {
-			return nil, fmt.Errorf("清空目标表失败：%w", cl.explain(err))
+			return nil, csvWriteError(0, 0, 0, fmt.Errorf("清空目标表失败：%w", cl.explain(err)))
 		}
 	}
 	// 一条最多 500 行，参数个数不超过 6 万（PostgreSQL 限制 65535 个）
@@ -517,7 +564,7 @@ func (cl *Client) ImportCSV(ctx context.Context, dbName string, o CSVImport, pro
 		case "replace":
 			head = "REPLACE INTO " + tableSQL + " (" + strings.Join(names, ", ") + ") VALUES "
 		}
-	} else if kind == Postgres {
+	} else if postgresProtocol(kind) {
 		switch o.Conflict {
 		case "skip":
 			suffix = " ON CONFLICT DO NOTHING"
@@ -529,7 +576,7 @@ func (cl *Client) ImportCSV(ctx context.Context, dbName string, o CSVImport, pro
 			var updates []string
 			for _, col := range rawNames {
 				if !pkSet[col] {
-					q := Quote(Postgres, col)
+					q := Quote(kind, col)
 					updates = append(updates, q+" = EXCLUDED."+q)
 				}
 			}
@@ -559,6 +606,15 @@ func (cl *Client) ImportCSV(ctx context.Context, dbName string, o CSVImport, pro
 			}
 			return csvWriteError(firstLine, line, 0, fmt.Errorf("第 %d–%d 行导入失败（全部撤回了）：%w", firstLine, line, cl.explain(err)))
 		}
+		if kind == MySQL {
+			if err := mySQLCSVCheckWarnings(ctx, tx, o.Conflict); err != nil {
+				if o.BatchCommit {
+					committed := res.ReadRows - uncommitted
+					return csvWriteError(firstLine, line, committed, fmt.Errorf("第 %d–%d 行导入失败（已提交批次含 %d 条输入）：%w", firstLine, line, committed, err))
+				}
+				return csvWriteError(firstLine, line, 0, fmt.Errorf("第 %d–%d 行导入失败（全部撤回了）：%w", firstLine, line, err))
+			}
+		}
 		batchN := int64(len(tuples))
 		res.addCSVResult(batchN, o.Conflict, result)
 		uncommitted += batchN
@@ -566,13 +622,14 @@ func (cl *Client) ImportCSV(ctx context.Context, dbName string, o CSVImport, pro
 		p = &placeholders{kind: kind}
 		firstLine = line + 1
 		if o.BatchCommit && uncommitted >= 5000 {
+			committed := res.ReadRows - uncommitted
 			if err := tx.Commit(); err != nil {
-				return cl.explain(err)
+				return csvWriteError(0, line, committed, fmt.Errorf("提交批次失败（此前已提交批次含 %d 条输入）：%w", committed, cl.explain(err)))
 			}
 			uncommitted = 0
-			tx, err = db.BeginTx(ctx, nil)
+			tx, err = beginTx()
 			if err != nil {
-				return cl.explain(err)
+				return csvWriteError(line+1, line+1, res.ReadRows, fmt.Errorf("开启下一批次事务失败（已提交批次含 %d 条输入）：%w", res.ReadRows, cl.explain(err)))
 			}
 		}
 		return nil
@@ -606,22 +663,26 @@ func (cl *Client) ImportCSV(ctx context.Context, dbName string, o CSVImport, pro
 				return nil, err
 			}
 		}
-		if progress != nil && time.Since(last) > 300*time.Millisecond {
+		if progress != nil && time.Since(last) >= csvProgressInterval {
 			last = time.Now()
 			progress(cr.n, total, res.ReadRows)
 		}
-		if ctx.Err() != nil {
+		if cerr := ctx.Err(); cerr != nil {
 			if o.BatchCommit {
-				return nil, fmt.Errorf("已停止（已提交批次含 %d 条输入）", res.ReadRows-uncommitted)
+				return nil, csvWriteError(0, line, res.ReadRows-uncommitted, fmt.Errorf("已停止（已提交批次含 %d 条输入）：%w", res.ReadRows-uncommitted, cerr))
 			}
-			return nil, errors.New("已停止，导入的都撤回了")
+			return nil, fmt.Errorf("已停止，导入的都撤回了：%w", cerr)
 		}
 	}
 	if err := flush(); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
-		return nil, cl.explain(err)
+		committed := int64(0)
+		if o.BatchCommit {
+			committed = res.ReadRows - uncommitted
+		}
+		return nil, csvWriteError(0, line, committed, cl.explain(err))
 	}
 	tx = nil
 	if progress != nil {
@@ -646,7 +707,7 @@ func (cl *Client) importCSVPostgresCopy(ctx context.Context, dbName string, o CS
 	tableSQL := TableName(Postgres, dbName, o.Schema, o.Table)
 	if o.Truncate {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM "+tableSQL); err != nil {
-			return nil, fmt.Errorf("清空目标表失败：%w", cl.explain(err))
+			return nil, csvWriteError(0, 0, 0, fmt.Errorf("清空目标表失败：%w", cl.explain(err)))
 		}
 	}
 	reader, writer := io.Pipe()
@@ -663,7 +724,7 @@ func (cl *Client) importCSVPostgresCopy(ctx context.Context, dbName string, o CS
 		doneCh <- writeRes{n, werr}
 	}()
 	copySQL := "COPY " + tableSQL + " (" + strings.Join(names, ", ") + ") FROM STDIN WITH (FORMAT text, NULL '\\N', ENCODING 'UTF8')"
-	err = runPGCopyFrom(ctx, conn, copySQL, reader)
+	written, err := runPGCopyFrom(ctx, conn, copySQL, reader)
 	_ = reader.Close()
 	wr := <-doneCh
 	if _, ok := wr.err.(*csvImportError); ok {
@@ -676,12 +737,18 @@ func (cl *Client) importCSVPostgresCopy(ctx context.Context, dbName string, o CS
 		return nil, wr.err
 	}
 	if err := tx.Commit(); err != nil {
-		return nil, cl.explain(err)
+		return nil, csvWriteError(0, 0, 0, cl.explain(err))
 	}
 	if progress != nil {
 		progress(total, total, wr.rows)
 	}
-	return &ImportResult{Rows: wr.rows, ReadRows: wr.rows, Bytes: total, Ms: time.Since(start).Milliseconds()}, nil
+	res := &ImportResult{ReadRows: wr.rows, Bytes: total, Ms: time.Since(start).Milliseconds()}
+	if written < 0 || written > wr.rows {
+		res.Unknown = true
+	} else {
+		res.Rows, res.Skipped = written, wr.rows-written
+	}
+	return res, nil
 }
 
 func (cl *Client) tryImportCSVMySQLLoad(ctx context.Context, dbName string, o CSVImport, rr *csv.Reader, cr *countReader, total int64, pick []int, names []string, start time.Time, progress func(done, total, rows int64)) (bool, *ImportResult, error) {
@@ -694,10 +761,8 @@ func (cl *Client) tryImportCSVMySQLLoad(ctx context.Context, dbName string, o CS
 	if err := conn.QueryRowContext(ctx, "SELECT @@global.local_infile").Scan(&local); err != nil || !local {
 		return false, nil, nil
 	}
-	if o.Conflict == "" || o.Conflict == "fail" {
-		if _, err := conn.ExecContext(ctx, `SET SESSION sql_mode = CONCAT_WS(',', NULLIF(@@session.sql_mode, ''), 'STRICT_ALL_TABLES')`); err != nil {
-			return false, nil, nil
-		}
+	if err := enableMySQLStrictCSVSession(ctx, conn, o.Conflict); err != nil {
+		return false, nil, nil
 	}
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
@@ -707,7 +772,7 @@ func (cl *Client) tryImportCSVMySQLLoad(ctx context.Context, dbName string, o CS
 	tableSQL := TableName(MySQL, dbName, o.Schema, o.Table)
 	if o.Truncate {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM "+tableSQL); err != nil {
-			return true, nil, fmt.Errorf("清空目标表失败：%w", cl.explain(err))
+			return true, nil, csvWriteError(0, 0, 0, fmt.Errorf("清空目标表失败：%w", cl.explain(err)))
 		}
 	}
 	var nonce [16]byte
@@ -750,13 +815,11 @@ func (cl *Client) tryImportCSVMySQLLoad(ctx context.Context, dbName string, o CS
 	if wr.err != nil {
 		return true, nil, wr.err
 	}
-	if o.Conflict == "" || o.Conflict == "fail" {
-		if err := mySQLMigrationCheckWarnings(ctx, tx); err != nil {
-			return true, nil, csvWriteError(0, 0, 0, err)
-		}
+	if err := mySQLCSVCheckWarnings(ctx, tx, o.Conflict); err != nil {
+		return true, nil, csvWriteError(0, 0, 0, err)
 	}
 	if err := tx.Commit(); err != nil {
-		return true, nil, cl.explain(err)
+		return true, nil, csvWriteError(0, 0, 0, cl.explain(err))
 	}
 	if progress != nil {
 		progress(total, total, wr.rows)
@@ -764,6 +827,57 @@ func (cl *Client) tryImportCSVMySQLLoad(ctx context.Context, dbName string, o CS
 	res := &ImportResult{Bytes: total, Ms: time.Since(start).Milliseconds()}
 	res.addCSVResult(wr.rows, o.Conflict, result)
 	return true, res, nil
+}
+
+func enableMySQLStrictCSVSession(ctx context.Context, conn *sql.Conn, conflict string) error {
+	if _, err := conn.ExecContext(ctx, `SET SESSION sql_mode = CONCAT_WS(',', NULLIF(@@session.sql_mode, ''), 'STRICT_ALL_TABLES')`); err != nil {
+		return err
+	}
+	if conflict == "skip" {
+		// 尽最大可能扩大当前会话的 SHOW WARNINGS 缓冲，以便逐条核验 IGNORE 警告是否仅为重复键（1062）。
+		_, _ = conn.ExecContext(ctx, `SET SESSION max_error_count = 65535`)
+	}
+	return nil
+}
+
+// mySQLCSVCheckWarnings 校验 MySQL CSV 写入产生的警告。
+// fail/replace 模式下拒绝任何警告；skip（IGNORE）模式下仅允许重复键冲突警告（1062），
+// 且必须核验 SHOW WARNINGS 返回数量覆盖全部警告总数，防止非法数据类型被静默改写为 0 或空值。
+func mySQLCSVCheckWarnings(ctx context.Context, tx *sql.Tx, conflict string) error {
+	if conflict != "skip" {
+		return mySQLMigrationCheckWarnings(ctx, tx)
+	}
+	var total int64
+	if err := tx.QueryRowContext(ctx, "SHOW COUNT(*) WARNINGS").Scan(&total); err != nil {
+		return err
+	}
+	if total == 0 {
+		return nil
+	}
+	rows, err := tx.QueryContext(ctx, "SHOW WARNINGS")
+	if err != nil {
+		return fmt.Errorf("核验跳过冲突警告失败：%w", err)
+	}
+	defer rows.Close()
+	var seen int64
+	for rows.Next() {
+		var level, message string
+		var code int
+		if err := rows.Scan(&level, &code, &message); err != nil {
+			return fmt.Errorf("读取跳过冲突警告失败：%w", err)
+		}
+		seen++
+		if code != 1062 {
+			return fmt.Errorf("跳过冲突模式检测到非重复键警告（%s %d）：%s", level, code, message)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("读取跳过冲突警告失败：%w", err)
+	}
+	if seen < total {
+		return fmt.Errorf("跳过冲突产生 %d 条警告，超过 MySQL 警告缓冲上限（仅保留 %d 条），无法确认是否全部为重复键冲突；请改用分批提交或缩小单次数据量后重试", total, seen)
+	}
+	return nil
 }
 
 func (r *ImportResult) addCSVResult(n int64, conflict string, result sql.Result) {
@@ -876,84 +990,75 @@ func pgCopyTextEscape(dst []byte, s string) []byte {
 	return dst
 }
 
-// openSQLReader 打开 SQL 文件：支持 .sql.gz 透明解压、剥离 UTF-8 BOM、GB18030(GBK) 自动解码以及按字节偏移断点续传。
-func openSQLReader(f *os.File, startOffset int64) (io.Reader, func(), int64, error) {
-	if startOffset < 0 {
-		return nil, nil, 0, errors.New("续传偏移量不能为负数")
-	}
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return nil, nil, 0, err
-	}
-	head := make([]byte, 64<<10)
-	n, _ := io.ReadFull(f, head)
-	head = head[:n]
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return nil, nil, 0, err
-	}
-	if len(head) >= 2 && head[0] == 0x1f && head[1] == 0x8b {
-		if startOffset > 0 {
-			return nil, nil, 0, errors.New("gzip 压缩的 .sql.gz 文件不支持按字节偏移续传，请先解压后再续传")
-		}
-		gz, err := gzip.NewReader(f)
-		if err != nil {
-			return nil, nil, 0, fmt.Errorf("打开 gzip SQL 文件失败：%w", err)
-		}
-		br := bufio.NewReaderSize(gz, 1<<20)
-		peek, _ := br.Peek(64 << 10)
-		var read int64
-		bom := bytes.HasPrefix(peek, []byte("\xEF\xBB\xBF"))
-		if bom {
-			_, _ = br.Discard(3)
-			peek = peek[3:]
-			read = 3
-		}
-		if !bom && !validPrefix(peek) {
-			return bufio.NewReaderSize(transform.NewReader(br, simplifiedchinese.GB18030.NewDecoder()), 1<<20), func() { _ = gz.Close() }, read, nil
-		}
-		return br, func() { _ = gz.Close() }, read, nil
-	}
-
-	bom := bytes.HasPrefix(head, []byte("\xEF\xBB\xBF"))
-	headCheck := head
-	if bom {
-		headCheck = head[3:]
-	}
-	isGBK := !bom && !validPrefix(headCheck)
-	if startOffset > 0 && isGBK {
-		return nil, nil, 0, errors.New("转码 SQL 不能按字节续传")
-	}
-	if startOffset > 0 {
-		if st, err := f.Stat(); err == nil && startOffset > st.Size() {
-			return nil, nil, 0, fmt.Errorf("续传偏移量 %d 超过文件大小 %d", startOffset, st.Size())
-		}
-		if _, err := f.Seek(startOffset, io.SeekStart); err != nil {
-			return nil, nil, 0, err
-		}
-		br := bufio.NewReaderSize(f, 1<<20)
-		return br, nil, startOffset, nil
-	}
-
-	br := bufio.NewReaderSize(f, 1<<20)
-	var read int64
-	if bom {
-		_, _ = br.Discard(3)
-		read = 3
-	}
-	if isGBK {
-		return bufio.NewReaderSize(transform.NewReader(br, simplifiedchinese.GB18030.NewDecoder()), 1<<20), func() {}, read, nil
-	}
-	return br, nil, read, nil
+type sqlReader struct {
+	io.Reader
+	gz          *gzip.Reader
+	bom         int64
+	transformed bool
 }
 
-func runPGCopyFrom(ctx context.Context, conn *sql.Conn, stmt string, data io.Reader) error {
-	return conn.Raw(func(driver any) error {
+func (r *sqlReader) progress(offset, size, read int64, complete bool) (int64, int64) {
+	if r.transformed {
+		size = 0
+		if complete {
+			size = read
+		}
+	}
+	if complete {
+		offset = read
+	}
+	if size > 0 {
+		offset = min(offset, size)
+	}
+	return offset, size
+}
+
+// openSQLReader 从文件头顺序读取，支持 gzip、UTF-8 BOM 和 GB18030。
+func openSQLReader(src io.Reader) (*sqlReader, error) {
+	br := bufio.NewReaderSize(src, 1<<20)
+	head, err := br.Peek(2)
+	if err != nil && err != io.EOF {
+		return nil, err
+	}
+	r := &sqlReader{}
+	if bytes.Equal(head, []byte{0x1f, 0x8b}) {
+		r.gz, err = gzip.NewReader(br)
+		if err != nil {
+			return nil, err
+		}
+		r.transformed = true
+		br = bufio.NewReaderSize(r.gz, 1<<20)
+	}
+	head, err = br.Peek(64 << 10)
+	if err != nil && err != io.EOF {
+		if r.gz != nil {
+			_ = r.gz.Close()
+		}
+		return nil, err
+	}
+	r.Reader = br
+	if bytes.HasPrefix(head, []byte("\xEF\xBB\xBF")) {
+		_, _ = br.Discard(3)
+		r.bom = 3
+	} else if !validPrefix(head) {
+		r.transformed = true
+		r.Reader = bufio.NewReaderSize(transform.NewReader(br, simplifiedchinese.GB18030.NewDecoder()), 1<<20)
+	}
+	return r, nil
+}
+
+func runPGCopyFrom(ctx context.Context, conn *sql.Conn, stmt string, data io.Reader) (int64, error) {
+	var written int64
+	err := conn.Raw(func(driver any) error {
 		c, ok := driver.(*stdlib.Conn)
 		if !ok {
 			return errors.New("当前连接不支持 PostgreSQL COPY FROM STDIN")
 		}
-		_, err := c.Conn().PgConn().CopyFrom(ctx, data, stmt)
+		tag, err := c.Conn().PgConn().CopyFrom(ctx, data, stmt)
+		written = tag.RowsAffected()
 		return err
 	})
+	return written, err
 }
 
 // eachStatement 从 rd 边读边拆语句（每次读 chunk 字节），拆出来的交给 fn；fn 返回 false 时停下。read 记读了多少字节。
@@ -972,11 +1077,23 @@ func eachStatementWithCopy(ctx context.Context, kind string, rd io.Reader, chunk
 			return err
 		}
 		if !eof {
-			n, rerr := io.ReadFull(rd, b)
-			*read += int64(n)
-			eof = rerr == io.EOF || rerr == io.ErrUnexpectedEOF
-			if rerr != nil && !eof {
-				return rerr
+			// io.ReadFull 会把正常短读和 gzip 截断都变成 ErrUnexpectedEOF。
+			// 仅接受底层明确返回的 EOF，不能执行损坏文件末尾的半条语句。
+			n := 0
+			for n < len(b) {
+				m, err := rd.Read(b[n:])
+				n += m
+				*read += int64(m)
+				if err == io.EOF {
+					eof = true
+					break
+				}
+				if err != nil {
+					return err
+				}
+				if m == 0 {
+					return io.ErrNoProgress
+				}
 			}
 			data := b[:n]
 			if len(pending) > 0 {
@@ -1030,11 +1147,17 @@ func eachStatementWithCopy(ctx context.Context, kind string, rd io.Reader, chunk
 					return err
 				}
 				ok := copyFn(copyStmt, cr, func() int64 { return copyStart + cr.consumed })
-				if !cr.done {
+				if !ok {
+					if err := cr.streamErr(); err != nil {
+						return err
+					}
+					return nil
+				}
+				if !cr.done && cr.streamErr() == nil && ctx.Err() == nil {
 					_, _ = io.Copy(io.Discard, cr)
 				}
-				if cr.err != nil && !errors.Is(cr.err, io.EOF) {
-					return cr.err
+				if err := cr.streamErr(); err != nil {
+					return err
 				}
 				if rest := cr.remaining(); len(rest) > 0 {
 					if !eof {
@@ -1047,9 +1170,6 @@ func eachStatementWithCopy(ctx context.Context, kind string, rd io.Reader, chunk
 					} else {
 						buf.WriteString(rest)
 					}
-				}
-				if !ok {
-					return nil
 				}
 				if buf.Len() > 0 {
 					continue
@@ -1070,10 +1190,23 @@ func eachStatementWithCopy(ctx context.Context, kind string, rd io.Reader, chunk
 	}
 }
 
+type copyErrReader struct {
+	rd  io.Reader
+	err error
+}
+
+func (r *copyErrReader) Read(p []byte) (int, error) {
+	n, err := r.rd.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) && r.err == nil {
+		r.err = err
+	}
+	return n, err
+}
+
 type pgCopyStream struct {
 	tail     string
 	tailPos  int
-	rd       io.Reader
+	raw      *copyErrReader
 	read     *int64
 	br       *bufio.Reader
 	buf      []byte
@@ -1083,7 +1216,17 @@ type pgCopyStream struct {
 }
 
 func newPGCopyStream(tail string, rd io.Reader, read *int64) *pgCopyStream {
-	return &pgCopyStream{tail: tail, rd: rd, read: read}
+	return &pgCopyStream{tail: tail, raw: &copyErrReader{rd: rd}, read: read}
+}
+
+func (c *pgCopyStream) streamErr() error {
+	if c.err != nil && !errors.Is(c.err, io.EOF) {
+		return c.err
+	}
+	if c.raw != nil && c.raw.err != nil && !errors.Is(c.raw.err, io.EOF) {
+		return c.raw.err
+	}
+	return nil
 }
 
 func (c *pgCopyStream) readLine() (string, error) {
@@ -1106,7 +1249,7 @@ func (c *pgCopyStream) readLine() (string, error) {
 
 func (c *pgCopyStream) readLineFromRD() (string, error) {
 	if c.br == nil {
-		c.br = bufio.NewReaderSize(c.rd, 64<<10)
+		c.br = bufio.NewReaderSize(c.raw, 64<<10)
 	}
 	line, err := c.br.ReadString('\n')
 	if len(line) > 0 {
@@ -1121,8 +1264,13 @@ func (c *pgCopyStream) skipStatementLine() error {
 	if err != nil && !errors.Is(err, io.EOF) {
 		return err
 	}
-	if strings.TrimSpace(line) != "" && !strings.HasPrefix(strings.TrimSpace(line), "--") {
-		// 极少数情况 COPY ... FROM stdin; 后面同一行直接跟了数据或空标记
+	trimmed := strings.TrimSpace(line)
+	if trimmed != "" && !strings.HasPrefix(trimmed, "--") {
+		if strings.TrimRight(trimmed, "\r\n") == `\.` {
+			c.done = true
+			return nil
+		}
+		// 极少数情况 COPY ... FROM stdin; 后面同一行直接跟了数据
 		c.buf = append(c.buf, line...)
 	}
 	return nil
@@ -1143,15 +1291,11 @@ func (c *pgCopyStream) Read(p []byte) (int, error) {
 			c.done = true
 			return 0, io.EOF
 		}
-		if errors.Is(err, io.EOF) && line == "" {
-			c.err = errors.New(`COPY 数据缺少结束标记 \.`)
+		if errors.Is(err, io.EOF) {
+			c.err = errMissingCopyEnd
 			return 0, c.err
 		}
 		c.buf = append(c.buf, line...)
-		if errors.Is(err, io.EOF) {
-			c.err = errors.New(`COPY 数据缺少结束标记 \.`)
-			return 0, c.err
-		}
 	}
 	n := copy(p, c.buf)
 	c.buf = c.buf[n:]

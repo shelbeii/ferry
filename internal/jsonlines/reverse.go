@@ -3,19 +3,27 @@ package jsonlines
 
 import (
 	"bytes"
+	"context"
 	"io"
 )
 
 // Reverse visits non-empty lines newest first. The callback must not keep the
-// slice after returning. Stop at the first false or when canceled.
+// slice after returning. A false callback stops normally. Cancellation returns
+// context.Canceled, including cancellation while visiting the final block.
 func Reverse(r io.ReaderAt, size int64, backChunk, backMaxLine int, canceled func() bool, fn func(line []byte) bool) error {
+	check := func() error {
+		if canceled != nil && canceled() {
+			return context.Canceled
+		}
+		return nil
+	}
 	buf := make([]byte, 0, backChunk)
 	var rest []byte // 右边读过、还没找到行首的那一截
 	long := false   // 正在跳过一行太长的：下一个换行右边那截也是它的
 	pos := size
 	for pos > 0 {
-		if canceled != nil && canceled() {
-			return nil
+		if err := check(); err != nil {
+			return err
 		}
 		n := int64(backChunk)
 		if pos < n {
@@ -42,8 +50,14 @@ func Reverse(r io.ReaderAt, size int64, backChunk, backMaxLine int, canceled fun
 				long = false
 				continue
 			}
-			if len(line) > 0 && len(line) <= backMaxLine && !fn(line) {
-				return nil
+			if len(line) == 0 || len(line) > backMaxLine {
+				continue
+			}
+			if err := check(); err != nil {
+				return err
+			}
+			if !fn(line) {
+				return check()
 			}
 		}
 		rest = data[:end]
@@ -52,11 +66,11 @@ func Reverse(r io.ReaderAt, size int64, backChunk, backMaxLine int, canceled fun
 		}
 		buf = data
 	}
-	if canceled != nil && canceled() {
-		return nil
+	if err := check(); err != nil {
+		return err
 	}
 	if line := bytes.TrimSuffix(rest, []byte{'\r'}); len(line) > 0 && !long {
 		fn(line)
 	}
-	return nil
+	return check()
 }

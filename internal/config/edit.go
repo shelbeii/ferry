@@ -345,9 +345,44 @@ func SetAppKeep(path, app string, keep []*KeepItem) error {
 
 // SetAppsKeep 所有编辑先在内存中完成，整份校验通过才一次性替换原文件。
 func SetAppsKeep(path string, edits map[string][]*KeepItem) error {
+	_, err := SetAppsKeepWithReview(path, edits, "", nil)
+	return err
+}
+
+// SetAppsKeepWithReview 在写入 artifact.keep 前校验当前文件审阅摘要（若提供），
+// 并在同一份内存快照上返回写入后的新审阅摘要，避免并发外部编辑绕过部署审阅绑定。
+func SetAppsKeepWithReview(path string, edits map[string][]*KeepItem, expectedDigest string, runtimeVars map[string]string) (string, error) {
 	orig, err := os.ReadFile(path)
 	if err != nil {
-		return err
+		return "", err
+	}
+	loadDigest := func(raw []byte) (string, error) {
+		f, err := LoadContent(raw, path)
+		if err != nil {
+			return "", err
+		}
+		if f.Kind != KindConnections {
+			l, lerr := ReadLocal(f.Project, f.Path)
+			if lerr != nil {
+				return "", lerr
+			}
+			f.ApplyLocal(l)
+		}
+		if len(runtimeVars) > 0 {
+			if f, err = f.WithRuntimeVars(nil, runtimeVars); err != nil {
+				return "", err
+			}
+		}
+		return f.ReviewDigest(), nil
+	}
+	if expectedDigest != "" {
+		origDigest, err := loadDigest(orig)
+		if err != nil {
+			return "", fmt.Errorf("校验审阅配置失败：%w", err)
+		}
+		if origDigest != expectedDigest {
+			return "", fmt.Errorf("项目配置在审阅后已变更，未写入保留文件，请重新审阅后再部署")
+		}
 	}
 	crlf := bytes.Contains(orig, []byte("\r\n"))
 	text := strings.ReplaceAll(string(orig), "\r\n", "\n")
@@ -359,30 +394,34 @@ func SetAppsKeep(path string, edits map[string][]*KeepItem) error {
 	for _, name := range names {
 		for _, item := range edits[name] {
 			if item == nil {
-				return fmt.Errorf("应用 %s 的保留文件清单中有空项，未写入", name)
+				return "", fmt.Errorf("应用 %s 的保留文件清单中有空项，未写入", name)
 			}
 		}
 		if text, err = editAppKeep(text, path, name, edits[name]); err != nil {
-			return err
+			return "", err
 		}
 	}
 	if crlf {
 		text = strings.ReplaceAll(text, "\n", "\r\n")
 	}
-	if text == string(orig) {
-		return nil
+	nextDigest, err := loadDigest([]byte(text))
+	if err != nil {
+		return "", fmt.Errorf("修改后的配置校验未通过，未写入：%w", err)
 	}
-	if _, err := LoadContent([]byte(text), path); err != nil {
-		return fmt.Errorf("修改后的配置校验未通过，未写入：%w", err)
+	if text == string(orig) {
+		return nextDigest, nil
 	}
 	current, err := os.ReadFile(path)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if !bytes.Equal(orig, current) {
-		return fmt.Errorf("保存期间配置已变化，请重新审阅")
+		return "", fmt.Errorf("保存期间配置已变化，请重新审阅")
 	}
-	return writeAtomic(path, []byte(text))
+	if err := writeAtomic(path, []byte(text)); err != nil {
+		return "", err
+	}
+	return nextDigest, nil
 }
 
 func editAppKeep(text, path, app string, keep []*KeepItem) (string, error) {

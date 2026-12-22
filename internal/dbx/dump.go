@@ -71,7 +71,7 @@ func (cl *Client) Dump(ctx context.Context, dbName string, o DumpOptions, progre
 	}
 	var tables, views []*TableInfo
 	for _, t := range all {
-		if kind == Postgres && o.Schema != "" && t.Schema != o.Schema {
+		if postgresProtocol(kind) && o.Schema != "" && t.Schema != o.Schema {
 			continue
 		}
 		if len(want) > 0 && !want[t.Name] {
@@ -138,7 +138,8 @@ func (cl *Client) Dump(ctx context.Context, dbName string, o DumpOptions, progre
 	if len(d.notes) > 0 {
 		d.printf("\n-- 没导出的：\n")
 		for _, n := range d.notes {
-			d.printf("--   %s\n", n)
+			// 对象名和数据库错误可能跨行，避免后续文字被当成 SQL 执行。
+			d.printf("--   %s\n", strings.NewReplacer("\r", " ", "\n", "\n--   ").Replace(n))
 		}
 	}
 	size, err := of.finish()
@@ -200,11 +201,17 @@ func (d *dumper) mysqlRoutines() error {
 		return err
 	}
 	for _, r := range rs {
+		if d.ctx.Err() != nil {
+			return d.ctx.Err()
+		}
 		col := "Create Procedure"
 		if r.typ == "FUNCTION" {
 			col = "Create Function"
 		}
 		def, err := d.showCreate("SHOW CREATE "+r.typ+" "+Quote(MySQL, r.name), col)
+		if d.ctx.Err() != nil {
+			return d.ctx.Err()
+		}
 		if err != nil || def == "" {
 			d.notes = append(d.notes, fmt.Sprintf("%s %s（看不到定义：要有这个库的权限）", r.typ, r.name))
 			continue
@@ -244,7 +251,13 @@ func (d *dumper) mysqlTriggers(tables []*TableInfo) error {
 		return err
 	}
 	for _, name := range names {
+		if d.ctx.Err() != nil {
+			return d.ctx.Err()
+		}
 		def, err := d.showCreate("SHOW CREATE TRIGGER "+Quote(MySQL, name), "SQL Original Statement")
+		if d.ctx.Err() != nil {
+			return d.ctx.Err()
+		}
 		if err != nil || def == "" {
 			d.notes = append(d.notes, fmt.Sprintf("触发器 %s（看不到定义）", name))
 			continue
@@ -387,8 +400,13 @@ func (d *dumper) pg(tables, views []*TableInfo, data bool) error {
 		}
 		var last string
 		var called bool
-		if err := d.tx.QueryRowContext(d.ctx, "SELECT last_value::text, is_called FROM "+s.reg()).Scan(&last, &called); err != nil {
-			d.notes = append(d.notes, fmt.Sprintf("序列 %s 的当前值（%v）", s.name, err))
+		ok, err := d.pgOptional("序列 "+s.reg()+" 的当前值", func() error {
+			return d.tx.QueryRowContext(d.ctx, "SELECT last_value::text, is_called FROM "+s.reg()).Scan(&last, &called)
+		})
+		if err != nil {
+			return err
+		}
+		if !ok {
 			continue
 		}
 		target := Literal(Postgres, s.reg())
@@ -493,17 +511,48 @@ func (d *dumper) pgSequences(schemas []string, tables []*TableInfo) ([]pgSeq, er
 	return out, nil
 }
 
+// pgOptional 只隔离允许遗漏的元数据。语句失败后先恢复同一快照，恢复失败或取消必须中止。
+func (d *dumper) pgOptional(label string, read func() error) (bool, error) {
+	if _, err := d.tx.ExecContext(d.ctx, "SAVEPOINT ferry_metadata"); err != nil {
+		return false, err
+	}
+	err := read()
+	if d.ctx.Err() != nil {
+		return false, d.ctx.Err()
+	}
+	if err != nil {
+		if _, rollbackErr := d.tx.ExecContext(d.ctx, "ROLLBACK TO SAVEPOINT ferry_metadata"); rollbackErr != nil {
+			return false, errors.Join(err, rollbackErr)
+		}
+	}
+	if _, releaseErr := d.tx.ExecContext(d.ctx, "RELEASE SAVEPOINT ferry_metadata"); releaseErr != nil {
+		return false, errors.Join(err, releaseErr)
+	}
+	if err != nil {
+		d.notes = append(d.notes, fmt.Sprintf("%s（%v）", label, err))
+	}
+	return err == nil, nil
+}
+
 // pgFunctions 模式里的函数和存储过程（不含扩展带来的）。
 func (d *dumper) pgFunctions(schema string) error {
+	_, err := d.pgOptional("模式 "+schema+" 的函数", func() error { return d.readPGFunctions(schema) })
+	return err
+}
+
+func (d *dumper) readPGFunctions(schema string) error {
 	q := `SELECT p.proname, pg_get_functiondef(p.oid) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
 		WHERE n.nspname = $1 AND p.prokind IN ('f', 'p')
 		AND NOT EXISTS (SELECT 1 FROM pg_depend e WHERE e.objid = p.oid AND e.deptype = 'e') ORDER BY p.proname`
 	rows, err := d.tx.QueryContext(d.ctx, q, schema)
 	if err != nil {
-		d.notes = append(d.notes, fmt.Sprintf("模式 %s 的函数（%v）", schema, err))
-		return nil
+		return err
 	}
 	defer rows.Close()
+	type fnDef struct {
+		name, def string
+	}
+	var defs []fnDef
 	for rows.Next() {
 		var name, def string
 		if err := rows.Scan(&name, &def); err != nil {
@@ -512,10 +561,16 @@ func (d *dumper) pgFunctions(schema string) error {
 		if d.createOnly && strings.HasPrefix(def, "CREATE OR REPLACE ") {
 			def = "CREATE " + strings.TrimPrefix(def, "CREATE OR REPLACE ")
 		}
-		d.section("函数", schema+"."+name)
-		d.printf("%s;\n\n", strings.TrimRight(strings.TrimSpace(def), ";"))
+		defs = append(defs, fnDef{name: name, def: def})
 	}
-	return rows.Err()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, fn := range defs {
+		d.section("函数", schema+"."+fn.name)
+		d.printf("%s;\n\n", strings.TrimRight(strings.TrimSpace(fn.def), ";"))
+	}
+	return nil
 }
 
 // pgTriggers 表和视图上的触发器（数据之后：导入时不触发）。

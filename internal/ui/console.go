@@ -40,6 +40,7 @@ type Console struct {
 	tty      bool
 	progress bool // 当前行是进度行
 	lastPct  int
+	lastScan time.Time
 	in       *bufio.Reader
 }
 
@@ -124,12 +125,28 @@ func (c *Console) Event(_ string, ev proto.Event) {
 
 // Progress 上传进度（终端里原地刷新；非终端每 25% 一行）。
 func (c *Console) Progress(label string, done, total int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	scanning := total == 0 && strings.HasPrefix(label, "扫描中，")
+	finished := done == 0 && strings.HasPrefix(label, "扫描完成，")
+	if scanning || finished {
+		if c.tty {
+			fmt.Fprintf(c.Out, "\r\033[K    %s", label)
+			c.progress = true
+		} else if finished || time.Since(c.lastScan) >= time.Second {
+			fmt.Fprintln(c.Out, "    "+label)
+			c.lastScan = time.Now()
+		}
+		if finished {
+			c.lastScan = time.Time{}
+			c.lastPct = -1
+		}
+		return
+	}
 	if total <= 0 {
 		return
 	}
 	pct := int(done * 100 / total)
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.tty {
 		if label == "" && done >= total {
 			if c.progress {

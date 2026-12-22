@@ -2,6 +2,8 @@
 package gitinfo
 
 import (
+	"errors"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -12,6 +14,7 @@ type Info struct {
 	Commit     string   `json:"commit"`
 	Branch     string   `json:"branch"`
 	Tag        string   `json:"tag,omitempty"`
+	NotRepo    bool     `json:"notRepo,omitempty"`
 	Unverified string   `json:"unverified,omitempty"`
 	Dirty      bool     `json:"dirty"`
 	Files      []string `json:"files,omitempty"` // 未提交的文件（最多 20 个）
@@ -23,7 +26,16 @@ func Read(dir string) Info {
 	var in Info
 	out, err := git(dir, "rev-parse", "HEAD")
 	if err != nil {
-		in.Unverified = "无法读取 Git 提交，请检查 Git、仓库和 HEAD"
+		if errors.Is(err, exec.ErrNotFound) {
+			in.Unverified = "找不到 Git 命令，请检查安装和 PATH"
+			return in
+		}
+		if inside, ierr := gitCombined(dir, "rev-parse", "--is-inside-work-tree"); ierr != nil && strings.Contains(strings.ToLower(inside), "not a git repository") {
+			in.NotRepo = true
+			in.Unverified = "不在 Git 仓库中"
+			return in
+		}
+		in.Unverified = "无法读取 Git 提交，请检查仓库和 HEAD"
 		return in
 	}
 	in.Commit = out
@@ -54,6 +66,9 @@ func (i Info) ShortHash() string {
 
 // Short 提交号前 8 位（带 * 表示有未提交修改）。
 func (i Info) Short() string {
+	if i.Commit == "" && i.Unverified != "" {
+		return "未核实"
+	}
 	if i.Commit == "" {
 		return "-"
 	}
@@ -64,12 +79,36 @@ func (i Info) Short() string {
 	if i.Dirty {
 		s += "*"
 	}
+	if i.Unverified != "" {
+		s += "（来源未核实）"
+	}
 	return s
+}
+
+func gitEnv() []string {
+	env := os.Environ()
+	out := make([]string, 0, len(env)+2)
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "LC_ALL=") || strings.HasPrefix(kv, "LC_MESSAGES=") ||
+			strings.HasPrefix(kv, "LANGUAGE=") || strings.HasPrefix(kv, "LANG=") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, "LC_ALL=C", "LANGUAGE=C")
 }
 
 func git(dir string, args ...string) (string, error) {
 	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = gitEnv()
 	out, err := cmd.Output()
+	return strings.TrimSpace(string(out)), err
+}
+
+func gitCombined(dir string, args ...string) (string, error) {
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = gitEnv()
+	out, err := cmd.CombinedOutput()
 	return strings.TrimSpace(string(out)), err
 }
 

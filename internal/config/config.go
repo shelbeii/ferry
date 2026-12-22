@@ -45,7 +45,7 @@ type File struct {
 
 // GitPolicy 部署前对本地工作区的要求。
 type GitPolicy struct {
-	RequireClean bool `yaml:"requireClean"` // 工作区有未提交修改时拒绝部署
+	RequireClean bool `yaml:"requireClean"` // 有未提交修改或无法核实构建来源时拒绝部署
 }
 
 // Build 一条构建命令。多个应用引用同一条构建时，一次部署只执行一次（${each:变量} 展开成这些应用的值）。

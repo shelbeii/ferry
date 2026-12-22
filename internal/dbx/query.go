@@ -108,7 +108,7 @@ func splitScan(kind, src, delim string, final, importFile bool, onStatement func
 					i += len(tag) + end + len(tag)
 					continue
 				}
-				if kind == Postgres {
+				if postgresProtocol(kind) {
 					i = n
 					continue
 				}
@@ -288,8 +288,8 @@ func returnsRows(kind, stmt string) bool {
 	case "SELECT", "SHOW", "DESC", "DESCRIBE", "EXPLAIN", "WITH", "VALUES", "TABLE", "HELP", "CALL", "CHECK", "ANALYZE", "OPTIMIZE", "REPAIR", "CHECKSUM":
 		return true
 	}
-	// PostgreSQL：INSERT … RETURNING
-	return kind == Postgres && strings.Contains(strings.ToUpper(stripComments(kind, stmt)), "RETURNING")
+	// PostgreSQL / Kingbase：INSERT … RETURNING
+	return postgresProtocol(kind) && strings.Contains(strings.ToUpper(stripComments(kind, stmt)), "RETURNING")
 }
 
 // reModify 会改数据的关键字（判断 WITH 里有没有 INSERT、UPDATE……用）
@@ -474,8 +474,8 @@ func (cl *Client) runOne(ctx context.Context, conn *sql.Conn, dbName, id, stmt s
 	}
 	if returnsRows(kind, stmt) {
 		canStop := id != "" && stoppable(kind, stmt)
-		// PostgreSQL：停下用户事务里的语句会让整个事务作废，先设保存点，停了以后退回到这里
-		savepoint := canStop && tx == nil && kind == Postgres && pgInTx(conn)
+		// PostgreSQL / Kingbase：停下用户事务里的语句会让整个事务作废，先设保存点，停了以后退回到这里
+		savepoint := canStop && tx == nil && postgresProtocol(kind) && pgInTx(conn)
 		if savepoint {
 			if _, err := conn.ExecContext(ctx, "SAVEPOINT ferry_more"); err != nil {
 				savepoint, canStop = false, false

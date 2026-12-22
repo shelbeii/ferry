@@ -253,6 +253,9 @@ func ReadIndexed(root, scope string, q proto.AuditQuery, source IndexedSource, c
 			return page, err
 		}
 	}
+	if stopped(canceled) {
+		return page, errCanceled
+	}
 	f, err := os.Open(file)
 	if err != nil {
 		return page, expired
@@ -299,6 +302,9 @@ func ReadIndexed(root, scope string, q proto.AuditQuery, source IndexedSource, c
 			row.RecordID = fmt.Sprintf("%016x", pos)
 		}
 		page.Items = append(page.Items, row)
+	}
+	if stopped(canceled) {
+		return page, errCanceled
 	}
 	if off < page.Total-len(page.Items) {
 		page.Next = token + "." + strconv.Itoa(off+len(page.Items))

@@ -207,9 +207,13 @@ func migrationNotes(d *dumper) error {
 	return nil
 }
 
-func migrationSourceTables(p *MigrationPlan) []*TableInfo {
+// migrationActiveTables 排除被跳过的非空目标表，避免为其同步序列或补充触发器。
+func migrationActiveTables(p *MigrationPlan) []*TableInfo {
 	out := make([]*TableInfo, 0, len(p.checks))
 	for _, t := range p.checks {
+		if t.Skip {
+			continue
+		}
 		out = append(out, t.source)
 	}
 	return out

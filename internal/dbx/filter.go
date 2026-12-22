@@ -80,9 +80,9 @@ func WhereSQL(kind, raw string, filters []Filter) (string, []any, error) {
 			return "", nil, fmt.Errorf("不认识的筛选运算 %q", f.Op)
 		}
 		col := Quote(kind, f.Col)
-		// PostgreSQL 的 LIKE 只能用在文本上：其他类型的列先转成文本
+		// PostgreSQL / Kingbase 的 LIKE 只能用在文本上：其他类型的列先转成文本
 		text := col
-		if kind == Postgres {
+		if postgresProtocol(kind) {
 			text = "CAST(" + col + " AS TEXT)"
 		}
 		esc := ""

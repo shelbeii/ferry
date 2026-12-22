@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/go-sql-driver/mysql"
 )
@@ -47,6 +48,15 @@ func migrateMySQL(ctx context.Context, sc, dc *sql.Conn, src *Client, srcDB stri
 	if err != nil {
 		return fail(err)
 	}
+	var toCopy []migrationTableCheck
+	for _, t := range p.checks {
+		if t.Skip {
+			// 跳过的表从未写入，即使后续建表失败也要保留在结果里。
+			result.Skipped = append(result.Skipped, t.MigrationTable)
+			continue
+		}
+		toCopy = append(toCopy, t)
+	}
 	var foreign []string
 	result.Phase = "建表"
 	progress.step("准备目标表")
@@ -61,14 +71,6 @@ func migrateMySQL(ctx context.Context, sc, dc *sql.Conn, src *Client, srcDB stri
 		}
 		result.Created = append(result.Created, t.MigrationTable)
 		foreign = append(foreign, constraints...)
-	}
-	var toCopy []migrationTableCheck
-	for _, t := range p.checks {
-		if t.Skip {
-			result.Skipped = append(result.Skipped, t.MigrationTable)
-			continue
-		}
-		toCopy = append(toCopy, t)
 	}
 	count := progress.counter()
 	canParallel := o.Concurrency > 1 && len(toCopy) > 1 && !hasExistingTableDeps(toCopy)
@@ -269,7 +271,7 @@ func mySQLMigrationObjects(ctx context.Context, source *sql.Tx, db string, o Mig
 	for _, view := range viewOrder(MySQL, p.views) {
 		d.printf("%s;\n", d.mysqlDefinition(strings.TrimRight(strings.TrimSpace(view.DDL), ";")))
 	}
-	if err := d.mysqlTriggers(migrationSourceTables(p)); err != nil {
+	if err := d.mysqlTriggers(migrationActiveTables(p)); err != nil {
 		return nil, err
 	}
 	return Split(MySQL, script.String()), migrationNotes(d)
@@ -412,6 +414,14 @@ func mySQLMigrationTable(ctx context.Context, src *sql.Tx, dc *sql.Conn, table *
 	if len(table.PrimaryKey) > 0 {
 		query += " ORDER BY " + quoteList(MySQL, table.PrimaryKey)
 	}
+	var resetFK bool
+	defer func() {
+		if resetFK {
+			resetCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_, _ = dc.ExecContext(resetCtx, "SET SESSION FOREIGN_KEY_CHECKS = 1")
+		}
+	}()
 	target, err := dc.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
 	if err != nil {
 		return 0, err
@@ -421,7 +431,7 @@ func mySQLMigrationTable(ctx context.Context, src *sql.Tx, dc *sql.Conn, table *
 		if _, err := target.ExecContext(ctx, "SET SESSION FOREIGN_KEY_CHECKS = 0"); err != nil {
 			return 0, err
 		}
-		defer func() { _, _ = dc.ExecContext(context.Background(), "SET SESSION FOREIGN_KEY_CHECKS = 1") }()
+		resetFK = true
 		if _, err := target.ExecContext(ctx, "DELETE FROM "+key.sqlName(MySQL)); err != nil {
 			return 0, err
 		}
@@ -616,6 +626,9 @@ func mySQLMigrationInsert(ctx context.Context, target *sql.Tx, table MigrationTa
 		if written != int64(batchRows) {
 			return fmt.Errorf("源端读取 %d 行，目标导入 %d 行", batchRows, written)
 		}
+		if err := mySQLMigrationCheckWarnings(ctx, target); err != nil {
+			return err
+		}
 		n += int64(batchRows)
 		count.add(batchBytes)
 		clear(args)
@@ -645,7 +658,7 @@ func mySQLMigrationInsert(ctx context.Context, target *sql.Tx, table MigrationTa
 	if err := flush(); err != nil {
 		return n, err
 	}
-	return n, mySQLMigrationCheckWarnings(ctx, target)
+	return n, nil
 }
 
 func mySQLMigrationCheckWarnings(ctx context.Context, target *sql.Tx) error {

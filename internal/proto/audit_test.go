@@ -29,6 +29,14 @@ func TestAuditKindsMatchDesktop(t *testing.T) {
 	}
 }
 
+func TestKeepLocalAudit(t *testing.T) {
+	b := &BackupSpec{Action: "keep-local", Name: "db", File: "db-20261220-010101.gz", ConfirmLocal: "file-approval"}
+	kind, obj, detail, ok := AuditOf("backup", &Request{Backup: b})
+	if !ok || kind != "backup-keep-local" || obj != b.Name || !strings.Contains(detail, b.File) || strings.Contains(detail, b.ConfirmLocal) {
+		t.Fatalf("应只记录放弃补传的操作和文件，不记录令牌：%s %s %s", kind, obj, detail)
+	}
+}
+
 func TestAuditOfSELinux(t *testing.T) {
 	if k, _, _, ok := AuditOf("selinux", &Request{SELinux: &SELinuxReq{Action: "status"}}); ok || k != "" {
 		t.Fatalf("只读 status 不应记录审计：ok=%v kind=%q", ok, k)

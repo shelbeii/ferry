@@ -75,6 +75,7 @@ var AuditKinds = map[string]string{
 	"monitor-on":       "打开告警", "monitor-off": "关闭告警",
 	"backup-on": "打开数据备份", "backup-off": "关闭数据备份", "backup-run": "现在备份", "backup-restore": "恢复备份",
 	"backup-fetch": "取回异地备份", "backup-delete": "删除备份",
+	"backup-keep-local": "放弃异地补传", "backup-retry-upload": "补传异地备份",
 }
 
 // AuditKindText 类型的中文名（不认识的原样）。
@@ -213,6 +214,14 @@ func AuditOf(cmd string, q *Request) (kind, object, detail string, ok bool) {
 			switch b.Action {
 			case "on", "off", "run", "restore", "fetch", "delete":
 				return "backup-" + b.Action, b.Name, b.File, true
+			case "keep-local":
+				return "backup-keep-local", b.Name, b.File + "，操作人选择不再补传，不计为异地送达，现有文件按本地策略轮换", true
+			case "retry-upload":
+				detail := ""
+				if b.RetryPolicy != "" {
+					detail = "操作人已确认按变更后的异地策略继续补传"
+				}
+				return "backup-retry-upload", b.Name, detail, true
 			}
 		}
 	case "selinux":

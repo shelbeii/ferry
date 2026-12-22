@@ -44,7 +44,7 @@ func OpSQL(kind, db, schema, op string, args []string) ([]string, error) {
 		}
 		return []string{"DROP DATABASE " + Quote(kind, args[0])}, nil
 	case "create-schema":
-		if kind != Postgres {
+		if !postgresProtocol(kind) {
 			return nil, errors.New("MySQL 没有模式（schema），请新建库")
 		}
 		if err := need(1); err != nil {

@@ -55,22 +55,23 @@ func migratePostgres(ctx context.Context, sc, dc *sql.Conn, src *Client, srcDB s
 	if err != nil {
 		return fail(err)
 	}
-	result.Phase = "建表"
-	progress.step("准备目标表")
-	if err := pgMigrationExecDDL(ctx, target, schema.before, ignoreExists); err != nil {
-		return fail(err)
-	}
-	var created, completed, skipped []MigrationTable
+	var created, completed []MigrationTable
 	var toCopy []migrationTableCheck
 	for _, t := range p.checks {
 		if t.Create {
 			created = append(created, t.MigrationTable)
 		}
 		if t.Skip {
-			skipped = append(skipped, t.MigrationTable)
+			// 跳过的表从未写入，即使后续建表或事务失败回滚也要保留在结果里。
+			result.Skipped = append(result.Skipped, t.MigrationTable)
 			continue
 		}
 		toCopy = append(toCopy, t)
+	}
+	result.Phase = "建表"
+	progress.step("准备目标表")
+	if err := pgMigrationExecDDL(ctx, target, schema.before, ignoreExists); err != nil {
+		return fail(err)
 	}
 	var rows int64
 	count := progress.counter()
@@ -84,7 +85,7 @@ func migratePostgres(ctx context.Context, sc, dc *sql.Conn, src *Client, srcDB s
 		if err := target.Commit(); err != nil {
 			return fail(err)
 		}
-		result.Created, result.Skipped = created, skipped
+		result.Created = created
 		if err := pgMigrationParallel(ctx, src, srcDB, dst, o, snapshotID, toCopy, result, progress, count); err != nil {
 			return fail(err)
 		}
@@ -102,7 +103,7 @@ func migratePostgres(ctx context.Context, sc, dc *sql.Conn, src *Client, srcDB s
 		if err := pgMigrationExecDDL(ctx, postTx, schema.after, ignoreExists); err != nil {
 			return fail(err)
 		}
-		if err := restorePGMigrationSequences(ctx, source, postTx, schema.sequences, p, o); err != nil {
+		if err := restorePGMigrationSequences(ctx, source, postTx, schema.sequences, schema.existingSeqs, p, o); err != nil {
 			return fail(err)
 		}
 		result.Phase = "提交"
@@ -146,14 +147,14 @@ func migratePostgres(ctx context.Context, sc, dc *sql.Conn, src *Client, srcDB s
 	if err := pgMigrationExecDDL(ctx, target, schema.after, ignoreExists); err != nil {
 		return fail(err)
 	}
-	if err := restorePGMigrationSequences(ctx, source, target, schema.sequences, p, o); err != nil {
+	if err := restorePGMigrationSequences(ctx, source, target, schema.sequences, schema.existingSeqs, p, o); err != nil {
 		return fail(err)
 	}
 	result.Phase = "提交"
 	if err := target.Commit(); err != nil {
 		return fail(fmt.Errorf("确认目标库状态后再重试：%w", err))
 	}
-	result.Phase, result.Created, result.Completed, result.Skipped, result.Rows = "完成", created, completed, skipped, rows
+	result.Phase, result.Created, result.Completed, result.Rows = "完成", created, completed, rows
 	return result, nil
 }
 
@@ -335,6 +336,7 @@ func pgMigrationParallel(ctx context.Context, src *Client, srcDB string, dst *Cl
 type pgMigrationDefinition struct {
 	before, after string
 	sequences     []pgSeq
+	existingSeqs  map[string]bool
 }
 
 type migrationEnum struct {
@@ -443,13 +445,24 @@ func pgMigrationSchema(ctx context.Context, src, dst *sql.Tx, db string, o Migra
 	for _, e := range p.pgEnums {
 		d.printf("CREATE TYPE %s AS ENUM (%s);\n", TableName(Postgres, "", e.schema, e.name), e.labels)
 	}
-	tables := migrationSourceTables(p)
-	seqs, err := d.pgSequences(schemas, tables)
+	activeTables := migrationActiveTables(p)
+	seqs, err := d.pgSequences(schemas, activeTables)
+	if err != nil {
+		return pgMigrationDefinition{}, err
+	}
+	existingSeqs, err := pgExistingSequences(ctx, dst, schemas)
 	if err != nil {
 		return pgMigrationDefinition{}, err
 	}
 	for _, s := range seqs {
-		if s.dep == "i" || (!o.Whole && (s.dep == "" || !migrationCreatesPGSequence(p, s))) {
+		if s.dep == "i" || migrationSkipsPGSequence(p, s) {
+			continue
+		}
+		if s.dep == "" {
+			if !o.Whole || existingSeqs[s.reg()] {
+				continue
+			}
+		} else if !migrationCreatesPGSequence(p, s) {
 			continue
 		}
 		cycle := "NO CYCLE"
@@ -498,11 +511,11 @@ func pgMigrationSchema(ctx context.Context, src, dst *sql.Tx, db string, o Migra
 		for _, view := range viewOrder(Postgres, p.views) {
 			post.printf("%s;\n", strings.TrimRight(strings.TrimSpace(view.DDL), ";"))
 		}
-		if err := post.pgTriggers(append(tables, p.views...)); err != nil {
+		if err := post.pgTriggers(append(activeTables, p.views...)); err != nil {
 			return pgMigrationDefinition{}, err
 		}
 	}
-	return pgMigrationDefinition{before.String(), after.String(), seqs}, nil
+	return pgMigrationDefinition{before.String(), after.String(), seqs, existingSeqs}, nil
 }
 
 func readMigrationStrings(rows *sql.Rows) ([]string, error) {
@@ -539,11 +552,56 @@ func migrationCreatesPGSequence(p *MigrationPlan, s pgSeq) bool {
 	})
 }
 
-func restorePGMigrationSequences(ctx context.Context, src, dest *sql.Tx, sequences []pgSeq, p *MigrationPlan, o MigrationOptions) error {
+func migrationSkipsPGSequence(p *MigrationPlan, s pgSeq) bool {
+	if s.dep == "" {
+		return false
+	}
+	return slices.ContainsFunc(p.checks, func(t migrationTableCheck) bool {
+		return t.Skip && t.Schema == s.ownSchema && t.Name == s.ownTable
+	})
+}
+
+func pgExistingSequences(ctx context.Context, dest *sql.Tx, schemas []string) (map[string]bool, error) {
+	out := map[string]bool{}
+	for _, schema := range schemas {
+		rows, err := dest.QueryContext(ctx, `SELECT n.nspname, c.relname
+			FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+			WHERE c.relkind = 'S' AND n.nspname = $1`, schema)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var nsp, rel string
+			if err := rows.Scan(&nsp, &rel); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out[TableName(Postgres, "", nsp, rel)] = true
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+func restorePGMigrationSequences(ctx context.Context, src, dest *sql.Tx, sequences []pgSeq, existingSeqs map[string]bool, p *MigrationPlan, o MigrationOptions) error {
 	for _, s := range sequences {
-		created := migrationCreatesPGSequence(p, s)
-		if s.dep == "" && !o.Whole {
+		if migrationSkipsPGSequence(p, s) {
 			continue
+		}
+		created := migrationCreatesPGSequence(p, s)
+		if s.dep == "" {
+			if !o.Whole {
+				continue
+			}
+			// 已有独立/共享序列在跳过非空表模式下不能回退，避免共享序列被倒拨导致主键冲突。
+			if existingSeqs[s.reg()] && o.IfExists == "skip" {
+				continue
+			}
+			created = !existingSeqs[s.reg()]
 		}
 		var last string
 		var called bool
@@ -564,7 +622,7 @@ func restorePGMigrationSequences(ctx context.Context, src, dest *sql.Tx, sequenc
 				return err
 			}
 		}
-		if created || s.dep == "" {
+		if created {
 			if s.dep == "i" {
 				cycle := "NO CYCLE"
 				if s.cycle {

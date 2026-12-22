@@ -106,7 +106,7 @@ func (o *outFile) finish() (int64, error) {
 // Export 把查询结果全部写进文件（不限行数，边读边写）。只读事务里执行。
 func (cl *Client) Export(ctx context.Context, dbName string, o ExportOptions, progress func(rows int64)) (*ExportResult, error) {
 	kind := cl.Conn.Kind
-	if adapterSQL(kind) {
+	if adapterSQL(kind) && kind != Kingbase {
 		return cl.readOnlySQLExport(ctx, dbName, o, progress)
 	}
 	q := strings.TrimSpace(o.Query)

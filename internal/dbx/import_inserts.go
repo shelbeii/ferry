@@ -27,7 +27,7 @@ func batchSQLInserts(kind string, stmts []string, maxBytes int) (string, int) {
 	const maxStatementBytes = 16 << 10
 	const maxBatchRows = 500
 	pattern := mysqlSingleInsert
-	if kind == Postgres {
+	if postgresProtocol(kind) {
 		pattern = pgSingleInsert
 	}
 	findHeader := func(s string) int {

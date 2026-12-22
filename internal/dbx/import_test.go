@@ -243,12 +243,9 @@ func TestOpenSQLReaderGBK(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	rd, closeReader, read, err := openSQLReader(f, 0)
-	if err != nil || read != 0 {
-		t.Fatalf("openSQLReader: %v read=%d", err, read)
-	}
-	if closeReader != nil {
-		defer closeReader()
+	rd, err := openSQLReader(f)
+	if err != nil || !rd.transformed || rd.bom != 0 {
+		t.Fatalf("openSQLReader: %v %+v", err, rd)
 	}
 	b, err := io.ReadAll(rd)
 	if err != nil || !strings.Contains(string(b), "中文测试") {
@@ -256,7 +253,7 @@ func TestOpenSQLReaderGBK(t *testing.T) {
 	}
 }
 
-func TestOpenSQLReaderGzipAndResumeOffset(t *testing.T) {
+func TestOpenSQLReaderGzipAndBOM(t *testing.T) {
 	dir := t.TempDir()
 	// 测试 createOut 自动 gzip 压缩 + openSQLReader 透明解压
 	gzPath := filepath.Join(dir, "dump.sql.gz")
@@ -276,43 +273,24 @@ func TestOpenSQLReaderGzipAndResumeOffset(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	rd, closeReader, _, err := openSQLReader(f, 0)
+	rd, err := openSQLReader(f)
 	if err != nil {
 		t.Fatalf("打开 .sql.gz 失败：%v", err)
 	}
-	if closeReader != nil {
-		defer closeReader()
+	if rd.gz == nil || !rd.transformed {
+		t.Fatal("未识别 gzip 压缩")
 	}
+	defer rd.gz.Close()
 	got, err := io.ReadAll(rd)
 	if err != nil || string(got) != sqlText {
 		t.Fatalf("解压内容不对：%q %v", string(got), err)
 	}
-	if _, _, _, err := openSQLReader(f, 10); err == nil {
-		t.Fatal(".sql.gz 不应允许按字节偏移续传")
+	plain, err := openSQLReader(strings.NewReader("\uFEFF" + sqlText))
+	if err != nil || plain.bom != 3 || plain.transformed {
+		t.Fatalf("BOM: %+v %v", plain, err)
 	}
-
-	// 测试未压缩 SQL 的 StartOffset 续传
-	rawPath := filepath.Join(dir, "resume.sql")
-	part1 := "INSERT INTO t VALUES (1);\n"
-	part2 := "INSERT INTO t VALUES (2);\n"
-	if err := os.WriteFile(rawPath, []byte(part1+part2), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	rf, err := os.Open(rawPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rf.Close()
-	rd2, close2, off, err := openSQLReader(rf, int64(len(part1)))
-	if err != nil || off != int64(len(part1)) {
-		t.Fatalf("StartOffset 续传失败：%v off=%d", err, off)
-	}
-	if close2 != nil {
-		defer close2()
-	}
-	rem, err := io.ReadAll(rd2)
-	if err != nil || string(rem) != part2 {
-		t.Fatalf("续传剩余内容不对：%q %v", string(rem), err)
+	if got, err := io.ReadAll(plain); err != nil || string(got) != sqlText {
+		t.Fatalf("普通脚本应从头读取，跳过 BOM：%q %v", got, err)
 	}
 }
 

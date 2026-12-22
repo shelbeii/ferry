@@ -42,13 +42,13 @@ func (cl *Client) EstimateRows(ctx context.Context, dbName string, stmts []strin
 		return nil, cl.explain(err)
 	}
 	defer conn.Close()
-	// PostgreSQL 放在只读事务里；MySQL、MariaDB 的只读事务里不让 EXPLAIN UPDATE，用普通事务，最后总是撤回
-	tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: kind == Postgres})
+	// PostgreSQL / Kingbase 放在只读事务里；MySQL、MariaDB 的只读事务里不让 EXPLAIN UPDATE，用普通事务，最后总是撤回
+	tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: postgresProtocol(kind)})
 	if err != nil {
 		return nil, cl.explain(err)
 	}
 	defer tx.Rollback()
-	if kind == Postgres {
+	if postgresProtocol(kind) {
 		tx.ExecContext(ctx, "SET LOCAL statement_timeout = 5000")
 	}
 	for _, i := range todo {
@@ -60,7 +60,7 @@ func (cl *Client) EstimateRows(ctx context.Context, dbName string, stmts []strin
 		}
 		var n int64
 		var ok bool
-		if kind == Postgres {
+		if postgresProtocol(kind) {
 			// 一条估不了（表还没建）会让事务作废：每条前设保存点
 			tx.ExecContext(ctx, "SAVEPOINT ferry_est")
 			n, ok = pgEstimate(ctx, tx, stmt)
@@ -83,7 +83,7 @@ func (cl *Client) EstimateRows(ctx context.Context, dbName string, stmts []strin
 // EstimateCandidates 要估算的语句（UPDATE、DELETE）是第几条。
 func EstimateCandidates(kind string, stmts []string) []int {
 	var out []int
-	if kind != MySQL && kind != Postgres {
+	if kind != MySQL && !postgresProtocol(kind) {
 		return out
 	}
 	for i, s := range stmts {

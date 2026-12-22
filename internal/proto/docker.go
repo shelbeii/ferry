@@ -210,6 +210,7 @@ type ReleaseDockerMeta struct {
 	ImageID      string                       `json:"imageId,omitempty"`
 	LocalImageID string                       `json:"localImageId,omitempty"`
 	AnchorTag    string                       `json:"anchorTag,omitempty"`
+	Container    string                       `json:"container,omitempty"`
 	SourceImage  string                       `json:"sourceImage,omitempty"`
 	Transfer     string                       `json:"transfer,omitempty"`
 	Arch         string                       `json:"arch,omitempty"`

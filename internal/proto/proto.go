@@ -376,6 +376,7 @@ type MonitorChannel struct {
 type MonitorStatus struct {
 	On            bool             `json:"on"`
 	TimerError    string           `json:"timerError,omitempty"`
+	Next          string           `json:"next,omitempty"`
 	IntervalMin   int              `json:"intervalMin,omitempty"`
 	DiskPct       int              `json:"diskPct,omitempty"`
 	InodePct      int              `json:"inodePct,omitempty"`
@@ -414,6 +415,7 @@ type MonitorProblem struct {
 //	list          列出备份文件（Name 空 = 全部）
 //	verify        校验备份文件 SHA-256 与 gzip 完整性（Name/File 空 = 全部）
 //	retry-upload  补传之前异地上传失败的备份（Name 空 = 全部）
+//	keep-local    经确认只移出指定条目的补传队列，现有文件继续按本地保留策略轮换
 //	restore       用 File 恢复 Name（先自动备份一份现在的）
 //	delete        删掉 Name 的备份文件 File
 //	remote        列出 Name 传到异地（upload）的备份
@@ -427,10 +429,11 @@ type BackupSpec struct {
 	Name    string       `json:"name,omitempty"`
 	File    string       `json:"file,omitempty"`
 	// Force restore：恢复前备份现在的数据失败了也照样恢复
-	Force       bool   `json:"force,omitempty"`
-	ExpectedSHA string `json:"expectedSha,omitempty"` // 绑定用户确认时的文件内容
-	RestoreID   string `json:"restoreId,omitempty"`
-	RetryPolicy string `json:"retryPolicy,omitempty"`
+	Force        bool   `json:"force,omitempty"`
+	ExpectedSHA  string `json:"expectedSha,omitempty"` // 绑定用户确认时的文件内容
+	RestoreID    string `json:"restoreId,omitempty"`
+	RetryPolicy  string `json:"retryPolicy,omitempty"`
+	ConfirmLocal string `json:"confirmLocal,omitempty"`
 	// IncludeFiles status：同时返回所有备份文件列表，避免弹窗发两次请求
 	IncludeFiles bool `json:"includeFiles,omitempty"`
 }
@@ -472,12 +475,21 @@ type BackupUpload struct {
 	Keep       int      `json:"keep"`
 }
 
-// BackupStatus status / on / off / run / verify / retry-upload 的结果。
+// LocalUploadChoice 在 status 时生成，确认仅适用于这一份归档及当前策略。
+type LocalUploadChoice struct {
+	Item    string `json:"item"`
+	File    string `json:"file"`
+	Token   string `json:"token"`
+	Missing bool   `json:"missing,omitempty"`
+}
+
+// BackupStatus status / on / off / run / verify / retry-upload / keep-local 的结果。
 type BackupStatus struct {
 	ManualRuns      map[string]BackupRun  `json:"manualRuns,omitempty"`
 	On              bool                  `json:"on"`
 	TimerError      string                `json:"timerError,omitempty"`
 	RetryPolicy     string                `json:"retryPolicy,omitempty"`
+	LocalChoices    []LocalUploadChoice   `json:"localChoices,omitempty"`
 	PolicyChanges   []string              `json:"policyChanges,omitempty"`
 	Dir             string                `json:"dir"` // 备份文件在服务器上的目录
 	Items           []BackupItemStatus    `json:"items"`
@@ -762,10 +774,11 @@ const (
 
 // Result agent 的最后一行输出。
 type Result struct {
-	T    string          `json:"t"` // "result"
-	RC   int             `json:"rc"`
-	Msg  string          `json:"msg,omitempty"`
-	Data json.RawMessage `json:"data,omitempty"`
+	T        string          `json:"t"` // "result"
+	RC       int             `json:"rc"`
+	Msg      string          `json:"msg,omitempty"`
+	AuditErr string          `json:"auditErr,omitempty"`
+	Data     json.RawMessage `json:"data,omitempty"`
 }
 
 // ---------------------------------------------------------------- 各命令的结果数据

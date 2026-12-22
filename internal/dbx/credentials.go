@@ -63,10 +63,27 @@ func (s CleanupStatus) err() error {
 	return nil
 }
 
+func dedupCredentialRefs(refs []credentialRef) []credentialRef {
+	if len(refs) <= 1 {
+		return refs
+	}
+	seen := make(map[string]bool, len(refs))
+	out := make([]credentialRef, 0, len(refs))
+	for _, r := range refs {
+		key := r.account()
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, r)
+	}
+	return out
+}
+
 // 先登记待回收的引用，再写密码。中途退出也能在下次保存时清理。
 // 提交时一次性将连接切到新引用，并把旧引用移入待回收列表。
 func commitStore(old storeFile, cs []Conn, stage []stagedPassword, retire []credentialRef) (CleanupStatus, error) {
-	next := storeFile{Connections: cs, Pending: append(append([]credentialRef(nil), old.Pending...), retire...)}
+	next := storeFile{Connections: cs, Pending: dedupCredentialRefs(append(append([]credentialRef(nil), old.Pending...), retire...))}
 	if len(stage) > 0 {
 		for _, p := range stage {
 			// 确认凭据库可用且新版本尚不存在，再登记清理日志。
@@ -98,6 +115,7 @@ func commitStore(old storeFile, cs []Conn, stage []stagedPassword, retire []cred
 }
 
 func cleanupStore(f storeFile) CleanupStatus {
+	f.Pending = dedupCredentialRefs(f.Pending)
 	if len(f.Pending) == 0 {
 		return CleanupStatus{}
 	}

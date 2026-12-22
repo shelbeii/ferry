@@ -39,7 +39,7 @@ func (s Stmt) Preview(kind string) string {
 			n++
 			continue
 		}
-		if kind == Postgres && ch == '$' && i+1 < len(s.SQL) && s.SQL[i+1] >= '1' && s.SQL[i+1] <= '9' {
+		if postgresProtocol(kind) && ch == '$' && i+1 < len(s.SQL) && s.SQL[i+1] >= '1' && s.SQL[i+1] <= '9' {
 			j := i + 1
 			for j < len(s.SQL) && s.SQL[j] >= '0' && s.SQL[j] <= '9' {
 				j++

@@ -358,6 +358,17 @@ func SaveWithStatus(c Conn, password, aiPassword *string) (*SavedConn, error) {
 			enabled, was, value, revision, label = c.AIUser != "", prev.AIUser != "", aiPassword, &c.AIRevision, c.Name+"（AI）"
 		}
 		replace := enabled && value != nil && (ai || *value != "")
+		if !was && enabled && !replace {
+			ref := c.ref(ai).account()
+			for _, p := range f.Pending {
+				if p.account() == ref {
+					if ai {
+						return nil, errors.New("该连接的旧 AI 密码正在等待清理，重新启用 AI 账号时请填写新密码")
+					}
+					return nil, errors.New("该连接的旧密码正在等待清理，重新启用保存密码时请填写新密码")
+				}
+			}
+		}
 		if was && (!enabled || replace) {
 			retire = append(retire, prev.ref(ai))
 		}
