@@ -96,4 +96,4 @@ ferry software config apply prod edge --id <配置ID>
 ferry software config associate prod edge
 ```
 
-非 Ferry 软件用 `--unit nginx.service` 或 `--container <容器>` 替代实例名称。`save` 从环境变量 `FERRY_FILE_VALUE` 读取 JSON `{ "revision": "读取结果中的版本", "content": "文本" }`；`restore` 只需 revision；`associate` 使用 `{ "path": "服务器绝对路径" }`。文件内容不放在命令行参数中。
+非 Ferry 软件用 `--unit nginx.service` 或 `--container <容器>` 替代实例名称。`save`、`restore`、`apply` 均从环境变量 `FERRY_FILE_VALUE` 读取 JSON：`save` 为 `{ "revision": "读取结果中的版本", "content": "文本" }`，`restore` 与 `apply` 只需 `{ "revision": "读取结果中的版本" }`；`associate` 使用 `{ "path": "服务器绝对路径" }`。文件内容不放在命令行参数中。

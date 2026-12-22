@@ -51,7 +51,7 @@ Quote variable references in inline YAML, for example `args: ["--profile=${profi
 | `version` | Set to `1`. |
 | `project` | Project identifier using lowercase letters, digits, dots, underscores, or hyphens. Used in default paths and unit names. |
 | `vars` | Project variables. |
-| `git.requireClean` | Reject deployment when a source repository used by the selected apps has uncommitted changes. |
+| `git.requireClean` | Check the build directory, artifact, extra files, Docker build context and every Compose file. Reject uncommitted changes, unignored new files and unverifiable sources. This includes artifacts outside Git and image-only deployments without a local build. Defaults to warnings. A clean working tree does not prove the origin of an image or artifact. |
 | `builds` | Named [builds](#builds). |
 | `targets` | Map of [deployment targets](#targets). |
 | `apps` | List of [applications](#applications). |
@@ -72,7 +72,7 @@ Ferry records source revisions per app using the repository of its build directo
 | `env` | Additional build environment variables. |
 | `lock` | Lock name for serializing builds across Ferry processes. Defaults to the working directory. |
 
-Ferry runs a build once per deployment even when several apps use it. Build logs are saved in `.ferry/logs/` next to the configuration. Use `-v` to stream output.
+Ferry runs a build once per deployment even when several apps use it. Build logs are saved in `<dataDir>/projects/<project>-<hash>/logs/` (see `ferry data-dir`). Use `-v` to stream output.
 
 ## Targets
 
@@ -93,8 +93,8 @@ Ferry runs a build once per deployment even when several apps use it. Build logs
 | `ferryDir` | `/usr/local/lib/ferry` | Shared agent and JDK directory on the server. It follows the same root ownership and write restrictions. |
 | `uploadStreams` | Settings default, normally `6` | Parallel upload streams, from 1 to 32. |
 | `secretsFrom` | `keyring` | `keyring` or `file:secrets/prod.age`. See [application secrets](#application-secrets). |
-| `confirm`, `production` | `true`, `false` | Require confirmation and mark a production target. On production, interactive deploy, rollback, stop, and restart require the target name. `--yes` is available for CI. |
-| `aiChanges` | `true` | Allow AI actions on this target after approval. Production targets open in read-only mode and reject write requests from MCP clients. |
+| `confirm`, `production` | `true`, `false` | Require confirmation and mark a production target. On production, interactive deploy, rollback, stop, and restart require the target name (`--yes` is available for CI); AI opens in read-only mode, disables auto-confirm, 5-minute identical-statement reuse, and batch approval so every change requires individual confirmation, and MCP write tools are rejected. |
+| `aiChanges` | `true` | Allow AI actions on this target after approval. Non-production targets can opt into auto-confirm for single managed app start/stop/restart in the built-in desktop assistant; `false` restricts both the built-in AI assistant and MCP clients to read-only access. |
 | `deployers` | All operators | Allowlist of operator names for deployment, rollback, and service controls. Enforce server access separately with SSH and sudo permissions. |
 | `apps`, `vars` | All apps, empty variables | Limit the apps available on this target and override project variables. |
 | `title`, `appRuntimes` | | Display name and per-app runtime overrides written by **切换运行环境 (Change runtime)**. See the [nginx guide](../software-config.md) (Chinese). |
@@ -259,7 +259,7 @@ Default HTTP validation requires public ports 80 and 443. Use `ferry https-renew
 | `canary` | Number of initial targets in command order. Default 0. Ferry can ask for confirmation after the canary. |
 | `observe` | Health observation period for the canary, up to 1 hour. |
 | `onFailure` | `stop` (default) leaves already switched targets at the new version. `rollback` restores switched targets to their pre-rollout versions when available. `continue` proceeds to remaining non-canary targets and reports overall failure at the end. |
-| `drain` | Traffic drain and recovery hooks (`{host, before, wait, after, timeout}`) executed around single- or multi-target switching. `wait` drains active connections (up to `10m`); `after` runs only after the target's version and health checks are verified. |
+| `drain` | Traffic drain and recovery hooks (`{host, before, wait, after, timeout}`) executed around single- or multi-target switching. `host` may be another target name defined under `targets` (or omitted to run on the target being switched); `wait` defaults to `0s` (up to `10m`); `timeout` defaults to `1m` (`1s`–`30m`); `after` runs only after the target's version and health checks are verified. |
 
 Override the policy for one run with `ferry deploy a,b,c --batch 2 --canary 1 --observe 2m --on-failure rollback` (or `--parallel` / `--batch all`). A first deployment may have no previous version to restore.
 
@@ -284,7 +284,7 @@ Define entries under `backups` and enable their timers with `ferry backup prod o
 | --- | --- |
 | `name`, `targets` | Name and optional list of targets. |
 | `mysql`, `postgres` | `database` (required, `*` for all databases), `host`, `port`, `user`, `container`, and `bin`. Set `container` to run the database tool inside the appropriate container. MySQL auto-detects GTID safely. |
-| `redis`, `mongodb`, `sqlite` | Native engine backups: Redis (`host`, `port`, `container`, `dataDir`, `bin`, `REDISCLI_AUTH`), MongoDB (`database`, `host`, `port`, `user`, `authSource`, `container`, `bin`, `MONGODB_PASSWORD`), and SQLite (`path`, online `.backup` snapshot). |
+| `redis`, `mongodb`, `sqlite` | Native engine backups: Redis (`host`, `port`, `container`, `dataDir`, `bin`, `REDISCLI_AUTH`), MongoDB (`database`, `host`, `port`, `user`, `authSource`, `container`, `bin`, `MONGO_PASSWORD` or `MONGO_URI`), and SQLite (`path`, online `.backup` snapshot). |
 | `paths` | Absolute server paths for a compressed file backup (multi-path restore stages atomically with rollback journal). |
 | `command`, `restore` | Commands run as root. Backup data goes to stdout and enters the restore command on stdin. |
 | `envFile` | Server-side environment file for credentials such as `MYSQL_PWD` or `PGPASSWORD`. |
@@ -294,8 +294,12 @@ Define entries under `backups` and enable their timers with `ferry backup prod o
 
 `upload.s3` accepts `endpoint`, `bucket`, `region`, `prefix`, and `pathStyle`. Use `upload.keep` for remote retention, or set `upload.appendOnly: true` to skip remote pruning (pair with bucket versioning / Object Lock on your storage provider for ransomware protection). Encryption defaults to enabled using age: either passphrase mode (`FERRY_BACKUP_PASSWORD` in `envFile`) or public-key mode (`upload.publicKey` / `upload.recipients` with `age1…` keys, decrypted locally via your age private key on fetch so private keys never live on the server). Keep S3 credentials `S3_ACCESS_KEY_ID` and `S3_SECRET_ACCESS_KEY` in the server's backup environment file. Failed uploads stay queued locally for retry (`ferry backup prod retry-upload`) without being pruned. Use `ferry backup prod verify` to verify SHA-256 checksums and gzip integrity, `ferry backup prod remote db` to list off-site copies, and `ferry backup prod fetch db <file>` to retrieve one before restoring it. [Backup examples](../config.md#数据备份backups) (Chinese)
 
+After a destination or encryption policy change, review the pending files with `ferry backup prod status`. Use `ferry backup prod retry-upload [name] --retry-policy <policy-token>` to approve sending old archives under the new policy. Rotating credentials alone requires no migration approval.
+
+To abandon one pending upload, run `ferry backup prod keep-local <name> <file> --confirm-local <file-token>` with that file’s token from the latest status. This removes one queue entry without uploading the file or counting it as delivered. **Normal retention may now delete the local archive.** If the file is already missing, check for another recoverable copy first.
+
 ## Server monitoring and teams
 
-Set up notification channels (WeCom, DingTalk, Feishu, Slack, Telegram, SMTP email, or custom Webhook) in **设置 → 通知 (Settings → Notifications)**. Run `ferry monitor prod on` or open **服务器告警 (Server alerts)** to enable checks for service health, memory, load, OOM events, disk space & inode usage (`--inode`), certificates, firewall changes, exposed ports, and backup failures/upload backlogs. Failed alerts retry with exponential backoff; maintenance windows can be muted with `ferry monitor prod silence 2h`. Monitor retains 7 days of local metric samples viewable via `ferry monitor prod metrics --range 7d` or the desktop Server Info chart. Supply `--ping URL` to report heartbeat checks to an external monitor. Use `ferry monitor prod check` for an immediate check. [Alert settings](../config.md#服务器告警ferry-monitor) (Chinese)
+Set up notification channels (WeCom, DingTalk, Feishu, Slack, Telegram, SMTP email, or custom Webhook) in **设置 → 通知 (Settings → Notifications)**. Run `ferry monitor prod on` or open **服务器告警 (Server alerts)** to enable checks for service health, memory, load, OOM events, disk space & inode usage (`--inode`), certificates, firewall changes, exposed ports, and backup failures/upload backlogs. Failed alerts retry with exponential backoff; maintenance windows can be muted with `ferry monitor prod silence 2h [--reason ...]` and cleared with `ferry monitor prod unsilence`. Monitor retains 7 days of local metric samples viewable via `ferry monitor prod metrics --range 7d` or the desktop Server Info chart. Supply `--ping URL` to report heartbeat checks to an external monitor. Use `ferry monitor prod check` for an immediate check. [Alert settings](../config.md#服务器告警ferry-monitor) (Chinese)
 
 Use **设置 → 部署 → 你的名字 (Settings → Deployment → Your name)** or `FERRY_ACTOR` to label deployment records. Each target's `production` and `deployers` settings govern interaction and approvals. Server-side deployment history is available to the team through **部署历史 (Deployment history)** or `ferry history prod api`. [Team guide](../guides/team.md) (Chinese)

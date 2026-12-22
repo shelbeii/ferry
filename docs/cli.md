@@ -59,9 +59,11 @@
 | `audit <目标> [--kind 类型] [--actor 人] [--since 24h\|7d\|2026-11-01] [--limit N] [--offset N] [--local] [--out 文件.csv]` | 按时间倒序查看审计。用 `--kind file-` 按前缀筛选，用 `--kinds deploy,rollback` 匹配多个类型，用 `--exact-actor 人` 精确匹配操作人。加 `--local` 只查本机，省略目标时看本机所有服务器。 |
 | `audit <目标> --page --json [--cursor 游标]` | 返回 `items`、总数 `total`、首条游标 `start` 和下一页游标 `next`。后续请求保留原筛选参数，传入 `next`，直到没有下一页。快照最长可用 30 分钟，创建新快照会清理过期和较旧的缓存。请妥善保管游标。 |
 | `audit <目标> --all --out 文件.csv` | 逐页导出所有匹配项，可带相同的筛选条件和首条游标复用已有快照。全部写完后才替换目标文件。 |
-| `monitor <目标> [status \| on \| off \| check \| test \| metrics [--range 24h\|7d] \| silence <时长\|off>]` | 服务器告警：服务器上定时检查，支持历史趋势曲线、告警静默、全分区磁盘与 inode 监控（`on` 可加 `--mem 90 --load 2 --inode 90 --ping URL`） |
-| `backup <目标> [status \| on \| off \| run \| list \| restore \| delete \| download \| remote \| fetch \| verify \| retry-upload]` | 数据备份：支持 MySQL / PostgreSQL / Redis / MongoDB / SQLite / 目录 / 自定义命令、SHA-256 完整性校验、防勒索公钥加密与异地失败上传重试 |
+| `monitor <目标> [status \| on \| off \| check \| test \| metrics [--range 24h\|7d] \| silence <时长> [--reason 原因] \| unsilence]` | 服务器告警：服务器上定时检查，支持历史趋势曲线、告警静默与解除静默、全分区磁盘与 inode 监控（`on` 可加 `--mem 90 --load 2 --inode 90 --ping URL`） |
+| `backup <目标> [status \| on \| off \| run [名字] [--require-upload] \| list \| restore \| delete \| download \| remote \| fetch \| verify \| retry-upload [名字] [--retry-policy 令牌] \| keep-local <名字> <文件> --confirm-local 令牌]` | 数据备份：支持 MySQL / PostgreSQL / Redis / MongoDB / SQLite / 目录 / 自定义命令、SHA-256 完整性校验、防勒索公钥加密、异地失败补传重试与放弃补传保留本地 |
 | `busy <目标> [应用…] [--kill <进程号>]` | 本机（Windows）正占着要构建的 jar 的进程；`--kill` 结束其中一个 |
+
+`ferry backup <目标> run [名字]` 默认以本地备份结果判断成功。需要确认异地上传时可加 `--require-upload`，例如 `ferry backup prod run db --require-upload`。省略名字时会检查本次所有备份项。任一项仅保存在本地、上传异常或缺少确认结果，命令都会返回非零退出码。其他任务的历史积压单独显示，不影响本次判定。此选项仅适用于 `backup run`。
 
 ## 日志
 
@@ -113,13 +115,18 @@
 | `files size <目标> <路径>` | 按需查看文件或目录逻辑大小；目录递归包含目录项，内部符号链接不展开，硬链接按路径累计；最多统计 2 分钟，只提供 SFTP 的连接也可使用 |
 | `files save <目标> <文件> [--sudo-if-needed]` | 保存完整文本（最大 1 MiB）；`FERRY_FILE_VALUE` 传入 JSON：`revision` 为预览返回的版本、`content` 为新内容；保留原编码、BOM、换行、权限和所有者，保存前检查远程文件是否变化 |
 | `files compress <目标> --to <远程ZIP> <远程路径…>` / `extract <目标> --to <目录> <压缩包>` | 在服务器端压缩或解压归档文件 |
-| `files upload <目标> --dir <远程目录> [--overwrite] <本机文件…>` | 上传 |
-| `files download <目标> --to <本机目录> [--overwrite] <远程路径…>` | 下载 |
+| `files upload <目标> --dir <远程目录> [--overwrite] <本机文件…>` | 上传。同批内同名的目标请先改名或分批传，`--overwrite` 只允许覆盖服务器上已有的内容 |
+| `files download <目标> --to <本机目录> [--keep-paths] [--overwrite \| --skip-existing] <远程路径…>` | 下载。`--keep-paths` 从远程根目录起保留目录层级，需要绝对路径。`--skip-existing` 跳过本机已有的选中项，目录会整棵跳过 |
 | `forward <目标> <端口> [--host 127.0.0.1 \| --container <容器>] [--local-port 端口]` | 本地端口转发（`-L`），可指定本机监听端口或转发到容器端口 |
 | `forward reverse <目标> <远端端口> <本机地址:端口> [--host 127.0.0.1]` | 反向端口转发（`-R`），将服务器端口转到本机开发服务 |
 | `forward socks <目标> [--local-port 1080]` | 动态 SOCKS5 代理（`-D`），经 SSH 访问服务器内网 |
-| `forward list` / `forward close [<本机端口\|隧道ID>]` / `forward probe <目标> <端口>…` | 查看、关闭当前活跃的 SSH 隧道，或经服务器探测内网端口可达性 |
+| `forward list [--include-failed]` / `forward drain <隧道ID>` / `forward close [<本机端口\|隧道ID>]` | 查看当前进程的隧道、停止接入并等待存量连接结束，或立即关闭。`--include-failed` 还显示近 10 分钟内最多 32 条监听异常 |
+| `forward probe <目标> <端口>…` | 从本机探测服务器端口 |
 | `terminal <目标>` | 交互式终端（只在 `serve` 里，桌面版使用） |
+
+同批下载的同名项按选择顺序编号，例如 `a.txt`、`a (2).txt`。Ferry 用最终名称检查冲突。默认遇到已有项会在写入前停止，可以选择跳过或显式覆盖。保存新文件时优先使用禁止覆盖的移动操作，系统不支持时尝试硬链接，两者都不可用会报错。
+
+下载完成后终端显示远程路径和实际本机路径。`--json` 结果的 `mappings` 会列出选中项和改名的子项，字段为 `remote`、`local`，改名和跳过时分别带 `renamed` 和 `skipped`。
 
 ## AI 助手
 
@@ -150,8 +157,8 @@
 | 命令 | 说明 |
 | --- | --- |
 | `mcp` | 由编程软件启动的 MCP 服务。用 `mcp-tools` 列出工具。 |
-| `mcp-log [--offset N] [--limit N] [--tool …] [--client …] [--result ok\|fail] [--changes] [--since …] [--until …] [--q …]` | 查看调用记录。加 `--json` 可查看等待锁的毫秒数 `lockWaitMs`、本次合并条数 `merged`、剩余待合并条数 `pending`。 |
-| `mcp-log clean [--all]` | 按留存设置清理，`--all` 清空。锁忙时返回错误，稍后可重试。并发写入超时会暂存在 `mcp/pending/`，下次取得锁后按记录 ID 去重合并。 |
+| `mcp-log [--offset N] [--limit N] [--tool …] [--client …] [--result ok\|fail] [--changes] [--since …] [--until …] [--q …]` | 查看调用记录。加 `--json` 可查看等待锁的毫秒数 `lockWaitMs`、本次合并条数 `merged`、剩余待合并条数 `pending`、隔离损坏暂存条数 `corrupt` 与告警 `warning`。 |
+| `mcp-log clean [--all]` | 按留存设置清理，`--all` 清空（含隔离目录）。锁忙时返回错误，稍后可重试。并发写入超时会暂存在 `mcp/pending/`，下次取得锁后按记录 ID 去重合并；损坏暂存文件自动移入 `mcp/pending/corrupt/` 隔离并提示告警。 |
 | `serve` | 常驻模式（桌面版用）：从 stdin 读 JSON 请求并发执行，连接在请求之间复用、空闲后断开；另有 `pool` / `disconnect` 查看和断开连接。协议见 [docs/design.md](design.md) |
 
 ## 通用选项与退出码

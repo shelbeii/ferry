@@ -59,14 +59,14 @@ apps:
 | `version` | 固定为 `1` |
 | `project` | 项目名：小写字母、数字、`. _ -`；默认单元名、部署根目录会用到 |
 | `vars` | 项目变量 |
-| `git.requireClean` | 启用后，构建目录或产物来源存在未提交修改、未忽略的新增文件，或无法核实 Git 状态时拒绝部署。无 Git 项目保持默认关闭。 |
+| `git.requireClean` | 开启后，所选应用的构建目录、产物、附带文件、Docker 构建目录和每份 Compose 文件都要能核实 Git 状态。未提交修改、未忽略的新文件或无法核实的来源都会阻止部署。默认关闭，仅提示风险。 |
 | `builds` | 命名的构建 |
 | `targets` | 目标服务器 |
 | `apps` | 应用（列表） |
 | `backups` | 数据备份（列表）：数据库、目录、自己写的备份命令。见文末「数据备份」 |
 | `rollout` | 一次部署到几台服务器时怎么切换：分批、先发几台、失败时回滚。见「部署到多台（rollout）」 |
 
-部署记录、部署通知里的提交信息（提交号、分支、是否有未提交修改）按应用分别读：先看应用的构建目录（`workdir`），再看产物所在的目录，用它所在的 git 仓库；都不在 git 仓库里的应用（如没有用 git 管理的前端）不记提交。配置文件所在的仓库不算，所以配置文件放在后端仓库里时，前端不会记成后端的提交。一次部署里的应用来自不同的仓库时，通知里各写各的。`git.requireClean` 检查这次部署用到的每个仓库。
+部署记录和通知按应用记录主提交、分支和工作区状态，优先使用构建目录的提交。配置文件所在的仓库不会自动作为应用来源。其他来源有未提交修改或无法核实，也会标记该应用。仅拉取现成镜像且没有本地构建步骤，或把产物输出到 Git 仓库之外时，严格模式会拒绝部署。需要严格核验时请使用可检查的本地构建目录，并将产物放在仓库内，可用 `.gitignore` 排除生成文件。Git 状态检查不能证明镜像或产物由该提交生成。
 
 ## builds.\<名字\>
 
@@ -104,7 +104,7 @@ apps:
 | `uploadStreams` | 设置里的值（默认 6） | 上传并行连接数 1～32：一次上传 8 MB 以上时切成 4 MB 的片，多条 SSH 连接同时写；VPN 等对单条连接限速时调大 |
 | `secretsFrom` | `keyring` | 应用密钥来源，取 `keyring`（本机凭据库）或 `file:secrets/prod.age`（项目内的团队加密文件）。CI 环境变量优先 |
 | `confirm` | true | 部署、回滚前确认（`-y` 跳过） |
-| `production` | false | 生产服务器：部署、回滚、停止、重启要输入服务器名确认（命令行加 `--yes` 跳过，CI 用）；AI 助手的每个改动都要确认（不能「同类不再询问」），打开时总是从「只读」开始；编程软件经 MCP 不能改动它；界面上标出「生产」；部署通知可以设成只发生产服务器的 |
+| `production` | false | 生产服务器：部署、回滚、停止、重启要输入服务器名确认（命令行加 `--yes` 跳过，CI 用）；AI 助手禁用自动确认与 5 分钟免确认/批量合并，每个改动都须逐项确认，打开时总是从「只读」开始；编程软件经 MCP 不能改动它；界面上标出「生产」；部署通知可以设成只发生产服务器的 |
 | `aiChanges` | true | 允许 AI 助手申请改动这台服务器。非生产目标可在桌面助手中设置单个应用启停自动确认；false = 只能查看。也管编程软件经 MCP 请求的部署、启停、回滚 |
 | `deployers` | 谁都可以 | 只有这些人能部署、回滚、启停这台服务器：写各人在桌面版「设置 → 部署 → 你的名字」里填的名字，或 `用户@电脑名`、电脑上的用户名；CI 里是 `github:<用户>`、`gitlab:<用户>`，或环境变量 `FERRY_ACTOR`。见文末「团队协作」 |
 | `apps` | 全部 | 只允许部署这些应用 |
@@ -638,14 +638,14 @@ static:
 | `domains` | | 证书里的域名；通配符（`*.example.com`）只能用 DNS 验证 |
 | `email` | | 联系邮箱，证书服务发到期提醒 |
 | `port` | 443 | https 端口 |
-| `dns` | | `aliyun`（阿里云 DNS）、`dnspod`（腾讯云 DNSPod）、`cloudflare`：用 DNS 验证。不写 = HTTP 验证 |
+| `dns` | | `aliyun`（阿里云 DNS）、`dnspod`（腾讯云 DNSPod）、`cloudflare`、`huaweicloud`（华为云 DNS）、`route53`（AWS Route 53）：用 DNS 验证。不写 = HTTP 验证 |
 | `redirect` | true | http 访问跳到 https |
 | `ca` | letsencrypt | `letsencrypt-staging` 是测试用的（证书浏览器不认，没有次数限制），也可以写 ACME 目录地址 |
 
 - 证书由**服务器上的 Ferry** 申请：站点第一次起来时先用一张自签名的临时证书（nginx 才能启动），站点起来之后申请正式证书、换上、重新加载 nginx（不中断访问）。
 - 服务器上装一个每天运行的定时器 `ferry-acme.timer`：30 天内到期的证书自动续期（这台电脑不用开着）。`/usr/local/lib/ferry/ferry-acme acme-renew` 手动检查，加 `--force` 马上重新申请。
 - **HTTP 验证**：域名要已经解析到这台服务器，外网能访问它的 80 端口（`static.port` 要是 80）；不用任何密钥。
-- **DNS 验证**：在域名的 DNS 里临时加一条 TXT 记录 `_acme-challenge.<域名>`，验证完删掉。要 DNS 服务商的 API 密钥：在桌面版「设置 → 部署 → HTTPS 证书的 DNS 密钥」里填，或 `ferry dns-key set aliyun --id <AccessKey ID>`；CI 里用环境变量 `FERRY_DNS_ALIYUN_ID` / `FERRY_DNS_ALIYUN_SECRET`、`FERRY_DNS_DNSPOD_ID` / `FERRY_DNS_DNSPOD_SECRET`、`FERRY_DNS_CLOUDFLARE_TOKEN`。部署时带到服务器上存一份（`.ferry/acme/dns-<服务商>.json`，只有 root 能读），续期时用。只给改 DNS 记录的权限（阿里云 AliyunDNSFullAccess、腾讯云 QcloudDNSPodFullAccess、Cloudflare Zone · DNS · Edit）。
+- **DNS 验证**：在域名的 DNS 里临时加一条 TXT 记录 `_acme-challenge.<域名>`，验证完删掉。要 DNS 服务商的 API 密钥：在桌面版「设置 → 部署 → HTTPS 证书的 DNS 密钥」里填，或 `ferry dns-key set aliyun --id <AccessKey ID>`；CI 里用环境变量 `FERRY_DNS_ALIYUN_ID` / `FERRY_DNS_ALIYUN_SECRET`、`FERRY_DNS_DNSPOD_ID` / `FERRY_DNS_DNSPOD_SECRET`、`FERRY_DNS_CLOUDFLARE_TOKEN`、`FERRY_DNS_HUAWEICLOUD_ID` / `FERRY_DNS_HUAWEICLOUD_SECRET`、`FERRY_DNS_ROUTE53_ID` / `FERRY_DNS_ROUTE53_SECRET`。部署时带到服务器上存一份（`.ferry/acme/dns-<服务商>.json`，只有 root 能读），续期时用。只给改 DNS 记录的权限（阿里云 AliyunDNSFullAccess、腾讯云 QcloudDNSPodFullAccess、Cloudflare Zone · DNS · Edit、华为云 DNS FullAccess、AWS Route 53 ChangeResourceRecordSets）。
 - 申请失败不影响部署：网站照常能用 http 访问，https 先用临时证书（浏览器提示不安全），任务里写明原因；服务器每天会再试。
 - 证书在 `.ferry/apps/<应用>/tls/`（归 root、组为运行用户的组，私钥 640），不随版本走，回滚不影响它。Let's Encrypt 对同一组域名每周最多签发 5 次，调试时先用 `ca: letsencrypt-staging`。
 
@@ -768,7 +768,7 @@ backups:
 | `name` | 名字：小写字母、数字、横线 |
 | `mysql` / `postgres` | `database`（必填，`*` 为全部库）、`host`（默认 127.0.0.1）、`port`（3306 / 5432）、`user`（root / postgres）、`container`（在这个 Docker 容器里执行 mysqldump / pg_dump；不写 host 时在容器里连本机，没写密码时用容器自己的 `MYSQL_ROOT_PASSWORD` / `POSTGRES_PASSWORD`）、`bin`（mysqldump / pg_dump 所在的目录，不在 PATH 里时写）；MySQL 自动探测并安全处理 GTID |
 | `redis` | Redis 原生备份：`host`（默认 127.0.0.1）、`port`（6379）、`container`、`dataDir`（宿主机恢复目标目录）、`bin`；密码放在 `envFile` 的 `REDISCLI_AUTH` |
-| `mongodb` | MongoDB 原生备份（`mongodump` / `mongorestore`）：`database`（`*` 为全部库）、`host`（127.0.0.1）、`port`（27017）、`user`、`authSource`（默认 `admin`）、`container`、`bin`；密码放在 `envFile` 的 `MONGODB_PASSWORD` |
+| `mongodb` | MongoDB 原生备份（`mongodump` / `mongorestore`）：`database`（`*` 为全部库）、`host`（127.0.0.1）、`port`（27017）、`user`、`authSource`（默认 `admin`）、`container`、`bin`；密码放在 `envFile` 的 `MONGO_PASSWORD`（或完整连接串 `MONGO_URI`） |
 | `sqlite` | SQLite 原生备份：`path`（服务器上的绝对路径）；优先用 `sqlite3 .backup` 在线一致性备份，恢复时原子替换并清理 `-wal`/`-shm` |
 | `paths` | 要打包的目录、文件（服务器上的绝对路径，可以用 `${变量}`） |
 | `command` / `restore` | 自己写的备份命令（输出就是备份内容）和恢复命令（备份内容从标准输入进来） |
@@ -790,6 +790,13 @@ backups:
 ### 传到异地（upload）
 
 **补传与空间**　上传前先持久化队列。上传失败的归档保留在服务器上，不参与普通轮换。下次定时上传成功后自动补传，也可运行 `ferry backup <目标> retry-upload [名字]`。队列损坏时暂停自动轮换。停用上传、删除配置或手动删除未送达的本地文件都不会消除未送达记录。
+
+**更换存储或收件人**　先用 `ferry backup <目标> status` 查看旧归档涉及的策略变化。仅轮换访问凭据可直接重试。目的地或加密策略变化时，未确认的旧归档会继续留在队列中。桌面版「数据备份」和命令行均提供以下操作。
+
+- 确认允许迁移后，执行 `ferry backup <目标> retry-upload [名字] --retry-policy <策略令牌>`，按当前策略发送相应的待补传归档。
+- 确定不再补传某一份时，执行 `ferry backup <目标> keep-local <名字> <文件> --confirm-local <文件令牌>`。此操作只移出这份队列记录，不上传、不删除文件，也不计为异地成功。**现有文件恢复正常轮换，将来可能被删除。** 如果状态显示本地文件缺失，放弃前应先确认是否还有可恢复的副本。
+
+两种令牌各自从最新状态获取，不能混用。令牌失效时请刷新状态，重新核对文件和策略。取消操作会保留原队列。
 
 「数据备份」和 `ferry backup <目标> status` 显示最近送达时间、积压数量、最早积压时间、占用空间及缺失文件。分区使用率达到 90% 或剩余空间不足以容纳一份平均大小的积压副本时会提示。长时间离线时请及时补传或扩容。已缺失的文件需要先找回原副本，避免把错误内容补传到原对象名。
 
@@ -830,10 +837,11 @@ ferry backup <目标> fetch <名字> <文件>    取回服务器（之后用 res
 ```
 ferry backup <目标>                      查看：开没开、各项上次的结果、有几份
 ferry backup <目标> on | off             打开 / 关闭
-ferry backup <目标> run [名字]           现在备份
+ferry backup <目标> run [名字] [--require-upload]   现在备份（--require-upload：任一项未送达异地即返回非零退出码）
 ferry backup <目标> list [名字]          列出备份文件
 ferry backup <目标> verify [名字 [文件]]  校验本地归档和已有摘要
-ferry backup <目标> retry-upload [名字]   补传尚未送达的副本
+ferry backup <目标> retry-upload [名字] [--retry-policy <策略令牌>]   补传尚未送达的副本
+ferry backup <目标> keep-local <名字> <文件> --confirm-local <文件令牌>   放弃这份文件的补传
 ferry backup <目标> restore <名字> <文件> [--force]   恢复（--force：恢复前备份现在的数据失败了也恢复）
 ferry backup <目标> delete <名字> <文件>
 ferry backup <目标> download <名字> <文件> [本机目录]
@@ -849,7 +857,7 @@ ferry backup <目标> fetch <名字> <文件>           把异地的一份取回
 
 ```
 ferry monitor <目标> on [--notify ID,…] [--interval 5] [--disk 90] [--inode 90] [--cert-days 14] [--mem 90] [--load 2] [--ping URL]
-ferry monitor <目标> [status | off | check | test | metrics [--range 24h|7d] | silence <时长|off>]
+ferry monitor <目标> [status | off | check | test | metrics [--range 24h|7d] | silence <时长> [--reason 原因] | unsilence]
 ```
 
 - **健康检查**：应用的 `service.health`（HTTP / TCP）平时也探：进程在、接口不通（线程池满、Full GC、连不上数据库……）时告警。每轮探 3 次（隔 5 秒），都不通才算。部署成功时服务器上记下这个应用当前用的单元和健康检查（不停机发布时是运行中的槽位）；还没用新版 Ferry 部署过的应用，用打开告警时传过去的。
