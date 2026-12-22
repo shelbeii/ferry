@@ -133,25 +133,38 @@ func writeRecord(dir string, r *Record, modified time.Time) error {
 
 // save、show、list 和摘要重建共用同一持久化边界。
 func scrubTaskData(r *Record) bool {
+	if isMCPDBExec(r.Operation, r.Title) {
+		return scrubMCPDBExec(r)
+	}
 	if isCSVImport(r.Operation, r.Title) {
 		return scrubCSV(r)
 	}
-	if r.SQLFile || r.Operation == "db import-sql" || strings.HasPrefix(r.Title, "执行 SQL 文件") || strings.HasPrefix(r.Title, "还原备份：") {
-		// 只持久化数字摘要，旧记录的 SQL、原始数据库错误及进度文本一起移除。
+	if isDBMigrateOrNative(r.Operation, r.Title) {
+		return scrubDBMigrateOrNative(r)
+	}
+	if isSQLImport(r) {
+		// 只保留计数与固定中止分类，移除 SQL、原始数据库错误及进度文本。
 		before, _ := json.Marshal(r)
 		var counts struct {
-			Attempted int64 `json:"attempted"`
-			Failed    int64 `json:"failed"`
-			Stmts     int64 `json:"stmts"`
-			Last      int64 `json:"lastSuccessfulStatement"`
+			Attempted int64  `json:"attempted"`
+			Failed    int64  `json:"failed"`
+			Stmts     int64  `json:"stmts"`
+			Last      int64  `json:"lastSuccessfulStatement"`
+			Reason    string `json:"stopReason,omitempty"`
 		}
 		_ = json.Unmarshal(r.Data, &counts)
 		_ = json.Unmarshal(r.Detail, &counts)
+		switch counts.Reason {
+		case "copy-end", "canceled", "timeout", "gzip", "truncated", "read":
+		default:
+			counts.Reason = ""
+		}
 		counts.Attempted = max(counts.Attempted, counts.Stmts)
+		r.Operation = "db import-sql"
 		r.SQLFile = true
 		r.Lines, r.Progress, r.Step, r.Data, r.TargetStates = nil, nil, nil, nil, nil
 		r.Detail, _ = json.Marshal(counts)
-		if counts.Failed > 0 && r.Status == OK {
+		if (counts.Failed > 0 || counts.Reason != "") && r.Status == OK {
 			r.Status = Failed
 		}
 		if r.Status == Failed {
@@ -183,7 +196,7 @@ func Load(dir, id string) (*Record, error) {
 		return nil, err
 	}
 	changed := scrubTaskData(r)
-	if changed || isCSVImport(r.Operation, r.Title) {
+	if changed || isSensitiveTask(r) {
 		p, _ := path(dir, id)
 		fi, err := os.Stat(p)
 		if err != nil {
@@ -227,16 +240,23 @@ func load(dir, id string) (*Record, error) {
 // List 列出任务（最近开始的在前）。读不了的文件跳过。
 // interrupt 为 true 时（桌面版刚启动）：还标着进行中的任务改成中断——它们是上次桌面版关闭时没跑完的。
 func List(dir string, interrupt bool) ([]Summary, error) {
+	items, _, err := ListWithWarnings(dir, interrupt)
+	return items, err
+}
+
+// ListWithWarnings 列出任务并返回摘要缓存清理期间遇到的异常提示（如权限或非预期子目录）。
+func ListWithWarnings(dir string, interrupt bool) ([]Summary, []string, error) {
 	historyMu.Lock()
 	defer historyMu.Unlock()
 	ents, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	out := []Summary{}
+	validMain := map[string]bool{}
 	for _, e := range ents {
 		id, ok := strings.CutSuffix(e.Name(), ".json")
 		if !ok || !reID.MatchString(id) {
@@ -247,14 +267,17 @@ func List(dir string, interrupt bool) ([]Summary, error) {
 			continue
 		}
 		if summary, ok := cachedSummary(dir, id, fi); ok && (!interrupt || summary.Status != Running) {
+			validMain[id] = true
 			out = append(out, summary)
 			continue
 		}
 		r, err := load(dir, id)
 		if err != nil || r.ID != id {
+			_ = os.Remove(summaryFile(dir, id))
 			out = append(out, Summary{ID: id, Title: "任务记录损坏", Status: Interrupted, Error: "无法读取任务记录，请检查历史文件 " + id + ".json", Bytes: fi.Size()})
 			continue
 		}
+		validMain[id] = true
 		changed := scrubTaskData(r)
 		if interrupt && r.Status == Running {
 			r.Status, r.EndedAt = Interrupted, fi.ModTime().UnixMilli() // 最后一次保存的时间
@@ -265,7 +288,7 @@ func List(dir string, interrupt bool) ([]Summary, error) {
 		}
 		if changed {
 			if err := writeRecord(dir, r, fi.ModTime()); err != nil {
-				return nil, fmt.Errorf("更新任务历史 %s 失败：%w", id, err)
+				return nil, nil, fmt.Errorf("更新任务历史 %s 失败：%w", id, err)
 			}
 			if fi2, err := os.Stat(filepath.Join(dir, e.Name())); err == nil {
 				fi = fi2
@@ -274,13 +297,14 @@ func List(dir string, interrupt bool) ([]Summary, error) {
 		summary := summaryOf(r, fi)
 		if !changed {
 			if err := cacheSummary(dir, fi, summary); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 		out = append(out, summary)
 	}
+	summaryWarns := pruneSummaries(dir, validMain)
 	sort.Slice(out, func(i, j int) bool { return out[i].StartedAt > out[j].StartedAt })
-	return out, nil
+	return out, summaryWarns, nil
 }
 
 // Delete 删除几个任务，返回删掉几个（本来就没有的不算错）。
@@ -298,33 +322,88 @@ func Delete(dir string, ids ...string) (int, error) {
 		}
 		err = os.Remove(p)
 		if err == nil {
-			os.Remove(summaryFile(dir, id))
+			_ = os.Remove(summaryFile(dir, id))
 			n++
-		} else if !errors.Is(err, os.ErrNotExist) {
+		} else if errors.Is(err, os.ErrNotExist) {
+			// 主文件已被删除时仍需清理可能残留的孤立摘要缓存。
+			_ = os.Remove(summaryFile(dir, id))
+		} else {
 			return n, err
 		}
 	}
 	return n, nil
 }
 
-// Usage 任务记录一共几个、占多少字节。
+// UsageInfo 任务历史目录的实际占用与受保护文件构成。
+type UsageInfo struct {
+	Count        int   `json:"count"`
+	Bytes        int64 `json:"bytes"`
+	SummaryBytes int64 `json:"summaryBytes,omitempty"`
+	RunningCount int   `json:"runningCount,omitempty"`
+	CorruptCount int   `json:"corruptCount,omitempty"`
+}
+
+// Usage 任务记录一共几个、占多少字节（含 summaries 摘要缓存目录）。
 func Usage(dir string) (count int, bytes int64) {
+	u := UsageDetails(dir)
+	return u.Count, u.Bytes
+}
+
+// UsageDetails 统计任务记录数量、总占用字节（含摘要缓存）以及运行中/损坏文件计数。
+func UsageDetails(dir string) UsageInfo {
+	historyMu.Lock()
+	defer historyMu.Unlock()
+	return usageDetailsLocked(dir)
+}
+
+func usageDetailsLocked(dir string) UsageInfo {
+	var u UsageInfo
 	ents, _ := os.ReadDir(dir)
 	for _, e := range ents {
-		if !strings.HasSuffix(e.Name(), ".json") {
+		id, ok := strings.CutSuffix(e.Name(), ".json")
+		if !ok {
 			continue
 		}
-		if fi, err := e.Info(); err == nil {
-			count++
-			bytes += fi.Size()
+		fi, err := e.Info()
+		if err != nil {
+			continue
+		}
+		u.Count++
+		u.Bytes += fi.Size()
+		if !reID.MatchString(id) {
+			u.CorruptCount++
+			continue
+		}
+		switch classifyRecord(dir, id, fi) {
+		case recordRunning:
+			u.RunningCount++
+		case recordCorrupt:
+			u.CorruptCount++
 		}
 	}
-	return
+	u.SummaryBytes = summaryBytes(dir)
+	u.Bytes += u.SummaryBytes
+	return u
 }
 
 // Clean 按设置清理：删掉 days 天前的，再从最旧的删起，直到总大小不超过 maxBytes、个数不超过 maxCount。
 // 三个值为 0 时不按它清理；keep 是正在保存的任务，不删。按最后一次保存的时间算新旧。返回删掉的任务 ID。
 func Clean(dir string, days int, maxBytes int64, maxCount int, keep string) []string {
+	return CleanWithUsage(dir, days, maxBytes, maxCount, keep).Removed
+}
+
+type CleanResult struct {
+	Removed         []string
+	Bytes           int64
+	SummaryBytes    int64
+	RunningCount    int
+	CorruptCount    int
+	OverLimit       bool
+	SummaryWarnings []string
+}
+
+// CleanWithUsage 按总占用（含运行中任务、损坏文件与摘要缓存）执行已结束任务的清理配额，同时保护运行中、keep 和损坏记录。
+func CleanWithUsage(dir string, days int, maxBytes int64, maxCount int, keep string) CleanResult {
 	historyMu.Lock()
 	defer historyMu.Unlock()
 	ents, _ := os.ReadDir(dir)
@@ -334,7 +413,108 @@ func Clean(dir string, days int, maxBytes int64, maxCount int, keep string) []st
 		size int64
 	}
 	var files []f
-	var total int64
+	var used int64
+	var runningCount, corruptCount int
+	validMain := map[string]bool{}
+	for _, e := range ents {
+		id, ok := strings.CutSuffix(e.Name(), ".json")
+		if !ok {
+			continue
+		}
+		fi, err := e.Info()
+		if err != nil {
+			continue
+		}
+		used += fi.Size()
+		if !reID.MatchString(id) {
+			corruptCount++
+			continue
+		}
+		switch classifyRecord(dir, id, fi) {
+		case recordRunning:
+			validMain[id] = true
+			runningCount++
+		case recordFinished:
+			validMain[id] = true
+			files = append(files, f{id, fi.ModTime(), fi.Size()})
+		default:
+			corruptCount++
+			_ = os.Remove(summaryFile(dir, id))
+		}
+	}
+	summaryWarnings := pruneSummaries(dir, validMain)
+	sumBytes := summaryBytes(dir)
+	used += sumBytes
+	sort.Slice(files, func(i, j int) bool { return files[i].mod.Before(files[j].mod) }) // 最旧的在前
+	count := len(files)
+	removed := []string{}
+	for _, x := range files {
+		if keep != "" && x.id == keep {
+			continue
+		}
+		old := days > 0 && time.Since(x.mod) > time.Duration(days)*24*time.Hour
+		big := maxBytes > 0 && used > maxBytes
+		many := maxCount > 0 && count > maxCount
+		if !old && !big && !many {
+			continue
+		}
+		sSize := summarySizeOf(dir, x.id)
+		if os.Remove(filepath.Join(dir, x.id+".json")) == nil {
+			if rerr := os.Remove(summaryFile(dir, x.id)); rerr == nil {
+				sumBytes -= sSize
+				used -= sSize
+			} else if !os.IsNotExist(rerr) {
+				summaryWarnings = append(summaryWarnings, x.id+".json")
+			}
+			removed = append(removed, x.id)
+			used -= x.size
+			count--
+		}
+	}
+	if sumBytes < 0 {
+		sumBytes = 0
+	}
+	if used < 0 {
+		used = 0
+	}
+	// 若清理已结束任务后仍超出配额、且回收可重建的摘要缓存即可回到配额内，优先驱逐摘要缓存腾出空间（避免主正文已超限时反复抖动重建缓存）。
+	if maxBytes > 0 && used > maxBytes && sumBytes > 0 && used-sumBytes <= maxBytes {
+		freed, evictWarn := evictSummaries(dir)
+		summaryWarnings = append(summaryWarnings, evictWarn...)
+		sumBytes = max(0, sumBytes-freed)
+		used = max(0, used-freed)
+	}
+	return CleanResult{
+		Removed:         removed,
+		Bytes:           used,
+		SummaryBytes:    sumBytes,
+		RunningCount:    runningCount,
+		CorruptCount:    corruptCount,
+		OverLimit:       maxBytes > 0 && used > maxBytes,
+		SummaryWarnings: summaryWarnings,
+	}
+}
+
+// CleanAll 只删除已经结束的任务，并顺带清理孤立与过期摘要缓存。
+func CleanAll(dir string) int {
+	ids, _ := CleanAllIDs(dir)
+	return len(ids)
+}
+
+// CleanAllIDs 只删除已经结束的任务，返回实际删除的任务 ID 列表与摘要缓存清理告警。
+func CleanAllIDs(dir string) ([]string, []string) {
+	return CleanAllWithLimit(dir, 0)
+}
+
+// CleanAllWithLimit 删除所有已结束任务；若设置了 maxBytes 且仍超限、驱逐可重建摘要缓存可回到配额内，则一并驱逐摘要缓存。
+func CleanAllWithLimit(dir string, maxBytes int64) ([]string, []string) {
+	historyMu.Lock()
+	defer historyMu.Unlock()
+	ents, _ := os.ReadDir(dir)
+	removed := []string{}
+	validMain := map[string]bool{}
+	var used int64
+	var warnings []string
 	for _, e := range ents {
 		id, ok := strings.CutSuffix(e.Name(), ".json")
 		if !ok {
@@ -345,58 +525,36 @@ func Clean(dir string, days int, maxBytes int64, maxCount int, keep string) []st
 			continue
 		}
 		if !reID.MatchString(id) {
+			used += fi.Size()
 			continue
 		}
-		if !finished(dir, id, fi) {
-			continue
-		}
-		files = append(files, f{id, fi.ModTime(), fi.Size()})
-		total += fi.Size()
-	}
-	sort.Slice(files, func(i, j int) bool { return files[i].mod.Before(files[j].mod) }) // 最旧的在前
-	count := len(files)
-	removed := []string{}
-	for _, x := range files {
-		if keep != "" && x.id == keep {
-			continue
-		}
-		old := days > 0 && time.Since(x.mod) > time.Duration(days)*24*time.Hour
-		big := maxBytes > 0 && total > maxBytes
-		many := maxCount > 0 && count > maxCount
-		if !old && !big && !many {
-			continue
-		}
-		if os.Remove(filepath.Join(dir, x.id+".json")) == nil {
-			os.Remove(summaryFile(dir, x.id))
-			removed = append(removed, x.id)
-			total -= x.size
-			count--
-		}
-	}
-	return removed
-}
-
-// CleanAll 只删除已经结束的任务。
-func CleanAll(dir string) int {
-	historyMu.Lock()
-	defer historyMu.Unlock()
-	ents, _ := os.ReadDir(dir)
-	n := 0
-	for _, e := range ents {
-		id, ok := strings.CutSuffix(e.Name(), ".json")
-		if !ok || !reID.MatchString(id) {
-			continue
-		}
-		fi, err := e.Info()
-		if err != nil || !finished(dir, id, fi) {
+		kind := classifyRecord(dir, id, fi)
+		if kind != recordFinished {
+			used += fi.Size()
+			if kind == recordRunning {
+				validMain[id] = true
+			}
 			continue
 		}
 		if os.Remove(filepath.Join(dir, e.Name())) == nil {
-			os.Remove(summaryFile(dir, id))
-			n++
+			if rerr := os.Remove(summaryFile(dir, id)); rerr != nil && !os.IsNotExist(rerr) {
+				warnings = append(warnings, id+".json")
+			}
+			removed = append(removed, id)
+		} else {
+			used += fi.Size()
+			validMain[id] = true
 		}
 	}
-	return n
+	warnings = append(warnings, pruneSummaries(dir, validMain)...)
+	if maxBytes > 0 {
+		sumBytes := summaryBytes(dir)
+		if used+sumBytes > maxBytes && sumBytes > 0 && used <= maxBytes {
+			_, evictWarns := evictSummaries(dir)
+			warnings = append(warnings, evictWarns...)
+		}
+	}
+	return removed, warnings
 }
 
 // RelinkConfig 配置文件移动了：把 from 的任务改记成 to。返回改了几个。

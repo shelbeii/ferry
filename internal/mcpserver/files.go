@@ -6,13 +6,13 @@ import (
 	"fmt"
 	"os"
 	"path"
-	"path/filepath"
 	"time"
 
 	"github.com/captain/ferry/internal/ai"
 	"github.com/captain/ferry/internal/config"
 	"github.com/captain/ferry/internal/engine"
 	"github.com/captain/ferry/internal/proto"
+	"github.com/captain/ferry/internal/remote"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -40,7 +40,8 @@ type filesPreviewIn struct {
 
 type filesDownloadIn struct {
 	targetIn
-	Paths []string `json:"paths" jsonschema:"服务器上的文件或目录（绝对路径）"`
+	Paths     []string `json:"paths" jsonschema:"服务器上的文件（绝对路径）"`
+	KeepPaths bool     `json:"keepPaths,omitempty" jsonschema:"在下载目录中保留远程目录层级"`
 }
 
 type appToolIn struct {
@@ -152,7 +153,7 @@ func (s *server) addFileTools(m *mcp.Server) {
 
 	addTool(s, m, &mcp.Tool{Name: "files_download", Title: "下载文件到本机",
 		Description: "把服务器上的文件下载到运行 Ferry 的这台电脑的 Ferry 数据目录下的 downloads/<时间>/ 里（不会覆盖任何东西），" +
-			"返回本机路径；只支持单个文件、每个不超过 200 MiB（目录和更大的文件请在 Ferry 桌面版里下载，下载下来的文件可以直接打开看）。" +
+			"返回 mappings 中每个 remote 对应的实际 local 路径，同批重名自动编号。每个文件不超过 200 MiB，目录和大文件请在桌面版下载。" +
 			"超过「设置 → 存储」中的保留天数或容量上限会自动清理最旧的下载。",
 		Annotations: readOnly},
 		logged(s, "files_download", func(ctx context.Context, in filesDownloadIn) (any, error) {
@@ -200,24 +201,17 @@ func (s *server) addFileTools(m *mcp.Server) {
 					return nil, fmt.Errorf("这批文件合计 %.1f MiB，超过「设置 → 存储 → MCP 下载的文件」的容量上限（%d MB）：请先清理已下载文件或调大上限，或用 Ferry 桌面版下载",
 						float64(totalBytes)/(1<<20), stCfg.MCP.DownloadMaxMB)
 				}
-				baseDir := DownloadsDir()
-				stamp := time.Now().Format("20060102-150405")
-				dir := filepath.Join(baseDir, stamp)
-				for i := 2; ; i++ {
-					if _, err := os.Stat(dir); os.IsNotExist(err) {
-						break
-					}
-					dir = filepath.Join(baseDir, fmt.Sprintf("%s-%d", stamp, i))
-				}
-				if err := os.MkdirAll(dir, 0o700); err != nil {
+				dir, err := engine.NewDownloadDir(DownloadsDir())
+				if err != nil {
 					return nil, err
 				}
-				if err := e.Download(t, in.Paths, dir, false); err != nil {
+				mappings, err := e.DownloadWithOptions(t, in.Paths, dir, remote.DownloadOptions{KeepPaths: in.KeepPaths})
+				if err != nil {
 					_ = os.RemoveAll(dir)
 					return nil, err
 				}
 				CleanDownloads(stCfg.MCP.DownloadKeepDays, maxBytes, dir)
-				return map[string]any{"dir": dir, "paths": in.Paths, "bytes": totalBytes}, nil
+				return map[string]any{"dir": dir, "paths": in.Paths, "bytes": totalBytes, "mappings": mappings}, nil
 			})
 		}))
 

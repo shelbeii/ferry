@@ -274,30 +274,61 @@ func (c *FileClient) RemoveAll(p string) error {
 	return fileErr("删除", p, s.RemoveAll(p))
 }
 
-// ExistsRemote 这些路径里已经存在的（上传前检查会不会覆盖）。
-func (c *FileClient) ExistsRemote(paths []string) ([]string, error) {
+// ExistsRemote 这些路径里已经存在的（上传前检查会不会覆盖），支持 ctx 取消。
+func (c *FileClient) ExistsRemote(ctx context.Context, paths []string) ([]string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return nil, ErrCanceled
+	}
 	s, err := c.sftpClient()
 	if err != nil {
 		return nil, err
 	}
+	stopScan := c.watchScan(ctx, s)
+	defer stopScan()
 	found := make([]bool, len(paths))
 	var firstErr error
 	var errMu sync.Mutex
-	eachLimit(len(paths), 32, func(i int) {
-		_, lerr := s.Lstat(paths[i])
-		if lerr == nil {
-			found[i] = true
-			return
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 32)
+loop:
+	for i := range paths {
+		select {
+		case <-ctx.Done():
+			break loop
+		case sem <- struct{}{}:
 		}
-		// 连接断开等传输层故障不能静默当成「文件不存在」
-		if !errors.Is(lerr, os.ErrNotExist) && !errors.Is(lerr, os.ErrPermission) {
-			errMu.Lock()
-			if firstErr == nil {
-				firstErr = fileErr("检查文件", paths[i], lerr)
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if ctx.Err() != nil {
+				return
 			}
-			errMu.Unlock()
-		}
-	})
+			_, lerr := s.Lstat(paths[idx])
+			if lerr == nil {
+				found[idx] = true
+				return
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			// 连接断开等传输层故障不能静默当成「文件不存在」
+			if !errors.Is(lerr, os.ErrNotExist) && !errors.Is(lerr, os.ErrPermission) {
+				errMu.Lock()
+				if firstErr == nil {
+					firstErr = fileErr("检查文件", paths[idx], lerr)
+				}
+				errMu.Unlock()
+			}
+		}(i)
+	}
+	wg.Wait()
+	if ctx.Err() != nil {
+		return nil, ErrCanceled
+	}
 	if firstErr != nil {
 		return nil, firstErr
 	}
@@ -343,8 +374,41 @@ func eachLimit(n, limit int, fn func(i int)) {
 // TransferProgress 传输进度：当前文件（相对路径）、全部已传字节、全部字节。
 type TransferProgress func(file string, done, total int64)
 
-// UploadTree 把本机的文件、文件夹（整个）传到远程目录 dir 下；同名的覆盖（保留原来的权限）。
+// CheckUploadNames 在确认覆盖或写入前拒绝同批重名及越界路径（如 .. 或文件系统根目录），覆盖选项只针对传输前已有的文件。
+func CheckUploadNames(locals []string) error {
+	seen := make(map[string]bool, len(locals))
+	for _, local := range locals {
+		if strings.TrimSpace(local) == "" {
+			return fmt.Errorf("上传路径不能为空")
+		}
+		clean := filepath.Clean(local)
+		if clean == "." {
+			if seen["."] {
+				return fmt.Errorf("本批上传有多个同名项 %q，请改名或分开上传", ".")
+			}
+			seen["."] = true
+			continue
+		}
+		name := filepath.Base(clean)
+		if name == ".." || name == "." || name == "/" || name == `\` || name == string(filepath.Separator) || clean == filepath.VolumeName(clean)+string(filepath.Separator) || clean == filepath.VolumeName(clean) {
+			return fmt.Errorf("不支持直接上传上级目录或根目录 %q", local)
+		}
+		if seen[name] {
+			return fmt.Errorf("本批上传有多个同名项 %q，请改名或分开上传", name)
+		}
+		seen[name] = true
+	}
+	return nil
+}
+
+// UploadTree 把本机的文件、文件夹（整个）传到远程目录 dir 下。
 func (c *FileClient) UploadTree(ctx context.Context, locals []string, dir string, overwrite bool, progress TransferProgress) error {
+	if ctx.Err() != nil {
+		return ErrCanceled
+	}
+	if err := CheckUploadNames(locals); err != nil {
+		return err
+	}
 	scan := scanProgress(ctx, progress)
 	if err := scan(0); err != nil {
 		return err
@@ -360,6 +424,11 @@ func (c *FileClient) UploadTree(ctx context.Context, locals []string, dir string
 	}
 	var items []item
 	var total int64
+	// 选择当前目录和另一条路径时，顶层名称不同，展开后仍可能写入同一项。
+	var destinations map[string]bool
+	if len(locals) > 1 {
+		destinations = make(map[string]bool)
+	}
 	for _, l := range locals {
 		if ctx.Err() != nil {
 			return ErrCanceled
@@ -373,8 +442,15 @@ func (c *FileClient) UploadTree(ctx context.Context, locals []string, dir string
 			if err != nil {
 				return err
 			}
-			rel, _ := filepath.Rel(base, p)
-			it := item{local: p, remote: path.Join(dir, filepath.ToSlash(rel)), dir: d.IsDir()}
+			rel, err := filepath.Rel(base, p)
+			if err != nil {
+				return err
+			}
+			relSlash := filepath.ToSlash(rel)
+			if relSlash == ".." || strings.HasPrefix(relSlash, "../") {
+				return fmt.Errorf("上传路径越出目标目录：%s", p)
+			}
+			it := item{local: p, remote: path.Join(dir, relSlash), dir: d.IsDir()}
 			if !d.IsDir() {
 				if !d.Type().IsRegular() {
 					return nil // 链接、设备等跳过
@@ -385,6 +461,12 @@ func (c *FileClient) UploadTree(ctx context.Context, locals []string, dir string
 				}
 				it.size = fi.Size()
 				total += it.size
+			}
+			if destinations != nil {
+				if destinations[it.remote] {
+					return fmt.Errorf("本批上传有多个同名项 %q，请改名或分开上传", it.remote)
+				}
+				destinations[it.remote] = true
 			}
 			items = append(items, it)
 			return nil
@@ -515,7 +597,7 @@ func (t *transfer) result(parent context.Context) error {
 	return fmt.Errorf("已完成 %s；其余项未全部处理：%w", list, err)
 }
 
-// DownloadTree 把远程的文件、目录（整个）下载到本机目录 dir 下；同名的覆盖。先写 .part，完整后改名。
+// DownloadTree 下载远程文件、目录，默认不覆盖已有项。
 func (c *FileClient) DownloadTree(ctx context.Context, remotes []string, dir string, progress TransferProgress) error {
 	return c.DownloadTreeWithOverwrite(ctx, remotes, dir, false, progress)
 }
@@ -548,7 +630,43 @@ func (names downloadNames) reserve(parent, name string, directory bool) (string,
 	}
 }
 
-func (c *FileClient) DownloadTreeWithOverwrite(ctx context.Context, remotes []string, dir string, overwrite bool, progress TransferProgress) (result error) {
+func (c *FileClient) DownloadTreeWithOverwrite(ctx context.Context, remotes []string, dir string, overwrite bool, progress TransferProgress) error {
+	_, err := c.DownloadTreeWithOptions(ctx, remotes, dir, DownloadOptions{Overwrite: overwrite}, progress)
+	return err
+}
+
+type DownloadOptions struct {
+	Overwrite    bool
+	KeepPaths    bool
+	SkipExisting bool
+}
+
+// DownloadMapping 按选择顺序返回根项和发生改名的子项，不为大目录复制每个文件的路径。
+type DownloadMapping struct {
+	Remote  string `json:"remote"`
+	Local   string `json:"local"`
+	Renamed bool   `json:"renamed,omitempty"`
+	Skipped bool   `json:"skipped,omitempty"`
+}
+
+type DownloadConflict struct{ Names []string }
+
+func (e *DownloadConflict) Error() string {
+	return "下载目标已存在：" + strings.Join(e.Names, "、")
+}
+
+func (c *FileClient) DownloadTreeWithOptions(ctx context.Context, remotes []string, dir string, opts DownloadOptions, progress TransferProgress) ([]DownloadMapping, error) {
+	if opts.SkipExisting && opts.Overwrite {
+		return nil, errors.New("跳过已有项与覆盖不能同时选择")
+	}
+	var mappings []DownloadMapping
+	if err := c.downloadTree(ctx, remotes, dir, opts, progress, &mappings); err != nil {
+		return nil, err
+	}
+	return mappings, nil
+}
+
+func (c *FileClient) downloadTree(ctx context.Context, remotes []string, dir string, opts DownloadOptions, progress TransferProgress, mappings *[]DownloadMapping) (result error) {
 	scan := scanProgress(ctx, progress)
 	if err := scan(0); err != nil {
 		return err
@@ -570,33 +688,193 @@ func (c *FileClient) DownloadTreeWithOverwrite(ctx context.Context, remotes []st
 		size          int64
 		dir           bool
 		existed       bool
+		parent        bool // 保留远程路径时的中间目录，可以复用已有的真实目录
+		renamed       bool
 	}
 	var items []item
 	var total int64
 	names := downloadNames{}
-	for _, r := range remotes {
+	var conflicts []string
+	parentsByPath := map[string]string{"/": dir}
+	parentRenamedByPath := map[string]bool{"/": false}
+	rootParent := func(r string) (string, bool, error) {
+		if !opts.KeepPaths {
+			return dir, false, nil
+		}
+		if !path.IsAbs(r) {
+			return "", false, errors.New("保留远程目录需要绝对路径")
+		}
+		remoteParent, localParent, renamed := "/", dir, false
+		for _, part := range strings.Split(strings.Trim(path.Dir(r), "/"), "/") {
+			if part == "" {
+				continue
+			}
+			remoteParent = path.Join(remoteParent, part)
+			if cached, ok := parentsByPath[remoteParent]; ok {
+				localParent = cached
+				renamed = renamed || parentRenamedByPath[remoteParent]
+				continue
+			}
+			next, err := names.reserve(localParent, part, true)
+			if err != nil {
+				return "", false, err
+			}
+			if st, err := os.Lstat(next); err == nil {
+				if !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
+					return "", false, fmt.Errorf("下载目录冲突 %s", next)
+				}
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return "", false, err
+			}
+			items = append(items, item{local: next, dir: true, parent: true})
+			renamed = renamed || filepath.Base(next) != part
+			parentsByPath[remoteParent] = next
+			parentRenamedByPath[remoteParent] = renamed
+			localParent = next
+		}
+		return localParent, renamed, nil
+	}
+	// KeepPaths 模式下严格保持原始选择顺序，同时跳过重复路径与已被同批选中父目录（含目录软链）覆盖的子路径。
+	ordered := make([]string, len(remotes))
+	selected := make(map[string]bool, len(remotes))
+	for i, r := range remotes {
+		clean := path.Clean(r)
+		if r == "" || clean == "." || clean == "/" {
+			return fmt.Errorf("不能下载根目录 %q", r)
+		}
+		if opts.KeepPaths && !path.IsAbs(clean) {
+			return errors.New("保留远程目录需要绝对路径")
+		}
+		ordered[i] = clean
+		selected[clean] = true
+	}
+	coveredDirs := map[string]bool{}
+	seenKeep := map[string]bool{}
+	dirCache := map[string]bool{}
+	isSelectedDir := func(p string) (bool, error) {
+		if v, ok := dirCache[p]; ok {
+			return v, nil
+		}
+		lst, err := s.Lstat(p)
+		if err != nil {
+			return false, fileErr("读取", p, err)
+		}
+		st := lst
+		if lst.Mode()&fs.ModeSymlink != 0 {
+			st, err = s.Stat(p)
+			if err != nil {
+				return false, fileErr("读取", p, err)
+			}
+		}
+		v := st.IsDir()
+		dirCache[p] = v
+		return v, nil
+	}
+	isCoveredByDir := func(p string) (bool, error) {
+		if !opts.KeepPaths {
+			return false, nil
+		}
+		for d := range coveredDirs {
+			if p == d || strings.HasPrefix(p, d+"/") {
+				return true, nil
+			}
+		}
+		for anc := path.Dir(p); anc != p && anc != "." && anc != "/"; anc = path.Dir(anc) {
+			if !selected[anc] {
+				continue
+			}
+			ok, err := isSelectedDir(anc)
+			if err != nil {
+				return false, err
+			}
+			if ok {
+				return true, nil
+			}
+		}
+		return false, nil
+	}
+	for _, r := range ordered {
 		if ctx.Err() != nil {
 			return ErrCanceled
 		}
-		r = path.Clean(r)
+		if opts.KeepPaths {
+			if seenKeep[r] {
+				continue
+			}
+			covered, cerr := isCoveredByDir(r)
+			if cerr != nil {
+				return cerr
+			}
+			if covered {
+				continue
+			}
+			seenKeep[r] = true
+		}
 		if err := scan(len(items) + 1); err != nil {
 			return err
 		}
-		st, err := s.Stat(r)
+		lst, err := s.Lstat(r)
 		if err != nil {
 			return fileErr("读取", r, err)
 		}
-		root, err := names.reserve(dir, path.Base(r), st.IsDir())
+		st := lst
+		walkRoot := r
+		if lst.Mode()&fs.ModeSymlink != 0 {
+			st, err = s.Stat(r)
+			if err != nil {
+				return fileErr("读取", r, err)
+			}
+			if st.IsDir() {
+				realDir, rerr := s.RealPath(r)
+				if rerr != nil {
+					return fileErr("读取", r, rerr)
+				}
+				walkRoot = path.Clean(realDir)
+			}
+		}
+		if !st.IsDir() && !st.Mode().IsRegular() {
+			return fmt.Errorf("不支持下载特殊文件 %s", r)
+		}
+		base, parentRenamed, err := rootParent(r)
 		if err != nil {
 			return err
 		}
+		root, err := names.reserve(base, path.Base(r), st.IsDir())
+		if err != nil {
+			return err
+		}
+		mapping := DownloadMapping{Remote: r, Local: root, Renamed: parentRenamed || filepath.Base(root) != path.Base(r)}
+		if st.IsDir() && opts.KeepPaths {
+			coveredDirs[r] = true
+			parentsByPath[r] = root
+			parentRenamedByPath[r] = mapping.Renamed
+		}
+		if !opts.Overwrite {
+			if _, err := os.Lstat(root); err == nil {
+				if opts.SkipExisting {
+					mapping.Skipped = true
+					*mappings = append(*mappings, mapping)
+				} else {
+					rel, _ := filepath.Rel(dir, root)
+					conflicts = append(conflicts, rel)
+				}
+				continue
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+		*mappings = append(*mappings, mapping)
 		if !st.IsDir() {
 			items = append(items, item{remote: r, local: root, size: st.Size()})
 			total += st.Size()
 			continue
 		}
-		parents := map[string]string{r: root}
-		w := s.Walk(r)
+		parents := map[string]string{walkRoot: root}
+		walkPrefix := walkRoot
+		if !strings.HasSuffix(walkPrefix, "/") {
+			walkPrefix += "/"
+		}
+		w := s.Walk(walkRoot)
 		for ctx.Err() == nil && w.Step() {
 			if err := scan(len(items) + 1); err != nil {
 				return err
@@ -608,35 +886,48 @@ func (c *FileClient) DownloadTreeWithOverwrite(ctx context.Context, remotes []st
 				return fileErr("读取", w.Path(), err)
 			}
 			fi := w.Stat()
-			local := root
-			if w.Path() != r {
-				parent, ok := parents[path.Dir(w.Path())]
-				if !ok {
-					return fmt.Errorf("下载目录结构异常 %s", w.Path())
-				}
-				local, err = names.reserve(parent, path.Base(w.Path()), fi.IsDir())
-				if err != nil {
-					return err
-				}
-				if fi.IsDir() {
-					parents[w.Path()] = local
+			wp := w.Path()
+			displayRemote := wp
+			if walkRoot != r {
+				if wp == walkRoot {
+					displayRemote = r
+				} else if rel, ok := strings.CutPrefix(wp, walkPrefix); ok {
+					displayRemote = path.Join(r, rel)
 				}
 			}
-			it := item{remote: w.Path(), local: local}
+			var size int64
+			isDir := fi.IsDir()
 			switch {
-			case fi.IsDir():
-				it.dir = true
+			case isDir:
 			case fi.Mode()&fs.ModeSymlink != 0:
-				// 目录里的链接：指向文件的照常下载，指向目录的跳过（避免绕圈）
-				t, err := s.Stat(w.Path())
-				if err != nil || !t.Mode().IsRegular() {
+				// 目录里的链接：指向文件的照常下载，指向目录或失效链接跳过（避免绕圈与无效占位）
+				t, serr := s.Stat(wp)
+				if serr != nil || !t.Mode().IsRegular() {
 					continue
 				}
-				it.size = t.Size()
+				size = t.Size()
 			case !fi.Mode().IsRegular():
 				continue
 			default:
-				it.size = fi.Size()
+				size = fi.Size()
+			}
+			local := root
+			if wp != walkRoot {
+				parent, ok := parents[path.Dir(wp)]
+				if !ok {
+					return fmt.Errorf("下载目录结构异常 %s", displayRemote)
+				}
+				local, err = names.reserve(parent, path.Base(wp), isDir)
+				if err != nil {
+					return err
+				}
+				if isDir {
+					parents[wp] = local
+				}
+			}
+			it := item{remote: wp, local: local, dir: isDir, size: size, renamed: wp != walkRoot && filepath.Base(local) != path.Base(wp)}
+			if it.renamed {
+				*mappings = append(*mappings, DownloadMapping{Remote: displayRemote, Local: it.local, Renamed: true})
 			}
 			total += it.size
 			items = append(items, it)
@@ -647,6 +938,12 @@ func (c *FileClient) DownloadTreeWithOverwrite(ctx context.Context, remotes []st
 	scanning = false
 	if ctx.Err() != nil {
 		return ErrCanceled
+	}
+	if len(conflicts) > 0 {
+		return &DownloadConflict{Names: conflicts}
+	}
+	if progress != nil {
+		progress(fmt.Sprintf("扫描完成，共 %d 项", len(items)), 0, total)
 	}
 	for i := range items {
 		it := &items[i]
@@ -661,7 +958,7 @@ func (c *FileClient) DownloadTreeWithOverwrite(ctx context.Context, remotes []st
 			return err
 		}
 		it.existed = true
-		if !overwrite || it.dir != st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
+		if (!opts.Overwrite && !it.parent) || it.dir != st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("下载目标已存在或类型冲突 %s，请改名或选择其他目录", it.local)
 		}
 	}
@@ -737,14 +1034,32 @@ func (c *FileClient) downloadFile(ctx context.Context, remotePath, local string,
 	if ctx.Err() != nil {
 		return n, ErrCanceled
 	}
-	commit := os.Link
 	if overwrite {
-		commit = os.Rename
+		err = os.Rename(tmp, local)
+	} else {
+		err = commitNewDownload(tmp, local)
 	}
-	if err := commit(tmp, local); err != nil {
+	if err != nil {
 		return n, err
 	}
 	return n, nil
+}
+
+// 新文件只允许独占提交。优先使用同目录无覆盖移动（不依赖硬链接），
+// 旧内核或文件系统不支持时再试硬链接。两者都不可用也不能退回会覆盖的 Rename。
+func commitNewDownload(tmp, local string) error {
+	moveErr := moveNewDownload(tmp, local)
+	if moveErr == nil {
+		return nil
+	}
+	if errors.Is(moveErr, os.ErrExist) {
+		return &os.PathError{Op: "下载", Path: local, Err: moveErr}
+	}
+	err := os.Link(tmp, local)
+	if err == nil || errors.Is(err, os.ErrExist) {
+		return err
+	}
+	return fmt.Errorf("无法无覆盖保存到 %s，请检查写入权限以及文件系统是否支持无覆盖移动或硬链接（移动失败：%v）：%w", local, moveErr, err)
 }
 
 type progressWriter struct {
@@ -840,11 +1155,15 @@ func walkUpload(ctx context.Context, root string, visit fs.WalkDirFunc) error {
 
 func scanProgress(ctx context.Context, progress TransferProgress) func(int) error {
 	var last time.Time
+	firstItem := true
 	return func(count int) error {
 		if ctx.Err() != nil {
 			return ErrCanceled
 		}
-		if progress != nil && (count <= 1 || time.Since(last) > 150*time.Millisecond) {
+		if progress != nil && (last.IsZero() || firstItem && count > 0 || time.Since(last) > 150*time.Millisecond) {
+			if count > 0 {
+				firstItem = false
+			}
 			progress(fmt.Sprintf("扫描中，已发现 %d 项", count), 0, 0)
 			last = time.Now()
 		}

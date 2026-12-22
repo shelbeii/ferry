@@ -15,7 +15,7 @@ import (
 	"github.com/captain/ferry/internal/proto"
 )
 
-// BackupOptions run / list / restore / delete / download / verify / retry-upload 时：哪一项、哪个文件。
+// BackupOptions 指定备份项、文件及恢复或补传决策所需的确认信息。
 type BackupOptions struct {
 	Name         string
 	File         string
@@ -25,10 +25,12 @@ type BackupOptions struct {
 	ExpectedSHA  string
 	RestoreID    string
 	RetryPolicy  string
+	ConfirmLocal string
 }
 
 // Backup 数据备份：status 查看、on 打开（之后服务器上按时备份）、off 关闭、run 现在备份、list 列出备份文件、
-// verify 校验备份完整性、retry-upload 补传失败的异地备份、restore 恢复（先自动备份一份现在的）、delete 删掉一份、remote 列出传到异地的、fetch 把异地的一份取回服务器。
+// verify 校验备份完整性、retry-upload 补传失败的异地备份、keep-local 放弃一份补传、
+// restore 恢复（先自动备份一份现在的）、delete 删掉一份、remote 列出传到异地的、fetch 把异地的一份取回服务器。
 func (e *Engine) Backup(target, action string, o BackupOptions) (proto.BackupStatus, error) {
 	var out proto.BackupStatus
 	t, err := e.File.Target(target)
@@ -36,13 +38,18 @@ func (e *Engine) Backup(target, action string, o BackupOptions) (proto.BackupSta
 		return out, err
 	}
 	if what, mutating := map[string]string{
-		"restore": "恢复备份",
-		"delete":  "删除备份",
-		"run":     "执行备份",
-		"on":      "开启定时备份",
-		"off":     "关闭定时备份",
+		"restore":    "恢复备份",
+		"delete":     "删除备份",
+		"keep-local": "放弃异地补传",
+		"run":        "执行备份",
+		"on":         "开启定时备份",
+		"off":        "关闭定时备份",
 	}[action]; mutating {
 		if err := e.checkDeployer(t, what); err != nil {
+			return out, err
+		}
+	} else if action == "retry-upload" && o.RetryPolicy != "" {
+		if err := e.checkDeployer(t, "批准异地备份策略迁移"); err != nil {
 			return out, err
 		}
 	}
@@ -50,14 +57,20 @@ func (e *Engine) Backup(target, action string, o BackupOptions) (proto.BackupSta
 	if err != nil {
 		return out, err
 	}
-	spec := proto.BackupSpec{RetryPolicy: o.RetryPolicy, Action: action, Project: e.File.Project, Target: t.Name, Host: t.Host, Items: items, Name: o.Name, File: o.File, Force: o.Force && o.RestoreID != "", ExpectedSHA: o.ExpectedSHA, RestoreID: o.RestoreID, IncludeFiles: o.IncludeFiles}
+	spec := proto.BackupSpec{RetryPolicy: o.RetryPolicy, ConfirmLocal: o.ConfirmLocal, Action: action, Project: e.File.Project, Target: t.Name, Host: t.Host, Items: items, Name: o.Name, File: o.File, Force: o.Force && o.RestoreID != "", ExpectedSHA: o.ExpectedSHA, RestoreID: o.RestoreID, IncludeFiles: o.IncludeFiles}
 	id, err := e.backupIdentity(&spec, o.Identity)
 	if err != nil {
 		return out, err
 	}
 	err = e.withSession(target, []string{}, func(s *session, _ []proto.AppSpec) error {
-		if (action == "restore" || action == "delete") && !e.Yes {
+		if (action == "restore" || action == "delete" || action == "keep-local" || (action == "retry-upload" && o.RetryPolicy != "")) && !e.Yes {
 			prompt := fmt.Sprintf("删掉 %s 上的备份 %s？", t.Name, o.File)
+			if action == "keep-local" {
+				prompt = fmt.Sprintf("确认不再补传 %s 上的 %s/%s？未确认异地送达，现有本地文件将按保留策略轮换，可能被删除。", t.Name, o.Name, o.File)
+			}
+			if action == "retry-upload" {
+				prompt = fmt.Sprintf("确认批准 %s 上的待补传备份迁移到新的异地策略并继续补传？", t.Name)
+			}
 			if action == "restore" {
 				prompt = fmt.Sprintf("用 %s 恢复 %s@%s？现在的数据会被换成备份里的（恢复前会先自动备份一份现在的）", o.File, o.Name, t.Name)
 				if o.Force {

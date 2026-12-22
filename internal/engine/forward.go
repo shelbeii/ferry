@@ -58,13 +58,17 @@ type ForwardInfo struct {
 	Since      time.Time `json:"since"`
 	Active     int       `json:"active"` // 正在转发的连接
 	Draining   bool      `json:"draining,omitempty"`
+	Failure    string    `json:"failure,omitempty"`
+	failedAt   time.Time
+	owner      *forward
 }
 
 const forwardIdle = 30 * time.Minute
 
 var forwards = struct {
 	sync.Mutex
-	m map[string]*forward
+	m        map[string]*forward
+	failures []ForwardInfo
 }{m: map[string]*forward{}}
 
 type forward struct {
@@ -78,15 +82,18 @@ type forward struct {
 	// open 重新连服务器（到服务器的连接断了时）：用的是不跟随请求取消的 Engine
 	open func() (*Tunnel, error)
 
-	reopen   sync.Mutex
-	mu       sync.Mutex
-	tn       *Tunnel
-	addr     string // 解析好的服务器那边的地址
-	active   int
-	last     time.Time
-	closed   bool
-	draining bool
-	streams  map[*forwardStream]struct{}
+	reopen     sync.Mutex
+	mu         sync.Mutex
+	tn         *Tunnel
+	addr       string // 解析好的服务器那边的地址
+	active     int
+	last       time.Time
+	closed     bool
+	draining   bool
+	done       chan struct{}
+	failure    string
+	httpServer *http.Server
+	streams    map[*forwardStream]struct{}
 }
 
 func (s ForwardSpec) kind() string {
@@ -206,12 +213,7 @@ func (e *Engine) OpenForward(spec ForwardSpec) (*ForwardInfo, error) {
 		}
 	}
 	f.ln, f.local = ln, ln.Addr().(*net.TCPAddr).Port
-	forwards.Lock()
-	if old := forwards.m[key]; old != nil && old != f {
-		go old.close()
-	}
-	forwards.m[key] = f
-	forwards.Unlock()
+	f.register()
 	if spec.VHost != "" {
 		safe.Go("网站转发", f.serveHTTP)
 	} else {
@@ -279,12 +281,7 @@ func (e *Engine) OpenReverseForward(target, remoteHost string, remotePort int, l
 		since:      time.Now(),
 		last:       time.Now(),
 	}
-	forwards.Lock()
-	if old := forwards.m[key]; old != nil && old != f {
-		go old.close()
-	}
-	forwards.m[key] = f
-	forwards.Unlock()
+	f.register()
 	safe.Go("反向端口转发", f.serveReverse)
 	safe.Go("端口转发空闲关闭", f.reap)
 	return f.info(), nil
@@ -348,8 +345,54 @@ func (f *forward) track(c net.Conn, cancel context.CancelFunc) (net.Conn, error)
 	return s, nil
 }
 
-func (f *forward) listenerDone() {
+// register 在启动监听前创建独立的结束信号。重开同一地址不能继承上次失败。
+func (f *forward) register() {
+	f.done = make(chan struct{})
+	forwards.Lock()
+	old := forwards.m[f.key]
+	forwards.m[f.key] = f
+	forgetFailureLocked(f.id)
+	forwards.Unlock()
+	if old != nil && old != f {
+		go old.close()
+	}
+}
+
+func forgetFailureLocked(id string) {
+	for i, info := range forwards.failures {
+		if info.ID == id {
+			forwards.failures = append(forwards.failures[:i], forwards.failures[i+1:]...)
+			return
+		}
+	}
+}
+
+// Wait 等待本次打开的隧道结束。前台命令取消只关闭原实例，不误关后来重开的同名隧道。
+func (info *ForwardInfo) Wait(ctx context.Context) error {
+	f := info.owner
+	if f == nil || f.done == nil {
+		return errors.New("没有可等待的隧道")
+	}
+	select {
+	case <-ctx.Done():
+		f.close()
+		<-f.done
+	case <-f.done:
+	}
+	if f.failure != "" {
+		return errors.New(f.failure)
+	}
+	return nil
+}
+
+func (f *forward) listenerDone(err error) {
 	f.mu.Lock()
+	if !f.closed && !f.draining {
+		f.failure = "隧道监听异常结束"
+		if err != nil {
+			f.failure += "：" + err.Error()
+		}
+	}
 	wait := f.draining && f.active > 0
 	f.mu.Unlock()
 	if !wait {
@@ -357,10 +400,12 @@ func (f *forward) listenerDone() {
 	}
 }
 func (f *forward) accept(handle func(context.Context, net.Conn)) {
-	defer f.listenerDone()
+	var listenerErr error
+	defer func() { f.listenerDone(listenerErr) }()
 	for {
 		conn, err := f.ln.Accept()
 		if err != nil {
+			listenerErr = err
 			return
 		}
 		ctx, cancel := context.WithCancel(context.Background())
@@ -447,12 +492,7 @@ func (e *Engine) OpenSocksForward(target string, localPort int) (*ForwardInfo, e
 	}
 	f.ln = ln
 	f.local = ln.Addr().(*net.TCPAddr).Port
-	forwards.Lock()
-	if old := forwards.m[key]; old != nil && old != f {
-		go old.close()
-	}
-	forwards.m[key] = f
-	forwards.Unlock()
+	f.register()
 	safe.Go("SOCKS5 动态转发", f.serveSocks)
 	safe.Go("端口转发空闲关闭", f.reap)
 	return f.info(), nil
@@ -717,7 +757,8 @@ func (l trackedListener) Accept() (net.Conn, error) {
 }
 
 func (f *forward) serveHTTP() {
-	defer f.listenerDone()
+	var listenerErr error
+	defer func() { f.listenerDone(listenerErr) }()
 	vhost := f.spec.VHost
 	scheme := "http"
 	if f.spec.TLS {
@@ -775,8 +816,12 @@ func (f *forward) serveHTTP() {
 	srv := &http.Server{
 		Handler:           h,
 		ReadHeaderTimeout: 30 * time.Second,
+		IdleTimeout:       90 * time.Second,
 	}
-	srv.Serve(trackedListener{f.ln, f})
+	f.mu.Lock()
+	f.httpServer = srv
+	f.mu.Unlock()
+	listenerErr = srv.Serve(trackedListener{f.ln, f})
 	tr.CloseIdleConnections()
 }
 
@@ -821,12 +866,11 @@ func (f *forward) idle() bool {
 func (f *forward) reap() {
 	t := time.NewTicker(time.Minute)
 	defer t.Stop()
-	for range t.C {
-		f.mu.Lock()
-		closed := f.closed
-		f.mu.Unlock()
-		if closed {
+	for {
+		select {
+		case <-f.done:
 			return
+		case <-t.C:
 		}
 		if f.idle() {
 			f.close()
@@ -846,6 +890,13 @@ func (f *forward) close() {
 	for c := range f.streams {
 		streams = append(streams, c)
 	}
+	var failed *ForwardInfo
+	if f.failure != "" {
+		failed = f.infoLocked()
+		failed.Active = 0
+		failed.owner = nil
+		failed.failedAt = time.Now()
+	}
 	tn := f.tn
 	f.tn = nil
 	f.mu.Unlock()
@@ -861,13 +912,26 @@ func (f *forward) close() {
 	forwards.Lock()
 	if forwards.m[f.key] == f {
 		delete(forwards.m, f.key)
+		if failed != nil {
+			forwards.failures = append(forwards.failures, *failed)
+			if len(forwards.failures) > 32 {
+				forwards.failures = forwards.failures[1:]
+			}
+		}
 	}
 	forwards.Unlock()
+	if f.done != nil {
+		close(f.done)
+	}
 }
 
 func (f *forward) info() *ForwardInfo {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	return f.infoLocked()
+}
+
+func (f *forward) infoLocked() *ForwardInfo {
 	server := ""
 	if f.tn != nil {
 		server = f.tn.Label()
@@ -884,20 +948,38 @@ func (f *forward) info() *ForwardInfo {
 		Since:      f.since,
 		Active:     f.active,
 		Draining:   f.draining,
+		Failure:    f.failure,
+		owner:      f,
 	}
 }
 
 // Forwards 开着的转发。
-func Forwards() []ForwardInfo {
+func Forwards() []ForwardInfo { return ListForwards(false) }
+
+// ListForwards 可附带最近 10 分钟的监听故障，供界面区别异常退出与主动关闭。
+func ListForwards(includeFailed bool) []ForwardInfo {
 	forwards.Lock()
 	list := make([]*forward, 0, len(forwards.m))
 	for _, f := range forwards.m {
 		list = append(list, f)
 	}
-	forwards.Unlock()
 	out := make([]ForwardInfo, 0, len(list))
+	if includeFailed {
+		for _, info := range forwards.failures {
+			if time.Since(info.failedAt) < 10*time.Minute {
+				out = append(out, info)
+			}
+		}
+	}
+	forwards.Unlock()
 	for _, f := range list {
-		out = append(out, *f.info())
+		f.mu.Lock()
+		if !f.closed {
+			info := f.infoLocked()
+			info.owner = nil
+			out = append(out, *info)
+		}
+		f.mu.Unlock()
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Local != out[j].Local {
@@ -948,7 +1030,12 @@ func DrainForward(id string) error {
 	}
 	f.draining = true
 	empty := f.active == 0
+	srv := f.httpServer
 	f.mu.Unlock()
+	if srv != nil {
+		// 立即关闭空闲的 HTTP/1.1 连接，在途响应完成后不再复用连接。
+		srv.SetKeepAlivesEnabled(false)
+	}
 	if empty {
 		f.close()
 	} else {

@@ -46,7 +46,8 @@ var sharedUploads = newUploadQueue()
 // 主连接也算一路。每路至多 32 个 32 KiB 包；小文件在同一主连接串行，
 // pkg/sftp 每文件至多 64 个包。按上界预留，断流时先释放再退避、重新排队。
 func (q *uploadQueue) run(ctx context.Context, streams int, small bool, send func() error) error {
-	window := int64(streams) << 20
+	streams = min(max(1, streams), multiUploadStreamCap)
+	window := min(max(int64(1<<20), int64(streams)<<20), multiUploadBytes)
 	if small {
 		streams, window = 1, 2<<20
 	}
@@ -222,6 +223,12 @@ func (e *Engine) connectAndPreflightAll(plans []*targetPlan, mode string, cont b
 	for i, p := range plans {
 		if err := errs[i]; err != nil {
 			if shouldAbortContinue(err) || !cont {
+				for j, fp := range plans {
+					if ferr := errs[j]; ferr != nil {
+						e.emitTargetState(fp.t.Name, "failed", ferr.Error())
+						(&targetReporter{Reporter: e.Rep, target: fp.t.Name}).Error("连接或预检失败：%v", ferr)
+					}
+				}
 				return err
 			}
 			if p.s != nil {
@@ -233,7 +240,7 @@ func (e *Engine) connectAndPreflightAll(plans []*targetPlan, mode string, cont b
 				firstErr = fmt.Errorf("%s：%w", p.t.Name, err)
 			}
 			e.emitTargetState(p.t.Name, "failed", err.Error())
-			e.Rep.Error("%s 连接或预检失败（%v），按配置忽略失败，继续其余服务器", p.t.Name, err)
+			(&targetReporter{Reporter: e.Rep, target: p.t.Name}).Error("连接或预检失败（%v），按配置忽略失败，继续其余服务器", err)
 			continue
 		}
 		healthy++
@@ -317,16 +324,28 @@ func (e *Engine) fixPermsAll(plans []*targetPlan, cont bool) error {
 	}
 	if len(todo) == 1 {
 		p := todo[0]
-		e.Rep.Step("自动修正 %s 上的问题（权限、运行用户）", p.t.Name)
-		pf, err := e.preflight(p.s, p.items, agentFixApply)
+		ec := e
+		if len(plans) > 1 {
+			cp := *e
+			prog := &mergedProgress{rep: e.Rep, done: []int64{0}, total: []int64{0}}
+			defer prog.finish()
+			cp.Rep = &targetReporter{Reporter: e.Rep, target: p.t.Name, prog: prog}
+			ec = &cp
+			defer p.s.useEngine(&cp)()
+		}
+		ec.Rep.Step("自动修正 %s 上的问题（权限、运行用户）", p.t.Name)
+		pf, err := ec.preflight(p.s, p.items, agentFixApply)
 		if err != nil {
+			ec.emitTargetState(p.t.Name, "failed", err.Error())
 			if cont && !shouldAbortContinue(err) && countHealthy(plans) > 1 {
 				p.failed = err
 				p.s.close()
 				p.s = nil
-				e.emitTargetState(p.t.Name, "failed", err.Error())
-				e.Rep.Error("%s 自动修正权限失败（%v），按配置忽略失败，继续其余服务器", p.t.Name, err)
+				ec.Rep.Error("自动修正权限失败（%v），按配置忽略失败，继续其余服务器", err)
 				return nil
+			}
+			if len(plans) > 1 {
+				ec.Rep.Error("自动修正权限失败：%v", err)
 			}
 			return err
 		}
@@ -342,6 +361,7 @@ func (e *Engine) fixPermsAll(plans []*targetPlan, cont bool) error {
 		defer safe.Recover("修正权限 "+p.t.Name, &errs[i])
 		ec := *e
 		ec.Rep = &targetReporter{Reporter: e.Rep, target: p.t.Name, prog: prog, i: i}
+		defer p.s.useEngine(&ec)()
 		pf, err := ec.preflight(p.s, p.items, agentFixApply)
 		if err != nil {
 			errs[i] = err
@@ -355,6 +375,12 @@ func (e *Engine) fixPermsAll(plans []*targetPlan, cont bool) error {
 	for i, p := range todo {
 		if err := errs[i]; err != nil {
 			if shouldAbortContinue(err) || !cont {
+				for j, fp := range todo {
+					if ferr := errs[j]; ferr != nil {
+						e.emitTargetState(fp.t.Name, "failed", ferr.Error())
+						(&targetReporter{Reporter: e.Rep, target: fp.t.Name}).Error("自动修正权限失败：%v", ferr)
+					}
+				}
 				return err
 			}
 			p.failed = err
@@ -366,7 +392,7 @@ func (e *Engine) fixPermsAll(plans []*targetPlan, cont bool) error {
 				firstErr = fmt.Errorf("%s：%w", p.t.Name, err)
 			}
 			e.emitTargetState(p.t.Name, "failed", err.Error())
-			e.Rep.Error("%s 自动修正权限失败（%v），按配置忽略失败，继续其余服务器", p.t.Name, err)
+			(&targetReporter{Reporter: e.Rep, target: p.t.Name}).Error("自动修正权限失败（%v），按配置忽略失败，继续其余服务器", err)
 		}
 	}
 	if countHealthy(plans) == 0 && firstErr != nil {
@@ -389,11 +415,32 @@ func (e *Engine) installRuntimesAll(plans []*targetPlan, cont bool) error {
 	}
 	if len(todo) == 1 {
 		p := todo[0]
-		e.emitTargetState(p.t.Name, "runtime", "安装运行环境")
-		if err := e.installRuntimes(p); err != nil {
-			return fmt.Errorf("%s：%w", p.t.Name, err)
+		ec := e
+		if len(plans) > 1 {
+			cp := *e
+			prog := &mergedProgress{rep: e.Rep, done: []int64{0}, total: []int64{0}}
+			defer prog.finish()
+			cp.Rep = &targetReporter{Reporter: e.Rep, target: p.t.Name, prog: prog}
+			ec = &cp
+			defer p.s.useEngine(&cp)()
 		}
-		if err := e.installNginx(p); err != nil {
+		ec.emitTargetState(p.t.Name, "runtime", "安装运行环境")
+		err := ec.installRuntimes(p)
+		if err == nil {
+			err = ec.installNginx(p)
+		}
+		if err != nil {
+			ec.emitTargetState(p.t.Name, "failed", err.Error())
+			if cont && !shouldAbortContinue(err) && countHealthy(plans) > 1 {
+				p.failed = err
+				p.s.close()
+				p.s = nil
+				ec.Rep.Error("安装运行环境失败（%v），按配置忽略失败，继续其余服务器", err)
+				return nil
+			}
+			if len(plans) > 1 {
+				ec.Rep.Error("安装运行环境失败：%v", err)
+			}
 			return fmt.Errorf("%s：%w", p.t.Name, err)
 		}
 		return nil
@@ -401,31 +448,72 @@ func (e *Engine) installRuntimesAll(plans []*targetPlan, cont bool) error {
 
 	// 1. 先本机去重下载全部缺失的 JDK 与 Nginx 包
 	seenJDK := map[string]bool{}
+	failedJDK := map[string]error{}
 	seenNginx := map[string]bool{}
+	var downloadErr error
+	markDownloadFailed := func(p *targetPlan, err error) error {
+		e.emitTargetState(p.t.Name, "failed", err.Error())
+		if !cont || shouldAbortContinue(err) {
+			(&targetReporter{Reporter: e.Rep, target: p.t.Name}).Error("安装运行环境失败：%v", err)
+			return fmt.Errorf("%s：%w", p.t.Name, err)
+		}
+		p.failed = err
+		if p.s != nil {
+			p.s.close()
+			p.s = nil
+		}
+		if downloadErr == nil {
+			downloadErr = fmt.Errorf("%s：%w", p.t.Name, err)
+		}
+		(&targetReporter{Reporter: e.Rep, target: p.t.Name}).Error("安装运行环境失败（%v），按配置忽略失败，继续其余服务器", err)
+		return nil
+	}
+	var readyTodo []*targetPlan
 	for _, p := range todo {
 		arch := jdk.ArchOf(p.s.arch)
+		var targetErr error
 		for _, pn := range p.needPins {
 			if pn.have != "" {
 				continue
 			}
 			k := fmt.Sprintf("pin|%s|%s", pn.version, arch)
+			if ferr := failedJDK[k]; ferr != nil {
+				targetErr = ferr
+				break
+			}
 			if seenJDK[k] {
 				continue
 			}
 			seenJDK[k] = true
 			if _, err := e.jdkPackage(p.s, pn.java, pn.version); err != nil {
-				return fmt.Errorf("%s：%w", p.t.Name, err)
+				failedJDK[k] = err
+				targetErr = err
+				break
 			}
 		}
-		for _, n := range p.needRuntimes {
-			k := fmt.Sprintf("java|%d|%s", n, arch)
-			if seenJDK[k] {
-				continue
+		if targetErr == nil {
+			for _, n := range p.needRuntimes {
+				k := fmt.Sprintf("java|%d|%s", n, arch)
+				if ferr := failedJDK[k]; ferr != nil {
+					targetErr = ferr
+					break
+				}
+				if seenJDK[k] {
+					continue
+				}
+				seenJDK[k] = true
+				if _, err := e.jdkPackage(p.s, n, ""); err != nil {
+					failedJDK[k] = err
+					targetErr = err
+					break
+				}
 			}
-			seenJDK[k] = true
-			if _, err := e.jdkPackage(p.s, n, ""); err != nil {
-				return fmt.Errorf("%s：%w", p.t.Name, err)
+		}
+		if targetErr != nil {
+			if err := markDownloadFailed(p, targetErr); err != nil {
+				return err
 			}
+			continue
 		}
 		ngxArch := nginxrt.ArchOf(p.s.arch)
 		for _, l := range p.needNginx {
@@ -440,6 +528,14 @@ func (e *Engine) installRuntimesAll(plans []*targetPlan, cont bool) error {
 				e.Rep.Warn("下载 nginx %s 失败：%v", orStable(series), err)
 			}
 		}
+		readyTodo = append(readyTodo, p)
+	}
+	todo = readyTodo
+	if len(todo) == 0 {
+		if countHealthy(plans) == 0 && downloadErr != nil {
+			return downloadErr
+		}
+		return nil
 	}
 
 	// 2. 并行上传安装到各目标
@@ -452,6 +548,7 @@ func (e *Engine) installRuntimesAll(plans []*targetPlan, cont bool) error {
 		ec := *e
 		ec.Rep = &targetReporter{Reporter: e.Rep, target: p.t.Name, prog: prog, i: i}
 		ec.uploadStreamLimit = uploadStreamBudget(e.uploadStreams(p.t), len(todo))
+		defer p.s.useEngine(&ec)()
 		ec.emitTargetState(p.t.Name, "runtime", "安装运行环境")
 		if err := ec.installRuntimes(p); err != nil {
 			errs[i] = err
@@ -468,6 +565,12 @@ func (e *Engine) installRuntimesAll(plans []*targetPlan, cont bool) error {
 	for i, p := range todo {
 		if err := errs[i]; err != nil {
 			if shouldAbortContinue(err) || !cont {
+				for j, fp := range todo {
+					if ferr := errs[j]; ferr != nil {
+						e.emitTargetState(fp.t.Name, "failed", ferr.Error())
+						(&targetReporter{Reporter: e.Rep, target: fp.t.Name}).Error("安装运行环境失败：%v", ferr)
+					}
+				}
 				return fmt.Errorf("%s：%w", p.t.Name, err)
 			}
 			p.failed = err
@@ -479,7 +582,7 @@ func (e *Engine) installRuntimesAll(plans []*targetPlan, cont bool) error {
 				firstErr = fmt.Errorf("%s：%w", p.t.Name, err)
 			}
 			e.emitTargetState(p.t.Name, "failed", err.Error())
-			e.Rep.Error("%s 安装运行环境失败（%v），按配置忽略失败，继续其余服务器", p.t.Name, err)
+			(&targetReporter{Reporter: e.Rep, target: p.t.Name}).Error("安装运行环境失败（%v），按配置忽略失败，继续其余服务器", err)
 		}
 	}
 	if countHealthy(plans) == 0 && firstErr != nil {
@@ -602,7 +705,7 @@ type uploaded struct {
 
 // uploadAll 同时上传到各目标（每台用自己的连接）：网络慢、服务器多时省下的时间最多。
 // 只有一台时照常输出；多台时各台的输出前面带上服务器名，进度合成一个（各台加起来），并自适应分配每台上传流数避免连接风暴。
-func (e *Engine) uploadAll(plans []*targetPlan, id string, git DeployGit, tmp string, delta bool) []uploaded {
+func (e *Engine) uploadAll(plans []*targetPlan, multiTarget bool, id string, git DeployGit, tmp string, delta bool) []uploaded {
 	out := make([]uploaded, len(plans))
 	started := time.Now()
 	if len(plans) == 0 {
@@ -610,11 +713,21 @@ func (e *Engine) uploadAll(plans []*targetPlan, id string, git DeployGit, tmp st
 	}
 	if len(plans) == 1 {
 		p := plans[0]
-		e.emitTargetState(p.t.Name, "uploading", "上传产物")
-		req, up, total, err := e.upload(p.s, p.items, id, git, filepath.Join(tmp, p.t.Name), delta)
+		ec := e
+		if multiTarget {
+			cp := *e
+			prog := &mergedProgress{rep: e.Rep, done: []int64{0}, total: []int64{0}}
+			defer prog.finish()
+			cp.Rep = &targetReporter{Reporter: e.Rep, target: p.t.Name, prog: prog}
+			ec = &cp
+			defer p.s.useEngine(&cp)()
+		}
+		ec.emitTargetState(p.t.Name, "uploading", "上传产物")
+		req, up, total, err := ec.upload(p.s, p.items, id, git, filepath.Join(tmp, p.t.Name), delta)
 		out[0] = uploaded{req: req, up: up, total: total, delta: delta, started: started, err: err}
 		if err != nil {
-			e.emitTargetState(p.t.Name, "failed", err.Error())
+			ec.emitTargetState(p.t.Name, "failed", err.Error())
+			ec.Rep.Error("上传失败：%v", err)
 		}
 		return out
 	}
@@ -632,11 +745,13 @@ func (e *Engine) uploadAll(plans []*targetPlan, id string, git DeployGit, tmp st
 		ec.Rep = &targetReporter{Reporter: e.Rep, target: p.t.Name, prog: prog, i: i}
 		ec.uploadStreamLimit = uploadStreamBudget(e.uploadStreams(p.t), len(plans))
 		ec.dockerSave = dockerCache
+		defer p.s.useEngine(&ec)()
 		ec.emitTargetState(p.t.Name, "uploading", "上传产物")
 		req, up, total, err := ec.upload(p.s, p.items, id, git, filepath.Join(tmp, p.t.Name), delta)
 		out[i] = uploaded{req: req, up: up, total: total, delta: delta, started: started, err: err}
 		if err != nil {
 			ec.emitTargetState(p.t.Name, "failed", err.Error())
+			ec.Rep.Error("上传失败：%v", err)
 		}
 	})
 	prog.finish()
@@ -660,19 +775,29 @@ type targetReporter struct {
 	i      int
 }
 
+func (r *targetReporter) message(kind string, fallback func(string, ...any), format string, args ...any) {
+	msg := r.target + "：" + fmt.Sprintf(format, args...)
+	if em := unwrapTargetStateEmitter(r.Reporter); em != nil {
+		em.Emit(kind, map[string]any{"target": r.target, "msg": msg})
+		return
+	}
+	fallback("%s", msg)
+}
 func (r *targetReporter) Step(format string, args ...any) {
-	r.Reporter.Step("%s：%s", r.target, fmt.Sprintf(format, args...))
+	r.message("step", r.Reporter.Step, format, args...)
 }
 func (r *targetReporter) Info(format string, args ...any) {
-	r.Reporter.Info("%s：%s", r.target, fmt.Sprintf(format, args...))
+	r.message("info", r.Reporter.Info, format, args...)
 }
 func (r *targetReporter) Warn(format string, args ...any) {
-	r.Reporter.Warn("%s：%s", r.target, fmt.Sprintf(format, args...))
+	r.message("warn", r.Reporter.Warn, format, args...)
 }
 func (r *targetReporter) Error(format string, args ...any) {
-	r.Reporter.Error("%s：%s", r.target, fmt.Sprintf(format, args...))
+	r.message("error", r.Reporter.Error, format, args...)
 }
-func (r *targetReporter) Progress(_ string, done, total int64) { r.prog.set(r.i, done, total) }
+func (r *targetReporter) Progress(label string, done, total int64) {
+	r.prog.set(r.i, label, done, total)
+}
 
 // Event agent 报的事件：应用名后面带上服务器（hk@e2e-a），没有应用的写在说明前面。
 func (r *targetReporter) Event(target string, ev proto.Event) {
@@ -693,7 +818,7 @@ type mergedProgress struct {
 	last        time.Time
 }
 
-func (m *mergedProgress) set(i int, done, total int64) {
+func (m *mergedProgress) set(i int, label string, done, total int64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.done[i], m.total[i] = done, total
@@ -707,7 +832,11 @@ func (m *mergedProgress) set(i int, done, total int64) {
 		t += m.total[j]
 	}
 	if t > 0 && d < t {
-		m.rep.Progress(fmt.Sprintf("%d 台服务器", len(m.done)), d, t)
+		msg := fmt.Sprintf("%d 台服务器", len(m.done))
+		if len(m.done) == 1 && label != "" {
+			msg = label
+		}
+		m.rep.Progress(msg, d, t)
 	}
 }
 

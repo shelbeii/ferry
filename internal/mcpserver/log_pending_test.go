@@ -91,3 +91,45 @@ func TestCallLogContention(t *testing.T) {
 		t.Fatal(paths, err)
 	}
 }
+
+func TestCorruptPendingLogQuarantinedWithoutBlocking(t *testing.T) {
+	logHome(t)
+	if err := os.MkdirAll(pendingLogDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// 写入两条损坏的暂存文件（非法 JSON + 缺 recordId）和一条合法暂存文件。
+	if err := os.WriteFile(filepath.Join(pendingLogDir(), "001-bad.json"), []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pendingLogDir(), "002-noid.json"), []byte(`{"tool":"x","ok":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	good := `{"recordId":"rec-good-1","time":"2026-12-22T01:00:00Z","tool":"deploy","ok":true}`
+	if err := os.WriteFile(filepath.Join(pendingLogDir(), "003-good.json"), []byte(good+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	page := Calls(CallFilter{}, 0, 20)
+	if page.Err != nil {
+		t.Fatalf("损坏暂存文件不应阻断 Calls：%v", page.Err)
+	}
+	if page.Merged != 1 || page.Total != 1 || toolOf(page.Items[0]) != "deploy" {
+		t.Fatalf("合法暂存应正常合并：%+v", page)
+	}
+	if page.Corrupt != 2 || !strings.Contains(page.Warning, "pending/corrupt/") {
+		t.Fatalf("应报告隔离 2 条损坏暂存与告警：%+v", page)
+	}
+	if paths, err := pendingLogs(); err != nil || len(paths) != 0 {
+		t.Fatalf("pending 目录应已清空：%v %v", paths, err)
+	}
+	corruptEnts, err := os.ReadDir(pendingCorruptDir())
+	if err != nil || len(corruptEnts) != 2 {
+		t.Fatalf("pending/corrupt 应保留 2 个隔离文件：%v %v", corruptEnts, err)
+	}
+	// 后续写入与清理也应保持完全畅通。
+	writeLog(callEntry{Time: time.Now(), Tool: "after_corrupt", OK: true})
+	n, err := TryCleanLog(0, 0, true)
+	if err != nil || n != 2 {
+		t.Fatalf("清理不应被损坏文件阻断：n=%d err=%v", n, err)
+	}
+}

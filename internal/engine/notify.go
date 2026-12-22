@@ -147,7 +147,7 @@ func (e *Engine) buildDeployNotifyJobs(plannedTargets []string, reports []*Deplo
 		for _, a := range r.Apps {
 			na := notify.App{Name: a.App, Result: a.Result, Msg: mask.Text(a.Msg)}
 			if g := r.AppGit[a.App]; r.Git.Commit == "" && g.Commit != "" {
-				na.Commit, na.Branch, na.Dirty = strings.TrimSuffix(g.Short(), "*"), g.Branch, g.Dirty
+				na.Commit, na.Branch, na.Dirty = g.ShortHash(), g.Branch, g.Dirty
 			}
 			ts.Apps = append(ts.Apps, na)
 			ts.OK = ts.OK && a.Result == "OK"
@@ -229,7 +229,7 @@ func (e *Engine) buildDeployNotifyJobs(plannedTargets []string, reports []*Deplo
 			if rec.report != nil {
 				ev.Release = rec.report.Release
 				if rec.report.Git.Commit != "" {
-					ev.Commit, ev.Branch, ev.Dirty = strings.TrimSuffix(rec.report.Git.Short(), "*"), rec.report.Git.Branch, rec.report.Git.Dirty
+					ev.Commit, ev.Branch, ev.Dirty = rec.report.Git.ShortHash(), rec.report.Git.Branch, rec.report.Git.Dirty
 				}
 			}
 			jobs = append(jobs, notifyJob{target: ch, event: ev})
@@ -263,7 +263,7 @@ func (e *Engine) buildDeployNotifyJobs(plannedTargets []string, reports []*Deplo
 					ev.Release = rec.report.Release
 				}
 				if rec.report.Git.Commit != "" {
-					c := strings.TrimSuffix(rec.report.Git.Short(), "*")
+					c := rec.report.Git.ShortHash()
 					if !commitInit {
 						commitInit = true
 						commonCommit, commonBranch, commonDirty = c, rec.report.Git.Branch, rec.report.Git.Dirty

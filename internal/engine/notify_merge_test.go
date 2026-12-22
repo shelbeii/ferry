@@ -80,6 +80,34 @@ func TestBuildDeployNotifyJobsMergesPerChannel(t *testing.T) {
 	}
 }
 
+func TestDeployNotificationKeepsCommitMachineReadable(t *testing.T) {
+	e := &Engine{File: &config.File{Project: "demo", Targets: map[string]*config.Target{
+		"a": {Name: "a"}, "b": {Name: "b"},
+	}}, Rep: &logRep{}}
+	g := gitinfo.Info{Commit: "abcdef123456", Branch: "main", Dirty: true, Unverified: "附带文件"}
+	channels := []notify.Target{{Channel: settings.NotifyChannel{ID: "all", Kind: "dingtalk"}}}
+	a := &DeployReport{Target: "a", Git: g, Apps: []proto.AppOutcome{{App: "api", Result: "OK"}}}
+	b := &DeployReport{Target: "b", Git: g, Apps: a.Apps}
+	event := func(reports ...*DeployReport) notify.Event {
+		t.Helper()
+		jobs := e.buildDeployNotifyJobs(nil, reports, time.Second, nil, channels)
+		if len(jobs) != 1 {
+			t.Fatalf("通知条数 %d", len(jobs))
+		}
+		return jobs[0].event
+	}
+	for _, ev := range []notify.Event{event(a), event(a, b)} {
+		if ev.Commit != "abcdef12" || !ev.Dirty {
+			t.Errorf("通知提交号 %q dirty=%v", ev.Commit, ev.Dirty)
+		}
+	}
+	a.Git = gitinfo.Info{}
+	a.AppGit = DeployGit{"api": g}
+	if ev := event(a); len(ev.Apps) != 1 || ev.Apps[0].Commit != "abcdef12" || !ev.Apps[0].Dirty {
+		t.Fatalf("应用提交号 %+v", ev.Apps)
+	}
+}
+
 func TestNotifyDeploySendsSingleDingTalkRequestForMultiTargets(t *testing.T) {
 	var mu sync.Mutex
 	var bodies []map[string]any

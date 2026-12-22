@@ -23,3 +23,21 @@ func TestSQLImportHistoryFiltered(t *testing.T) {
 		t.Fatal(result, err)
 	}
 }
+
+func TestSQLHistoryStopReasonAllowlist(t *testing.T) {
+	for _, code := range []string{"copy-end", "timeout", "canceled", "read", "gzip", "truncated", "PRIVATE"} {
+		dir := t.TempDir()
+		r := Record{ID: "sql-01", Operation: "db import-sql", Status: Failed, Error: "PRIVATE", Detail: json.RawMessage(`{"attempted":2,"lastSuccessfulStatement":1,"stopReason":"` + code + `","raw":"PRIVATE"}`)}
+		if err := Save(dir, &r); err != nil {
+			t.Fatal(err)
+		}
+		got, err := Load(dir, r.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := json.Marshal(got)
+		if bytes.Contains(b, []byte("PRIVATE")) || !bytes.Contains(got.Detail, []byte(`"lastSuccessfulStatement":1`)) || (code != "PRIVATE") != bytes.Contains(got.Detail, []byte(`"stopReason":"`+code+`"`)) {
+			t.Fatalf("code=%s %s", code, b)
+		}
+	}
+}

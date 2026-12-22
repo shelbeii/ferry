@@ -72,10 +72,10 @@ apps:
 	if _, ok := g.Common(); ok {
 		t.Fatal("两个应用不是同一个提交")
 	}
-	if s := g.Short(); !strings.HasPrefix(s, "api ") || !strings.HasSuffix(s, "web 不在 git 里") {
+	if s := g.Short(); !strings.HasPrefix(s, "api ") || !strings.HasSuffix(s, "web 来源未核实") {
 		t.Fatalf("Short：%s", s)
 	}
-	if d := g.Describe(); len(d) != 2 || !strings.HasPrefix(d[0], "代码（api）：main 分支") || d[1] != "代码（web）：不在 git 仓库里，看不到提交" {
+	if d := g.Describe(); len(d) != 2 || !strings.HasPrefix(d[0], "代码（api）：main 分支") || !strings.HasPrefix(d[1], "代码（web）：来源未核实") {
 		t.Fatalf("Describe：%v", d)
 	}
 

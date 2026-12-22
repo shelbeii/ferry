@@ -46,6 +46,43 @@ func TestReviewProtectRunningAndRecoverTargets(t *testing.T) {
 	}
 }
 
+func TestCleanProtectedUsage(t *testing.T) {
+	dir := t.TempDir()
+	for _, r := range []*Record{rec("active-001", Running, 1), rec("finish-001", OK, 2)} {
+		if err := Save(dir, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, used := Usage(dir)
+	for _, limit := range []int64{0, used} {
+		res := CleanWithUsage(dir, 0, limit, 0, "")
+		if len(res.Removed) != 0 || res.Bytes != used || res.OverLimit {
+			t.Fatalf("limit=%d used=%d result=%+v", limit, used, res)
+		}
+	}
+	held := CleanWithUsage(dir, 0, 1, 0, "finish-001")
+	if len(held.Removed) != 0 || !held.OverLimit {
+		t.Fatal(held)
+	}
+	// 当总占用（运行中 + 已结束）略超上限时，必须优先清理已结束任务以回到配额以内。
+	res := CleanWithUsage(dir, 0, used-1, 0, "")
+	n, left := Usage(dir)
+	if n != 1 || res.Bytes != left || res.OverLimit || len(res.Removed) != 1 || res.Removed[0] != "finish-001" {
+		t.Fatalf("expected finish-001 pruned to get back under quota: n=%d left=%d res=%+v", n, left, res)
+	}
+	// 当上限小于受保护的运行中任务本身时，仍保持受保护并报告 OverLimit。
+	resOver := CleanWithUsage(dir, 0, 1, 0, "")
+	if !resOver.OverLimit || resOver.RunningCount != 1 || len(resOver.Removed) != 0 {
+		t.Fatalf("expected protected running task to keep OverLimit: %+v", resOver)
+	}
+	if _, err := List(dir, true); err != nil {
+		t.Fatal(err)
+	}
+	if res := CleanWithUsage(dir, 0, 1, 0, ""); res.OverLimit || res.Bytes != 0 {
+		t.Fatal(res)
+	}
+}
+
 func TestReviewTaskSummaryRebuild(t *testing.T) {
 	dir := t.TempDir()
 	r := rec("cached-01", OK, 1)

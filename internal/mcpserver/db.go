@@ -520,7 +520,7 @@ func prepareDBBatch(r *approve.Request, st settings.Settings, pool *engine.Pool,
 	fillDBBatch(r, resolved)
 
 	// 并行用 EXPLAIN 估算每个目标库的影响行数（共享 5 秒上限、最多 6 并发，避免多库时拖慢弹窗）
-	if (commonKind == dbx.MySQL || commonKind == dbx.Postgres) && len(dbx.EstimateCandidates(commonKind, r.Stmts)) > 0 {
+	if (commonKind == dbx.MySQL || commonKind == dbx.Postgres || commonKind == dbx.Kingbase) && len(dbx.EstimateCandidates(commonKind, r.Stmts)) > 0 {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		sem := make(chan struct{}, 6)
@@ -567,7 +567,7 @@ func estimateDBRows(st settings.Settings, cn *dbx.Conn, database string, stmts [
 }
 
 func estimateDBRowsCtx(ctx context.Context, st settings.Settings, cn *dbx.Conn, database string, stmts []string, pool *engine.Pool, getenv func(string) string) (string, int64) {
-	if (cn.Kind != dbx.MySQL && cn.Kind != dbx.Postgres) || len(dbx.EstimateCandidates(cn.Kind, stmts)) == 0 {
+	if (cn.Kind != dbx.MySQL && cn.Kind != dbx.Postgres && cn.Kind != dbx.Kingbase) || len(dbx.EstimateCandidates(cn.Kind, stmts)) == 0 {
 		return "", 0
 	}
 	e := &engine.Engine{Rep: quiet{}, Settings: st, AcceptNewHostKey: st.Connect.AcceptNewHostKey, Pool: pool, Ctx: ctx, Getenv: getenv, DisableAgentInstall: true}

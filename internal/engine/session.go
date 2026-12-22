@@ -330,7 +330,7 @@ func (c *conn) releaseSudoFiles(f *remote.FileClient) func(failed bool) {
 			c.sudoSftpMu.Lock()
 			if c.sudoSftp == f {
 				c.sudoSftpUsers--
-				if failed || (c.c != nil && !c.c.Alive()) {
+				if failed || !f.Alive() || (c.c != nil && !c.c.Alive()) {
 					if c.sudoSftpTimer != nil {
 						c.sudoSftpTimer.Stop()
 						c.sudoSftpTimer = nil
@@ -986,7 +986,11 @@ func (s *session) auditLocal(cmd string, req *proto.Request, r *proto.Result) {
 	}
 	var err error
 	if r.RC != proto.CodeOK {
-		err = errors.New(r.Msg)
+		msg := r.Msg
+		if r.AuditErr != "" {
+			msg = r.AuditErr
+		}
+		err = errors.New(msg)
 	}
 	entry := s.auditEntry(kind, object, detail, err)
 	if cmd == "swinstall" && req.Install != nil {

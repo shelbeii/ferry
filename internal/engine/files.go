@@ -560,7 +560,7 @@ func (e *Engine) MoveFiles(target string, sources []string, dstDir string) error
 		for i, src := range sources {
 			dsts[i] = path.Join(dstDir, path.Base(path.Clean(src)))
 		}
-		exist, err := c.ExistsRemote(dsts)
+		exist, err := c.ExistsRemote(e.ctx(), dsts)
 		if err != nil {
 			return err
 		}
@@ -752,7 +752,7 @@ func (e *Engine) RemoveFiles(target string, paths []string) error {
 			return nil
 		}
 		// 没删干净（没权限），或这个账号不能执行命令（只开了 SFTP）：用 SFTP 删剩下的，出错时说清楚是哪个
-		left, err := c.ExistsRemote(paths)
+		left, err := c.ExistsRemote(e.ctx(), paths)
 		if err != nil {
 			return err
 		}
@@ -767,9 +767,49 @@ func (e *Engine) RemoveFiles(target string, paths []string) error {
 
 // Upload 把本机的文件、文件夹传到远程目录 dir；overwrite 为 false 时同名的先报出来（ExistsError）。
 func (e *Engine) Upload(target string, locals []string, dir string, overwrite bool) error {
+	if err := remote.CheckUploadNames(locals); err != nil {
+		return err
+	}
+	var names []string
+	seenDest := map[string]bool{}
+	addDest := func(name string) error {
+		dst := path.Join(dir, name)
+		if seenDest[dst] {
+			return fmt.Errorf("本批上传有多个同名项 %q，请改名或分开上传", name)
+		}
+		seenDest[dst] = true
+		names = append(names, dst)
+		return nil
+	}
 	for _, l := range locals {
-		if _, err := os.Stat(l); err != nil {
+		clean := filepath.Clean(l)
+		if clean == "." {
+			if _, err := os.Stat(clean); err != nil {
+				return fmt.Errorf("本机没有 %s", l)
+			}
+			ents, rerr := os.ReadDir(clean)
+			if rerr != nil {
+				return rerr
+			}
+			for _, ent := range ents {
+				if !ent.IsDir() && !ent.Type().IsRegular() {
+					continue
+				}
+				if err := addDest(ent.Name()); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		fi, err := os.Lstat(l)
+		if err != nil {
 			return fmt.Errorf("本机没有 %s", l)
+		}
+		if !fi.IsDir() && !fi.Mode().IsRegular() {
+			continue
+		}
+		if err := addDest(filepath.Base(clean)); err != nil {
+			return err
 		}
 	}
 	var size int64 = -1
@@ -781,12 +821,8 @@ func (e *Engine) Upload(target string, locals []string, dir string, overwrite bo
 		return txt
 	}
 	return e.withChangeDetail(target, "file-upload", dir, detail, func(_ *session, c *remote.FileClient) error {
-		if !overwrite {
-			var names []string
-			for _, l := range locals {
-				names = append(names, path.Join(dir, filepath.Base(l)))
-			}
-			exist, err := c.ExistsRemote(names)
+		if !overwrite && len(names) > 0 {
+			exist, err := c.ExistsRemote(e.ctx(), names)
 			if err != nil {
 				return err
 			}
@@ -805,25 +841,56 @@ func (e *Engine) Upload(target string, locals []string, dir string, overwrite bo
 
 // Download 把远程的文件、目录下载到本机目录 dir；overwrite 为 false 时同名的先报出来（ExistsError）。
 func (e *Engine) Download(target string, remotes []string, dir string, overwrite bool) error {
+	_, err := e.DownloadWithOptions(target, remotes, dir, remote.DownloadOptions{Overwrite: overwrite})
+	return err
+}
+
+// DownloadWithOptions 由同一次远端枚举决定预检、确认及最终保存名，包括目录和文件的重名规则。
+func (e *Engine) DownloadWithOptions(target string, remotes []string, dir string, opts remote.DownloadOptions) ([]remote.DownloadMapping, error) {
+	if opts.Overwrite && opts.SkipExisting {
+		return nil, errors.New("跳过已有项与覆盖不能同时选择")
+	}
 	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
-		return fmt.Errorf("本机没有文件夹 %s", dir)
+		return nil, fmt.Errorf("本机没有文件夹 %s", dir)
 	}
-	if !overwrite {
-		var exist []string
-		for _, r := range remotes {
-			if _, err := os.Lstat(filepath.Join(dir, path.Base(r))); err == nil {
-				exist = append(exist, path.Base(r))
-			}
-		}
-		if len(exist) > 0 {
-			return &ExistsError{Names: exist}
-		}
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
 	}
-	return e.withClient(target, func(c *remote.FileClient, _ *session) error {
-		return c.DownloadTreeWithOverwrite(e.ctx(), remotes, dir, overwrite, func(file string, done, total int64) {
-			e.Rep.Progress(file, done, total)
-		})
+	var mappings []remote.DownloadMapping
+	err = e.withClient(target, func(c *remote.FileClient, _ *session) error {
+		var err error
+		mappings, err = c.DownloadTreeWithOptions(e.ctx(), remotes, dir, opts, e.Rep.Progress)
+		var conflict *remote.DownloadConflict
+		if errors.As(err, &conflict) {
+			return &ExistsError{Names: conflict.Names}
+		}
+		return err
 	})
+	return mappings, err
+}
+
+// NewDownloadDir 由创建目录这一步独占名称，避免多个 AI/MCP 请求在同一秒共用目录。
+func NewDownloadDir(base string) (string, error) {
+	if err := os.MkdirAll(base, 0700); err != nil {
+		return "", err
+	}
+	stamp := time.Now().Format("20060102-150405")
+	for i := 1; ; i++ {
+		name := stamp
+		if i > 1 {
+			name = fmt.Sprintf("%s-%d", stamp, i)
+		}
+		dir := filepath.Join(base, name)
+		err := os.Mkdir(dir, 0700)
+		if errors.Is(err, os.ErrExist) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		return dir, nil
+	}
 }
 
 func baseNames(ps []string) []string {

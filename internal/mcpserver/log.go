@@ -63,12 +63,20 @@ func lockedCalls(stats *logStats, fn func()) error {
 		return fmt.Errorf("调用记录锁不可用，等待 %d 毫秒，待合并 %d 条：%w", wait, len(pending), err)
 	}
 	defer unlock()
-	n, err := mergePendingLogs()
+	n, quarantined, err := mergePendingLogs()
 	if err != nil {
 		return fmt.Errorf("合并调用记录失败：%w", err)
 	}
+	totalCorrupt := corruptPendingCount()
+	if quarantined > 0 && stats == nil {
+		fmt.Fprintf(os.Stderr, "已将 %d 条损坏的 MCP 暂存日志隔离至 %s\n", quarantined, pendingCorruptDir())
+	}
 	if stats != nil {
 		stats.Merged = n
+		stats.Corrupt = totalCorrupt
+		if totalCorrupt > 0 {
+			stats.Warning = fmt.Sprintf("已隔离 %d 条损坏的 MCP 暂存日志到 pending/corrupt/", totalCorrupt)
+		}
 	}
 	fn()
 	if stats != nil {
@@ -298,6 +306,10 @@ func TryCleanLog(days int, maxBytes int64, all bool) (int, error) {
 				return
 			}
 		}
+		if err := os.RemoveAll(pendingCorruptDir()); err != nil && !os.IsNotExist(err) {
+			opErr = err
+			return
+		}
 		n = len(rows)
 	})
 	if err != nil {
@@ -328,6 +340,18 @@ func cleanLocked(days int, maxBytes int64) (int, error) {
 		for len(keep) > 0 && size > maxBytes*9/10 {
 			size -= int64(len(keep[0])) + 1
 			keep = keep[1:]
+		}
+	}
+	if days > 0 {
+		if ents, rerr := os.ReadDir(pendingCorruptDir()); rerr == nil {
+			for _, e := range ents {
+				if !e.Type().IsRegular() {
+					continue
+				}
+				if fi, ierr := e.Info(); ierr == nil && fi.ModTime().Before(cutoff) {
+					_ = os.Remove(filepath.Join(pendingCorruptDir(), e.Name()))
+				}
+			}
 		}
 	}
 	_, oldErr := os.Stat(oldLogFile())

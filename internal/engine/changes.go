@@ -166,6 +166,9 @@ func changesFrom(gits DeployGit, rels []proto.AppReleases, local map[string]loca
 			}
 		}
 		switch {
+		case git.Unverified != "" && git.Commit == "":
+			c.Warn = true
+			c.Note = "构建来源未核实，" + git.Unverified
 		case c.Online == nil:
 			c.Note = "第一次部署"
 		case git.Commit == "":
@@ -191,6 +194,10 @@ func changesFrom(gits DeployGit, rels []proto.AppReleases, local map[string]loca
 				c.Note = fmt.Sprintf("线上有 %d 个提交本地没有（线上可能是别的分支，或别人刚部署了更新的版本）：这次部署会把它们去掉", c.Behind)
 				c.Warn = true
 			}
+		}
+		if git.Unverified != "" && git.Commit != "" {
+			c.Warn = true
+			c.Note = strings.TrimSpace(c.Note + " 构建来源未核实，" + git.Unverified)
 		}
 		if git.Dirty && c.Online != nil {
 			if c.Note != "" {
@@ -243,7 +250,11 @@ func (e *Engine) ReportChanges(target string, cs []AppChange) {
 		c := g.c
 		what := strings.Join(g.apps, "、")
 		if c.Online == nil {
-			e.Rep.Info("%s：%s（%s）", what, c.Note, target)
+			if c.Warn {
+				e.Rep.Warn("%s：%s（%s）", what, c.Note, target)
+			} else {
+				e.Rep.Info("%s：%s（%s）", what, c.Note, target)
+			}
 			continue
 		}
 		head := fmt.Sprintf("%s：线上 %s（%s %s 部署）→ 本次 %s", what, orDash(short(c.Online.Commit)),

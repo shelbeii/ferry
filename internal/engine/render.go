@@ -81,11 +81,20 @@ func runtimeBuiltinDynamic(f *config.File, t *config.Target, a *config.App) func
 			if a.Docker != nil && strings.TrimSpace(a.Docker.Build) != "" && !strings.Contains(a.Docker.Build, "${") {
 				dirs = append(dirs, existingDir(f.LocalPath(a.Docker.Build)))
 			}
-			if a.Compose != nil && len(a.Compose.File) > 0 && !strings.Contains(a.Compose.File[0], "${") {
-				dirs = append(dirs, existingDir(f.LocalPath(a.Compose.File[0])))
+			if a.Compose != nil {
+				for _, file := range a.Compose.File {
+					if !strings.Contains(file, "${") {
+						dirs = append(dirs, existingDir(f.LocalPath(file)))
+					}
+				}
 			}
 			if a.Artifact.Path != "" && !strings.Contains(a.Artifact.Path, "${") {
 				dirs = append(dirs, existingDir(f.LocalPath(a.Artifact.Path)))
+			}
+			for _, file := range a.Artifact.Files {
+				if file != nil && file.From != "" && !strings.Contains(file.From, "${") {
+					dirs = append(dirs, existingDir(f.LocalPath(file.From)))
+				}
 			}
 			if f.Dir != "" {
 				dirs = append(dirs, existingDir(f.Dir))

@@ -9,7 +9,6 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/captain/ferry/internal/ai"
 	"github.com/captain/ferry/internal/appdir"
@@ -243,13 +242,13 @@ func (e *Engine) aiFileTools(t *config.Target, change bool) []ai.Tool {
 			return toJSON(r), nil
 		},
 	}, {
-		Name: "files_download",
-		Description: "把服务器上的文件下载到用户这台电脑的 Ferry 数据目录下的 downloads/<时间>/ 里（不会覆盖任何东西），返回本机的路径；" +
-			"只支持单个文件、每个不超过 200 MiB（目录请用 Ferry 桌面版下载）。下载下来的文件用户和编程软件都能直接打开。",
-		Schema: schema(map[string]any{"paths": strList("服务器上的文件或目录（绝对路径）")}, "paths"),
+		Name:        "files_download",
+		Description: "下载服务器文件到这台电脑的 Ferry 数据目录，返回 mappings 中每个 remote 对应的实际 local 路径。同批重名自动编号。每个文件不超过 200 MiB，目录请用桌面版下载。",
+		Schema:      schema(map[string]any{"paths": strList("服务器上的文件（绝对路径）"), "keepPaths": map[string]any{"type": "boolean", "description": "在本次下载目录内保留远程目录层级"}}, "paths"),
 		Run: func(ctx context.Context, in json.RawMessage) (string, error) {
 			var a struct {
-				Paths []string `json:"paths"`
+				Paths     []string `json:"paths"`
+				KeepPaths bool     `json:"keepPaths"`
 			}
 			if err := parseArgs(in, &a); err != nil {
 				return "", err
@@ -261,16 +260,6 @@ func (e *Engine) aiFileTools(t *config.Target, change bool) []ai.Tool {
 				if err := e.CheckAIReadPath(t.Name, p); err != nil {
 					return "", err
 				}
-			}
-			dir := filepath.Join(appdir.Dir(), "downloads", time.Now().Format("20060102-150405"))
-			for i := 2; ; i++ { // 同一秒内下载两次：换个目录，不覆盖
-				if _, err := os.Stat(dir); os.IsNotExist(err) {
-					break
-				}
-				dir = filepath.Join(appdir.Dir(), "downloads", fmt.Sprintf("%s-%d", time.Now().Format("20060102-150405"), i))
-			}
-			if err := os.MkdirAll(dir, 0o700); err != nil {
-				return "", err
 			}
 			for _, p := range a.Paths {
 				st, err := e.FileSize(t.Name, p)
@@ -284,10 +273,16 @@ func (e *Engine) aiFileTools(t *config.Target, change bool) []ai.Tool {
 					return "", fmt.Errorf("%s 有 %s，超过 200 MiB：请用 Ferry 桌面版下载", p, humanBytes(st.Bytes))
 				}
 			}
-			if err := e.Download(t.Name, a.Paths, dir, false); err != nil {
+			dir, err := NewDownloadDir(filepath.Join(appdir.Dir(), "downloads"))
+			if err != nil {
 				return "", err
 			}
-			return toJSON(map[string]any{"dir": dir, "paths": a.Paths}), nil
+			mappings, err := e.DownloadWithOptions(t.Name, a.Paths, dir, remote.DownloadOptions{KeepPaths: a.KeepPaths})
+			if err != nil {
+				_ = os.RemoveAll(dir)
+				return "", err
+			}
+			return toJSON(map[string]any{"dir": dir, "paths": a.Paths, "mappings": mappings}), nil
 		},
 	}, {
 		Name:        "server_info",

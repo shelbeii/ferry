@@ -123,7 +123,7 @@ func TestFilesOverPipePooledDetectsRemoteDeathAndExistsRemoteErrors(t *testing.T
 		t.Fatal("expected Alive() to flip false when remote sftp-server dies")
 	}
 	// ExistsRemote 遇到连接断开必须报错，不能静默吞错当成文件不存在
-	if _, err := fc.ExistsRemote([]string{"treesync.env"}); err == nil {
+	if _, err := fc.ExistsRemote(context.Background(), []string{"treesync.env"}); err == nil {
 		t.Fatal("expected ExistsRemote to return connection error on dead SFTP pipe, got nil")
 	}
 }

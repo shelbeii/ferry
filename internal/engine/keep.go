@@ -153,6 +153,11 @@ func (e *Engine) SetKeep(app string, keep []*config.KeepItem) error {
 }
 
 func (e *Engine) SetKeeps(edits map[string][]*config.KeepItem) error {
+	_, err := e.SetKeepsWithReview(edits, "")
+	return err
+}
+
+func (e *Engine) SetKeepsWithReview(edits map[string][]*config.KeepItem, expectedDigest string) (string, error) {
 	resolved := make(map[string][]*config.KeepItem, len(edits))
 	for app, keep := range edits {
 		var a *config.App
@@ -162,15 +167,15 @@ func (e *Engine) SetKeeps(edits map[string][]*config.KeepItem) error {
 			}
 		}
 		if a == nil {
-			return fmt.Errorf("没有应用 %s", app)
+			return "", fmt.Errorf("没有应用 %s", app)
 		}
 		if _, err := KeepSpec(a, "", keep); err != nil {
-			return err
+			return "", err
 		}
 		if _, ok := resolved[a.Name]; ok {
-			return fmt.Errorf("应用 %s 重复", a.Name)
+			return "", fmt.Errorf("应用 %s 重复", a.Name)
 		}
 		resolved[a.Name] = keep
 	}
-	return config.SetAppsKeep(e.File.Path, resolved)
+	return config.SetAppsKeepWithReview(e.File.Path, resolved, expectedDigest, e.File.RuntimeVars)
 }

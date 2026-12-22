@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -32,54 +33,119 @@ func appGits(f *config.File, plans []*targetPlan) DeployGit {
 	out := DeployGit{}
 	for _, p := range plans {
 		for _, it := range p.items {
-			var dirs []string
-			if steps, err := build.Plan(f, p.t, []*config.App{it.app}); err == nil {
-				for _, s := range steps {
-					dirs = append(dirs, s.Workdir)
+			a := it.app
+			g := out[a.Name]
+			sawCheck := false
+			allNotRepo := true
+			unknown := func(reason string) {
+				if g.Unverified == "" {
+					g.Unverified = reason
 				}
 			}
-			if it.app.Docker != nil && strings.TrimSpace(it.app.Docker.Build) != "" {
-				if bd, err := localScope(f, p.t, it.app).Expand(it.app.Docker.Build); err == nil {
-					dirs = append(dirs, existingDir(f.LocalPath(bd)))
-				}
-			}
-			if it.app.Compose != nil && len(it.app.Compose.File) > 0 {
-				if cf, err := localScope(f, p.t, it.app).Expand(it.app.Compose.File[0]); err == nil {
-					dirs = append(dirs, existingDir(f.LocalPath(cf)))
-				}
-			}
-			dirs = append(dirs, existingDir(it.local))
-			g := out[it.app.Name]
-			for _, dir := range dirs {
+			check := func(label, dir string) {
+				sawCheck = true
 				if dir == "" {
-					continue
+					allNotRepo = false
+					unknown(label + "找不到可核实的目录")
+					return
 				}
 				x := read(dir)
+				if !x.NotRepo {
+					allNotRepo = false
+				}
+				if x.Unverified != "" {
+					unknown(label + " " + dir + " " + x.Unverified)
+				}
 				if g.Commit == "" && x.Commit != "" {
 					prior := g.Unverified
 					g = x
-					if prior != "" {
-						g.Unverified = prior
-					}
-				} else if x.Dirty && (!g.Dirty || g.Top != x.Top) {
+					g.Unverified = prior
+					g.Files = append([]string(nil), x.Files...)
+				} else if x.Dirty && g.Top != x.Top {
 					g.Dirty = true
 					for _, name := range x.Files {
-						if len(g.Files) < 20 {
-							g.Files = append(g.Files, x.Top+" "+name)
+						entry := x.Top + " " + name
+						if len(g.Files) < 20 && !slices.Contains(g.Files, entry) {
+							g.Files = append(g.Files, entry)
 						}
 					}
 				}
-				if x.Unverified != "" {
-					g.Unverified = dir + " " + x.Unverified
+			}
+			steps, err := build.Plan(f, p.t, []*config.App{a})
+			if err != nil {
+				unknown("无法解析构建步骤")
+			}
+			for _, s := range steps {
+				check("构建目录", s.Workdir)
+			}
+			checkPath := func(label, raw string) {
+				name, err := localScope(f, p.t, a).Expand(raw)
+				if err != nil || strings.TrimSpace(name) == "" {
+					unknown("无法解析" + label)
+					return
+				}
+				check(label, existingDir(f.LocalPath(name)))
+			}
+			if a.Docker != nil {
+				if strings.TrimSpace(a.Docker.Build) != "" {
+					checkPath("Docker 构建目录", a.Docker.Build)
+				} else if len(steps) == 0 {
+					unknown("使用现成镜像，没有可核实的本地 Git 构建目录")
 				}
 			}
-			if g.Commit == "" && g.Unverified == "" {
-				g.Unverified = "找不到可核实的 Git 构建目录"
+			if a.Compose != nil {
+				for _, file := range a.Compose.File {
+					checkPath("Compose 文件", file)
+				}
 			}
-			out[it.app.Name] = g
+			if it.local != "" {
+				check("产物", existingDir(it.local))
+			}
+			for _, file := range it.files {
+				check("附带文件", existingDir(file.Local))
+			}
+			if g.Commit == "" {
+				if sawCheck && allNotRepo {
+					g.NotRepo = true
+				}
+				unknown("找不到可核实的 Git 构建目录")
+			}
+			out[a.Name] = g
 		}
 	}
 	return out
+}
+
+func (e *Engine) verifyDeployGit(git DeployGit) error {
+	apps := make([]string, 0, len(git))
+	for app := range git {
+		apps = append(apps, app)
+	}
+	sort.Strings(apps)
+	for _, app := range apps {
+		src := git[app]
+		if src.Unverified != "" {
+			if e.File.Git.RequireClean {
+				return fmt.Errorf("%s 的构建来源无法核实（git.requireClean）：%s", app, src.Unverified)
+			}
+			e.Rep.Warn("%s 的构建来源无法核实：%s", app, src.Unverified)
+		}
+	}
+	repos, _ := git.Repos()
+	for _, r := range repos {
+		if !r.Dirty {
+			continue
+		}
+		where := ""
+		if len(repos) > 1 {
+			where = "（" + strings.Join(r.Apps, "、") + " 的仓库 " + r.Top + "）"
+		}
+		if e.File.Git.RequireClean {
+			return fmt.Errorf("工作区有未提交的修改%s（git.requireClean）：%s", where, strings.Join(r.Files, ", "))
+		}
+		e.Rep.Warn("工作区有未提交的修改%s，会记入部署记录（%s）", where, strings.Join(r.Files, ", "))
+	}
+	return nil
 }
 
 // repoGit 一个仓库和这次部署里用它的应用。
@@ -104,14 +170,30 @@ func (g DeployGit) Repos() (repos []repoGit, none []string) {
 		}
 		k := x.Top + "|" + x.Commit
 		if i, ok := at[k]; ok {
-			if x.Dirty && !repos[i].Dirty {
+			if x.Dirty {
 				repos[i].Dirty = true
-				repos[i].Files = x.Files
+				seen := make(map[string]bool, len(repos[i].Files))
+				for _, f := range repos[i].Files {
+					seen[f] = true
+				}
+				for _, f := range x.Files {
+					if len(repos[i].Files) >= 20 {
+						break
+					}
+					if !seen[f] {
+						seen[f] = true
+						repos[i].Files = append(repos[i].Files, f)
+					}
+				}
+			}
+			if repos[i].Unverified == "" {
+				repos[i].Unverified = x.Unverified
 			}
 			repos[i].Apps = append(repos[i].Apps, n)
 			continue
 		}
 		at[k] = len(repos)
+		x.Files = append([]string(nil), x.Files...)
 		repos = append(repos, repoGit{Info: x, Apps: []string{n}})
 	}
 	return
@@ -126,23 +208,36 @@ func (g DeployGit) Common() (gitinfo.Info, bool) {
 	return gitinfo.Info{}, false
 }
 
-// Short 一句话：一个仓库时是提交号（带 * 表示有没提交的修改）；不一样时按应用写，如「api 74684793、web 不在 git 里」。
+// Short 提交摘要。无法核实的来源须保留标记，即使同一应用有其他可读的提交。
 func (g DeployGit) Short() string {
 	if c, ok := g.Common(); ok {
 		return c.Short()
 	}
 	repos, none := g.Repos()
-	if len(repos) == 0 {
+	if len(repos) == 0 && !g.hasUnverified() {
 		return "-"
 	}
 	var parts []string
 	for _, r := range repos {
 		parts = append(parts, strings.Join(r.Apps, "、")+" "+r.Short())
 	}
-	if len(none) > 0 {
-		parts = append(parts, strings.Join(none, "、")+" 不在 git 里")
+	for _, name := range none {
+		label := "不在 git 里"
+		if g[name].Unverified != "" {
+			label = "来源未核实"
+		}
+		parts = append(parts, name+" "+label)
 	}
 	return strings.Join(parts, "，")
+}
+
+func (g DeployGit) hasUnverified() bool {
+	for _, info := range g {
+		if info.Unverified != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // Describe 确认框里给人看的几行：代码在哪个分支、哪个提交，有没有没提交的修改。
@@ -165,11 +260,22 @@ func (g DeployGit) Describe() []string {
 		}
 		out = append(out, line)
 	}
-	if len(none) > 0 {
-		if one {
-			out = append(out, "代码：不在 git 仓库里，看不到提交")
+	for _, name := range none {
+		label := "代码"
+		if !one || len(none) > 1 {
+			label += "（" + name + "）"
+		}
+		if reason := g[name].Unverified; reason != "" {
+			out = append(out, label+"：来源未核实，"+reason)
 		} else {
-			out = append(out, "代码（"+strings.Join(none, "、")+"）：不在 git 仓库里，看不到提交")
+			out = append(out, label+"：不在 git 仓库里，看不到提交")
+		}
+	}
+	for _, r := range repos {
+		for _, name := range r.Apps {
+			if reason := g[name].Unverified; reason != "" {
+				out = append(out, "来源未核实（"+name+"）："+reason)
+			}
 		}
 	}
 	return out
@@ -205,9 +311,15 @@ func (e *Engine) DeployPreview(target string, names []string) (DeployGit, []*bui
 	}
 	p := &targetPlan{t: t, apps: apps}
 	for _, a := range apps {
-		if local, err := LocalArtifact(e.File, t, a); err == nil {
-			p.items = append(p.items, &item{app: a, local: local})
+		local, err := LocalArtifact(e.File, t, a)
+		if err != nil {
+			return nil, nil, err
 		}
+		files, err := LocalFiles(e.File, t, a)
+		if err != nil {
+			return nil, nil, err
+		}
+		p.items = append(p.items, &item{app: a, local: local, files: files})
 	}
 	steps, err := build.Plan(e.File, t, apps)
 	return appGits(e.File, []*targetPlan{p}), steps, err

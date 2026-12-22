@@ -71,8 +71,12 @@ func conversationSummary(id string, c *Conversation, fi os.FileInfo) Summary {
 func saveSummary(dir, id string, c *Conversation, fi os.FileInfo) {
 	s := conversationSummary(id, c, fi)
 	b, err := json.Marshal(summaryIndex{fi.ModTime().UnixNano(), len(c.Messages) == 0, s})
-	if err == nil {
-		_ = appdir.WriteFileAtomic(summaryPath(dir, id), b, 0600)
+	if err != nil {
+		_ = os.Remove(summaryPath(dir, id))
+		return
+	}
+	if appdir.WriteFileAtomic(summaryPath(dir, id), b, 0600) != nil {
+		_ = os.Remove(summaryPath(dir, id))
 	}
 }
 
@@ -86,7 +90,22 @@ func List(dir string) ([]Summary, error) {
 		return nil, err
 	}
 	var out []Summary
+	existing := make(map[string]bool, len(ents))
 	for _, e := range ents {
+		if id, ok := strings.CutSuffix(e.Name(), ".json"); ok && reConvID.MatchString(id) {
+			existing[id] = true
+		}
+	}
+	for _, e := range ents {
+		if id, ok := strings.CutSuffix(e.Name(), ".summary"); ok && reConvID.MatchString(id) && !existing[id] {
+			if unlock, lerr := LockConversation(dir, id); lerr == nil {
+				if _, serr := os.Stat(filepath.Join(dir, id+".json")); errors.Is(serr, os.ErrNotExist) {
+					_ = os.Remove(filepath.Join(dir, e.Name()))
+				}
+				unlock()
+			}
+			continue
+		}
 		id, ok := strings.CutSuffix(e.Name(), ".json")
 		if !ok || !reConvID.MatchString(id) {
 			continue
@@ -459,7 +478,15 @@ func relinkConversation(dir, id, from, to string) bool {
 		return false
 	}
 	p := filepath.Join(dir, id+".json")
-	return os.WriteFile(p+".tmp", b, 0o600) == nil && os.Rename(p+".tmp", p) == nil
+	if appdir.WriteFileAtomic(p, b, 0o600) != nil {
+		return false
+	}
+	if fi, err := os.Stat(p); err == nil {
+		saveSummary(dir, id, c, fi)
+	} else {
+		_ = os.Remove(summaryPath(dir, id))
+	}
+	return true
 }
 
 func samePath(a, b string) bool {

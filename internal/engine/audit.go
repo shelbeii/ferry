@@ -273,18 +273,24 @@ func LocalAuditPageContext(ctx context.Context, q proto.AuditQuery, project, tar
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := ctx.Err(); err != nil {
+		return proto.AuditPage{}, err
+	}
 	canceled := func() bool { return ctx.Err() != nil }
 	q.Page = true
 	root := filepath.Dir(localAuditPath())
-	return auditpage.ReadIndexed(root, "local\x00"+project+"\x00"+target, q, func(emit func(proto.AuditEntry, []byte) error) error {
+	page, err := auditpage.ReadIndexed(root, "local\x00"+project+"\x00"+target, q, func(emit func(proto.AuditEntry, []byte) error) error {
 		files, err := localAuditSnapshot()
 		if err != nil {
 			return err
 		}
 		defer files.close()
 		if preview != nil && q.Offset == 0 {
-			rows, err := files.recent(q, project, target, min(max(q.Limit, 1), 100), 0, 5000, canceled)
+			rows, err := files.recent(ctx, q, project, target, min(max(q.Limit, 1), 100), 0, 5000)
 			if err != nil {
+				return err
+			}
+			if err := ctx.Err(); err != nil {
 				return err
 			}
 			if len(rows) > 0 {
@@ -303,6 +309,10 @@ func LocalAuditPageContext(ctx context.Context, q proto.AuditQuery, project, tar
 		}
 		return nil
 	}, canceled)
+	if ctx.Err() != nil {
+		return proto.AuditPage{}, ctx.Err()
+	}
+	return page, err
 }
 
 // ---------------------------------------------------------------- 这台电脑上的那份
@@ -391,6 +401,16 @@ func localAuditSnapshot() (auditParts, error) {
 
 // LocalAuditLog 这台电脑上做过的（新的在前）；target 不为空时只看这台服务器的。
 func LocalAuditLog(q proto.AuditQuery, project, target string) ([]proto.AuditEntry, error) {
+	return LocalAuditLogContext(context.Background(), q, project, target)
+}
+
+func LocalAuditLogContext(ctx context.Context, q proto.AuditQuery, project, target string) ([]proto.AuditEntry, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	limit := q.Limit
 	if limit <= 0 {
 		limit = 200
@@ -404,10 +424,11 @@ func LocalAuditLog(q proto.AuditQuery, project, target string) ([]proto.AuditEnt
 		return nil, err
 	}
 	defer files.close()
-	return files.recent(q, project, target, limit, offset, -1, nil)
+	return files.recent(ctx, q, project, target, limit, offset, -1)
 }
 
-func (files auditParts) recent(q proto.AuditQuery, project, target string, limit, offset, budget int, canceled func() bool) ([]proto.AuditEntry, error) {
+func (files auditParts) recent(ctx context.Context, q proto.AuditQuery, project, target string, limit, offset, budget int) ([]proto.AuditEntry, error) {
+	canceled := func() bool { return ctx.Err() != nil }
 	out := make([]proto.AuditEntry, 0, min(limit, 200))
 	for i := len(files) - 1; i >= 0 && budget != 0 && len(out) < limit; i-- {
 		err := jsonlines.Reverse(files[i].f, files[i].size, 64<<10, 1<<20, canceled, func(line []byte) bool {
@@ -427,8 +448,14 @@ func (files auditParts) recent(q proto.AuditQuery, project, target string, limit
 			return len(out) < limit
 		})
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			return nil, err
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }

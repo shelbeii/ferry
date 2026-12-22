@@ -251,6 +251,10 @@ func (e *Engine) checkPreparedRollout(plans []*targetPlan, rp rolloutPlan, o *Ro
 
 // switchAll 按切换方式把已上传的切换上线。reports 按目标的顺序（没切换的不在里面）。
 func (e *Engine) switchAll(plans []*targetPlan, ups []uploaded, id string, git DeployGit, tmp string, o DeployOptions) ([]*DeployReport, error) {
+	return e.switchAllWithMulti(plans, len(plans) > 1, ups, id, git, tmp, o)
+}
+
+func (e *Engine) switchAllWithMulti(plans []*targetPlan, multiTarget bool, ups []uploaded, id string, git DeployGit, tmp string, o DeployOptions) ([]*DeployReport, error) {
 	rp := e.rolloutOf(o.Rollout)
 	n := len(plans)
 	if n == 0 {
@@ -297,7 +301,7 @@ func (e *Engine) switchAll(plans []*targetPlan, ups []uploaded, id string, git D
 	var allFailed []string
 	var firstAllErr error
 	for bi, b := range batches {
-		e.switchBatch(plans, ups, b, id, git, tmp, o, rp.drain, reports, errs)
+		e.switchBatch(plans, multiTarget, ups, b, id, git, tmp, o, rp.drain, reports, errs)
 		tried = append(tried, b...)
 		var onceErr error
 		if bi == 0 && len(required) > 0 {
@@ -378,7 +382,7 @@ func (e *Engine) switchAll(plans []*targetPlan, ups []uploaded, id string, git D
 			}
 		}
 		if rp.rollback() && n > 1 {
-			e.revertSwitched(plans, tried, reports, rp.drain)
+			e.revertSwitchedWithMulti(plans, multiTarget, tried, reports, rp.drain)
 		}
 		return collect(), stop
 	}
@@ -402,16 +406,25 @@ func rest(plans []*targetPlan, batches [][]int) []string {
 	return out
 }
 
-// switchBatch 同一批同时切换（只有一台时照常输出；多台时各台的输出前面带上服务器名）。
-func (e *Engine) switchBatch(plans []*targetPlan, ups []uploaded, b []int, id string, git DeployGit, tmp string, o DeployOptions, drain *config.RolloutDrain, reports []*DeployReport, errs []error) {
+// switchBatch 同一批同时切换（单目标部署照常输出；多目标部署即使本批仅 1 台也必须带上结构化服务器归属）。
+func (e *Engine) switchBatch(plans []*targetPlan, multiTarget bool, ups []uploaded, b []int, id string, git DeployGit, tmp string, o DeployOptions, drain *config.RolloutDrain, reports []*DeployReport, errs []error) {
 	if len(b) == 1 {
 		i := b[0]
-		e.emitTargetState(plans[i].t.Name, "switching", "切换上线")
-		reports[i], errs[i] = e.switchTargetWithDrain(plans[i], ups[i], id, git, filepath.Join(tmp, plans[i].t.Name), o, drain)
+		ec := e
+		if multiTarget || len(plans) > 1 {
+			cp := *e
+			prog := &mergedProgress{rep: e.Rep, done: []int64{0}, total: []int64{0}}
+			defer prog.finish()
+			cp.Rep = &targetReporter{Reporter: e.Rep, target: plans[i].t.Name, prog: prog}
+			ec = &cp
+			defer plans[i].s.useEngine(&cp)()
+		}
+		ec.emitTargetState(plans[i].t.Name, "switching", "切换上线")
+		reports[i], errs[i] = ec.switchTargetWithDrain(plans[i], ups[i], id, git, filepath.Join(tmp, plans[i].t.Name), o, drain)
 		if errs[i] != nil {
-			e.emitTargetState(plans[i].t.Name, "failed", errs[i].Error())
+			ec.emitTargetState(plans[i].t.Name, "failed", errs[i].Error())
 		} else {
-			e.emitTargetState(plans[i].t.Name, "ok", "部署成功")
+			ec.emitTargetState(plans[i].t.Name, "ok", "部署成功")
 		}
 		return
 	}
@@ -800,56 +813,85 @@ func (e *Engine) confirmTargetVersions(p *targetPlan, expected map[string]string
 		}
 		specs = append(specs, it.spec)
 	}
-	st, err := drainStatus(p, specs)
-	if err != nil {
-		return fmt.Errorf("读取状态失败：%w", err)
-	}
-	byName := make(map[string]proto.AppStatus, len(st))
-	for _, a := range st {
-		if _, ok := byName[a.Name]; ok {
-			return fmt.Errorf("%s 的状态重复", a.Name)
+	checkOnce := func() (retryable bool, err error) {
+		st, err := drainStatus(p, specs)
+		if err != nil {
+			return false, fmt.Errorf("读取状态失败：%w", err)
 		}
-		byName[a.Name] = a
-	}
-	for _, sp := range specs {
-		a := byName[sp.Name]
-		if a.Busy != nil {
-			return fmt.Errorf("%s 所在的服务器仍在变更中", sp.Name)
-		}
-		if a.Current == nil || a.Current.ID != expected[sp.Name] {
-			return fmt.Errorf("%s 未确认运行版本 %s", sp.Name, expected[sp.Name])
-		}
-		if a.Problem != "" || (a.Healthy != nil && !*a.Healthy) {
-			return fmt.Errorf("%s 健康检查未通过 %s", sp.Name, a.Problem)
-		}
-		// 失败回滚时本地计划可能是另一种服务。只有远端确认的定时任务
-		// 才能跳过常驻进程检查，手动暂停的调度仍保持暂停。
-		if a.Job != nil {
-			if !a.Stopped && !a.Job.TimerActive {
-				return fmt.Errorf("%s 定时器未运行", sp.Name)
+		byName := make(map[string]proto.AppStatus, len(st))
+		for _, a := range st {
+			if _, ok := byName[a.Name]; ok {
+				return false, fmt.Errorf("%s 的状态重复", a.Name)
 			}
-			continue
+			byName[a.Name] = a
 		}
-		// 只有不依赖服务单元的静态站点没有进程状态。托管站点会返回 nginx 单元。
-		if a.Stopped || ((a.Unit != "" || a.Type != proto.TypeStatic) && a.Active != "active") {
-			return fmt.Errorf("%s 没在运行", sp.Name)
+		var retryErr error
+		for _, sp := range specs {
+			a := byName[sp.Name]
+			if a.Busy != nil {
+				return false, fmt.Errorf("%s 所在的服务器仍在变更中", sp.Name)
+			}
+			if a.Current == nil || a.Current.ID != expected[sp.Name] {
+				return false, fmt.Errorf("%s 未确认运行版本 %s", sp.Name, expected[sp.Name])
+			}
+			if a.Problem != "" || (a.Healthy != nil && !*a.Healthy) {
+				if (proto.IsContainer(a.Type) || proto.IsContainer(sp.Type)) && strings.Contains(a.Problem, "（starting）") {
+					if retryErr == nil {
+						retryErr = fmt.Errorf("%s 健康检查未通过 %s", sp.Name, a.Problem)
+					}
+					continue
+				}
+				return false, fmt.Errorf("%s 健康检查未通过 %s", sp.Name, a.Problem)
+			}
+			// 失败回滚时本地计划可能是另一种服务。只有远端确认的定时任务
+			// 才能跳过常驻进程检查，手动暂停的调度仍保持暂停。
+			if a.Job != nil {
+				if !a.Stopped && !a.Job.TimerActive {
+					return false, fmt.Errorf("%s 定时器未运行", sp.Name)
+				}
+				continue
+			}
+			// 只有不依赖服务单元的静态站点没有进程状态。托管站点会返回 nginx 单元。
+			if a.Stopped || ((a.Unit != "" || a.Type != proto.TypeStatic) && a.Active != "active") {
+				return false, fmt.Errorf("%s 没在运行", sp.Name)
+			}
+			switch a.ProbeState {
+			case proto.ProbeNone:
+			case proto.ProbeRequired:
+				if a.Healthy == nil {
+					return false, fmt.Errorf("%s 缺少实装版本的健康检查结果", sp.Name)
+				}
+			case "": // 旧 agent 只有明确返回探测成功，才足以确认健康。
+				if a.Healthy == nil {
+					return false, fmt.Errorf("%s 未确认健康检查结果", sp.Name)
+				}
+			default:
+				return false, fmt.Errorf("%s 无法确认实装版本的健康检查配置", sp.Name)
+			}
 		}
-		switch a.ProbeState {
-		case proto.ProbeNone:
-		case proto.ProbeRequired:
-			if a.Healthy == nil {
-				return fmt.Errorf("%s 缺少实装版本的健康检查结果", sp.Name)
-			}
-		case "": // 旧 agent 只有明确返回探测成功，才足以确认健康。
-			if a.Healthy == nil {
-				return fmt.Errorf("%s 未确认健康检查结果", sp.Name)
-			}
-		default:
-			return fmt.Errorf("%s 无法确认实装版本的健康检查配置", sp.Name)
+		if retryErr != nil {
+			return true, retryErr
+		}
+		return false, nil
+	}
+	deadline := time.Now().Add(confirmStartingWait)
+	for {
+		retryable, err := checkOnce()
+		if err == nil || !retryable || !time.Now().Before(deadline) {
+			return err
+		}
+		select {
+		case <-e.ctx().Done():
+			return e.ctx().Err()
+		case <-time.After(confirmStartingTick):
 		}
 	}
-	return nil
 }
+
+var (
+	confirmStartingWait = 15 * time.Second
+	confirmStartingTick = time.Second
+)
 
 func (e *Engine) execDrainCmd(drainHost string, p *targetPlan, cmd string, timeout time.Duration) error {
 	if timeout <= 0 {
@@ -1017,6 +1059,10 @@ func (e *Engine) unhealthy(p *targetPlan, id string) string {
 // revertSwitched 有一台失败（或先发的之后不继续）：把这次已经切换上线的应用回滚到部署前的版本，让各台保持同一个版本。
 // 各台同时回滚；回滚不了的（第一次部署、回滚失败）写清楚，要人工处理。
 func (e *Engine) revertSwitched(plans []*targetPlan, tried []int, reports []*DeployReport, drain *config.RolloutDrain) {
+	e.revertSwitchedWithMulti(plans, len(plans) > 1, tried, reports, drain)
+}
+
+func (e *Engine) revertSwitchedWithMulti(plans []*targetPlan, multiTarget bool, tried []int, reports []*DeployReport, drain *config.RolloutDrain) {
 	var todo []int
 	for _, i := range tried {
 		if r := reports[i]; r != nil {
@@ -1035,14 +1081,19 @@ func (e *Engine) revertSwitched(plans []*targetPlan, tried []int, reports []*Dep
 	var mu sync.Mutex
 	var manual []string
 	var wg sync.WaitGroup
-	for _, i := range todo {
+	useMulti := multiTarget || len(plans) > 1 || len(todo) > 1
+	var prog *mergedProgress
+	if useMulti {
+		prog = &mergedProgress{rep: e.Rep, done: make([]int64, len(todo)), total: make([]int64, len(todo))}
+	}
+	for idx, i := range todo {
 		wg.Add(1)
-		go func() {
+		go func(idx, i int) {
 			defer wg.Done()
 			ec := e
-			if len(todo) > 1 {
+			if useMulti {
 				cp := *e
-				cp.Rep = &targetReporter{Reporter: e.Rep, target: plans[i].t.Name, prog: &mergedProgress{rep: e.Rep, done: []int64{0}, total: []int64{0}}}
+				cp.Rep = &targetReporter{Reporter: e.Rep, target: plans[i].t.Name, prog: prog, i: idx}
 				ec = &cp
 				defer plans[i].s.useEngine(&cp)()
 			}
@@ -1079,9 +1130,12 @@ func (e *Engine) revertSwitched(plans []*targetPlan, tried []int, reports []*Dep
 			mu.Lock()
 			manual = append(manual, bad...)
 			mu.Unlock()
-		}()
+		}(idx, i)
 	}
 	wg.Wait()
+	if prog != nil {
+		prog.finish()
+	}
 	if len(manual) > 0 {
 		e.Rep.Error("这几个没能回滚，要人工处理：%s", strings.Join(manual, "；"))
 	}
@@ -1206,6 +1260,9 @@ func (e *Engine) revertTarget(p *targetPlan, r *DeployReport, rep Reporter) []st
 
 // useEngine 这个连接上 agent 报的事件交给 ec（同时切换几台时，事件前面带上服务器名）；返回的函数换回原来的。
 func (s *session) useEngine(ec *Engine) func() {
+	if s == nil {
+		return func() {}
+	}
 	old := s.e
 	s.e = ec
 	return func() { s.e = old }

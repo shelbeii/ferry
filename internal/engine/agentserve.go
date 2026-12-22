@@ -250,10 +250,12 @@ func (a *agentServer) call(ctx context.Context, cmd string, req *proto.Request, 
 		return 0, errServeDown
 	}
 
+	// 请求结束后探活可能仍未退出，协程只使用本次请求的超时快照。
+	probeAfter, probeTimeout := serveProbeAfter, serveProbeTimeout
 	var probeC <-chan time.Time
 	var probeTimer *time.Timer
-	if a.client != nil && serveProbeAfter > 0 {
-		probeTimer = time.NewTimer(serveProbeAfter)
+	if a.client != nil && probeAfter > 0 {
+		probeTimer = time.NewTimer(probeAfter)
 		defer probeTimer.Stop()
 		probeC = probeTimer.C
 	}
@@ -282,20 +284,20 @@ func (a *agentServer) call(ctx context.Context, cmd string, req *proto.Request, 
 				probeC = nil
 				continue
 			}
-			if gotLine.Swap(false) || a.client.OKWithin(serveProbeAfter) {
-				probeTimer.Reset(serveProbeAfter)
+			if gotLine.Swap(false) || a.client.OKWithin(probeAfter) {
+				probeTimer.Reset(probeAfter)
 				continue
 			}
 			ch := make(chan error, 1)
 			pingCh = ch
 			safe.Go("探活常驻 agent 连接", func() {
-				ch <- a.client.PingContext(ctx, serveProbeTimeout)
+				ch <- a.client.PingContext(ctx, probeTimeout)
 			})
 		case perr := <-pingCh:
 			pingCh = nil
 			if perr == nil || errors.Is(perr, remote.ErrSlow) {
 				if probeTimer != nil {
-					probeTimer.Reset(serveProbeAfter)
+					probeTimer.Reset(probeAfter)
 				}
 				continue
 			}

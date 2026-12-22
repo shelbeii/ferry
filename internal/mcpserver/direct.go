@@ -173,6 +173,9 @@ func saveDirectTaskHist(id, title string, r approve.Request, status string, star
 		Data:      data,
 		Lines:     linesJSON,
 	}
+	if r.Action == "db-exec" {
+		rec.Operation = "mcp db-exec"
+	}
 	if r.Action == "install" {
 		rec.InstallID = r.ID
 	}
@@ -480,18 +483,24 @@ func execOneDB(ctx context.Context, st settings.Settings, cn *dbx.Conn, f *confi
 	}
 	// 记录审计（与桌面版 cmd/ferry/db.go 保持一致）
 	kind, obj := "db-exec", cn.Name
+	auditErr := err
+	detail := strings.Join(stmts, ";\n")
 	if cn.Kind == dbx.Redis {
 		kind = "redis-exec"
+	} else if cn.Kind != dbx.MongoDB {
+		detail = dbx.SQLSummary(cn.Kind, stmts)
+		if auditErr != nil {
+			auditErr = errors.New("SQL 操作失败，详见本次执行结果")
+		}
 	}
 	if database != "" {
 		obj += " / " + database
 	}
-	detail := strings.Join(stmts, ";\n")
 	if f != nil && t != nil {
 		ae := &engine.Engine{File: f, Rep: quiet{}, Settings: st, AcceptNewHostKey: st.Connect.AcceptNewHostKey, Pool: pool, Ctx: ctx, Getenv: getenv}
-		ae.Audit(t.Name, kind, obj, detail, err)
+		ae.Audit(t.Name, kind, obj, detail, auditErr)
 	} else {
-		engine.AuditLocal(e.Actor(), kind, obj, detail, err)
+		engine.AuditLocal(e.Actor(), kind, obj, detail, auditErr)
 	}
 	if err != nil {
 		return res, err

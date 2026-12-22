@@ -104,6 +104,8 @@ type DeployOptions struct {
 	NoRollback bool
 	// KeepPerms 不自动修正权限（默认会把运行用户访问不了的目录 / 文件、不安全的部署目录改好）
 	KeepPerms bool
+	// ReviewDigest 可选：审阅部署时读取到的配置摘要（ferry inspect 的 reviewDigest）；不一致时拒绝启动部署。
+	ReviewDigest string
 	// Keep 这次部署保留服务器上的（应用名 → 列表，代替 ferry.yaml 里的 artifact.keep；没有的应用按配置）
 	Keep map[string][]*config.KeepItem
 	// Rollout 部署到多台时怎么切换（分批、先发几台、失败时回滚）；没给的项用 ferry.yaml 的 rollout
@@ -215,8 +217,11 @@ func (e *Engine) deploy(targets []string, names []string, o DeployOptions) ([]*D
 	if len(targets) == 0 {
 		return nil, errors.New("没有指定目标")
 	}
-	id := releaseID()
 	origFile := e.File
+	if o.ReviewDigest != "" && o.ReviewDigest != origFile.ReviewDigest() {
+		return nil, errors.New("项目配置在审阅后已发生变化，请重新打开部署审阅并核对最新配置")
+	}
+	id := releaseID()
 	f := origFile.WithRuntimeBuiltins(map[string]string{"release": id})
 	e.File = f
 	defer func() { e.File = origFile }()
@@ -282,27 +287,8 @@ func (e *Engine) deploy(targets []string, names []string, o DeployOptions) ([]*D
 		}
 	}
 	git := appGits(f, plans)
-	for app, src := range git {
-		if src.Unverified != "" {
-			if f.Git.RequireClean {
-				return nil, fmt.Errorf("%s 的构建来源无法核实（git.requireClean）：%s", app, src.Unverified)
-			}
-			e.Rep.Warn("%s 的构建来源无法核实：%s", app, src.Unverified)
-		}
-	}
-	repos, _ := git.Repos()
-	for _, r := range repos {
-		if !r.Dirty {
-			continue
-		}
-		where := ""
-		if len(repos) > 1 {
-			where = "（" + strings.Join(r.Apps, "、") + " 的仓库 " + r.Top + "）"
-		}
-		if f.Git.RequireClean {
-			return nil, fmt.Errorf("工作区有未提交的修改%s（git.requireClean）：%s", where, strings.Join(r.Files, ", "))
-		}
-		e.Rep.Warn("工作区有未提交的修改%s，会记入部署记录（%s）", where, strings.Join(r.Files, ", "))
+	if err := e.verifyDeployGit(git); err != nil {
+		return nil, err
 	}
 	if note := localPathVarsNote(f, targets); note != "" {
 		e.Rep.Warn("%s", note)
@@ -400,7 +386,7 @@ func (e *Engine) deploy(targets []string, names []string, o DeployOptions) ([]*D
 	}
 	// 2. 同时上传到各健康目标；默认（stop/rollback）有一台没传成功就都不切换；continue 模式下跳过失败台继续切换其余台
 	uploadTargets := healthyPlans(plans)
-	ups := e.uploadAll(uploadTargets, id, git, tmp, !o.Full)
+	ups := e.uploadAll(uploadTargets, len(plans) > 1, id, git, tmp, !o.Full)
 	var failedUpload []*targetPlan
 	var switchPlans []*targetPlan
 	var switchUps []uploaded
@@ -434,7 +420,7 @@ func (e *Engine) deploy(targets []string, names []string, o DeployOptions) ([]*D
 	if switchErr != nil {
 		e.dropStages(switchPlans, switchUps)
 	} else {
-		switched, switchErr = e.switchAll(switchPlans, switchUps, id, git, tmp, o)
+		switched, switchErr = e.switchAllWithMulti(switchPlans, len(plans) > 1, switchUps, id, git, tmp, o)
 	}
 	for _, r := range switched {
 		e.localHistory(r)
