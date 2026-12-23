@@ -266,6 +266,419 @@ func (c *FileClient) ExtractArchive(ctx context.Context, source, destination str
 	return fileErr("解压", source, err)
 }
 
+const (
+	maxArchiveSymlinkTargetLen  = 4096
+	maxArchiveSymlinkExpansions = 40
+	maxArchiveLinkSteps         = 4096
+)
+
+type pendingArchiveHardlink struct {
+	rawName   string
+	name      string
+	rawTarget string
+	target    string
+}
+
+type pendingArchiveSymlink struct {
+	rawName string
+	name    string
+	target  string
+}
+
+type sftpArchiveExtractor struct {
+	ctx             context.Context
+	s               *sftp.Client
+	tmp             string
+	progress        func(string)
+	dirs            map[string]bool
+	nonDirs         map[string]bool
+	regFiles        map[string]bool
+	hardlinks       []pendingArchiveHardlink
+	hardlinkMap     map[string]string
+	symlinks        []pendingArchiveSymlink
+	symlinkMap      map[string]string
+	createdSymlinks []string
+}
+
+func newSFTPArchiveExtractor(ctx context.Context, s *sftp.Client, tmp string, progress func(string)) *sftpArchiveExtractor {
+	return &sftpArchiveExtractor{
+		ctx:         ctx,
+		s:           s,
+		tmp:         tmp,
+		progress:    progress,
+		dirs:        make(map[string]bool),
+		nonDirs:     make(map[string]bool),
+		regFiles:    make(map[string]bool),
+		hardlinkMap: make(map[string]string),
+		symlinkMap:  make(map[string]string),
+	}
+}
+
+func archiveAncestorPaths(name string) []string {
+	parts := strings.Split(name, "/")
+	if len(parts) <= 1 {
+		return nil
+	}
+	out := make([]string, 0, len(parts)-1)
+	for i := 1; i < len(parts); i++ {
+		out = append(out, strings.Join(parts[:i], "/"))
+	}
+	return out
+}
+
+func stripLeadingDotSlash(raw string) string {
+	for strings.HasPrefix(raw, "./") {
+		raw = raw[2:]
+	}
+	return raw
+}
+
+func normalizeArchiveEntryName(raw string, isDir bool) (name string, skip bool, ok bool) {
+	if raw == "" || strings.HasPrefix(raw, "/") {
+		return "", false, false
+	}
+	name = stripLeadingDotSlash(raw)
+	if isDir {
+		name = strings.TrimRight(name, "/")
+		if name == "" || name == "." {
+			return "", true, true
+		}
+	} else if strings.HasSuffix(name, "/") {
+		return "", false, false
+	}
+	if !archiveEntryName(name) {
+		return "", false, false
+	}
+	return name, false, true
+}
+
+func normalizeHardlinkTarget(raw string) (string, bool) {
+	if raw == "" || strings.HasPrefix(raw, "/") || strings.HasSuffix(raw, "/") {
+		return "", false
+	}
+	target := stripLeadingDotSlash(raw)
+	if !archiveEntryName(target) {
+		return "", false
+	}
+	return target, true
+}
+
+func validSymlinkTargetLexical(linkName, target string) bool {
+	if target == "" || len(target) > maxArchiveSymlinkTargetLen {
+		return false
+	}
+	if strings.HasPrefix(target, "/") || strings.ContainsAny(target, "\\\x00") {
+		return false
+	}
+	parts := strings.Split(linkName, "/")
+	cur := append([]string(nil), parts[:len(parts)-1]...)
+	for _, seg := range strings.Split(target, "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if len(cur) == 0 {
+				return false
+			}
+			cur = cur[:len(cur)-1]
+			continue
+		}
+		cur = append(cur, seg)
+	}
+	return true
+}
+
+func validateSymlinkWithinMap(linkName string, symlinkMap map[string]string) error {
+	segs := strings.Split(linkName, "/")
+	cur := make([]string, 0, len(segs))
+	expansions := 0
+	steps := 0
+	for len(segs) > 0 {
+		steps++
+		if steps > maxArchiveLinkSteps {
+			return errors.New("符号链接解析步骤过多")
+		}
+		seg := segs[0]
+		segs = segs[1:]
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if len(cur) == 0 {
+				return errors.New("链接解析越界")
+			}
+			cur = cur[:len(cur)-1]
+			continue
+		}
+		nextPath := seg
+		if len(cur) > 0 {
+			nextPath = strings.Join(cur, "/") + "/" + seg
+		}
+		if target, ok := symlinkMap[nextPath]; ok {
+			expansions++
+			if expansions > maxArchiveSymlinkExpansions {
+				return errors.New("符号链接嵌套过深或存在环路")
+			}
+			if target == "" || strings.HasPrefix(target, "/") || strings.ContainsAny(target, "\\\x00") {
+				return errors.New("符号链接目标无效")
+			}
+			tSegs := strings.Split(target, "/")
+			nextSegs := make([]string, 0, len(tSegs)+len(segs))
+			nextSegs = append(nextSegs, tSegs...)
+			nextSegs = append(nextSegs, segs...)
+			segs = nextSegs
+			continue
+		}
+		cur = append(cur, seg)
+	}
+	return nil
+}
+
+func (e *sftpArchiveExtractor) registerDir(name, raw string) error {
+	if e.nonDirs[name] {
+		return fmt.Errorf("压缩包包含冲突的条目路径：%s", raw)
+	}
+	for _, anc := range archiveAncestorPaths(name) {
+		if e.nonDirs[anc] {
+			return fmt.Errorf("压缩包包含冲突的条目路径：%s", raw)
+		}
+		e.dirs[anc] = true
+	}
+	e.dirs[name] = true
+	return nil
+}
+
+func (e *sftpArchiveExtractor) registerNonDir(name, raw string) error {
+	if e.nonDirs[name] || e.dirs[name] {
+		return fmt.Errorf("压缩包包含重复或冲突的条目：%s", raw)
+	}
+	for _, anc := range archiveAncestorPaths(name) {
+		if e.nonDirs[anc] {
+			return fmt.Errorf("压缩包包含冲突的条目路径：%s", raw)
+		}
+		e.dirs[anc] = true
+	}
+	e.nonDirs[name] = true
+	return nil
+}
+
+func (e *sftpArchiveExtractor) ensureParentDir(name string) error {
+	parent := path.Dir(name)
+	if parent == "." || parent == "" {
+		return nil
+	}
+	return e.s.MkdirAll(path.Join(e.tmp, parent))
+}
+
+func (e *sftpArchiveExtractor) addDir(raw string) error {
+	if err := e.ctx.Err(); err != nil {
+		return err
+	}
+	name, skip, ok := normalizeArchiveEntryName(raw, true)
+	if skip {
+		return nil
+	}
+	if !ok {
+		return fmt.Errorf("压缩包包含不支持的路径或文件类型：%s", raw)
+	}
+	if err := e.registerDir(name, raw); err != nil {
+		return err
+	}
+	return e.s.MkdirAll(path.Join(e.tmp, name))
+}
+
+func (e *sftpArchiveExtractor) addRegular(raw string, mode fs.FileMode, contents io.Reader) error {
+	if err := e.ctx.Err(); err != nil {
+		return err
+	}
+	name, _, ok := normalizeArchiveEntryName(raw, false)
+	if !ok {
+		return fmt.Errorf("压缩包包含不支持的路径或文件类型：%s", raw)
+	}
+	if err := e.registerNonDir(name, raw); err != nil {
+		return err
+	}
+	if err := e.ensureParentDir(name); err != nil {
+		return err
+	}
+	if e.progress != nil {
+		e.progress(name)
+	}
+	out := path.Join(e.tmp, name)
+	f, err := e.s.OpenFile(out, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
+	if err != nil {
+		return err
+	}
+	stop := context.AfterFunc(e.ctx, func() { f.Close() })
+	defer stop()
+	_, err = io.Copy(f, contents)
+	if err == nil {
+		err = f.Chmod(0o600 | (mode.Perm() & 0o100))
+	}
+	if err := errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	e.regFiles[name] = true
+	return nil
+}
+
+func (e *sftpArchiveExtractor) addHardlink(raw, rawTarget string) error {
+	if err := e.ctx.Err(); err != nil {
+		return err
+	}
+	name, _, ok := normalizeArchiveEntryName(raw, false)
+	if !ok {
+		return fmt.Errorf("压缩包包含不支持的路径或文件类型：%s", raw)
+	}
+	target, ok := normalizeHardlinkTarget(rawTarget)
+	if !ok {
+		return fmt.Errorf("压缩包包含指向外部的链接：%s → %s", raw, rawTarget)
+	}
+	if target == name {
+		return fmt.Errorf("压缩包包含指向自身的硬链接：%s", raw)
+	}
+	if err := e.registerNonDir(name, raw); err != nil {
+		return err
+	}
+	if err := e.ensureParentDir(name); err != nil {
+		return err
+	}
+	e.hardlinks = append(e.hardlinks, pendingArchiveHardlink{
+		rawName:   raw,
+		name:      name,
+		rawTarget: rawTarget,
+		target:    target,
+	})
+	e.hardlinkMap[name] = target
+	return nil
+}
+
+func (e *sftpArchiveExtractor) addSymlink(raw, target string) error {
+	if err := e.ctx.Err(); err != nil {
+		return err
+	}
+	name, _, ok := normalizeArchiveEntryName(raw, false)
+	if !ok {
+		return fmt.Errorf("压缩包包含不支持的路径或文件类型：%s", raw)
+	}
+	if !validSymlinkTargetLexical(name, target) {
+		return fmt.Errorf("压缩包包含指向外部的链接：%s → %s", raw, target)
+	}
+	if err := e.registerNonDir(name, raw); err != nil {
+		return err
+	}
+	if err := e.ensureParentDir(name); err != nil {
+		return err
+	}
+	e.symlinks = append(e.symlinks, pendingArchiveSymlink{
+		rawName: raw,
+		name:    name,
+		target:  target,
+	})
+	e.symlinkMap[name] = target
+	return nil
+}
+
+func (e *sftpArchiveExtractor) copyRegularFileNoOverwrite(srcPath, dstPath string, mode fs.FileMode) error {
+	in, err := e.s.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	stopIn := context.AfterFunc(e.ctx, func() { in.Close() })
+	defer stopIn()
+	out, err := e.s.OpenFile(dstPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
+	if err != nil {
+		return err
+	}
+	stopOut := context.AfterFunc(e.ctx, func() { out.Close() })
+	defer stopOut()
+	_, err = io.Copy(out, in)
+	if err == nil {
+		err = out.Chmod(0o600 | (mode.Perm() & 0o100))
+	}
+	return errors.Join(err, out.Close())
+}
+
+func (e *sftpArchiveExtractor) finalizeLinks() error {
+	// Pass 2a：先建立硬链接（此时目录中尚未创建任何符号链接），确保全部硬链接目标均为 Pass 1 解出的普通文件。
+	for _, l := range e.hardlinks {
+		if err := e.ctx.Err(); err != nil {
+			return err
+		}
+		rootTarget := l.target
+		for hops := 0; ; hops++ {
+			next, ok := e.hardlinkMap[rootTarget]
+			if !ok {
+				break
+			}
+			if hops >= maxArchiveSymlinkExpansions {
+				return fmt.Errorf("压缩包包含循环硬链接：%s", l.rawName)
+			}
+			rootTarget = next
+		}
+		if !e.regFiles[rootTarget] {
+			return fmt.Errorf("压缩包包含指向外部或非普通文件的硬链接：%s → %s", l.rawName, l.rawTarget)
+		}
+		srcPath := path.Join(e.tmp, rootTarget)
+		dstPath := path.Join(e.tmp, l.name)
+		st, err := e.s.Lstat(srcPath)
+		if err != nil || !st.Mode().IsRegular() {
+			return fmt.Errorf("压缩包包含指向外部或非普通文件的硬链接：%s → %s", l.rawName, l.rawTarget)
+		}
+		if _, err := e.s.Lstat(dstPath); !errors.Is(err, fs.ErrNotExist) {
+			if err != nil {
+				return err
+			}
+			return fmt.Errorf("压缩包包含重复或冲突的条目：%s", l.rawName)
+		}
+		if err := e.s.Link(srcPath, dstPath); err != nil {
+			if errors.Is(err, sftp.ErrSSHFxOpUnsupported) {
+				if cerr := e.copyRegularFileNoOverwrite(srcPath, dstPath, st.Mode()); cerr != nil {
+					return cerr
+				}
+				continue
+			}
+			return err
+		}
+	}
+
+	// Pass 2b：在创建任何符号链接前，先基于完整链接图全量校验链式相对软链与环路。
+	for _, l := range e.symlinks {
+		if err := e.ctx.Err(); err != nil {
+			return err
+		}
+		if err := validateSymlinkWithinMap(l.name, e.symlinkMap); err != nil {
+			return fmt.Errorf("压缩包包含指向外部的链接：%s → %s（%s）", l.rawName, l.target, err)
+		}
+	}
+	for _, l := range e.symlinks {
+		if err := e.ctx.Err(); err != nil {
+			return err
+		}
+		outPath := path.Join(e.tmp, l.name)
+		if _, err := e.s.Lstat(outPath); !errors.Is(err, fs.ErrNotExist) {
+			if err != nil {
+				return err
+			}
+			return fmt.Errorf("压缩包包含重复或冲突的条目：%s", l.rawName)
+		}
+		if err := e.s.Symlink(l.target, outPath); err != nil {
+			return err
+		}
+		e.createdSymlinks = append(e.createdSymlinks, outPath)
+	}
+	return nil
+}
+
+func (e *sftpArchiveExtractor) cleanup() {
+	// 先显式 unlink 已创建的符号链接，再递归清理临时目录，避免任何不标准 SFTP 服务端误跟随目录软链。
+	for i := len(e.createdSymlinks) - 1; i >= 0; i-- {
+		_ = e.s.Remove(e.createdSymlinks[i])
+	}
+	_ = e.s.RemoveAll(e.tmp)
+}
+
 func extractRemoteArchive(ctx context.Context, s *sftp.Client, src, dst string, progress func(string)) error {
 	name := strings.ToLower(src)
 	isZIP := strings.HasSuffix(name, ".zip")
@@ -293,42 +706,15 @@ func extractRemoteArchive(ctx context.Context, s *sftp.Client, src, dst string, 
 	if err := s.Mkdir(tmp); err != nil {
 		return err
 	}
-	defer s.RemoveAll(tmp)
+	ex := newSFTPArchiveExtractor(ctx, s, tmp, progress)
+	published := false
+	defer func() {
+		if !published {
+			ex.cleanup()
+		}
+	}()
 	if err := s.Chmod(tmp, 0o700); err != nil {
 		return err
-	}
-	write := func(raw string, mode fs.FileMode, contents io.Reader) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		name := strings.TrimSuffix(strings.TrimPrefix(raw, "./"), "/")
-		if mode.IsDir() && (name == "." || raw == "./") {
-			return nil
-		}
-		if !archiveEntryName(name) || (!mode.IsDir() && !mode.IsRegular()) {
-			return fmt.Errorf("压缩包包含不支持的路径或文件类型：%s", raw)
-		}
-		out := path.Join(tmp, name)
-		if mode.IsDir() {
-			return s.MkdirAll(out)
-		}
-		if err := s.MkdirAll(path.Dir(out)); err != nil {
-			return err
-		}
-		if progress != nil {
-			progress(name)
-		}
-		f, err := s.OpenFile(out, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
-		if err != nil {
-			return err
-		}
-		stop := context.AfterFunc(ctx, func() { f.Close() })
-		defer stop()
-		_, err = io.Copy(f, contents)
-		if err == nil {
-			err = f.Chmod(0o600 | (mode.Perm() & 0o100))
-		}
-		return errors.Join(err, f.Close())
 	}
 	if isZIP {
 		z, err := zip.NewReader(in, info.Size())
@@ -336,30 +722,58 @@ func extractRemoteArchive(ctx context.Context, s *sftp.Client, src, dst string, 
 			return err
 		}
 		for _, entry := range z.File {
-			if err := readZIPEntry(entry, write); err != nil {
+			if err := readZIPEntry(entry, ex); err != nil {
 				return err
 			}
 		}
-	} else if err := readTarGzip(in, write); err != nil {
+	} else if err := readTarGzip(in, ex); err != nil {
 		return err
 	}
-	return publishArchive(ctx, s, tmp, dst)
+	if err := ex.finalizeLinks(); err != nil {
+		return err
+	}
+	if err := publishArchive(ctx, s, tmp, dst); err != nil {
+		return err
+	}
+	published = true
+	return nil
 }
 
-func readZIPEntry(entry *zip.File, write func(string, fs.FileMode, io.Reader) error) error {
+func readZIPEntry(entry *zip.File, ex *sftpArchiveExtractor) error {
 	mode := entry.Mode()
-	if mode.IsDir() || !mode.IsRegular() {
-		return write(entry.Name, mode, nil)
+	if mode&fs.ModeSymlink != 0 {
+		in, err := entry.Open()
+		if err != nil {
+			return err
+		}
+		data, err := io.ReadAll(io.LimitReader(in, maxArchiveSymlinkTargetLen+1))
+		closeErr := in.Close()
+		if err != nil {
+			return err
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+		if len(data) > maxArchiveSymlinkTargetLen {
+			return fmt.Errorf("压缩包包含过长的符号链接目标：%s", entry.Name)
+		}
+		return ex.addSymlink(entry.Name, string(data))
+	}
+	if mode.IsDir() {
+		return ex.addDir(entry.Name)
+	}
+	if !mode.IsRegular() {
+		return fmt.Errorf("压缩包包含不支持的文件类型：%s", entry.Name)
 	}
 	in, err := entry.Open()
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	return write(entry.Name, mode, in)
+	return ex.addRegular(entry.Name, mode, in)
 }
 
-func readTarGzip(in io.Reader, write func(string, fs.FileMode, io.Reader) error) error {
+func readTarGzip(in io.Reader, ex *sftpArchiveExtractor) error {
 	gz, err := gzip.NewReader(in)
 	if err != nil {
 		return err
@@ -377,8 +791,22 @@ func readTarGzip(in io.Reader, write func(string, fs.FileMode, io.Reader) error)
 			return err
 		}
 		switch h.Typeflag {
-		case tar.TypeDir, tar.TypeReg:
-			if err := write(h.Name, h.FileInfo().Mode(), tr); err != nil {
+		case tar.TypeXHeader, tar.TypeXGlobalHeader, tar.TypeGNULongName, tar.TypeGNULongLink:
+			continue
+		case tar.TypeDir:
+			if err := ex.addDir(h.Name); err != nil {
+				return err
+			}
+		case tar.TypeReg, tar.TypeRegA:
+			if err := ex.addRegular(h.Name, h.FileInfo().Mode(), tr); err != nil {
+				return err
+			}
+		case tar.TypeLink:
+			if err := ex.addHardlink(h.Name, h.Linkname); err != nil {
+				return err
+			}
+		case tar.TypeSymlink:
+			if err := ex.addSymlink(h.Name, h.Linkname); err != nil {
 				return err
 			}
 		default:
