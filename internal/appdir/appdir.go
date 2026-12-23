@@ -42,17 +42,20 @@ type Info struct {
 }
 
 var (
-	cacheMu sync.Mutex
-	cached  *Info
+	cacheMu   sync.Mutex
+	cached    *Info
+	cachedEnv string
 )
 
-// Current 当前数据目录（进程内只解析一次；Reset 后重新解析）。
+// Current 当前数据目录（进程内按 FERRY_HOME 缓存；环境变量变更或 Reset 后自动重新解析）。
 func Current() Info {
+	env := strings.TrimSpace(os.Getenv("FERRY_HOME"))
 	cacheMu.Lock()
 	defer cacheMu.Unlock()
-	if cached == nil {
+	if cached == nil || env != cachedEnv {
 		info, _ := resolve()
 		cached = &info
+		cachedEnv = env
 	}
 	return *cached
 }
@@ -61,6 +64,7 @@ func Current() Info {
 func Reset() {
 	cacheMu.Lock()
 	cached = nil
+	cachedEnv = ""
 	cacheMu.Unlock()
 }
 

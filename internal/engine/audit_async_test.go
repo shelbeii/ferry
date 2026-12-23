@@ -92,3 +92,17 @@ func TestLocalAuditLogFiltersQueryUntilOffset(t *testing.T) {
 		t.Fatalf("LocalAuditLog 筛选结果不对：%+v", got)
 	}
 }
+
+func TestReleaseIDStrictlyMonotonicAndAgentCompatible(t *testing.T) {
+	prev := ""
+	for i := range 200 {
+		id := releaseID()
+		if len(id) != 23 {
+			t.Fatalf("第 %d 个 releaseID 长度应为 23（YYYYMMDD-HHMMSS-mmmxxxx），实际 %q", i, id)
+		}
+		if prev != "" && id <= prev {
+			t.Fatalf("releaseID 必须严格单调递增：#%d %q <= #%d %q", i, id, i-1, prev)
+		}
+		prev = id
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/captain/ferry/internal/proto"
 )
@@ -165,6 +166,8 @@ func (a *Agent) releaseDir(app, id string) string {
 }
 
 // listReleases 版本 ID，新 → 旧。
+// 优先按版本 ID 的秒级时间前缀排序；同一秒内生成多个版本（例如旧客户端 4 位随机后缀）时，
+// 按 release.json 中的 DeployedAt 纳秒时间戳定序，彻底消除同秒随机后缀字典序倒挂导致的回滚失败。
 func (a *Agent) listReleases(app string) []string {
 	seen := map[string]bool{}
 	var ids []string
@@ -183,7 +186,40 @@ func (a *Agent) listReleases(app string) []string {
 		}
 	}
 	add(a.current(app))
-	sort.Sort(sort.Reverse(sort.StringSlice(ids)))
+	// 仅在存在同秒前缀版本时读取 DeployedAt，保持常态零额外磁盘 I/O
+	secCount := make(map[string]int, len(ids))
+	for _, id := range ids {
+		if len(id) >= 15 {
+			secCount[id[:15]]++
+		}
+	}
+	var deployed map[string]time.Time
+	for _, id := range ids {
+		if len(id) >= 15 && secCount[id[:15]] > 1 {
+			if deployed == nil {
+				deployed = make(map[string]time.Time)
+			}
+			if t := a.readMeta(app, id).DeployedAt; !t.IsZero() {
+				deployed[id] = t
+			}
+		}
+	}
+	sort.Slice(ids, func(i, j int) bool {
+		ai, aj := ids[i], ids[j]
+		if len(ai) >= 15 && len(aj) >= 15 {
+			if ai[:15] != aj[:15] {
+				return ai[:15] > aj[:15]
+			}
+			if deployed != nil {
+				ti, oki := deployed[ai]
+				tj, okj := deployed[aj]
+				if oki && okj && !ti.Equal(tj) {
+					return ti.After(tj)
+				}
+			}
+		}
+		return ai > aj
+	})
 	return ids
 }
 

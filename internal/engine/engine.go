@@ -831,14 +831,31 @@ func extraNames(files []artifact.ExtraFile) []string {
 	return names
 }
 
+var (
+	releaseIDMu   sync.Mutex
+	lastReleaseMS int64
+)
+
+// releaseID 生成严格递增的版本 ID：YYYYMMDD-HHMMSS-<3位毫秒><4位随机 base36>。
+// 长度 23（后缀 7 位，严格符合 agent 与旧版 agent 的 reID 规则 ^[0-9]{8}-[0-9]{6}-[0-9a-z]{4,12}$），
+// 且使用本地时区与进程内单调毫秒下界，保证同一秒甚至同一毫秒内连续多次部署在字典序上依然严格新 > 旧。
 func releaseID() string {
+	now := time.Now()
+	nowMS := now.UnixMilli()
+	releaseIDMu.Lock()
+	if nowMS <= lastReleaseMS {
+		nowMS = lastReleaseMS + 1
+	}
+	lastReleaseMS = nowMS
+	releaseIDMu.Unlock()
+	t := time.UnixMilli(nowMS).In(now.Location())
 	b := make([]byte, 4)
 	rand.Read(b)
 	const chars = "0123456789abcdefghijklmnopqrstuvwxyz"
 	for i := range b {
 		b[i] = chars[int(b[i])%len(chars)]
 	}
-	return time.Now().Format("20060102-150405") + "-" + string(b)
+	return fmt.Sprintf("%s-%03d%s", t.Format("20060102-150405"), t.Nanosecond()/1e6, string(b))
 }
 
 const (

@@ -66,7 +66,7 @@ describe('部署目标审阅', () => {
 })
 
 describe('上一个可用版本', () => {
-  const release = (id: string, current = false, failed = false) => ({ id, current, failed }) as ReleaseInfo
+  const release = (id: string, current = false, failed = false, deployedAt?: string) => ({ id, current, failed, deployedAt }) as ReleaseInfo
   it('跳过失败版本和当前版本之后的记录', () => {
     expect(previousRelease([release('004'), release('003', true), release('002', false, true), release('001')])?.id).toBe('001')
   })
@@ -75,6 +75,11 @@ describe('上一个可用版本', () => {
   })
   it('没有可用版本时不提供错误的回滚目标', () => {
     expect(previousRelease([release('002', true), release('001', false, true)])).toBeUndefined()
+  })
+  it('同一秒内部署且随机后缀倒挂时按 deployedAt 选出正确的上一版本', () => {
+    const r1 = release('20261223-054153-bxgj', false, false, '2026-12-23T05:41:53.100Z')
+    const r2 = release('20261223-054153-29ps', true, false, '2026-12-23T05:41:53.800Z')
+    expect(previousRelease([r1, r2])?.id).toBe('20261223-054153-bxgj')
   })
 })
 

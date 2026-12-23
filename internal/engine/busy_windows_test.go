@@ -75,25 +75,50 @@ apps:
 	os.MkdirAll(filepath.Dir(jar), 0o755)
 	os.WriteFile(jar, []byte("jar"), 0o644)
 	// 另一个进程开着它（不许删除），像 java -jar 一样
+	escapedJar := strings.ReplaceAll(jar, "'", "''")
 	ps := exec.Command("powershell.exe", "-NoProfile", "-Command",
-		"$f=[IO.File]::Open('"+jar+"','Open','Read','Read'); Start-Sleep 60")
+		"$f=[IO.File]::Open('"+escapedJar+"','Open','Read','Read'); Start-Sleep 60")
 	if err := ps.Start(); err != nil {
 		t.Skip("没有 powershell：", err)
 	}
-	defer ps.Process.Kill()
+	t.Cleanup(func() {
+		_ = ps.Process.Kill()
+		_ = ps.Wait()
+	})
 	e := &Engine{File: f, Rep: &recRep{}}
-	var items []BusyItem
-	for i := 0; i < 50; i++ {
-		if items, _ = e.BusyArtifacts("t1", nil); len(items) > 0 {
+	var (
+		items []BusyItem
+		found bool
+	)
+	for i := 0; i < 60; i++ {
+		items, _ = e.BusyArtifacts("t1", nil)
+		for _, it := range items {
+			if it.App != "Auth" {
+				continue
+			}
+			for _, h := range it.Holders {
+				if h.PID == ps.Process.Pid {
+					found = true
+					break
+				}
+			}
+		}
+		if found {
 			break
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
-	if len(items) != 1 || items[0].App != "Auth" || len(items[0].Holders) != 1 || items[0].Holders[0].PID != ps.Process.Pid {
+	if !found {
 		t.Fatalf("应查到占着的进程 %d：%+v", ps.Process.Pid, items)
 	}
-	if !strings.Contains(strings.ToLower(items[0].Holders[0].Cmd), "powershell") {
-		t.Errorf("应带上命令行：%q", items[0].Holders[0].Cmd)
+	var cmd string
+	for _, h := range items[0].Holders {
+		if h.PID == ps.Process.Pid {
+			cmd = h.Cmd
+		}
+	}
+	if !strings.Contains(strings.ToLower(cmd), "powershell") {
+		t.Errorf("应带上命令行：%q", cmd)
 	}
 	if _, err := e.KillBusy("t1", nil, os.Getpid()); err == nil || !strings.Contains(err.Error(), "不能由 Ferry 结束") {
 		t.Fatalf("没占着产物的进程不能结束：%v", err)

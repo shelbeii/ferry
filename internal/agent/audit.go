@@ -182,8 +182,14 @@ func rotateAudit(dir string, now time.Time) {
 		return
 	}
 	dst := filepath.Join(dir, "audit-"+now.Format("20060102-150405")+".jsonl.gz")
+	if _, err := os.Stat(dst); err == nil {
+		dst = filepath.Join(dir, "audit-"+now.Format("20060102-150405.000000000")+".jsonl.gz")
+	}
 	if err := gzipFile(p, dst); err != nil {
-		os.Remove(dst)
+		// 仅删除本次新建失败的半截文件，严禁在 EEXIST 时误删已有归档
+		if !errors.Is(err, os.ErrExist) {
+			os.Remove(dst)
+		}
 		return
 	}
 	os.Remove(p)

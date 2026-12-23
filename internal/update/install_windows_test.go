@@ -108,7 +108,11 @@ func TestInspectRunningInCleanupAndLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer syscall.CloseHandle(h)
+	defer func() {
+		if h != 0 {
+			_ = syscall.CloseHandle(h)
+		}
+	}()
 
 	state := inspectRunningIn(dir, keepExe, os.Getpid())
 	if state.StaleBinaries != 1 {
@@ -130,8 +134,9 @@ func TestInspectRunningInCleanupAndLock(t *testing.T) {
 		t.Error("同名目录不应被删")
 	}
 
-	// 释放锁后再检查：应自动删掉，StaleBinaries 归零
-	syscall.CloseHandle(h)
+	// 释放锁后再检查：应自动删掉，StaleBinaries 归零（关闭后清零句柄，避免 defer 二次 CloseHandle 误关内核复用到 Go runtime waitsema 的句柄）
+	_ = syscall.CloseHandle(h)
+	h = 0
 	state = inspectRunningIn(dir, keepExe, os.Getpid())
 	if state.StaleBinaries != 0 {
 		t.Fatalf("释放锁后 StaleBinaries = %d，应为 0", state.StaleBinaries)

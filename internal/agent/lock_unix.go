@@ -23,9 +23,13 @@ func flockFile(path string, wait time.Duration) (func(), error) {
 		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 		if err == nil {
 			return func() {
-				syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+				for syscall.Flock(int(f.Fd()), syscall.LOCK_UN) == syscall.EINTR {
+				}
 				f.Close()
 			}, nil
+		}
+		if err == syscall.EINTR {
+			continue
 		}
 		if err != syscall.EWOULDBLOCK || !time.Now().Before(deadline) {
 			f.Close()

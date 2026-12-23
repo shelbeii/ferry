@@ -627,9 +627,32 @@ func (a *Agent) markFailed(app, id string) {
 }
 
 // previousGood 比 id 旧、且没有标记失败的最近版本。
+// 遵循 listReleases 的新 → 旧定序（已处理同秒 DeployedAt 倒挂），在 id 之后寻找首个未失败版本。
 func (a *Agent) previousGood(app, id string) string {
-	for _, r := range a.listReleases(app) {
-		if (id == "" || r < id) && !a.isFailed(app, r) {
+	ids := a.listReleases(app)
+	if id == "" {
+		for _, r := range ids {
+			if !a.isFailed(app, r) {
+				return r
+			}
+		}
+		return ""
+	}
+	found := false
+	for _, r := range ids {
+		if r == id {
+			found = true
+			continue
+		}
+		if found && !a.isFailed(app, r) {
+			return r
+		}
+	}
+	if found {
+		return ""
+	}
+	for _, r := range ids {
+		if r < id && !a.isFailed(app, r) {
 			return r
 		}
 	}

@@ -58,7 +58,11 @@ func sensitiveLocalUpload(p string) string {
 	if reason := ai.SensitiveRemotePath(slash); reason != "" {
 		return "包含本机敏感凭据或私钥文件"
 	}
-	ferryDir := strings.ToLower(filepath.ToSlash(filepath.Clean(appdir.Dir())))
+	rawFerryDir := filepath.Clean(appdir.Dir())
+	if realFerryDir, err := filepath.EvalSymlinks(rawFerryDir); err == nil {
+		rawFerryDir = filepath.Clean(realFerryDir)
+	}
+	ferryDir := strings.ToLower(filepath.ToSlash(rawFerryDir))
 	if ferryDir != "" && (slash == ferryDir || strings.HasPrefix(slash, ferryDir+"/")) {
 		return "包含 Ferry 本地数据目录（可能含凭据、配置或历史记录）"
 	}

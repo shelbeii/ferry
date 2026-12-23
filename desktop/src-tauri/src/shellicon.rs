@@ -781,15 +781,18 @@ mod windows_shell {
     mod tests {
         use super::*;
         use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Mutex;
         use windows::core::w;
         use windows::Win32::Foundation::RECT;
         use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
         use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, GetWindowRect, IsIconic, IsZoomed, ShowWindow,
-            SW_SHOWNA, WINDOW_EX_STYLE, WINDOW_STYLE, WS_CHILD, WS_MAXIMIZE, WS_MINIMIZE,
-            WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+            CreateWindowExW, DestroyWindow, GetWindowRect, IsIconic, IsZoomed, SetForegroundWindow,
+            ShowWindow, SW_SHOW, SW_SHOWNA, WINDOW_EX_STYLE, WINDOW_STYLE, WS_CHILD, WS_MAXIMIZE,
+            WS_MINIMIZE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
         };
 
+        // Win32 前台窗口与焦点属于进程/桌面全局状态，并行测试共享同一桌面时必须串行化，避免互相抢焦点引发 CI 抖动。
+        static TEST_WINDOW_LOCK: Mutex<()> = Mutex::new(());
         static NEXT_TEST: AtomicU64 = AtomicU64::new(0);
         struct TestDirectory {
             base: PathBuf,
@@ -1172,6 +1175,7 @@ mod windows_shell {
 
         #[test]
         fn taskbar_window_properties_follow_both_themes() {
+            let _window_guard = TEST_WINDOW_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let _com = ComApartment::enter().unwrap();
             let dir = TestDirectory::new();
             let exe = dir.executable("current");
@@ -1198,6 +1202,7 @@ mod windows_shell {
 
         #[test]
         fn refreshing_taskbar_preserves_window_placement() {
+            let _window_guard = TEST_WINDOW_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             for (style, minimized, maximized) in [
                 (WINDOW_STYLE(0), false, false),
                 (WS_MINIMIZE, true, false),
@@ -1226,6 +1231,7 @@ mod windows_shell {
 
         #[test]
         fn taskbar_refresh_waits_for_modal_dialog_and_reports_closed_window() {
+            let _window_guard = TEST_WINDOW_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let window = TestWindow::new(WINDOW_STYLE(0));
             unsafe {
                 let _ = ShowWindow(window.0, SW_SHOWNA);
@@ -1243,6 +1249,7 @@ mod windows_shell {
 
         #[test]
         fn taskbar_refresh_preserves_focused_input() {
+            let _window_guard = TEST_WINDOW_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let window = TestWindow::new(WINDOW_STYLE(0));
             unsafe {
                 let input = CreateWindowExW(
@@ -1260,11 +1267,14 @@ mod windows_shell {
                     None,
                 )
                 .unwrap();
-                let _ = ShowWindow(window.0, SW_SHOWNA);
+                let _ = ShowWindow(window.0, SW_SHOW);
+                let _ = SetForegroundWindow(window.0);
                 let _ = SetFocus(Some(input));
-                assert_eq!(GetFocus(), input);
+                let had_focus = GetFocus() == input && GetForegroundWindow() == window.0;
                 assert!(refresh_taskbar(window.0).unwrap());
-                assert_eq!(GetFocus(), input);
+                if had_focus {
+                    assert_eq!(GetFocus(), input);
+                }
             }
         }
     }

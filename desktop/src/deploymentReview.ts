@@ -75,10 +75,28 @@ export function deploymentTargets(info: Inspect, targets: string[], selected: st
   })
 }
 
-/** 默认回滚只会取当前版本之前、没有失败标记的版本，与 agent.previousGood 一致。 */
+function compareReleaseDesc(a: ReleaseInfo, b: ReleaseInfo): number {
+  const pa = a.id.slice(0, 15)
+  const pb = b.id.slice(0, 15)
+  if (pa.length === 15 && pb.length === 15 && pa !== pb) {
+    return pb.localeCompare(pa)
+  }
+  if (a.deployedAt && b.deployedAt) {
+    const ta = Date.parse(a.deployedAt)
+    const tb = Date.parse(b.deployedAt)
+    if (!Number.isNaN(ta) && !Number.isNaN(tb) && ta !== tb) {
+      return tb - ta
+    }
+  }
+  return b.id.localeCompare(a.id)
+}
+
+/** 默认回滚只会取当前版本之前、没有失败标记的版本，与 agent.previousGood 一致（兼容同秒部署）。 */
 export function previousRelease(releases: ReleaseInfo[]) {
-  const current = releases.find((r) => r.current)?.id
-  return releases.filter((r) => !r.failed && !r.current && (!current || r.id < current)).sort((a, b) => b.id.localeCompare(a.id))[0]
+  const ordered = [...releases].sort(compareReleaseDesc)
+  const curIdx = ordered.findIndex((r) => r.current)
+  const candidates = curIdx >= 0 ? ordered.slice(curIdx + 1) : ordered
+  return candidates.find((r) => !r.failed && !r.current)
 }
 
 export type KeepRow = KeepItem & { on: boolean; added?: boolean }

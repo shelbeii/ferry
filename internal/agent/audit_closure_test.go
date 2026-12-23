@@ -396,3 +396,33 @@ func TestAuditConfigAllowedRootsSupportsSymlinkedAncestorAndBlocksSymlinkDir(t *
 		t.Fatalf("直接为软链的配置目录必须被拒绝，不能加入白名单根：%+v", report2)
 	}
 }
+
+func TestAuditSameSecondInvertedSuffixRollback(t *testing.T) {
+	// 复现真实 ARM64 CI 故障：同一秒内连续两次部署生成 20261223-054153-bxgj（先）与 20261223-054153-29ps（后），
+	// 虽然字典序 '2' < 'b'，但 listReleases 与 rollback 必须依据 DeployedAt 正确识别上一个版本并成功回滚。
+	f := newFake(t)
+	s := javaApp("Report")
+	base := time.Date(2026, 12, 23, 5, 41, 53, 100_000_000, time.UTC)
+	f.now = base
+	id1 := "20261223-054153-bxgj"
+	if r := deployReport(t, f, s, id1); r.code != proto.CodeOK {
+		t.Fatalf("首次部署失败：%s", r.dump())
+	}
+	f.now = base.Add(650 * time.Millisecond)
+	id2 := "20261223-054153-29ps"
+	if r := deployReport(t, f, s, id2); r.code != proto.CodeOK {
+		t.Fatalf("二次同秒部署失败：%s", r.dump())
+	}
+	a := &Agent{Sys: f, req: &proto.Request{Root: f.root}}
+	got := a.listReleases(s.Name)
+	if len(got) != 2 || got[0] != id2 || got[1] != id1 {
+		t.Fatalf("同秒部署 listReleases 应按 DeployedAt 排为 [%s, %s]，实际 %v", id2, id1, got)
+	}
+	if prev := a.previousGood(s.Name, id2); prev != id1 {
+		t.Fatalf("previousGood(%s) 应为 %s，实际 %q", id2, id1, prev)
+	}
+	r := exec1(t, f, "rollback", &proto.Request{Apps: []proto.AppSpec{s}})
+	if r.code != proto.CodeOK || f.current(s.Name) != id1 {
+		t.Fatalf("同秒后缀倒挂回滚应切回 %s（当前 %q）：\n%s", id1, f.current(s.Name), r.dump())
+	}
+}

@@ -216,12 +216,31 @@ func (e *Engine) RollbackPreview(target, app, to string) (current, destination s
 	if to == current && to != "" {
 		return "", "", fmt.Errorf("%s 就是当前版本", to)
 	}
+	if to != "" {
+		for _, r := range report.Releases {
+			if !r.Failed && r.ID == to {
+				return current, r.ID, nil
+			}
+		}
+		if report.Legacy && to == "legacy" {
+			return current, "legacy", nil
+		}
+		return "", "", fmt.Errorf("没有可回滚的版本")
+	}
+	// 默认回滚目标：严格遵循 agent 返回的新 → 旧排序，取 current 之后首个未失败版本（兼容同秒部署）
+	seenCurrent := current == ""
 	for _, r := range report.Releases {
-		if !r.Failed && (to == r.ID || (to == "" && (current == "" || r.ID < current))) {
+		if !seenCurrent {
+			if r.Current || r.ID == current {
+				seenCurrent = true
+			}
+			continue
+		}
+		if !r.Failed {
 			return current, r.ID, nil
 		}
 	}
-	if report.Legacy && (to == "legacy" || to == "") {
+	if report.Legacy {
 		return current, "legacy", nil
 	}
 	return "", "", fmt.Errorf("没有可回滚的版本")
