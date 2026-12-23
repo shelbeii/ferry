@@ -494,6 +494,8 @@ func TestParallelReadOnlyToolsAndUntrustedWrap(t *testing.T) {
 	}}
 	srv := newServer(t, fm)
 	p, _ := NewProvider(Config{Provider: OpenAI, BaseURL: srv, Model: "m", APIKey: "k"})
+	var cur, maxCur int
+	var mu sync.Mutex
 	tool := Tool{
 		Name:            "slow_ro",
 		Description:     "只读慢查询",
@@ -502,7 +504,16 @@ func TestParallelReadOnlyToolsAndUntrustedWrap(t *testing.T) {
 		Run: func(_ context.Context, in json.RawMessage) (string, error) {
 			var a struct{ ID string }
 			json.Unmarshal(in, &a)
-			time.Sleep(60 * time.Millisecond)
+			mu.Lock()
+			cur++
+			if cur > maxCur {
+				maxCur = cur
+			}
+			mu.Unlock()
+			time.Sleep(80 * time.Millisecond)
+			mu.Lock()
+			cur--
+			mu.Unlock()
 			return "val-" + a.ID, nil
 		},
 	}
@@ -512,8 +523,11 @@ func TestParallelReadOnlyToolsAndUntrustedWrap(t *testing.T) {
 		t.Fatal(err)
 	}
 	elapsed := time.Since(start)
-	if elapsed > 160*time.Millisecond {
-		t.Fatalf("3 个 60ms 只读工具应并行执行，实际耗时 %v", elapsed)
+	if maxCur < 2 {
+		t.Fatalf("3 个只读工具应并行执行，实际最大并发=%d 耗时=%v", maxCur, elapsed)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("3 个 80ms 只读工具并行执行耗时异常：%v", elapsed)
 	}
 	// 验证结果按原调用顺序 c1, c2, c3 写入且带有 untrusted_tool_output 边界标签
 	msgs := fm.got[1]["messages"].([]any)

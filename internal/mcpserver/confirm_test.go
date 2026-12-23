@@ -820,7 +820,7 @@ func TestMCPAppActiveWaitAndAutoResumeFlag(t *testing.T) {
 
 	// 4. 两轮 task_status 轮询间隙宽限期：上一轮 task_status 超时返回后宽限期内仍视作 modelListening=true（modelDelivered=false），超时后降为 false
 	oldGrace := modelWaitGrace
-	modelWaitGrace = 250 * time.Millisecond
+	modelWaitGrace = 1200 * time.Millisecond
 	t.Cleanup(func() { modelWaitGrace = oldGrace })
 
 	r4, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "app_control", Arguments: restart})
@@ -853,7 +853,7 @@ func TestMCPAppActiveWaitAndAutoResumeFlag(t *testing.T) {
 		t.Fatalf("轮询宽限期内执行完成应返回 modelListening=true 且 modelDelivered=false：%#v", dec4Map)
 	}
 	// 等待宽限期过期：模型没回来，modelListening 应降为 false，卡片据此提示手动续接
-	time.Sleep(300 * time.Millisecond)
+	time.Sleep(1300 * time.Millisecond)
 	st4, err := cs.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "mcp_app_status",
 		Arguments: map[string]any{"approvalId": sc4["approvalId"], "appToken": sc4["appToken"]},
@@ -879,7 +879,7 @@ func TestMCPAppActiveWaitAndAutoResumeFlag(t *testing.T) {
 	})
 	cancel()
 	// 给服务端短暂时间处理取消后的 defer waiters--
-	time.Sleep(40 * time.Millisecond)
+	time.Sleep(150 * time.Millisecond)
 	go func() {
 		r := <-reqs
 		hub.Decide(r.ID, approve.Decision{Approve: true, Note: r.ConfirmNote})

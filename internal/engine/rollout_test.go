@@ -212,11 +212,11 @@ func TestSwitchAll(t *testing.T) {
 		t.Fatalf("回滚：%v %s %v", err, results(rs), f.reverted)
 	}
 
-	// 分批：每次 2 台同时切换，耗时约等于两批（串行需 4 批 = 240ms，并发 2 批约 120ms，留足 Windows 定时器抖动余量）
+	// 分批：每次 2 台同时切换（用 maxRunning == 2 确定性校验并行度，并设宽松墙钟上限避免 CI 调度抖动）
 	f = &fakeFleet{delay: 60 * time.Millisecond}
 	start := time.Now()
 	rs, err = run(f, &config.Rollout{Batch: 2}, &logRep{}, true, "a", "b", "c", "d")
-	if err != nil || len(rs) != 4 || f.maxRunning != 2 || time.Since(start) > 220*time.Millisecond {
+	if err != nil || len(rs) != 4 || f.maxRunning != 2 || time.Since(start) > time.Second {
 		t.Fatalf("分批：%v %d 台，最多同时 %d，用了 %s", err, len(rs), f.maxRunning, time.Since(start))
 	}
 

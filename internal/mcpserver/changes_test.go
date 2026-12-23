@@ -100,10 +100,18 @@ func TestChanges(t *testing.T) {
 	hub.Decide(r.ID, approve.Decision{Approve: true})
 	time.Sleep(50 * time.Millisecond)
 	hub.Progress(r.ID, "==> 构建")
-	time.Sleep(50 * time.Millisecond)
-	if text, _ := callText(t, cs, "task_status", map[string]any{"id": v.ID, "wait": 1}); !strings.Contains(text, "正在执行") || !strings.Contains(text, "==> 构建") {
-		t.Fatalf("执行中：%s", text)
+	var runningText string
+	for range 5 {
+		runningText, _ = callText(t, cs, "task_status", map[string]any{"id": v.ID, "wait": 1})
+		if strings.Contains(runningText, "正在执行") && strings.Contains(runningText, "==> 构建") {
+			break
+		}
 	}
+	if !strings.Contains(runningText, "正在执行") || !strings.Contains(runningText, "==> 构建") {
+		t.Fatalf("执行中：%s", runningText)
+	}
+	// 恢复 waitCap，避免后续 wait=5 被 300ms 上限截断而在慢速 Windows CI 上偶发超时
+	waitCap = oldCap
 	go func() {
 		time.Sleep(100 * time.Millisecond)
 		hub.Done(r.ID, approve.Outcome{Error: "构建 build 失败：exit status 1", Log: []string{"[ERROR] Foo.java:[12,5] 找不到符号"}})
@@ -167,6 +175,7 @@ func TestDeployTargets(t *testing.T) {
 	defer unsub()
 	waitCap = 200 * time.Millisecond
 	callText(t, cs, "deploy", map[string]any{"targets": []string{"test", "test3"}, "apps": apps, "canary": 1, "observeSec": 120, "skipBuild": true, "reason": "上线"})
+	waitCap = oldCap
 	r := <-reqs
 	d := strings.Join(r.Detail, "\n")
 	if strings.Join(r.Targets, ",") != "test,test3" || r.Target != "test" || r.Canary == nil || *r.Canary != 1 || r.ObserveSec != 120 ||
@@ -180,7 +189,7 @@ func TestDeployTargets(t *testing.T) {
 	if err := hub.Decide(r.ID, approve.Decision{Note: "不了"}); err != nil {
 		t.Fatal(err)
 	}
-	if text, isErr := callText(t, cs, "task_status", map[string]any{"id": r.ID, "wait": 2}); !isErr || !strings.Contains(text, "不了") {
+	if text, isErr := callText(t, cs, "task_status", map[string]any{"id": r.ID, "wait": 5}); !isErr || !strings.Contains(text, "不了") {
 		t.Fatalf("拒绝结果未送达：%v %s", isErr, text)
 	}
 	// 桌面版那边再检查一遍：每台都要允许改动

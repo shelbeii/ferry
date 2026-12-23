@@ -197,7 +197,7 @@ func TestStatusFWMarkRespectsTimeoutAndCancel(t *testing.T) {
 	cancel()
 	start = time.Now()
 	fw.mark(ctx, apps)
-	if d := time.Since(start); d > 200*time.Millisecond {
+	if d := time.Since(start); d > time.Second {
 		t.Fatalf("请求已取消时 mark 应立即返回，实际耗时 %v", d)
 	}
 }

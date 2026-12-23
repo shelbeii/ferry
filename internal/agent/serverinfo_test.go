@@ -206,7 +206,7 @@ func TestServerInfoCancelInterruptsSleep(t *testing.T) {
 		statMount: func(string) (mountStat, error) { return mountStat{}, nil },
 	}
 	p.collect()
-	if elapsed := time.Since(start); elapsed > 300*time.Millisecond {
+	if elapsed := time.Since(start); elapsed > 700*time.Millisecond {
 		t.Fatalf("已取消的采集不应阻塞 1 秒，实际耗时 %s", elapsed)
 	}
 }
