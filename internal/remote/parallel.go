@@ -558,7 +558,8 @@ func UploadParallelWithOptions(ctx context.Context, primary *Client, opts Upload
 
 		var (
 			done          atomic.Int64
-			maxReported   atomic.Int64
+			progressMu    sync.Mutex
+			maxReported   int64
 			failed        atomic.Bool
 			stopRamp      atomic.Bool
 			activeWorkers atomic.Int32
@@ -568,7 +569,7 @@ func UploadParallelWithOptions(ctx context.Context, primary *Client, opts Upload
 			dialWG        sync.WaitGroup
 		)
 		done.Store(st.Done())
-		maxReported.Store(st.Done())
+		maxReported = st.Done()
 		fail := func(err error) {
 			errOnce.Do(func() {
 				first = err
@@ -580,19 +581,20 @@ func UploadParallelWithOptions(ctx context.Context, primary *Client, opts Upload
 			})
 		}
 		reportProgress := func(cur int64, remotePath string) {
-			if progress == nil || failed.Load() || uploadCtx.Err() != nil || ctx.Err() != nil {
+			if progress == nil {
 				return
 			}
-			for {
-				prev := maxReported.Load()
-				if cur < prev {
-					return
-				}
-				if maxReported.CompareAndSwap(prev, cur) {
-					progress(cur, remotePath)
-					return
-				}
+			// 在锁内单调更新并串行触发回调，防止多路并发通过 CAS 后乱序调用 progress 导致进度回退与回调并发重入。
+			progressMu.Lock()
+			defer progressMu.Unlock()
+			if failed.Load() || uploadCtx.Err() != nil || ctx.Err() != nil {
+				return
 			}
+			if cur <= maxReported {
+				return
+			}
+			maxReported = cur
+			progress(cur, remotePath)
 		}
 
 		// 绑定取消钩子：确保 ctx 取消时先置位 ErrCanceled 与 failed，再由外层 stopPrimary 关闭主连接 SFTP。

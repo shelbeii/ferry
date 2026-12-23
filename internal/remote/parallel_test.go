@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -722,5 +723,57 @@ func TestUploadStageContextCancelOnSlowLinkUnblocksImmediately(t *testing.T) {
 	}
 	if !primary.Alive() {
 		t.Fatal("取消单文件上传不应断开底层共享 SSH 连接")
+	}
+}
+
+func TestUploadParallelProgressStrictlyMonotonicAndSerialized(t *testing.T) {
+	srv := startTestSFTPServer(t, 2*time.Millisecond, 0)
+	primary, err := srv.dial(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer primary.Close()
+
+	var extras []*Client
+	for range 5 {
+		c, err := srv.dial(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		extras = append(extras, c)
+	}
+
+	const size = 8 << 20
+	local, wantSHA := writeRandomFile(t, t.TempDir(), "monotonic.bin", size)
+
+	// 故意使用非原子变量配合回调内主动让出：若 progress 发生并发重入会在 -race 下直接暴露，若乱序则立即触发回退断言。
+	var (
+		prevDone int64
+		inCB     bool
+	)
+	err = UploadParallelWithOptions(context.Background(), primary, UploadOptions{
+		Extra:       extras,
+		MaxStreams:  6,
+		OnExtraDone: func(c *Client, _ bool) { c.Close() },
+	}, []UploadItem{{Local: local, Remote: "monotonic.bin", Mode: 0o644, Size: size}}, nil, func(done int64, _ string) {
+		if inCB {
+			t.Error("progress 回调不应被并发重入")
+		}
+		inCB = true
+		if done <= prevDone {
+			t.Errorf("progress 必须严格单调递增：%d <= %d", done, prevDone)
+		}
+		prevDone = done
+		runtime.Gosched()
+		inCB = false
+	})
+	if err != nil {
+		t.Fatalf("并行上传失败：%v", err)
+	}
+	if prevDone != size {
+		t.Fatalf("最终进度应等于文件大小：got=%d want=%d", prevDone, size)
+	}
+	if gotSHA := fileSHA256(t, filepath.Join(srv.dir, "monotonic.bin")); gotSHA != wantSHA {
+		t.Fatalf("SHA256 不一致：got=%s want=%s", gotSHA, wantSHA)
 	}
 }
