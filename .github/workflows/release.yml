@@ -104,6 +104,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop/src-tauri -> target
+      - name: 预编译内嵌 agent 并执行 Go 测试
+        shell: bash
+        run: |
+          bash scripts/build.sh
+          go test -count=1 ./...
       - name: 安装前端依赖
         working-directory: desktop
         run: npm ci

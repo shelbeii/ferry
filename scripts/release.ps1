@@ -6,13 +6,15 @@
 #   powershell -File scripts\release.ps1 -Yes       # 不问，直接发布
 #   powershell -File scripts\release.ps1 -Yes -SkipE2E  # 自动发布，跳过 GitHub 全量 E2E
 #   powershell -File scripts\release.ps1 -Yes -NoOpen  # 自动发布，不打开浏览器
+#   powershell -File scripts\release.ps1 -SkipCICheck  # 跳过发版前的 GitHub 三平台门禁（test.yml）状态核验
 #
-# 发布前要求在 main 分支、工作区干净、本地包含远程 main 的全部提交。
+# 发布前要求在 main 分支、工作区干净、本地包含远程 main 的全部提交，且默认核验 GitHub 三平台 CI 门禁已通过。
 param(
     [switch]$DryRun,
     [switch]$Yes,
     [switch]$NoOpen,
-    [switch]$SkipE2E
+    [switch]$SkipE2E,
+    [switch]$SkipCICheck
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -62,6 +64,101 @@ function Ask([string]$question) {
     if ($Yes) { return $true }
     $a = Read-Host "$question（输入 y 回车确认，直接回车取消）"
     return $a.Trim().ToLower() -eq 'y'
+}
+
+function Test-LocalInsteadOfRemote([string]$RemoteUrl) {
+    $saved = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $lines = @(& git config --local --get-regexp '^url\..*\.insteadOf$' 2>$null)
+        $code = $LASTEXITCODE
+    } finally { $ErrorActionPreference = $saved }
+    if ($code -ne 0) { return $false }
+    foreach ($line in $lines) {
+        if ($line -match '^url\.(.+)\.insteadof\s+(.+)$') {
+            $target = $Matches[1].Trim()
+            $prefix = $Matches[2].Trim()
+            if ($RemoteUrl.StartsWith($prefix) -and $target -notmatch '^(https?|ssh)://' -and $target -notmatch '^git@') {
+                return $true
+            }
+        }
+    }
+    return $false
+}
+
+function Test-GitAncestor([string]$Older, [string]$Newer) {
+    if (-not $Older -or -not $Newer) { return $false }
+    $saved = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & git merge-base --is-ancestor $Older $Newer 2>$null | Out-Null
+        return $LASTEXITCODE -eq 0
+    } finally { $ErrorActionPreference = $saved }
+}
+
+function Assert-MainCIGreen([string]$Repo, [string]$RemoteUrl, [string]$Head, [int]$Ahead) {
+    if ($SkipCICheck) {
+        Write-Host "`n已按 -SkipCICheck 跳过 GitHub 三平台门禁（test.yml）状态核验。" -ForegroundColor Yellow
+        return
+    }
+    $mockJson = $env:FERRY_RELEASE_TEST_CI_JSON
+    if (-not $mockJson -and (Test-LocalInsteadOfRemote $RemoteUrl)) {
+        return
+    }
+    if ($Ahead -gt 0) {
+        Write-Host "`n⚠ 本地有 $Ahead 个提交尚未推送到 origin/main，GitHub 三平台门禁（Linux / macOS / Windows）尚未在最新提交上运行。" -ForegroundColor Yellow
+        Write-Host "  建议先 git push origin main 并等待「Go 与桌面端门禁测试」全绿后再发版，避免浪费版本号与标签。" -ForegroundColor Yellow
+        return
+    }
+    $codeSha = @(Invoke-Git -GitArgs @('log', '-n', '1', '--format=%H', $Head, '--', '*.go', 'go.mod', 'go.sum', 'desktop', 'scripts', 'test/e2e', '.github/workflows/test.yml') | Where-Object { $_ -and $_.Trim() }) | Select-Object -First 1
+    if ($codeSha) { $codeSha = $codeSha.Trim() }
+    if (-not $codeSha) { $codeSha = $Head }
+
+    Step '核验 GitHub 三平台门禁（Go 与桌面端门禁测试）状态'
+    $resp = $null
+    try {
+        if ($mockJson) {
+            if ($mockJson -eq '__ERROR__') { throw 'Simulated GitHub API error (403 rate limit)' }
+            $resp = $mockJson | ConvertFrom-Json
+        } else {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+            $headers = @{
+                'User-Agent' = 'ferry-release-script'
+                'Accept'     = 'application/vnd.github+json'
+            }
+            $token = if ($env:GITHUB_TOKEN) { $env:GITHUB_TOKEN } elseif ($env:GH_TOKEN) { $env:GH_TOKEN } else { '' }
+            if ($token) { $headers['Authorization'] = "Bearer $token" }
+            $uri = "https://api.github.com/repos/$Repo/actions/workflows/test.yml/runs?branch=main&per_page=10"
+            $resp = Invoke-RestMethod -Uri $uri -Headers $headers -TimeoutSec 10
+        }
+    } catch {
+        Write-Host "⚠ 无法查询 GitHub 三平台门禁状态（$($_.Exception.Message)），请自行确认 Actions 已全绿：https://github.com/$Repo/actions/workflows/test.yml" -ForegroundColor Yellow
+        return
+    }
+
+    $match = $null
+    foreach ($run in @($resp.workflow_runs)) {
+        $sha = [string]$run.head_sha
+        if (-not $sha) { continue }
+        if ($sha -eq $Head -or ((Test-GitAncestor $codeSha $sha) -and (Test-GitAncestor $sha $Head))) {
+            $match = $run
+            break
+        }
+    }
+    if (-not $match) {
+        $shortCode = $codeSha.Substring(0, [Math]::Min(7, $codeSha.Length))
+        Write-Host "⚠ GitHub 上尚未找到覆盖最新代码提交（$shortCode）的「Go 与桌面端门禁测试」记录，请先确认 Actions 门禁已通过：https://github.com/$Repo/actions/workflows/test.yml" -ForegroundColor Yellow
+        return
+    }
+    $runUrl = if ($match.html_url) { $match.html_url } else { "https://github.com/$Repo/actions/workflows/test.yml" }
+    if ($match.status -ne 'completed') {
+        Fail "GitHub 三平台门禁（Go 与桌面端门禁测试）仍在运行中（状态：$($match.status)）：$runUrl`n请等待 Linux / macOS / Windows 门禁全绿后再发版；如确需绕过可传 -SkipCICheck"
+    }
+    if ($match.conclusion -ne 'success') {
+        Fail "GitHub 三平台门禁（Go 与桌面端门禁测试）未通过（结果：$($match.conclusion)）：$runUrl`n请先修复 Linux / macOS / Windows 失败项再发版，避免浪费版本号与标签；如确需绕过可传 -SkipCICheck"
+    }
+    $shortRun = ([string]$match.head_sha).Substring(0, [Math]::Min(7, ([string]$match.head_sha).Length))
+    Write-Host "✓ GitHub 三平台门禁（Go 与桌面端门禁测试）已通过（提交 $shortRun）" -ForegroundColor Green
 }
 
 if (-not (Get-Command git -ErrorAction SilentlyContinue)) { Fail '找不到 git：请先安装 Git，并加进 PATH' }
@@ -147,6 +244,7 @@ if ($prev) { Write-Host "上次发布：$prev，之后有 $(@($log).Count) 个�
 $log | Select-Object -First 30 | ForEach-Object { Write-Host "  $_" }
 if (@($log).Count -gt 30) { Write-Host "  ……" }
 if ($ahead -gt 0) { Write-Host "`n本地有 $ahead 个提交还没推送到 GitHub，发布时会将 main 和标签一起推送。" -ForegroundColor Yellow }
+Assert-MainCIGreen -Repo $repo -RemoteUrl $remote -Head $head -Ahead $ahead
 
 $skipReleaseE2E = [bool]$SkipE2E
 if ($localTag) {

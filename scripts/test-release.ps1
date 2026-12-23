@@ -1,4 +1,4 @@
-# Release script integration checks against disposable local Git repositories; nothing is sent to GitHub.
+﻿# Release script integration checks against disposable local Git repositories; nothing is sent to GitHub.
 # Run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test-release.ps1
 $ErrorActionPreference = 'Stop'
 $releaseScript = Join-Path $PSScriptRoot 'release.ps1'
@@ -51,7 +51,7 @@ function New-Fixture([string]$name) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'desktop-version.ps1') -Destination (Join-Path $repo 'scripts\desktop-version.ps1')
     # get-url expands insteadOf, so emulate only its displayed URL; all real Git I/O stays local.
     $bootstrap = @'
-param([switch]$DryRun, [switch]$Yes, [switch]$NoOpen, [switch]$SkipE2E)
+param([switch]$DryRun, [switch]$Yes, [switch]$NoOpen, [switch]$SkipE2E, [switch]$SkipCICheck)
 if ($env:FERRY_RELEASE_TEST_ANSWERS) {
     $answers = [System.Collections.Generic.Queue[string]]::new([string[]]($env:FERRY_RELEASE_TEST_ANSWERS -split ','))
     function Read-Host([string]$Prompt) { return $answers.Dequeue() }
@@ -259,6 +259,30 @@ test "$1" != refs/tags/v1.2.4
     Test-Git -GitArgs @('-C', $wrongTag.Repo, 'tag', '-a', 'v1.2.3', 'HEAD~1', '-m', 'Wrong commit') | Out-Null
     Run-Release $wrongTag @('-DryRun') 1
     Assert $true 'A local release tag at another commit is rejected'
+
+    $ciGate = New-Fixture 'ci-gate'
+    $ciHead = (Test-Git -GitArgs @('-C', $ciGate.Repo, 'rev-parse', 'HEAD')).Trim()
+    $savedCI = $env:FERRY_RELEASE_TEST_CI_JSON
+    try {
+        $env:FERRY_RELEASE_TEST_CI_JSON = "{`"workflow_runs`":[{`"head_sha`":`"$ciHead`",`"status`":`"completed`",`"conclusion`":`"failure`",`"html_url`":`"https://github.com/ferry-release-tests/ferry/actions/runs/1`"}]}"
+        Run-Release $ciGate @('-DryRun') 1
+        Assert $true 'Failed main CI blocks release before tagging'
+        Run-Release $ciGate @('-DryRun', '-SkipCICheck') 0
+        Assert $true '-SkipCICheck bypasses a failed main CI gate when explicitly requested'
+
+        $env:FERRY_RELEASE_TEST_CI_JSON = "{`"workflow_runs`":[{`"head_sha`":`"$ciHead`",`"status`":`"in_progress`",`"conclusion`":null,`"html_url`":`"https://github.com/ferry-release-tests/ferry/actions/runs/2`"}]}"
+        Run-Release $ciGate @('-DryRun') 1
+        Assert $true 'In-progress main CI blocks release until cross-platform tests complete'
+
+        $env:FERRY_RELEASE_TEST_CI_JSON = "{`"workflow_runs`":[{`"head_sha`":`"$ciHead`",`"status`":`"completed`",`"conclusion`":`"success`",`"html_url`":`"https://github.com/ferry-release-tests/ferry/actions/runs/3`"}]}"
+        $ciOk = Run-Release $ciGate @('-DryRun') 0 -Capture
+        Assert ($ciOk -match '已通过') 'Green main CI passes the pre-release gate'
+
+        $env:FERRY_RELEASE_TEST_CI_JSON = '__ERROR__'
+        $ciWarn = Run-Release $ciGate @('-DryRun') 0 -Capture
+        Assert ($ciWarn -match '无法查询') 'GitHub API errors warn gracefully without false-blocking release'
+    } finally { $env:FERRY_RELEASE_TEST_CI_JSON = $savedCI }
+
     Write-Host "`n$checks release checks passed."
 } finally {
     $resolved = [IO.Path]::GetFullPath($testRoot)

@@ -321,3 +321,78 @@ func TestAuditR5NginxRunningUnitPrefersSystemdAndSupportsNumericUser(t *testing.
 		t.Fatalf("User=33 应降权探测并解析为 www-data：in=%+v err=%v", inUID, err)
 	}
 }
+
+func TestAuditConfigAllowedRootsSupportsSymlinkedAncestorAndBlocksSymlinkDir(t *testing.T) {
+	// 1. 任何情况下都不得把文件系统根目录（/ 或 C:\）加入配置允许根
+	_, aRoot, _ := configFixture(t)
+	fsRoot := filepath.Dir(t.TempDir())
+	for filepath.Dir(fsRoot) != fsRoot {
+		fsRoot = filepath.Dir(fsRoot)
+	}
+	roots := aRoot.configAllowedRoots(
+		proto.Software{Kind: "nginx"},
+		nil,
+		proto.SoftwareConfigFile{Source: "main", Path: filepath.Join(fsRoot, "nginx.conf")},
+	)
+	for _, r := range roots {
+		if filepath.Clean(r) == fsRoot {
+			t.Fatalf("不得将文件系统根目录 %q 加入 configAllowedRoots：%v", fsRoot, roots)
+		}
+	}
+
+	// 2. 兼容软链祖先目录（模拟 macOS /var -> /private/var 及 Windows 8.3 短路径），同时继续阻断直接指向目标的软链配置目录
+	probe := t.TempDir()
+	if err := os.Symlink(probe, filepath.Join(t.TempDir(), "probe-link")); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("Windows 环境无符号链接权限，跳过软链祖先回归验证：%v", err)
+		}
+		t.Fatal(err)
+	}
+
+	realBase := t.TempDir()
+	confDir := filepath.Join(realBase, "conf")
+	if err := os.MkdirAll(confDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	realConf := filepath.Join(confDir, "nginx.conf")
+	if err := os.WriteFile(realConf, []byte("http {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	linkBase := filepath.Join(t.TempDir(), "var-link")
+	if err := os.Symlink(realBase, linkBase); err != nil {
+		t.Fatal(err)
+	}
+	aliasedConf := filepath.Join(linkBase, "conf", "nginx.conf")
+
+	f, a, _ := configFixture(t)
+	it := proto.Software{Kind: "nginx", Unit: "web-alias.service", Path: "/usr/sbin/nginx"}
+	f.shellOut = map[string]string{
+		"systemctl show -p ExecStart -p User --no-pager 'web-alias.service'": "ExecStart={ path=/usr/sbin/nginx ; argv[]=/usr/sbin/nginx -c " + aliasedConf + " ; ignore_errors=no ; }\n",
+		"'/usr/sbin/nginx' -T -c " + shellQuote(aliasedConf) + " 2>&1":       nginxConfigDump(aliasedConf),
+	}
+	report := a.discoverConfigs(it, nil)
+	if len(report.Files) != 1 || report.Files[0].Path != aliasedConf {
+		t.Fatalf("软链祖先路径下的真实配置目录应正常发现配置：%+v", report)
+	}
+
+	// 直接为软链的配置目录（如 /tmp/evil -> /etc/docker）必须继续被拒绝
+	outsideDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outsideDir, "secret.conf"), []byte("http {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	evilDir := filepath.Join(t.TempDir(), "evil-dir")
+	if err := os.Symlink(outsideDir, evilDir); err != nil {
+		t.Fatal(err)
+	}
+	evilConf := filepath.Join(evilDir, "secret.conf")
+	f2, a2, _ := configFixture(t)
+	it2 := proto.Software{Kind: "nginx", Unit: "web-evil.service", Path: "/usr/sbin/nginx"}
+	f2.shellOut = map[string]string{
+		"systemctl show -p ExecStart -p User --no-pager 'web-evil.service'": "ExecStart={ path=/usr/sbin/nginx ; argv[]=/usr/sbin/nginx -c " + evilConf + " ; ignore_errors=no ; }\n",
+		"'/usr/sbin/nginx' -T -c " + shellQuote(evilConf) + " 2>&1":         nginxConfigDump(evilConf),
+	}
+	report2 := a2.discoverConfigs(it2, nil)
+	if len(report2.Files) != 0 {
+		t.Fatalf("直接为软链的配置目录必须被拒绝，不能加入白名单根：%+v", report2)
+	}
+}

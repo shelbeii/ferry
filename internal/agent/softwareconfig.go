@@ -903,15 +903,33 @@ func (a *Agent) configAllowedRoots(it proto.Software, in *proto.SoftwareInstance
 		// 严禁对攻击者构造的软链目录（如 /tmp/x -> /etc/docker）执行 EvalSymlinks 后将其加入白名单根。
 		if c.Source != "service" && c.Path != "" {
 			dir := filepath.Clean(filepath.Dir(c.Path))
-			isReal := isRealSystem(a.Sys)
-			if realDir, derr := filepath.EvalSymlinks(dir); derr == nil && filepath.Clean(realDir) == dir {
-				if !isReal || checkRootOwnedChain(dir) == nil {
-					roots = append(roots, dir)
-					if filepath.Base(dir) == "sites-enabled" {
-						parent := filepath.Dir(dir)
-						if realParent, perr := filepath.EvalSymlinks(parent); perr == nil && filepath.Clean(realParent) == parent && (!isReal || checkRootOwnedChain(parent) == nil) {
-							roots = append(roots, parent)
-						}
+			allowDir := func(d string) bool {
+				d = filepath.Clean(d)
+				if d == "" || d == filepath.Dir(d) {
+					return false
+				}
+				if isRealSystem(a.Sys) {
+					if checkRootOwnedChain(d) != nil {
+						return false
+					}
+					realDir, derr := filepath.EvalSymlinks(d)
+					if derr != nil {
+						return false
+					}
+					realDir = filepath.Clean(realDir)
+					return realDir != filepath.Dir(realDir) && checkJDKParents(realDir) == nil
+				}
+				// 非真实系统（单元测试使用 fakeSys）：兼容 macOS /var -> /private/var 与 Windows 8.3 短路径祖先，
+				// 同时拒绝把符号链接目录本身加入允许根（resolveConfigWithinRoots 仍会校验目标文件不越界）。
+				st, lerr := os.Lstat(d)
+				return lerr == nil && st.Mode()&os.ModeSymlink == 0 && st.IsDir()
+			}
+			if allowDir(dir) {
+				roots = append(roots, dir)
+				if filepath.Base(dir) == "sites-enabled" {
+					parent := filepath.Dir(dir)
+					if allowDir(parent) {
+						roots = append(roots, parent)
 					}
 				}
 			}

@@ -2,13 +2,15 @@
 
 ## 代码格式与交付前自检
 
-1. **Go 代码格式化（强制）**：
+1. **Go 代码格式化与跨平台路径自检（强制）**：
    - 新增或修改任何 `.go` 文件后，必须对其运行 `gofmt -w`（或在交付前对 `internal`、`cmd`、`scripts` 目录统一检查 `gofmt -l internal cmd scripts` 确保输出为空）。
    - 修改 Go 代码后，至少运行 `go vet ./...` 与相关包的 `go test -count=1`。
+   - 修改涉及路径解析、`filepath.EvalSymlinks`、符号链接或临时目录的逻辑后（以及发版前全量交付前），**必须在 Linux Docker 中使用软链 `TMPDIR` 模拟 macOS `/var -> /private/var` 与 GitHub `windows-latest` 8.3 短路径（`RUNNER~1`）**执行全量单测（`mkdir -p /private_tmp && ln -sfn /private_tmp /symlink_tmp && TMPDIR=/symlink_tmp go test -count=1 ./...`），避免本地 Windows 短用户名与 Ubuntu `/tmp` 掩盖跨平台路径规范化差异。
 2. **桌面端前端自检**：
    - 修改 `desktop/src/` 下的 `.ts` / `.vue` 文件后，在 `desktop/` 目录运行 `npx vitest run` 与 `npx vue-tsc --noEmit`。
-3. **打包脚本说明**：
+3. **打包与发版门禁说明**：
    - `scripts/package.ps1` 本地打包默认会对未格式化的 Go 文件自动执行 `gofmt -w`；如需严格阻断模式可传 `-StrictFmt`。CI（`.github/workflows/test.yml`）中始终严格校验 `gofmt -l`。
+   - 发版前应先推送 `main` 并等待 GitHub Actions「Go 与桌面端门禁测试」（`ubuntu-latest` / `macos-latest` / `windows-latest`）全绿后再执行 `scripts/release.ps1` 打标签；`scripts/release.ps1` 默认会自动核验 `test.yml` 状态，未通过或运行中时自动阻断发版（可用 `-SkipCICheck` 显式绕过）。
 
 ## 产品演示视频制作规范
 
