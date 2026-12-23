@@ -22,10 +22,19 @@ jobs:
   check:
     name: 核对版本号
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       version: ${{ steps.v.outputs.version }}
       run_e2e: ${{ steps.v.outputs.run_e2e }}
     steps:
+      - name: 校验发布签名密钥已配置
+        env:
+          FERRY_SIGN_KEY: ${{ secrets.FERRY_SIGN_KEY }}
+        run: |
+          if [ -z "$FERRY_SIGN_KEY" ]; then
+            echo "缺少仓库密钥 FERRY_SIGN_KEY，提前中止发版以避免浪费构建时长"
+            exit 1
+          fi
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
@@ -64,6 +73,7 @@ jobs:
     name: Linux 版 ferry
     needs: check
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -85,11 +95,13 @@ jobs:
           name: ferry-linux
           path: dist/ferry-linux-*
           if-no-files-found: error
+          overwrite: true
 
   windows:
     name: Windows 安装包与升级冒烟
     needs: check
     runs-on: windows-latest
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -131,6 +143,7 @@ jobs:
           name: ferry-windows
           path: desktop/src-tauri/target/release/bundle/nsis/*-setup.exe
           if-no-files-found: error
+          overwrite: true
 
   macos:
     name: macOS 安装包
@@ -152,6 +165,7 @@ jobs:
         ((needs.check.outputs.run_e2e == 'true' && needs.e2e.result == 'success') ||
          (needs.check.outputs.run_e2e == 'false' && needs.e2e.result == 'skipped')) }}
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
         with:
@@ -187,11 +201,25 @@ jobs:
           TAG: ${{ github.ref_name }}
           VERSION: ${{ needs.check.outputs.version }}
         run: |
-          gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" > releases.json
+          set -euo pipefail
+          retry() {
+            local n=1
+            until "$@"; do
+              if [ "$n" -ge 3 ]; then return 1; fi
+              echo "命令失败，5 秒后重试（第 $((n + 1)) 次）：$*"
+              sleep 5
+              n=$((n + 1))
+            done
+          }
+          retry gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" > releases.json
           node scripts/release-notes.mjs --tag "$TAG" --repo "$GITHUB_REPOSITORY" --releases releases.json --output notes.md --assets-dir files --meta-output release.json
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --notes-file notes.md
-            gh release upload "$TAG" files/* release.json --clobber
+            retry gh release edit "$TAG" --notes-file notes.md
+            retry gh release upload "$TAG" files/* release.json --clobber
+            retry gh release edit "$TAG" --draft=false
           else
-            gh release create "$TAG" files/* release.json --title "Ferry $VERSION" --notes-file notes.md
+            # 先以草稿建 Release，全部资产上传并校验成功后再原子转正，杜绝半截公开 Release 破坏客户端自动更新
+            retry gh release create "$TAG" --draft --title "Ferry $VERSION" --notes-file notes.md
+            retry gh release upload "$TAG" files/* release.json --clobber
+            retry gh release edit "$TAG" --draft=false
           fi

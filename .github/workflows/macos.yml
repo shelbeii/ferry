@@ -14,6 +14,7 @@ jobs:
   dmg:
     name: ${{ matrix.name }}
     runs-on: macos-latest
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -43,14 +44,19 @@ jobs:
         with:
           workspaces: desktop/src-tauri -> target
 
-      - name: 安装前端依赖并检查类型与测试
+      - name: 安装前端依赖
+        working-directory: desktop
+        run: npm ci
+
+      - name: 前端类型检查与测试（Apple 芯片 leg 执行一次，避免同机重复跑）
+        if: matrix.target == 'aarch64-apple-darwin'
         working-directory: desktop
         run: |
-          npm ci
           npx vue-tsc --noEmit
           npm test
 
-      - name: 预编译内嵌 agent 并执行 Go 测试
+      - name: 预编译内嵌 agent 并执行 Go 测试（Apple 芯片 leg 执行一次，避免同机重复跑）
+        if: matrix.target == 'aarch64-apple-darwin'
         run: |
           bash scripts/build.sh
           go test -count=1 ./...
@@ -69,3 +75,4 @@ jobs:
           name: Ferry-macos-${{ matrix.target }}
           path: desktop/src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
           if-no-files-found: error
+          overwrite: true

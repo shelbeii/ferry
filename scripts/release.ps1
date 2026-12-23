@@ -133,6 +133,33 @@ function Get-GitHubToken {
             $proc.Dispose()
         }
     } catch {}
+    # 若使用 SSH remote 未缓存 HTTPS 凭据，尝试非交互读取 gh CLI 令牌
+    if (Get-Command gh -ErrorAction SilentlyContinue) {
+        try {
+            $ghPsi = New-Object System.Diagnostics.ProcessStartInfo
+            $ghPsi.FileName = 'gh'
+            $ghPsi.Arguments = 'auth token'
+            $ghPsi.UseShellExecute = $false
+            $ghPsi.RedirectStandardOutput = $true
+            $ghPsi.RedirectStandardError = $true
+            $ghProc = [System.Diagnostics.Process]::Start($ghPsi)
+            if ($ghProc) {
+                try {
+                    $ghErr = $ghProc.StandardError.ReadToEndAsync()
+                    $ghOut = $ghProc.StandardOutput.ReadToEndAsync()
+                    if ($ghProc.WaitForExit(3000) -and $ghProc.ExitCode -eq 0) {
+                        $tok = $ghOut.GetAwaiter().GetResult().Trim()
+                        $null = $ghErr.Wait(500)
+                        if ($tok) { return $tok }
+                    } elseif (-not $ghProc.HasExited) {
+                        try { $ghProc.Kill() } catch {}
+                    }
+                } finally {
+                    $ghProc.Dispose()
+                }
+            }
+        } catch {}
+    }
     return ''
 }
 

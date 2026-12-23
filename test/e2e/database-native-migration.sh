@@ -105,4 +105,4 @@ apps:
     artifact: {path: unused}
 EOF
 export FERRY_NATIVE_CONFIG="$absolute/ferry.yaml" FERRY_NATIVE_PREFIX="$prefix" FERRY_NATIVE_PASSWORD="$password" FERRY_AGENT_DIR="$absolute"
-go test -count=1 -v ./cmd/ferry -run '^TestNativeDatabaseMigrationE2E$'
+go test -count=1 -timeout 25m -v ./cmd/ferry -run '^TestNativeDatabaseMigrationE2E$'

@@ -48,8 +48,16 @@ function Test-FerrySidecar([string]$exePath, [string]$expectedVer) {
         $savedHome = $env:FERRY_HOME
         $env:FERRY_HOME = $isolatedHome
         try {
-            $verRaw = (& $exePath version --json 2>&1) -join "`n"
-            Assert-True ($LASTEXITCODE -eq 0) "ferry.exe version --json 正常退出"
+            $savedPref = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                $verLines = @(& $exePath version --json 2>&1)
+                $verCode = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $savedPref
+            }
+            $verRaw = ($verLines | ForEach-Object { $_.ToString() }) -join "`n"
+            Assert-True ($verCode -eq 0) "ferry.exe version --json 正常退出"
             $verObj = $verRaw | ConvertFrom-Json
             Assert-True ($verObj.ok -eq $true) "version --json ok=true"
             if ($expectedVer) {
@@ -74,11 +82,17 @@ function Test-FerrySidecar([string]$exePath, [string]$expectedVer) {
             $psi.EnvironmentVariables['FERRY_HOME'] = $isolatedHome
             $proc = [System.Diagnostics.Process]::Start($psi)
             try {
-                $readyLine = $proc.StandardOutput.ReadLine()
+                $errTask = $proc.StandardError.ReadToEndAsync()
+                $lineTask = $proc.StandardOutput.ReadLineAsync()
+                if (-not $lineTask.Wait(15000)) {
+                    throw "ferry serve 首行握手 15 秒超时"
+                }
+                $readyLine = $lineTask.GetAwaiter().GetResult()
                 Assert-True ($readyLine -match '"ready":true') "ferry serve 首行输出 ready=true 握手消息"
                 $proc.StandardInput.WriteLine('{"id":"q1","op":"quit"}')
                 $proc.StandardInput.Close()
                 Assert-True ($proc.WaitForExit(10000)) "ferry serve 收到 quit 后 10 秒内退出"
+                $null = $errTask.Wait(2000)
                 Assert-True ($proc.ExitCode -eq 0) "ferry serve 退出码为 0"
             } finally {
                 if (-not $proc.HasExited) { $proc.Kill() }
@@ -123,7 +137,8 @@ if ($InstallerPath) {
 $sidecarCandidate = Join-Path $root 'desktop\src-tauri\binaries\ferry-x86_64-pc-windows-msvc.exe'
 if (Test-Path -LiteralPath $sidecarCandidate) {
     Write-Host "==> 3. 校验已构建的 Windows sidecar 二进制" -ForegroundColor Cyan
-    Test-FerrySidecar $sidecarCandidate ''
+    $sidecarExpectVer = if ($env:CI -eq 'true') { $expectVersion } else { '' }
+    Test-FerrySidecar $sidecarCandidate $sidecarExpectVer
 }
 
 $canMutateRegistry = (-not $CheckOnly) -and (($env:CI -eq 'true') -or $AllowHostRegistryMutation)
@@ -173,10 +188,15 @@ try {
     $lockPsi.EnvironmentVariables['FERRY_HOME'] = $dataDir
     $lockedProc = [System.Diagnostics.Process]::Start($lockPsi)
     $lockedStdin = $lockedProc.StandardInput
-    $lockReady = $lockedProc.StandardOutput.ReadLine()
+    $lockErrTask = $lockedProc.StandardError.ReadToEndAsync()
+    $lockLineTask = $lockedProc.StandardOutput.ReadLineAsync()
+    if (-not $lockLineTask.Wait(15000)) {
+        throw "FAIL: 占用进程 ferry.exe serve 首行握手 15 秒超时"
+    }
+    $lockReady = $lockLineTask.GetAwaiter().GetResult()
     if ($lockedProc.HasExited -or -not ($lockReady -match '"ready":true')) {
         $errOut = ''
-        try { $errOut = $lockedProc.StandardError.ReadToEnd() } catch {}
+        try { if ($lockErrTask.Wait(2000)) { $errOut = $lockErrTask.GetAwaiter().GetResult() } } catch {}
         $exitCode = if ($lockedProc.HasExited) { $lockedProc.ExitCode } else { 'running' }
         throw "FAIL: 占用进程 ferry.exe serve 启动失败 (exit=$exitCode ready='$lockReady' stderr='$errOut')"
     }
