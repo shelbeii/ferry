@@ -98,9 +98,9 @@ func TestSettingsFileFailureRollsBackAllCredentials(t *testing.T) {
 	}
 	originalSettings, _ := os.ReadFile(appdir.SettingsFile())
 	originalIndex, _ := os.ReadFile(appdir.Path("secrets-index.json"))
-	if err := os.Mkdir(appdir.SettingsFile()+".tmp", 0o700); err != nil {
-		t.Fatal(err)
-	}
+	prevWrite := writeSettingsAtomic
+	writeSettingsAtomic = func(string, []byte, os.FileMode) error { return errors.New("injected write error") }
+	t.Cleanup(func() { writeSettingsAtomic = prevWrite })
 	next := Defaults()
 	next.UI.Theme = "dark"
 	_, err := SaveWithSecrets(next, []SecretChange{{Kind: "ai", ID: LegacyModelID, Value: "new-ai-private"}, {Kind: "notify-url", ID: "n1", Remove: true}, {Kind: "dns", ID: "cloudflare", Value: "new-token-private"}})

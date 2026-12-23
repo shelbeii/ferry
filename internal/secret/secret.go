@@ -78,6 +78,10 @@ func SessionEnv(account string) string {
 	switch kind {
 	case KindPassphrase:
 		return PassphraseEnv(value)
+	case KindDB:
+		if value != "" && !strings.Contains(value, ":") {
+			return "FERRY_DB_PASSWORD_" + strings.TrimPrefix(PasswordEnv(value), "FERRY_PASSWORD_")
+		}
 	case KindSudo, KindPassword, KindMFA:
 		sum := sha256.Sum256([]byte(account))
 		return "FERRY_" + strings.ToUpper(kind) + "_SESSION_" + strings.ToUpper(hex.EncodeToString(sum[:])[:24])
@@ -188,6 +192,13 @@ func encodeKeyringValueForOS(goos, v string) string {
 }
 
 func decodeKeyringValue(v string) string {
+	return decodeKeyringValueForOS(runtime.GOOS, v)
+}
+
+func decodeKeyringValueForOS(goos, v string) string {
+	if goos != "linux" {
+		return v
+	}
 	if raw, ok := strings.CutPrefix(v, encodedSecretPrefix); ok {
 		if b, err := base64.RawStdEncoding.DecodeString(raw); err == nil {
 			return string(b)
@@ -228,6 +239,11 @@ func get(account string) (string, bool, error) {
 
 // Set 写凭据库。
 func Set(account, value string) error {
+	unlock, err := lockIndexFile()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	vaultMu.Lock()
 	defer vaultMu.Unlock()
 	return set(account, value)
@@ -246,6 +262,11 @@ func set(account, value string) error {
 
 // SetLabeled 写凭据库，设置页里显示 label（为空时按账户名生成）。
 func SetLabeled(account, value, label string) error {
+	unlock, err := lockIndexFile()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	vaultMu.Lock()
 	defer vaultMu.Unlock()
 	if err := set(account, value); err != nil {
@@ -259,9 +280,14 @@ func SetLabeled(account, value, label string) error {
 
 // Delete 删除凭据（不存在不算错）。
 func Delete(account string) error {
+	unlock, err := lockIndexFile()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	vaultMu.Lock()
 	defer vaultMu.Unlock()
-	err := keyring.Delete(service(), account)
+	err = keyring.Delete(service(), account)
 	if err != nil && !errors.Is(err, keyring.ErrNotFound) {
 		return fmt.Errorf("删除系统凭据失败：%w", err)
 	}

@@ -189,7 +189,7 @@ func DecodeTail(r io.ReadSeeker, size int64) (*Document, error) {
 	var rawText string
 	if order != nil {
 		if len(b)%2 != 0 {
-			b = b[1:]
+			b = b[:len(b)-1]
 		}
 		units := make([]uint16, len(b)/2)
 		for i := range units {

@@ -43,6 +43,11 @@ type Layout struct {
 // ErrZip64 不支持 ZIP64（fat jar 远小于 4GB，遇到时退回全量上传）。
 var ErrZip64 = errors.New("不支持 ZIP64")
 
+const (
+	maxCentralDirSize = 64 << 20 // 64 MiB 中央目录上限，防异常 EOCD 导致 OOM
+	maxAssembleBytes  = 4 << 30  // 4 GiB 拼装产物总大小上限
+)
+
 // ReadLayout 读取中央目录与各本地文件头。
 func ReadLayout(r io.ReaderAt, size int64) (*Layout, error) {
 	tailLen := int64(65557)
@@ -59,6 +64,10 @@ func ReadLayout(r io.ReaderAt, size int64) (*Layout, error) {
 	eocd := -1
 	for i := len(tail) - 22; i >= 0; i-- {
 		if binary.LittleEndian.Uint32(tail[i:]) == 0x06054b50 {
+			commentLen := int(binary.LittleEndian.Uint16(tail[i+20:]))
+			if i+22+commentLen != len(tail) {
+				continue
+			}
 			eocd = i
 			break
 		}
@@ -72,7 +81,10 @@ func ReadLayout(r io.ReaderAt, size int64) (*Layout, error) {
 	if total == 0xffff || cdOffset == 0xffffffff || cdSize == 0xffffffff {
 		return nil, ErrZip64
 	}
-	if cdOffset+cdSize > size {
+	if cdSize > maxCentralDirSize {
+		return nil, errors.New("中央目录过大")
+	}
+	if cdOffset < 0 || cdSize < 0 || cdOffset+cdSize > size {
 		return nil, errors.New("中央目录越界")
 	}
 	cd := make([]byte, cdSize)
@@ -318,7 +330,11 @@ func Assemble(planPath, packPath, outPath string, libPath func(sha string) strin
 		os.Remove(outPath)
 		return err
 	}
+	var totalWritten int64
 	for _, s := range steps {
+		if s.Length > maxAssembleBytes-totalWritten {
+			return fail(errors.New("拼装计划输出总大小超过上限"))
+		}
 		if s.Raw {
 			n, err := io.Copy(w, io.NewSectionReader(pack, s.Offset, s.Length))
 			if err != nil {
@@ -327,13 +343,14 @@ func Assemble(planPath, packPath, outPath string, libPath func(sha string) strin
 			if n != s.Length {
 				return fail(fmt.Errorf("pack 长度不足（偏移 %d）", s.Offset))
 			}
+			totalWritten += n
 			continue
 		}
 		lf, err := os.Open(libPath(s.SHA256))
 		if err != nil {
 			return fail(fmt.Errorf("缓存中缺少依赖 %s：%w", s.SHA256[:12], err))
 		}
-		n, err := io.Copy(w, lf)
+		n, err := io.Copy(w, io.LimitReader(lf, s.Length+1))
 		lf.Close()
 		if err != nil {
 			return fail(err)
@@ -341,6 +358,7 @@ func Assemble(planPath, packPath, outPath string, libPath func(sha string) strin
 		if n != s.Length {
 			return fail(fmt.Errorf("缓存依赖 %s 长度不符（%d ≠ %d）", s.SHA256[:12], n, s.Length))
 		}
+		totalWritten += n
 	}
 	if err := w.Flush(); err != nil {
 		return fail(err)
@@ -402,13 +420,32 @@ func ExtractLibs(jarPath, cacheDir string) (int, error) {
 		if _, err := os.Stat(dst); err == nil {
 			continue
 		}
-		tmp := dst + ".tmp"
-		if err := copyRange(src, e.DataStart, e.CompSize, tmp); err != nil {
-			os.Remove(tmp)
+		tf, err := os.CreateTemp(cacheDir, sum+".jar.tmp-*")
+		if err != nil {
 			return added, err
 		}
+		tmp := tf.Name()
+		wh := sha256.New()
+		n, copyErr := io.Copy(io.MultiWriter(tf, wh), io.NewSectionReader(src, e.DataStart, e.CompSize))
+		syncErr := tf.Sync()
+		closeErr := tf.Close()
+		if copyErr != nil || syncErr != nil || closeErr != nil {
+			_ = os.Remove(tmp)
+			if copyErr != nil {
+				return added, copyErr
+			}
+			if syncErr != nil {
+				return added, syncErr
+			}
+			return added, closeErr
+		}
+		got := hex.EncodeToString(wh.Sum(nil))
+		if n != e.CompSize || got != sum {
+			_ = os.Remove(tmp)
+			return added, fmt.Errorf("抽取依赖 %s 校验失败（大小 %d/%d，sha256 不一致）", e.Name, n, e.CompSize)
+		}
 		if err := os.Rename(tmp, dst); err != nil {
-			os.Remove(tmp)
+			_ = os.Remove(tmp)
 			return added, err
 		}
 		added++

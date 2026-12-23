@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/captain/ferry/internal/appdir"
+	"github.com/captain/ferry/internal/flock"
 )
 
 // Entry 已保存凭据的索引项（只有账户名，没有值）。
@@ -20,12 +21,24 @@ type Entry struct {
 	SavedAt time.Time `json:"savedAt"`
 }
 
-var indexMu sync.Mutex
+var (
+	indexMu          sync.Mutex
+	writeIndexAtomic = appdir.WriteFileAtomic
+)
 
 func indexFile() string { return appdir.Path("secrets-index.json") }
 
+func lockIndexFile() (func(), error) {
+	return flock.Lock(indexFile()+".lock", 10*time.Second, nil)
+}
+
 // List 已保存的凭据（按保存时间倒序）。
 func List() ([]Entry, error) {
+	unlock, err := lockIndexFile()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	indexMu.Lock()
 	defer indexMu.Unlock()
 	return readIndex()
@@ -49,7 +62,7 @@ func readIndex() ([]Entry, error) {
 func writeIndex(es []Entry) error {
 	sort.Slice(es, func(i, j int) bool { return es[i].SavedAt.After(es[j].SavedAt) })
 	b, _ := json.MarshalIndent(es, "", "  ")
-	return appdir.WriteFileAtomic(indexFile(), append(b, '\n'), 0o600)
+	return writeIndexAtomic(indexFile(), append(b, '\n'), 0o600)
 }
 
 func indexAdd(account, label string) {

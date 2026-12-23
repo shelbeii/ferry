@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/captain/ferry/internal/appdir"
 	"github.com/zalando/go-keyring"
 )
 
@@ -44,6 +43,11 @@ func (systemVault) Delete(account string) error {
 // commit 必须是失败时不替换原文件的原子写入，不能在成功写入后再返回其他错误。
 // 普通失败逆序恢复；凭据库本身无法恢复时明确报告，而不宣称保存成功。
 func WithChanges(changes []Change, commit func() error) error {
+	unlock, err := lockIndexFile()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	vaultMu.Lock()
 	defer vaultMu.Unlock()
 	return withChanges(changes, commit, systemVault{})
@@ -119,7 +123,7 @@ func withChanges(changes []Change, commit func() error, store vaultStore) error 
 		if indexChanged {
 			var err error
 			if indexExists {
-				err = appdir.WriteFileAtomic(indexPath, indexBefore, indexMode)
+				err = writeIndexAtomic(indexPath, indexBefore, indexMode)
 			} else {
 				err = os.Remove(indexPath)
 				if os.IsNotExist(err) {

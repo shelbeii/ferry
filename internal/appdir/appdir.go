@@ -283,17 +283,44 @@ func ProjectPath(project, configPath string) string {
 	return filepath.Join(Dir(), "projects", name)
 }
 
-// WriteFileAtomic 写临时文件再改名。
+// WriteFileAtomic 独占创建随机临时文件，同步落盘后再原子改名替换目标，避免并发覆写与软链风险。
 func WriteFileAtomic(path string, data []byte, mode os.FileMode) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, mode); err != nil {
+	f, err := os.CreateTemp(dir, filepath.Base(path)+".tmp-*")
+	if err != nil {
 		return err
+	}
+	tmp := f.Name()
+	cleanup := func() {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+	}
+	if runtime.GOOS != "windows" {
+		if err := f.Chmod(mode); err != nil {
+			cleanup()
+			return err
+		}
+	}
+	if _, err := f.Write(data); err != nil {
+		cleanup()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if runtime.GOOS == "windows" {
+		_ = os.Chmod(tmp, mode)
 	}
 	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp)
+		_ = os.Remove(tmp)
 		return err
 	}
 	return nil

@@ -231,7 +231,7 @@ func fileExists(p string) bool {
 // Move 把数据从 from 复制到 to（已存在的文件不覆盖），全部成功后删除 from 里的数据。
 // 默认位置下的 location.json 保留（它记录数据目录在哪）。
 func Move(from, to string) error {
-	if samePath(from, to) {
+	if samePath(from, to) || samePath(resolveNearest(from), resolveNearest(to)) {
 		return nil
 	}
 	if within(abs(to), abs(from)) {
@@ -284,9 +284,38 @@ func Move(from, to string) error {
 	return nil
 }
 
+func resolveNearest(p string) string {
+	p = abs(p)
+	if real, err := filepath.EvalSymlinks(p); err == nil {
+		return real
+	}
+	// 目标尚不存在时解析最近的已存在祖先目录，防止通过祖先软链落回原目录内。
+	var tail []string
+	cur := p
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return p
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if real, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := []string{real}
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Join(parts...)
+		}
+	}
+}
+
 func within(p, dir string) bool {
-	rel, err := filepath.Rel(dir, p)
-	return err == nil && rel != "." && !strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel)
+	rp, rd := resolveNearest(p), resolveNearest(dir)
+	rel, err := filepath.Rel(rd, rp)
+	if err != nil || rel == "." || rel == ".." || filepath.IsAbs(rel) {
+		return false
+	}
+	return !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 // mergeLines 把 src 里 dst 没有的行追加到 dst，返回追加的行数。

@@ -7,9 +7,9 @@ import (
 	"syscall"
 )
 
-func cmdExe(command string) *exec.Cmd { return exec.Command("sh", "-c", command) }
+func cmdExe(command string) (*exec.Cmd, func()) { return exec.Command("sh", "-c", command), nil }
 
-func defaultShell(command string) *exec.Cmd { return exec.Command("sh", "-c", command) }
+func defaultShell(command string) (*exec.Cmd, func()) { return exec.Command("sh", "-c", command), nil }
 
 // ownGroup 让构建在自己的进程组里运行，取消时整组结束。
 func ownGroup(c *exec.Cmd) {

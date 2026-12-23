@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/captain/ferry/internal/appdir"
+	"github.com/captain/ferry/internal/flock"
 )
 
 // Settings 全部设置。字段为零值时用默认值（见 Defaults）。
@@ -525,10 +526,22 @@ func (s *Settings) normalize() {
 	s.Notify.Channels = chans
 }
 
-var saveMu sync.Mutex
+var (
+	saveMu              sync.Mutex
+	writeSettingsAtomic = appdir.WriteFileAtomic
+)
+
+func lockSettingsFile() (func(), error) {
+	return flock.Lock(appdir.SettingsFile()+".lock", 10*time.Second, nil)
+}
 
 // Save 保存设置。
 func Save(s Settings) error {
+	unlock, err := lockSettingsFile()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	saveMu.Lock()
 	defer saveMu.Unlock()
 	return save(s)
@@ -540,7 +553,7 @@ func save(s Settings) error {
 	if err != nil {
 		return err
 	}
-	return appdir.WriteFileAtomic(appdir.SettingsFile(), append(b, '\n'), 0o600)
+	return writeSettingsAtomic(appdir.SettingsFile(), append(b, '\n'), 0o600)
 }
 
 // Timeout 连接超时。

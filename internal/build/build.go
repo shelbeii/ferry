@@ -237,7 +237,10 @@ func (r *Runner) Run(s *Step) (time.Time, error) {
 	effectiveCmd := normalizeWrapperCommand(s.Command, s.Workdir, s.Shell, runtime.GOOS)
 
 	WaitHydrateEnv()
-	cmd := shellCommand(s.Shell, effectiveCmd)
+	cmd, cleanScript := shellCommand(s.Shell, effectiveCmd)
+	if cleanScript != nil {
+		defer cleanScript()
+	}
 	cmd.Dir = s.Workdir
 	cmd.Env = append(append(os.Environ(), r.Env...), s.Env...)
 	// 配置展开可能已引用稍后要从子进程环境中排除的值。
@@ -279,13 +282,26 @@ func (r *Runner) Run(s *Step) (time.Time, error) {
 	cmd.WaitDelay = 5 * time.Second
 	runErr := cmd.Start()
 	if runErr == nil {
+		var procMu sync.Mutex
+		exited := false
+		killDone := make(chan struct{})
 		var stopWatch func() bool
 		if r.Ctx != nil {
-			stopWatch = context.AfterFunc(r.Ctx, func() { killTree(cmd) })
+			stopWatch = context.AfterFunc(r.Ctx, func() {
+				defer close(killDone)
+				procMu.Lock()
+				defer procMu.Unlock()
+				if !exited {
+					killTree(cmd)
+				}
+			})
 		}
 		runErr = cmd.Wait()
-		if stopWatch != nil {
-			stopWatch()
+		procMu.Lock()
+		exited = true
+		procMu.Unlock()
+		if stopWatch != nil && !stopWatch() {
+			<-killDone
 		}
 	}
 	pw.Close()
@@ -317,18 +333,18 @@ func (e *Error) Error() string {
 	return fmt.Sprintf("构建 %s 失败：%v（日志：%s）", e.Step.Name, e.Err, e.Log)
 }
 
-func shellCommand(shell, command string) *exec.Cmd {
+func shellCommand(shell, command string) (*exec.Cmd, func()) {
 	switch strings.ToLower(shell) {
 	case "bash", "sh", "zsh":
-		return exec.Command(shell, "-c", command)
+		return exec.Command(shell, "-c", command), nil
 	case "powershell", "pwsh":
-		return exec.Command(shell, "-NoProfile", "-NonInteractive", "-Command", command)
+		return exec.Command(shell, "-NoProfile", "-NonInteractive", "-Command", command), nil
 	case "cmd":
 		return cmdExe(command)
 	case "":
 		return defaultShell(command)
 	}
-	return exec.Command(shell, "-c", command)
+	return exec.Command(shell, "-c", command), nil
 }
 
 // outputLine 构建输出的一行：Windows 上不是 UTF-8 的按 GBK 转换

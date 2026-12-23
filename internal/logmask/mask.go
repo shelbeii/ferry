@@ -43,6 +43,12 @@ func (m *Mask) Error(err error) error {
 	return err
 }
 
+var trivialMaskValues = map[string]bool{
+	"0": true, "1": true, "true": true, "false": true,
+	"yes": true, "no": true, "on": true, "off": true,
+	"none": true, "null": true, "nil": true, hidden: true,
+}
+
 // New 捕获已知字段的真实值，防止脚本只回显值、去掉字段名后绕开过滤。
 func New(cmd string, env []string, layers ...map[string]string) *Mask {
 	set := map[string]bool{}
@@ -53,16 +59,15 @@ func New(cmd string, env []string, layers ...map[string]string) *Mask {
 		}
 		for _, s := range strings.Split(v, "\n") {
 			s = strings.TrimSuffix(s, "\r")
-			if s == "" {
+			trimmed := strings.TrimSpace(s)
+			if len(trimmed) < 4 || trivialMaskValues[strings.ToLower(trimmed)] {
 				continue
 			}
 			set[s] = true
-			if len(s) >= 4 {
-				set[url.QueryEscape(s)] = true
-				set[url.PathEscape(s)] = true
-				set[base64.StdEncoding.EncodeToString([]byte(s))] = true
-				set[base64.RawStdEncoding.EncodeToString([]byte(s))] = true
-			}
+			set[url.QueryEscape(s)] = true
+			set[url.PathEscape(s)] = true
+			set[base64.StdEncoding.EncodeToString([]byte(s))] = true
+			set[base64.RawStdEncoding.EncodeToString([]byte(s))] = true
 		}
 	}
 	for _, kv := range env {

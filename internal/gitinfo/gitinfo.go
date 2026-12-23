@@ -129,15 +129,33 @@ type Range struct {
 	Commits []Commit `json:"commits"`
 }
 
+func validGitRef(ref string) bool {
+	if ref == "" || strings.HasPrefix(ref, "-") || strings.Contains(ref, "..") || strings.ContainsAny(ref, " \t\r\n\x00") {
+		return false
+	}
+	for i := 0; i < len(ref); i++ {
+		if ref[i] < 0x20 || ref[i] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 // Between 两个提交之间的提交。
 func Between(dir, from, to string, max int) Range {
 	var r Range
+	if !validGitRef(from) || !validGitRef(to) {
+		return r
+	}
 	if _, err := git(dir, "cat-file", "-e", from+"^{commit}"); err != nil {
+		return r
+	}
+	if _, err := git(dir, "cat-file", "-e", to+"^{commit}"); err != nil {
 		return r
 	}
 	r.Known = true
 	count := func(a, b string) int {
-		out, err := git(dir, "rev-list", "--count", a+".."+b)
+		out, err := git(dir, "rev-list", "--count", "--end-of-options", a+".."+b)
 		if err != nil {
 			return 0
 		}
@@ -145,7 +163,7 @@ func Between(dir, from, to string, max int) Range {
 		return n
 	}
 	r.Ahead, r.Behind = count(from, to), count(to, from)
-	out, err := git(dir, "log", "--no-merges", "-n", strconv.Itoa(max), "--date=short", "--format=%h%x09%an%x09%ad%x09%s", from+".."+to)
+	out, err := git(dir, "log", "--no-merges", "-n", strconv.Itoa(max), "--date=short", "--format=%h%x09%an%x09%ad%x09%s", "--end-of-options", from+".."+to)
 	if err != nil || out == "" {
 		return r
 	}

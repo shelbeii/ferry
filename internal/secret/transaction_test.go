@@ -148,9 +148,9 @@ func TestCredentialTransactionCommitFailureRestoresDeleteAndIndex(t *testing.T) 
 func TestCredentialTransactionIndexFailureDoesNotCommit(t *testing.T) {
 	transactionHome(t)
 	originalIndex := transactionIndex(t)
-	if err := os.Mkdir(indexFile()+".tmp", 0o700); err != nil {
-		t.Fatal(err)
-	}
+	prevWrite := writeIndexAtomic
+	writeIndexAtomic = func(string, []byte, os.FileMode) error { return errors.New("injected index write failure") }
+	t.Cleanup(func() { writeIndexAtomic = prevWrite })
 	store := &memoryVault{values: map[string]string{"ai:api-key:old": "old-private"}}
 	committed := false
 	err := withChanges([]Change{{Account: "ai:api-key:old", Value: "new-private"}}, func() error { committed = true; return nil }, store)
