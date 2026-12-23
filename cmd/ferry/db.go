@@ -650,7 +650,10 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 		return fail(fmt.Errorf("这个数据库连接不支持 %s", sub))
 	}
 	if sub == "ai-exec" {
-		if req.DBCheck != "" && req.DBCheck != cn.ApprovalKey() {
+		if strings.TrimSpace(req.DBCheck) == "" {
+			return fail(errors.New("缺少数据库连接确认快照，请重新请求"))
+		}
+		if req.DBCheck != cn.ApprovalKey() {
 			return fail(errors.New("数据库连接设置在确认后发生变化，请重新请求"))
 		}
 		if err := engine.AIDBWriteAllowed(cn); err != nil {

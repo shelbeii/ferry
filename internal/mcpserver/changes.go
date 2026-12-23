@@ -342,6 +342,10 @@ func prepareRequestWithPool(r *approve.Request, pool *engine.Pool, getenv func(s
 	if r.ClientConfirmed {
 		return errors.New("此操作需要通过预检令牌或在 Ferry 里确认")
 	}
+	stEarly, _ := settings.Load()
+	if reason := actionDisabledReason(stEarly, r.Action); reason != "" {
+		return errors.New(reason)
+	}
 	if r.Action == "db-exec" {
 		return prepareDB(r, pool, getenv)
 	}

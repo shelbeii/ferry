@@ -150,6 +150,7 @@ func (p *anthropicProvider) Step(ctx context.Context, system string, msgs []Mess
 	case anthropic.BetaStopReasonRefusal:
 		out.Text = strings.TrimSpace(out.Text + "\n（模型拒绝回答这个请求：" + string(resp.StopDetails.Category) + "）")
 		out.Calls = nil
+		out.Raw = nil
 	case anthropic.BetaStopReasonMaxTokens:
 		if len(out.Calls) == 0 {
 			out.Text += "\n（回答太长被截断了）"

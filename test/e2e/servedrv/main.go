@@ -31,9 +31,106 @@ type waiter struct {
 	done chan struct{}
 }
 
+func runOnce(ferryBin string, args []string) int {
+	cmd := exec.Command(ferryBin, "serve")
+	cmd.Stderr = os.Stderr
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	if err := cmd.Start(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	sendLine := func(v any) error {
+		b, err := json.Marshal(v)
+		if err != nil {
+			return err
+		}
+		_, err = stdin.Write(append(b, '\n'))
+		return err
+	}
+	sc := bufio.NewScanner(stdout)
+	sc.Buffer(make([]byte, 64<<10), 32<<20)
+	ready := false
+	exitCode := 1
+	gotExit := false
+	for sc.Scan() {
+		var m serveMsg
+		if json.Unmarshal(sc.Bytes(), &m) != nil {
+			continue
+		}
+		if m.Ready && !ready {
+			ready = true
+			if err := sendLine(map[string]any{"id": "once-1", "op": "run", "args": args}); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				break
+			}
+			continue
+		}
+		if m.ID != "once-1" {
+			continue
+		}
+		for _, ln := range m.Outs {
+			fmt.Fprintln(os.Stdout, ln)
+		}
+		if m.Err != "" {
+			fmt.Fprintln(os.Stderr, m.Err)
+		}
+		if m.Exit != nil {
+			exitCode = *m.Exit
+			gotExit = true
+			break
+		}
+	}
+	_ = sendLine(map[string]any{"id": "quit", "op": "quit"})
+	_ = stdin.Close()
+	_ = cmd.Wait()
+	if !gotExit {
+		return 1
+	}
+	return exitCode
+}
+
+func resultField(field string) int {
+	sc := bufio.NewScanner(os.Stdin)
+	sc.Buffer(make([]byte, 64<<10), 32<<20)
+	for sc.Scan() {
+		var env struct {
+			Kind string         `json:"kind"`
+			Data map[string]any `json:"data"`
+		}
+		if json.Unmarshal(sc.Bytes(), &env) != nil || env.Kind != "result" || env.Data == nil {
+			continue
+		}
+		if v, ok := env.Data[field].(string); ok {
+			fmt.Println(v)
+			return 0
+		}
+	}
+	return 0
+}
+
 func main() {
+	if len(os.Args) == 3 && os.Args[1] == "--result-field" {
+		os.Exit(resultField(os.Args[2]))
+	}
+	if len(os.Args) >= 3 && os.Args[1] == "--once" {
+		ferryBin := os.Args[2]
+		args := os.Args[3:]
+		if len(args) > 0 && args[0] == "--" {
+			args = args[1:]
+		}
+		os.Exit(runOnce(ferryBin, args))
+	}
 	if len(os.Args) < 3 {
-		fmt.Fprintln(os.Stderr, "usage: servedrv <listen_addr> <ferry_bin>")
+		fmt.Fprintln(os.Stderr, "usage: servedrv <listen_addr> <ferry_bin> | servedrv --once <ferry_bin> -- <args...>")
 		os.Exit(2)
 	}
 	addr, ferryBin := os.Args[1], os.Args[2]

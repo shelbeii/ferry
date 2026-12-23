@@ -113,30 +113,100 @@ func Asset(version, goos, goarch string) (file, install string) {
 	return "", ""
 }
 
-// ParseVersion 把 0.13.66（或 v0.13.66、0.13.66+abc.dirty）拆成三个数；不是这种格式时 ok 为 false。
+// ParseVersion 把 0.13.66（或 v0.13.66、0.13.66-rc.1、0.13.66+abc.dirty）拆成三个数；
+// 强制严格 SemVer 字符白名单，拒绝 /、\、..、?、# 等路径或 URL 注入字符。
 func ParseVersion(v string) (n [3]int, ok bool) {
-	v = strings.TrimPrefix(strings.TrimSpace(v), "v")
-	if i := strings.IndexAny(v, "+-"); i >= 0 {
+	n, _, ok = parseSemver(v)
+	return n, ok
+}
+
+func parseSemver(raw string) (n [3]int, pre string, ok bool) {
+	v := strings.TrimPrefix(strings.TrimSpace(raw), "v")
+	if v == "" || len(v) > 64 || strings.Contains(v, "..") {
+		return n, "", false
+	}
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '.' || c == '-' || c == '+') {
+			return n, "", false
+		}
+	}
+	if i := strings.IndexByte(v, '+'); i >= 0 {
+		buildMeta := v[i+1:]
+		if buildMeta == "" {
+			return n, "", false
+		}
+		v = v[:i]
+	}
+	if i := strings.IndexByte(v, '-'); i >= 0 {
+		pre = v[i+1:]
+		if pre == "" {
+			return n, "", false
+		}
 		v = v[:i]
 	}
 	parts := strings.Split(v, ".")
 	if len(parts) != 3 {
-		return n, false
+		return n, "", false
 	}
 	for i, p := range parts {
+		if p == "" {
+			return n, "", false
+		}
 		x, err := strconv.Atoi(p)
 		if err != nil || x < 0 {
-			return n, false
+			return n, "", false
 		}
 		n[i] = x
 	}
-	return n, true
+	return n, pre, true
 }
 
-// IsNewer latest 比 current 新。current 不是正式的版本号（如开发时的 dev）时为 false。
+func comparePrerelease(a, b string) int {
+	switch {
+	case a == b:
+		return 0
+	case a == "":
+		return 1 // 正式版 > 预发布版
+	case b == "":
+		return -1
+	}
+	pa, pb := strings.Split(a, "."), strings.Split(b, ".")
+	for i := 0; i < len(pa) && i < len(pb); i++ {
+		if pa[i] == pb[i] {
+			continue
+		}
+		na, erra := strconv.Atoi(pa[i])
+		nb, errb := strconv.Atoi(pb[i])
+		switch {
+		case erra == nil && errb == nil:
+			if na > nb {
+				return 1
+			}
+			return -1
+		case erra == nil:
+			return -1
+		case errb == nil:
+			return 1
+		case pa[i] > pb[i]:
+			return 1
+		default:
+			return -1
+		}
+	}
+	if len(pa) > len(pb) {
+		return 1
+	}
+	if len(pa) < len(pb) {
+		return -1
+	}
+	return 0
+}
+
+// IsNewer latest 比 current 新（按 SemVer 2.0 比较正式版与预发布版）。current 不是合法版本号（如 dev）时为 false。
 func IsNewer(latest, current string) bool {
-	a, ok1 := ParseVersion(latest)
-	b, ok2 := ParseVersion(current)
+	a, preA, ok1 := parseSemver(latest)
+	b, preB, ok2 := parseSemver(current)
 	if !ok1 || !ok2 {
 		return false
 	}
@@ -145,7 +215,7 @@ func IsNewer(latest, current string) bool {
 			return a[i] > b[i]
 		}
 	}
-	return false
+	return comparePrerelease(preA, preB) > 0
 }
 
 var short = &http.Client{
@@ -349,6 +419,12 @@ func Download(ctx context.Context, s Source, version, dir string, progress Progr
 
 // DownloadFile 同 Download，指定文件名。
 func DownloadFile(ctx context.Context, s Source, version, file, dir string, progress Progress) (string, error) {
+	if _, ok := ParseVersion(version); !ok {
+		return "", fmt.Errorf("版本号格式无效：%q", version)
+	}
+	if file == "" || filepath.Base(file) != file || strings.ContainsAny(file, "/\\") || file == "." || file == ".." || strings.Contains(file, "..") {
+		return "", fmt.Errorf("下载文件名无效：%q", file)
+	}
 	sums, err := Sums(ctx, s, version)
 	if err != nil {
 		return "", err

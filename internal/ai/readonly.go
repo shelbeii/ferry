@@ -206,48 +206,90 @@ func containsAny(s string, list []string) bool {
 	return false
 }
 
-// splitCommands 按 | && || ; 拆成单条命令（引号里的不拆）；单独的 & 当成一条以 & 结尾的命令（后面会被拒绝）。
+type cmdSeg struct {
+	text      string
+	afterPipe bool
+}
+
+// splitCommands 按 | && || ; 换行与子 shell 括号拆成单条命令（引号里的不拆）；单独的 & 当成一条以 & 结尾的命令（后面会被拒绝）。
 func splitCommands(s string) []string {
-	var out []string
+	segs := splitCommandsWithPipes(s)
+	out := make([]string, len(segs))
+	for i, seg := range segs {
+		out[i] = seg.text
+	}
+	return out
+}
+
+func splitCommandsWithPipes(s string) []cmdSeg {
+	var out []cmdSeg
 	var cur strings.Builder
 	quote := byte(0)
+	nextPipe := false
+	flush := func(pipe bool) {
+		out = append(out, cmdSeg{text: cur.String(), afterPipe: nextPipe})
+		cur.Reset()
+		nextPipe = pipe
+	}
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		switch {
-		case quote != 0:
-			if c == quote {
+		case quote == '\'':
+			if c == '\'' {
 				quote = 0
 			}
 			cur.WriteByte(c)
+		case quote == '"':
+			if c == '\\' && i+1 < len(s) {
+				cur.WriteByte(c)
+				cur.WriteByte(s[i+1])
+				i++
+			} else {
+				if c == '"' {
+					quote = 0
+				}
+				cur.WriteByte(c)
+			}
+		case c == '\\' && i+1 < len(s):
+			cur.WriteByte(c)
+			cur.WriteByte(s[i+1])
+			i++
 		case c == '\'' || c == '"':
 			quote = c
 			cur.WriteByte(c)
-		case c == '|' || c == ';':
-			out = append(out, cur.String())
-			cur.Reset()
+		case c == '|':
 			if i+1 < len(s) && s[i+1] == '|' {
+				flush(false)
 				i++
+			} else {
+				flush(true)
+				if i+1 < len(s) && s[i+1] == '&' {
+					i++
+				}
 			}
+		case c == ';' || c == '\n' || c == '\r':
+			flush(false)
+		case c == '(' || c == ')':
+			// 子 shell (...) 与进程替换里的命令边界：拆出独立命令供危险检测审查（不误伤引号内括号）
+			flush(nextPipe && cur.Len() == 0)
 		case c == '&' && (i > 0 && s[i-1] == '>' || i+1 < len(s) && s[i+1] == '>'):
 			cur.WriteByte(c) // 2>&1、&> 是重定向，不是放到后台
 		case c == '&':
 			if i+1 < len(s) && s[i+1] == '&' {
-				out = append(out, cur.String())
-				cur.Reset()
+				flush(false)
 				i++
 			} else {
 				cur.WriteString(" &")
-				out = append(out, cur.String())
-				cur.Reset()
+				flush(false)
 			}
 		default:
 			cur.WriteByte(c)
 		}
 	}
-	return append(out, cur.String())
+	return append(out, cmdSeg{text: cur.String(), afterPipe: nextPipe})
 }
 
-// words 简单按空白拆参数（去掉引号）。
+// words 简单按空白（含换行）拆参数（去掉引号）。
 func words(s string) []string {
 	var out []string
 	var cur strings.Builder
@@ -256,15 +298,24 @@ func words(s string) []string {
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		switch {
-		case quote != 0:
-			if c == quote {
+		case quote == '\'':
+			if c == '\'' {
+				quote = 0
+			} else {
+				cur.WriteByte(c)
+			}
+		case quote == '"':
+			if c == '\\' && i+1 < len(s) && (s[i+1] == '"' || s[i+1] == '\\') {
+				cur.WriteByte(s[i+1])
+				i++
+			} else if c == '"' {
 				quote = 0
 			} else {
 				cur.WriteByte(c)
 			}
 		case c == '\'' || c == '"':
 			quote, has = c, true
-		case c == ' ' || c == '\t':
+		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
 			if cur.Len() > 0 || has {
 				out = append(out, cur.String())
 				cur.Reset()

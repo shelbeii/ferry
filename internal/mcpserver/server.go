@@ -588,9 +588,6 @@ func (s *server) find(project string) (projectInfo, error) {
 			return p, nil
 		}
 	}
-	if _, err := os.Stat(project); err == nil {
-		return describeWith("", project, false), nil
-	}
 	for _, p := range list {
 		if samePath(p.Config, project) || samePath(filepath.Dir(p.Config), project) {
 			return p, nil

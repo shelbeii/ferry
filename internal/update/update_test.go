@@ -96,7 +96,7 @@ func (f *fakeGitHub) serve(w http.ResponseWriter, r *http.Request) {
 	case p == pre+"download/v"+f.latest+"/SHA256SUMS.txt":
 		w.Write(f.sums())
 	case p == pre+"download/v"+f.latest+"/"+SumsSigFile && f.seed != nil:
-		sig, _ := SignSums(f.seed, f.signed())
+		sig, _ := SignSumsVersion(f.seed, f.signed(), f.latest)
 		w.Write(sig)
 	case p == pre+"download/v"+f.latest+"/"+f.asset():
 		f.downloads.Add(1)

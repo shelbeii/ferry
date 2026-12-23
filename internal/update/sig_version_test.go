@@ -36,12 +36,16 @@ func TestVersionBoundSignatureAndAntiReplay(t *testing.T) {
 	if err := VerifySumsVersion(sums, tampered, "0.22.0", keys); err == nil {
 		t.Fatal("篡改 version 头应验签失败")
 	}
-	// 无 version 头的历史签名仍向后兼容
+	// 剥离 version / vsig 头时，指定 expectedVersion 必须 fail-closed 拒绝（防降级重放）
 	legacySig, err := SignSums(priv.Seed(), sums)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := VerifySumsVersion(sums, legacySig, "0.20.6", keys); err != nil {
-		t.Fatalf("无 version 头的旧签名应保持兼容：%v", err)
+	if err := VerifySumsVersion(sums, legacySig, "0.20.6", keys); err == nil {
+		t.Fatal("缺少 version/vsig 时应拒绝（防止剥离降级攻击）")
+	}
+	// VerifySums（expectedVersion 为空）仍兼容验证旧签名
+	if err := VerifySums(sums, legacySig, keys); err != nil {
+		t.Fatalf("未指定目标版本的 VerifySums 应通过：%v", err)
 	}
 }

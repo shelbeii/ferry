@@ -72,19 +72,30 @@ func VerifySums(sums, sigFile []byte, keys []ed25519.PublicKey) error {
 	return VerifySumsVersion(sums, sigFile, "", keys)
 }
 
-// VerifySumsVersion 验签；当签名文件携带 version/vsig 且 expectedVersion 非空时，校验版本严格一致以防旧签名回放降级。
+// VerifySumsVersion 验签；当 expectedVersion 非空时，强制要求存在且通过 version + vsig 版本绑定校验，杜绝剥离降级重放。
 func VerifySumsVersion(sums, sigFile []byte, expectedVersion string, keys []ed25519.PublicKey) error {
 	lines := strings.Split(strings.ReplaceAll(string(sigFile), "\r\n", "\n"), "\n")
 	if len(lines) < 3 || strings.TrimSpace(lines[0]) != sigHeader {
 		return fmt.Errorf("%w（签名文件的格式看不懂）", ErrBadSig)
 	}
 	var id, sig64, ver, vsig64 string
+	seen := map[string]bool{}
 	for _, l := range lines[1:] {
+		if strings.TrimSpace(l) == "" {
+			continue
+		}
 		k, v, ok := strings.Cut(l, ":")
 		if !ok {
 			continue
 		}
-		switch strings.TrimSpace(k) {
+		key := strings.TrimSpace(k)
+		if key == "key" || key == "sig" || key == "version" || key == "vsig" {
+			if seen[key] {
+				return fmt.Errorf("%w（签名文件包含重复字段 %s）", ErrBadSig, key)
+			}
+			seen[key] = true
+		}
+		switch key {
 		case "key":
 			id = strings.TrimSpace(v)
 		case "sig":
@@ -99,16 +110,16 @@ func VerifySumsVersion(sums, sigFile []byte, expectedVersion string, keys []ed25
 	if err != nil || len(sig) != ed25519.SignatureSize {
 		return fmt.Errorf("%w（签名看不懂）", ErrBadSig)
 	}
+	want := strings.TrimPrefix(strings.TrimSpace(expectedVersion), "v")
 	var vsig []byte
-	if ver != "" || vsig64 != "" {
+	if want != "" || ver != "" || vsig64 != "" {
 		if ver == "" || vsig64 == "" {
-			return fmt.Errorf("%w（版本签名字段不完整）", ErrBadSig)
+			return fmt.Errorf("%w（缺少版本绑定签名字段 version/vsig，拒绝降级重放）", ErrBadSig)
 		}
 		vsig, err = base64.StdEncoding.DecodeString(vsig64)
 		if err != nil || len(vsig) != ed25519.SignatureSize {
 			return fmt.Errorf("%w（版本签名看不懂）", ErrBadSig)
 		}
-		want := strings.TrimPrefix(strings.TrimSpace(expectedVersion), "v")
 		if want != "" && ver != want {
 			return fmt.Errorf("%w（签名版本 %s 与目标版本 %s 不一致，拒绝回放降级）", ErrBadSig, ver, want)
 		}

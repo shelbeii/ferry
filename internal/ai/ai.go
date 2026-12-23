@@ -6,6 +6,7 @@
 package ai
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -13,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -520,8 +522,45 @@ func (l *Loop) loop(ctx context.Context, conv *Conversation) error {
 		if err != nil {
 			return err
 		}
-		// 遮住回复正文里可能意外出现的用户安全输入值（不改动 reply.Raw，避免破坏 Anthropic thinking 签名）
-		reply.Text = MaskSecrets(conv.ID, reply.Text)
+		// 遮住回复正文、工具入参与思考 Raw 中可能意外出现的用户安全输入值（含 JSON 转义形式），防止明文落盘及跨轮回放。
+		origText := reply.Text
+		reply.Text = MaskSecretsJSON(conv.ID, reply.Text)
+		textMasked := reply.Text != origText
+		callsMasked := false
+		for i := range reply.Calls {
+			if masked, changed := maskJSONSecrets(conv.ID, reply.Calls[i].Input); changed {
+				reply.Calls[i].Input = masked
+				callsMasked = true
+			}
+			if reply.Calls[i].ParseError != "" {
+				maskedErr := Redact(MaskSecretsJSON(conv.ID, reply.Calls[i].ParseError))
+				if maskedErr != reply.Calls[i].ParseError {
+					reply.Calls[i].ParseError = maskedErr
+					callsMasked = true
+				}
+			}
+		}
+		if len(reply.Raw) > 0 {
+			switch reply.Provider {
+			case OpenAI:
+				var reasoning string
+				if json.Unmarshal(reply.Raw, &reasoning) == nil {
+					if masked := MaskSecretsJSON(conv.ID, reasoning); masked != reasoning {
+						reply.Raw, _ = json.Marshal(masked)
+					}
+				} else if textMasked || callsMasked || MaskSecretsJSON(conv.ID, string(reply.Raw)) != string(reply.Raw) || jsonHasMaskedSecret(conv.ID, reply.Raw) {
+					reply.Raw = nil
+				}
+			case Anthropic:
+				if textMasked || callsMasked || MaskSecretsJSON(conv.ID, string(reply.Raw)) != string(reply.Raw) || jsonHasMaskedSecret(conv.ID, reply.Raw) {
+					reply.Raw = nil
+				}
+			default:
+				if textMasked || callsMasked || MaskSecretsJSON(conv.ID, string(reply.Raw)) != string(reply.Raw) || jsonHasMaskedSecret(conv.ID, reply.Raw) {
+					reply.Raw = nil
+				}
+			}
+		}
 		conv.Messages = append(conv.Messages, reply)
 		if strings.TrimSpace(reply.Text) != "" {
 			l.Emit(Event{Type: "text", Text: reply.Text})
@@ -571,7 +610,7 @@ func (l *Loop) runCallsWithReason(ctx context.Context, conv *Conversation, calls
 		c := calls[i]
 		// 模型生成的工具参数 JSON 损坏或因长度截断：不执行工具、不弹审批，直接把错误交回模型自愈
 		if c.ParseError != "" && (i > 0 || first == nil) {
-			out := "没有执行：工具调用参数无效（" + c.ParseError + "）。请修正参数为合法 JSON 或缩短单次内容后重新调用。"
+			out := "没有执行：工具调用参数无效（" + Redact(MaskSecretsJSON(conv.ID, c.ParseError)) + "）。请修正参数为合法 JSON 或缩短单次内容后重新调用。"
 			l.Emit(Event{Type: "call", Call: &c})
 			l.Emit(Event{Type: "result", Call: &c, Result: out, IsError: true})
 			conv.Messages = append(conv.Messages, Message{Role: "tool", CallID: c.ID, Text: out, IsError: true})
@@ -841,6 +880,104 @@ func runTool(ctx context.Context, byName map[string]Tool, c ToolCall) (string, b
 		return out + err.Error(), true
 	}
 	return out, false
+}
+
+// maskJSONSecrets 递归解码 JSON 并对其中的键名、字符串及数字值执行 MaskSecretsJSON，
+// 若 JSON 不合法或存在尾随 token 则回退至 MaskSecretsJSON 扫描，彻底阻断转义与多 token 尾随绕过。
+func maskJSONSecrets(convID string, raw json.RawMessage) (json.RawMessage, bool) {
+	if len(raw) == 0 {
+		return raw, false
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var v any
+	err := dec.Decode(&v)
+	if err == nil {
+		var trailing any
+		if terr := dec.Decode(&trailing); terr != io.EOF {
+			err = errors.New("trailing json tokens")
+		}
+	}
+	if err != nil {
+		s := string(raw)
+		m := MaskSecretsJSON(convID, s)
+		if m != s {
+			return json.RawMessage(m), true
+		}
+		return raw, false
+	}
+	maskedVal, changed := maskJSONValue(convID, v)
+	if !changed {
+		return raw, false
+	}
+	b, err := json.Marshal(maskedVal)
+	if err != nil {
+		return raw, true
+	}
+	return json.RawMessage(b), true
+}
+
+func jsonHasMaskedSecret(convID string, raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var v any
+	err := dec.Decode(&v)
+	if err == nil {
+		var trailing any
+		if terr := dec.Decode(&trailing); terr != io.EOF {
+			err = errors.New("trailing json tokens")
+		}
+	}
+	if err != nil {
+		return MaskSecretsJSON(convID, string(raw)) != string(raw)
+	}
+	_, changed := maskJSONValue(convID, v)
+	return changed
+}
+
+func maskJSONValue(convID string, v any) (any, bool) {
+	switch x := v.(type) {
+	case string:
+		m := MaskSecretsJSON(convID, x)
+		return m, m != x
+	case json.Number:
+		s := string(x)
+		m := MaskSecrets(convID, s)
+		if m != s {
+			return m, true
+		}
+		return x, false
+	case []any:
+		changed := false
+		for i, item := range x {
+			mv, ch := maskJSONValue(convID, item)
+			if ch {
+				x[i] = mv
+				changed = true
+			}
+		}
+		return x, changed
+	case map[string]any:
+		changed := false
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			mk := MaskSecrets(convID, k)
+			mv, ch := maskJSONValue(convID, val)
+			if mk != k || ch {
+				changed = true
+			}
+			out[mk] = mv
+		}
+		if changed {
+			return out, true
+		}
+		return x, false
+	default:
+		return v, false
+	}
 }
 
 // AppendAudit 把一条改动记录追加到文件（每行一条 JSON，只有本人能读）。

@@ -174,9 +174,9 @@ var changeTools = map[string]bool{
 	"deploy": true, "app_control": true, "rollback": true, "software_control": true,
 	"port_control": true, "firewall_enable": true, "ssh_disconnect": true,
 	"backup_run": true, "backup_fetch": true, "run_job": true,
-	"run_change_command": true, "write_file": true, "files_upload": true,
+	"run_change_command": true, "write_file": true, "patch_file": true, "files_upload": true,
 	"software_install": true, "software_upgrade": true, "software_restore": true,
-	"software_backup": true, "save_software_template": true, "ask_secret": true,
+	"software_backup": true, "software_config_edit": true, "save_software_template": true, "ask_secret": true,
 	"db_execute": true, "redis_execute": true, "config_edit": true,
 	"create_project": true, "confirm_change": true,
 }

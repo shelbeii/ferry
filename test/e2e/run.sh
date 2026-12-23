@@ -97,6 +97,7 @@ docker info >/dev/null 2>&1 || die "docker 没有运行"
   go run ./test/e2e/mkjdk "$OUT/fakejdk.tar.gz" || exit 1
   # 收通知的小程序：本机收部署通知，服务器上收告警
   go build -o "$OUT/recv$EXE" ./test/e2e/recv || exit 1
+  go build -o "$OUT/servedrv$EXE" ./test/e2e/servedrv || exit 1
   CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o "$OUT/recv-linux" ./test/e2e/recv || exit 1
   # 以前的版本（旧的目录结构），测试迁移；公开仓库不含历史提交时在迁移用例中直接构造 0.12.13 遗留结构夹具
   if git rev-parse --verify "${OLD_REF}^{commit}" >/dev/null 2>&1; then
@@ -108,6 +109,34 @@ docker info >/dev/null 2>&1 || die "docker 没有运行"
   fi
 ) || die "构建失败"
 FERRY=$OUT/ferry$(go env GOEXE)
+SERVEDRV=$OUT/servedrv$(go env GOEXE)
+ai_exec_served() {
+  local cfg=$1 target=$2 tool=$3 input=$4
+  local bak="" had=0
+  if [[ -f "$OUT/home/settings.json" ]]; then
+    had=1
+    bak=$(cat "$OUT/home/settings.json")
+  fi
+  printf '{"mcp":{"allowChanges":true}}\n' > "$OUT/home/settings.json"
+  local preview state="" scope="" rc=0
+  preview=$(env FERRY_AI_INPUT="$input" FERRY_HOME="$OUT/home" "$SERVEDRV" --once "$FERRY" -- -c "$cfg" ai-exec "$target" "$tool" --scope mcp-e2e --preview 2>&1) || true
+  state=$(printf '%s\n' "$preview" | "$SERVEDRV" --result-field state | tr -d '\r')
+  scope=$(printf '%s\n' "$preview" | "$SERVEDRV" --result-field scope | tr -d '\r')
+  if [[ -z "$scope" ]]; then
+    local sp
+    sp=$(env FERRY_AI_INPUT='{"command":"true"}' FERRY_HOME="$OUT/home" "$SERVEDRV" --once "$FERRY" -- -c "$cfg" ai-exec "$target" run_command --scope mcp-e2e --preview 2>&1) || true
+    scope=$(printf '%s\n' "$sp" | "$SERVEDRV" --result-field scope | tr -d '\r')
+  fi
+  env FERRY_AI_STATE="$state" FERRY_AI_SCOPE="$scope" FERRY_AI_INPUT="$input" FERRY_HOME="$OUT/home" \
+    "$SERVEDRV" --once "$FERRY" -- -c "$cfg" ai-exec "$target" "$tool" --scope mcp-e2e
+  rc=$?
+  if [[ $had == 1 ]]; then
+    printf '%s\n' "$bak" > "$OUT/home/settings.json"
+  else
+    rm -f "$OUT/home/settings.json"
+  fi
+  return $rc
+}
 export FERRY_AGENT_DIR=$OUT/agents
 cp "$OUT/demo-v1" "$OUT/api"
 echo '<h1>v1</h1>' > "$OUT/web/index.html"
@@ -587,12 +616,12 @@ t "现在运行：显示输出和结果" ok "tick-run" -- JF run-job e2e-a tick 
 dx a 'touch /tmp/jobfail'
 t "运行失败：说出退出码" fail "退出码 1" -- JF run-job e2e-a tick --yes
 t "告警检查：上次运行失败" ok "定时任务 tick 上次运行失败" -- JF monitor e2e-a check
-t "ai-exec run_job：失败时交回原因" fail "退出码 1" -- env FERRY_AI_INPUT='{"app":"tick"}' FERRY_HOME="$OUT/home" "$FERRY" -c "$OUT/job.yaml" ai-exec e2e-a run_job --scope mcp-e2e
+t "ai-exec run_job：失败时交回原因" fail "退出码 1" -- ai_exec_served "$OUT/job.yaml" e2e-a run_job '{"app":"tick"}'
 dx a 'rm -f /tmp/jobfail'
 t "部署历史里有这几次运行" ok "run" -- JF history e2e-a tick
-# AI 助手、编程软件（用户同意后桌面版用 ai-exec 执行）现在运行
-t "ai-exec run_job：现在运行" ok '"ok":true' -- env FERRY_AI_INPUT='{"app":"tick"}' FERRY_HOME="$OUT/home" "$FERRY" -c "$OUT/job.yaml" ai-exec e2e-a run_job --scope mcp-e2e
-t "ai-exec run_job：不是定时任务" fail "没有应用" -- env FERRY_AI_INPUT='{"app":"nope"}' FERRY_HOME="$OUT/home" "$FERRY" -c "$OUT/job.yaml" ai-exec e2e-a run_job --scope mcp-e2e
+# AI 助手、编程软件（用户同意后桌面版经 ferry serve 用 ai-exec 执行）现在运行
+t "ai-exec run_job：现在运行" ok '"ok":true' -- ai_exec_served "$OUT/job.yaml" e2e-a run_job '{"app":"tick"}'
+t "ai-exec run_job：不是定时任务" fail "没有应用" -- ai_exec_served "$OUT/job.yaml" e2e-a run_job '{"app":"nope"}'
 t "停止：关掉定时器" ok "" -- JF stop e2e-a tick --yes
 t "定时器关了" ok "inactive" -- dx a 'systemctl is-active jb-tick-schedule.timer || true'
 t_lacks "停着时告警不报它" "" "定时任务 tick" -- JF monitor e2e-a check
@@ -769,24 +798,34 @@ t "write_file：没允许时不做" fail "允许编程软件" -- MC write_file '
 t "files_upload：没允许时不做" fail "允许编程软件" -- MC files_upload "$(printf '{"target":"e2e-a","locals":["%s/ferry.yaml"],"dir":"/tmp","reason":"e2e"}' "$E2E")"
 t "software_templates：模板库" ok '"redis"' -- MC software_templates '{"target":"e2e-a"}'
 t "ask_secret：名字不对" fail "名字" -- MC ask_secret '{"target":"e2e-a","fields":[{"name":"Bad","label":"x"}],"purpose":"e2e"}'
-# 用户同意后桌面版用 ferry ai-exec 执行：写文件（先备份原文件）、执行命令；输出里遮住用户填的密码（这里没有）
+# 用户同意后桌面版经 ferry serve 用 ai-exec 执行：写文件（先备份原文件）、执行命令；命令行直接调用 ai-exec 必须拒绝
+t "ai-exec 命令行直接调用被拦截" fail "只能在 Ferry 桌面版内部调用" -- env FERRY_AI_INPUT='{"command":"echo nope"}' FERRY_HOME="$OUT/home" "$FERRY" -c "$E2E/ferry.yaml" ai-exec e2e-a run_command --scope mcp-e2e
 dx a 'printf "old\n" > /tmp/e2e-aiexec.conf'
 write_preview() {
   env FERRY_AI_INPUT='{"path":"/tmp/e2e-aiexec.conf","content":"new\n"}' FERRY_HOME="$OUT/home" \
-    "$FERRY" -c "$E2E/ferry.yaml" ai-exec e2e-a write_file --scope mcp-e2e --preview
+    "$SERVEDRV" --once "$FERRY" -- -c "$E2E/ferry.yaml" ai-exec e2e-a write_file --scope mcp-e2e --preview
 }
 write_reviewed() {
-  local preview
-  preview=$(write_preview) || return 1
-  env FERRY_AI_STATE="$(sed -n 's/^快照：//p' <<< "$preview" | tr -d '\r')" \
-    FERRY_AI_INPUT='{"path":"/tmp/e2e-aiexec.conf","content":"new\n"}' FERRY_HOME="$OUT/home" \
-    "$FERRY" -c "$E2E/ferry.yaml" ai-exec e2e-a write_file --scope mcp-e2e
+  local preview bak="" had=0 rc=0
+  if [[ -f "$OUT/home/settings.json" ]]; then had=1; bak=$(cat "$OUT/home/settings.json"); fi
+  printf '{"mcp":{"allowChanges":true}}\n' > "$OUT/home/settings.json"
+  preview=$(write_preview)
+  rc=$?
+  if [[ $rc == 0 ]]; then
+    env FERRY_AI_STATE="$(printf '%s\n' "$preview" | "$SERVEDRV" --result-field state | tr -d '\r')" \
+      FERRY_AI_SCOPE="$(printf '%s\n' "$preview" | "$SERVEDRV" --result-field scope | tr -d '\r')" \
+      FERRY_AI_INPUT='{"path":"/tmp/e2e-aiexec.conf","content":"new\n"}' FERRY_HOME="$OUT/home" \
+      "$SERVEDRV" --once "$FERRY" -- -c "$E2E/ferry.yaml" ai-exec e2e-a write_file --scope mcp-e2e
+    rc=$?
+  fi
+  if [[ $had == 1 ]]; then printf '%s\n' "$bak" > "$OUT/home/settings.json"; else rm -f "$OUT/home/settings.json"; fi
+  return $rc
 }
 t "ai-exec write_file：写文件、备份原文件" ok "已写入 /tmp/e2e-aiexec.conf" -- write_reviewed
 t "ai-exec write_file：内容和备份" ok "new old" -- dx a 'echo $(cat /tmp/e2e-aiexec.conf) $(cat /tmp/e2e-aiexec.conf.ferry-bak-*)'
-t "ai-exec run_command：改动的命令" ok "e2e-aiexec-ok" -- env FERRY_AI_INPUT='{"command":"touch /tmp/e2e-aiexec-x && echo e2e-aiexec-ok"}' FERRY_HOME="$OUT/home" "$FERRY" -c "$E2E/ferry.yaml" ai-exec e2e-a run_command --scope mcp-e2e
-t "ai-exec run_command：用到没填的密码时不执行" fail "ask_secret" -- env FERRY_AI_INPUT='{"command":"echo \"$FERRY_SECRET_NOPE\""}' FERRY_HOME="$OUT/home" "$FERRY" -c "$E2E/ferry.yaml" ai-exec e2e-a run_command --scope mcp-e2e
-t "ai-exec：不支持的工具" fail "不支持的工具" -- env FERRY_AI_INPUT='{}' FERRY_HOME="$OUT/home" "$FERRY" -c "$E2E/ferry.yaml" ai-exec e2e-a app_status --scope mcp-e2e
+t "ai-exec run_command：改动的命令" ok "e2e-aiexec-ok" -- ai_exec_served "$E2E/ferry.yaml" e2e-a run_command '{"command":"touch /tmp/e2e-aiexec-x && echo e2e-aiexec-ok"}'
+t "ai-exec run_command：用到没填的密码时不执行" fail "ask_secret" -- ai_exec_served "$E2E/ferry.yaml" e2e-a run_command '{"command":"echo \"$FERRY_SECRET_NOPE\""}'
+t "ai-exec：不支持的工具" fail "不支持的工具" -- ai_exec_served "$E2E/ferry.yaml" e2e-a app_status '{}'
 # 部署的可选项在 mcp-tools 里能查到（确认框里的说明用 engine.DeployOptionNotes，有单测）
 mt=$(F mcp-tools 2>&1)
 has "mcp-tools：deploy 有全量上传" "全量上传" "$mt"
@@ -796,13 +835,23 @@ t "mcp-tools --json 包含工具分组与可见状态" ok '"groups":' -- env FER
 # 上传文件：确认框里写清来源和去向；同意后真的传上去
 printf 'upload-check\n' > "$OUT/upload-src.txt"
 up_json=$(printf '{"locals":["%s/upload-src.txt"],"dir":"/tmp"}' "$OUT")
-up_preview() { env FERRY_AI_INPUT="$up_json" FERRY_HOME="$OUT/home" "$FERRY" -c "$E2E/ferry.yaml" ai-exec e2e-a files_upload --scope mcp-e2e --preview; }
+up_preview() { env FERRY_AI_INPUT="$up_json" FERRY_HOME="$OUT/home" "$SERVEDRV" --once "$FERRY" -- -c "$E2E/ferry.yaml" ai-exec e2e-a files_upload --scope mcp-e2e --preview; }
 has "ai-exec files_upload：预览写了来源" "upload-src.txt" "$(up_preview 2>&1)"
 up_reviewed() {
-  local preview
-  preview=$(up_preview) || return 1
-  env FERRY_AI_STATE="$(sed -n 's/^快照：//p' <<< "$preview" | tr -d '\r')" FERRY_AI_INPUT="$up_json" FERRY_HOME="$OUT/home" \
-    "$FERRY" -c "$E2E/ferry.yaml" ai-exec e2e-a files_upload --scope mcp-e2e
+  local preview bak="" had=0 rc=0
+  if [[ -f "$OUT/home/settings.json" ]]; then had=1; bak=$(cat "$OUT/home/settings.json"); fi
+  printf '{"mcp":{"allowChanges":true}}\n' > "$OUT/home/settings.json"
+  preview=$(up_preview)
+  rc=$?
+  if [[ $rc == 0 ]]; then
+    env FERRY_AI_STATE="$(printf '%s\n' "$preview" | "$SERVEDRV" --result-field state | tr -d '\r')" \
+      FERRY_AI_SCOPE="$(printf '%s\n' "$preview" | "$SERVEDRV" --result-field scope | tr -d '\r')" \
+      FERRY_AI_INPUT="$up_json" FERRY_HOME="$OUT/home" \
+      "$SERVEDRV" --once "$FERRY" -- -c "$E2E/ferry.yaml" ai-exec e2e-a files_upload --scope mcp-e2e
+    rc=$?
+  fi
+  if [[ $had == 1 ]]; then printf '%s\n' "$bak" > "$OUT/home/settings.json"; else rm -f "$OUT/home/settings.json"; fi
+  return $rc
 }
 t "ai-exec files_upload：上传" ok "已上传" -- up_reviewed
 t "上传后的内容" ok "upload-check" -- dx a 'cat /tmp/upload-src.txt'
@@ -857,7 +906,8 @@ env FERRY_HOME="$OUT/home" "$FERRY" mcp-downloads clean --all --json >/dev/null 
 t "MCP files_download 下载文件并写入配额统计" ok '"bytes":' -- MC files_download '{"target":"e2e-a","paths":["/tmp/e2e-mcp-app.txt"]}'
 t "ferry mcp-downloads status 查看已下载占用" ok '"count":1' -- env FERRY_HOME="$OUT/home" "$FERRY" mcp-downloads status --json
 t "ferry mcp-downloads clean --all 清理全部下载" ok '"count":0' -- env FERRY_HOME="$OUT/home" "$FERRY" mcp-downloads clean --all --json
-t "ferry mcp-exec 统一执行器：重启 hk" ok '"ok":true' -- env FERRY_MCP_REQ='{"action":"restart","target":"e2e-a","apps":["hk"]}' FERRY_HOME="$OUT/home" "$FERRY" mcp-exec e2e-a -c "$E2E/ferry.yaml" --json
+t "ferry mcp-exec 命令行直接调用被拦截" fail "只能在 Ferry 桌面版内部调用" -- env FERRY_MCP_REQ='{"action":"restart","target":"e2e-a","apps":["hk"]}' FERRY_HOME="$OUT/home" "$FERRY" mcp-exec e2e-a -c "$E2E/ferry.yaml" --json
+t "ferry mcp-exec 统一执行器（经 ferry serve）：重启 hk" ok '"ok":true' -- env FERRY_MCP_REQ='{"action":"restart","target":"e2e-a","apps":["hk"]}' FERRY_HOME="$OUT/home" "$SERVEDRV" --once "$FERRY" -- mcp-exec e2e-a -c "$E2E/ferry.yaml" --json
 t "MCP Apps 卡片下密码输入（ask_secret）仍强制需要 Ferry 桌面端" fail "Ferry 桌面版" -- env MCPCALL_APP=approve FERRY_HOME="$OUT/home" "$OUT/mcpcall$(go env GOEXE)" "$FERRY" "$E2E" ask_secret '{"target":"e2e-a","fields":[{"name":"e2e_pw","label":"测试密码"}],"purpose":"e2e"}'
 mkdir -p "$OUT/home/db"
 : > "$OUT/batch1.sqlite"
@@ -1723,8 +1773,8 @@ t "密码文件只有 root 能读" ok "root 600 MYSQL_PWD=Mysql-pw123" -- dx a '
 t "现在备份一次" ok "" -- BK backup e2e-a run mysql
 t "用 Ferry 装的 mysqldump、选的账号备份全部库" ok "-u app_user -h 127.0.0.1 -P 13306 --all-databases MYSQL_PWD=Mysql-pw123" -- dx a 'cat /tmp/mysqldump-seen'
 t "备份文件在" ok "mysql-" -- dx a 'ls /opt/e2e/backups/mysql'
-# AI 助手、编程软件（用户同意后桌面版用 ai-exec 执行）：同一个库再设置一次，备份项换个名字
-AIX() { local tool=$1 input=$2; shift 2; FERRY_AI_INPUT="$input" FERRY_HOME="$OUT/home" "$FERRY" -c "${CFG:-$E2E/ferry.yaml}" ai-exec e2e-a "$tool" --scope mcp-e2e; }
+# AI 助手、编程软件（用户同意后桌面版经 ferry serve 用 ai-exec 执行）：同一个库再设置一次，备份项换个名字
+AIX() { local tool=$1 input=$2; shift 2; ai_exec_served "${CFG:-$E2E/ferry.yaml}" e2e-a "$tool" "$input"; }
 AIXB() { CFG="$OUT/bk.yaml" AIX "$@"; }
 t "ai-exec software_backup：设置数据备份" ok "已在配置的 backups 里加上 mysql-e2e-a" -- AIXB software_backup '{"name":"mysql","database":"shop"}'
 t "备份项是选的库" ok "database: 'shop'" -- cat "$OUT/bk.yaml"
@@ -1788,7 +1838,7 @@ t "恢复后在运行" ok "UP" -- health a 18858
 F software remove e2e-a sentinel >/dev/null 2>&1
 t "ai-exec software_restore：恢复" ok "已恢复并启动" -- AIX software_restore '{"name":"sentinel"}'
 F software remove e2e-a sentinel >/dev/null 2>&1
-t "ai-exec software_install：用模板安装（进度照常显示）" ok '"name":"sentinel-ai"' -- AIX software_install '{"template":"sentinel","version":"1.8.10","name":"sentinel-ai","params":{"port":"18861"},"extra":{"server.servlet.session.timeout":"1800s","sentinel.dashboard.app.hideAppNoMachineMillis":60000}}'
+t "ai-exec software_install：用模板安装（进度照常显示）" ok '\"name\":\"sentinel-ai\"' -- AIX software_install '{"template":"sentinel","version":"1.8.10","name":"sentinel-ai","params":{"port":"18861"},"extra":{"server.servlet.session.timeout":"1800s","sentinel.dashboard.app.hideAppNoMachineMillis":60000}}'
 t "ai-exec software_install：附加配置（数字也行）作为启动参数" ok "found found" -- dx a "echo \$(grep -Fxq -- '--server.servlet.session.timeout=1800s' /tmp/fakejava-args-sentinel && echo found) \$(grep -Fxq -- '--sentinel.dashboard.app.hideAppNoMachineMillis=60000' /tmp/fakejava-args-sentinel && echo found)"
 t "ai-exec software_install：改由参数决定的项，装之前就交回模型" fail "由参数「端口」决定" -- AIX software_install '{"template":"sentinel","version":"1.8.10","name":"sentinel-ai2","params":{"port":"18862"},"extra":{"server.port":"1"}}'
 F software remove e2e-a sentinel-ai --purge >/dev/null 2>&1

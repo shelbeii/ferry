@@ -405,7 +405,11 @@ func Latest(ctx context.Context, src Sources, p *swtpl.Package) (string, error) 
 		if i < 0 {
 			return "", fmt.Errorf("查询最新版本失败：HTTP %d", resp.StatusCode)
 		}
-		return strings.TrimPrefix(loc[i+5:], "v"), nil
+		v := strings.TrimPrefix(loc[i+5:], "v")
+		if !validPkgVersion(v) {
+			return "", fmt.Errorf("最新版本的标签格式无效：%q", loc[i+5:])
+		}
+		return v, nil
 	case p.Probe != "" && p.Fallback != "":
 		dot := strings.LastIndexByte(p.Fallback, '.')
 		n, err := strconv.Atoi(p.Fallback[dot+1:])
@@ -433,6 +437,25 @@ func Latest(ctx context.Context, src Sources, p *swtpl.Package) (string, error) 
 	return "", errors.New("这个模板没有写怎么查最新版本：请填写版本")
 }
 
+func validPkgVersion(v string) bool {
+	if v == "" || len(v) > 64 || strings.Contains(v, "..") {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		ok := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			c == '.' || c == '_' || c == '+' || c == '-'
+		if !ok {
+			return false
+		}
+	}
+	return v[0] != '.' && v[0] != '-'
+}
+
+func validPkgFileName(file string) bool {
+	return file != "" && filepath.Base(file) == file && !strings.ContainsAny(file, "/\\\x00") && file != "." && file != ".." && !strings.Contains(file, "..")
+}
+
 func exists(ctx context.Context, u string) bool {
 	req, _ := http.NewRequestWithContext(ctx, http.MethodHead, u, nil)
 	req.Header.Set("User-Agent", "ferry")
@@ -449,11 +472,17 @@ func Download(ctx context.Context, src Sources, template string, p *swtpl.Packag
 	if p == nil || p.URL == "" {
 		return nil, swtpl.ErrNoPackage
 	}
+	if !validPkgVersion(version) {
+		return nil, fmt.Errorf("安装包版本号无效：%q", version)
+	}
 	vs := swtpl.Vars{"version": version}
 	file, err := vs.Expand(p.File)
 	if err != nil || file == "" {
 		file = path.Base(p.URL)
 		file, _ = vs.Expand(file)
+	}
+	if !validPkgFileName(file) {
+		return nil, fmt.Errorf("安装包文件名无效：%q", file)
 	}
 	var urls []string
 	for _, u := range append([]string{p.URL}, p.Mirrors...) {
@@ -496,9 +525,11 @@ func Download(ctx context.Context, src Sources, template string, p *swtpl.Packag
 	if p.MD5URL != "" {
 		if mu, err := vs.Expand(p.MD5URL); err == nil {
 			if b, err := jdk.Get(ctx, src.Rewrite(mu), 4096); err == nil {
-				want := strings.ToLower(strings.TrimSpace(strings.Fields(string(b) + " ")[0]))
-				if got := fileMD5(tmp.Name()); len(want) == 32 && got != want {
-					return nil, fmt.Errorf("下载的安装包校验失败（md5 %s，应为 %s），请重试", got[:8], want[:8])
+				if fields := strings.Fields(string(b)); len(fields) > 0 {
+					want := strings.ToLower(strings.TrimSpace(fields[0]))
+					if got := fileMD5(tmp.Name()); len(want) == 32 && got != want {
+						return nil, fmt.Errorf("下载的安装包校验失败（md5 %s，应为 %s），请重试", got[:min(len(got), 8)], want[:min(len(want), 8)])
+					}
 				}
 			}
 		}

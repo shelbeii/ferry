@@ -166,7 +166,8 @@ func serve(in io.Reader, out io.Writer) int {
 		case "cancel":
 			if r := find(req.ID); r != nil {
 				r.cancel()
-				r.tty.in.Close() // 正在等回答的（部署中途问用户）不再等
+				r.tty.in.Close()           // 正在等回答的（部署中途问用户）不再等
+				r.tty.out.setPaused(false) // 解除流控暂停，防止被取消的终端阻塞在 Write
 			}
 		case "input": // 终端的键盘输入：放进队列，不阻塞这里读请求
 			if r := find(req.ID); r != nil {
@@ -182,10 +183,16 @@ func serve(in io.Reader, out io.Writer) int {
 				r.tty.out.setPaused(req.Pause)
 			}
 		case "run":
-			ctx, cancel := context.WithCancel(context.Background())
 			id := req.ID
+			ctx, cancel := context.WithCancel(context.Background())
 			r := &running{cancel: cancel, tty: newTTY(func(s string) { send(map[string]any{"id": id, "tty": s}) })}
 			reqMu.Lock()
+			if _, exists := reqs[id]; exists {
+				reqMu.Unlock()
+				cancel()
+				send(map[string]any{"id": id, "err": "重复的活跃请求 ID：" + id})
+				continue
+			}
 			reqs[id] = r
 			reqMu.Unlock()
 			wg.Add(1)
@@ -193,7 +200,9 @@ func serve(in io.Reader, out io.Writer) int {
 				defer wg.Done()
 				code := serveOne(ctx, pool, id, req.Args, req.Env, r.tty, send)
 				reqMu.Lock()
-				delete(reqs, id)
+				if reqs[id] == r {
+					delete(reqs, id)
+				}
 				reqMu.Unlock()
 				cancel()
 				send(map[string]any{"id": id, "exit": code})
@@ -203,10 +212,12 @@ func serve(in io.Reader, out io.Writer) int {
 		}
 	}
 shutdown:
-	// 桌面版退出：取消进行中的请求，稍等它们收尾
+	// 桌面版退出：取消进行中的请求，关闭输入并解除终端流控暂停，避免停机阻塞。
 	reqMu.Lock()
 	for _, r := range reqs {
 		r.cancel()
+		r.tty.in.Close()
+		r.tty.out.setPaused(false)
 	}
 	reqMu.Unlock()
 	done := make(chan struct{})

@@ -374,7 +374,7 @@ func (h *Hub) CancelRunning(id, session string) bool {
 	if h.running[id] == nil {
 		return false
 	}
-	if owner := h.runningSessions[id]; owner != "" && session != "" && owner != session {
+	if owner := h.runningSessions[id]; owner != "" && owner != session {
 		return false
 	}
 	h.emitLocked("cancel", map[string]any{"id": id})
@@ -467,6 +467,28 @@ func (h *Hub) listenLocked() error {
 	}
 	h.ln = ln
 	safe.Go("确认服务", func() { h.accept(ln) })
+	return nil
+}
+
+// Rebind 数据目录变更后重绑 approver.json 路径；如当前已在监听，将端口和令牌文件原子迁移到新目录。
+func (h *Hub) Rebind(file string) error {
+	if h == nil || file == "" {
+		return nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.file == file {
+		return nil
+	}
+	if h.ln != nil {
+		data, _ := json.Marshal(info{Port: h.ln.Addr().(*net.TCPAddr).Port, Token: h.token, PID: os.Getpid()})
+		os.MkdirAll(filepath.Dir(file), 0o700)
+		if err := appdir.WriteFileAtomic(file, data, 0o600); err != nil {
+			return err
+		}
+		h.removeFileLocked()
+	}
+	h.file = file
 	return nil
 }
 

@@ -363,6 +363,9 @@ func Builtin() []*Template {
 
 // BuiltinSource 内置模板的原文（「复制为我的模板」用）。
 func BuiltinSource(id string) ([]byte, error) {
+	if !reID.MatchString(id) {
+		return nil, fmt.Errorf("模板 ID 不合法：%q", id)
+	}
 	b, err := builtinFS.ReadFile("builtin/" + id + ".yaml")
 	if err != nil {
 		return nil, fmt.Errorf("没有内置模板 %s", id)
@@ -451,6 +454,9 @@ func Save(userDir string, content []byte) (*Template, error) {
 
 // Delete 删除用户模板（内置的删不了）。
 func Delete(userDir, id string) error {
+	if !reID.MatchString(id) {
+		return fmt.Errorf("模板 ID 不合法：%q", id)
+	}
 	for _, ext := range []string{".yaml", ".yml"} {
 		p := filepath.Join(userDir, id+ext)
 		if _, err := os.Stat(p); err == nil {
@@ -544,74 +550,163 @@ func Truthy(v string) bool { return v == "true" || v == "1" || v == "yes" }
 // escaped $${…} 在占位期间换成的字符（渲染完再换回 ${）
 const escaped = "\x00ESC{"
 
-// Expand 把 ${…} 换成值。由内向外展开（${public?…${password}…|}）；$${…} 原样留下 ${…}（给 systemd、shell 用）。
+// Expand 把 ${…} 换成值。支持嵌套三元（${public?…${password}…|}）与 $${…} 字面量转义，
+// 代入的变量值本身不再二次展开，避免含 ${...} 或 | / } 的合法密码被破坏。
 func (vs Vars) Expand(s string) (string, error) {
-	s = strings.ReplaceAll(s, "$${", escaped)
-	var err error
-	for i := 0; i < 5 && err == nil && reVar.MatchString(s); i++ {
-		s, err = vs.expandOnce(s)
+	var b strings.Builder
+	if err := vs.expandInto(&b, s, 0); err != nil {
+		return "", err
 	}
-	return strings.ReplaceAll(s, escaped, "${"), err
+	return b.String(), nil
 }
 
-// maxExpanded 一个字符串展开后最长多少：参数值里又层层引用参数时会成倍变长，不能把内存用完。
+// maxExpanded 一个字符串展开后最长多少：防止模板与变量组合展开后耗尽内存。
 const maxExpanded = 4 << 20
 
-func (vs Vars) expandOnce(s string) (string, error) {
-	var err error
-	total := len(s)
-	out := reVar.ReplaceAllStringFunc(s, func(m string) string {
-		if total > maxExpanded {
-			return ""
+const maxExpandDepth = 16
+
+func (vs Vars) expandInto(b *strings.Builder, s string, depth int) error {
+	if depth > maxExpandDepth {
+		return fmt.Errorf("模板表达式嵌套过深（超过 %d 层）", maxExpandDepth)
+	}
+	appendChunk := func(chunk string) error {
+		if b.Len()+len(chunk) > maxExpanded {
+			return fmt.Errorf("展开变量后太长（超过 %d MB，是不是模板或参数重复展开过大？）", maxExpanded>>20)
 		}
-		v := vs.expandOne(m, &err)
-		if total += len(v) - len(m); total > maxExpanded {
-			err = fmt.Errorf("展开变量后太长（超过 %d MB，是不是参数里层层重复引用了变量？）", maxExpanded>>20)
-			return ""
+		b.WriteString(chunk)
+		return nil
+	}
+	for i := 0; i < len(s); {
+		if i+2 < len(s) && s[i] == '$' && s[i+1] == '$' && s[i+2] == '{' {
+			if err := appendChunk("${"); err != nil {
+				return err
+			}
+			i += 3
+			continue
 		}
-		return v
-	})
-	return out, err
+		if i+1 < len(s) && s[i] == '$' && s[i+1] == '{' {
+			end := findBalancedBrace(s, i+2)
+			if end < 0 {
+				if err := appendChunk(s[i : i+2]); err != nil {
+					return err
+				}
+				i += 2
+				continue
+			}
+			expr := s[i+2 : end]
+			if err := vs.evalExprInto(b, expr, s[i:end+1], depth+1); err != nil {
+				return err
+			}
+			i = end + 1
+			continue
+		}
+		// 批量拷贝到下一个 '$' 之前，保持线性开销
+		next := strings.IndexByte(s[i+1:], '$')
+		if next < 0 {
+			return appendChunk(s[i:])
+		}
+		if err := appendChunk(s[i : i+1+next]); err != nil {
+			return err
+		}
+		i += 1 + next
+	}
+	return nil
 }
 
-// expandOne 一个 ${…} 换成的值；不对时把错误记进 err、原样返回。
-func (vs Vars) expandOne(m string, err *error) string {
-	e := m[2 : len(m)-1]
-	switch {
-	case strings.HasPrefix(e, "random:"), strings.HasPrefix(e, "base64random:"):
+// findBalancedBrace 从 start（紧跟在 "${" 之后）扫描到配对的 '}'，正确配对嵌套的 "${...}" 与转义 "$${...}"。
+func findBalancedBrace(s string, start int) int {
+	depth := 1
+	for i := start; i < len(s); i++ {
+		if s[i] == '$' && i+2 < len(s) && s[i+1] == '$' && s[i+2] == '{' {
+			depth++
+			i += 2
+			continue
+		}
+		if s[i] == '$' && i+1 < len(s) && s[i+1] == '{' {
+			depth++
+			i++
+			continue
+		}
+		if s[i] == '}' {
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+// indexTopLevel 在嵌套深度为 0 时查找目标分隔符（忽略嵌套 ${...} 与转义 $${...} 内部的字符）。
+func indexTopLevel(s string, target byte) int {
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '$' && i+2 < len(s) && s[i+1] == '$' && s[i+2] == '{' {
+			depth++
+			i += 2
+			continue
+		}
+		if s[i] == '$' && i+1 < len(s) && s[i+1] == '{' {
+			depth++
+			i++
+			continue
+		}
+		if s[i] == '}' && depth > 0 {
+			depth--
+			continue
+		}
+		if depth == 0 && s[i] == target {
+			return i
+		}
+	}
+	return -1
+}
+
+func (vs Vars) evalExprInto(b *strings.Builder, e, raw string, depth int) error {
+	appendVal := func(v string) error {
+		if b.Len()+len(v) > maxExpanded {
+			return fmt.Errorf("展开变量后太长（超过 %d MB，是不是模板或参数重复展开过大？）", maxExpanded>>20)
+		}
+		b.WriteString(v)
+		return nil
+	}
+	if strings.HasPrefix(e, "random:") || strings.HasPrefix(e, "base64random:") {
 		_, ns, _ := strings.Cut(e, ":")
 		n, err1 := strconv.Atoi(ns)
 		if err1 != nil || n < 1 || n > maxRandom {
-			*err = fmt.Errorf("%s：长度要写 1～%d", m, maxRandom)
-			return m
+			return fmt.Errorf("%s：长度要写 1～%d", raw, maxRandom)
 		}
 		if strings.HasPrefix(e, "base64") {
-			return base64.StdEncoding.EncodeToString([]byte(RandomString(n)))
+			return appendVal(base64.StdEncoding.EncodeToString([]byte(RandomString(n))))
 		}
-		return RandomString(n)
+		return appendVal(RandomString(n))
 	}
-	if i := strings.IndexByte(e, '?'); i >= 0 {
-		yes, no, _ := strings.Cut(e[i+1:], "|")
-		if Truthy(vs[strings.TrimSpace(e[:i])]) {
-			return yes
+	if i := indexTopLevel(e, '?'); i >= 0 {
+		cond := strings.TrimSpace(e[:i])
+		rest := e[i+1:]
+		yes, no := rest, ""
+		if pipe := indexTopLevel(rest, '|'); pipe >= 0 {
+			yes, no = rest[:pipe], rest[pipe+1:]
 		}
-		return no
+		if Truthy(vs[cond]) {
+			return vs.expandInto(b, yes, depth)
+		}
+		return vs.expandInto(b, no, depth)
 	}
-	if i := strings.IndexByte(e, '+'); i >= 0 {
+	if i := indexTopLevel(e, '+'); i >= 0 {
 		a, err1 := strconv.Atoi(vs[strings.TrimSpace(e[:i])])
-		b, err2 := strconv.Atoi(strings.TrimSpace(e[i+1:]))
+		bVal, err2 := strconv.Atoi(strings.TrimSpace(e[i+1:]))
 		if err1 != nil || err2 != nil {
-			*err = fmt.Errorf("%s 不是数字", m)
-			return m
+			return fmt.Errorf("%s 不是数字", raw)
 		}
-		return strconv.Itoa(a + b)
+		return appendVal(strconv.Itoa(a + bVal))
 	}
 	v, ok := vs[strings.TrimSpace(e)]
 	if !ok {
-		*err = fmt.Errorf("没有变量 %s", m)
-		return m
+		return fmt.Errorf("没有变量 %s", raw)
 	}
-	return v
+	// 直接写入变量字面值，不做二次展开。
+	return appendVal(v)
 }
 
 // Cond if 条件：参数名（为 true 时）或 !参数名（为 false 时）；空 = 总是。

@@ -144,7 +144,7 @@ func (s *server) addExtraTools(m *mcp.Server) {
 			}
 			// 先看一眼：不在了、断不开的直接说；顺手把预览带入请求，离线预检时无需再连一次 SSH
 			var detail []string
-			_, err := s.withEngine(ctx, in.Project, in.Target, func(e *engine.Engine, t string) (any, error) {
+			_, err := s.withEngineAny(ctx, in.Project, in.Target, func(e *engine.Engine, t string) (any, error) {
 				if err := allowedOn(e, t); err != nil {
 					return nil, err
 				}
@@ -197,7 +197,7 @@ func (s *server) addExtraTools(m *mcp.Server) {
 			}
 			// 先看一眼：已经开着、没有能打开的防火墙时不用问用户；顺手把预览带入请求，离线预检时无需再连一次 SSH
 			var detail []string
-			_, err := s.withEngine(ctx, in.Project, in.Target, func(e *engine.Engine, t string) (any, error) {
+			_, err := s.withEngineAny(ctx, in.Project, in.Target, func(e *engine.Engine, t string) (any, error) {
 				if err := allowedOn(e, t); err != nil {
 					return nil, err
 				}

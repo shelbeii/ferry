@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/captain/ferry/internal/config"
 	"github.com/captain/ferry/internal/engine"
 	"github.com/captain/ferry/internal/proto"
 	"github.com/captain/ferry/internal/rundist"
@@ -73,17 +74,37 @@ var softwareLocal = map[string]bool{"templates": true, "template": true, "latest
 // softwareCmd 需要目标的：ferry software <目标> | install | start | stop | restart | remove | logs | password。
 func softwareCmd(c *cli, cio *cliIO, e *engine.Engine, js *ui.JSON, con *ui.Console, fail func(error) int) int {
 	// 独立连接也能管理软件；该操作明确需要 agent 和 root/sudo。
+	// 先克隆 File 与 Targets 再覆写，避免原地修改 configcache 共享对象触发并发竞争和缓存投毒。
+	hasPlain := false
 	for _, t := range e.File.Targets {
-		if t.Plain {
-			t.Plain = false
-			t.Sudo = t.User != "root" && t.SudoAuth != "disabled"
-			if t.Root == "" {
-				t.Root = "/opt/ferry"
-			}
-			if t.FerryDir == "" {
-				t.FerryDir = "/usr/local/lib/ferry"
-			}
+		if t != nil && t.Plain {
+			hasPlain = true
+			break
 		}
+	}
+	if hasPlain {
+		fileCopy := *e.File
+		targetsCopy := make(map[string]*config.Target, len(e.File.Targets))
+		for k, t := range e.File.Targets {
+			if t == nil {
+				targetsCopy[k] = nil
+				continue
+			}
+			tc := *t
+			if tc.Plain {
+				tc.Plain = false
+				tc.Sudo = tc.User != "root" && tc.SudoAuth != "disabled"
+				if tc.Root == "" {
+					tc.Root = "/opt/ferry"
+				}
+				if tc.FerryDir == "" {
+					tc.FerryDir = "/usr/local/lib/ferry"
+				}
+			}
+			targetsCopy[k] = &tc
+		}
+		fileCopy.Targets = targetsCopy
+		e.File = &fileCopy
 	}
 	ok := func(data any) int { return ok0(js, data) }
 	if len(c.pos) == 0 {

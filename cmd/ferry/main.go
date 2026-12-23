@@ -212,7 +212,7 @@ var valueFlags = map[string]bool{"pid": true, "c": true, "config": true, "to": t
 	"batch": true, "canary": true, "observe": true, "on-failure": true, "kind": true, "actor": true, "project": true, "action": true, "snapshot": true, "app": true, "restore-id": true, "retry-policy": true, "confirm-local": true,
 	"conf": true, "owner": true, "method": true, "challenge-id": true, "service": true, "spec": true, "var": true, "review-digest": true,
 	"range": true, "reason": true, "inode": true, "local-port": true, "depth": true, "source": true,
-	"streams": true, "duration": true}
+	"streams": true, "duration": true, "image": true, "database": true}
 
 // repeatFlags 可以写几次的选项：值按行连起来
 var repeatFlags = map[string]bool{"conf": true, "var": true}
@@ -526,6 +526,9 @@ func run(argv []string, cio *cliIO) int {
 			}
 		}
 	} else if cmd == "validate" && c.has("from-stdin") {
+		if cio.served {
+			return fail(errors.New("桌面版常驻模式下不能使用 --from-stdin，请改用 --from-env"))
+		}
 		in := cio.stdin
 		if in == nil {
 			in = os.Stdin
@@ -2295,6 +2298,7 @@ func datadirCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, fail func(erro
 		}
 		cur = appdir.Current()
 		cio.invalidate()
+		rebindApprovals()
 		if con != nil {
 			con.OK("数据目录：%s", cur.Dir)
 		}
@@ -2521,7 +2525,14 @@ func createCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, fail func(error
 	if sf := strings.TrimSpace(c.flags["spec"]); sf != "" {
 		var err error
 		if sf == "-" {
-			rawSpec, err = io.ReadAll(os.Stdin)
+			if cio.served {
+				return fail(errors.New("桌面版常驻模式下不能使用 --spec -，请改用环境变量 FERRY_CREATE_VALUE"))
+			}
+			in := cio.stdin
+			if in == nil {
+				in = os.Stdin
+			}
+			rawSpec, err = io.ReadAll(io.LimitReader(in, 4<<20))
 		} else {
 			rawSpec, err = os.ReadFile(sf)
 		}
@@ -2624,6 +2635,8 @@ func secretAccountCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, fail fun
 	switch c.pos[0] {
 	case "forget-session":
 		cio.invalidate()
+		// 使缓存数据库连接失效（空闲连接立即关闭，进行中的查询完成后自动关闭），防止临时会话密码清除后仍被免密复用。
+		dbx.Default.InvalidateAll()
 		return ok0(js, map[string]bool{"invalidated": true})
 	case "show":
 		// 内容只经本机 sidecar 的响应交给查看对话框，不输出到普通命令行或任务记录。

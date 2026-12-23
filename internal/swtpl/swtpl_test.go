@@ -186,11 +186,17 @@ func TestRandomLimit(t *testing.T) {
 	}
 }
 
-// 参数里层层重复引用变量：展开到一定长度就报错，不会把内存用完
+// 展开总长度超过 4MB 时报错防耗尽内存；含 ${...} 或 |/} 的密码不会触发二次展开或损坏。
 func TestExpandBomb(t *testing.T) {
-	vs := Vars{"a": strings.Repeat("${a}", 100)}
-	if _, err := vs.Expand("${a}"); err == nil || !strings.Contains(err.Error(), "太长") {
-		t.Errorf("%v", err)
+	vs := Vars{"a": strings.Repeat("x", 100*1024)}
+	if _, err := vs.Expand(strings.Repeat("${a}", 50)); err == nil || !strings.Contains(err.Error(), "太长") {
+		t.Errorf("超长模板展开应报错：%v", err)
+	}
+	// 含 ${...}、|、} 的合法密码值不得二次展开或破坏外层三元表达式
+	pw := "P@ss${123}|}${password}"
+	got, err := (Vars{"public": "true", "password": pw}).Expand("${public?BY '${password}';|}")
+	if err != nil || got != "BY '"+pw+"';" {
+		t.Fatalf("含特殊字符密码不应被二次展开破坏：got=%q err=%v", got, err)
 	}
 }
 

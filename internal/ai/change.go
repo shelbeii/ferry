@@ -11,12 +11,49 @@ import (
 // 改动服务器的命令（第二步）：用户逐条确认后才执行。这里判断一条命令属于哪「类」改动（「本次对话同类不再询问」按它记），
 // 以及它危不危险（危险的不管怎么设置都要确认，并标红）。
 
-// stripPrefix 去掉 sudo、timeout、env、nice、nohup、command 等前缀与环境变量赋值，返回真正的命令与参数，以及是否用了 sudo。
+// shortOptTakesNextArg 按 POSIX getopt 规则判断短选项（含合并短选项如 -nu / -uroot）是否消耗下一个独立词作为参数：
+// 仅当第一个带参短选项落在 token 末尾（如 -u / -nu）时返回 true；若后接内联值（如 -uroot）则返回 false。
+func shortOptTakesNextArg(flag, argOpts string) bool {
+	if len(flag) < 2 || flag[0] != '-' || flag[1] == '-' {
+		return false
+	}
+	for i := 1; i < len(flag); i++ {
+		if strings.IndexByte(argOpts, flag[i]) >= 0 {
+			return i == len(flag)-1
+		}
+	}
+	return false
+}
+
+// stripPrefix 去掉 sudo、timeout、env、nice、nohup、command、exec 等前缀（支持绝对路径如 /usr/bin/sudo）与环境变量赋值，
+// 返回真正的命令与参数，以及是否用了 sudo。
 func stripPrefix(w []string) ([]string, bool) {
+	rest, sudo, _ := stripPrefixDetail(w)
+	return rest, sudo
+}
+
+func isShortFlagWithChar(flag, argOpts string, target byte) bool {
+	if len(flag) < 2 || flag[0] != '-' || flag[1] == '-' {
+		return false
+	}
+	for i := 1; i < len(flag); i++ {
+		if flag[i] == target {
+			return true
+		}
+		if strings.IndexByte(argOpts, flag[i]) >= 0 {
+			return false // 后续字符是前一个带参短选项的内联值，不再是独立开关
+		}
+	}
+	return false
+}
+
+func stripPrefixDetail(w []string) ([]string, bool, bool) {
 	sudo := false
+	sudoShell := false
 	for len(w) > 0 {
+		base := path.Base(w[0])
 		switch {
-		case w[0] == "sudo":
+		case base == "sudo":
 			sudo = true
 			w = w[1:]
 			for len(w) > 0 && strings.HasPrefix(w[0], "-") {
@@ -24,20 +61,28 @@ func stripPrefix(w []string) ([]string, bool) {
 					w = w[1:]
 					break
 				}
-				if (w[0] == "-u" || w[0] == "-g" || w[0] == "-h" || w[0] == "-p" || w[0] == "-r" || w[0] == "-t" || w[0] == "-C") && len(w) > 1 {
+				if w[0] == "-s" || w[0] == "-i" || w[0] == "--shell" || w[0] == "--login" ||
+					isShortFlagWithChar(w[0], "ughprtCUDTR", 's') || isShortFlagWithChar(w[0], "ughprtCUDTR", 'i') {
+					sudoShell = true
+				}
+				needsArg := shortOptTakesNextArg(w[0], "ughprtCUDTR") ||
+					w[0] == "--user" || w[0] == "--group" || w[0] == "--host" || w[0] == "--prompt" ||
+					w[0] == "--role" || w[0] == "--type" || w[0] == "--close-from" || w[0] == "--other-user" ||
+					w[0] == "--chdir" || w[0] == "--chroot" || w[0] == "--command-timeout"
+				if needsArg && len(w) > 1 {
 					w = w[1:]
 				}
 				w = w[1:]
 			}
 			continue
-		case w[0] == "timeout":
+		case base == "timeout":
 			w = w[1:]
 			for len(w) > 0 && strings.HasPrefix(w[0], "-") {
 				if w[0] == "--" {
 					w = w[1:]
 					break
 				}
-				if (w[0] == "-k" || w[0] == "-s") && len(w) > 1 {
+				if (shortOptTakesNextArg(w[0], "ks") || w[0] == "--kill-after" || w[0] == "--signal") && len(w) > 1 {
 					w = w[1:]
 				}
 				w = w[1:]
@@ -46,46 +91,83 @@ func stripPrefix(w []string) ([]string, bool) {
 				w = w[1:] // duration
 			}
 			continue
-		case w[0] == "env":
+		case base == "env":
 			w = w[1:]
 			for len(w) > 0 && strings.HasPrefix(w[0], "-") {
 				if w[0] == "--" {
 					w = w[1:]
 					break
 				}
-				if (w[0] == "-u" || w[0] == "-C" || w[0] == "-S") && len(w) > 1 {
+				if val, ok := strings.CutPrefix(w[0], "--split-string="); ok {
+					w = append(words(val), w[1:]...)
+					break
+				}
+				if (w[0] == "-S" || w[0] == "--split-string") && len(w) > 1 {
+					w = append(words(w[1]), w[2:]...)
+					break
+				}
+				if len(w[0]) > 2 && w[0][0] == '-' && w[0][1] != '-' {
+					if idx := strings.IndexByte(w[0][1:], 'S'); idx >= 0 {
+						rest := w[0][2+idx:]
+						if rest != "" {
+							w = append(words(rest), w[1:]...)
+						} else if len(w) > 1 {
+							w = append(words(w[1]), w[2:]...)
+						} else {
+							w = w[1:]
+						}
+						break
+					}
+				}
+				if (shortOptTakesNextArg(w[0], "uCa") || w[0] == "--unset" || w[0] == "--chdir" || w[0] == "--argv0") && len(w) > 1 {
 					w = w[1:]
 				}
 				w = w[1:]
 			}
 			continue
-		case w[0] == "nice":
+		case base == "nice":
 			w = w[1:]
 			for len(w) > 0 && strings.HasPrefix(w[0], "-") {
 				if w[0] == "--" {
 					w = w[1:]
 					break
 				}
-				if w[0] == "-n" && len(w) > 1 {
+				if (shortOptTakesNextArg(w[0], "n") || w[0] == "--adjustment") && len(w) > 1 {
 					w = w[1:]
 				}
 				w = w[1:]
 			}
 			continue
-		case w[0] == "ionice" || w[0] == "stdbuf":
+		case base == "ionice" || base == "stdbuf":
 			w = w[1:]
 			for len(w) > 0 && strings.HasPrefix(w[0], "-") {
 				if w[0] == "--" {
 					w = w[1:]
 					break
 				}
-				if (w[0] == "-c" || w[0] == "-n" || w[0] == "-p" || w[0] == "-i" || w[0] == "-o" || w[0] == "-e") && len(w) > 1 {
+				needsArg := shortOptTakesNextArg(w[0], "cnpioe") ||
+					w[0] == "--class" || w[0] == "--classdata" || w[0] == "--pid" || w[0] == "--pgid" || w[0] == "--uid" ||
+					w[0] == "--input" || w[0] == "--output" || w[0] == "--error"
+				if needsArg && len(w) > 1 {
 					w = w[1:]
 				}
 				w = w[1:]
 			}
 			continue
-		case w[0] == "command":
+		case base == "exec":
+			w = w[1:]
+			for len(w) > 0 && strings.HasPrefix(w[0], "-") {
+				if w[0] == "--" {
+					w = w[1:]
+					break
+				}
+				if shortOptTakesNextArg(w[0], "a") && len(w) > 1 {
+					w = w[1:]
+				}
+				w = w[1:]
+			}
+			continue
+		case base == "command":
 			w = w[1:]
 			for len(w) > 0 && strings.HasPrefix(w[0], "-") {
 				if w[0] == "--" {
@@ -95,7 +177,7 @@ func stripPrefix(w []string) ([]string, bool) {
 				w = w[1:]
 			}
 			continue
-		case w[0] == "nohup" || w[0] == "time":
+		case base == "nohup" || base == "time":
 			w = w[1:]
 			continue
 		case strings.Contains(w[0], "=") && !strings.HasPrefix(w[0], "-") && !strings.HasPrefix(w[0], "/"):
@@ -104,13 +186,33 @@ func stripPrefix(w []string) ([]string, bool) {
 		}
 		break
 	}
-	return w, sudo
+	return w, sudo, sudoShell
+}
+
+// stripCommandLead 循环剥离 shell 引导关键字（if/then/do/{/! 等）与命令前缀（sudo/env/timeout/环境变量赋值等）直至不动点。
+func stripCommandLead(w []string) ([]string, bool, bool) {
+	sudo := false
+	sudoShell := false
+	for len(w) > 0 {
+		before := len(w)
+		var s1, ss1 bool
+		w, s1, ss1 = stripPrefixDetail(w)
+		sudo = sudo || s1
+		sudoShell = sudoShell || ss1
+		for len(w) > 0 && shellLead[w[0]] {
+			w = w[1:]
+		}
+		if len(w) == before {
+			break
+		}
+	}
+	return w, sudo, sudoShell
 }
 
 // UsesSudo 命令里有没有用 sudo。
 func UsesSudo(cmd string) bool {
 	for _, seg := range splitCommands(cmd) {
-		if _, sudo := stripPrefix(words(strings.TrimSpace(seg))); sudo {
+		if _, sudo, _ := stripCommandLead(words(strings.TrimSpace(seg))); sudo {
 			return true
 		}
 	}
@@ -134,16 +236,8 @@ func CommandKind(cmd string) string {
 		if strings.TrimSpace(seg) == "" || checkOne(seg) == nil {
 			continue // 只读的部分不算
 		}
-		w, _ := stripPrefix(words(strings.TrimSpace(seg)))
-		// shell 的关键字不算命令：for i in …; do 命令; done 只算里面的命令
-		for len(w) > 0 && shellLead[w[0]] {
-			w = w[1:]
-		}
+		w, _, _ := stripCommandLead(words(strings.TrimSpace(seg)))
 		if len(w) == 0 || shellSkip[w[0]] {
-			continue
-		}
-		w, _ = stripPrefix(w)
-		if len(w) == 0 {
 			continue
 		}
 		k := path.Base(w[0])
@@ -229,7 +323,7 @@ func redirectTargets(cmd string) []string {
 }
 
 // 这些命令用来执行别的命令或代码：放行一次不能代表放行以后的（每次内容都不一样）
-var runsCode = map[string]bool{"sh": true, "bash": true, "zsh": true, "dash": true, "ksh": true, "fish": true, "csh": true,
+var runsCode = map[string]bool{"sh": true, "bash": true, "zsh": true, "dash": true, "ksh": true, "ash": true, "fish": true, "csh": true,
 	"tcsh": true, "eval": true, "exec": true, "source": true, ".": true, "xargs": true, "env": true, "su": true, "setsid": true,
 	"nohup": true, "expect": true, "at": true, "batch": true, "parallel": true, "busybox": true, "systemd-run": true, "watch": true}
 
@@ -278,14 +372,9 @@ func AlwaysAsk(cmd string) string {
 	}
 	for _, seg := range splitCommands(strings.TrimSpace(cmd)) {
 		raw := words(strings.TrimSpace(seg))
-		for i, a := range raw {
-			if a == "sudo" && i+1 < len(raw) && (raw[i+1] == "-s" || raw[i+1] == "-i") {
-				return "打开 root 的 shell"
-			}
-		}
-		w, _ := stripPrefix(raw)
-		for len(w) > 0 && shellLead[w[0]] {
-			w = w[1:]
+		w, _, sudoShell := stripCommandLead(raw)
+		if sudoShell {
+			return "打开 root 的 shell"
 		}
 		if len(w) == 0 {
 			continue
@@ -336,22 +425,107 @@ var keyServices = []string{"sshd", "ssh", "mysql", "mysqld", "mariadb", "postgre
 	"network", "NetworkManager", "firewalld", "kafka", "zookeeper", "rabbitmq", "elasticsearch", "minio"}
 
 // 把输出交给 shell 或解释器执行（… | sh、… | /bin/bash、… | env python3）
-var rePipeShell = regexp.MustCompile(`\|\s*(sudo\s+(-\S+\s+)*)?(env\s+(-\S+\s+)*)?([^\s|;&]*/)?(sh|bash|zsh|dash|ksh|python[0-9.]*|perl|ruby|node|php)(\s|$)`)
+var rePipeShell = regexp.MustCompile(`\|\s*(sudo\s+(-\S+\s+)*)?(env\s+(-\S+\s+)*)?([^\s|;&]*/)?(sh|bash|zsh|dash|ksh|ash|csh|tcsh|fish|python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|nodejs|node[0-9.]*|php[0-9.]*|lua[0-9.]*)(\s|$)`)
 
-// 用代码删文件、执行命令的迹象（python -c、node -e、php -r、perl -e 等）
-var codeDanger = []string{"rmtree", "os.remove", "os.unlink", "unlink(", "rmdir", "shutil", "os.system", "os.popen", "subprocess", "exec(",
+// 用代码删文件、执行命令的迹象（python -c、node -e、php -r、perl -e、lua -e 等）
+var codeDanger = []string{"rmtree", "os.remove", "os.unlink", "unlink(", "unlink ", "rmdir", "shutil", "os.system", "os.popen", "os.execute", "io.popen", "subprocess", "exec(", "system(", "system ",
 	"child_process", "execsync", "spawnsync", "rmsync", "unlinksync", "fs.rm", "shell_exec", "passthru", "proc_open", "fileutils.rm",
 	"pathlib", ".unlink(", "rm -", "drop table", "truncate"}
 
-func isShellCommandFlag(a string) bool {
+func isShellCommandFlag(shellName, a string) bool {
 	if a == "-c" || a == "--command" {
 		return true
 	}
-	return strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsRune(a[1:], 'c')
+	if shellName == "fish" && (a == "-C" || a == "--init-command") {
+		return true
+	}
+	if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") {
+		if strings.ContainsRune(a[1:], 'c') {
+			return true
+		}
+		if shellName == "fish" && strings.ContainsRune(a[1:], 'C') {
+			return true
+		}
+	}
+	return false
+}
+
+func isShellName(name string) bool {
+	switch name {
+	case "sh", "bash", "zsh", "dash", "ksh", "ash", "csh", "tcsh", "fish":
+		return true
+	}
+	return false
+}
+
+func isInterpreterName(name string) bool {
+	return strings.HasPrefix(name, "python") || strings.HasPrefix(name, "perl") || strings.HasPrefix(name, "ruby") ||
+		strings.HasPrefix(name, "nodejs") || strings.HasPrefix(name, "node") || strings.HasPrefix(name, "php") || strings.HasPrefix(name, "lua")
+}
+
+// extractHereString 从单条命令里提取未加引号的 <<< 后紧跟的 here-string 载荷（已去外层引号）。
+func extractHereString(seg string) string {
+	quote := byte(0)
+	for i := 0; i < len(seg); i++ {
+		c := seg[i]
+		switch {
+		case quote == '\'':
+			if c == '\'' {
+				quote = 0
+			}
+		case quote == '"':
+			if c == '\\' && i+1 < len(seg) {
+				i++
+			} else if c == '"' {
+				quote = 0
+			}
+		case c == '\\' && i+1 < len(seg):
+			i++
+		case c == '\'' || c == '"':
+			quote = c
+		case c == '<' && i+2 < len(seg) && seg[i+1] == '<' && seg[i+2] == '<':
+			ws := words(strings.TrimSpace(seg[i+3:]))
+			if len(ws) > 0 {
+				return ws[0]
+			}
+			return ""
+		}
+	}
+	return ""
+}
+
+func hasHereDoc(seg string) bool {
+	quote := byte(0)
+	for i := 0; i < len(seg); i++ {
+		c := seg[i]
+		switch {
+		case quote == '\'':
+			if c == '\'' {
+				quote = 0
+			}
+		case quote == '"':
+			if c == '\\' && i+1 < len(seg) {
+				i++
+			} else if c == '"' {
+				quote = 0
+			}
+		case c == '\\' && i+1 < len(seg):
+			i++
+		case c == '\'' || c == '"':
+			quote = c
+		case c == '<' && i+1 < len(seg) && seg[i+1] == '<':
+			if i+2 < len(seg) && seg[i+2] == '<' {
+				i += 2
+				continue
+			}
+			return true
+		}
+	}
+	return false
 }
 
 // Danger 危险命令的原因（删除、格式化、关机重启、改防火墙、停关键服务、卸载、删数据、改登录或系统文件……）；不危险时返回空。
-// 也看包在 bash -c、xargs、find -exec、eval 里的命令。
+// 也看包在 bash -c、xargs、find -exec、eval、sudo -s、su -c、systemd-run、here-string/here-doc 里的命令。
 func Danger(cmd string) string { return danger(cmd, 0) }
 
 func danger(cmd string, depth int) string {
@@ -375,36 +549,141 @@ func danger(cmd string, depth int) string {
 			return r
 		}
 	}
-	segs := splitCommands(strings.TrimSpace(cmd))
+	segs := splitCommandsWithPipes(strings.TrimSpace(cmd))
 	hasPipe := strings.Contains(cmd, "|")
 	for _, seg := range segs {
-		w, _ := stripPrefix(words(strings.TrimSpace(seg)))
-		for len(w) > 0 && shellLead[w[0]] {
-			w = w[1:]
+		trimmed := strings.TrimSpace(seg.text)
+		if trimmed == "" {
+			continue
 		}
+		w, _, sudoShell := stripCommandLead(words(trimmed))
 		if len(w) == 0 {
 			continue
 		}
+		// sudo -s / -i 后面若带单字符串脚本（如 sudo -s 'rm -rf /'），递归检查整段命令文本。
+		if sudoShell {
+			if r := danger(strings.Join(w, " "), depth+1); r != "" {
+				return r
+			}
+		}
 		name, args := path.Base(w[0]), w[1:]
+		// 结构化管道解释器检查：覆盖 | sh; ...、| sudo -u root sh、| env FOO=1 sh、| timeout 60 sh、| /usr/bin/sudo sh 等全部变体。
+		if seg.afterPipe && (isShellName(name) || isInterpreterName(name)) {
+			if strings.Contains(low, "curl") || strings.Contains(low, "wget") {
+				return "直接执行网上下载的脚本"
+			}
+			return "把别的命令的输出当成命令执行"
+		}
+		hereStr := extractHereString(trimmed)
+		hereDoc := hasHereDoc(trimmed)
 		switch {
-		case name == "sh" || name == "bash" || name == "zsh" || name == "dash" || name == "ksh":
+		case isShellName(name):
+			if hereStr != "" {
+				if r := danger(hereStr, depth+1); r != "" {
+					return r
+				}
+			}
+			// 只要出现 -c / --command / fish -C / --init-command 或合并短选项，递归审查其后全部非选项参数，
+			// 彻底免疫 -coo / -coO / -coerrexit / -c -oo 等任意选项计数绕过。
 			for i, a := range args {
-				if isShellCommandFlag(a) && i+1 < len(args) {
-					if r := danger(args[i+1], depth+1); r != "" {
+				if val, ok := strings.CutPrefix(a, "--command="); ok {
+					if r := danger(val, depth+1); r != "" {
 						return r
 					}
+					continue
 				}
+				if name == "fish" {
+					if val, ok := strings.CutPrefix(a, "--init-command="); ok {
+						if r := danger(val, depth+1); r != "" {
+							return r
+						}
+						continue
+					}
+				}
+				if isShellCommandFlag(name, a) {
+					afterSep := false
+					for j := i + 1; j < len(args); j++ {
+						arg := args[j]
+						if !afterSep && (arg == "--" || arg == "-") {
+							afterSep = true
+							continue
+						}
+						if !afterSep && (strings.HasPrefix(arg, "-") || strings.HasPrefix(arg, "+")) && len(arg) > 1 {
+							continue
+						}
+						if r := danger(arg, depth+1); r != "" {
+							return r
+						}
+					}
+					break
+				}
+			}
+		case name == "su":
+			for i, a := range args {
+				if val, ok := strings.CutPrefix(a, "--command="); ok {
+					if r := danger(val, depth+1); r != "" {
+						return r
+					}
+					continue
+				}
+				if val, ok := strings.CutPrefix(a, "--session-command="); ok {
+					if r := danger(val, depth+1); r != "" {
+						return r
+					}
+					continue
+				}
+				// 支持 util-linux su 的内联参数写法（如 su -c'rm -rf /' 或 su -lc'rm -rf /'）
+				if len(a) > 2 && a[0] == '-' && a[1] != '-' {
+					if idx := strings.IndexByte(a[1:], 'c'); idx >= 0 && 2+idx < len(a) {
+						if r := danger(a[2+idx:], depth+1); r != "" {
+							return r
+						}
+					}
+				}
+				if a == "-c" || a == "--command" || a == "--session-command" || (strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsRune(a[1:], 'c')) {
+					afterSep := false
+					for j := i + 1; j < len(args); j++ {
+						arg := args[j]
+						if !afterSep && arg == "--" {
+							afterSep = true
+							continue
+						}
+						if !afterSep && strings.HasPrefix(arg, "-") && len(arg) > 1 {
+							continue
+						}
+						if r := danger(arg, depth+1); r != "" {
+							return r
+						}
+					}
+					break
+				}
+			}
+		case name == "systemd-run":
+			if r := danger(strings.Join(afterFlags(args, "pudEMH", "--property", "--unit", "--description", "--setenv", "--uid", "--gid", "--working-directory", "--machine", "--host", "--slice", "--on-active", "--on-boot", "--on-startup", "--on-unit-active", "--on-unit-inactive", "--on-calendar", "--timer-property"), " "), depth+1); r != "" {
+				return r
 			}
 		case name == "busybox":
 			if r := danger(strings.Join(args, " "), depth+1); r != "" {
 				return r
 			}
-		case name == "eval" || name == "setsid" || name == "watch":
-			if r := danger(strings.Join(args, " "), depth+1); r != "" {
+		case name == "eval":
+			rest := args
+			if len(rest) > 0 && rest[0] == "--" {
+				rest = rest[1:]
+			}
+			if r := danger(strings.Join(rest, " "), depth+1); r != "" {
+				return r
+			}
+		case name == "setsid":
+			if r := danger(strings.Join(afterFlags(args, ""), " "), depth+1); r != "" {
+				return r
+			}
+		case name == "watch":
+			if r := danger(strings.Join(afterFlags(args, "n", "--interval", "--equexit", "--differences"), " "), depth+1); r != "" {
 				return r
 			}
 		case name == "xargs":
-			if r := danger(strings.Join(afterFlags(args, "-n", "-I", "-P", "-d", "-L", "-s", "-E", "-a", "--max-args", "--max-procs", "--delimiter"), " "), depth+1); r != "" {
+			if r := danger(strings.Join(afterFlags(args, "nIPdLsEa", "--max-args", "--max-procs", "--delimiter", "--replace", "--max-lines", "--max-chars", "--eof", "--arg-file"), " "), depth+1); r != "" {
 				return r
 			}
 		case name == "find":
@@ -425,8 +704,14 @@ func danger(cmd string, depth int) string {
 					}
 				}
 			}
-		case strings.HasPrefix(name, "python") || name == "perl" || name == "ruby" || name == "node" || name == "php":
+		case isInterpreterName(name):
 			code := strings.ToLower(strings.Join(args, " "))
+			if hereStr != "" {
+				code += " " + strings.ToLower(hereStr)
+			}
+			if hereDoc {
+				code += " " + low
+			}
 			for _, k := range codeDanger {
 				if strings.Contains(code, k) {
 					return "用代码删除文件或执行命令"
@@ -446,7 +731,7 @@ func danger(cmd string, depth int) string {
 					return r
 				}
 			}
-		case hasPipe && (name == "mysql" || name == "mariadb" || name == "psql" || name == "redis-cli" || name == "mongo" || name == "mongosh"):
+		case (hasPipe || hereStr != "" || hereDoc) && (name == "mysql" || name == "mariadb" || name == "psql" || name == "redis-cli" || name == "mongo" || name == "mongosh"):
 			up := strings.ToUpper(cmd)
 			for _, k := range []string{"DROP ", "TRUNCATE", "DELETE ", "FLUSHALL", "FLUSHDB", "ALTER ", "UPDATE "} {
 				if strings.Contains(up, k) {
@@ -461,14 +746,21 @@ func danger(cmd string, depth int) string {
 	return ""
 }
 
-// afterFlags 去掉开头的选项（这些选项后面跟一个值），返回剩下的命令。
-func afterFlags(args []string, valued ...string) []string {
+// afterFlags 去掉开头的选项（支持合并短选项 shortValued 与长选项 longValued 消耗参数），返回剩下的命令。
+func afterFlags(args []string, shortValued string, longValued ...string) []string {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
-		if !strings.HasPrefix(a, "-") {
+		if a == "--" {
+			return args[i+1:]
+		}
+		if !strings.HasPrefix(a, "-") || a == "-" {
 			return args[i:]
 		}
-		for _, v := range valued {
+		if shortValued != "" && shortOptTakesNextArg(a, shortValued) {
+			i++
+			continue
+		}
+		for _, v := range longValued {
 			if a == v {
 				i++
 				break

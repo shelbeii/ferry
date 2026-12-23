@@ -163,6 +163,39 @@ func toolDisabledReason(st settings.Settings, name string) string {
 	return ""
 }
 
+// actionToolName 把 approve.Request.Action 映射回对应的 MCP 工具名，供确认/执行阶段复验工具组开关。
+var actionToolName = map[string]string{
+	"create":         "create_project",
+	"config-edit":    "config_edit",
+	"db-exec":        "db_execute",
+	"port-open":      "port_control",
+	"port-close":     "port_control",
+	"fw-enable":      "firewall_enable",
+	"ssh-kick":       "ssh_disconnect",
+	"upload-file":    "files_upload",
+	"exec":           "run_change_command",
+	"write-file":     "write_file",
+	"patch-file":     "patch_file",
+	"install":        "software_install",
+	"tpl-save":       "save_software_template",
+	"sw-upgrade":     "software_upgrade",
+	"sw-restore":     "software_restore",
+	"sw-backup":      "software_backup",
+	"sw-config-edit": "software_config_edit",
+	"sw-start":       "software_control",
+	"sw-stop":        "software_control",
+	"sw-restart":     "software_control",
+	"backup-run":     "backup_run",
+	"backup-fetch":   "backup_fetch",
+}
+
+func actionDisabledReason(st settings.Settings, action string) string {
+	if name, ok := actionToolName[action]; ok {
+		return toolDisabledReason(st, name)
+	}
+	return ""
+}
+
 // buildInstructions 生成精简、动态感知当前设置的 MCP 顶层说明：
 // 去掉与各工具 description 重复的逐条罗列，同时在只读隐藏或部分模块关闭时显式告知模型，避免 AI 误认为 Ferry 不具备对应能力。
 func buildInstructions(st settings.Settings) string {

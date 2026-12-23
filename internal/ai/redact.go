@@ -1,6 +1,8 @@
 package ai
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"regexp"
 	"strings"
@@ -40,24 +42,31 @@ func Redact(s string) string {
 	if s == "" {
 		return s
 	}
-	// 用户填的密码的代号 {{secret:名字}} 不是密码，模型要靠它用：先换成占位，遮完再换回来
+	// 用户填的密码的代号 {{secret:名字}} 不是密码，模型要靠它用：用本次调用随机哨兵占位，遮完再换回来，杜绝 NUL 字节短路绕过。
 	toks := reSecretToken.FindAllString(s, -1)
 	if len(toks) > 0 {
+		var rb [8]byte
+		_, _ = rand.Read(rb[:])
+		sentinel := "\x00FERRY_SECRET_TOK_" + hex.EncodeToString(rb[:]) + "_"
 		i := 0
-		s = reSecretToken.ReplaceAllStringFunc(s, func(string) string { i++; return fmt.Sprintf("\x00%d\x00", i-1) })
-		out := redact(s)
+		s = reSecretToken.ReplaceAllStringFunc(s, func(string) string { i++; return fmt.Sprintf("%s%d\x00", sentinel, i-1) })
+		out := redact(s, sentinel)
 		for j, t := range toks {
-			out = strings.Replace(out, fmt.Sprintf("\x00%d\x00", j), t, 1)
+			out = strings.Replace(out, fmt.Sprintf("%s%d\x00", sentinel, j), t, 1)
 		}
 		return out
 	}
-	return redact(s)
+	return redact(s, "")
 }
 
-func maskPreservingToken(re *regexp.Regexp, s string) string {
+func hasPlaceholder(val, sentinel string) bool {
+	return sentinel != "" && strings.Contains(val, sentinel)
+}
+
+func maskPreservingToken(re *regexp.Regexp, s, sentinel string) string {
 	return re.ReplaceAllStringFunc(s, func(m string) string {
 		sub := re.FindStringSubmatch(m)
-		if len(sub) < 3 || strings.Contains(sub[2], "\x00") {
+		if len(sub) < 3 || hasPlaceholder(sub[2], sentinel) {
 			return m
 		}
 		v := sub[2]
@@ -72,7 +81,7 @@ func maskPreservingToken(re *regexp.Regexp, s string) string {
 	})
 }
 
-func redact(s string) string {
+func redact(s, sentinel string) string {
 	s = rePEM.ReplaceAllString(s, "-----BEGIN ${1}PRIVATE KEY-----（已隐藏）-----END ${2}PRIVATE KEY-----")
 	s = reKV.ReplaceAllStringFunc(s, func(m string) string {
 		sub := reKV.FindStringSubmatch(m)
@@ -81,34 +90,34 @@ func redact(s string) string {
 		if strings.HasPrefix(value, "\"") || strings.HasPrefix(value, "'") {
 			quote, value = value[:1], value[1:len(value)-1]
 		}
-		if notSecret[strings.ToLower(value)] || strings.HasPrefix(value, "$") || strings.Contains(value, "\x00") {
+		if notSecret[strings.ToLower(value)] || strings.HasPrefix(value, "$") || hasPlaceholder(value, sentinel) {
 			return m
 		}
 		return sub[1] + quote + mask + quote
 	})
 	s = reLineKV.ReplaceAllStringFunc(s, func(m string) string {
 		sub := reLineKV.FindStringSubmatch(m)
-		if notSecret[strings.ToLower(sub[2])] || strings.Contains(sub[2], "\x00") {
+		if notSecret[strings.ToLower(sub[2])] || hasPlaceholder(sub[2], sentinel) {
 			return m
 		}
 		return sub[1] + mask
 	})
 	s = reURL.ReplaceAllStringFunc(s, func(m string) string {
 		sub := reURL.FindStringSubmatch(m)
-		if len(sub) < 3 || strings.Contains(sub[2], "\x00") {
+		if len(sub) < 3 || hasPlaceholder(sub[2], sentinel) {
 			return m
 		}
 		return sub[1] + ":" + mask + "@"
 	})
-	s = maskPreservingToken(reBearer, s)
+	s = maskPreservingToken(reBearer, s, sentinel)
 	s = reSK.ReplaceAllString(s, "${1}"+mask)
 	s = reAWSKey.ReplaceAllString(s, "${1}"+mask)
 	s = reGHTok.ReplaceAllString(s, "${1}"+mask)
 	s = reGoogle.ReplaceAllString(s, "${1}"+mask)
 	s = reSlack.ReplaceAllString(s, "${1}"+mask)
 	s = reJWT.ReplaceAllString(s, "（令牌已隐藏）")
-	s = maskPreservingToken(reMySQLP, s)
-	s = maskPreservingToken(rePassEq, s)
-	s = maskPreservingToken(reRedisA, s)
+	s = maskPreservingToken(reMySQLP, s, sentinel)
+	s = maskPreservingToken(rePassEq, s, sentinel)
+	s = maskPreservingToken(reRedisA, s, sentinel)
 	return s
 }

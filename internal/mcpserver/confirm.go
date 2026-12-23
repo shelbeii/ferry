@@ -98,6 +98,9 @@ func VerifyClientCommit(r *approve.Request, ev approve.ConfirmEvidence) error {
 		return errors.New("请求为空")
 	}
 	st, _ := settings.Load()
+	if reason := actionDisabledReason(st, r.Action); reason != "" {
+		return errors.New(reason)
+	}
 	if r.Action != "create" && !st.MCP.AllowChanges {
 		return errors.New("Ferry 已关闭「允许编程软件请求改动」")
 	}
@@ -749,6 +752,13 @@ func (s *server) confirmChange(ctx context.Context, req *mcp.CallToolRequest, in
 			plan.expectedTarget, plan.expectedAction, plan.expectedDanger)
 	}
 
+	st, _ := settings.Load()
+	if reason := actionDisabledReason(st, plan.req.Action); reason != "" {
+		if plan.desktopOnline {
+			approve.Cancel(context.Background(), approverFile(), plan.prepareToken, plan.req.Session)
+		}
+		return nil, errors.New(reason)
+	}
 	took := time.Since(plan.at)
 	writeClientConfirmLog(plan.req, "two-step", fmt.Sprintf("两段式 confirm_change，%.1f 秒", took.Seconds()), answerYes, took)
 	ev := approve.ConfirmEvidence{

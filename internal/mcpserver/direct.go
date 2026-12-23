@@ -1,7 +1,6 @@
 package mcpserver
 
 import (
-	"bufio"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -230,6 +229,9 @@ func ExecuteRequest(ctx context.Context, r approve.Request, o ExecOptions) (any,
 		getenv = os.Getenv
 	}
 	st, _ := settings.Load()
+	if reason := actionDisabledReason(st, r.Action); reason != "" {
+		return nil, errors.New(reason)
+	}
 
 	switch r.Action {
 	case "create":
@@ -419,7 +421,10 @@ func executeConfigEdit(st settings.Settings, r approve.Request) (any, error) {
 	if err := engine.ConfigPlanProblem(plan); err != nil {
 		return nil, err
 	}
-	if in.Base != "" && in.Base != plan.Base {
+	if strings.TrimSpace(in.Base) == "" {
+		return nil, fmt.Errorf("%s 缺少确认快照，请重新发起修改确认", plan.File)
+	}
+	if in.Base != plan.Base {
 		return nil, fmt.Errorf("%s 在确认之后被改过了，没有写入：请重新发起", plan.File)
 	}
 	if err := plan.Write(); err != nil {
@@ -447,8 +452,11 @@ func executeDB(ctx context.Context, st settings.Settings, r approve.Request, rep
 	if err != nil {
 		return nil, err
 	}
-	if r.DBCheck != "" && cn.ApprovalKey() != r.DBCheck {
-		return nil, errors.New("数据库连接配置在确认之后被改过了，没有执行：请重新发起")
+	if strings.TrimSpace(r.DBCheck) == "" {
+		return nil, errors.New("数据库连接配置缺少确认快照，没有执行：请重新发起")
+	}
+	if cn.ApprovalKey() != r.DBCheck {
+		return nil, errors.New("数据库连接配置在确认后被改过了，没有执行：请重新发起")
 	}
 	if r.DBKind != "" && r.DBKind != cn.Kind {
 		return nil, errors.New("数据库连接类型已改动，请重新发起")
@@ -525,8 +533,11 @@ func executeDBBatch(ctx context.Context, st settings.Settings, r approve.Request
 		if err != nil {
 			return nil, err
 		}
-		if item.DBCheck != "" && cn.ApprovalKey() != item.DBCheck {
-			return nil, fmt.Errorf("数据库连接「%s」配置在确认之后被改过了，没有执行：请重新发起", cn.Name)
+		if strings.TrimSpace(item.DBCheck) == "" {
+			return nil, fmt.Errorf("数据库连接「%s」缺少确认快照，没有执行：请重新发起", cn.Name)
+		}
+		if cn.ApprovalKey() != item.DBCheck {
+			return nil, fmt.Errorf("数据库连接「%s」在确认后被改过了，没有执行：请重新发起", cn.Name)
 		}
 		if item.DBKind != "" && item.DBKind != cn.Kind {
 			return nil, fmt.Errorf("数据库连接「%s」类型已改动，请重新发起", cn.Name)
@@ -701,23 +712,27 @@ type lineWriter struct {
 	onLine func(string)
 }
 
+const maxDirectLogLine = 64 << 10
+
 func (w *lineWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.buf += string(p)
-	sc := bufio.NewScanner(strings.NewReader(w.buf))
-	var lines []string
-	for sc.Scan() {
-		lines = append(lines, sc.Text())
+	for {
+		i := strings.IndexByte(w.buf, '\n')
+		if i < 0 {
+			break
+		}
+		line := strings.TrimSuffix(w.buf[:i], "\r")
+		w.buf = w.buf[i+1:]
+		if len(line) > maxDirectLogLine {
+			line = line[:maxDirectLogLine] + " …（已截断）"
+		}
+		w.onLine(line)
 	}
-	if strings.HasSuffix(w.buf, "\n") {
+	if len(w.buf) > maxDirectLogLine {
+		w.onLine(w.buf[:maxDirectLogLine] + " …（已截断）")
 		w.buf = ""
-	} else if len(lines) > 0 {
-		w.buf = lines[len(lines)-1]
-		lines = lines[:len(lines)-1]
-	}
-	for _, ln := range lines {
-		w.onLine(ln)
 	}
 	return len(p), nil
 }

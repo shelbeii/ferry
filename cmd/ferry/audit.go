@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/captain/ferry/internal/engine"
 	"github.com/captain/ferry/internal/proto"
@@ -52,31 +51,15 @@ func auditQuery(c *cli) (proto.AuditQuery, error) {
 		}
 		q.Offset = n
 	}
-	parseAuditTime := func(flag, v string) (time.Time, error) {
-		v = strings.TrimSpace(v)
-		if v == "" {
-			return time.Time{}, nil
-		}
-		if strings.HasSuffix(v, "d") {
-			if n, err := strconv.Atoi(strings.TrimSuffix(v, "d")); err == nil && n > 0 {
-				return time.Now().Add(-time.Duration(n) * 24 * time.Hour), nil
-			}
-		}
-		if d, err := time.ParseDuration(v); err == nil && d > 0 {
-			return time.Now().Add(-d), nil
-		}
-		t, err := parseLogTime(v)
-		if err != nil {
-			return time.Time{}, fmt.Errorf("%s 写成 24h、7d 或 2026-11-01：%s", flag, v)
-		}
-		return t, nil
-	}
 	var err error
-	if q.Since, err = parseAuditTime("--since", c.flags["since"]); err != nil {
+	if q.Since, err = parseSinceFlag("since", c.flags["since"], false); err != nil {
 		return q, err
 	}
-	if q.Until, err = parseAuditTime("--until", c.flags["until"]); err != nil {
+	if q.Until, err = parseSinceFlag("until", c.flags["until"], true); err != nil {
 		return q, err
+	}
+	if !q.Since.IsZero() && !q.Until.IsZero() && q.Since.After(q.Until) {
+		return q, fmt.Errorf("--since 不能晚于 --until")
 	}
 	return q, nil
 }

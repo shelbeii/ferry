@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -52,6 +53,10 @@ func (s *server) addResources(m *mcp.Server) {
 		Description: "只读读取指定项目的 ferry.yaml 内容（自动脱敏，不含本机凭据）",
 		MIMEType:    "text/yaml",
 	}, func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		st, _ := loadSettingsCached()
+		if reason := toolDisabledReason(st, "config_get"); reason != "" {
+			return nil, errors.New(reason)
+		}
 		uri := ""
 		if req != nil && req.Params != nil {
 			uri = req.Params.URI
@@ -63,6 +68,13 @@ func (s *server) addResources(m *mcp.Server) {
 		p, err := s.configProject(rawProject)
 		if err != nil {
 			return nil, err
+		}
+		fi, err := os.Lstat(p.Config)
+		if err != nil {
+			return nil, err
+		}
+		if !fi.Mode().IsRegular() {
+			return nil, errors.New("项目配置文件必须是普通文件")
 		}
 		b, err := os.ReadFile(p.Config)
 		if err != nil {
@@ -84,6 +96,10 @@ func (s *server) addResources(m *mcp.Server) {
 		Description: "只读读取指定项目在某台服务器上的实时应用运行状态（JSON，自动脱敏）",
 		MIMEType:    "application/json",
 	}, func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		st, _ := loadSettingsCached()
+		if reason := toolDisabledReason(st, "app_status"); reason != "" {
+			return nil, errors.New(reason)
+		}
 		uri := ""
 		if req != nil && req.Params != nil {
 			uri = req.Params.URI
@@ -111,7 +127,7 @@ func (s *server) addResources(m *mcp.Server) {
 func parseProjectConfigURI(uri string) (string, bool) {
 	const prefix = "ferry://projects/"
 	const suffix = "/config"
-	if !strings.HasPrefix(uri, prefix) || !strings.HasSuffix(uri, suffix) {
+	if len(uri) <= len(prefix)+len(suffix) || !strings.HasPrefix(uri, prefix) || !strings.HasSuffix(uri, suffix) {
 		return "", false
 	}
 	mid := uri[len(prefix) : len(uri)-len(suffix)]
@@ -119,7 +135,11 @@ func parseProjectConfigURI(uri string) (string, bool) {
 		return "", false
 	}
 	project, err := url.PathUnescape(mid)
-	if err != nil || strings.TrimSpace(project) == "" {
+	if err != nil {
+		return "", false
+	}
+	project = strings.TrimSpace(project)
+	if project == "" || strings.ContainsAny(project, "/\\\x00") || project == "." || project == ".." || strings.Contains(project, "..") {
 		return "", false
 	}
 	return project, true
@@ -128,7 +148,7 @@ func parseProjectConfigURI(uri string) (string, bool) {
 func parseTargetStatusURI(uri string) (project, target string, ok bool) {
 	const prefix = "ferry://projects/"
 	const suffix = "/status"
-	if !strings.HasPrefix(uri, prefix) || !strings.HasSuffix(uri, suffix) {
+	if len(uri) <= len(prefix)+len(suffix) || !strings.HasPrefix(uri, prefix) || !strings.HasSuffix(uri, suffix) {
 		return "", "", false
 	}
 	mid := uri[len(prefix) : len(uri)-len(suffix)]
@@ -138,7 +158,10 @@ func parseTargetStatusURI(uri string) (project, target string, ok bool) {
 	}
 	p, err1 := url.PathUnescape(parts[0])
 	t, err2 := url.PathUnescape(parts[1])
-	if err1 != nil || err2 != nil || strings.TrimSpace(p) == "" || strings.TrimSpace(t) == "" {
+	p, t = strings.TrimSpace(p), strings.TrimSpace(t)
+	if err1 != nil || err2 != nil || p == "" || t == "" ||
+		strings.ContainsAny(p, "/\\\x00") || strings.Contains(p, "..") ||
+		strings.ContainsAny(t, "/\\\x00") || strings.Contains(t, "..") {
 		return "", "", false
 	}
 	return p, t, true

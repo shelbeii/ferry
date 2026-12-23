@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/captain/ferry/internal/approve"
@@ -71,6 +72,11 @@ func (s *server) configProject(project string) (projectInfo, error) {
 	}
 	if p.Name == connectionsName || (p.file != nil && p.file.Kind == config.KindConnections) {
 		return p, errors.New("「新建连接」保存的服务器不是项目，没有项目配置：请在 Ferry 里改")
+	}
+	if fi, err := os.Lstat(p.Config); err != nil {
+		return p, err
+	} else if !fi.Mode().IsRegular() {
+		return p, errors.New("项目配置文件必须是普通文件，拒绝读取符号链接")
 	}
 	return p, nil
 }

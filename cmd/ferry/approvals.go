@@ -16,7 +16,7 @@ import (
 )
 
 var (
-	hubOnce   sync.Once
+	hubMu     sync.Mutex
 	hub       *approve.Hub
 	hubPoolMu sync.RWMutex
 	hubPool   *engine.Pool
@@ -40,7 +40,9 @@ func getHubPool() *engine.Pool {
 // approvals 桌面版里等编程软件（ferry mcp）来请求改动的那个 Hub；整个 ferry serve 只有一个。
 // 请求交给用户之前再按设置、配置检查一遍：绕过 ferry mcp 直接发来的请求也一样；复用 ferry serve 的连接池避免每次预检重建 SSH。
 func approvals() *approve.Hub {
-	hubOnce.Do(func() {
+	hubMu.Lock()
+	defer hubMu.Unlock()
+	if hub == nil {
 		hub = approve.NewHub(approve.DefaultFile())
 		hub.Prepare = func(r *approve.Request) error {
 			return mcpserver.PrepareRequestWithPool(r, getHubPool(), os.Getenv)
@@ -50,8 +52,18 @@ func approvals() *approve.Hub {
 		hub.OnSessionClose = func(session string) {
 			ai.ForgetSecrets(engine.MCPScope(session))
 		}
-	})
+	}
+	_ = hub.Rebind(approve.DefaultFile())
 	return hub
+}
+
+func rebindApprovals() {
+	hubMu.Lock()
+	h := hub
+	hubMu.Unlock()
+	if h != nil {
+		_ = h.Rebind(approve.DefaultFile())
+	}
 }
 
 // mcpApprovalsCmd ferry serve 里：
@@ -63,7 +75,7 @@ func approvals() *approve.Hub {
 //	mcp-sessions                                  查看当前活跃或已拉黑的 MCP 连接及能力诊断
 //	mcp-unblock <SESSION>                         解除对某个 MCP 连接的拉黑
 func mcpApprovalsCmd(cmd string, c *cli, cio *cliIO, js *ui.JSON, fail func(error) int) int {
-	if cio.pool == nil || js == nil {
+	if !cio.served || cio.pool == nil || js == nil {
 		return fail(errors.New(cmd + " 只在桌面版里使用"))
 	}
 	setHubPool(cio.pool)
@@ -122,6 +134,9 @@ func mcpApprovalsCmd(cmd string, c *cli, cio *cliIO, js *ui.JSON, fail func(erro
 // mcpExecCmd 统一执行已确认的 MCP 改动请求（桌面版与离线执行共用 mcpserver.ExecuteRequest，不再在前端拼接各子命令参数）。
 // 请求 JSON 通过环境变量 FERRY_MCP_REQ 传入；可选 -c 与位置参数 <目标> 供任务面板归属和认证重试使用。
 func mcpExecCmd(c *cli, cio *cliIO, rep engine.Reporter, js *ui.JSON, fail func(error) int) int {
+	if !cio.served || cio.pool == nil {
+		return fail(errors.New("mcp-exec 只能在 Ferry 桌面版内部调用，不能在命令行直接执行"))
+	}
 	raw := strings.TrimSpace(cio.getenv("FERRY_MCP_REQ"))
 	if raw == "" {
 		return fail(errors.New("缺少环境变量 FERRY_MCP_REQ（MCP 改动请求 JSON）"))

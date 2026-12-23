@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -10,7 +11,9 @@ import (
 	"time"
 
 	"github.com/captain/ferry/internal/appdir"
+	"github.com/captain/ferry/internal/config"
 	"github.com/captain/ferry/internal/dbx"
+	"github.com/captain/ferry/internal/engine"
 	"github.com/captain/ferry/internal/mcpserver"
 	sqlite "github.com/ncruces/go-sqlite3/driver"
 )
@@ -107,7 +110,28 @@ func TestMCPLogChannelAndDownloadsAndExecCLI(t *testing.T) {
 		t.Fatalf("mcp-downloads clean --all 异常：%d %s", code, out)
 	}
 
-	// 3. mcp-exec 统一执行器：create 与 config-edit
+	// 3. mcp-exec 统一执行器：必须拒绝非 serve 直调（P0-14），仅在 serve 模式下放行
+	runServedCLI := func(t *testing.T, env map[string]string, args ...string) (string, int) {
+		t.Helper()
+		var buf strings.Builder
+		pool := engine.NewPool(0)
+		defer pool.Close()
+		code := run(args, &cliIO{
+			ctx:    context.Background(),
+			stdout: &buf,
+			stderr: &buf,
+			getenv: func(k string) string {
+				if v, ok := env[k]; ok {
+					return v
+				}
+				return os.Getenv(k)
+			},
+			pool:   pool,
+			served: true,
+		})
+		return buf.String(), code
+	}
+
 	execDir := t.TempDir()
 	cfgPath := filepath.Join(execDir, "ferry.yaml")
 	createReq, _ := json.Marshal(map[string]any{
@@ -121,7 +145,10 @@ func TestMCPLogChannelAndDownloadsAndExecCLI(t *testing.T) {
 			"apps":       []map[string]any{{"name": "web", "type": "static", "artifact": "dist"}},
 		},
 	})
-	out, code = runCLI(t, map[string]string{"FERRY_MCP_REQ": string(createReq)}, "mcp-exec", "-c", cfgPath, "--json")
+	if out, code = runCLI(t, map[string]string{"FERRY_MCP_REQ": string(createReq)}, "mcp-exec", "-c", cfgPath, "--json"); code == 0 {
+		t.Fatalf("非 serve 模式下直调 mcp-exec 必须被拒绝：%s", out)
+	}
+	out, code = runServedCLI(t, map[string]string{"FERRY_MCP_REQ": string(createReq)}, "mcp-exec", "-c", cfgPath, "--json")
 	if code != 0 || !strings.Contains(out, `"ok":true`) {
 		t.Fatalf("mcp-exec create 失败：%d %s", code, out)
 	}
@@ -130,17 +157,32 @@ func TestMCPLogChannelAndDownloadsAndExecCLI(t *testing.T) {
 	}
 
 	// 未开启 allowChanges 时 mcp-exec config-edit 必须被拒
-	editReq, _ := json.Marshal(map[string]any{
+	editReqNoBase, _ := json.Marshal(map[string]any{
 		"action": "config-edit",
 		"config": cfgPath,
 		"input":  map[string]any{"edits": []map[string]any{{"op": "set", "path": "targets.test.host", "value": "10.0.0.99"}}},
 	})
-	if out, code = runCLI(t, map[string]string{"FERRY_MCP_REQ": string(editReq)}, "mcp-exec", "-c", cfgPath, "--json"); code == 0 {
+	if out, code = runServedCLI(t, map[string]string{"FERRY_MCP_REQ": string(editReqNoBase)}, "mcp-exec", "-c", cfgPath, "--json"); code == 0 {
 		t.Fatalf("未开启 allowChanges 时 mcp-exec config-edit 应失败：%s", out)
 	}
-	// 开启后应正常写入
+	// 开启后缺少 base 快照摘要仍必须被拒（防止绕过审批预览直接覆盖配置）
 	os.WriteFile(appdir.SettingsFile(), []byte(`{"mcp":{"allowChanges":true}}`), 0o600)
-	if out, code = runCLI(t, map[string]string{"FERRY_MCP_REQ": string(editReq)}, "mcp-exec", "-c", cfgPath, "--json"); code != 0 || !strings.Contains(out, `"ok":true`) {
+	if out, code = runServedCLI(t, map[string]string{"FERRY_MCP_REQ": string(editReqNoBase)}, "mcp-exec", "-c", cfgPath, "--json"); code == 0 {
+		t.Fatalf("缺少 base 快照摘要时 mcp-exec config-edit 应失败：%s", out)
+	}
+	// 带上预检快照 base 后应正常写入
+	plan, err := engine.PlanConfigEdit(cfgPath, engine.ConfigEditInput{
+		Edits: []config.Edit{{Op: "set", Path: "targets.test.host", Value: json.RawMessage(`"10.0.0.99"`)}},
+	})
+	if err != nil {
+		t.Fatalf("PlanConfigEdit 失败：%v", err)
+	}
+	editReq, _ := json.Marshal(map[string]any{
+		"action": "config-edit",
+		"config": cfgPath,
+		"input":  map[string]any{"base": plan.Base, "edits": []map[string]any{{"op": "set", "path": "targets.test.host", "value": "10.0.0.99"}}},
+	})
+	if out, code = runServedCLI(t, map[string]string{"FERRY_MCP_REQ": string(editReq)}, "mcp-exec", "-c", cfgPath, "--json"); code != 0 || !strings.Contains(out, `"ok":true`) {
 		t.Fatalf("mcp-exec config-edit 失败：%d %s", code, out)
 	}
 	b, _ := os.ReadFile(cfgPath)
@@ -177,7 +219,7 @@ func TestMCPLogChannelAndDownloadsAndExecCLI(t *testing.T) {
 			{"db": cnB.ID, "dbName": cnB.Name, "dbKind": "sqlite", "dbCheck": cnB.ApprovalKey()},
 		},
 	})
-	if out, code = runCLI(t, map[string]string{"FERRY_MCP_REQ": string(batchDBReq)}, "mcp-exec", "--json"); code != 0 || !strings.Contains(out, `"succeeded":2`) {
+	if out, code = runServedCLI(t, map[string]string{"FERRY_MCP_REQ": string(batchDBReq)}, "mcp-exec", "--json"); code != 0 || !strings.Contains(out, `"succeeded":2`) {
 		t.Fatalf("mcp-exec 批量改库失败：%d %s", code, out)
 	}
 	for _, f := range []string{fileA, fileB} {
