@@ -119,6 +119,26 @@ let disposed = false
 let reopenPath: string | undefined
 let autoSudo = true
 
+// 远端递归搜索（按文件名 find 或按内容 grep -rnIF）
+const remoteSearchOpen = ref(false)
+const remoteSearchMode = ref<'name' | 'content'>('name')
+const remoteSearchQuery = ref('')
+const remoteSearching = ref(false)
+const remoteSearchErr = ref('')
+const remoteSearchResult = ref<FileSearchResult | null>(null)
+let remoteSearchSeq = 0
+
+function resetRemoteSearch(closePanel: boolean) {
+  remoteSearchSeq++
+  remoteSearching.value = false
+  remoteSearchErr.value = ''
+  remoteSearchResult.value = null
+  if (closePanel) {
+    remoteSearchOpen.value = false
+    remoteSearchQuery.value = ''
+  }
+}
+
 const join = (dir: string, name: string) => (dir.endsWith('/') ? dir + name : dir + '/' + name)
 let sortDone = Promise.resolve()
 let sortWorker: Worker | undefined
@@ -215,6 +235,7 @@ watch(() => [props.config, props.target, props.initialPath, props.initialFocus, 
   identity.value = ''
   reopenPath = undefined
   path.value = ''; home.value = ''; entries.value = []; clearSelection(); query.value = ''; editingPath.value = false
+  resetRemoteSearch(true)
   sizes.clear()
   load(props.initialPath ?? '', props.initialFocus)
 }, { immediate: true })
@@ -352,19 +373,20 @@ function switchIdentity(useSudo: boolean, reload = true) {
   entries.value = []
   path.value = ''
   editingPath.value = false
+  resetRemoteSearch(false)
   elevated.value = useSudo
   if (reload) void load(dir)
 }
 
 /**
  * 列出目录。soft：改名、删除、上传等操作后刷新同一个目录——留着勾选、焦点和已经统计的大小（条目变了的大小自动作废）；
- * 否则（换目录、点刷新）全部重来。
+ * 否则（换目录、点刷新）全部重来。historyIndex 指定历史前进/后退的目标索引，仅在目录加载成功后提交。
  */
-async function load(dir: string, initialFocus?: string, soft = false, asSudo = elevated.value, fromHistory = false) {
+async function load(dir: string, initialFocus?: string, soft = false, asSudo = elevated.value, fromHistory = false, historyIndex?: number): Promise<boolean> {
   if (props.active === false) {
     reopenPath = dir
     requestedFocus = initialFocus
-    return
+    return false
   }
   let seq = ++loadSeq
   if (!soft) sizes.clear()
@@ -379,15 +401,17 @@ async function load(dir: string, initialFocus?: string, soft = false, asSudo = e
       try {
         return await readCall<DirListing>(asSudo ? [...args, '--as-sudo'] : args, signal)
       } catch (e) {
-        if (asSudo || !autoSudo || props.directoryOnly || seq !== loadSeq || signal.aborted || !canElevateListing(e)) throw e
+        // 传输进行中时绝不静默切换 sudo（switchIdentity 会中止正在进行的上传/下载）
+        if (asSudo || !autoSudo || props.directoryOnly || !!xfer.value || seq !== loadSeq || signal.aborted || !canElevateListing(e)) throw e
         canSudo.value = true
         asSudo = true
         return readCall<DirListing>([...args, '--as-sudo'], signal)
       }
     })
-    if (seq !== loadSeq) return
+    if (seq !== loadSeq) return false
     if (!r) throw new Error('目录读取失败')
     if (asSudo && !elevated.value) {
+      if (xfer.value) throw new Error('当前正在传输文件，暂不自动切换为 sudo 身份')
       switchIdentity(true, false)
       seq = loadSeq
     }
@@ -396,7 +420,9 @@ async function load(dir: string, initialFocus?: string, soft = false, asSudo = e
     path.value = r.path
     pathInput.value = r.path
     editingPath.value = false
-    if (!fromHistory && r.path && navHistory.value[navIndex.value] !== r.path) {
+    if (fromHistory && historyIndex !== undefined) {
+      if (historyIndex >= 0 && historyIndex < navHistory.value.length) navIndex.value = historyIndex
+    } else if (!fromHistory && r.path && navHistory.value[navIndex.value] !== r.path) {
       navHistory.value = [...navHistory.value.slice(0, navIndex.value + 1), r.path].slice(-50)
       navIndex.value = navHistory.value.length - 1
     }
@@ -420,7 +446,7 @@ async function load(dir: string, initialFocus?: string, soft = false, asSudo = e
     const focus = r.focus || initialFocus
     await nextTick()
     while (sorting.value && seq === loadSeq && !disposed) await sortDone
-    if (seq !== loadSeq || disposed) return
+    if (seq !== loadSeq || disposed) return false
     if (focus && shownEntries.value.some((entry) => entry.name === focus)) {
       focusedName.value = focus
       nextTick(() => {
@@ -430,11 +456,13 @@ async function load(dir: string, initialFocus?: string, soft = false, asSudo = e
       })
     }
     error.value = ''
+    return true
   } catch (e) {
-    if (seq !== loadSeq || e instanceof ReadCanceled) return
-    error.value = handle(e, () => { if (seq === loadSeq) load(dir, initialFocus, soft, asSudo) })
+    if (seq !== loadSeq || e instanceof ReadCanceled) return false
+    error.value = handle(e, () => { if (seq === loadSeq) load(dir, initialFocus, soft, asSudo, fromHistory, historyIndex) })
     pathInput.value = dir
     if (!path.value) editingPath.value = true
+    return false
   } finally {
     if (seq === loadSeq) loading.value = false
   }
@@ -562,14 +590,14 @@ function openDirectoryMenu(event: MouseEvent) {
 
 function goBack() {
   if (!canGoBack.value || loading.value) return
-  navIndex.value--
-  void load(navHistory.value[navIndex.value], undefined, false, elevated.value, true)
+  const targetIdx = navIndex.value - 1
+  void load(navHistory.value[targetIdx], undefined, false, elevated.value, true, targetIdx)
 }
 
 function goForward() {
   if (!canGoForward.value || loading.value) return
-  navIndex.value++
-  void load(navHistory.value[navIndex.value], undefined, false, elevated.value, true)
+  const targetIdx = navIndex.value + 1
+  void load(navHistory.value[targetIdx], undefined, false, elevated.value, true, targetIdx)
 }
 
 function fileMenuCommand(action: string) {
@@ -1037,15 +1065,6 @@ function time(t: string) {
   const p = (n: number) => String(n).padStart(2, '0')
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
 }
-
-// 远端递归搜索（按文件名 find 或按内容 grep -rnIF）
-const remoteSearchOpen = ref(false)
-const remoteSearchMode = ref<'name' | 'content'>('name')
-const remoteSearchQuery = ref('')
-const remoteSearching = ref(false)
-const remoteSearchErr = ref('')
-const remoteSearchResult = ref<FileSearchResult | null>(null)
-let remoteSearchSeq = 0
 
 async function runRemoteSearch() {
   const q = remoteSearchQuery.value.trim()

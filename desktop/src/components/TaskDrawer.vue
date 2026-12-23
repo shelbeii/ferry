@@ -257,12 +257,13 @@ function openSELinuxFix(t: Task) {
   const block = t.detail?.selinux
   const target = t.target || t.detail?.target
   if (!block || !target || !t.config) return
+  const retryFn = t.retry ?? (t.retryWith ? () => t.retryWith!([]) : undefined)
   selinuxRequest.value = {
     config: t.config,
     target,
     block,
     status: block.status,
-    retry: t.retry,
+    retry: retryFn,
     editRetry: t.editRetry,
   }
 }
@@ -599,7 +600,7 @@ async function clearFinished() {
             {{ selinuxCauseTitle(selected.detail.selinux.cause) }}：{{ selected.detail.selinux.summary }}
           </template>
           <el-button type="primary" size="small" class="fix-btn" @click="openSELinuxFix(selected)">
-            {{ selected.retry ? '快速处理 SELinux 并重试' : '快速处理 SELinux' }}
+            {{ selected.retry || selected.retryWith ? '快速处理 SELinux 并重试' : '快速处理 SELinux' }}
           </el-button>
         </el-alert>
         <div v-for="r in reports" :key="r.target" class="result">

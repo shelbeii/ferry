@@ -2,7 +2,7 @@ import type { Task } from './state'
 import type { DeployReport } from './ferry'
 
 export function taskOperation(args: string[]) {
-  return ['db', 'files', 'software', 'runtime'].includes(args[0]) ? args.slice(0, 2).join(' ') : args[0]
+  return ['db', 'files', 'software', 'runtime', 'port'].includes(args[0]) ? args.slice(0, 2).join(' ') : args[0]
 }
 
 type TaskState = Pick<Task, 'status' | 'cancelled' | 'canceling'>

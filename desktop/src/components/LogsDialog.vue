@@ -422,13 +422,25 @@ function openMatch(m: LogSearch['matches'][number]) {
   nextTick(start)
 }
 
-// 把关键字标出来（先转义 HTML）
-function mark(text: string): string {
-  const esc = text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-  const kw = searchedFor.value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-  if (!kw) return esc
+// 在原始文本上按关键字切分高亮段，通过模板文本节点渲染（彻底消除 HTML 实体错位与 v-html）
+function markSegments(text: string): { text: string; hit: boolean }[] {
+  const kw = searchedFor.value
+  if (!kw) return [{ text, hit: false }]
   const re = new RegExp(kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), searchedCase.value ? 'g' : 'gi')
-  return esc.replace(re, (x) => `<mark>${x}</mark>`)
+  const out: { text: string; hit: boolean }[] = []
+  let last = 0
+  let m: RegExpExecArray | null
+  while ((m = re.exec(text)) !== null) {
+    if (m[0].length === 0) {
+      re.lastIndex++
+      continue
+    }
+    if (m.index > last) out.push({ text: text.slice(last, m.index), hit: false })
+    out.push({ text: m[0], hit: true })
+    last = m.index + m[0].length
+  }
+  if (last < text.length) out.push({ text: text.slice(last), hit: false })
+  return out.length ? out : [{ text, hit: false }]
 }
 
 const scopeTip = computed(() => {
@@ -579,7 +591,7 @@ onBeforeUnmount(() => {
       <div v-for="(m, i) in result.matches" :key="i" class="match">
         <div v-if="m.file" class="where" @click="openMatch(m)">{{ m.file }} · {{ m.line > 0 ? `第 ${m.line} 行` : `偏移 ${bytes(m.offset ?? 0)}` }}（点击看前后）</div>
         <div v-for="(l, j) in m.before ?? []" :key="'b' + j" class="ctx">{{ l }}</div>
-        <div class="hitline" v-html="mark(m.text)" />
+        <div class="hitline"><template v-for="(seg, si) in markSegments(m.text)" :key="si"><mark v-if="seg.hit">{{ seg.text }}</mark><template v-else>{{ seg.text }}</template></template></div>
         <div v-for="(l, j) in m.after ?? []" :key="'a' + j" class="ctx">{{ l }}</div>
       </div>
     </div>

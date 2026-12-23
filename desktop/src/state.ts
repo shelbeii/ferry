@@ -549,11 +549,21 @@ export function startTask(
       deployReviewRequest.value = { config, targets, apps }
     }
   }
-  if (operation === 'software install') {
-    task.retryWith = extra => startTask(title, [...args, ...extra], onDone, env)
+  if (operation === 'software install' || operation === 'port install') {
+    task.retryWith = (extra) => {
+      const nextArgs = [...args]
+      for (const flag of extra) {
+        if (!nextArgs.includes(flag)) nextArgs.push(flag)
+      }
+      const next = startTask(title, nextArgs, onDone, env, opts)
+      if (task.editRetry) next.editRetry = task.editRetry
+    }
   }
-  const resume = task.review ?? (readOnly || ['keygen', 'software install'].includes(operation)
-    ? () => startTask(title, args, onDone, env)
+  const resume = task.review ?? (readOnly || ['keygen', 'software install', 'port install'].includes(operation)
+    ? () => {
+        const next = startTask(title, args, onDone, env, opts)
+        if (task.editRetry) next.editRetry = task.editRetry
+      }
     : task.retry ?? (() => { task.reviewHint = '认证已更新，请回到原操作核对参数后重新提交。' }))
   saveTask(task)
   run.done.then((r) => {
@@ -609,7 +619,7 @@ export function startTask(
         target: d.target || guessTarget(args),
         block: d.selinux,
         status: d.selinux.status,
-        retry: operation === 'software install' ? resume : task.retry,
+        retry: operation === 'software install' || operation === 'port install' ? resume : task.retry,
         editRetry: task.editRetry,
       }
     }
@@ -961,7 +971,7 @@ function configOf(args: string[]): string {
 // ---------------------------------------------------------------- 主机公钥核对
 
 /** config 为空时用当前项目的配置文件（连接页没有当前项目，一定要带上）；retry：记录以后接着执行刚才的操作 */
-export const trustRequest = queuedRequest<{ target: string; config?: string; retry?: () => void }>({ key: r => JSON.stringify([r.config, r.target]), merge: mergeRetries })
+export const trustRequest = queuedRequest<{ target: string; config?: string; retry?: () => void; cancel?: () => void }>({ key: r => JSON.stringify([r.config, r.target]), merge: mergeRetries })
 
 /**
  * 每个连接删了几次（按名字）：连接页按它区分，删除后再建同名的连接是新的页面；
@@ -1123,7 +1133,7 @@ export const onboardingRequest = ref(false)
 /** 导入的配置在这台电脑上缺东西（别的电脑上的私钥、源码目录）：进入项目后打开「本机设置」 */
 export const localRequest = ref<string | null>(null)
 
-export const secretRequest = queuedRequest<{ detail: ErrorDetail; config: string; retry: () => void }>({ key: r => JSON.stringify([r.config, r.detail.kind, r.detail.env, r.detail.target, r.detail.key, r.detail.account]), merge: mergeRetries })
+export const secretRequest = queuedRequest<{ detail: ErrorDetail; config: string; retry: () => void; cancel?: () => void }>({ key: r => JSON.stringify([r.config, r.detail.kind, r.detail.env, r.detail.target, r.detail.key, r.detail.account]), merge: mergeRetries })
 export const appSecretsRequest = queuedRequest<{ config: string; target: string; apps: string[]; retry: () => void }>({
   key: (r) => JSON.stringify([r.config, r.target, r.apps]), merge: mergeRetries,
 })

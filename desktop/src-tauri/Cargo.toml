@@ -1,6 +1,6 @@
 [package]
 name = "ferry-desktop"
-version = "0.23.1"
+version = "0.23.2"
 description = "Ferry 部署工具桌面版"
 edition = "2021"
 
@@ -22,6 +22,7 @@ tauri-plugin-notification = "2"
 tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+url = "2"
 
 # 内置浏览器：取网页的调试编号、图标，拦下网页里的 F12（版本和 Tauri 用的一致）
 [target.'cfg(windows)'.dependencies]

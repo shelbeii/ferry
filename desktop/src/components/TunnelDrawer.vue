@@ -57,14 +57,24 @@ const form = ref({
   localAddr: '127.0.0.1:3000',
 })
 
+let refreshing = false
+let refreshSeq = 0
+
 async function refresh(silent = false) {
+  if (silent && refreshing) return
+  const seq = ++refreshSeq
+  refreshing = true
   if (!silent) loading.value = true
   try {
-    list.value = (await call<ForwardInfo[]>(['forward', 'list', '--include-failed'])) ?? []
+    const next = (await call<ForwardInfo[]>(['forward', 'list', '--include-failed'])) ?? []
+    if (seq === refreshSeq) list.value = next
   } catch (e) {
-    if (!silent) ElMessage.error((e as Error).message)
+    if (!silent && seq === refreshSeq) ElMessage.error((e as Error).message)
   } finally {
-    if (!silent) loading.value = false
+    if (seq === refreshSeq) {
+      refreshing = false
+      if (!silent) loading.value = false
+    }
   }
 }
 
@@ -101,7 +111,9 @@ watch(open, (v, _, cleanup) => {
   if (!v) return
   void refresh()
   void loadProjectTargets()
-  const timer = window.setInterval(() => { if (!loading.value && list.value.length) void refresh(true) }, 4000)
+  const timer = window.setInterval(() => {
+    if (!document.hidden && !loading.value && !refreshing && list.value.length) void refresh(true)
+  }, 4000)
   cleanup(() => window.clearInterval(timer))
 })
 
@@ -165,7 +177,31 @@ async function closeAll() {
   }
 }
 
+async function submitTunnel(srv: ServerChoice, args: string[]) {
+  if (creating.value) return
+  creating.value = true
+  try {
+    const info = await call<ForwardInfo>(args)
+    ElMessage.success(`隧道已建立：${endpointText(info)}`)
+    showForm.value = false
+    await refresh()
+  } catch (e) {
+    const err = e as Error
+    const detail = e instanceof FerryError ? e.detail : undefined
+    if (detail?.kind === 'unknown-host' || (e instanceof FerryError && e.unknownHost)) {
+      trustRequest.value = { target: srv.target, config: srv.config, retry: () => void submitTunnel(srv, args) }
+    } else if (detail && isSecretKind(detail.kind)) {
+      secretRequest.value = { detail, config: srv.config, retry: () => void submitTunnel(srv, args) }
+    } else {
+      ElMessage.error(err.message)
+    }
+  } finally {
+    creating.value = false
+  }
+}
+
 async function createTunnel() {
+  if (creating.value) return
   const srv = allServers.value.find((s) => s.key === form.value.serverKey)
   if (!srv) {
     ElMessage.warning('请先选择一台服务器')
@@ -199,25 +235,7 @@ async function createTunnel() {
     if (lp) args.push('--local-port', lp)
   }
 
-  creating.value = true
-  try {
-    const info = await call<ForwardInfo>(args)
-    ElMessage.success(`隧道已建立：${endpointText(info)}`)
-    showForm.value = false
-    await refresh()
-  } catch (e) {
-    const err = e as Error
-    const detail = e instanceof FerryError ? e.detail : undefined
-    if (detail?.kind === 'unknown-host' || (e instanceof FerryError && e.unknownHost)) {
-      trustRequest.value = { target: srv.target, config: srv.config, retry: () => void createTunnel() }
-    } else if (detail && isSecretKind(detail.kind)) {
-      secretRequest.value = { detail, config: srv.config, retry: () => void createTunnel() }
-    } else {
-      ElMessage.error(err.message)
-    }
-  } finally {
-    creating.value = false
-  }
+  await submitTunnel(srv, args)
 }
 </script>
 

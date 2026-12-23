@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { CopyDocument, Refresh } from '@element-plus/icons-vue'
 import { call, FerryError, type Inspect, type SELinuxBlock, type SELinuxStatus } from '../ferry'
-import { askPkgChanges, secretRequest, trustRequest } from '../state'
+import { askPkgChanges, secretRequest, trustRequest, type SELinuxRequest } from '../state'
 import {
   defaultSELinuxAction,
   hasSELinuxFix,
@@ -15,6 +15,7 @@ import {
 } from '../selinux'
 
 const props = defineProps<{
+  request?: SELinuxRequest
   config: string
   target: string
   block?: SELinuxBlock
@@ -24,12 +25,15 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{
   close: []
-  updated: [SELinuxStatus]
-  retry: []
-  editRetry: []
+  updated: [SELinuxStatus, SELinuxRequest | undefined]
+  retry: [SELinuxRequest | undefined]
+  editRetry: [SELinuxRequest | undefined]
 }>()
 
+const capturedRequest = props.request
+
 const visible = ref(true)
+let disposed = false
 const liveStatus = ref<SELinuxStatus | undefined>(props.status ?? props.block?.status)
 const loading = ref(false)
 const loadError = ref('')
@@ -95,25 +99,27 @@ function syncDefaultAction() {
 }
 
 async function loadStatus() {
-  if (!props.config || !props.target) return
+  if (disposed || !props.config || !props.target) return
   loading.value = true
   loadError.value = ''
   try {
     const st = await call<SELinuxStatus>(['selinux', 'status', props.target, '--avc', '-c', props.config])
+    if (disposed) return
     liveStatus.value = st
     if (!st.configPath) persist.value = false
     syncDefaultAction()
   } catch (e) {
+    if (disposed) return
     const err = e as FerryError
     if (err instanceof FerryError && err.unknownHost) {
-      trustRequest.value = { target: props.target, config: props.config, retry: () => void loadStatus() }
+      trustRequest.value = { target: props.target, config: props.config, retry: () => { if (!disposed) void loadStatus() } }
     } else if (err instanceof FerryError && err.needSecret && err.detail) {
-      secretRequest.value = { detail: err.detail, config: props.config, retry: () => void loadStatus() }
+      secretRequest.value = { detail: err.detail, config: props.config, retry: () => { if (!disposed) void loadStatus() } }
     } else {
       loadError.value = err.message
     }
   } finally {
-    loading.value = false
+    if (!disposed) loading.value = false
   }
 }
 
@@ -124,12 +130,14 @@ async function loadTargetMeta() {
   }
   try {
     const info = await call<Inspect>(['inspect', '-c', props.config])
+    if (disposed) return
     isProduction.value = Boolean(info.targets?.find((t) => t.name === props.target)?.production)
   } catch {
+    if (disposed) return
     // 独立 SSH 连接（connections.yaml）或无法解析 inspect 时按非生产处理
     isProduction.value = false
   } finally {
-    metaReady.value = true
+    if (!disposed) metaReady.value = true
   }
 }
 
@@ -137,6 +145,9 @@ onMounted(() => {
   syncDefaultAction()
   void loadTargetMeta()
   void loadStatus()
+})
+onBeforeUnmount(() => {
+  disposed = true
 })
 
 async function copyAVCs() {
@@ -167,7 +178,7 @@ function successSummary(act: SELinuxActionKind, st: SELinuxStatus): string {
 }
 
 async function execute(allowChanges = false) {
-  if (!canSubmit.value) return
+  if (disposed || !visible.value || !canSubmit.value) return
   submitting.value = true
   submitError.value = ''
   const chosen = action.value
@@ -179,42 +190,46 @@ async function execute(allowChanges = false) {
       yes: isProduction.value,
     })
     const st = await call<SELinuxStatus>(args)
+    if (disposed || !visible.value) return
     liveStatus.value = st
     confirmName.value = ''
-    emit('updated', st)
+    emit('updated', st, capturedRequest)
     ElMessage.success(successSummary(chosen, st))
     visible.value = false
-    if (props.retry) emit('retry')
+    if (props.retry) emit('retry', capturedRequest)
   } catch (e) {
+    if (disposed || !visible.value) return
     const err = e as FerryError
     if (err instanceof FerryError && err.detail?.kind === 'pkg-changes' && !allowChanges) {
       submitting.value = false
       const yes = await askPkgChanges(err.detail)
-      if (yes) await execute(true)
+      if (!disposed && visible.value && yes) await execute(true)
       return
     }
     if (err instanceof FerryError && err.unknownHost) {
-      trustRequest.value = { target: props.target, config: props.config, retry: () => void execute(allowChanges) }
+      trustRequest.value = { target: props.target, config: props.config, retry: () => { if (!disposed && visible.value) void execute(allowChanges) } }
       return
     }
     if (err instanceof FerryError && err.needSecret && err.detail) {
-      secretRequest.value = { detail: err.detail, config: props.config, retry: () => void execute(allowChanges) }
+      secretRequest.value = { detail: err.detail, config: props.config, retry: () => { if (!disposed && visible.value) void execute(allowChanges) } }
       return
     }
     submitError.value = err.message
   } finally {
-    submitting.value = false
+    if (!disposed) submitting.value = false
   }
 }
 
 function retryDirect() {
+  if (disposed || !visible.value) return
   visible.value = false
-  emit('retry')
+  emit('retry', capturedRequest)
 }
 
 function goEditRetry() {
+  if (disposed || !visible.value) return
   visible.value = false
-  emit('editRetry')
+  emit('editRetry', capturedRequest)
 }
 
 const dialogTitle = computed(() => (props.block ? `SELinux 拦截了本次操作 · ${props.target}` : `管理 SELinux · ${props.target}`))
@@ -233,7 +248,7 @@ const primaryButtonText = computed(() => {
 </script>
 
 <template>
-  <el-dialog v-model="visible" :title="dialogTitle" width="min(720px, 94vw)" append-to-body @closed="emit('close')">
+  <el-dialog v-model="visible" :title="dialogTitle" width="min(720px, 94vw)" append-to-body :before-close="(done: () => void) => { if (!submitting) done() }" :close-on-click-modal="!submitting" :close-on-press-escape="!submitting" @closed="emit('close')">
     <div class="se-body">
       <el-alert v-if="block" type="error" :closable="false" show-icon class="se-alert">
         <template #title>{{ selinuxCauseTitle(block.cause) }}</template>

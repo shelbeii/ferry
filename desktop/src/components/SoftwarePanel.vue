@@ -172,8 +172,18 @@ function openInstall() {
   installOpen.value = true
 }
 
+function refreshTarget(k: string) {
+  if (!disposed && key.value === k) void load()
+  else delete cache[k]
+}
+
+let disposed = false
+
 function onInstalled(t: Task) {
-  if (t.target !== props.target || t.config !== props.config) return
+  if (disposed || t.target !== props.target || t.config !== props.config) {
+    if (t.config && t.target) delete cache[`${t.config}|${t.target}`]
+    return
+  }
   if (t.status === 'ok' && t.data) result.value = t.data as SoftwareResult
   load()
 }
@@ -207,10 +217,10 @@ async function confirmControl(row: Software, action: ControlAction, target: stri
 
 async function control(row: Software, action: ControlAction) {
   const current = captureContext()
-  const target = props.target, config = props.config, instance = row.instance!
+  const target = props.target, config = props.config, k = key.value, instance = row.instance!
   if (!await confirmControl(row, action, target)) return
   if (!current()) return
-  startTask(`${controlLabels[action]} ${target} 上的 ${instance}`, ['software', action, target, instance, '-c', config], () => load())
+  startTask(`${controlLabels[action]} ${target} 上的 ${instance}`, ['software', action, target, instance, '-c', config], () => refreshTarget(k))
 }
 
 // ---------------------------------------------------------------- 不是 Ferry 装的：按系统服务或容器启停
@@ -232,12 +242,12 @@ function readonlyWhy(row: Software): string {
 async function controlOther(row: Software, action: ControlAction) {
   const current = captureContext()
   const label = controlLabels[action]
-  const target = props.target, config = props.config
+  const target = props.target, config = props.config, k = key.value
   const what = row.via === 'docker' ? `容器 ${row.container}` : `系统服务 ${row.unit}`
   const args = ['software', action, target, ...(row.via === 'docker' ? ['--container', row.container!] : ['--unit', row.unit!]), '-y', '-c', config]
   if (!await confirmControl(row, action, target)) return
   if (!current()) return
-  startTask(`${label} ${target} 上的 ${row.name}（${what}）`, args, () => load())
+  startTask(`${label} ${target} 上的 ${row.name}（${what}）`, args, () => refreshTarget(k))
 }
 
 async function showPassword(row: Software) {
@@ -287,12 +297,13 @@ const upMajor = computed(() => !upgrading.value?.pkg && !!upgrading.value?.row.v
 function upgrade() {
   const u = upgrading.value
   if (!u || !upgradingOpen.value || !canRunUpgrade.value) return
-  const args = ['software', 'upgrade', props.target, u.row.instance!]
+  const target = props.target, config = props.config, k = key.value
+  const args = ['software', 'upgrade', target, u.row.instance!]
   if (upTo.value) args.push('--version', upTo.value)
   if (u.pkg) args.push('--package', u.pkg)
   if (u.major) args.push('--major')
-  args.push('-c', props.config)
-  startTask(`把 ${props.target} 上的 ${u.row.instance} 升级到 ${upTo.value || u.pkg}`, args, () => load())
+  args.push('-c', config)
+  startTask(`把 ${target} 上的 ${u.row.instance} 升级到 ${upTo.value || u.pkg}`, args, () => refreshTarget(k))
   upgradingOpen.value = false
 }
 
@@ -326,18 +337,19 @@ function backupFromResult() {
 }
 
 function restore(k: KeptSoftware) {
-  startTask(`恢复 ${props.target} 上的 ${k.name}`, ['software', 'restore', props.target, k.name, '-c', props.config], () => load())
+  const target = props.target, config = props.config, keySnap = key.value
+  startTask(`恢复 ${target} 上的 ${k.name}`, ['software', 'restore', target, k.name, '-c', config], () => refreshTarget(keySnap))
 }
 async function dropKept(k: KeptSoftware) {
   const current = captureContext()
-  const target = props.target, config = props.config
+  const target = props.target, config = props.config, keySnap = key.value
   try {
     await ElMessageBox.confirm(`删掉 ${k.name} 保留的安装目录 ${k.dir}？里面的数据都会删掉，不能恢复。`, `删除 ${k.name} 的数据`, { type: 'warning', confirmButtonText: '删除' })
   } catch {
     return
   }
   if (!current()) return
-  startTask(`删除 ${target} 上 ${k.name} 保留的数据`, ['software', 'remove', target, k.name, '--purge', '-y', '-c', config], () => { if (current()) load() })
+  startTask(`删除 ${target} 上 ${k.name} 保留的数据`, ['software', 'remove', target, k.name, '--purge', '-y', '-c', config], () => refreshTarget(keySnap))
 }
 // 最近一次安装没成功、也没有装上：说明原因（连接断开时本机没拿到结果）
 const lastFailed = computed(() => {
@@ -356,8 +368,9 @@ watch(removing, (v) => { removingOpen.value = !!v }, { flush: 'sync' })
 function remove() {
   const r = removing.value
   if (!r || !removingOpen.value) return
-  const args = ['software', 'remove', props.target, r.row.instance!, '-y', ...(r.purge ? ['--purge'] : []), '-c', props.config]
-  startTask(`卸载 ${props.target} 上的 ${r.row.instance}`, args, () => load())
+  const target = props.target, config = props.config, keySnap = key.value
+  const args = ['software', 'remove', target, r.row.instance!, '-y', ...(r.purge ? ['--purge'] : []), '-c', config]
+  startTask(`卸载 ${target} 上的 ${r.row.instance}`, args, () => refreshTarget(keySnap))
   removingOpen.value = false
 }
 watch(key, () => {
@@ -468,7 +481,10 @@ watch(
   { immediate: true, flush: 'post' },
 )
 onDeactivated(() => rowTip.hide())
-onBeforeUnmount(() => rowTip.hide())
+onBeforeUnmount(() => {
+  disposed = true
+  rowTip.hide()
+})
 function listenTip(l: string): string {
   const host = l.slice(0, l.lastIndexOf(':'))
   if (host === '*') return `监听所有地址（${l}），外部可以访问（取决于防火墙）`

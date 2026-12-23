@@ -5,21 +5,21 @@
 
 #[cfg(windows)]
 #[tauri::command]
-pub fn copy_secret(webview: tauri::Webview, app: tauri::AppHandle, text: String) -> Result<(), String> {
+pub async fn copy_secret(webview: tauri::Webview, app: tauri::AppHandle, text: String) -> Result<(), String> {
     use tauri::Manager;
-    use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 
     if webview.label() != "main" {
         return Err("不允许从这里调用".into());
     }
     let w = app.get_webview_window("main").ok_or("主窗口不在")?;
     let hwnd = w.hwnd().map_err(|e| e.to_string())?;
-    unsafe { set_secret(hwnd, &text) }?;
-    let seq = unsafe { GetClipboardSequenceNumber() };
     let raw = hwnd.0 as isize;
+    let (fmt_nonce, nonce) = tauri::async_runtime::spawn_blocking(move || unsafe { set_secret(raw, &text) })
+        .await
+        .map_err(|e| e.to_string())??;
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(30));
-        unsafe { clear_if_unchanged(raw, seq) };
+        unsafe { clear_if_unchanged(raw, fmt_nonce, nonce) };
     });
     Ok(())
 }
@@ -89,9 +89,12 @@ fn macos_set_secret(text: &str) -> Result<i64, String> {
         .spawn()
         .map_err(|e| format!("启动剪贴板助手失败：{e}"))?;
     if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(text.as_bytes())
-            .map_err(|e| format!("写入剪贴板失败：{e}"))?;
+        if let Err(e) = stdin.write_all(text.as_bytes()) {
+            drop(stdin);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("写入剪贴板失败：{e}"));
+        }
     }
     let out = child
         .wait_with_output()
@@ -155,39 +158,108 @@ unsafe fn put(format: u32, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(any(windows, test))]
+fn validate_marker_formats(formats: [u32; 4]) -> Result<[u32; 4], String> {
+    if formats.iter().any(|&f| f == 0) {
+        return Err("注册剪贴板隐私保护标记失败".into());
+    }
+    Ok(formats)
+}
+
+#[cfg(any(windows, test))]
+fn next_clipboard_nonce() -> [u8; 16] {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let pid = std::process::id() as u64;
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut out = [0u8; 16];
+    out[..8].copy_from_slice(&pid.to_le_bytes());
+    out[8..].copy_from_slice(&seq.to_le_bytes());
+    out
+}
+
+#[cfg(any(windows, test))]
+fn nonce_bytes_match(actual: &[u8], expected: &[u8; 16]) -> bool {
+    actual.len() >= expected.len() && &actual[..expected.len()] == expected
+}
+
 #[cfg(windows)]
-unsafe fn set_secret(hwnd: windows::Win32::Foundation::HWND, text: &str) -> Result<(), String> {
+unsafe fn set_secret(raw: isize, text: &str) -> Result<(u32, [u8; 16]), String> {
     use windows::core::w;
-    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, RegisterClipboardFormatW};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, RegisterClipboardFormatW,
+    };
     const CF_UNICODETEXT: u32 = 13;
     unsafe {
-        open(hwnd)?;
-        let r = (|| {
+        let [fmt_monitor, fmt_history, fmt_cloud, fmt_nonce] = validate_marker_formats([
+            RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")),
+            RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory")),
+            RegisterClipboardFormatW(w!("CanUploadToCloudClipboard")),
+            RegisterClipboardFormatW(w!("FerrySecretClipboardNonce")),
+        ])?;
+        open(HWND(raw as _))?;
+        let r = (|| -> Result<(u32, [u8; 16]), String> {
             EmptyClipboard().map_err(|e| e.to_string())?;
-            let wide: Vec<u8> = text.encode_utf16().chain(std::iter::once(0)).flat_map(|c| c.to_le_bytes()).collect();
-            put(CF_UNICODETEXT, &wide)?;
-            // 剪贴板历史、云剪贴板、剪贴板监视程序（密码管理器的做法）
+            // 先写入全部隐私保护标记与唯一归属 nonce 再写入明文：
+            // 1. 任一步失败都在 CloseClipboard 前清空，避免明文进入剪贴板历史/云同步；
+            // 2. 用私有格式 nonce 校验归属，彻底免疫 CloseClipboard() 合成 CF_LOCALE/CF_TEXT 导致的序列号 +2 偏移。
             let zero = 0u32.to_le_bytes();
-            put(RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")), &zero)?;
-            put(RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory")), &zero)?;
-            put(RegisterClipboardFormatW(w!("CanUploadToCloudClipboard")), &zero)?;
-            Ok(())
+            put(fmt_monitor, &zero)?;
+            put(fmt_history, &zero)?;
+            put(fmt_cloud, &zero)?;
+            let nonce = next_clipboard_nonce();
+            put(fmt_nonce, &nonce)?;
+            let wide: Vec<u8> = text
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .flat_map(|c| c.to_le_bytes())
+                .collect();
+            put(CF_UNICODETEXT, &wide)?;
+            Ok((fmt_nonce, nonce))
         })();
+        if r.is_err() {
+            let _ = EmptyClipboard();
+        }
         let _ = CloseClipboard();
         r
     }
 }
 
 #[cfg(windows)]
-unsafe fn clear_if_unchanged(raw: isize, seq: u32) {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber};
+unsafe fn clipboard_nonce_matches(fmt_nonce: u32, expected: &[u8; 16]) -> bool {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::GetClipboardData;
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
     unsafe {
-        if GetClipboardSequenceNumber() != seq {
-            return; // 用户之后复制了别的：不动
+        let Ok(handle) = GetClipboardData(fmt_nonce) else {
+            return false;
+        };
+        let h = HGLOBAL(handle.0);
+        let size = GlobalSize(h);
+        if size < expected.len() {
+            return false;
         }
+        let ptr = GlobalLock(h) as *const u8;
+        if ptr.is_null() {
+            return false;
+        }
+        let matched = nonce_bytes_match(std::slice::from_raw_parts(ptr, size), expected);
+        let _ = GlobalUnlock(h);
+        matched
+    }
+}
+
+#[cfg(windows)]
+unsafe fn clear_if_unchanged(raw: isize, fmt_nonce: u32, nonce: [u8; 16]) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard};
+    unsafe {
+        // 先持剪贴板锁再核对私有格式 nonce，既避免 CloseClipboard 合成格式导致序列号偏移，也杜绝并发复制竞态误清
         if open(HWND(raw as _)).is_ok() {
-            let _ = EmptyClipboard();
+            if clipboard_nonce_matches(fmt_nonce, &nonce) {
+                let _ = EmptyClipboard();
+            }
             let _ = CloseClipboard();
         }
     }
@@ -205,5 +277,27 @@ mod tests {
         assert_eq!(parse_change_count("42\n").unwrap(), 42);
         assert!(parse_change_count("not-a-number").is_err());
         assert!(macos_clear_script(42).contains("=== 42"));
+    }
+
+    #[test]
+    fn rejects_zero_clipboard_marker_formats() {
+        assert_eq!(validate_marker_formats([1, 2, 3, 4]).unwrap(), [1, 2, 3, 4]);
+        assert!(validate_marker_formats([0, 2, 3, 4]).is_err());
+        assert!(validate_marker_formats([1, 0, 3, 4]).is_err());
+        assert!(validate_marker_formats([1, 2, 0, 4]).is_err());
+        assert!(validate_marker_formats([1, 2, 3, 0]).is_err());
+    }
+
+    #[test]
+    fn clipboard_nonce_is_unique_and_matches_padded_global_buffer() {
+        let a = next_clipboard_nonce();
+        let b = next_clipboard_nonce();
+        assert_ne!(a, b);
+        assert!(nonce_bytes_match(&a, &a));
+        let mut padded = a.to_vec();
+        padded.extend_from_slice(&[0u8; 8]);
+        assert!(nonce_bytes_match(&padded, &a));
+        assert!(!nonce_bytes_match(&a[..15], &a));
+        assert!(!nonce_bytes_match(&b, &a));
     }
 }

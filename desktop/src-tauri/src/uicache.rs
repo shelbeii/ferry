@@ -22,6 +22,14 @@ const VERSION_MARKER: &str = ".ferry-version";
 /// 不触碰设置、Cookie 和本地存储；文件此时未被占用，可直接删除。返回 true 表示实际执行了清理。
 #[cfg(any(windows, test))]
 pub fn clear_if_upgraded(dir: &Path, current_version: &str) -> bool {
+    clear_if_upgraded_with(dir, current_version, |p| std::fs::remove_dir_all(p))
+}
+
+#[cfg(any(windows, test))]
+fn clear_if_upgraded_with<F>(dir: &Path, current_version: &str, mut remove_dir: F) -> bool
+where
+    F: FnMut(&Path) -> std::io::Result<()>,
+{
     let version = current_version.trim();
     if version.is_empty() {
         return false;
@@ -33,15 +41,21 @@ pub fn clear_if_upgraded(dir: &Path, current_version: &str) -> bool {
         }
     }
     let mut cleared = false;
+    let mut all_ok = true;
     if dir.join("EBWebView").exists() {
         for sub in CACHE_DIRS {
             let p = dir.join(sub);
-            if p.exists() && std::fs::remove_dir_all(&p).is_ok() {
-                cleared = true;
+            if p.exists() {
+                match remove_dir(&p) {
+                    Ok(()) => cleared = true,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => all_ok = false,
+                }
             }
         }
     }
-    if std::fs::create_dir_all(dir).is_ok() {
+    // 仅在全部目标缓存目录清理成功或本来就不存在时才落盘版本标记，失败则保留下次启动自动重试
+    if all_ok && std::fs::create_dir_all(dir).is_ok() {
         let _ = std::fs::write(&marker, version);
     }
     cleared
@@ -214,5 +228,39 @@ mod tests {
             "0.18.9"
         );
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn partial_removal_failure_defers_version_marker_for_retry() {
+        let dir = temp_ui_dir();
+        seed_webview(&dir);
+        std::fs::write(dir.join(VERSION_MARKER), "0.18.9").unwrap();
+
+        let cleared = clear_if_upgraded_with(&dir, "0.19.0", |p| {
+            if p.ends_with("GPUCache") {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "locked",
+                ))
+            } else {
+                std::fs::remove_dir_all(p)
+            }
+        });
+        assert!(cleared);
+        // 清理未全部完成时绝不覆盖 .ferry-version，确保下次启动重试剩余缓存目录
+        assert_eq!(
+            std::fs::read_to_string(dir.join(VERSION_MARKER)).unwrap(),
+            "0.18.9"
+        );
+        assert!(dir.join("EBWebView/Default/GPUCache").exists());
+
+        // 下次启动重试成功后落盘新版本
+        assert!(clear_if_upgraded(&dir, "0.19.0"));
+        assert!(!dir.join("EBWebView/Default/GPUCache").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.join(VERSION_MARKER)).unwrap(),
+            "0.19.0"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

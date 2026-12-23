@@ -548,8 +548,11 @@ const canSubmitUninstall = computed(() => {
   return true
 })
 
+let challengeSeq = 0
+
 async function fetchUninstallChallenge(kind = uninstallKind.value) {
   if (!kind) return
+  const seq = ++challengeSeq
   const current = captureContext()
   const target = props.target, config = props.config
   uninstallChallengeLoading.value = true
@@ -557,13 +560,13 @@ async function fetchUninstallChallenge(kind = uninstallKind.value) {
   uninstallChallenge.value = null
   try {
     const ch = await call<FirewallChallenge>(['port', 'uninstall-challenge', target, kind, '-c', config])
-    if (!current() || !uninstallOpen.value || uninstallKind.value !== kind) return
+    if (seq !== challengeSeq || !current() || !uninstallOpen.value || uninstallKind.value !== kind) return
     uninstallChallenge.value = ch
   } catch (e) {
-    if (!current() || !uninstallOpen.value) return
+    if (seq !== challengeSeq || !current() || !uninstallOpen.value) return
     uninstallChallengeError.value = (e as Error).message
   } finally {
-    if (current()) uninstallChallengeLoading.value = false
+    if (seq === challengeSeq && current()) uninstallChallengeLoading.value = false
   }
 }
 
@@ -581,7 +584,9 @@ function openUninstall(preferredKind?: string) {
   uninstallConfirmText.value = ''
   uninstallUsePassword.value = false
   uninstallAuthError.value = ''
+  uninstallAuthenticating.value = false
   uninstallChallenge.value = null
+  uninstallChallengeLoading.value = false
   uninstallChallengeError.value = ''
   uninstallOpen.value = true
   if (uninstallAuthMeta.value.isChallenge) {
@@ -591,6 +596,8 @@ function openUninstall(preferredKind?: string) {
 
 function closeUninstall() {
   if (uninstallAuthenticating.value) return
+  challengeSeq++
+  uninstallChallengeLoading.value = false
   uninstallOpen.value = false
   uninstallSecret.value = ''
   uninstallConfirmText.value = ''
@@ -679,6 +686,7 @@ async function doUninstall() {
 }
 
 watch(key, () => {
+  challengeSeq++
   enableOpen.value = false
   disableOpen.value = false
   installOpen.value = false
@@ -688,7 +696,10 @@ watch(key, () => {
   uninstallSecret.value = ''
   uninstallConfirmText.value = ''
   uninstallAuthError.value = ''
+  uninstallAuthenticating.value = false
   uninstallChallenge.value = null
+  uninstallChallengeLoading.value = false
+  uninstallChallengeError.value = ''
 })
 
 // ---------------------------------------------------------------- 改映射（只映射到本机）

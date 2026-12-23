@@ -132,10 +132,13 @@ if ($localTag) {
 }
 
 # ---- 要发布的内容
-# 没有更早的标签时 git describe 会报错：PowerShell 5.1 里重定向错误输出也会中止脚本，这里先放宽
-$ErrorActionPreference = 'Continue'
-$prev = (& git describe --tags --abbrev=0 --match 'v*' --exclude=$tag HEAD 2>$null)
-$ErrorActionPreference = 'Stop'
+# 仅从正式版祖先标签（vX.Y.Z）计算上一次正式发布，排除 -rc.* 等预发布标签
+$prev = @(
+    Invoke-Git -GitArgs @('tag', '--merged', 'HEAD', '--list', 'v*') |
+        Where-Object { $_ -and $_ -ne $tag -and $_ -match "^v$versionPattern$" } |
+        Sort-Object { [version]($_.Substring(1)) } -Descending |
+        Select-Object -First 1
+)[0]
 $log = if ($prev) { @(Invoke-Git -GitArgs @('log', '--oneline', "$prev..HEAD")) } else { @(Invoke-Git -GitArgs @('log', '--oneline', '-20')) }
 if ($prev -and -not $log) { Fail "当前提交就是上次发布的 $prev：没有新的提交，不用再发布" }
 Write-Host ''

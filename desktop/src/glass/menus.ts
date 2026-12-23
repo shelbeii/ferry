@@ -21,7 +21,24 @@ interface Menu {
   observer?: MutationObserver
 }
 const menus = new WeakMap<HTMLElement, Menu>()
+const trackedMenus = new Set<Menu>()
 const activeMenus = new Set<Menu>()
+
+function disposeMenu(menu: Menu) {
+  hide(menu.popper)
+  menu.observer?.disconnect()
+  menu.observer = undefined
+  menu.pill.remove()
+  menus.delete(menu.popper)
+  trackedMenus.delete(menu)
+}
+
+function pruneMenus() {
+  if (!trackedMenus.size) return
+  for (const menu of [...trackedMenus]) {
+    if (!menu.popper.isConnected) disposeMenu(menu)
+  }
+}
 
 function isPopperHidden(popper: HTMLElement): boolean {
   if (!popper.isConnected || popper.getAttribute('aria-hidden') === 'true' || popper.style.display === 'none') return true
@@ -45,7 +62,9 @@ function menuOf(popper: HTMLElement): Menu {
   menu = { popper, pill, springs, shown: false }
   if (typeof MutationObserver === 'function') {
     const observer = new MutationObserver(() => {
-      if (isPopperHidden(popper)) {
+      if (!popper.isConnected) {
+        disposeMenu(menu!)
+      } else if (isPopperHidden(popper)) {
         popper.removeAttribute(POINTER)
         hide(popper)
       } else if (menu?.shown && menu.item && !popper.contains(menu.item)) {
@@ -56,6 +75,7 @@ function menuOf(popper: HTMLElement): Menu {
     menu.observer = observer
   }
   menus.set(popper, menu)
+  trackedMenus.add(menu)
   return menu
 }
 
@@ -123,6 +143,7 @@ function popperFor(target: EventTarget | null): HTMLElement | undefined {
 }
 
 function onPointerOver(event: PointerEvent) {
+  pruneMenus()
   if (event.pointerType === 'touch' || !(event.target instanceof Element)) return
   const popper = event.target.closest<HTMLElement>(POPPER)
   if (!popper) return
@@ -142,6 +163,7 @@ function onPointerOut(event: PointerEvent) {
 }
 
 function onFocusIn(event: FocusEvent) {
+  pruneMenus()
   if (!(event.target instanceof Element) || !event.target.matches(':focus-visible')) return
   const item = event.target.closest<HTMLElement>(ITEM)
   if (item && !item.closest(`[${POINTER}]`)) moveTo(item)
@@ -154,6 +176,7 @@ function onFocusOut(event: FocusEvent) {
 }
 // 选中后弹出层收起：液滴一起淡出，下次打开从新位置出现（多选/复选框菜单不收起，保留液滴）
 function onClick(event: MouseEvent) {
+  pruneMenus()
   const item = (event.target as Element | null)?.closest?.<HTMLElement>(ITEM)
   const popper = item?.closest<HTMLElement>(POPPER)
   if (!popper || !item) return
@@ -162,6 +185,7 @@ function onClick(event: MouseEvent) {
   hide(popper)
 }
 function onKey(event: KeyboardEvent) {
+  pruneMenus()
   const popper = popperFor(event.target)
   if (!popper) return
   if (event.key === 'Escape' || event.key === 'Enter') {

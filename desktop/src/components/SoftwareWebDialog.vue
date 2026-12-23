@@ -4,7 +4,7 @@
 // 在 Ferry 的内置浏览器里打开，或用系统的浏览器打开（经服务器转发时 Ferry 要开着）。
 // 登录：列出能用的账号（记住的、Ferry 安装时保存的、环境变量里的、默认账号），选好后内置浏览器替用户填好、点登录；
 // 系统的浏览器填不了，复制密码让用户粘贴。别的账号可以填上并记住（存在系统凭据库里）。
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { CopyDocument, Delete } from '@element-plus/icons-vue'
 import GlassToggle from './glass/GlassToggle.vue'
@@ -40,7 +40,7 @@ const sshTo = computed(() => {
 })
 // 用户在对话框里打开过的转发：同一个网页再点「复制」不用再开
 const forwarded = ref<{ key: string; url: string } | null>(null)
-const fwdKey = computed(() => `${props.config}\n${props.target}\n${sshTo.value}\n${w.value?.host ?? ''}\n${w.value?.path ?? ''}`)
+const fwdKey = computed(() => `${props.config}\n${props.target}\n${sshTo.value}\n${w.value?.scheme ?? ''}\n${w.value?.host ?? ''}\n${w.value?.path ?? ''}`)
 
 /** 经服务器转发时浏览器里用的名字：每个转发一个（nacos-38717.localhost），浏览器按名字分开存登录状态，
  *  几个网页都在 127.0.0.1 上时不会互相顶掉登录；xxx.localhost 浏览器都解析到本机 */
@@ -142,7 +142,10 @@ async function chosenLogin(): Promise<{ user: string; password: string } | undef
   return a ? { user: a.user, password: a.password } : undefined
 }
 
+let dialogGen = 0
+
 watch(() => props.sw, (sw) => {
+  dialogGen++
   if (!sw) return
   idx.value = 0
   error.value = ''
@@ -151,11 +154,13 @@ watch(() => props.sw, (sw) => {
   void loadAccounts()
 }, { immediate: true })
 watch(idx, () => {
+  dialogGen++
   error.value = ''
   pickReach()
   void loadAccounts()
 })
 watch(reach, () => {
+  dialogGen++
   error.value = ''
   void runProbe()
 })
@@ -167,10 +172,10 @@ function pickReach() {
 }
 
 /** 要打开的网址：经服务器转发时先开转发 */
-async function resolveUrl(): Promise<string> {
+async function resolveUrl(expectedKey: string): Promise<string> {
   if (!w.value || !ep.value || !props.sw) return ''
   if (reach.value === 'direct') return directUrl.value
-  if (forwarded.value?.key === fwdKey.value) return forwarded.value.url
+  if (forwarded.value?.key === expectedKey) return forwarded.value.url
   const e = ep.value
   const x = w.value
   const args = ['forward', props.target, String(e.ssh.port), '-c', props.config]
@@ -183,20 +188,28 @@ async function resolveUrl(): Promise<string> {
   }
   const info = await call<ForwardInfo>(args)
   const url = webUrl(x.host ? { scheme: 'http', path: x.path } : x, localName(info.local), info.local)
-  forwarded.value = { key: fwdKey.value, url }
+  if (fwdKey.value === expectedKey) forwarded.value = { key: expectedKey, url }
   return url
 }
 
-async function withUrl(fn: (url: string) => Promise<void> | void) {
+async function withUrl(fn: (url: string, isFresh: () => boolean) => Promise<void> | void) {
+  if (busy.value) return
+  const gen = dialogGen
+  const snapKey = fwdKey.value
+  const snapSw = props.sw
+  const snapReach = reach.value
+  const isFresh = () => gen === dialogGen && visible.value && props.sw === snapSw && fwdKey.value === snapKey && reach.value === snapReach
   busy.value = true
   error.value = ''
   try {
-    const url = await resolveUrl()
-    if (url) await fn(url)
+    const url = await resolveUrl(snapKey)
+    if (!isFresh()) return
+    if (url) await fn(url, isFresh)
   } catch (e) {
+    if (!isFresh()) return
     const err = e as FerryError
     if (err instanceof FerryError && err.needSecret && err.detail) {
-      secretRequest.value = { detail: err.detail, config: props.config, retry: () => void withUrl(fn) }
+      secretRequest.value = { detail: err.detail, config: props.config, retry: () => { if (isFresh()) void withUrl(fn) } }
       return
     }
     error.value = err.message
@@ -209,18 +222,23 @@ async function withUrl(fn: (url: string) => Promise<void> | void) {
 const openedSystem = ref<{ user: string; password: string } | null>(null)
 const visible = ref(!!props.sw)
 watch(() => props.sw, (sw) => { visible.value = !!sw; openedSystem.value = null })
+watch(visible, (v) => { if (!v) dialogGen++ })
+onBeforeUnmount(() => { dialogGen++ })
 
 function open() {
   setUiPref('webOpenIn', openIn.value)
-  void withUrl(async (url) => {
+  const mode = openIn.value
+  void withUrl(async (url, isFresh) => {
     const login = await chosenLogin()
-    if (openIn.value === 'builtin') {
+    if (!isFresh()) return
+    if (mode === 'builtin') {
       browserRequest.value = { url, login }
       emit('opened', 'builtin')
       visible.value = false
       return
     }
     await openUrl(url)
+    if (!isFresh()) return
     emit('opened', 'system')
     if (login) openedSystem.value = login
     else visible.value = false
@@ -244,9 +262,11 @@ async function copyText(what: 'user' | 'password') {
 }
 
 function copy() {
-  void withUrl(async (url) => {
+  const snapReach = reach.value
+  void withUrl(async (url, isFresh) => {
     await navigator.clipboard.writeText(url)
-    ElMessage.success(reach.value === 'ssh' ? '已复制（经服务器转发的地址，Ferry 开着时能用）' : '已复制')
+    if (!isFresh()) return
+    ElMessage.success(snapReach === 'ssh' ? '已复制（经服务器转发的地址，Ferry 开着时能用）' : '已复制')
   })
 }
 </script>

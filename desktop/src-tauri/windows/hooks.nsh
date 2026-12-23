@@ -197,10 +197,12 @@ FunctionEnd
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
+  Push $R8
   ${If} $UpdateMode <> 1
     nsExec::Exec '"$INSTDIR\ferry.exe" path remove --keep-choice'
     Pop $R8
   ${EndIf}
+  Pop $R8
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL
@@ -218,6 +220,9 @@ FunctionEnd
         RMDir /r "$APPDATA\Ferry"
       ferry_keep_user_data:
     ${EndIf}
+  ${EndIf}
+  ${If} $UpdateMode <> 1
+    ; 非递归删除空安装目录（若保留了 data 等用户数据目录则安全跳过）
     RMDir "$INSTDIR"
   ${EndIf}
 !macroend

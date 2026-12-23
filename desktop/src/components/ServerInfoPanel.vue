@@ -32,6 +32,7 @@ const report = computed(() => cache[key.value]?.report)
 const error = computed(() => errors[key.value])
 const cards = computed(() => serverInfoCards(report.value))
 const reads = useReadRequests()
+const metricsReads = useReadRequests()
 const loading = computed(() => !!reads.loading.value[key.value])
 const readHint = computed(() => reads.status.value[key.value])
 const shown = ref(true)
@@ -58,23 +59,40 @@ const shownMemPoints = computed(() =>
 const trendCaption = computed(() => (trendMode.value === 'live' ? '' : trendMode.value === '24h' ? '服务端 24 小时历史' : '服务端 7 天历史'))
 const trendGapMs = computed(() => (trendMode.value === 'live' ? undefined : 30 * 60_000))
 
+let metricsSeq = 0
+
 async function loadHistoryMetrics(rng: '24h' | '7d') {
+  const seq = ++metricsSeq
+  const k = key.value
+  const target = props.target
+  const config = props.config
+  metricsReads.cancelAll()
+  historyMetrics.value = null
   historyLoading.value = true
   historyError.value = ''
   try {
-    const r = await reads.run('metrics-' + key.value, (s) => readCall<MonitorMetricsResult>(['monitor', props.target, 'metrics', '--range', rng, '-c', props.config], s))
+    const r = await metricsReads.run(`metrics-${k}-${rng}`, (s) => readCall<MonitorMetricsResult>(['monitor', target, 'metrics', '--range', rng, '-c', config], s))
+    if (seq !== metricsSeq || key.value !== k || trendMode.value !== rng) return
     historyMetrics.value = r ?? { range: rng, samples: [] }
   } catch (e) {
-    if (e instanceof ReadCanceled) return
+    if (e instanceof ReadCanceled || seq !== metricsSeq || key.value !== k || trendMode.value !== rng) return
     historyError.value = (e as Error).message
     historyMetrics.value = null
   } finally {
-    historyLoading.value = false
+    if (seq === metricsSeq) historyLoading.value = false
   }
 }
 
-watch([trendMode, key], ([m]) => {
-  if (m === '24h' || m === '7d') void loadHistoryMetrics(m)
+watch(trendMode, (m) => {
+  if (m === '24h' || m === '7d') {
+    void loadHistoryMetrics(m)
+  } else {
+    metricsSeq++
+    metricsReads.cancelAll()
+    historyMetrics.value = null
+    historyLoading.value = false
+    historyError.value = ''
+  }
 })
 const memoryUsage = computed(() => report.value ? usagePercent(report.value.memory.used, report.value.memory.total) : undefined)
 const swapUsage = computed(() => report.value ? usagePercent(report.value.swap.used, report.value.swap.total) : undefined)
@@ -126,6 +144,15 @@ async function load(background = false, signal?: AbortSignal, onActivity?: () =>
 watch(key, (_, previous) => {
   if (previous) reads.cancel(previous)
   temporary.value = false
+  if (trendMode.value === '24h' || trendMode.value === '7d') {
+    void loadHistoryMetrics(trendMode.value)
+  } else {
+    metricsSeq++
+    metricsReads.cancelAll()
+    historyMetrics.value = null
+    historyError.value = ''
+    historyLoading.value = false
+  }
   // 刚读过、还没到间隔（或已关闭自动刷新）：先显示缓存，避免每次切回都重新采样
   const cached = cache[key.value]
   if (!cached || (interval.value > 0 && Date.now() - cached.at >= interval.value * 60_000)) load()
@@ -142,7 +169,9 @@ onActivated(() => { shown.value = true })
 onDeactivated(() => { shown.value = false })
 onBeforeUnmount(() => {
   clearInterval(timer)
+  metricsSeq++
   reads.cancelAll()
+  metricsReads.cancelAll()
 })
 // 点刷新按钮：读取期间按钮转圈、内容变淡，读完提示（见 manualRefresh.ts）
 const manual = useManualRefresh(() => key.value)

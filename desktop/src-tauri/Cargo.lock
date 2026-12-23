@@ -1027,7 +1027,7 @@ dependencies = [
 
 [[package]]
 name = "ferry-desktop"
-version = "0.23.1"
+version = "0.23.2"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -1040,6 +1040,7 @@ dependencies = [
  "tauri-plugin-shell",
  "tauri-plugin-single-instance",
  "tauri-plugin-store",
+ "url",
  "webview2-com",
  "windows",
 ]

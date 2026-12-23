@@ -253,22 +253,49 @@ fn lock(app: &AppHandle) -> std::sync::MutexGuard<'_, Tabs> {
     app.state::<Browser>().inner().0.lock().unwrap()
 }
 
+fn is_blocked_tauri_domain(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(d)) => {
+            let norm = d.trim_end_matches('.').to_ascii_lowercase();
+            matches!(
+                norm.as_str(),
+                "tauri.localhost" | "ipc.localhost" | "asset.localhost"
+            )
+        }
+        _ => false,
+    }
+}
+
+fn is_local_host(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(d)) => {
+            let norm = d.trim_end_matches('.').to_ascii_lowercase();
+            norm == "localhost" || norm.ends_with(".localhost")
+        }
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_unspecified(),
+        Some(url::Host::Ipv6(ip)) => {
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || ip
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
+        }
+        None => false,
+    }
+}
+
+fn allowed_network_url(url: &Url, port: Option<u16>) -> bool {
+    if is_blocked_tauri_domain(url) {
+        return false;
+    }
+    !(is_local_host(url) && port.is_some() && url.port_or_known_default() == port)
+}
+
 /// 标签页可以打开的地址：http / https，以及页面自己用到的 about:、data:、blob:；
-/// Ferry 界面自己的地址、开发者工具的调试端口不行
+/// Ferry 界面自己的地址（含尾点变体）和所有指向本机调试端口的回环/未指定地址均拒绝
 fn allowed(url: &Url, port: Option<u16>) -> bool {
     match url.scheme() {
-        "http" | "https" => {
-            let host = url.host_str().unwrap_or_default();
-            if matches!(
-                host,
-                "tauri.localhost" | "ipc.localhost" | "asset.localhost"
-            ) {
-                return false;
-            }
-            // xxx.localhost 浏览器也解析到本机（「打开网页」经服务器转发用这样的名字）
-            let local = matches!(host, "127.0.0.1" | "localhost" | "[::1]") || host.ends_with(".localhost");
-            !(local && port.is_some() && url.port_or_known_default() == port)
-        }
+        "http" | "https" => allowed_network_url(url, port),
         "about" | "data" | "blob" => true,
         _ => false,
     }
@@ -280,6 +307,47 @@ fn parse(url: &str, port: Option<u16>) -> Result<Url, String> {
         return Err(format!("只能打开 http / https 网址：{url}"));
     }
     Ok(u)
+}
+
+fn parse_cert_url(url: &str, port: Option<u16>) -> Result<Url, String> {
+    let u = Url::parse(url.trim()).map_err(|e| format!("网址不对：{e}"))?;
+    if !matches!(u.scheme(), "http" | "https" | "ws" | "wss") || !allowed_network_url(&u, port) {
+        return Err(format!("不允许放行该地址的证书：{url}"));
+    }
+    Ok(u)
+}
+
+fn same_nav_url(a: &Url, b: &str) -> bool {
+    let Ok(bu) = Url::parse(b.trim()) else {
+        return false;
+    };
+    if a.scheme() != bu.scheme() || a.origin() != bu.origin() || a.query() != bu.query() {
+        return false;
+    }
+    a.path().trim_end_matches('/') == bu.path().trim_end_matches('/')
+}
+
+fn is_top_level_cert_request(
+    req: &Url,
+    tracked_tab_url: Option<&str>,
+    sender_source: Option<&str>,
+) -> bool {
+    if matches!(req.scheme(), "ws" | "wss") {
+        return false;
+    }
+    if let Some(tracked) = tracked_tab_url.filter(|s| !s.is_empty()) {
+        if same_nav_url(req, tracked) {
+            return true;
+        }
+        if let Some(src) = sender_source.filter(|s| !s.is_empty()) {
+            return same_nav_url(req, src);
+        }
+        return false;
+    }
+    if let Some(src) = sender_source.filter(|s| !s.is_empty()) {
+        return same_nav_url(req, src);
+    }
+    true
 }
 
 fn snapshot(app: &AppHandle) -> Snapshot {
@@ -542,7 +610,14 @@ fn new_tab(app: &AppHandle, url: Option<Url>, login: Option<LoginIn>) -> Result<
     };
     if let Some(u) = url {
         if let Err(e) = create_view(app, id, u) {
-            lock(app).list.retain(|t| t.id != id);
+            {
+                let mut t = lock(app);
+                t.list.retain(|x| x.id != id);
+                t.logins.remove(&id);
+                if t.active == id {
+                    t.active = t.list.last().map(|x| x.id).unwrap_or(0);
+                }
+            }
             changed(app);
             return Err(e);
         }
@@ -565,7 +640,12 @@ fn activate(app: &AppHandle, id: u32) {
     // 网页视图释放掉了（抽屉收起太久，browser_release）：按记住的地址重新打开
     if !blank && app.get_webview(&tab_label(id)).is_none() {
         if let Ok(u) = Url::parse(&url) {
-            let _ = create_view(app, id, u);
+            if create_view(app, id, u).is_err() {
+                let mut t = lock(app);
+                if let Some(tab) = t.list.iter_mut().find(|x| x.id == id) {
+                    tab.loading = false;
+                }
+            }
         }
     }
     layout(app);
@@ -720,7 +800,9 @@ fn hook_keys(app: &AppHandle, v: &Webview) {
         COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
         COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_PHYSICAL_KEY_STATUS,
     };
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_F12, VK_SHIFT};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyState, VK_CONTROL, VK_F12, VK_MENU, VK_SHIFT,
+    };
 
     let app = app.clone();
     let _ = v.with_webview(move |pw| unsafe {
@@ -737,12 +819,14 @@ fn hook_keys(app: &AppHandle, v: &Webview) {
             args.VirtualKey(&mut vk)?;
             let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
             let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+            // 排除 Alt / AltGr（国际键盘 AltGr 会同时触发 Ctrl+Alt），避免误截输入字符
+            let alt = GetKeyState(VK_MENU.0 as i32) < 0;
             let key = match vk {
                 k if k == VK_F12.0 as u32 => Some("devtools"),
-                0x49 | 0x4A | 0x43 if ctrl && shift => Some("devtools"), // I J C
-                0x54 if ctrl && !shift => Some("new-tab"),               // T
-                0x57 if ctrl && !shift => Some("close-tab"),             // W
-                0x4C if ctrl && !shift => Some("address"),               // L
+                0x49 | 0x4A | 0x43 if ctrl && shift && !alt => Some("devtools"), // I J C
+                0x54 if ctrl && !shift && !alt => Some("new-tab"),               // T
+                0x57 if ctrl && !shift && !alt => Some("close-tab"),             // W
+                0x4C if ctrl && !shift && !alt => Some("address"),               // L
                 _ => None,
             };
             if let Some(key) = key {
@@ -855,7 +939,7 @@ fn hook_cert(app: &AppHandle, v: &Webview) {
         let Ok(core) = core.cast::<ICoreWebView2_14>() else {
             return;
         };
-        let handler = ServerCertificateErrorDetectedEventHandler::create(Box::new(move |_, args| {
+        let handler = ServerCertificateErrorDetectedEventHandler::create(Box::new(move |sender, args| {
             let Some(args) = args else { return Ok(()) };
             let mut uri = PWSTR::null();
             let url = if args.RequestUri(&mut uri).is_ok() && !uri.is_null() {
@@ -869,22 +953,50 @@ fn hook_cert(app: &AppHandle, v: &Webview) {
                 let _ = args.SetAction(COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL);
                 return Ok(());
             };
+            let sender_source = sender.and_then(|core| {
+                let mut src = PWSTR::null();
+                if core.Source(&mut src).is_ok() && !src.is_null() {
+                    let s = src.to_string().unwrap_or_default();
+                    windows::Win32::System::Com::CoTaskMemFree(Some(src.0 as _));
+                    Some(s)
+                } else {
+                    None
+                }
+            });
             let origin = u.origin().ascii_serialization();
-            let (ok, ask) = {
+            let id = tab_id(&label);
+            let (ok, ask, tracked_url) = {
                 let mut t = lock(&app);
-                let ok = t.cert_ok.contains(&origin);
-                (ok, !ok && t.cert_asked.insert(origin.clone()))
+                if !allowed_network_url(&u, t.port) {
+                    (false, false, None)
+                } else {
+                    let ok = t.cert_ok.contains(&origin);
+                    let tracked = id
+                        .and_then(|tid| t.list.iter().find(|x| x.id == tid))
+                        .map(|x| x.url.clone());
+                    (ok, !ok && t.cert_asked.insert(origin.clone()), tracked)
+                }
             };
             if ok {
                 let _ = args.SetAction(COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_ALWAYS_ALLOW);
             } else {
                 let _ = args.SetAction(COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL);
                 if ask {
-                    if let Some(id) = tab_id(&label) {
+                    if let Some(id) = id {
+                        let top_level = is_top_level_cert_request(
+                            &u,
+                            tracked_url.as_deref(),
+                            sender_source.as_deref(),
+                        );
                         let _ = app.emit_to(
                             MAIN,
                             "browser-cert",
-                            CertAsk { id, url, origin },
+                            CertAsk {
+                                id,
+                                url,
+                                origin,
+                                top_level,
+                            },
                         );
                     }
                 }
@@ -900,13 +1012,15 @@ fn hook_cert(app: &AppHandle, v: &Webview) {
 fn hook_cert(_: &AppHandle, _: &Webview) {}
 
 #[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct CertAsk {
     id: u32,
     url: String,
     origin: String,
+    top_level: bool,
 }
 
-/// 用户同意了这个网站的证书不受信任也打开：放行（这次运行期间），标签重新打开那个网址
+/// 用户同意了这个网站的证书不受信任也打开：放行（这次运行期间）；顶层文档重新导航，子资源/WebSocket 仅重载当前页不劫持顶层地址
 #[tauri::command]
 pub async fn browser_allow_cert(
     app: AppHandle,
@@ -915,6 +1029,7 @@ pub async fn browser_allow_cert(
     origin: String,
     url: String,
     allow: bool,
+    top_level: Option<bool>,
 ) -> Result<(), String> {
     main_only(&webview)?;
     if !allow {
@@ -922,13 +1037,17 @@ pub async fn browser_allow_cert(
         return Ok(());
     }
     let port = lock(&app).port;
-    let u = parse(&url, port)?;
+    let u = parse_cert_url(&url, port)?;
     if u.origin().ascii_serialization() != origin {
         return Err("网址和网站对不上".into());
     }
     lock(&app).cert_ok.insert(origin);
     if let Some(v) = app.get_webview(&tab_label(id)) {
-        v.navigate(u).map_err(|e| e.to_string())?;
+        if top_level == Some(false) || matches!(u.scheme(), "ws" | "wss") {
+            v.reload().map_err(|e| e.to_string())?;
+        } else {
+            v.navigate(u).map_err(|e| e.to_string())?;
+        }
     }
     Ok(())
 }
@@ -1044,25 +1163,47 @@ pub async fn browser_navigate(
     main_only(&webview)?;
     let port = lock(&app).port;
     let u = parse(&url, port)?;
-    {
-        let mut t = lock(&app);
-        let id = t.active;
-        set_login(&mut t, id, &u, login);
-    }
     if let Some(v) = active_view(&app) {
-        v.navigate(u).map_err(|e| e.to_string())?;
+        let id = tab_id(v.label()).ok_or("没有标签页")?;
+        {
+            let mut t = lock(&app);
+            if !t.list.iter().any(|x| x.id == id) {
+                return Err("没有标签页".into());
+            }
+            set_login(&mut t, id, &u, login);
+        }
+        if let Err(e) = v.navigate(u) {
+            lock(&app).logins.remove(&id);
+            return Err(e.to_string());
+        }
         let _ = v.set_focus();
         return Ok(());
     }
-    let id = {
+    let (id, prev_url) = {
         let mut t = lock(&app);
         let id = t.active;
-        let tab = t.list.iter_mut().find(|x| x.id == id).ok_or("没有标签页")?;
-        tab.url = u.to_string();
-        tab.loading = true;
-        id
+        let prev = {
+            let tab = t.list.iter_mut().find(|x| x.id == id).ok_or("没有标签页")?;
+            let prev = tab.url.clone();
+            tab.url = u.to_string();
+            tab.loading = true;
+            prev
+        };
+        set_login(&mut t, id, &u, login);
+        (id, prev)
     };
-    create_view(&app, id, u)?;
+    if let Err(e) = create_view(&app, id, u) {
+        {
+            let mut t = lock(&app);
+            t.logins.remove(&id);
+            if let Some(tab) = t.list.iter_mut().find(|x| x.id == id) {
+                tab.url = prev_url;
+                tab.loading = false;
+            }
+        }
+        changed(&app);
+        return Err(e);
+    }
     activate(&app, id);
     if let Some(v) = active_view(&app) {
         let _ = v.set_focus();
@@ -1134,7 +1275,7 @@ pub async fn browser_release(app: AppHandle, webview: Webview) -> Result<(), Str
         t.parked.clear();
         t.creating_devtools.clear();
         t.logins.clear();
-        t.port = None;
+        // 保持调试端口稳定，避免旧 WebView2 进程尚未完全退出时以不同启动参数重建触发 ERROR_INVALID_STATE
         for tab in &mut t.list {
             tab.devtools = false;
             tab.loading = false;
@@ -1210,4 +1351,71 @@ pub async fn browser_clear_data(app: AppHandle, webview: Webview) -> Result<(), 
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allowed_blocks_trailing_dot_and_all_loopback_aliases_on_debug_port() {
+        let p = Some(9222);
+        // P1-39: Tauri internal origins with trailing dot or uppercase must be blocked
+        for blocked in [
+            "http://tauri.localhost/",
+            "https://tauri.localhost./",
+            "http://TAURI.LOCALHOST./index.html",
+            "http://ipc.localhost./",
+            "http://asset.localhost./",
+            // Loopback / unspecified aliases targeting CDP debugging port
+            "http://127.0.0.1:9222/json",
+            "http://127.0.0.2:9222/json",
+            "http://0.0.0.0:9222/json",
+            "http://[::1]:9222/json",
+            "http://[::]:9222/json",
+            "http://[::ffff:127.0.0.1]:9222/json",
+            "http://localhost.:9222/json",
+            "http://nacos-8848.localhost.:9222/json",
+        ] {
+            let u = Url::parse(blocked).unwrap();
+            assert!(!allowed(&u, p), "must block {blocked}");
+        }
+
+        // Normal local forwarded web UI on non-CDP port & external URLs remain allowed
+        for ok in [
+            "http://nacos-8848.localhost:8848/nacos",
+            "http://127.0.0.1:8080/",
+            "https://example.com:9222/",
+            "about:blank",
+        ] {
+            let u = Url::parse(ok).unwrap();
+            assert!(allowed(&u, p), "must allow {ok}");
+        }
+    }
+
+    #[test]
+    fn cert_request_classification_and_wss_allow() {
+        let p = Some(9222);
+        let wss = Url::parse("wss://10.0.0.5:8443/ws").unwrap();
+        assert!(parse_cert_url(wss.as_str(), p).is_ok());
+        assert!(!is_top_level_cert_request(
+            &wss,
+            Some("https://10.0.0.5:8443/"),
+            Some("https://10.0.0.5:8443/")
+        ));
+
+        let doc = Url::parse("https://10.0.0.5:8443/login").unwrap();
+        assert!(is_top_level_cert_request(
+            &doc,
+            Some("https://10.0.0.5:8443/login"),
+            Some("about:blank")
+        ));
+
+        let sub = Url::parse("https://api.internal:9443/v1/info").unwrap();
+        assert!(!is_top_level_cert_request(
+            &sub,
+            Some("https://10.0.0.5:8443/login"),
+            Some("https://10.0.0.5:8443/login")
+        ));
+    }
 }

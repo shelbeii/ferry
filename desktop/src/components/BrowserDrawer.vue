@@ -282,11 +282,11 @@ function onKey(e: KeyboardEvent) {
   const mod = e.ctrlKey || e.metaKey
   const k = e.key.toLowerCase()
   let handled = true
-  if (e.key === 'F12' || (mod && e.shiftKey && k === 'i')) action('devtools')
-  else if (e.key === 'F5' || (mod && !e.shiftKey && k === 'r')) action('reload')
-  else if (mod && k === 't') newTab()
-  else if (mod && k === 'w') closeTab(active.value)
-  else if (mod && k === 'l') focusAddress()
+  if (e.key === 'F12' || (mod && !e.altKey && e.shiftKey && k === 'i')) action('devtools')
+  else if (e.key === 'F5' || (mod && !e.altKey && !e.shiftKey && k === 'r')) action('reload')
+  else if (mod && !e.altKey && !e.shiftKey && k === 't') newTab()
+  else if (mod && !e.altKey && !e.shiftKey && k === 'w') closeTab(active.value)
+  else if (mod && !e.altKey && !e.shiftKey && k === 'l') focusAddress()
   else if ((e.altKey && e.key === 'ArrowLeft') || (e.metaKey && (e.key === '[' || e.key === 'ArrowLeft'))) action('back')
   else if ((e.altKey && e.key === 'ArrowRight') || (e.metaKey && (e.key === ']' || e.key === 'ArrowRight'))) action('forward')
   else if (mod && e.key === 'Tab' && tabs.value.length > 1) {
@@ -357,30 +357,50 @@ function stopTimers() {
   bodyObs = popupObs = undefined
 }
 
-// 网站的证书不受信任（自签名、过期、和地址对不上）：Rust 那边先没打开，问用户；同意后这次运行期间放行这个网站
-interface CertAsk { id: number; url: string; origin: string }
+// 网站的证书不受信任（自签名、过期、和地址对不上）：Rust 那边先没打开，按串行队列逐一询问用户；同意后这次运行期间放行这个网站
+interface CertAsk { id: number; url: string; origin: string; topLevel?: boolean }
 let certAsking = false
-async function askCert(c: CertAsk) {
+const certQueue: CertAsk[] = []
+let unmounted = false
+
+function enqueueCert(c: CertAsk) {
+  if (unmounted) return
+  if (certQueue.some((item) => item.origin === c.origin)) return
+  certQueue.push(c)
+  if (!certAsking) void drainCertQueue()
+}
+
+async function drainCertQueue() {
+  if (certAsking || unmounted) return
   certAsking = true
   covered.value = true
-  let allow = false
   try {
-    await ElMessageBox.confirm(
-      `${c.origin} 的证书不受信任（多半是自签名的，或已过期、和地址对不上）。是你自己的服务器、确认地址没错的话可以继续打开；Ferry 这次运行期间不再问。`,
-      '证书不受信任',
-      { type: 'warning', confirmButtonText: '仍然打开', cancelButtonText: '不打开' },
-    )
-    allow = true
-  } catch {
-    allow = false
+    while (!unmounted && certQueue.length > 0) {
+      const c = certQueue.shift()!
+      const isTop = c.topLevel !== false
+      let allow = false
+      try {
+        await ElMessageBox.confirm(
+          isTop
+            ? `${c.origin} 的证书不受信任（多半是自签名的，或已过期、和地址对不上）。是你自己的服务器、确认地址没错的话可以继续打开；Ferry 这次运行期间不再问。`
+            : `页面引用的子资源 ${c.origin} 证书不受信任（多半是自签名的，或已过期、和地址对不上）。确认是受信任的服务后再放行；同意后将刷新当前页，Ferry 这次运行期间不再问。`,
+          '证书不受信任',
+          { type: 'warning', confirmButtonText: isTop ? '仍然打开' : '放行并刷新', cancelButtonText: '不放行' },
+        )
+        allow = true
+      } catch {
+        allow = false
+      }
+      if (unmounted) return
+      await invoke('browser_allow_cert', { id: c.id, origin: c.origin, url: c.url, allow, topLevel: isTop }).catch((e) => {
+        error.value = String((e as Error)?.message ?? e)
+      })
+      if (!allow) error.value = `没有放行 ${c.origin}：证书不受信任`
+    }
   } finally {
     certAsking = false
-    checkCovered()
+    if (!unmounted) checkCovered()
   }
-  await invoke('browser_allow_cert', { id: c.id, origin: c.origin, url: c.url, allow }).catch((e) => {
-    error.value = String((e as Error)?.message ?? e)
-  })
-  if (!allow) error.value = `没有打开 ${c.origin}：证书不受信任`
 }
 
 const unlisten: UnlistenFn[] = []
@@ -395,13 +415,15 @@ onMounted(async () => {
   }
   unlisten.push(await listen<Snapshot>('browser-tabs', (e) => apply(e.payload)))
   unlisten.push(await listen<string>('browser-key', (e) => onPageKey(e.payload)))
-  unlisten.push(await listen<CertAsk>('browser-cert', (e) => void askCert(e.payload)))
+  unlisten.push(await listen<CertAsk>('browser-cert', (e) => enqueueCert(e.payload)))
   apply(await invoke<Snapshot>('browser_tabs'))
   mounted = true
   if (browserOpen.value && (await openRequested())) return
   if (browserOpen.value && !tabs.value.length) await newTab()
 })
 onBeforeUnmount(() => {
+  unmounted = true
+  certQueue.length = 0
   window.removeEventListener('keydown', onKey, true)
   window.removeEventListener('resize', place)
   stopTimers()

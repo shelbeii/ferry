@@ -45,6 +45,9 @@ let fit: FitAddon
 let glAddon: WebglAddon | undefined
 let proc: TerminalProc | undefined
 let observer: ResizeObserver | undefined
+let disposed = false
+let refitRaf = 0
+let copyTimer: ReturnType<typeof setTimeout> | undefined
 
 function syncWebgl(on: boolean) {
   if (!term) return
@@ -205,6 +208,10 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  disposed = true
+  clearTimeout(flashTimer)
+  clearTimeout(copyTimer)
+  if (refitRaf) cancelAnimationFrame(refitRaf)
   observer?.disconnect()
   const p = proc
   proc = undefined
@@ -236,6 +243,7 @@ watch(
     syncWebgl(a)
     if (!a) return
     await nextTick()
+    if (disposed) return
     refit()
     term.focus()
   },
@@ -263,10 +271,12 @@ watch(
 
 let fitQueued = false
 function refit() {
-  if (fitQueued) return
+  if (disposed || fitQueued) return
   fitQueued = true
-  requestAnimationFrame(() => {
+  refitRaf = requestAnimationFrame(() => {
+    refitRaf = 0
     fitQueued = false
+    if (disposed) return
     // 隐藏的标签没有大小：切回来时再算
     if (!box.value || box.value.offsetWidth === 0 || box.value.offsetHeight === 0) return
     try {
@@ -278,6 +288,10 @@ function refit() {
 }
 
 function connect() {
+  if (disposed) return
+  const old = proc
+  proc = undefined
+  old?.close()
   waitTrust = false
   props.tab.state = 'connecting'
   label.value = ''
@@ -286,17 +300,25 @@ function connect() {
   backlog = 0
   paused = false
   term.write(gray(`正在连接 ${props.tab.target}…`))
-  const p = openTerminal(props.tab.config, props.tab.target, { cols: term.cols, rows: term.rows }, onLine, onData)
+  let p!: TerminalProc
+  p = openTerminal(
+    props.tab.config,
+    props.tab.target,
+    { cols: term.cols, rows: term.rows },
+    (l) => onLine(p, l),
+    (d) => onData(p, d),
+  )
   proc = p
   p.done.then((r) => {
-    if (proc !== p) return // 已关闭或已重连
+    if (disposed || proc !== p) return // 已卸载、已关闭或已重连
     proc = undefined
     ended(r)
   })
   if (props.active) term.focus()
 }
 
-function onLine(l: FerryLine) {
+function onLine(p: TerminalProc, l: FerryLine) {
+  if (disposed || proc !== p) return
   if (l.kind === 'terminal-open') {
     props.tab.state = 'open'
     label.value = String((l as { label?: string }).label ?? '')
@@ -311,10 +333,12 @@ function onLine(l: FerryLine) {
   }
 }
 
-function onData(d: string) {
+function onData(p: TerminalProc, d: string) {
+  if (disposed || proc !== p) return
   if (props.tab.state === 'connecting') props.tab.state = 'open'
   backlog += d.length
   term.write(d, () => {
+    if (disposed || proc !== p) return
     backlog -= d.length
     if (paused && backlog < LOW) {
       paused = false
@@ -328,6 +352,7 @@ function onData(d: string) {
 }
 
 function ended(r: FerryResult<{ exit: number }>) {
+  if (disposed) return
   props.tab.state = 'closed'
   latency.value = undefined
   if (r.ok) {
@@ -352,8 +377,10 @@ function ended(r: FerryResult<{ exit: number }>) {
 }
 
 function afterCopy() {
-  if (!term.hasSelection()) return
-  setTimeout(() => {
+  if (disposed || !term.hasSelection()) return
+  clearTimeout(copyTimer)
+  copyTimer = setTimeout(() => {
+    if (disposed) return
     term.clearSelection()
     showFlash('已复制')
   })
@@ -378,6 +405,7 @@ async function copy() {
       ok = false
     }
   }
+  if (disposed) return
   if (ok) {
     term.clearSelection()
     showFlash('已复制')
@@ -387,11 +415,13 @@ async function copy() {
 async function paste() {
   try {
     const text = await navigator.clipboard.readText()
+    if (disposed) return
     if (text) term.paste(text)
   } catch {
+    if (disposed) return
     showFlash('不能读取剪贴板，请用 Ctrl+V 粘贴')
   }
-  term.focus()
+  if (!disposed) term.focus()
 }
 
 // 右键：选中了文字就复制，否则粘贴（和 Xshell、PuTTY 一样）
@@ -403,9 +433,10 @@ function onContextMenu(e: MouseEvent) {
 
 let flashTimer: ReturnType<typeof setTimeout> | undefined
 function showFlash(s: string) {
+  if (disposed) return
   flash.value = s
   clearTimeout(flashTimer)
-  flashTimer = setTimeout(() => (flash.value = ''), 2000)
+  flashTimer = setTimeout(() => { if (!disposed) flash.value = '' }, 2000)
 }
 
 function reconnect() {

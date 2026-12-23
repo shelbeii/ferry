@@ -232,6 +232,12 @@ test "$1" != refs/tags/v1.2.4
     $preview = Run-Release $rollover @('-DryRun') 0 -Capture
     Assert ($preview -match 'Ferry 1\.3\.0') 'The next version follows the latest stable remote tag and the packaging rollover'
 
+    $prereleaseHead = New-Fixture 'prerelease-head'
+    Test-Git -GitArgs @('-C', $prereleaseHead.Repo, 'tag', '-a', 'v1.2.3-rc.1', 'HEAD', '-m', 'Prerelease at HEAD') | Out-Null
+    Test-Git -GitArgs @('-C', $prereleaseHead.Repo, 'push', 'origin', 'refs/tags/v1.2.3-rc.1') | Out-Null
+    $prePreview = Run-Release $prereleaseHead @('-DryRun') 0 -Capture
+    Assert ($prePreview -match 'v1\.2\.2') 'Previous release ignores -rc.* prerelease tags at HEAD (P2-63)'
+
     $rejected = New-Fixture 'commit-rejected'
     Publish-Previous $rejected 'v1.2.3'
     $hook = Join-Path $rejected.Repo '.git\hooks\pre-commit'
