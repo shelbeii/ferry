@@ -96,6 +96,46 @@ function Test-GitAncestor([string]$Older, [string]$Newer) {
     } finally { $ErrorActionPreference = $saved }
 }
 
+function Get-GitHubToken {
+    if ($env:GITHUB_TOKEN) { return $env:GITHUB_TOKEN.Trim() }
+    if ($env:GH_TOKEN) { return $env:GH_TOKEN.Trim() }
+    # 非交互式复用本机 Git 凭据管理器中已登录的 github.com 凭据（额度从 60/h 提升到 5000/h，绝不弹窗）
+    try {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = 'git'
+        $psi.Arguments = '-c credential.interactive=never credential fill'
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardInput = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.EnvironmentVariables['GIT_TERMINAL_PROMPT'] = '0'
+        $psi.EnvironmentVariables['GCM_INTERACTIVE'] = 'never'
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        if (-not $proc) { return '' }
+        try {
+            $proc.StandardInput.Write("protocol=https`nhost=github.com`n`n")
+            $proc.StandardInput.Close()
+            $errTask = $proc.StandardError.ReadToEndAsync()
+            $outTask = $proc.StandardOutput.ReadToEndAsync()
+            if (-not $proc.WaitForExit(5000)) {
+                try { $proc.Kill() } catch {}
+                return ''
+            }
+            if ($proc.ExitCode -ne 0) { return '' }
+            $outText = $outTask.GetAwaiter().GetResult()
+            $null = $errTask.Wait(1000)
+            foreach ($line in ($outText -split "`r?`n")) {
+                if ($line -like 'password=*') {
+                    return $line.Substring(9).Trim()
+                }
+            }
+        } finally {
+            $proc.Dispose()
+        }
+    } catch {}
+    return ''
+}
+
 function Assert-MainCIGreen([string]$Repo, [string]$RemoteUrl, [string]$Head, [int]$Ahead) {
     if ($SkipCICheck) {
         Write-Host "`n已按 -SkipCICheck 跳过 GitHub 三平台门禁（test.yml）状态核验。" -ForegroundColor Yellow
@@ -122,14 +162,24 @@ function Assert-MainCIGreen([string]$Repo, [string]$RemoteUrl, [string]$Head, [i
             $resp = $mockJson | ConvertFrom-Json
         } else {
             [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-            $headers = @{
+            $baseHeaders = @{
                 'User-Agent' = 'ferry-release-script'
                 'Accept'     = 'application/vnd.github+json'
             }
-            $token = if ($env:GITHUB_TOKEN) { $env:GITHUB_TOKEN } elseif ($env:GH_TOKEN) { $env:GH_TOKEN } else { '' }
-            if ($token) { $headers['Authorization'] = "Bearer $token" }
             $uri = "https://api.github.com/repos/$Repo/actions/workflows/test.yml/runs?branch=main&per_page=10"
-            $resp = Invoke-RestMethod -Uri $uri -Headers $headers -TimeoutSec 10
+            $token = Get-GitHubToken
+            if ($token) {
+                $authHeaders = $baseHeaders.Clone()
+                $authHeaders['Authorization'] = "Bearer $token"
+                try {
+                    $resp = Invoke-RestMethod -Uri $uri -Headers $authHeaders -TimeoutSec 10
+                } catch {
+                    # 若本机存储凭据过期或权限受限，回退匿名查询一次（公开仓库可用）
+                    $resp = Invoke-RestMethod -Uri $uri -Headers $baseHeaders -TimeoutSec 10
+                }
+            } else {
+                $resp = Invoke-RestMethod -Uri $uri -Headers $baseHeaders -TimeoutSec 10
+            }
         }
     } catch {
         Write-Host "⚠ 无法查询 GitHub 三平台门禁状态（$($_.Exception.Message)），请自行确认 Actions 已全绿：https://github.com/$Repo/actions/workflows/test.yml" -ForegroundColor Yellow

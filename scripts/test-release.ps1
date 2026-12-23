@@ -283,6 +283,20 @@ test "$1" != refs/tags/v1.2.4
         Assert ($ciWarn -match '无法查询') 'GitHub API errors warn gracefully without false-blocking release'
     } finally { $env:FERRY_RELEASE_TEST_CI_JSON = $savedCI }
 
+    $tokHelper = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-GitHubToken' }, $true)
+    . ([scriptblock]::Create($tokHelper.Extent.Text))
+    $savedGHToken, $savedGHCliToken = $env:GITHUB_TOKEN, $env:GH_TOKEN
+    try {
+        $env:GITHUB_TOKEN = ' tok-primary '
+        $env:GH_TOKEN = 'tok-fallback'
+        Assert ((Get-GitHubToken) -eq 'tok-primary') 'Get-GitHubToken prefers GITHUB_TOKEN and trims whitespace'
+        $env:GITHUB_TOKEN = ''
+        Assert ((Get-GitHubToken) -eq 'tok-fallback') 'Get-GitHubToken falls back to GH_TOKEN when GITHUB_TOKEN is unset'
+    } finally {
+        $env:GITHUB_TOKEN = $savedGHToken
+        $env:GH_TOKEN = $savedGHCliToken
+    }
+
     Write-Host "`n$checks release checks passed."
 } finally {
     $resolved = [IO.Path]::GetFullPath($testRoot)
