@@ -330,7 +330,7 @@ func readPasswdHomes(passwdPath string, users []string) map[string]string {
 }
 
 func readLimitedFile(path string, maxBytes int64) ([]byte, error) {
-	f, err := os.Open(path)
+	f, err := openRegularNonBlocking(path)
 	if err != nil {
 		return nil, err
 	}

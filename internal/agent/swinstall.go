@@ -2,7 +2,6 @@ package agent
 
 import (
 	"archive/tar"
-	"archive/zip"
 	"bytes"
 	"compress/bzip2"
 	"compress/gzip"
@@ -23,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/captain/ferry/internal/proto"
 	"github.com/captain/ferry/internal/zipx"
@@ -152,8 +152,12 @@ func validatePlan(pl *proto.SoftwarePlan) error {
 		return fmt.Errorf("运行用户无效（不能是 root）：%q", pl.User)
 	case pl.Account != "" && !reAccount.MatchString(pl.Account):
 		return fmt.Errorf("账号无效：%q", pl.Account)
-	case pl.Exec == "" || strings.ContainsAny(pl.Exec, "\n\r"):
+	case pl.Exec == "" || hasControlChar(pl.Exec):
 		return errors.New("启动命令无效")
+	case hasControlChar(pl.Title):
+		return errors.New("软件标题不能包含换行或控制字符")
+	case pl.Workdir != "" && (hasControlChar(pl.Workdir) || !strings.HasPrefix(pl.Workdir, "/") || path.Clean(pl.Workdir) != pl.Workdir || (pl.System == nil && filepath.Clean(pl.Workdir) != filepath.Clean(pl.Dir) && !hostingPathWithin(pl.Dir, pl.Workdir))):
+		return fmt.Errorf("工作目录无效：%q", pl.Workdir)
 	case pl.ServiceType != "" && pl.ServiceType != "simple" && pl.ServiceType != "forking":
 		return fmt.Errorf("服务类型无效：%q", pl.ServiceType)
 	case pl.ReadyMode != "" && pl.ReadyMode != "tcp" && pl.ReadyMode != "http" && pl.ReadyMode != "process":
@@ -263,8 +267,13 @@ func validatePlan(pl *proto.SoftwarePlan) error {
 			return fmt.Errorf("环境变量名无效：%q", k)
 		}
 	}
+	for _, l := range pl.Logs {
+		if !validSoftwareLogPath(pl.Dir, l) {
+			return fmt.Errorf("软件日志路径无效（须在安装目录内且不含空白或控制字符）：%q", l)
+		}
+	}
 	for _, v := range pl.Env {
-		if strings.ContainsAny(v, "\n\r") {
+		if strings.ContainsAny(v, "\n\r\x00") {
 			return errors.New("环境变量的值不能换行")
 		}
 	}
@@ -1417,7 +1426,10 @@ func (a *Agent) ensureUser(name, home string) (int, int, error) {
 	if _, err := os.Stat(nologin); err != nil {
 		nologin = "/usr/sbin/nologin"
 	}
-	if out, err := a.Sys.Shell(fmt.Sprintf("useradd -r -M -s %s -d %s %s", nologin, shellQuote(home), name), time.Minute); err != nil {
+	if !reUserName.MatchString(name) {
+		return 0, 0, fmt.Errorf("运行用户名无效：%q", name)
+	}
+	if out, err := a.Sys.Shell(fmt.Sprintf("useradd -r -M -s %s -d %s -- %s", nologin, shellQuote(home), shellQuote(name)), time.Minute); err != nil {
 		return 0, 0, fmt.Errorf("创建运行用户 %s 失败：%v %s", name, err, strings.TrimSpace(out))
 	}
 	return a.Sys.LookupUser(name)
@@ -1429,7 +1441,10 @@ func (a *Agent) createRunUser(name string) error {
 	if _, err := os.Stat(nologin); err != nil {
 		nologin = "/usr/sbin/nologin"
 	}
-	if out, err := a.Sys.Shell(fmt.Sprintf("useradd -r -m -s %s %s", nologin, shellQuote(name)), time.Minute); err != nil {
+	if !reUserName.MatchString(name) {
+		return fmt.Errorf("运行用户名无效：%q", name)
+	}
+	if out, err := a.Sys.Shell(fmt.Sprintf("useradd -r -m -s %s -- %s", nologin, shellQuote(name)), time.Minute); err != nil {
 		return fmt.Errorf("创建运行用户 %s 失败：%v %s", name, err, strings.TrimSpace(out))
 	}
 	if _, _, err := a.Sys.LookupUser(name); err != nil {
@@ -1481,11 +1496,7 @@ func (a *Agent) unpack(name, src, dir string, pk *proto.PlanPackage) error {
 		if _, e := a.Sys.Shell("command -v xz", 10*time.Second); e != nil {
 			return errors.New("服务器上没有 xz，解不开 .tar.xz：先安装 xz（yum install -y xz 或 apt install -y xz-utils）")
 		}
-		var out string
-		out, err = a.Sys.Shell(fmt.Sprintf("tar -xJf %s -C %s --strip-components=%d --no-same-owner", shellQuote(src), shellQuote(dst), pk.Strip), 10*time.Minute)
-		if err != nil {
-			err = fmt.Errorf("%v %s", err, strings.TrimSpace(out))
-		}
+		err = a.extractTarXzStrip(src, dst, pk.Strip)
 	}
 	if err != nil {
 		return fmt.Errorf("解压失败：%v", err)
@@ -1501,15 +1512,41 @@ func (a *Agent) unpack(name, src, dir string, pk *proto.PlanPackage) error {
 // archivePath 去掉前 strip 层目录后的相对路径；越界的返回错误，去完为空的返回空。
 func archivePath(name string, strip int) (string, error) {
 	n := path.Clean(strings.TrimPrefix(name, "./"))
+	if path.IsAbs(n) || n == ".." || strings.HasPrefix(n, "../") {
+		return "", fmt.Errorf("压缩包里有越界路径：%s", name)
+	}
 	parts := strings.Split(n, "/")
 	if len(parts) <= strip {
 		return "", nil
 	}
 	rest := strings.Join(parts[strip:], "/")
-	if path.IsAbs(n) || rest == ".." || strings.HasPrefix(rest, "../") {
+	if rest == ".." || strings.HasPrefix(rest, "../") {
 		return "", fmt.Errorf("压缩包里有越界路径：%s", name)
 	}
 	return rest, nil
+}
+
+func (a *Agent) extractTarXzStrip(src, dst string, strip int) error {
+	pr, pw := io.Pipe()
+	pipeErrCh := make(chan error, 1)
+	go func() {
+		err := a.Sys.Pipe("xz -dc -- "+shellQuote(src), nil, nil, pw, 10*time.Minute)
+		_ = pw.CloseWithError(err)
+		pipeErrCh <- err
+	}()
+	extractErr := extractTarReader(tar.NewReader(pr), dst, strip)
+	if extractErr != nil {
+		_ = pr.CloseWithError(extractErr)
+		<-pipeErrCh
+		return extractErr
+	}
+	if err := drainGzipTrailer(pr); err != nil {
+		_ = pr.CloseWithError(err)
+		<-pipeErrCh
+		return err
+	}
+	_ = pr.Close()
+	return <-pipeErrCh
 }
 
 // extractTarGzStrip 解开 tar.gz（去掉前 strip 层目录），保留可执行位与目录内的符号链接；越界的一律拒绝。
@@ -1524,7 +1561,10 @@ func extractTarGzStrip(src, dst string, strip int) error {
 		return err
 	}
 	defer gz.Close()
-	return extractTarReader(tar.NewReader(gz), dst, strip)
+	if err := extractTarReader(tar.NewReader(gz), dst, strip); err != nil {
+		return err
+	}
+	return drainGzipTrailer(gz)
 }
 
 func extractTarBz2Strip(src, dst string, strip int) error {
@@ -1560,131 +1600,30 @@ func extractTarStrip(src, dst string, strip int) error {
 }
 
 func extractTarReader(tr *tar.Reader, dst string, strip int) error {
-	for {
-		h, err := tr.Next()
-		if err == io.EOF {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		rest, err := archivePath(h.Name, strip)
-		if err != nil {
-			return err
-		}
-		if rest == "" || rest == "." {
-			continue
-		}
-		p := filepath.Join(dst, filepath.FromSlash(rest))
-		if !within(dst, p) {
-			return fmt.Errorf("压缩包里有越界路径：%s", h.Name)
-		}
-		mode := os.FileMode(h.Mode).Perm()&0o755 | 0o600
-		switch h.Typeflag {
-		case tar.TypeDir:
-			if err := os.MkdirAll(p, 0o755); err != nil {
-				return err
-			}
-		case tar.TypeReg:
-			if err := writeEntry(p, tr, mode); err != nil {
-				return err
-			}
-		case tar.TypeSymlink:
-			if path.IsAbs(h.Linkname) || !within(dst, filepath.Join(filepath.Dir(p), filepath.FromSlash(h.Linkname))) {
-				return fmt.Errorf("压缩包里有指向外部的链接：%s → %s", h.Name, h.Linkname)
-			}
-			os.MkdirAll(filepath.Dir(p), 0o755)
-			if err := os.Symlink(h.Linkname, p); err != nil {
-				return err
-			}
-		case tar.TypeLink:
-			lr, err := archivePath(h.Linkname, strip)
-			if err != nil || lr == "" {
-				return fmt.Errorf("压缩包里有指向外部的链接：%s → %s", h.Name, h.Linkname)
-			}
-			os.MkdirAll(filepath.Dir(p), 0o755)
-			if err := os.Link(filepath.Join(dst, filepath.FromSlash(lr)), p); err != nil {
-				return err
-			}
-		}
-	}
+	return extractTarSafe(tr, dst, safeExtractOptions{
+		strip:         strip,
+		allowDangling: true,
+	})
 }
 
 // extractZip 解开 zip（去掉前 strip 层目录），并安全展开目录内的相对符号链接。
 func extractZip(src, dst string, strip int) error {
-	z, err := zip.OpenReader(src)
-	if err != nil {
-		return err
-	}
-	defer z.Close()
-	for _, f := range z.File {
-		rest, err := archivePath(f.Name, strip)
-		if err != nil {
-			return err
-		}
-		if rest == "" || rest == "." {
-			continue
-		}
-		p := filepath.Join(dst, filepath.FromSlash(rest))
-		if !within(dst, p) {
-			return fmt.Errorf("压缩包里有越界路径：%s", f.Name)
-		}
-		if f.FileInfo().IsDir() {
-			if err := os.MkdirAll(p, 0o755); err != nil {
-				return err
-			}
-			continue
-		}
-		if f.Mode()&os.ModeSymlink != 0 {
-			rc, err := f.Open()
-			if err != nil {
-				return err
-			}
-			linkBytes, err := io.ReadAll(io.LimitReader(rc, 4096))
-			rc.Close()
-			if err != nil {
-				return err
-			}
-			target := strings.TrimSpace(string(linkBytes))
-			if target == "" || path.IsAbs(target) || !within(dst, filepath.Join(filepath.Dir(p), filepath.FromSlash(target))) {
-				return fmt.Errorf("压缩包里有指向外部的链接：%s → %s", f.Name, target)
-			}
-			os.MkdirAll(filepath.Dir(p), 0o755)
-			if err := os.Symlink(target, p); err != nil {
-				return err
-			}
-			continue
-		}
-		rc, err := f.Open()
-		if err != nil {
-			return err
-		}
-		mode := f.Mode().Perm()&0o755 | 0o600
-		err = writeEntry(p, rc, mode)
-		rc.Close()
-		if err != nil {
-			return err
-		}
-	}
-	return nil
+	return extractZipSafe(src, dst, safeExtractOptions{
+		strip:         strip,
+		allowDangling: true,
+	})
 }
 
-func writeEntry(p string, r io.Reader, mode os.FileMode) error {
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		return err
+func validSoftwareLogPath(dir, p string) bool {
+	if p == "" || hasControlChar(p) || strings.ContainsAny(p, " \t\v\f\r\n\x00'\"{}#") {
+		return false
 	}
-	out, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
-	if err != nil {
-		return err
+	for _, r := range p {
+		if unicode.IsSpace(r) {
+			return false
+		}
 	}
-	if _, err := io.Copy(out, r); err != nil {
-		out.Close()
-		return err
-	}
-	if err := out.Close(); err != nil {
-		return err
-	}
-	return os.Chmod(p, mode)
+	return inDir(dir, p) || hostingPathWithin(dir, p)
 }
 
 // writeFiles 写 at 阶段的文件（就绪后写的要保留运行用户为属主）。
@@ -2099,7 +2038,14 @@ func (a *Agent) swlogs() int {
 			return a.result(proto.CodeFailed, "这个软件没有单独的日志文件：看系统服务输出", nil)
 		}
 		f := in.Logs[0]
-		fh, err := os.Open(f)
+		if !validSoftwareLogPath(in.Dir, f) {
+			return a.result(proto.CodeBadInput, "日志路径不在安装目录内："+f, nil)
+		}
+		rel, err := filepath.Rel(in.Dir, f)
+		if err != nil {
+			return a.result(proto.CodeBadInput, "日志路径无效："+f, nil)
+		}
+		fh, err := openRegular(in.Dir, rel)
 		if err != nil {
 			return a.result(proto.CodeFailed, "读 "+f+" 失败："+err.Error(), nil)
 		}

@@ -35,6 +35,17 @@ func DiscoverSystemNginx(run func(string, time.Duration) (string, error)) (*prot
 		return nil, errors.New("无法确认 nginx.service 实际执行的 nginx 程序")
 	}
 	bin := match[1]
+	// 在目标机校验 nginx.service 指向的真实二进制及全部祖先目录归 root 所有且非组/其他可写，再执行 -V/-T。
+	verifyCmd := `e=$(readlink -f ` + shellQuote(bin) + ` 2>/dev/null); [ -n "$e" ] && [ -f "$e" ] && [ ! -L "$e" ] || exit 1; ` +
+		`fu=$(stat -c '%u' "$e" 2>/dev/null); fm=$(stat -c '%a' "$e" 2>/dev/null); case "$fu:$fm" in 0:*[0145][0145]) ;; *) exit 1 ;; esac; ` +
+		`d=${e%/*}; while [ -n "$d" ] && [ "$d" != "/" ]; do [ -d "$d" ] && [ ! -L "$d" ] || exit 1; du=$(stat -c '%u' "$d" 2>/dev/null); dm=$(stat -c '%a' "$d" 2>/dev/null); case "$du:$dm" in 0:*[0145][0145]) ;; *) exit 1 ;; esac; d=${d%/*}; done; printf '%s\n' "$e"`
+	realBin, err := run(verifyCmd, 5*time.Second)
+	if err != nil {
+		return nil, fmt.Errorf("拒绝以 root 执行非 root 所有或可写的 nginx 程序 %s", bin)
+	}
+	if rb := strings.TrimSpace(realBin); path.IsAbs(rb) {
+		bin = rb
+	}
 	version, err := run(shellQuote(bin)+" -V 2>&1", 5*time.Second)
 	if err != nil {
 		return nil, fmt.Errorf("读取 nginx 编译参数失败：%w", err)
@@ -59,7 +70,16 @@ func DiscoverSystemNginx(run func(string, time.Duration) (string, error)) (*prot
 	}
 	conf = path.Clean(conf)
 	h := &proto.NginxHosting{Binary: bin, Prefix: prefix, Config: conf, System: true}
-	dump, err := run(shellQuote(bin)+" -T -p "+shellQuote(prefix+"/")+" -c "+shellQuote(conf)+" 2>&1", 15*time.Second)
+	dumpCmd := shellQuote(bin) + " -T -p " + shellQuote(prefix+"/") + " -c " + shellQuote(conf) + " 2>&1"
+	if masterUser != "" && masterUser != "root" && masterUser != "0" {
+		// 非 root 用户托管的 nginx.service 禁止以 root 执行 -T（防止用户可写配置通过 load_module 提权），改为降权并保留 CAP_NET_BIND_SERVICE。
+		var dropErr error
+		dumpCmd, dropErr = nginxDropPrivCommand(masterUser, dumpCmd)
+		if dropErr != nil {
+			return nil, fmt.Errorf("nginx.service 的运行用户 %q 非法，已拒绝探测", masterUser)
+		}
+	}
+	dump, err := run(dumpCmd, 15*time.Second)
 	if err != nil {
 		for _, line := range strings.Split(dump, "\n") {
 			if strings.HasPrefix(line, "nginx:") && (strings.Contains(line, "[emerg]") || strings.Contains(line, "[alert]")) {
@@ -77,8 +97,19 @@ func DiscoverSystemNginx(run func(string, time.Duration) (string, error)) (*prot
 		return nil, errors.New("主配置的 http 中没有可用的 include *.conf 或 sites-enabled/*；请先配置独立站点目录，或安装 Ferry nginx 实例")
 	}
 	h.Sites = sites
-	if masterUser != "" && masterUser != "root" {
-		user = masterUser
+	if masterUser == "0" {
+		user = "root"
+	} else if masterUser != "" && masterUser != "root" {
+		if reNumericUID.MatchString(masterUser) {
+			resolved, rerr := run("id -nu "+shellQuote(masterUser)+" 2>/dev/null", 5*time.Second)
+			resolved = strings.TrimSpace(resolved)
+			if rerr != nil || !reUserName.MatchString(resolved) {
+				return nil, fmt.Errorf("无法解析 nginx.service 的数字运行用户 %q", masterUser)
+			}
+			user = resolved
+		} else {
+			user = masterUser
+		}
 	}
 	if user == "" {
 		user = nginxBuildArg(version, "user", "nobody")

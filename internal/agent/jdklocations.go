@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/user"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/captain/ferry/internal/proto"
@@ -93,6 +95,98 @@ func checkJDKParents(dir string) error {
 		return fmt.Errorf("运行环境安装位置 %s 必须是 root 所有、其他用户不可写的真实目录", dir)
 	}
 	return nil
+}
+
+// checkRootOwnedChain 校验 dir 及其全部祖先均归 root 所有且非组/其他用户可写，
+// 允许 root 所有的系统符号链接目录（兼容 usr-merge 发行版上的 /sbin -> usr/sbin、/bin -> usr/bin 及 JDK 版本软链）。
+func checkRootOwnedChain(dir string) error {
+	parent := filepath.Dir(dir)
+	if parent == dir {
+		return nil
+	}
+	if err := checkRootOwnedChain(parent); err != nil {
+		return err
+	}
+	uid, mode, err := ownerOf(dir)
+	if err != nil {
+		return err
+	}
+	if mode&os.ModeSymlink != 0 {
+		if uid != 0 {
+			return fmt.Errorf("拒绝通过非 root 符号链接目录：%s", dir)
+		}
+		return nil
+	}
+	if uid != 0 || !mode.IsDir() || mode.Perm()&0o022 != 0 {
+		return fmt.Errorf("程序所在目录 %s 必须是 root 所有且其他用户不可写的目录", dir)
+	}
+	return nil
+}
+
+// resolveRootOwnedExec 校验可执行文件自身路径链、解析后真实路径及全部真实祖先目录均归 root 所有且非组/其他用户可写，
+// 并返回已解析的真实路径供调用方直接执行，消除符号链接切换 TOCTOU，同时兼容 usr-merge (/sbin -> usr/sbin)。
+func resolveRootOwnedExec(p string) (string, error) {
+	if p == "" || !filepath.IsAbs(p) {
+		return "", fmt.Errorf("不可信的可执行路径：%q", p)
+	}
+	real, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		return "", err
+	}
+	if err := checkRootOwnedChain(filepath.Dir(p)); err != nil {
+		return "", err
+	}
+	if err := checkJDKParents(filepath.Dir(real)); err != nil {
+		return "", err
+	}
+	uid, mode, err := ownerOf(real)
+	if err != nil {
+		return "", err
+	}
+	if uid != 0 || !mode.IsRegular() || mode.Perm()&0o022 != 0 {
+		return "", fmt.Errorf("拒绝以 root 执行非 root 所有或可写程序：%s", real)
+	}
+	return real, nil
+}
+
+// checkRootOwnedExec 校验可执行文件及其全部祖先目录均归 root 所有且非组/其他用户可写。
+func checkRootOwnedExec(p string) error {
+	_, err := resolveRootOwnedExec(p)
+	return err
+}
+
+// trustedRuntimeBinaryForUser 校验运行环境二进制是否归 root（含所有祖先）或目标非 root 运行用户所有且非组/其他用户可写，
+// 防止多用户主机上共享 /opt/* 下其他用户放置的恶意程序被当前应用的运行用户执行。
+func trustedRuntimeBinaryForUser(real, userName string) bool {
+	if _, err := resolveRootOwnedExec(real); err == nil {
+		return true
+	}
+	if userName == "" || userName == "root" || !reUserName.MatchString(userName) {
+		return false
+	}
+	u, err := user.Lookup(userName)
+	if err != nil {
+		return false
+	}
+	wantUID, err := strconv.Atoi(u.Uid)
+	if err != nil || wantUID <= 0 {
+		return false
+	}
+	uid, mode, err := ownerOf(real)
+	if err != nil || !mode.IsRegular() || mode.Perm()&0o022 != 0 || (uid != 0 && uid != wantUID) {
+		return false
+	}
+	for dir := filepath.Dir(real); ; {
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return true
+		}
+		duid, dmode, derr := ownerOf(dir)
+		if derr != nil || !dmode.IsDir() || dmode.Perm()&0o022 != 0 || (duid != 0 && duid != wantUID) {
+			return false
+		}
+		dir = parent
+	}
 }
 
 func customJDKAt(home string) (proto.InstalledJDK, bool) {

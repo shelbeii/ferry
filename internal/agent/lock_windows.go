@@ -28,3 +28,14 @@ func ownerOf(path string) (int, os.FileMode, error) {
 }
 
 func fileOwner(os.FileInfo) (int, int, bool) { return 0, 0, false }
+
+func openRegularNonBlocking(path string) (*os.File, error) {
+	st, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, os.ErrInvalid
+	}
+	return os.Open(path)
+}

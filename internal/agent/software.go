@@ -90,13 +90,15 @@ var swRules = []swRule{
 
 // swProc /proc 里的一个进程。
 type swProc struct {
-	pid, ppid int
-	exe       string   // 程序路径（容器里的进程为容器内路径）
-	args      []string // 命令行
-	unit      string   // 所在的 systemd 单元
-	container string   // 所在的 Docker 容器 ID
-	rule      int      // 认出的软件（swRules 下标），-1 = 不认识
-	deleted   bool     // 程序文件在进程启动后被删除或替换了（exe 显示 (deleted)）
+	pid, ppid      int
+	uid            int      // 进程真实 UID；无法确认时为 -1
+	exe            string   // 程序路径（容器里的进程为容器内路径）
+	exeFromCmdline bool     // readlink 失败时仅用于规则识别，绝不作为 root 可执行路径
+	args           []string // 命令行
+	unit           string   // 所在的 systemd 单元
+	container      string   // 所在的 Docker 容器 ID
+	rule           int      // 认出的软件（swRules 下标），-1 = 不认识
+	deleted        bool     // 程序文件在进程启动后被删除或替换了（exe 显示 (deleted)）
 }
 
 // swScan 一次查找。依赖的系统操作都是字段，测试时换成假的。
@@ -116,6 +118,8 @@ type swScan struct {
 	cache *verCache
 	// exists 程序文件还在不在（进程的程序被删除时，分辨是升级替换了还是删掉了）；nil = 当作在
 	exists func(string) bool
+	// execCheck 可注入的可执行文件信任校验；nil 且 proc == "/proc" 时默认要求 checkRootOwnedExec。
+	execCheck func(string) bool
 
 	procs    map[int]*swProc
 	children map[int][]int // 父进程号 → 子进程号（找子孙进程的端口，不用再读一遍 /proc）
@@ -441,7 +445,7 @@ func (sc *swScan) scan() *proto.SoftwareReport {
 		})
 	}
 	for _, p := range found {
-		if r := swRules[p.rule]; p.container == "" && len(r.java) == 0 && instVer[p.unit] == "" {
+		if r := swRules[p.rule]; p.container == "" && !p.exeFromCmdline && len(r.java) == 0 && instVer[p.unit] == "" {
 			tasks = append(tasks, func() { sc.version(r, p.exe) })
 		}
 	}
@@ -595,7 +599,14 @@ func (sc *swScan) readProcs() {
 		if len(cmd) == 0 {
 			return // 内核线程
 		}
-		p := &swProc{pid: pid, args: strings.Split(strings.TrimRight(string(cmd), "\x00"), "\x00"), rule: -1}
+		p := &swProc{pid: pid, uid: -1, args: strings.Split(strings.TrimRight(string(cmd), "\x00"), "\x00"), rule: -1}
+		if st, err := os.ReadFile(filepath.Join(dir, "status")); err == nil {
+			if u, ok := procStatusUID(string(st)); ok {
+				p.uid = u
+			}
+		} else if sc.proc != "/proc" {
+			p.uid = 0
+		}
 		if stat, err := os.ReadFile(filepath.Join(dir, "stat")); err == nil {
 			if f := statFields(string(stat)); len(f) >= 2 {
 				p.ppid, _ = strconv.Atoi(f[1])
@@ -606,6 +617,7 @@ func (sc *swScan) readProcs() {
 			p.deleted = p.exe != exe
 		} else {
 			p.exe = p.args[0]
+			p.exeFromCmdline = true
 		}
 		if cg, err := os.ReadFile(filepath.Join(dir, "cgroup")); err == nil {
 			p.unit, p.container = cgroupOwner(string(cg))
@@ -736,6 +748,8 @@ func (sc *swScan) fromProc(p *swProc, known string) proto.Software {
 		case p.container != "": // 容器里的程序在主机上运行不了，版本看镜像标签
 		case known != "":
 			it.Version = known
+		case p.exeFromCmdline:
+			it.Version = sc.pkgVersion(p.exe)
 		default:
 			it.Version = sc.version(r, p.exe)
 		}
@@ -747,7 +761,7 @@ func (sc *swScan) fromProc(p *swProc, known string) proto.Software {
 			}
 		}
 	}
-	if it.Kind == "mysql" && strings.Contains(sc.versionRaw(r, p.exe), "MariaDB") {
+	if it.Kind == "mysql" && !p.exeFromCmdline && strings.Contains(sc.versionRaw(r, p.exe), "MariaDB") {
 		it.Kind, it.Name = "mariadb", "MariaDB"
 	}
 	if strings.HasPrefix(it.Path, "/www/server/") && it.Manager == "" {
@@ -814,6 +828,16 @@ func (sc *swScan) ferryUnit(unit string) bool {
 	return err == nil && strings.HasPrefix(string(b), ManagedMarker)
 }
 
+func (sc *swScan) canExecVersion(bin string) bool {
+	if sc.execCheck != nil {
+		return sc.execCheck(bin)
+	}
+	if sc.proc == "/proc" {
+		return checkRootOwnedExec(bin) == nil
+	}
+	return true
+}
+
 // version 主机上的程序的版本：运行 <程序> <verArg>；取不到时看它属于哪个软件包。
 func (sc *swScan) version(r swRule, exe string) string {
 	if !strings.HasPrefix(exe, "/") {
@@ -825,17 +849,28 @@ func (sc *swScan) version(r swRule, exe string) string {
 	}
 	v, _ := sc.remember("ver\x00"+r.kind+"\x00"+exe, bin, func() (string, string) {
 		v, out := "", ""
-		if r.verArg != "" {
-			out, _ = sc.run(shellQuote(bin)+" "+r.verArg+" 2>&1", 5*time.Second)
-			re := r.verRe
-			if re == nil {
-				re = reVerNum
+		if r.verArg != "" && sc.canExecVersion(bin) {
+			execBin := bin
+			if sc.proc == "/proc" && sc.execCheck == nil {
+				realBin, err := resolveRootOwnedExec(bin)
+				if err != nil {
+					execBin = ""
+				} else {
+					execBin = realBin
+				}
 			}
-			if m := re.FindStringSubmatch(out); m != nil {
-				v = m[1]
-			}
-			if len(out) > 512 { // 只用来认 MariaDB：留开头就够
-				out = out[:512]
+			if execBin != "" {
+				out, _ = sc.run(shellQuote(execBin)+" "+r.verArg+" 2>&1", 5*time.Second)
+				re := r.verRe
+				if re == nil {
+					re = reVerNum
+				}
+				if m := re.FindStringSubmatch(out); m != nil {
+					v = m[1]
+				}
+				if len(out) > 512 { // 只用来认 MariaDB：留开头就够
+					out = out[:512]
+				}
 			}
 		}
 		if v == "" {

@@ -1,18 +1,66 @@
 package agent
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/captain/ferry/internal/proto"
 )
 
+var reNumericUID = regexp.MustCompile(`^[1-9][0-9]{0,9}$`)
+
+// nginxDropPrivCommand 将 nginx -T/-t 包装为非 root 降权执行命令：
+// 优先经 setpriv 降权到目标用户的 UID/GID 与附加组并仅保留 CAP_NET_BIND_SERVICE（对齐 systemd AmbientCapabilities，
+// 保证监听 80/443 的非 root nginx 配置探测与校验不报 EACCES），若缺少 setpriv/--ambient-caps 则回退 runuser，
+// 绝不以 root 权限执行非 root 实例的配置解析。
+func nginxDropPrivCommand(userSpec, innerCmd string) (string, error) {
+	u := strings.TrimSpace(userSpec)
+	if u == "" || u == "root" || u == "0" {
+		return innerCmd, nil
+	}
+	if !reUserName.MatchString(u) && !reNumericUID.MatchString(u) {
+		return "", fmt.Errorf("nginx 运行用户 %q 非法，已拒绝降权执行", u)
+	}
+	qu := shellQuote(u)
+	return fmt.Sprintf(
+		`{ _n=$(id -nu %[1]s 2>/dev/null) && _u=$(id -u %[1]s 2>/dev/null) && _g=$(id -g %[1]s 2>/dev/null) || { echo "无法解析 nginx 运行用户" >&2; exit 1; }; `+
+			`if command -v setpriv >/dev/null 2>&1 && setpriv --reuid="$_u" --regid="$_g" --init-groups --inh-caps=-all,+net_bind_service --ambient-caps=+net_bind_service -- true 2>/dev/null; then `+
+			`setpriv --reuid="$_u" --regid="$_g" --init-groups --inh-caps=-all,+net_bind_service --ambient-caps=+net_bind_service -- %[2]s; `+
+			`else runuser -u "$_n" -- %[2]s; fi; }`,
+		qu, innerCmd,
+	), nil
+}
+
+// readSingleProcCmdline 仅读取指定单个 PID 的 /proc/<pid>/cmdline，绝不遍历子进程树，
+// 防止非 root worker/子进程通过改写自身 argv[0] 冒充 master 注入 -c/-g 提权。
+func readSingleProcCmdline(pid int) []string {
+	if pid <= 0 {
+		return nil
+	}
+	b, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline"))
+	if err != nil || len(b) == 0 {
+		return nil
+	}
+	parts := bytes.Split(bytes.TrimRight(b, "\x00"), []byte{0})
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		out = append(out, string(p))
+	}
+	return out
+}
+
 type nginxInvocation struct {
-	binary string
-	flags  []string
+	binary    string
+	flags     []string
+	user      string
+	userKnown bool
 }
 
 func (n nginxInvocation) command(action string) string {
@@ -21,6 +69,10 @@ func (n nginxInvocation) command(action string) string {
 		cmd += " " + n.flags[i] + " " + shellQuote(n.flags[i+1])
 	}
 	return cmd
+}
+
+func (n nginxInvocation) privilegedCommand(action string) (string, error) {
+	return nginxDropPrivCommand(n.user, n.command(action))
 }
 
 func (n nginxInvocation) flag(key string) string {
@@ -79,48 +131,129 @@ func nginxConfigFlags(argv []string) []string {
 	return flags
 }
 
-func (a *Agent) nginxConfigInvocation(it proto.Software, in *proto.SoftwareInstance) (nginxInvocation, error) {
-	inv := nginxInvocation{binary: it.Path}
-	var processArgs []string
-	for _, argv := range a.Sys.ProcArgs(it.PID) {
-		args := nginxProcessArgs(argv, it.Path)
-		if len(args) == 0 {
+func parseSystemctlNginxShow(out string) (execArgs []string, user string, userKnown bool) {
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if v, ok := strings.CutPrefix(line, "User="); ok {
+			user = strings.TrimSpace(v)
+			userKnown = true
 			continue
 		}
-		processArgs = args
-		if strings.HasPrefix(argv[0], "nginx: master process ") {
-			break
-		}
-	}
-	if len(processArgs) > 0 {
-		inv.flags = nginxConfigFlags(processArgs)
-		if inv.binary == "" {
-			inv.binary = processArgs[0]
-		}
-	} else if it.Unit != "" {
-		out, err := a.Sys.Shell("systemctl show -p ExecStart --no-pager "+shellQuote(it.Unit), 5*time.Second)
-		if err == nil {
-			if _, tail, ok := strings.Cut(out, "argv[]="); ok {
+		if strings.HasPrefix(line, "ExecStart=") {
+			if _, tail, ok := strings.Cut(line, "argv[]="); ok {
 				// systemctl 的结构化属性以「 ; 」分隔字段。这里只取 ExecStart 的 argv。
 				command, _, _ := strings.Cut(tail, " ; ")
-				processArgs = nginxTokens(command)
+				execArgs = nginxTokens(command)
+			}
+		}
+	}
+	return execArgs, user, userKnown
+}
+
+func (a *Agent) nginxConfigInvocation(it proto.Software, in *proto.SoftwareInstance) (nginxInvocation, error) {
+	inv := nginxInvocation{binary: it.Path}
+	// 1. Ferry 托管实例已有可信 Hosting 记录时，直接使用记录中的 binary/prefix/config，
+	// 绝不回退读取 /proc/<pid>/cmdline 中可能被非 root 进程篡改的 -g/-c 参数。
+	if in != nil && in.Hosting != nil && in.Hosting.Binary != "" && in.Hosting.Config != "" {
+		h := in.Hosting
+		inv.binary = h.Binary
+		inv.flags = []string{"-p", strings.TrimSuffix(h.Prefix, "/") + "/", "-c", h.Config}
+		if !h.System {
+			inv.user = strings.TrimSpace(in.User)
+			inv.userKnown = true
+		} else if it.Unit != "" {
+			if out, err := a.Sys.Shell("systemctl show -p ExecStart -p User --no-pager "+shellQuote(it.Unit), 5*time.Second); err == nil {
+				_, unitUser, known := parseSystemctlNginxShow(out)
+				if known {
+					inv.user = unitUser
+					inv.userKnown = true
+				}
+			}
+		}
+		return inv, nil
+	}
+	if in != nil && strings.TrimSpace(in.User) != "" && strings.TrimSpace(in.User) != "root" && strings.TrimSpace(in.User) != "0" {
+		inv.user = strings.TrimSpace(in.User)
+		inv.userKnown = true
+	}
+	var processArgs []string
+	// 2. 存在 systemd 单元时优先信任 root 所有的 unit ExecStart 与 User=（即使进程正在运行），
+	// 既避免被子进程/非 root 进程伪造 /proc/<pid>/cmdline，也让运行中的非 root systemd nginx 正确获取降权用户。
+	if it.Unit != "" {
+		if out, err := a.Sys.Shell("systemctl show -p ExecStart -p User --no-pager "+shellQuote(it.Unit), 5*time.Second); err == nil {
+			unitArgs, unitUser, known := parseSystemctlNginxShow(out)
+			if known && !inv.userKnown {
+				inv.user = unitUser
+				inv.userKnown = true
+			}
+			if len(unitArgs) > 0 {
+				processArgs = unitArgs
 				inv.flags = nginxConfigFlags(processArgs)
-				if inv.binary == "" && len(processArgs) > 0 {
+				if inv.binary == "" {
 					inv.binary = processArgs[0]
 				}
 			}
 		}
 	}
-	if len(processArgs) == 0 && in != nil && in.Hosting != nil {
-		h := in.Hosting
-		inv.binary = h.Binary
-		inv.flags = []string{"-p", strings.TrimSuffix(h.Prefix, "/") + "/", "-c", h.Config}
-		processArgs = []string{h.Binary}
+	// 3. 无 systemd ExecStart 时才回退读取 /proc：真机模式下仅读 it.PID 自身的 /proc/<pid>/cmdline（严禁扫子进程树）。
+	if len(processArgs) == 0 && it.PID > 0 {
+		if isRealSystem(a.Sys) {
+			if argv := readSingleProcCmdline(it.PID); len(argv) > 0 {
+				processArgs = nginxProcessArgs(argv, it.Path)
+			}
+		} else {
+			for _, argv := range a.Sys.ProcArgs(it.PID) {
+				args := nginxProcessArgs(argv, it.Path)
+				if len(args) == 0 {
+					continue
+				}
+				processArgs = args
+				if strings.HasPrefix(argv[0], "nginx: master process ") {
+					break
+				}
+			}
+		}
+		if len(processArgs) > 0 {
+			inv.flags = nginxConfigFlags(processArgs)
+			// 不把 /proc/<pid>/cmdline 中可伪造的 processArgs[0] 当作可执行文件，仅信任 it.Path、systemd ExecStart 或 Ferry 托管记录。
+		}
 	}
 	if inv.binary == "" || len(processArgs) == 0 {
 		return inv, errors.New("无法确认此 nginx 的启动参数，未使用系统默认配置作为替代")
 	}
 	return inv, nil
+}
+
+// prepareNginxCommand 校验 nginx 可执行文件与运行身份，生成以最小权限执行 -T/-t 的命令。
+// 非 root 运行的 Ferry 实例、systemd 单元或独立进程一律经 setpriv/runuser 降权执行；无法确认属主时拒绝以 root 执行。
+func (a *Agent) prepareNginxCommand(it proto.Software, in *proto.SoftwareInstance, inv *nginxInvocation, action string) (string, error) {
+	if isRealSystem(a.Sys) && it.Container == "" {
+		realBin, checkErr := resolveRootOwnedExec(inv.binary)
+		if checkErr != nil {
+			return "", fmt.Errorf("拒绝以 root 执行不可信的 nginx 程序 %s：%w", inv.binary, checkErr)
+		}
+		inv.binary = realBin
+		u := strings.TrimSpace(inv.user)
+		if u == "" || u == "root" || u == "0" {
+			if it.PID > 0 && (in == nil || (in.Hosting != nil && in.Hosting.System) || !inv.userKnown) {
+				st, stErr := os.ReadFile(filepath.Join("/proc", strconv.Itoa(it.PID), "status"))
+				if stErr != nil {
+					return "", fmt.Errorf("无法确认 nginx 进程（PID %d）属主，已拒绝以 root 执行 %s", it.PID, action)
+				}
+				uid, ok := procStatusUID(string(st))
+				if !ok {
+					return "", fmt.Errorf("无法解析 nginx 进程（PID %d）UID，已拒绝以 root 执行 %s", it.PID, action)
+				}
+				if uid != 0 {
+					inv.user = strconv.Itoa(uid)
+					inv.userKnown = true
+				}
+			} else if !inv.userKnown {
+				return "", fmt.Errorf("无法确认 nginx 服务运行用户，已拒绝以 root 执行 %s", action)
+			}
+		}
+	}
+	return inv.privilegedCommand(action)
 }
 
 func (a *Agent) discoverNginxConfigs(it proto.Software, in *proto.SoftwareInstance, report *proto.SoftwareConfigs, add func(string, string, string, bool)) {
@@ -129,7 +262,12 @@ func (a *Agent) discoverNginxConfigs(it proto.Software, in *proto.SoftwareInstan
 		report.Notes = append(report.Notes, err.Error())
 		return
 	}
-	out, err := a.Sys.Shell(inv.command("-T")+" 2>&1", 10*time.Second)
+	cmd, err := a.prepareNginxCommand(it, in, &inv, "-T")
+	if err != nil {
+		report.Notes = append(report.Notes, err.Error())
+		return
+	}
+	out, err := a.Sys.Shell(cmd+" 2>&1", 10*time.Second)
 	if err == nil {
 		first := true
 		for _, line := range strings.Split(out, "\n") {

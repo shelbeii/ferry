@@ -82,6 +82,24 @@ func extractSystemPackage(entry *zip.File, dst, bundle string) error {
 	return writeEntry(dst, io.MultiReader(bytes.NewReader(head), r), 0o600)
 }
 
+func writeEntry(p string, r io.Reader, mode os.FileMode) error {
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return err
+	}
+	out, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, r); err != nil {
+		out.Close()
+		return err
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	return os.Chmod(p, mode)
+}
+
 // checkSingleSystemPackage 校验单个 .rpm / .deb 离线包文件头并复制到临时目录供包管理器使用。
 func prepareSingleSystemPackage(src, dst, kind, fileName string) ([]string, error) {
 	f, err := os.Open(src)

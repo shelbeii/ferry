@@ -31,7 +31,7 @@ func TestRuntimeChoicesDeduplicateAndCheckUserAccess(t *testing.T) {
 	f.unit(app.Unit).pid = 42
 	f.processes = map[int][]ProcessSnapshot{42: {{PID: 42, Exe: "/opt/jdk17/bin/java"}}}
 	f.denied = map[string]bool{"/root/jdk21/bin/java": true}
-	f.shellOut = map[string]string{"runuser -u 'svc' -- '/opt/jdk17/bin/java' -version 2>&1": "openjdk version 17.0.12"}
+	f.shellOut = map[string]string{"runuser -u 'svc' -- env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin '/opt/jdk17/bin/java' -version 2>&1": "openjdk version 17.0.12"}
 	a := &Agent{Sys: &runtimeScanFixture{fakeSys: f, listing: "/usr/bin/java\t/opt/jdk17/bin/java\n/link/java\t/opt/jdk17/bin/java\n/root/jdk21/bin/java\t/root/jdk21/bin/java\n"}, req: &proto.Request{Root: f.root}}
 	result := execConfigured(t, a, "appruntimes", &proto.Request{Apps: []proto.AppSpec{app}})
 	if result.code != 0 {
@@ -132,9 +132,9 @@ func TestRuntimeChoicesDetectNginxServingPublishedFiles(t *testing.T) {
 			if tc.unrelated {
 				root += "-other"
 			}
-			masters := "M\t1234\tnginx: master process /opt/nginx/sbin/nginx\t0::/system.slice/" + in.Unit + "|\n"
+			masters := "M\t1234\tnginx: master process /opt/nginx/sbin/nginx\t0::/system.slice/" + in.Unit + "|\t0\t/opt/nginx/sbin/nginx\t1\n"
 			if tc.anotherUnit {
-				masters += "M\t1235\tnginx: master process /opt/nginx/sbin/nginx\t0::/system.slice/other.service|\n"
+				masters += "M\t1235\tnginx: master process /opt/nginx/sbin/nginx\t0::/system.slice/other.service|\t0\t/opt/nginx/sbin/nginx\t1\n"
 			}
 			a.Sys = &nginxRuntimeScanFixture{fakeSys: f, masters: masters,
 				dump: fmt.Sprintf("# configuration file /opt/nginx/sites/web.conf:\nserver { listen 8000; root %q; }\n", root), directory: root}

@@ -207,12 +207,15 @@ func (a *Agent) reqCtx() context.Context {
 
 // firewallState 查防火墙（带缓存）：应用状态先用旧结果、后台刷新；端口页要新结果，过期就现查。
 func (a *Agent) firewallState(runtimeOnly bool) *fwState {
-	sc := a.fwScanner()
+	return a.firewallStateWith(a.Sys, a.reqCtx(), runtimeOnly)
+}
+
+func (a *Agent) firewallStateWith(sys System, ctx context.Context, runtimeOnly bool) *fwState {
+	sc := a.fwScannerWith(sys)
 	sc.runtimeOnly = runtimeOnly
 	if a.fw == nil {
 		return sc.firewall()
 	}
-	ctx := a.reqCtx()
 	fresh := fwFullFresh
 	if runtimeOnly {
 		fresh = fwStatusFresh

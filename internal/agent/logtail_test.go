@@ -102,13 +102,18 @@ func TestLogTailCurrentSkipsArchivedReleasesAndSwLogsLargeFile(t *testing.T) {
 	os.WriteFile(bigLog, []byte(b.String()), 0o644)
 
 	ferryDir := t.TempDir()
-	a := &Agent{Sys: f, Out: &strings.Builder{}, req: &proto.Request{Root: f.root, FerryDir: ferryDir}}
+	in := proto.SoftwareInstance{Name: "redis", Kind: "redis", Dir: logDir, Unit: "ferry-redis.service", Logs: []string{bigLog}}
+	a := &Agent{Sys: f, Out: &strings.Builder{}, req: &proto.Request{Root: f.root, FerryDir: ferryDir}, instanceLookup: func(name string) (*proto.SoftwareInstance, error) {
+		if name == "redis" {
+			return &in, nil
+		}
+		return nil, os.ErrNotExist
+	}}
 	os.MkdirAll(a.swDir(), 0o755)
-	in := proto.SoftwareInstance{Name: "redis", Kind: "redis", Dir: "/opt/redis", Unit: "ferry-redis.service", Logs: []string{bigLog}}
 	raw, _ := json.Marshal(in)
 	os.WriteFile(a.instFile("redis"), raw, 0o644)
 
-	r2 := exec1(t, f, "swlogs", &proto.Request{FerryDir: ferryDir, Instance: "redis", LogMain: true, Lines: 4000})
+	r2 := execConfigured(t, a, "swlogs", &proto.Request{FerryDir: ferryDir, Instance: "redis", LogMain: true, Lines: 4000})
 	var lt proto.LogText
 	if r2.code != 0 || json.Unmarshal(r2.result.Data, &lt) != nil {
 		t.Fatalf("swlogs 失败：%s", r2.dump())

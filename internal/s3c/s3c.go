@@ -72,14 +72,18 @@ func New(endpoint, bucket, region, accessKey, secretKey string, pathStyle bool) 
 }
 
 // httpClient 不设总超时（大文件要传很久，由调用方的 ctx 控制）；连接、等响应头各有超时，走服务器的代理设置。
-var httpClient = &http.Client{Transport: &http.Transport{
-	Proxy:                 http.ProxyFromEnvironment,
-	DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-	TLSHandshakeTimeout:   30 * time.Second,
-	ResponseHeaderTimeout: 2 * time.Minute,
-	MaxIdleConnsPerHost:   4,
-	IdleConnTimeout:       90 * time.Second,
-}}
+// 禁用自动跟随重定向，交由 do() 明确处理 3xx，避免跨 Host 剥离 Authorization 或无法回放 SectionReader。
+var httpClient = &http.Client{
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	Transport: &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		TLSHandshakeTimeout:   30 * time.Second,
+		ResponseHeaderTimeout: 2 * time.Minute,
+		MaxIdleConnsPerHost:   4,
+		IdleConnTimeout:       90 * time.Second,
+	},
+}
 
 var reBucket = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
 
@@ -187,6 +191,10 @@ func (c *Client) request(ctx context.Context, method, key string, q url.Values, 
 	u := c.Scheme + "://" + host + epath
 	if query != "" {
 		u += "?" + query
+	}
+	if size == 0 {
+		// 0 字节文件传 http.NoBody（或 nil），避免 Go net/http 发出 Transfer-Encoding: chunked 被 S3/OSS/COS 拒收。
+		body = nil
 	}
 	req, err := http.NewRequestWithContext(ctx, method, u, body)
 	if err != nil {
@@ -527,12 +535,15 @@ func (c *Client) List(ctx context.Context, prefix string) ([]Object, error) {
 			t, _ := time.Parse(time.RFC3339, o.LastModified)
 			out = append(out, Object{Key: o.Key, Size: o.Size, Modified: t})
 		}
-		if !r.IsTruncated || r.Next == "" {
-			break
+		if !r.IsTruncated {
+			return out, nil
+		}
+		if r.Next == "" {
+			return nil, errors.New("对象存储返回列表截断但缺少分页标记（NextContinuationToken）")
 		}
 		token = r.Next
 	}
-	return out, nil
+	return nil, errors.New("对象存储列表页数超过上限（1000 页），结果不完整")
 }
 
 // Delete 删掉一个文件。

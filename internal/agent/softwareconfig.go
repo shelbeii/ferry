@@ -52,8 +52,9 @@ func (a *Agent) softwareConfig() int {
 		return a.result(proto.CodeBadInput, "配置不存在或与此软件不关联，请刷新配置列表", nil)
 	}
 	c := *selected
+	roots := a.configAllowedRoots(it, in, c)
 	if q.Operation == "read" {
-		doc, _, _, err := a.readConfig(c)
+		doc, _, _, err := a.readConfigChecked(c, roots)
 		if err != nil {
 			return a.result(proto.CodeFailed, err.Error(), nil)
 		}
@@ -82,13 +83,13 @@ func (a *Agent) softwareConfig() int {
 		if q.Operation == "save" && q.Content == nil {
 			return a.result(proto.CodeBadInput, "没有提供文件内容", nil)
 		}
-		doc, err := a.saveConfig(c, q)
+		doc, err := a.saveConfigChecked(c, q, roots)
 		if err != nil {
 			return a.result(proto.CodeFailed, err.Error(), nil)
 		}
 		return a.result(proto.CodeOK, "配置已保存；需要生效时请执行相应操作", doc)
 	case "apply":
-		doc, _, _, err := a.readConfig(c)
+		doc, _, _, err := a.readConfigChecked(c, roots)
 		if err != nil {
 			return a.result(proto.CodeFailed, err.Error(), nil)
 		}
@@ -102,7 +103,7 @@ func (a *Agent) softwareConfig() int {
 		if err != nil {
 			return a.result(proto.CodeFailed, "命令已接受，但"+err.Error(), nil)
 		}
-		after, _, _, err := a.readConfig(c)
+		after, _, _, err := a.readConfigChecked(c, roots)
 		if err != nil || after.Revision != q.Revision {
 			return a.result(proto.CodeFailed, "命令已接受，但配置在执行期间发生变化或无法读取，请重新核对", nil)
 		}
@@ -302,9 +303,26 @@ func (a *Agent) discoverConfigs(it proto.Software, in *proto.SoftwareInstance) *
 	r := &proto.SoftwareConfigs{Software: it, Files: []proto.SoftwareConfigFile{}}
 	isNginx := it.Kind == "nginx" || it.Kind == "openresty"
 	seen := map[string]bool{}
+	var cachedContainerRoots []string
+	var containerRootsLoaded bool
+	allowedRootsFor := func(p, source string) []string {
+		if it.Container != "" {
+			if !containerRootsLoaded {
+				cachedContainerRoots = a.configAllowedRoots(it, in, proto.SoftwareConfigFile{Path: p, Source: source})
+				containerRootsLoaded = true
+			}
+			return cachedContainerRoots
+		}
+		return a.configAllowedRoots(it, in, proto.SoftwareConfigFile{Path: p, Source: source})
+	}
 	add := func(p, label, source string, inplace bool) {
 		if len(r.Files) >= 200 || !filepath.IsAbs(p) || seen[p] {
 			return
+		}
+		if roots := allowedRootsFor(p, source); len(roots) > 0 {
+			if _, _, _, err := resolveConfigWithinRoots(p, roots); err != nil {
+				return
+			}
 		}
 		st, err := os.Stat(p)
 		if err != nil || !st.Mode().IsRegular() {
@@ -458,8 +476,8 @@ func (a *Agent) containerConfigs(it proto.Software, r *proto.SoftwareConfigs, ad
 		if m.Type != "bind" && m.Type != "volume" {
 			continue
 		}
-		st, err := os.Stat(m.Source)
-		if err != nil {
+		st, err := os.Lstat(m.Source)
+		if err != nil || st.Mode()&os.ModeSymlink != 0 {
 			continue
 		}
 		if st.Mode().IsRegular() {
@@ -478,6 +496,9 @@ func (a *Agent) containerConfigs(it proto.Software, r *proto.SoftwareConfigs, ad
 			pattern := filepath.Join(m.Source, strings.TrimPrefix(candidate, m.Destination+"/"))
 			matches, _ := filepath.Glob(pattern)
 			for _, p := range matches {
+				if mst, merr := os.Lstat(p); merr != nil || mst.Mode()&os.ModeSymlink != 0 {
+					continue
+				}
 				add(p, m.Destination+"/"+strings.TrimPrefix(p, m.Source+string(filepath.Separator)), "container-volume", false)
 			}
 		}
@@ -509,11 +530,42 @@ func localConfigRevision(target string, raw []byte, st os.FileInfo) string {
 }
 
 func (a *Agent) readConfig(c proto.SoftwareConfigFile) (*filetext.Document, []byte, string, error) {
-	p, err := filepath.EvalSymlinks(c.Path)
-	if err != nil {
-		return nil, nil, "", err
+	return a.readConfigChecked(c, nil)
+}
+
+func (a *Agent) readConfigChecked(c proto.SoftwareConfigFile, roots []string) (*filetext.Document, []byte, string, error) {
+	var (
+		f   *os.File
+		p   string
+		err error
+	)
+	if len(roots) > 0 {
+		realRoot, rel, realP, rerr := resolveConfigWithinRoots(c.Path, roots)
+		if rerr != nil {
+			return nil, nil, "", rerr
+		}
+		p = realP
+		if rel == "." {
+			// 允许根本身即配置文件（如 /etc/redis.conf），打开父目录句柄校验非软链。
+			realRoot = filepath.Dir(realP)
+			rel = filepath.Base(realP)
+		}
+		rootHandle, oerr := os.OpenRoot(realRoot)
+		if oerr != nil {
+			return nil, nil, "", oerr
+		}
+		defer rootHandle.Close()
+		f, err = rootHandle.Open(rel)
+	} else {
+		p, err = filepath.EvalSymlinks(c.Path)
+		if err != nil {
+			return nil, nil, "", err
+		}
+		if isAppSecretsFile(p) {
+			return nil, nil, "", errors.New("应用密钥文件不能作为软件配置访问")
+		}
+		f, err = os.Open(p)
 	}
-	f, err := os.Open(p)
 	if err != nil {
 		return nil, nil, "", err
 	}
@@ -547,7 +599,11 @@ func (a *Agent) readConfig(c proto.SoftwareConfigFile) (*filetext.Document, []by
 }
 
 func (a *Agent) saveConfig(c proto.SoftwareConfigFile, q *proto.SoftwareConfigRequest) (*filetext.Document, error) {
-	doc, raw, target, err := a.readConfig(c)
+	return a.saveConfigChecked(c, q, nil)
+}
+
+func (a *Agent) saveConfigChecked(c proto.SoftwareConfigFile, q *proto.SoftwareConfigRequest, roots []string) (*filetext.Document, error) {
+	doc, raw, target, err := a.readConfigChecked(c, roots)
 	if err != nil {
 		return nil, err
 	}
@@ -599,23 +655,59 @@ func (a *Agent) saveConfig(c proto.SoftwareConfigFile, q *proto.SoftwareConfigRe
 	if _, err := rand.Read(token[:]); err != nil {
 		return nil, err
 	}
-	tmp := filepath.Join(filepath.Dir(target), ".ferry-config-"+hex.EncodeToString(token[:]))
-	staged, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	// 通过 os.OpenRoot 限制临时文件创建、重命名与原地写入严格在目标所在已校验目录内，消除 TOCTOU 软链逃逸。
+	var dirRoot *os.Root
+	var targetRel, tmpRel, tmp string
+	if len(roots) > 0 {
+		realRoot, rel, realP, rerr := resolveConfigWithinRoots(c.Path, roots)
+		if rerr != nil {
+			return nil, rerr
+		}
+		if realP != target {
+			return nil, errors.New("保存期间配置目标发生变化，原文件未覆盖")
+		}
+		if rel == "." {
+			realRoot = filepath.Dir(realP)
+			rel = filepath.Base(realP)
+		}
+		dirRoot, err = os.OpenRoot(realRoot)
+		if err != nil {
+			return nil, err
+		}
+		defer dirRoot.Close()
+		targetRel = rel
+		tmpRel = filepath.Join(filepath.Dir(rel), ".ferry-config-"+hex.EncodeToString(token[:]))
+		tmp = filepath.Join(realRoot, tmpRel)
+	} else {
+		dirRoot, err = os.OpenRoot(filepath.Dir(target))
+		if err != nil {
+			return nil, err
+		}
+		defer dirRoot.Close()
+		targetRel = filepath.Base(target)
+		tmpRel = ".ferry-config-" + hex.EncodeToString(token[:])
+		tmp = filepath.Join(filepath.Dir(target), tmpRel)
+	}
+	staged, err := dirRoot.OpenFile(tmpRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return nil, err
 	}
-	defer os.Remove(tmp)
+	defer dirRoot.Remove(tmpRel)
 	defer staged.Close()
 	if _, err := staged.Write(content); err != nil {
 		return nil, err
 	}
-	if err := a.Sys.Lchown(tmp, owner.UID, owner.GID); err != nil {
+	if isRealSystem(a.Sys) {
+		if err := staged.Chown(owner.UID, owner.GID); err != nil {
+			return nil, err
+		}
+	} else if err := a.Sys.Lchown(tmp, owner.UID, owner.GID); err != nil {
 		return nil, err
 	}
 	if err := staged.Chmod(owner.Perm); err != nil {
 		return nil, err
 	}
-	original, err := os.Open(target)
+	original, err := dirRoot.Open(targetRel)
 	if err != nil {
 		return nil, err
 	}
@@ -630,7 +722,7 @@ func (a *Agent) saveConfig(c proto.SoftwareConfigFile, q *proto.SoftwareConfigRe
 	if err := staged.Close(); err != nil {
 		return nil, err
 	}
-	latest, _, resolved, err := a.readConfig(c)
+	latest, _, resolved, err := a.readConfigChecked(c, roots)
 	if err != nil {
 		return nil, err
 	}
@@ -645,18 +737,18 @@ func (a *Agent) saveConfig(c proto.SoftwareConfigFile, q *proto.SoftwareConfigRe
 		return nil, err
 	}
 	if c.InPlace {
-		// 单文件 bind mount 保留 inode，失败时恢复完整备份。
-		err = writeConfigInPlace(target, content)
+		// 单文件 bind mount 保留 inode，通过 os.Root 句柄防软链替换，失败时恢复完整备份。
+		err = writeConfigInPlaceRoot(dirRoot, targetRel, content)
 		if err != nil {
-			if restore := writeConfigInPlace(target, raw); restore != nil {
+			if restore := writeConfigInPlaceRoot(dirRoot, targetRel, raw); restore != nil {
 				return nil, fmt.Errorf("保存失败：%v；恢复备份失败：%v", err, restore)
 			}
 			return nil, err
 		}
-	} else if err := os.Rename(tmp, target); err != nil {
+	} else if err := dirRoot.Rename(tmpRel, targetRel); err != nil {
 		return nil, err
 	}
-	result, written, actual, err := a.readConfig(c)
+	result, written, actual, err := a.readConfigChecked(c, roots)
 	if err != nil {
 		return nil, fmt.Errorf("文件已写入，但重新读取失败，请刷新确认：%v", err)
 	}
@@ -666,8 +758,15 @@ func (a *Agent) saveConfig(c proto.SoftwareConfigFile, q *proto.SoftwareConfigRe
 	return result, nil
 }
 
-func writeConfigInPlace(p string, b []byte) error {
-	f, err := os.OpenFile(p, os.O_WRONLY, 0)
+func writeConfigInPlaceRoot(root *os.Root, rel string, b []byte) error {
+	st, err := root.Lstat(rel)
+	if err != nil {
+		return err
+	}
+	if !st.Mode().IsRegular() {
+		return errors.New("只能原位写入普通配置文件")
+	}
+	f, err := root.OpenFile(rel, os.O_WRONLY, 0)
 	if err != nil {
 		return err
 	}
@@ -694,7 +793,10 @@ func (a *Agent) applySoftwareConfig(it proto.Software, in *proto.SoftwareInstanc
 			if err != nil {
 				return err
 			}
-			cmd = inv.command("-t")
+			cmd, err = a.prepareNginxCommand(it, in, &inv, "-t")
+			if err != nil {
+				return err
+			}
 		}
 		out, err := a.Sys.Shell(cmd+" 2>&1", 15*time.Second)
 		if err != nil {
@@ -738,13 +840,134 @@ func (a *Agent) linkedConfigs(it proto.Software, add func(string, string, string
 		add(p, "", "manual", it.Container != "")
 	}
 }
+func (a *Agent) configAllowedRoots(it proto.Software, in *proto.SoftwareInstance, c proto.SoftwareConfigFile) []string {
+	var roots []string
+	if it.Container != "" {
+		out, err := a.Sys.Shell("docker inspect "+shellQuote(it.Container), 10*time.Second)
+		if err == nil {
+			var rows []struct {
+				Mounts []struct{ Source, Type string }
+			}
+			if json.Unmarshal([]byte(out), &rows) == nil {
+				for _, row := range rows {
+					for _, m := range row.Mounts {
+						if (m.Type == "bind" || m.Type == "volume") && m.Source != "" {
+							roots = append(roots, m.Source)
+						}
+					}
+				}
+			}
+		}
+		if len(roots) == 0 {
+			return []string{"\x00invalid"}
+		}
+		return roots
+	}
+	if in != nil {
+		if c.Source == "service" {
+			return []string{filepath.Join(a.Sys.UnitDir(), in.Unit)}
+		}
+		if in.Dir != "" {
+			roots = append(roots, in.Dir)
+		}
+		if in.Hosting != nil && in.Hosting.System {
+			roots = append(roots, "/etc/nginx", "/usr/local/openresty")
+		}
+		if len(roots) == 0 {
+			return []string{"\x00invalid"}
+		}
+		return roots
+	}
+	if it.Dir != "" {
+		roots = append(roots, it.Dir)
+	}
+	if it.Kind != "" {
+		roots = append(roots, "/etc/"+it.Kind, "/etc/"+it.Kind+".conf")
+		if c.Source != "manual" {
+			for _, pat := range configCandidates[it.Kind] {
+				if filepath.IsAbs(pat) {
+					base := pat
+					if i := strings.IndexAny(base, "*?["); i >= 0 {
+						base = filepath.Dir(base[:i])
+					}
+					roots = append(roots, base)
+				}
+			}
+		}
+	}
+	if c.Source == "service" || c.Source == "environment" || c.Source == "startup" || c.Source == "main" || c.Source == "include" {
+		if u := a.Sys.UnitDir(); u != "" {
+			roots = append(roots, u)
+		}
+		// 对非受管系统进程的启动/环境/nginx -T 配置文件，仅允许真实无软链且 root 所有的父目录作为根，
+		// 严禁对攻击者构造的软链目录（如 /tmp/x -> /etc/docker）执行 EvalSymlinks 后将其加入白名单根。
+		if c.Source != "service" && c.Path != "" {
+			dir := filepath.Clean(filepath.Dir(c.Path))
+			isReal := isRealSystem(a.Sys)
+			if realDir, derr := filepath.EvalSymlinks(dir); derr == nil && filepath.Clean(realDir) == dir {
+				if !isReal || checkRootOwnedChain(dir) == nil {
+					roots = append(roots, dir)
+					if filepath.Base(dir) == "sites-enabled" {
+						parent := filepath.Dir(dir)
+						if realParent, perr := filepath.EvalSymlinks(parent); perr == nil && filepath.Clean(realParent) == parent && (!isReal || checkRootOwnedChain(parent) == nil) {
+							roots = append(roots, parent)
+						}
+					}
+				}
+			}
+		}
+	}
+	if len(roots) == 0 {
+		return []string{"\x00invalid"}
+	}
+	return roots
+}
+
+func resolveConfigWithinRoots(p string, roots []string) (realRoot, rel, realP string, err error) {
+	realP, err = filepath.EvalSymlinks(p)
+	if err != nil {
+		return "", "", "", err
+	}
+	realP = filepath.Clean(realP)
+	if isAppSecretsFile(realP) {
+		return "", "", "", errors.New("应用密钥文件不能作为软件配置访问")
+	}
+	for _, root := range roots {
+		if root == "" || root == "\x00invalid" {
+			continue
+		}
+		if rst, lerr := os.Lstat(root); lerr == nil && rst.Mode()&os.ModeSymlink != 0 {
+			// 严禁把已被替换为软链的宿主机路径（特别是容器单文件 bind mount）经 EvalSymlinks 解析后作为允许根。
+			continue
+		}
+		rr, rerr := filepath.EvalSymlinks(root)
+		if rerr != nil {
+			continue
+		}
+		rr = filepath.Clean(rr)
+		if realP == rr {
+			return rr, ".", realP, nil
+		}
+		if hostingPathWithin(rr, realP) {
+			r, relErr := filepath.Rel(rr, realP)
+			if relErr == nil && r != ".." && !strings.HasPrefix(r, ".."+string(filepath.Separator)) {
+				return rr, r, realP, nil
+			}
+		}
+	}
+	return "", "", "", errors.New("配置文件符号链接解析后越界，已拒绝访问")
+}
+
 func (a *Agent) associateConfig(it proto.Software, p string) error {
 	if !filepath.IsAbs(p) || filepath.Clean(p) != p {
 		return errors.New("请填写配置文件的绝对路径")
 	}
-	allowed := it.Dir != "" && hostingPathWithin(it.Dir, p)
-	if it.Kind != "" && (hostingPathWithin("/etc/"+it.Kind, p) || p == "/etc/"+it.Kind+".conf") {
-		allowed = true
+	var roots []string
+	if it.Dir != "" {
+		roots = append(roots, it.Dir)
+	}
+	if it.Kind != "" {
+		roots = append(roots, "/etc/"+it.Kind, "/etc/"+it.Kind+".conf")
 	}
 	if it.Container != "" {
 		out, err := a.Sys.Shell("docker inspect "+shellQuote(it.Container), 10*time.Second)
@@ -757,16 +980,26 @@ func (a *Agent) associateConfig(it proto.Software, p string) error {
 		json.Unmarshal([]byte(out), &rows)
 		for _, row := range rows {
 			for _, m := range row.Mounts {
-				if (m.Type == "bind" || m.Type == "volume") && (p == m.Source || hostingPathWithin(m.Source, p)) {
-					allowed = true
+				if (m.Type == "bind" || m.Type == "volume") && m.Source != "" {
+					roots = append(roots, m.Source)
 				}
 			}
+		}
+	}
+	allowed := false
+	for _, r := range roots {
+		if p == r || hostingPathWithin(r, p) {
+			allowed = true
+			break
 		}
 	}
 	if !allowed {
 		return errors.New("配置路径应位于此软件的安装目录、对应的 /etc 配置目录，或此容器的持久化挂载内")
 	}
-	doc, _, _, err := a.readConfig(proto.SoftwareConfigFile{ID: configID(it, p), Path: p})
+	if _, _, _, err := resolveConfigWithinRoots(p, roots); err != nil {
+		return errors.New("配置文件符号链接指向允许目录之外，拒绝关联")
+	}
+	doc, _, _, err := a.readConfigChecked(proto.SoftwareConfigFile{ID: configID(it, p), Path: p, Source: "manual"}, roots)
 	if err != nil {
 		return err
 	}

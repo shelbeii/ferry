@@ -174,7 +174,24 @@ func (realSystem) SetFACL(user, path string, flag byte) (bool, error) {
 func (realSystem) JavaVersion(java string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, java, "-version").CombinedOutput()
+	target := java
+	if !filepath.IsAbs(target) {
+		if found, err := exec.LookPath(target); err == nil {
+			target = found
+		}
+	}
+	if realBin, err := resolveRootOwnedExec(target); err == nil {
+		out, err := exec.CommandContext(ctx, realBin, "-version").CombinedOutput()
+		return string(out), err
+	}
+	// 非 root 所有或位于用户可写目录的 JDK 绝不以 root 执行：降权为 nobody 探测版本。
+	runuser, err := exec.LookPath("runuser")
+	if err != nil {
+		return "", errors.New("拒绝以 root 执行非受信任路径的 java（且系统缺少 runuser）")
+	}
+	cmd := exec.CommandContext(ctx, runuser, "-u", "nobody", "--", target, "-version")
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=/nonexistent", "LANG=C"}
+	out, err := cmd.CombinedOutput()
 	return string(out), err
 }
 
@@ -1036,6 +1053,23 @@ func (s snapSys) NginxDumpContext(ctx context.Context) (string, error) {
 		return "", errCanceled
 	}
 	return s.System.NginxDump()
+}
+
+// isRealSystem 递归解包 ctxSys / snapSys，判断底层是否为真实宿主机系统实现，
+// 避免 ferry-agent serve 包装 ctxSys 后裸写 a.Sys.(realSystem) 恒为 false 而跳过安全校验。
+func isRealSystem(sys System) bool {
+	for {
+		switch s := sys.(type) {
+		case realSystem:
+			return true
+		case ctxSys:
+			sys = s.System
+		case snapSys:
+			sys = s.System
+		default:
+			return false
+		}
+	}
 }
 
 // shareProcs 这次查看里共用一份进程表（只在真实系统上；测试的假系统不变）；返回恢复原样的函数。

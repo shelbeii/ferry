@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -38,15 +39,26 @@ func (a *Agent) placeDirApp(s *proto.AppSpec, src, release string, gid int) erro
 			return err
 		}
 	}
+	root, err := os.OpenRoot(release)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
 	for _, x := range s.Executables {
-		p := filepath.Join(release, filepath.FromSlash(x))
-		if !within(release, p) {
+		rel := path.Clean(strings.TrimPrefix(filepath.ToSlash(x), "./"))
+		if !runtimeArchivePath(rel) {
 			return fmt.Errorf("可执行文件不在版本目录里：%s", x)
 		}
-		if _, err := os.Stat(p); err != nil {
+		st, err := root.Lstat(rel)
+		if err != nil {
 			return fmt.Errorf("上传的目录里没有启动程序 %s", x)
 		}
-		os.Chmod(p, 0o755)
+		if !st.Mode().IsRegular() {
+			return fmt.Errorf("启动程序不是普通文件（拒绝符号链接）：%s", x)
+		}
+		if err := root.Chmod(rel, 0o755); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -146,6 +158,13 @@ func (a *Agent) installDeps(s *proto.AppSpec, release string, gid int) error {
 	}
 	if !exists(filepath.Join(dir, depsReadyMark)) {
 		os.RemoveAll(dir)
+		depsDone := false
+		defer func() {
+			if !depsDone {
+				_ = os.RemoveAll(dir)
+			}
+		}()
+		nodeHardened := false
 		if err := os.MkdirAll(a.depsDir(s.Name), 0o750); err != nil {
 			return err
 		}
@@ -186,11 +205,15 @@ func (a *Agent) installDeps(s *proto.AppSpec, release string, gid int) error {
 				return err
 			}
 			if d.Kind == proto.TypeNode {
-				// npm/pnpm/yarn 需要在版本目录内写入 node_modules，装完立即改回 root:<gid>
+				// npm/pnpm/yarn 需要在版本目录内写入 node_modules，装完立即递归改回 root:<gid> 只读权限
 				if err := a.Sys.Lchown(release, runUID, runGID); err != nil {
 					return err
 				}
-				defer a.Sys.Lchown(release, 0, gid)
+				defer func() {
+					if !nodeHardened {
+						_ = hardenReadOnlyTree(a.Sys, release, 0, gid)
+					}
+				}()
 			} else {
 				// 让 runAs 用户可进入版本目录读取 requirements.txt
 				_ = a.Sys.Lchown(release, 0, gid)
@@ -239,17 +262,40 @@ func (a *Agent) installDeps(s *proto.AppSpec, release string, gid int) error {
 			if err := os.Rename(filepath.Join(release, "node_modules"), target); err != nil {
 				return err
 			}
-		}
-		if err := os.WriteFile(filepath.Join(dir, depsReadyMark), nil, 0o644); err != nil {
-			return err
+			if runUID != 0 {
+				if err := hardenReadOnlyTree(a.Sys, release, 0, gid); err != nil {
+					return err
+				}
+				nodeHardened = true
+			}
 		}
 		if runUID != 0 {
-			// 安装完成后将依赖目录改为 root:<gid> 只读布局，服务进程仅可读取执行、不可篡改
-			_ = os.Chmod(dir, 0o755)
-			if err := chownTree(a.Sys, dir, 0, gid); err != nil {
+			// 先把依赖目录彻底改为 root:<gid> 只读布局并剥离组/其他写权限，再写 .ferry-ok 标记，防止失败时缓存未加固目录
+			if err := os.Chmod(dir, 0o755); err != nil {
+				return err
+			}
+			if err := hardenReadOnlyTree(a.Sys, dir, 0, gid); err != nil {
 				return err
 			}
 		}
+		dirRoot, err := os.OpenRoot(dir)
+		if err != nil {
+			return err
+		}
+		markFile, err := dirRoot.OpenFile(depsReadyMark, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		dirRoot.Close()
+		if err != nil {
+			return fmt.Errorf("写入依赖就绪标记失败：%w", err)
+		}
+		if err := markFile.Close(); err != nil {
+			return err
+		}
+		if runUID != 0 {
+			if err := a.Sys.Lchown(filepath.Join(dir, depsReadyMark), 0, gid); err != nil {
+				return err
+			}
+		}
+		depsDone = true
 		a.info(proto.EvInfo, s.Name, "已装好%s（%.0f 秒）", label, a.Sys.Now().Sub(start).Seconds())
 	} else {
 		a.info(proto.EvInfo, s.Name, "%s没有变化：用上次装好的", label)
@@ -258,6 +304,33 @@ func (a *Agent) installDeps(s *proto.AppSpec, release string, gid int) error {
 		return err
 	}
 	return nil
+}
+
+// hardenReadOnlyTree 递归把 root 下所有条目（不跟随符号链接）属主改为 uid:gid，
+// 并在 Lchown 后重新 Lstat 剥离组/其他用户的写权限位（0o022），消除 WalkDir 预缓存 FileInfo 竞态。
+func hardenReadOnlyTree(sys System, root string, uid, gid int) error {
+	return filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if err := sys.Lchown(p, uid, gid); err != nil {
+			return err
+		}
+		info, lerr := os.Lstat(p)
+		if lerr != nil {
+			return lerr
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil
+		}
+		perm := info.Mode().Perm()
+		if stripped := perm &^ 0o022; stripped != perm {
+			if cerr := os.Chmod(p, stripped); cerr != nil {
+				return cerr
+			}
+		}
+		return nil
+	})
 }
 
 // chownTree 递归把 root 下所有条目（不跟随符号链接）属主改为 uid:gid。

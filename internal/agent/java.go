@@ -42,10 +42,10 @@ func (a *Agent) javaInfo(p string) proto.Java {
 	return j
 }
 
-// 常见的 JDK 安装位置。
+// 常见的 JDK 安装位置（不扫描 /home/* 用户可控目录，防止非特权用户二进制被探测执行）。
 var javaGlobs = []string{
 	"/usr/lib/jvm/*/bin/java", "/usr/java/*/bin/java", "/usr/local/*/bin/java", "/usr/local/java/*/bin/java",
-	"/opt/*/bin/java", "/opt/*/*/bin/java", "/home/*/runtime/*/bin/java", "/home/*/*/bin/java", "/root/*/bin/java", "/usr/bin/java",
+	"/opt/*/bin/java", "/opt/*/*/bin/java", "/root/*/bin/java", "/usr/bin/java",
 }
 
 var reJavaDir = regexp.MustCompile(`(?i)(?:jdk|jre|java|openjdk|temurin|zulu|corretto)[-_]?(?:1\.)?(\d{1,2})(?:\D|$)`)

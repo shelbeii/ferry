@@ -21,12 +21,14 @@ import (
 
 // webSrc 认网页用的进程信息。
 type webSrc struct {
-	exe       string
-	container string // 在容器里（docker exec 用的容器 ID）
-	args      []string
-	root      string                   // 进程的根目录（/proc/<pid>/root）：容器里的配置文件也能读；空 = 读不了
-	env       func() map[string]string // 进程的环境变量（用到才读）
-	ports     []int                    // 监听的 TCP 端口（容器自己的网络时是容器里的端口）
+	exe            string
+	exeFromCmdline bool
+	uid            int
+	container      string // 在容器里（docker exec 用的容器 ID）
+	args           []string
+	root           string                   // 进程的根目录（/proc/<pid>/root）：容器里的配置文件也能读；空 = 读不了
+	env            func() map[string]string // 进程的环境变量（用到才读）
+	ports          []int                    // 监听的 TCP 端口（容器自己的网络时是容器里的端口）
 }
 
 // webOf 一个软件的网页。p 为空时（只从镜像认出的容器）只按端口猜。
@@ -34,7 +36,7 @@ func (sc *swScan) webOf(kind string, p *swProc, listen []string) []proto.WebPane
 	src := webSrc{ports: tcpPorts(listen), env: func() map[string]string { return nil }}
 	if p != nil {
 		dir := filepath.Join(sc.proc, strconv.Itoa(p.pid))
-		src.exe, src.args, src.root, src.container = p.exe, p.args, filepath.Join(dir, "root"), p.container
+		src.exe, src.exeFromCmdline, src.uid, src.args, src.root, src.container = p.exe, p.exeFromCmdline, p.uid, p.args, filepath.Join(dir, "root"), p.container
 		var env map[string]string
 		src.env = func() map[string]string {
 			if env == nil {
@@ -174,13 +176,39 @@ func (sc *swScan) webPanels(kind string, s webSrc) []proto.WebPanel {
 // nginxWeb nginx 上的网站：按 nginx -T 的 server 块列，有域名的按域名（同一个端口上的几个网站分得开）。
 // 容器里的 nginx 用 docker exec 运行。读不到配置时返回空（按端口列）。
 func (sc *swScan) nginxWeb(s webSrc) []proto.WebPanel {
-	if s.exe == "" {
+	if s.exe == "" || s.exeFromCmdline {
 		return nil
 	}
-	flags := nginxConfigFlags(nginxProcessArgs(s.args, s.exe))
-	cmd := nginxInvocation{binary: s.exe, flags: flags}.command("-T") + " 2>&1"
+	bin := s.exe
+	if s.container == "" {
+		// 宿主机进程：绝不以 root 对非 root 进程或不可信二进制执行 nginx -T（防伪造二进制或 -c load_module 提权）。
+		if sc.proc == "/proc" && s.uid != 0 {
+			return nil
+		}
+		if !sc.canExecVersion(bin) {
+			return nil
+		}
+		if sc.proc == "/proc" && sc.execCheck == nil {
+			realBin, err := resolveRootOwnedExec(bin)
+			if err != nil {
+				return nil
+			}
+			bin = realBin
+		}
+	} else {
+		base := path.Base(bin)
+		if !path.IsAbs(bin) || strings.Contains(bin, "..") || (base != "nginx" && base != "openresty") {
+			bin = "nginx"
+		}
+	}
+	flags := nginxConfigFlags(nginxProcessArgs(s.args, bin))
+	cmd := nginxInvocation{binary: bin, flags: flags}.command("-T") + " 2>&1"
 	if s.container != "" {
-		cmd = "docker exec " + shellQuote(s.container) + " " + cmd
+		if s.uid > 0 {
+			cmd = "docker exec -u " + strconv.Itoa(s.uid) + " " + shellQuote(s.container) + " " + cmd
+		} else {
+			cmd = "docker exec " + shellQuote(s.container) + " " + cmd
+		}
 	}
 	out, err := sc.run(cmd, 10*time.Second)
 	if err != nil || !strings.Contains(out, "# configuration file ") {

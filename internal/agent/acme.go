@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -47,6 +48,8 @@ const (
 	acmeTimeout  = 5 * time.Minute
 	acmeUnit     = "ferry-acme"
 )
+
+var reACMEToken = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
 func (a *Agent) tlsDir(app string) string { return filepath.Join(a.appMetaDir(app), "tls") }
 func (a *Agent) acmeDir() string          { return filepath.Join(a.meta(), "acme") }
@@ -413,7 +416,13 @@ func presentHTTP(client *acme.Client, webroot string, chal *acme.Challenge) (fun
 	}
 	os.Chmod(filepath.Join(webroot, ".well-known"), 0o755)
 	os.Chmod(dir, 0o755)
+	if !reACMEToken.MatchString(chal.Token) {
+		return nil, fmt.Errorf("ACME HTTP-01 验证令牌无效：%q", chal.Token)
+	}
 	p := filepath.Join(dir, chal.Token)
+	if !within(dir, p) {
+		return nil, fmt.Errorf("ACME HTTP-01 验证路径越界：%q", chal.Token)
+	}
 	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
 		return nil, err
 	}
@@ -581,6 +590,9 @@ func RenewAll(sys System, out io.Writer, force bool) int {
 				continue
 			}
 			a := &Agent{Sys: sys, Out: out, Plain: true, req: &proto.Request{Root: root, FerryDir: filepath.Dir(exe)}, appRoots: map[string]string{}}
+			if rec.Root != "" {
+				a.appRoots[rec.App] = rec.Root
+			}
 			if rec.Backend {
 				err = a.renewSavedBackendHTTPS(rec.App, force)
 				if errors.Is(err, ErrLocked) || os.IsNotExist(err) {
@@ -591,9 +603,6 @@ func RenewAll(sys System, out io.Writer, force bool) int {
 					rc = 1
 				}
 				continue
-			}
-			if rec.Root != "" {
-				a.appRoots[rec.App] = rec.Root
 			}
 			if err := a.ensureCert(rec, force); err != nil {
 				fmt.Fprintf(out, "%s %s：续期失败：%v\n", root, rec.App, err)

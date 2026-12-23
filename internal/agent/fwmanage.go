@@ -766,10 +766,10 @@ func (a *Agent) fwuninstall() int {
 		return a.result(proto.CodeFailed, why, nil)
 	}
 
-	// Docker 正在运行且卸载运行中的 firewalld 或 iptables 时要求确认重启 Docker（iptables.service 停止可能清掉 Docker 规则链）
-	docker := (kind == "firewalld" || kind == "iptables") && found.Active && st.Docker
+	// Docker 正在运行且卸载运行中的 firewalld / iptables / nftables（或 nftables 勾选清空规则集）时要求确认重启 Docker
+	docker := ((kind == "firewalld" || kind == "iptables" || kind == "nftables") && found.Active || (kind == "nftables" && a.req.FlushRules)) && st.Docker
 	if docker && !a.req.RestartDocker {
-		return a.result(proto.CodeFailed, fmt.Sprintf("Docker 正在运行：卸载运行中的 %s 可能清掉 Docker 的网络规则，容器的端口映射会失效，要同时重启 Docker（容器会重启一次）", kind), nil)
+		return a.result(proto.CodeFailed, fmt.Sprintf("Docker 正在运行：卸载 %s 或清空其规则集可能清掉 Docker 的网络规则，容器的端口映射会失效，要同时重启 Docker（容器会重启一次）", kind), nil)
 	}
 
 	pkgs := spec.packages(mgr)

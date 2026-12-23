@@ -254,10 +254,19 @@ func (a *Agent) setGuard(ifaces []string, e guardEntry, block bool) error {
 	st.Ports = keep
 
 	script := guardScript(dir)
+	prevScript, hadPrev := os.ReadFile(script)
 	if err := writeFileAtomic(script, []byte(guardScriptTextMulti(cleanIfaces, keep)), 0o700); err != nil {
 		return err
 	}
 	if out, err := a.Sys.Shell("/bin/sh "+shellQuote(script)+" 2>&1", time.Minute); err != nil {
+		// 中途失败可能已经清掉先前的 ferry-guard 规则：立即还原旧脚本并重放以防已保护端口暴露
+		if hadPrev == nil {
+			if werr := writeFileAtomic(script, prevScript, 0o700); werr == nil {
+				_, _ = a.Sys.Shell("/bin/sh "+shellQuote(script)+" 2>&1", time.Minute)
+			}
+		} else {
+			_ = os.Remove(script)
+		}
 		return errors.New("加 iptables 规则失败：" + clipLine(strings.TrimSpace(out)))
 	}
 	unit := a.unitPath(guardUnit)

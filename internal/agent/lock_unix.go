@@ -104,3 +104,20 @@ func fileOwner(fi os.FileInfo) (int, int, bool) {
 	}
 	return 0, 0, false
 }
+
+// openRegularNonBlocking 以 O_NONBLOCK|O_NOFOLLOW 打开普通文件，防止用户目录里的 FIFO 或符号链接阻塞/越界读取。
+func openRegularNonBlocking(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() {
+		f.Close()
+		if err != nil {
+			return nil, err
+		}
+		return nil, os.ErrInvalid
+	}
+	return f, nil
+}

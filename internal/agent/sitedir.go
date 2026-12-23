@@ -149,8 +149,13 @@ func (a *Agent) restoreSiteDir(s *proto.AppSpec) error {
 		return err
 	}
 	if r.Backup == "" {
-		// 接管时是空的：清空
-		_, err := syncSiteFiles(emptyDir(), s.SiteDir, s.Keep)
+		// 接管时是空的：清空（用完即删临时空目录，避免泄漏 /tmp/ferry-empty-*）
+		empty, err := os.MkdirTemp("", "ferry-empty-")
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(empty)
+		_, err = syncSiteFiles(empty, s.SiteDir, s.Keep)
 		return err
 	}
 	if _, err := syncSiteFiles(r.Backup, s.SiteDir, s.Keep); err != nil {
@@ -158,14 +163,6 @@ func (a *Agent) restoreSiteDir(s *proto.AppSpec) error {
 	}
 	a.info(proto.EvRollback, s.Name, "网站目录 %s 换回了接管前的文件", s.SiteDir)
 	return nil
-}
-
-func emptyDir() string {
-	d, err := os.MkdirTemp("", "ferry-empty-")
-	if err != nil {
-		return os.TempDir() + "/ferry-empty-none"
-	}
-	return d
 }
 
 // syncSiteFiles 让 dst 的内容和 src 一样（keep 里的、最上层的 .well-known 等不动）。返回放了几个文件。
@@ -252,8 +249,8 @@ func syncSiteFiles(src, dst string, keep []proto.KeepItem) (int, error) {
 				return err
 			}
 		}
-		tmp := filepath.Join(filepath.Dir(to), ".ferry-tmp-"+filepath.Base(to))
-		os.Remove(tmp)
+		dir := filepath.Dir(to)
+		var tmp string
 		if e.mode&os.ModeSymlink != 0 {
 			target, err := os.Readlink(from)
 			if err != nil {
@@ -262,6 +259,13 @@ func syncSiteFiles(src, dst string, keep []proto.KeepItem) (int, error) {
 			if cur, err := os.Readlink(to); err == nil && cur == target {
 				return nil
 			}
+			f, err := os.CreateTemp(dir, ".ferry-tmp-*")
+			if err != nil {
+				return err
+			}
+			tmp = f.Name()
+			f.Close()
+			os.Remove(tmp)
 			if err := os.Symlink(target, tmp); err != nil {
 				return err
 			}
@@ -272,13 +276,41 @@ func syncSiteFiles(src, dst string, keep []proto.KeepItem) (int, error) {
 			if same, _ := sameSiteFile(from, to); same {
 				return nil
 			}
-			if err := copyFile(from, tmp, e.mode.Perm()|0o444); err != nil {
-				os.Remove(tmp)
+			in, err := os.Open(from)
+			if err != nil {
 				return err
 			}
-			os.Chmod(tmp, e.mode.Perm()|0o444)
+			out, err := os.CreateTemp(dir, ".ferry-tmp-*")
+			if err != nil {
+				in.Close()
+				return err
+			}
+			tmp = out.Name()
+			_, copyErr := io.Copy(out, in)
+			in.Close()
+			var chmodErr error
+			if copyErr == nil {
+				// 在关闭文件描述符之前通过 fchmod 设置权限，杜绝非 root 属主目录内的符号链接 chmod 竞态
+				chmodErr = out.Chmod(e.mode.Perm() | 0o444)
+			}
+			if copyErr == nil && chmodErr == nil && uid >= 0 {
+				_ = out.Chown(uid, gid)
+			}
+			closeErr := out.Close()
+			if copyErr != nil || chmodErr != nil || closeErr != nil {
+				os.Remove(tmp)
+				if copyErr != nil {
+					return copyErr
+				}
+				if chmodErr != nil {
+					return chmodErr
+				}
+				return closeErr
+			}
 		}
-		chown(tmp)
+		if e.mode&os.ModeSymlink != 0 {
+			chown(tmp)
+		}
 		if err := os.Rename(tmp, to); err != nil {
 			os.Remove(tmp)
 			return err

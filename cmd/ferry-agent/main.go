@@ -96,15 +96,23 @@ func dbTransfer() int {
 	output := json.NewEncoder(os.Stdout)
 	res, err := dbnative.Run(ctx, request, func(e proto.DBTransferEvent) { _ = output.Encode(e) })
 	if err != nil {
-		message := err.Error()
-		for _, password := range []string{request.Source.Password, request.Target.Password} {
-			if password != "" {
-				message = strings.ReplaceAll(message, password, "***")
-				message = strings.ReplaceAll(message, strings.TrimPrefix(url.UserPassword("", password).String(), ":"), "***")
+		scrub := func(s string) string {
+			for _, password := range []string{request.Source.Password, request.Target.Password} {
+				if password != "" {
+					s = strings.ReplaceAll(s, password, "***")
+					s = strings.ReplaceAll(s, url.QueryEscape(password), "***")
+					s = strings.ReplaceAll(s, strings.TrimPrefix(url.UserPassword("", password).String(), ":"), "***")
+				}
 			}
+			return s
 		}
+		message := scrub(err.Error())
 		var problem *proto.DBTransferProblem
-		errors.As(err, &problem)
+		if errors.As(err, &problem) && problem != nil {
+			cp := *problem
+			cp.Message = scrub(cp.Message)
+			problem = &cp
+		}
 		_ = output.Encode(proto.DBTransferEvent{Kind: "error", Text: message, Problem: problem})
 		return proto.CodeFailed
 	}

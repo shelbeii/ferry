@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -542,6 +543,14 @@ func (a *Agent) applyBackup(root string, cfg backupConfig) error {
 				at = prev.EnabledAt[it.Name]
 			}
 			cfg.EnabledAt[it.Name] = at
+		}
+	}
+	if hasControlChar(root) || hasControlChar(cfg.Project) || hasControlChar(cfg.Target) {
+		return errors.New("备份配置包含非法换行或控制字符")
+	}
+	for _, it := range cfg.Items {
+		if hasControlChar(it.Name) || hasControlChar(it.OnCalendar) {
+			return fmt.Errorf("备份项 %q 的名称或时间表达式包含非法换行或控制字符", it.Name)
 		}
 	}
 	// 关闭时先停用并核对定时器，避免失败后把仍在工作的计划显示为已关闭。
@@ -1263,8 +1272,13 @@ func (a *Agent) backupSQLite(workDir string, it proto.BackupItem, w io.Writer) e
 	readPath := src
 	if hasCLI {
 		snap := filepath.Join(workDir, fmt.Sprintf(".sqlite-snap-%d.db", a.Sys.Now().UnixNano()))
+		if strings.ContainsAny(snap, "\r\n\x00'\"") {
+			return fmt.Errorf("SQLite 快照路径包含非法字符：%q", snap)
+		}
 		defer os.Remove(snap)
-		cmd := shellQuote(bin) + " " + shellQuote(src) + " " + shellQuote(".backup "+snap)
+		// 对含空格路径使用 SQLite 点命令双引号转义，防止 .backup 参数截断或注入
+		dotArg := `.backup "` + strings.ReplaceAll(strings.ReplaceAll(snap, `\`, `\\`), `"`, `\"`) + `"`
+		cmd := shellQuote(bin) + " " + shellQuote(src) + " " + shellQuote(dotArg)
 		if _, err := a.Sys.Shell(cmd, 30*time.Minute); err != nil {
 			return fmt.Errorf("sqlite3 .backup 失败：%v", err)
 		}
@@ -1331,34 +1345,75 @@ func restoreSQLite(r io.Reader, dst string, sys System) error {
 	return nil
 }
 
-// restoreRedisHost 将解压后的 RDB 原子写入 dataDir/dump.rdb。
+// restoreRedisHost 将解压后的 RDB 原子写入 dataDir/dump.rdb，并保留原文件或数据目录的属主与权限（全程 fd 级 Chmod/Chown 防软链竞态）。
 func (a *Agent) restoreRedisHost(r io.Reader, dataDir string) error {
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		return err
 	}
 	dst := filepath.Join(dataDir, "dump.rdb")
-	tmp := filepath.Join(dataDir, ".ferry-dump.rdb.tmp")
-	_ = os.Remove(tmp)
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o640)
+	mode := os.FileMode(0o640)
+	var owner Ownership
+	hasOwner := false
+	if fi, err := os.Lstat(dst); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			return fmt.Errorf("拒绝覆盖非普通文件 %s", dst)
+		}
+		mode = fi.Mode().Perm() &^ 0o002
+		if ow, oerr := a.Sys.Ownership(dst); oerr == nil {
+			owner, hasOwner = ow, true
+		}
+	} else if ow, oerr := a.Sys.Ownership(dataDir); oerr == nil {
+		owner, hasOwner = ow, true
+	}
+	dataRoot, err := os.OpenRoot(dataDir)
 	if err != nil {
 		return err
 	}
+	defer dataRoot.Close()
+	var tok [8]byte
+	if _, err := rand.Read(tok[:]); err != nil {
+		return err
+	}
+	tmpName := ".ferry-dump.rdb-" + hex.EncodeToString(tok[:])
+	f, err := dataRoot.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	cleanup := func() { _ = dataRoot.Remove(tmpName) }
 	if _, err = io.Copy(f, r); err != nil {
 		f.Close()
-		_ = os.Remove(tmp)
+		cleanup()
 		return err
+	}
+	if err = f.Chmod(mode); err != nil {
+		f.Close()
+		cleanup()
+		return err
+	}
+	if hasOwner {
+		if isRealSystem(a.Sys) {
+			if err := f.Chown(owner.UID, owner.GID); err != nil {
+				f.Close()
+				cleanup()
+				return fmt.Errorf("设置 %s 属主失败：%w", dst, err)
+			}
+		} else if err := a.Sys.Lchown(filepath.Join(dataDir, tmpName), owner.UID, owner.GID); err != nil {
+			f.Close()
+			cleanup()
+			return fmt.Errorf("设置 %s 属主失败：%w", dst, err)
+		}
 	}
 	if err = f.Sync(); err != nil {
 		f.Close()
-		_ = os.Remove(tmp)
+		cleanup()
 		return err
 	}
 	if err = f.Close(); err != nil {
-		_ = os.Remove(tmp)
+		cleanup()
 		return err
 	}
-	if err := os.Rename(tmp, dst); err != nil {
-		_ = os.Remove(tmp)
+	if err := dataRoot.Rename(tmpName, "dump.rdb"); err != nil {
+		cleanup()
 		return err
 	}
 	a.info(proto.EvInfo, "", "已写入 %s（请重启 Redis 服务使新 RDB 生效）", dst)

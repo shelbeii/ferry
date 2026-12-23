@@ -153,6 +153,21 @@ func (a *Agent) reconcileZD(s *proto.AppSpec) error {
 		if err := a.checkZDServing(s, p); err != nil {
 			return fmt.Errorf("%w：%v", manual, err)
 		}
+		// 崩溃可能发生在停旧槽位之后、清理延迟定时器/禁用旧槽位/启用新槽位自启之前：幂等补齐并严格校验每步错误
+		if p.OldUnit != "" {
+			if err := a.removeManagedTimer(bootTimer(p.OldUnit)); err != nil {
+				return fmt.Errorf("清理旧槽位延迟定时器失败：%w", err)
+			}
+			if err := a.Sys.Systemctl("disable", p.OldUnit); err != nil {
+				return fmt.Errorf("停用旧槽位自启失败：%w", err)
+			}
+		}
+		if err := a.autostart(s, sl.Unit); err != nil {
+			return fmt.Errorf("新槽位自启设置失败：%w", err)
+		}
+		if err := a.markStopped(s.Name, false); err != nil {
+			return fmt.Errorf("更新应用运行标记失败：%w", err)
+		}
 		if err := a.commitZD(s, p); err != nil {
 			return fmt.Errorf("版本已切换，记录待修复：%w", err)
 		}

@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"net"
 	"os"
@@ -188,8 +187,9 @@ func (a *Agent) deploy() int {
 				}
 			}
 		}
-		if (r.Plan != "" && !reSafe.MatchString(r.Plan)) || (r.Pack != "" && !reSafe.MatchString(r.Pack)) {
-			return a.result(proto.CodeBadInput, "增量文件名无效："+r.App, nil)
+		if (r.Plan != "" && !reSafe.MatchString(r.Plan)) || (r.Pack != "" && !reSafe.MatchString(r.Pack)) ||
+			(r.Files != "" && !reSafe.MatchString(r.Files)) || (r.Site != "" && !reSafe.MatchString(r.Site)) {
+			return a.result(proto.CodeBadInput, "增量或附加文件名无效："+r.App, nil)
 		}
 		rels[r.App] = r
 	}
@@ -523,16 +523,87 @@ func (a *Agent) ensureShared(s *proto.AppSpec, uid, gid int) error {
 	if len(dirs) == 0 && !strings.Contains(s.UnitText, filepath.ToSlash(a.sharedDir(s.Name))) {
 		return nil
 	}
-	for _, d := range append([]string{""}, dirs...) {
-		p := filepath.Join(a.sharedDir(s.Name), filepath.FromSlash(d))
-		if !within(a.appDir(s.Name), p) {
-			return fmt.Errorf("sharedDirs 越界：%s", d)
+	dataRoot := a.sharedDir(s.Name)
+	if err := os.MkdirAll(dataRoot, 0o750); err != nil {
+		return err
+	}
+	if err := a.Sys.Lchown(dataRoot, uid, gid); err != nil {
+		return err
+	}
+	for _, d := range dirs {
+		if err := ensureSafeDataSubdir(a.Sys, dataRoot, d, 0o750, uid, gid, true, false); err != nil {
+			return fmt.Errorf("sharedDirs %s：%w", d, err)
 		}
-		if err := os.MkdirAll(p, 0o750); err != nil {
-			return err
+	}
+	return nil
+}
+
+// ensureSafeDataSubdir 使用 os.OpenRoot 逐级校验/创建 dataRoot 下的子目录并安全移交属主，
+// 防止应用或容器用户在多级路径中放入中间符号链接诱导 root 越界创建或 Lchown 宿主机目录。
+func ensureSafeDataSubdir(sys System, dataRoot, rawRel string, mode os.FileMode, uid, gid int, doChown, skipFinalFile bool) error {
+	if rawRel == "" || rawRel == "." {
+		return nil
+	}
+	if strings.Contains(rawRel, "\\") || path.IsAbs(rawRel) {
+		return fmt.Errorf("路径越界：%s", rawRel)
+	}
+	clean := path.Clean(strings.TrimPrefix(rawRel, "./"))
+	if !runtimeArchivePath(clean) {
+		return fmt.Errorf("路径越界：%s", rawRel)
+	}
+	root, err := os.OpenRoot(dataRoot)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	parts := strings.Split(clean, "/")
+	cur := ""
+	for i, part := range parts {
+		if cur == "" {
+			cur = part
+		} else {
+			cur += "/" + part
 		}
-		if err := a.Sys.Lchown(p, uid, gid); err != nil {
-			return err
+		last := i == len(parts)-1
+		st, err := root.Lstat(cur)
+		if err != nil {
+			if !os.IsNotExist(err) {
+				return err
+			}
+			if err := root.Mkdir(cur, mode); err != nil {
+				return err
+			}
+			if err := root.Chmod(cur, mode); err != nil {
+				return err
+			}
+			if doChown {
+				if isRealSystem(sys) {
+					if err := root.Lchown(cur, uid, gid); err != nil {
+						return err
+					}
+				} else if err := sys.Lchown(filepath.Join(dataRoot, filepath.FromSlash(cur)), uid, gid); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		if st.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("拒绝符号链接路径：%s", cur)
+		}
+		if !st.IsDir() {
+			if last && skipFinalFile {
+				return nil
+			}
+			return fmt.Errorf("路径不是目录：%s", cur)
+		}
+		if last && doChown {
+			if isRealSystem(sys) {
+				if err := root.Lchown(cur, uid, gid); err != nil {
+					return err
+				}
+			} else if err := sys.Lchown(filepath.Join(dataRoot, filepath.FromSlash(cur)), uid, gid); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -1762,55 +1833,15 @@ func extractTar(src, dst string, check func(name string, h *tar.Header) error) e
 	if err != nil {
 		return err
 	}
-	tr := tar.NewReader(gz)
-	for {
-		h, err := tr.Next()
-		if err == io.EOF {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		name := path.Clean(strings.TrimPrefix(h.Name, "./"))
-		if name == "." {
-			continue
-		}
-		if path.IsAbs(name) || name == ".." || strings.HasPrefix(name, "../") {
-			return fmt.Errorf("压缩包里有越界路径：%s", h.Name)
-		}
-		p := filepath.Join(dst, filepath.FromSlash(name))
-		if !within(dst, p) {
-			return fmt.Errorf("压缩包里有越界路径：%s", h.Name)
-		}
-		if check != nil {
-			if err := check(name, h); err != nil {
-				return err
-			}
-		}
-		switch h.Typeflag {
-		case tar.TypeDir:
-			if err := os.MkdirAll(p, 0o755); err != nil {
-				return err
-			}
-		case tar.TypeReg:
-			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-				return err
-			}
-			out, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
-			if err != nil {
-				return err
-			}
-			if _, err := io.Copy(out, tr); err != nil {
-				out.Close()
-				return err
-			}
-			if err := out.Close(); err != nil {
-				return err
-			}
-		default:
-			return fmt.Errorf("压缩包里有不支持的条目类型（%c）：%s", h.Typeflag, h.Name)
-		}
+	defer gz.Close()
+	if err := extractTarSafe(tar.NewReader(gz), dst, safeExtractOptions{
+		rejectLinks:   true,
+		fixedFileMode: 0o644,
+		check:         check,
+	}); err != nil {
+		return err
 	}
+	return drainGzipTrailer(gz)
 }
 
 // lastReadySec 上一次成功部署这个应用时，从启动到就绪用了几秒（部署历史里最近的一条；没有记录为 0）。

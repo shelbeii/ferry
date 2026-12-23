@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -328,6 +329,10 @@ func nginxDumpContext(parent context.Context) (string, error) {
 	if bin == "" {
 		return "", ErrNoNginx
 	}
+	realBin, err := resolveRootOwnedExec(bin)
+	if err != nil {
+		return "", fmt.Errorf("拒绝以 root 执行不可信的 nginx 程序 %s：%w", bin, err)
+	}
 	args := []string{"-T"}
 	if conf != "" {
 		args = append(args, "-c", conf)
@@ -338,7 +343,7 @@ func nginxDumpContext(parent context.Context) (string, error) {
 	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 	defer cancel()
 	var stdout, stderr bytes.Buffer
-	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd := exec.CommandContext(ctx, realBin, args...)
 	setPgid(cmd)
 	cmd.WaitDelay = 3 * time.Second
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
@@ -358,7 +363,7 @@ func nginxDumpContext(parent context.Context) (string, error) {
 	return stdout.String(), nil
 }
 
-// nginxMaster 找 nginx master 进程：cmdline 为「nginx: master process 原命令行」。
+// nginxMaster 找 root 运行的 nginx master 进程：cmdline 为「nginx: master process 原命令行」。
 func nginxMaster(proc string) (int, []string) {
 	ents, _ := os.ReadDir(proc)
 	for _, e := range ents {
@@ -366,16 +371,45 @@ func nginxMaster(proc string) (int, []string) {
 		if err != nil {
 			continue
 		}
-		b, err := os.ReadFile(filepath.Join(proc, e.Name(), "cmdline"))
+		dir := filepath.Join(proc, e.Name())
+		b, err := os.ReadFile(filepath.Join(dir, "cmdline"))
 		if err != nil {
 			continue
 		}
 		cl := strings.TrimRight(strings.ReplaceAll(string(b), "\x00", " "), " ")
 		if rest, ok := strings.CutPrefix(cl, "nginx: master process "); ok {
+			st, stErr := os.ReadFile(filepath.Join(dir, "status"))
+			if stErr == nil {
+				if uid, ok := procStatusUID(string(st)); !ok || uid != 0 {
+					continue // 跳过非 root 用户伪造的 nginx master 进程
+				}
+			} else if proc == "/proc" {
+				continue // 真实 /proc 下无法读取 UID 时按安全默认跳过
+			}
+			if proc == "/proc" {
+				if exe, err := os.Readlink(filepath.Join(dir, "exe")); err != nil || checkRootOwnedExec(strings.TrimSuffix(exe, " (deleted)")) != nil {
+					continue
+				}
+			}
 			return pid, strings.Fields(rest)
 		}
 	}
 	return 0, nil
+}
+
+func procStatusUID(status string) (int, bool) {
+	for _, line := range strings.Split(status, "\n") {
+		if v, ok := strings.CutPrefix(line, "Uid:"); ok {
+			fields := strings.Fields(v)
+			if len(fields) > 0 {
+				uid, err := strconv.Atoi(fields[0])
+				if err == nil {
+					return uid, true
+				}
+			}
+		}
+	}
+	return 0, false
 }
 
 // checkStaticServing 只放文件的静态站点（没有 static.port）：服务器上没有 nginx、或 nginx 没有指向它时提示。

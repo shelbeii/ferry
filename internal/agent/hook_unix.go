@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -52,13 +53,34 @@ func (realSystem) RunHook(h HookExec, line func(string)) error {
 	}()
 
 	var timedOut atomic.Bool
+	var killMu sync.Mutex
+	var killTimer *time.Timer
+	var waited bool
 	timer := time.AfterFunc(h.Timeout, func() {
+		killMu.Lock()
+		if waited {
+			killMu.Unlock()
+			return
+		}
 		timedOut.Store(true)
 		syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
-		time.AfterFunc(5*time.Second, func() { syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) })
+		killTimer = time.AfterFunc(5*time.Second, func() {
+			killMu.Lock()
+			defer killMu.Unlock()
+			if !waited {
+				syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			}
+		})
+		killMu.Unlock()
 	})
 	err = cmd.Wait()
+	killMu.Lock()
+	waited = true
 	timer.Stop()
+	if killTimer != nil {
+		killTimer.Stop()
+	}
+	killMu.Unlock()
 	// 放到后台还开着输出的子进程会一直占着管道：命令结束后最多再读 2 秒
 	select {
 	case <-read:

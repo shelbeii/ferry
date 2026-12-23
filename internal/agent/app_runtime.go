@@ -81,16 +81,33 @@ func (a *Agent) appRuntimes() int {
 	return a.result(proto.CodeOK, "", r)
 }
 
-func runtimePatterns(kind, ferryDir string) []string {
+func runtimePatterns(kind, ferryDir, user string) []string {
+	// 仅在存在合法非 root 运行用户时扫描该用户自身家目录，严禁跨用户或以 root 扫描 /home/*。
+	userHome := ""
+	if user != "" && user != "root" && reUserName.MatchString(user) {
+		userHome = "/home/" + user
+	}
 	switch kind {
 	case proto.TypeJava:
 		return []string{"/usr/bin/java", "/usr/lib/jvm/*/bin/java", "/usr/lib/jvm/*/jre/bin/java", "/usr/java/*/bin/java", "/usr/local/*/bin/java", "/opt/*/bin/java", shellQuote(ferryDir) + "/runtimes/*/bin/java"}
 	case proto.TypePython:
-		return []string{"/usr/bin/python3*", "/usr/local/bin/python3*", "/usr/local/*/bin/python3*", "/opt/*/bin/python3*", "/home/*/.pyenv/versions/*/bin/python3*", "/root/.pyenv/versions/*/bin/python3*"}
+		pats := []string{"/usr/bin/python3*", "/usr/local/bin/python3*", "/usr/local/*/bin/python3*", "/opt/*/bin/python3*", "/root/.pyenv/versions/*/bin/python3*"}
+		if userHome != "" {
+			pats = append(pats, shellQuote(userHome)+"/.pyenv/versions/*/bin/python3*")
+		}
+		return pats
 	case proto.TypeNode:
-		return []string{"/usr/bin/node", "/usr/bin/nodejs", "/usr/local/bin/node", "/opt/*/bin/node", "/usr/local/*/bin/node", "/home/*/.nvm/versions/node/*/bin/node", "/root/.nvm/versions/node/*/bin/node", "/home/*/.local/share/fnm/node-versions/*/installation/bin/node"}
+		pats := []string{"/usr/bin/node", "/usr/bin/nodejs", "/usr/local/bin/node", "/opt/*/bin/node", "/usr/local/*/bin/node", "/root/.nvm/versions/node/*/bin/node"}
+		if userHome != "" {
+			pats = append(pats, shellQuote(userHome)+"/.nvm/versions/node/*/bin/node", shellQuote(userHome)+"/.local/share/fnm/node-versions/*/installation/bin/node")
+		}
+		return pats
 	case proto.TypeDotnet:
-		return []string{"/usr/bin/dotnet", "/usr/share/dotnet/dotnet", "/usr/local/share/dotnet/dotnet", "/opt/dotnet/dotnet", "/opt/*/dotnet", "/opt/*/dotnet/dotnet", "/home/*/.dotnet/dotnet", "/root/.dotnet/dotnet"}
+		pats := []string{"/usr/bin/dotnet", "/usr/share/dotnet/dotnet", "/usr/local/share/dotnet/dotnet", "/opt/dotnet/dotnet", "/opt/*/dotnet", "/opt/*/dotnet/dotnet", "/root/.dotnet/dotnet"}
+		if userHome != "" {
+			pats = append(pats, shellQuote(userHome)+"/.dotnet/dotnet")
+		}
+		return pats
 	}
 	return nil
 }
@@ -108,7 +125,7 @@ func (a *Agent) programRuntimeChoices(s *proto.AppSpec, r *proto.AppRuntimeChoic
 			custom[item.Path] = true
 		}
 	}
-	patterns = append(patterns, runtimePatterns(s.Type, fd)...)
+	patterns = append(patterns, runtimePatterns(s.Type, fd, s.User)...)
 	if s.Type == proto.TypeJava {
 		for _, jdk := range a.customJDKs() {
 			patterns = append(patterns, shellQuote(jdk.Path))
@@ -152,14 +169,19 @@ func (a *Agent) programRuntimeChoices(s *proto.AppSpec, r *proto.AppRuntimeChoic
 		}
 		if allowed, err := a.Sys.AccessAs(s.User, real, 'x'); err != nil || !allowed {
 			choice.Disabled = "运行用户 " + s.User + " 无法执行该程序"
+		} else if isRealSystem(a.Sys) && !trustedRuntimeBinaryForUser(real, s.User) {
+			choice.Disabled = "程序属主既不是 root 也不是当前运行用户，已拒绝探测"
 		} else {
 			flag := runtimeVersionFlag(s.Type, real)
 			if s.Type == proto.TypeDotnet {
 				flag = "--list-runtimes"
 			}
-			versionCmd := shellQuote(real) + " " + flag + " 2>&1"
+			versionCmd := "env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin " + shellQuote(real) + " " + flag + " 2>&1"
 			if s.User != "" && s.User != "root" {
 				versionCmd = "runuser -u " + shellQuote(s.User) + " -- " + versionCmd
+			} else {
+				// 即使未配置非 root 用户，探测版本也不以 root 执行
+				versionCmd = "runuser -u nobody -- " + versionCmd
 			}
 			if version, err := a.Sys.Shell(versionCmd, 5*time.Second); err == nil {
 				if len(version) > 4096 {

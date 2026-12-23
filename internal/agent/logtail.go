@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path"
 	"path/filepath"
 	"strconv"
@@ -66,6 +67,12 @@ func (a *Agent) logtail() int {
 		}
 		r, ok := logRel(filepath.ToSlash(a.appDir(s.Name)), run, a.req.LogDiag)
 		if !ok {
+			if !validAbsLogPath(a.req.LogDiag) {
+				return a.result(proto.CodeBadInput, "日志文件路径无效："+a.req.LogDiag, nil)
+			}
+			if err := validateExternalDiagLog(a.req.LogDiag); err != nil {
+				return a.result(proto.CodeBadInput, err.Error(), nil)
+			}
 			if !run.Current {
 				return a.result(proto.CodeFailed, fmt.Sprintf("diagLogs 的 %s 不在应用目录的 running/ 或 data/ 下，没有和版本放在一起", a.req.LogDiag), nil)
 			}
@@ -86,11 +93,20 @@ func (a *Agent) logtail() int {
 			return a.result(proto.CodeBadInput, "应用密钥文件不能作为日志读取", nil)
 		}
 		if hasGlob(rel) {
+			if err := validateLogGlobTargets(run.Dir, rel); err != nil {
+				return a.result(proto.CodeBadInput, err.Error(), nil)
+			}
 			out.Stream, out.Path = true, p // 有通配符：按天切分的日志会换文件，由 ferry 的脚本跟着换
 			return a.result(proto.CodeOK, "", out)
 		}
 		f, err := openRegular(run.Dir, filepath.FromSlash(rel))
 		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				return a.result(proto.CodeBadInput, err.Error(), nil)
+			}
+			if err := validateLogPendingPath(run.Dir, rel); err != nil {
+				return a.result(proto.CodeBadInput, err.Error(), nil)
+			}
 			out.Stream, out.Path = true, p // 还没有这个文件：tail -F 等它出现
 			return a.result(proto.CodeOK, "", out)
 		}
@@ -273,4 +289,201 @@ func reverseEntries(text string) string {
 		b.WriteByte('\n')
 	}
 	return b.String()
+}
+
+// validateLogPendingPath 校验尚未创建的日志路径的所有已存在父目录均无越界符号链接。
+func validateLogPendingPath(base, rel string) error {
+	clean := path.Clean(strings.TrimPrefix(rel, "./"))
+	if !runtimeArchivePath(clean) {
+		return errors.New("日志文件路径越界")
+	}
+	root, err := os.OpenRoot(base)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	defer root.Close()
+	parts := strings.Split(clean, "/")
+	cur := ""
+	for i, part := range parts {
+		if cur == "" {
+			cur = part
+		} else {
+			cur += "/" + part
+		}
+		st, err := root.Lstat(cur)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		if st.Mode()&os.ModeSymlink != 0 {
+			return errors.New("日志路径包含符号链接，拒绝跟随")
+		}
+		if i < len(parts)-1 && !st.IsDir() {
+			return errors.New("日志父路径不是目录")
+		}
+	}
+	return nil
+}
+
+// validateLogGlobTargets 校验通配符日志路径的静态前缀与全部中间通配目录均无符号链接，
+// 且当前已匹配的全部文件均为位于 base 内的普通非密钥文件。
+func validateLogGlobTargets(base, rel string) error {
+	parts := strings.Split(rel, "/")
+	var staticParts []string
+	for _, p := range parts {
+		if hasGlob(p) {
+			break
+		}
+		staticParts = append(staticParts, p)
+	}
+	if len(staticParts) > 0 {
+		if err := validateLogPendingPath(base, strings.Join(staticParts, "/")); err != nil {
+			return err
+		}
+	}
+	// 检查所有中间通配目录段（即使最终文件匹配为空，也不能放行如 logs/evil -> /etc 的符号链接目录）
+	for i := len(staticParts); i < len(parts)-1; i++ {
+		prefixPat := filepath.Join(base, filepath.FromSlash(strings.Join(parts[:i+1], "/")))
+		dirs, err := filepath.Glob(prefixPat)
+		if err != nil {
+			return fmt.Errorf("日志通配符无效：%w", err)
+		}
+		for _, d := range dirs {
+			st, lerr := os.Lstat(d)
+			if lerr != nil {
+				if errors.Is(lerr, os.ErrNotExist) {
+					continue
+				}
+				return lerr
+			}
+			if st.Mode()&os.ModeSymlink != 0 {
+				return errors.New("日志路径包含符号链接，拒绝跟随")
+			}
+		}
+	}
+	matches, err := filepath.Glob(filepath.Join(base, filepath.FromSlash(rel)))
+	if err != nil {
+		return fmt.Errorf("日志通配符无效：%w", err)
+	}
+	for _, m := range matches {
+		mr, err := filepath.Rel(base, m)
+		if err != nil {
+			return errors.New("日志文件不在日志目录里")
+		}
+		f, err := openRegular(base, mr)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return err
+		}
+		f.Close()
+	}
+	return nil
+}
+
+// validateExternalDiagLog 校验应用目录之外的绝对路径 diagLogs（支持通配符）：
+// 逐段检查全部祖先目录及目标文件不含符号链接，并拒绝应用密钥文件（.ferry-secrets.env），阻断非应用目录日志跟随越权读取。
+func validateExternalDiagLog(p string) error {
+	if isAppSecretsFile(p) {
+		return errors.New("应用密钥文件不能作为日志读取")
+	}
+	clean := path.Clean(p)
+	parts := strings.Split(strings.TrimPrefix(clean, "/"), "/")
+	// 逐段校验从根到父目录的每一级（含静态前缀与通配中间目录），即便目标文件尚不存在也阻断祖先软链
+	for i := 0; i < len(parts)-1; i++ {
+		prefix := "/" + strings.Join(parts[:i+1], "/")
+		if hasGlob(prefix) {
+			dirs, err := filepath.Glob(prefix)
+			if err != nil {
+				return fmt.Errorf("日志通配符无效：%w", err)
+			}
+			for _, d := range dirs {
+				if st, lerr := os.Lstat(d); lerr == nil && st.Mode()&os.ModeSymlink != 0 {
+					return errors.New("日志路径包含符号链接，拒绝跟随")
+				}
+			}
+			continue
+		}
+		st, err := os.Lstat(prefix)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				break
+			}
+			return err
+		}
+		if st.Mode()&os.ModeSymlink != 0 {
+			return errors.New("日志路径包含符号链接，拒绝跟随")
+		}
+	}
+	if hasGlob(p) {
+		matches, err := filepath.Glob(p)
+		if err != nil {
+			return fmt.Errorf("日志通配符无效：%w", err)
+		}
+		for _, m := range matches {
+			if err := validateExternalLogFile(m); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return validateExternalLogFile(p)
+}
+
+func validateExternalLogFile(p string) error {
+	if isAppSecretsFile(p) {
+		return errors.New("应用密钥文件不能作为日志读取")
+	}
+	st, err := os.Lstat(p)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if st.Mode()&os.ModeSymlink != 0 {
+		return errors.New("日志路径包含符号链接，拒绝跟随")
+	}
+	if !st.Mode().IsRegular() {
+		return errors.New("不是普通文件")
+	}
+	if realP, rerr := filepath.EvalSymlinks(p); rerr == nil && isAppSecretsFile(realP) {
+		return errors.New("应用密钥文件不能作为日志读取")
+	}
+	return nil
+}
+
+// safeRealSubdir 确认 data/d 及其全部中间目录均为真实目录（不含符号链接），避免 rotateLogs 跟随中间软链。
+func safeRealSubdir(data, d string) bool {
+	if d == "" || d == "." || strings.Contains(d, "\\") || path.IsAbs(d) {
+		return false
+	}
+	clean := path.Clean(strings.TrimPrefix(d, "./"))
+	if !runtimeArchivePath(clean) {
+		return false
+	}
+	root, err := os.OpenRoot(data)
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	cur := ""
+	for _, part := range strings.Split(clean, "/") {
+		if cur == "" {
+			cur = part
+		} else {
+			cur += "/" + part
+		}
+		st, err := root.Lstat(cur)
+		if err != nil || st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+			return false
+		}
+	}
+	return true
 }

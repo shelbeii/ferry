@@ -773,6 +773,9 @@ func (a *Agent) bootEnabled(unit, unitState string) string {
 
 func (a *Agent) status() int {
 	busy := a.lockHolder()
+	// 在 shareProcs 替换 a.Sys 之前先捕获底层 System 与请求上下文，
+	// 防止后台防火墙扫描协程在 status() 返回（defer 恢复 a.Sys）后并发读取 a.Sys 触发数据竞争。
+	fwSys, fwCtx := a.Sys, a.reqCtx()
 	// 各应用共用一份进程表；nginx 配置只读一次，多个静态站点共用
 	defer a.shareProcs()()
 	// 各应用的单元属性一次读出来（含开机定时器、冲突单元），不用每个应用起一次 systemctl
@@ -788,7 +791,7 @@ func (a *Agent) status() int {
 	// 不宜对外的端口监听了所有地址时，要看防火墙拦没拦（firewall-cmd 较慢）：
 	// 只在有这种端口时才查，和各应用的查看同时进行；上次有的话一开始就查（常驻 agent 里记着）
 	fw := &statusFW{scan: func() *fwState {
-		return a.firewallState(true)
+		return a.firewallStateWith(fwSys, fwCtx, true)
 	}}
 	if riskyHint.Load() {
 		fw.start()

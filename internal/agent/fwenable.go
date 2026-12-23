@@ -87,6 +87,11 @@ const revertDelay = 3 * time.Minute
 var rePortProto = regexp.MustCompile(`^([1-9][0-9]{0,4})/(tcp|udp)$`)
 
 func (a *Agent) fwenable() int {
+	unlock, err := a.fwLock()
+	if err != nil {
+		return a.result(proto.CodeLocked, "另一个防火墙操作正在进行："+err.Error(), nil)
+	}
+	defer unlock()
 	sc := a.fwScanner()
 	_, st := sc.report()
 	if st.Active {
@@ -233,9 +238,14 @@ func (a *Agent) enableFirewall(sc *fwScan, st *fwState) int {
 			if zone == "" {
 				out, _ := a.Sys.Shell("LC_ALL=C firewall-cmd --get-default-zone 2>/dev/null", 30*time.Second)
 				zone = strings.TrimSpace(out)
+				if !reSafe.MatchString(zone) {
+					a.Sys.Shell(revert, time.Minute)
+					cancel()
+					return fail(fmt.Errorf("读不到有效的 firewalld 默认区域：%s", clipLine(zone)))
+				}
 			}
 			for _, p := range list {
-				if err := run("firewall-cmd --zone=" + zone + " --add-port=" + p + " && firewall-cmd --permanent --zone=" + zone + " --add-port=" + p); err != nil {
+				if err := run("firewall-cmd --zone=" + shellQuote(zone) + " --add-port=" + p + " && firewall-cmd --permanent --zone=" + shellQuote(zone) + " --add-port=" + p); err != nil {
 					a.Sys.Shell(revert, time.Minute)
 					cancel()
 					return fail(err)
@@ -282,6 +292,11 @@ func (a *Agent) enableFirewall(sc *fwScan, st *fwState) int {
 // fwdisable 关掉正在运行的防火墙（firewalld / ufw），开机也不再启动。放行规则留在配置里，再打开时照旧生效。
 // 关掉只会多放开端口，不会把 SSH 关在外面，所以不用安排自动恢复。
 func (a *Agent) fwdisable() int {
+	unlock, err := a.fwLock()
+	if err != nil {
+		return a.result(proto.CodeLocked, "另一个防火墙操作正在进行："+err.Error(), nil)
+	}
+	defer unlock()
 	sc := a.fwScanner()
 	_, st := sc.report()
 	if !st.Active {

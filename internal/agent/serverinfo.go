@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -26,9 +27,9 @@ type serverInfoState struct {
 	cpuAt      time.Time
 	hungMounts map[string]time.Time
 
-	staticOnce sync.Once
-	virt       string
-	lscpuModel string
+	staticLoaded bool
+	virt         string
+	lscpuModel   string
 }
 
 // serverMountHungCooldown 超时卡死的挂载点熔断冷却期（测试可调）。
@@ -262,37 +263,54 @@ func (p *serverInfoProbe) collect() *proto.ServerInfo {
 
 func (p *serverInfoProbe) staticFields(cpuModel string, needLSCPU bool) (virt, model string) {
 	model = cpuModel
-	probe := func() (string, string) {
+	probe := func() (string, string, bool) {
 		var v, m string
 		if p.run == nil {
-			return "", ""
+			return "", "", true
 		}
-		if out, _ := p.run("LC_ALL=C systemd-detect-virt 2>/dev/null || true", 5*time.Second); out != "" {
+		ok := true
+		if out, err := p.run("LC_ALL=C systemd-detect-virt 2>/dev/null || true", 5*time.Second); err != nil {
+			ok = false
+		} else if out != "" {
 			v = strings.TrimSpace(out)
 		}
 		if needLSCPU {
 			if out, err := p.run("LC_ALL=C lscpu 2>/dev/null", 5*time.Second); err == nil {
 				for _, line := range strings.Split(out, "\n") {
-					if key, val, ok := strings.Cut(line, ":"); ok && strings.TrimSpace(key) == "Model name" {
+					if key, val, has := strings.Cut(line, ":"); has && strings.TrimSpace(key) == "Model name" {
 						m = strings.TrimSpace(val)
 						break
 					}
 				}
+			} else if errors.Is(err, errCanceled) || errors.Is(err, context.Canceled) {
+				ok = false
 			}
 		}
-		return v, m
+		return v, m, ok
 	}
 	if p.state != nil {
-		p.state.staticOnce.Do(func() {
-			p.state.virt, p.state.lscpuModel = probe()
-		})
-		virt = p.state.virt
-		if model == "" {
-			model = p.state.lscpuModel
+		p.state.mu.Lock()
+		if p.state.staticLoaded {
+			virt = p.state.virt
+			if model == "" {
+				model = p.state.lscpuModel
+			}
+			p.state.mu.Unlock()
+			return virt, model
 		}
-		return virt, model
+		p.state.mu.Unlock()
+		v, m, ok := probe()
+		if ok {
+			p.state.mu.Lock()
+			p.state.virt, p.state.lscpuModel, p.state.staticLoaded = v, m, true
+			p.state.mu.Unlock()
+		}
+		if model == "" {
+			model = m
+		}
+		return v, model
 	}
-	v, m := probe()
+	v, m, _ := probe()
 	if model == "" {
 		model = m
 	}

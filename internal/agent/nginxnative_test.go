@@ -15,6 +15,8 @@ func nativeNginxRunner(t *testing.T, main string) func(string, time.Duration) (s
 		switch {
 		case strings.HasPrefix(cmd, "systemctl show nginx.service"):
 			return "LoadState=loaded\nUser=\nExecStart={ path=/usr/sbin/nginx ; argv[]=/usr/sbin/nginx -c /etc/nginx/nginx.conf ; ignore_errors=no ; }\n", nil
+		case strings.HasPrefix(cmd, "e=$(readlink -f "):
+			return "/usr/sbin/nginx\n", nil
 		case cmd == "'/usr/sbin/nginx' -V 2>&1":
 			return "nginx version: nginx/1.20.1\nconfigure arguments: --prefix='/usr/share/nginx' --conf-path=/etc/nginx/nginx.conf --user=nginx\n", nil
 		case cmd == "'/usr/sbin/nginx' -T -p '/usr/share/nginx/' -c '/etc/nginx/nginx.conf' 2>&1":

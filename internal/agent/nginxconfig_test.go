@@ -67,8 +67,8 @@ func TestStoppedNginxConfigUsesUnitExecStart(t *testing.T) {
 	main := nginxConfigFile(t, dir, "web/nginx.conf", "# 由 ferry 生成\nhttp {}\n")
 	it := proto.Software{Kind: "nginx", Manager: "Ferry", Unit: "demo-web.service", Path: "/opt/nginx/nginx"}
 	f.shellOut = map[string]string{
-		"systemctl show -p ExecStart --no-pager 'demo-web.service'":  "ExecStart={ path=/opt/nginx/nginx ; argv[]=/opt/nginx/nginx -c " + main + " ; ignore_errors=no ; }\n",
-		shellQuote(it.Path) + " -T -c " + shellQuote(main) + " 2>&1": nginxConfigDump(main),
+		"systemctl show -p ExecStart -p User --no-pager 'demo-web.service'": "ExecStart={ path=/opt/nginx/nginx ; argv[]=/opt/nginx/nginx -c " + main + " ; ignore_errors=no ; }\nUser=\n",
+		shellQuote(it.Path) + " -T -c " + shellQuote(main) + " 2>&1":        nginxConfigDump(main),
 	}
 	r := a.discoverConfigs(it, nil)
 	if len(r.Files) != 1 || r.Files[0].Path != main {
@@ -83,7 +83,7 @@ func TestSystemNginxConfigIncludesRemainEditable(t *testing.T) {
 	include := nginxConfigFile(t, dir, "system/conf.d/default.conf", "server { listen 80; }\n")
 	it := proto.Software{Kind: "nginx", Unit: "nginx.service", Path: "/usr/sbin/nginx"}
 	f.shellOut = map[string]string{
-		"systemctl show -p ExecStart --no-pager 'nginx.service'":         "ExecStart={ path=/usr/sbin/nginx ; argv[]=/usr/sbin/nginx -g daemon on; master_process on; ; ignore_errors=no ; }\n",
+		"systemctl show -p ExecStart -p User --no-pager 'nginx.service'": "ExecStart={ path=/usr/sbin/nginx ; argv[]=/usr/sbin/nginx -g daemon on; master_process on; ; ignore_errors=no ; }\nUser=\n",
 		"'/usr/sbin/nginx' -T -g 'daemon on ; master_process on ;' 2>&1": nginxConfigDump(main, include),
 	}
 	r := a.discoverConfigs(it, nil)
@@ -95,12 +95,14 @@ func TestSystemNginxConfigIncludesRemainEditable(t *testing.T) {
 func TestNginxApplyChecksSameSelectedConfiguration(t *testing.T) {
 	f, a, _ := configFixture(t)
 	it := proto.Software{Kind: "nginx", PID: 42, Unit: "custom-nginx.service", Path: "/usr/sbin/nginx"}
-	f.args = map[int][][]string{42: {{"nginx: master process /usr/sbin/nginx -p /srv/edge/ -c /srv/edge/nginx.conf"}}}
+	f.shellOut = map[string]string{
+		"systemctl show -p ExecStart -p User --no-pager 'custom-nginx.service'": "ExecStart={ path=/usr/sbin/nginx ; argv[]=/usr/sbin/nginx -p /srv/edge/ -c /srv/edge/nginx.conf ; ignore_errors=no ; }\nUser=\n",
+	}
 	f.calls = nil
 	if err := a.applySoftwareConfig(it, nil, proto.SoftwareConfigFile{Apply: "reload"}); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.calls) != 2 || f.calls[0] != "sh '/usr/sbin/nginx' -t -p '/srv/edge/' -c '/srv/edge/nginx.conf' 2>&1" || f.calls[1] != "reload custom-nginx.service" {
+	if len(f.calls) != 3 || f.calls[1] != "sh '/usr/sbin/nginx' -t -p '/srv/edge/' -c '/srv/edge/nginx.conf' 2>&1" || f.calls[2] != "reload custom-nginx.service" {
 		t.Fatalf("配置生效必须校验所选实例，而不是默认 nginx：%v", f.calls)
 	}
 }

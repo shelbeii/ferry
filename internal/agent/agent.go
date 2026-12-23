@@ -23,6 +23,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/captain/ferry/internal/proto"
 )
@@ -241,7 +242,19 @@ func (a *Agent) dispatch(cmd string) int {
 	return a.result(proto.CodeBadInput, "未知命令："+cmd, nil)
 }
 
+func hasControlChar(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
+}
+
 func validateRoot(root string) error {
+	if hasControlChar(root) {
+		return fmt.Errorf("部署根目录不能包含换行或控制字符：%q", root)
+	}
 	if !filepath.IsAbs(root) || filepath.Clean(root) != root {
 		return fmt.Errorf("部署根目录无效：%q", root)
 	}
@@ -279,8 +292,8 @@ func validateApp(s *proto.AppSpec) error {
 		if !strings.HasPrefix(s.UnitText, ManagedMarker) {
 			return fmt.Errorf("%s：单元文件缺少 ferry 标记", s.Name)
 		}
-		if s.User == "" || s.User == "root" {
-			return fmt.Errorf("%s：需要非 root 的运行用户", s.Name)
+		if s.User == "" || s.User == "root" || !reUserName.MatchString(s.User) {
+			return fmt.Errorf("%s：需要有效的非 root 运行用户 %q", s.Name, s.User)
 		}
 		for _, c := range s.Conflict {
 			if !strings.HasSuffix(c, ".service") || strings.ContainsAny(c, "/ ") {
@@ -304,8 +317,8 @@ func validateApp(s *proto.AppSpec) error {
 		if !strings.HasPrefix(s.UnitText, ManagedMarker) {
 			return fmt.Errorf("%s：单元文件缺少 ferry 标记", s.Name)
 		}
-		if s.User == "root" {
-			return fmt.Errorf("%s：需要非 root 的运行用户", s.Name)
+		if s.User == "root" || (s.User != "" && !reUserName.MatchString(s.User)) {
+			return fmt.Errorf("%s：需要有效的非 root 运行用户 %q", s.Name, s.User)
 		}
 		for _, c := range s.Conflict {
 			if !strings.HasSuffix(c, ".service") || strings.ContainsAny(c, "/ ") {
@@ -360,8 +373,8 @@ func validateApp(s *proto.AppSpec) error {
 			if !strings.HasPrefix(s.UnitText, ManagedMarker) {
 				return fmt.Errorf("%s：单元文件缺少 ferry 标记", s.Name)
 			}
-			if s.User == "" || s.User == "root" {
-				return fmt.Errorf("%s：需要非 root 的运行用户", s.Name)
+			if s.User == "" || s.User == "root" || !reUserName.MatchString(s.User) {
+				return fmt.Errorf("%s：需要合法的非 root 运行用户", s.Name)
 			}
 			if s.NginxConf == "" || !reNginxLink.MatchString(s.RuntimeNginx) {
 				return fmt.Errorf("%s：缺少 nginx 配置", s.Name)

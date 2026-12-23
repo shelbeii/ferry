@@ -208,30 +208,81 @@ func withGz(name string, r io.Reader, fn func(io.Reader) error) error {
 	return fn(gz)
 }
 
-// openRegular 打开 base 下的普通文件。目录由服务的运行用户写入，可能有符号链接：解析后必须仍在 base 里。
+// openRegular 通过 os.OpenRoot 打开 base 下的普通文件，消除 Lstat/Open TOCTOU，
+// 防止服务运行用户用符号链接将日志读取重定向到 base 外或应用密钥文件。
 func openRegular(base, rel string) (*os.File, error) {
 	p := filepath.Join(base, rel)
 	if isAppSecretsFile(p) {
 		return nil, errors.New("应用密钥文件不能作为日志读取")
 	}
-	fi, err := os.Lstat(p)
+	cleanRel := path.Clean(strings.TrimPrefix(filepath.ToSlash(rel), "./"))
+	if cleanRel == "" || cleanRel == "." || path.IsAbs(cleanRel) || cleanRel == ".." || strings.HasPrefix(cleanRel, "../") {
+		return nil, errors.New("日志文件不在日志目录里")
+	}
+	realBase, err := filepath.EvalSymlinks(base)
 	if err != nil {
-		return nil, errors.New("没有这个日志文件")
+		if os.IsNotExist(err) {
+			return nil, fmt.Errorf("没有这个日志文件：%w", os.ErrNotExist)
+		}
+		return nil, err
+	}
+	root, err := os.OpenRoot(realBase)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	fi, err := root.Lstat(cleanRel)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("没有这个日志文件：%w", os.ErrNotExist)
+		}
+		return nil, errors.New("日志文件不在日志目录里")
 	}
 	if !fi.Mode().IsRegular() {
 		return nil, errors.New("不是普通文件")
 	}
-	realBase, err1 := filepath.EvalSymlinks(base)
-	realP, err2 := filepath.EvalSymlinks(p)
-	if err1 != nil || err2 != nil || !within(realBase, realP) {
+	if realP, rerr := filepath.EvalSymlinks(filepath.Join(realBase, filepath.FromSlash(cleanRel))); rerr == nil && isAppSecretsFile(realP) {
+		return nil, errors.New("应用密钥文件不能作为日志读取")
+	}
+	f, err := root.Open(cleanRel)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("没有这个日志文件：%w", os.ErrNotExist)
+		}
 		return nil, errors.New("日志文件不在日志目录里")
 	}
-	return os.Open(p)
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() {
+		f.Close()
+		return nil, errors.New("不是普通文件")
+	}
+	return f, nil
 }
 
-// validLogPath 请求里的日志路径：相对、不越界（可以有通配符）。
+// validLogPath 请求里的日志路径：相对、不越界、不含控制字符或 shell 元字符（可以有通配符）。
 func validLogPath(file string) bool {
-	return file != "" && !proto.IsAppSecretsPath(file) && !path.IsAbs(file) && !strings.Contains(file, "..") && path.Clean(file) == file
+	if file == "" || proto.IsAppSecretsPath(file) || path.IsAbs(file) || strings.Contains(file, "..") || path.Clean(file) != file {
+		return false
+	}
+	return safeLogChars(file)
+}
+
+// validAbsLogPath 应用目录外的 diagLogs 路径：绝对、规范化、不含 ..、密钥文件、控制字符或 shell 元字符。
+func validAbsLogPath(file string) bool {
+	if file == "" || proto.IsAppSecretsPath(file) || !path.IsAbs(file) || strings.Contains(file, "..") || path.Clean(file) != file {
+		return false
+	}
+	return safeLogChars(file)
+}
+
+func safeLogChars(file string) bool {
+	for i := 0; i < len(file); i++ {
+		c := file[i]
+		if c < 0x20 || c == 0x7f {
+			return false
+		}
+	}
+	return !strings.ContainsAny(file, "`$\"';|&<>()\\")
 }
 
 func (a *Agent) logread() int {

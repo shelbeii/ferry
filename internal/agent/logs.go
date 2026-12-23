@@ -256,7 +256,7 @@ func (a *Agent) rotateLogs(s *proto.AppSpec, from string) {
 	var srcs []string
 	for _, d := range dataLogDirs(s, oldData) {
 		src := filepath.Join(data, filepath.FromSlash(d))
-		if within(data, src) && realDir(src) && hasFiles(src) {
+		if within(data, src) && safeRealSubdir(data, d) && hasFiles(src) {
 			srcs = append(srcs, d)
 		}
 	}

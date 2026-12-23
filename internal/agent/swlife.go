@@ -459,7 +459,7 @@ func (a *Agent) swservice() int {
 			return a.result(proto.CodeBadInput, "缺少服务修改内容", nil)
 		}
 		ed.Exec = strings.TrimSpace(ed.Exec)
-		if ed.Exec == "" || strings.ContainsAny(ed.Exec, "\n\r") {
+		if ed.Exec == "" || hasControlChar(ed.Exec) {
 			return a.result(proto.CodeBadInput, "启动命令无效", nil)
 		}
 		if execPath := commandExecutable(sdSplit(ed.Exec)); execPath == "" || strings.HasSuffix(execPath, "/") {
@@ -492,25 +492,35 @@ func (a *Agent) swservice() int {
 		default:
 			return a.result(proto.CodeBadInput, "就绪检查模式只能是 tcp、http 或 process", nil)
 		}
-		if ed.Workdir != "" && !inDir(in.Dir, ed.Workdir) && ed.Workdir != in.Dir {
+		if ed.Workdir != "" && (hasControlChar(ed.Workdir) || (!inDir(in.Dir, ed.Workdir) && ed.Workdir != in.Dir)) {
 			return a.result(proto.CodeBadInput, "工作目录必须在安装目录内："+ed.Workdir, nil)
 		}
 		for k, v := range ed.Env {
-			if !reEnvKey.MatchString(k) || strings.ContainsAny(v, "\n\r") {
+			if !reEnvKey.MatchString(k) || hasControlChar(v) {
 				return a.result(proto.CodeBadInput, fmt.Sprintf("环境变量无效：%q", k), nil)
 			}
 		}
+		cleanLogs := make([]string, 0, len(ed.Logs))
 		for _, l := range ed.Logs {
-			if l != "" && !inDir(in.Dir, l) {
-				return a.result(proto.CodeBadInput, "日志文件必须在安装目录内："+l, nil)
+			if l == "" {
+				continue
 			}
+			if !validSoftwareLogPath(in.Dir, l) {
+				return a.result(proto.CodeBadInput, "日志文件必须在安装目录内且不含空白或控制字符："+l, nil)
+			}
+			cleanLogs = append(cleanLogs, l)
 		}
+		ed.Logs = cleanLogs
 		unlock, err := a.Sys.Lock(a.swLock(), 10*time.Minute)
 		if err != nil {
 			return a.result(proto.CodeLocked, "另一个安装 / 卸载正在进行："+err.Error(), nil)
 		}
 		defer unlock()
 
+		var seTypes *proto.PlanSELinux
+		if in.SELinux != nil {
+			seTypes = in.SELinux.Types
+		}
 		pl := &proto.SoftwarePlan{
 			Name:         in.Name,
 			Title:        in.Title,
@@ -529,6 +539,7 @@ func (a *Agent) swservice() int {
 			Ports:        in.AllPorts,
 			UDPPorts:     in.UDPPorts,
 			Hosting:      in.Hosting,
+			SELinux:      seTypes,
 			Logs:         ed.Logs,
 			Custom:       in.Custom,
 		}
@@ -555,6 +566,7 @@ func (a *Agent) swservice() int {
 			return a.result(proto.CodeFailed, "系统服务配置校验失败："+err.Error(), nil)
 		}
 
+		wasRunning := isRunning(a.Sys.UnitProps(in.Unit))
 		// 备份旧的单元文件和 env 文件以便启动失败时自动回滚
 		oldUnit, _ := os.ReadFile(a.unitPath(in.Unit))
 		envPath := swEnvFile(in.Dir)
@@ -582,21 +594,41 @@ func (a *Agent) swservice() int {
 			return nil
 		}
 		rollback := func(why string) int {
+			var rbErrs []string
 			if len(oldUnit) > 0 {
-				_ = writeFileAtomic(a.unitPath(in.Unit), oldUnit, 0o644)
+				if err := writeFileAtomic(a.unitPath(in.Unit), oldUnit, 0o644); err != nil {
+					rbErrs = append(rbErrs, "恢复服务单元失败："+err.Error())
+				}
 			}
 			if hadOldEnv {
-				_ = writeFileAtomic(envPath, oldEnv, 0o600)
-				a.Sys.Lchown(envPath, 0, 0)
+				if err := writeFileAtomic(envPath, oldEnv, 0o600); err != nil {
+					rbErrs = append(rbErrs, "恢复环境变量失败："+err.Error())
+				} else {
+					a.Sys.Lchown(envPath, 0, 0)
+				}
 			} else {
 				_ = os.Remove(envPath)
 			}
-			_ = a.Sys.Systemctl("daemon-reload")
-			_ = a.Sys.Systemctl("restart", in.Unit)
-			if a.lastSELinux != nil {
-				return a.result(proto.CodeFailed, why+"；已自动回滚到修改前的服务配置", proto.FailDetail{SELinux: a.lastSELinux})
+			if err := a.Sys.Systemctl("daemon-reload"); err != nil {
+				rbErrs = append(rbErrs, "daemon-reload 失败："+err.Error())
 			}
-			return a.result(proto.CodeFailed, why+"；已自动回滚到修改前的服务配置", nil)
+			if wasRunning {
+				if err := a.Sys.Systemctl("restart", in.Unit); err != nil {
+					rbErrs = append(rbErrs, "重启原服务失败："+err.Error())
+				}
+			} else {
+				if err := a.Sys.Systemctl("stop", in.Unit); err != nil {
+					rbErrs = append(rbErrs, "停止服务失败："+err.Error())
+				}
+			}
+			suffix := "；已自动回滚到修改前的服务配置"
+			if len(rbErrs) > 0 {
+				suffix = "；自动回滚未完全成功（" + strings.Join(rbErrs, "；") + "），请检查服务状态"
+			}
+			if a.lastSELinux != nil {
+				return a.result(proto.CodeFailed, why+suffix, proto.FailDetail{SELinux: a.lastSELinux})
+			}
+			return a.result(proto.CodeFailed, why+suffix, nil)
 		}
 		if err := writeEnv(ed.Env); err != nil {
 			return a.result(proto.CodeFailed, "写环境变量文件失败："+err.Error(), nil)
@@ -627,6 +659,12 @@ func (a *Agent) swservice() int {
 		in.ReadyPort = ed.ReadyPort
 		in.ReadyURL = ed.ReadyURL
 		in.Logs = ed.Logs
+		if len(ed.Logs) == 0 {
+			removeLogrotate(in.Logrotate)
+			in.Logrotate = ""
+		} else {
+			in.Logrotate = a.swLogrotate(in.Name, ed.Logs)
+		}
 		if ed.ReadyPort > 0 {
 			if in.Ports == nil {
 				in.Ports = map[string]int{}

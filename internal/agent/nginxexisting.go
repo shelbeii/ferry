@@ -18,9 +18,10 @@ import (
 )
 
 type ngxMaster struct {
-	pid       int
-	argv      []string // master process 后面的命令行
-	unit, ctr string
+	pid               int
+	argv              []string // master process 后面的命令行
+	unit, ctr         string
+	uid, exe, trusted string
 }
 
 // ngxNode nginx 配置里的一条指令；块指令有 children。
@@ -36,12 +37,29 @@ const ngxDumpMark = "@@ferry-nginx-T@@"
 func DiscoverNginxSites(run func(string, time.Duration) (string, error)) (sites []proto.NginxSite, notes []string) {
 	// 先用一个 grep 找出 nginx 主进程，只对找到的几个再细看：每个进程都 fork 一次 tr 的话，
 	// 上万个进程（没回收的僵尸进程）的服务器上要十几秒，还会超时。xargs 分批，进程再多也不会超出命令行长度
-	out, _ := run(`ls -f /proc 2>/dev/null | grep -E '^[0-9]+$' | sed 's|.*|/proc/&/cmdline|' |
+	out, _ := run(`selfns=$(readlink /proc/self/ns/mnt 2>/dev/null)
+ls -f /proc 2>/dev/null | grep -E '^[0-9]+$' | sed 's|.*|/proc/&/cmdline|' |
 xargs grep -s -a -l '^nginx: master process' 2>/dev/null | while read -r f; do
 p=${f%/cmdline}
-c=$(tr '\000' ' ' < "$f" 2>/dev/null) || continue
+c=$(tr '\000-\037\177' ' ' < "$f" 2>/dev/null) || continue
 case "$c" in "nginx: master process"*) ;; *) continue ;; esac
-printf 'M\t%s\t%s\t%s\n' "${p#/proc/}" "$c" "$(tr '\n' '|' < "$p/cgroup" 2>/dev/null)"
+cg=$(tr '\000-\011\013-\037\177' ' ' < "$p/cgroup" 2>/dev/null | tr '\n' '|')
+u=$(awk '/^Uid:/{print $2; exit}' "$p/status" 2>/dev/null)
+e=$(readlink -f "$p/exe" 2>/dev/null | tr '\000-\037\177' ' ')
+t=0
+if [ "$u" = "0" ] && [ -n "$e" ] && [ -f "$e" ] && [ ! -L "$e" ] && [ -n "$selfns" ] && [ "$(readlink "$p/ns/mnt" 2>/dev/null)" = "$selfns" ]; then
+  t=1
+  fu=$(stat -c '%u' "$e" 2>/dev/null); fm=$(stat -c '%a' "$e" 2>/dev/null)
+  case "$fu:$fm" in 0:*[0145][0145]) ;; *) t=0 ;; esac
+  d=${e%/*}
+  while [ "$t" = "1" ] && [ -n "$d" ] && [ "$d" != "/" ]; do
+    if [ ! -d "$d" ] || [ -L "$d" ]; then t=0; break; fi
+    du=$(stat -c '%u' "$d" 2>/dev/null); dm=$(stat -c '%a' "$d" 2>/dev/null)
+    case "$du:$dm" in 0:*[0145][0145]) ;; *) t=0; break ;; esac
+    d=${d%/*}
+  done
+fi
+printf 'M\t%s\t%s\t%s\t%s\t%s\t%s\n' "${p#/proc/}" "$c" "$cg" "$u" "$e" "$t"
 done
 exit 0`, 15*time.Second)
 	for _, m := range parseNginxMasters(out) {
@@ -109,8 +127,8 @@ exit 0`, 15*time.Second)
 func parseNginxMasters(out string) []ngxMaster {
 	var masters []ngxMaster
 	for _, line := range splitLines(out) {
-		f := strings.SplitN(line, "\t", 4)
-		if len(f) == 4 && f[0] == "M" {
+		f := strings.Split(line, "\t")
+		if (len(f) == 7 || len(f) == 4) && f[0] == "M" {
 			pid, err := strconv.Atoi(f[1])
 			if err != nil || pid <= 0 {
 				continue
@@ -121,6 +139,14 @@ func parseNginxMasters(out string) []ngxMaster {
 			}
 			m := ngxMaster{pid: pid, argv: argv}
 			m.unit, m.ctr = cgroupOwner(strings.ReplaceAll(f[3], "|", "\n"))
+			if len(f) == 4 && m.ctr == "" {
+				continue
+			}
+			if len(f) == 7 {
+				m.uid = strings.TrimSpace(f[4])
+				m.exe = strings.TrimSuffix(strings.TrimSpace(f[5]), " (deleted)")
+				m.trusted = strings.TrimSpace(f[6])
+			}
 			if strings.Contains(nginxArg(argv, "-c"), "/.ferry/apps/") {
 				continue // Ferry 为应用单独运行的 nginx
 			}
@@ -149,7 +175,7 @@ type ngxContainer struct {
 
 // nginxMasterSites 一个主进程里的站点。
 func nginxMasterSites(run func(string, time.Duration) (string, error), m ngxMaster) ([]proto.NginxSite, string) {
-	bin := m.argv[0]
+	bin := "nginx"
 	var opts []string
 	for _, flag := range []string{"-c", "-p"} {
 		if v := nginxArg(m.argv, flag); v != "" {
@@ -168,14 +194,32 @@ func nginxMasterSites(run func(string, time.Duration) (string, error), m ngxMast
 		c.Name = strings.TrimPrefix(c.Name, "/")
 		ctr = &c
 		where = "（容器 " + c.Name + "）"
-		exec = "docker exec " + shellQuote(m.ctr) + " "
+		if m.uid != "" && m.uid != "0" {
+			if _, perr := strconv.Atoi(m.uid); perr == nil {
+				exec = "docker exec -u " + m.uid + " " + shellQuote(m.ctr) + " "
+			}
+		}
+		if exec == "" {
+			exec = "docker exec " + shellQuote(m.ctr) + " "
+		}
+		// 容器内不信任任意 argv[0]，仅放行绝对路径且可执行文件名为 nginx/openresty 的安全路径，否则固定使用 nginx。
+		if len(m.argv) > 0 && path.IsAbs(m.argv[0]) && !strings.Contains(m.argv[0], "..") {
+			if base := path.Base(m.argv[0]); base == "nginx" || base == "openresty" {
+				bin = m.argv[0]
+			}
+		}
 	} else {
 		if m.unit != "" {
 			where = "（" + m.unit + "）"
 		}
-		if !path.IsAbs(bin) {
-			bin = fmt.Sprintf("/proc/%d/exe", m.pid)
+		// 宿主机进程绝不信任 /proc/<pid>/cmdline 的 argv[0]，且拒绝在 UID/exe/root 属主未通过目标机核验时以 root 执行。
+		if m.uid != "0" {
+			return nil, fmt.Sprintf("跳过非 root 用户（UID %q）运行的 nginx 进程 %d", m.uid, m.pid)
 		}
+		if m.exe == "" || !path.IsAbs(m.exe) || m.trusted != "1" {
+			return nil, fmt.Sprintf("跳过非 root 所有或可写的 nginx 二进制 %q（进程 %d）", m.exe, m.pid)
+		}
+		bin = m.exe
 	}
 	cmd := exec + shellQuote(bin) + " -V 2>&1; echo " + ngxDumpMark + "; " + exec + shellQuote(bin) + " -T " + strings.Join(opts, " ") + " 2>&1; exit 0"
 	out, err := run(cmd, 20*time.Second)

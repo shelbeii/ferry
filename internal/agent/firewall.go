@@ -178,7 +178,11 @@ type fwScan struct {
 }
 
 func (a *Agent) fwScanner() *fwScan {
-	return &fwScan{proc: "/proc", root: "/", unitDir: a.Sys.UnitDir(), run: a.Sys.Shell, keep: a.req.KeepPorts, ferryDir: a.ferryDir(), ifaces: hostIfaces}
+	return a.fwScannerWith(a.Sys)
+}
+
+func (a *Agent) fwScannerWith(sys System) *fwScan {
+	return &fwScan{proc: "/proc", root: "/", unitDir: sys.UnitDir(), run: sys.Shell, keep: a.req.KeepPorts, ferryDir: a.ferryDir(), ifaces: hostIfaces}
 }
 
 func (a *Agent) ports() int {
@@ -1352,6 +1356,11 @@ func (a *Agent) portset() int {
 		what += "（来源 " + source + "）"
 	}
 
+	unlock, err := a.fwLock()
+	if err != nil {
+		return a.result(proto.CodeLocked, "另一个防火墙操作正在进行："+err.Error(), nil)
+	}
+	defer unlock()
 	sc := a.fwScanner()
 	rep, st := sc.report()
 	// Docker 映射的端口不经过防火墙：在 DOCKER-USER 里拦（单端口无来源时）
@@ -1498,6 +1507,9 @@ func (a *Agent) portset() int {
 	}
 	// iptables 放行/关闭后自动写入持久化配置（若有持久化服务）
 	if st.Kind == "iptables" && action != "persist" {
+		if source != "" && strings.Contains(source, ":") && st.ipt != nil {
+			st.ipt.hasV6Rules = true
+		}
 		if pcmd := iptablesPersistCmd(st); pcmd != "" {
 			if out, err := a.Sys.Shell(pcmd+" 2>&1", 30*time.Second); err != nil {
 				a.warn(proto.EvWarn, "", "运行时规则已生效，但写入持久化配置失败（%s）：重启后可能失效", clipLine(strings.TrimSpace(out)))

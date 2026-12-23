@@ -572,6 +572,7 @@ type iptMeta struct {
 	ferryChainPos int  // INPUT 链中 -j FERRY-INPUT 的 1-based 位置（0 = 未挂载）
 	v4Active      bool // iptables（IPv4）在拦截
 	v6Active      bool // ip6tables（IPv6）在拦截
+	hasV6Rules    bool // ip6tables 存在需持久化的 IPv6 规则（含仅配置 IPv6 来源规则场景）
 	persistKind   string
 	persistPathV4 string
 	persistPathV6 string
@@ -625,7 +626,7 @@ func (sc *fwScan) iptablesState(v4Out, v6Out string, v4Chains, v6Chains map[stri
 	}
 	st.RawRules = clipRawRules(raw.String())
 
-	// 解析 IPv4 INPUT（若仅 IPv6 在拦截，则解析 IPv6）
+	// 解析 IPv4 INPUT（若仅 IPv6 在拦截，则解析 IPv6）；双栈时无论 IPv6 默认策略是否 DROP 均同步合并 IPv6 来源放行规则，确保可见且可删。
 	primaryOut := v4Out
 	primaryChains := v4Chains
 	if !meta.v4Active && meta.v6Active {
@@ -633,6 +634,47 @@ func (sc *fwScan) iptablesState(v4Out, v6Out string, v4Chains, v6Chains map[stri
 		primaryChains = v6Chains
 	}
 	parseIptablesIntoState(st, meta, primaryOut, primaryChains, ifc)
+	var v6SourceRules []fwRule
+	if meta.v4Active && strings.TrimSpace(v6Out) != "" {
+		v6st := &fwState{Firewall: proto.Firewall{Kind: "iptables", Active: true}}
+		v6meta := &iptMeta{v6Active: true}
+		parseIptablesIntoState(v6st, v6meta, v6Out, v6Chains, ifc)
+		for _, r := range v6st.rules {
+			if r.source != "" && strings.Contains(r.source, ":") {
+				v6SourceRules = append(v6SourceRules, r)
+				if r.label != "" && !contains(st.Rules, r.label) {
+					st.Rules = append(st.Rules, r.label)
+				}
+			}
+		}
+		if len(v6SourceRules) > 0 {
+			meta.hasV6Rules = true
+			// 插在首条无来源（source == ""）IPv4 规则之前，避免 decideSources 在遇到 IPv4 全网规则时提前 break 遮蔽 IPv6 来源规则
+			ins := len(st.rules)
+			for i := range st.rules {
+				if st.rules[i].source == "" {
+					ins = i
+					break
+				}
+			}
+			merged := make([]fwRule, 0, len(st.rules)+len(v6SourceRules))
+			merged = append(merged, st.rules[:ins]...)
+			merged = append(merged, v6SourceRules...)
+			merged = append(merged, st.rules[ins:]...)
+			st.rules = merged
+		}
+	}
+	if strings.TrimSpace(v6Out) != "" && !meta.v6Active && len(v6SourceRules) > 0 {
+		var raw strings.Builder
+		raw.WriteString(st.RawRules)
+		if raw.Len() > 0 {
+			raw.WriteString("\n\n")
+		}
+		raw.WriteString("# ip6tables -S INPUT\n")
+		raw.WriteString(strings.TrimSpace(v6Out))
+		appendChains(&raw, "ip6tables", v6Chains, v6Order)
+		st.RawRules = clipRawRules(raw.String())
+	}
 
 	// 探测持久化后端及检查运行时规则是否已落盘
 	sc.detectIptablesPersist(st, meta)
@@ -996,7 +1038,7 @@ func (sc *fwScan) detectIptablesPersist(st *fwState, meta *iptMeta) {
 		return
 	}
 
-	// 对比持久化文件中的 filter 规则，标出仅在运行时的临时规则
+	// 对比持久化文件中的 filter 规则，标出仅在运行时的临时规则（双栈同时比对 IPv4 与 IPv6 持久化文件）
 	if sc.runtimeOnly || meta.persistPathV4 == "" {
 		return
 	}
@@ -1008,9 +1050,21 @@ func (sc *fwScan) detectIptablesPersist(st *fwState, meta *iptMeta) {
 	if len(savedLines) == 0 {
 		return
 	}
+	var savedLinesV6 []string
+	if meta.persistPathV6 != "" {
+		if saved6, err6 := os.ReadFile(meta.persistPathV6); err6 == nil {
+			savedLinesV6 = extractSavedFilterRules(string(saved6))
+		}
+	}
 	for i := range st.rules {
 		r := &st.rules[i]
 		if !r.allow || r.spec == "" {
+			continue
+		}
+		if r.source != "" && strings.Contains(r.source, ":") {
+			if !savedRuleMatches(savedLinesV6, r) {
+				r.temp = true
+			}
 			continue
 		}
 		if !savedRuleMatches(savedLines, r) {
@@ -1365,12 +1419,12 @@ func iptablesPersistCmd(st *fwState) string {
 	switch st.ipt.persistKind {
 	case "sysconfig":
 		cmd := `tmp=$(mktemp /etc/sysconfig/.iptables.ferry.XXXXXX) && iptables-save > "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" /etc/sysconfig/iptables`
-		if st.ipt.v6Active || fileExists(st.ipt.persistPathV6) {
+		if st.ipt.v6Active || st.ipt.hasV6Rules || fileExists(st.ipt.persistPathV6) {
 			cmd += ` && if command -v ip6tables-save >/dev/null 2>&1; then tmp6=$(mktemp /etc/sysconfig/.ip6tables.ferry.XXXXXX) && ip6tables-save > "$tmp6" && chmod 600 "$tmp6" && mv -f "$tmp6" /etc/sysconfig/ip6tables; fi`
 		}
 		return cmd
 	case "netfilter-persistent":
-		return `if command -v netfilter-persistent >/dev/null 2>&1; then netfilter-persistent save; else mkdir -p /etc/iptables && tmp=$(mktemp /etc/iptables/.rules.v4.XXXXXX) && iptables-save > "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" /etc/iptables/rules.v4; fi`
+		return `if command -v netfilter-persistent >/dev/null 2>&1; then netfilter-persistent save; else mkdir -p /etc/iptables && tmp=$(mktemp /etc/iptables/.rules.v4.XXXXXX) && iptables-save > "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" /etc/iptables/rules.v4 && if command -v ip6tables-save >/dev/null 2>&1; then tmp6=$(mktemp /etc/iptables/.rules.v6.XXXXXX) && ip6tables-save > "$tmp6" && chmod 600 "$tmp6" && mv -f "$tmp6" /etc/iptables/rules.v6; fi; fi`
 	}
 	return ""
 }

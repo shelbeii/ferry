@@ -1,10 +1,13 @@
 package agent
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -40,6 +43,13 @@ func (a *Agent) hostingInstance(s *proto.AppSpec) (*proto.SoftwareInstance, erro
 	h := in.Hosting
 	if !h.System && (!hostingPathWithin(in.Dir, h.Config) || !hostingPathWithin(in.Dir, h.Sites) || strings.TrimSuffix(h.Prefix, "/") != in.Dir || !filepath.IsAbs(h.Binary)) {
 		return nil, errors.New("nginx 实例的托管路径记录无效")
+	}
+	if !h.System {
+		if _, err := os.Lstat(h.Sites); err == nil {
+			if _, _, _, err := resolveConfigWithinRoots(h.Sites, []string{in.Dir}); err != nil {
+				return nil, errors.New("nginx 站点配置目录存在越界符号链接")
+			}
+		}
 	}
 	if h.System && s.NginxInstance != proto.SystemNginxInstance {
 		return nil, errors.New("软件安装记录不能冒充系统 nginx 实例")
@@ -77,25 +87,86 @@ func (a *Agent) publishNginxSiteMode(s *proto.AppSpec, id string, saveRuntime bo
 	}
 	defer unlock()
 	file := a.nginxSitePath(s, in)
+	base := filepath.Base(file)
 	binding := a.readSiteBinding(s.Name)
 	if binding.Instance != "" && binding.Instance != in.Name && exists(binding.File) {
 		return errors.New("此站点还在另一个 nginx 实例中启用，请先在原配置下停止站点，再切换实例")
 	}
-	before, readErr := os.ReadFile(file)
+	if err := os.MkdirAll(in.Hosting.Sites, 0o755); err != nil {
+		return err
+	}
+	if !in.Hosting.System {
+		if _, _, _, err := resolveConfigWithinRoots(in.Hosting.Sites, []string{in.Dir}); err != nil {
+			return errors.New("nginx 站点配置目录存在越界符号链接")
+		}
+	}
+	sitesRoot, err := os.OpenRoot(in.Hosting.Sites)
+	if err != nil {
+		return err
+	}
+	defer sitesRoot.Close()
+	writeSiteFile := func(data []byte) error {
+		var tok [8]byte
+		if _, err := rand.Read(tok[:]); err != nil {
+			return err
+		}
+		tmpName := ".ferry-site-" + hex.EncodeToString(tok[:])
+		f, err := sitesRoot.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		if err != nil {
+			return err
+		}
+		if _, err := f.Write(data); err != nil {
+			f.Close()
+			_ = sitesRoot.Remove(tmpName)
+			return err
+		}
+		if err := f.Chmod(0o644); err != nil {
+			f.Close()
+			_ = sitesRoot.Remove(tmpName)
+			return err
+		}
+		if err := f.Sync(); err != nil {
+			f.Close()
+			_ = sitesRoot.Remove(tmpName)
+			return err
+		}
+		if err := f.Close(); err != nil {
+			_ = sitesRoot.Remove(tmpName)
+			return err
+		}
+		if err := sitesRoot.Rename(tmpName, base); err != nil {
+			_ = sitesRoot.Remove(tmpName)
+			return err
+		}
+		return nil
+	}
+	var before []byte
+	var readErr error
+	if st, lerr := sitesRoot.Lstat(base); lerr == nil {
+		if !st.Mode().IsRegular() {
+			return errors.New("站点配置路径不是普通文件，拒绝覆盖")
+		}
+		bf, oerr := sitesRoot.Open(base)
+		if oerr != nil {
+			readErr = oerr
+		} else {
+			before, readErr = io.ReadAll(io.LimitReader(bf, 4<<20))
+			bf.Close()
+		}
+	} else {
+		readErr = lerr
+	}
 	if readErr != nil && !os.IsNotExist(readErr) {
 		return readErr
 	}
 	if readErr == nil && !strings.HasPrefix(string(before), ManagedMarker) {
 		return errors.New("站点配置已存在且不是 Ferry 生成，拒绝覆盖")
 	}
-	if err := os.MkdirAll(in.Hosting.Sites, 0o755); err != nil {
-		return err
-	}
 	if id == "" {
 		if os.IsNotExist(readErr) {
 			return nil
 		}
-		if err := os.Remove(file); err != nil && !os.IsNotExist(err) {
+		if err := sitesRoot.Remove(base); err != nil && !os.IsNotExist(err) {
 			return err
 		}
 	} else {
@@ -131,15 +202,15 @@ func (a *Agent) publishNginxSiteMode(s *proto.AppSpec, id string, saveRuntime bo
 				return err
 			}
 		}
-		if err := writeFileAtomic(file, conf, 0o644); err != nil {
+		if err := writeSiteFile(conf); err != nil {
 			return err
 		}
 	}
 	revert := func() {
 		if readErr == nil {
-			writeFileAtomic(file, before, 0o644)
+			_ = writeSiteFile(before)
 		} else {
-			os.Remove(file)
+			_ = sitesRoot.Remove(base)
 		}
 	}
 	if err := a.checkHostingNginx(in); err != nil {

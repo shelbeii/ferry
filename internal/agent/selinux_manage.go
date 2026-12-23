@@ -65,6 +65,19 @@ func (a *Agent) selinuxSetMode(mode string, persist bool) int {
 		enforceVal = "1"
 	}
 	if out, err := a.Sys.Shell("setenforce "+enforceVal+" 2>&1", 15*time.Second); err != nil {
+		if backupPath != "" {
+			if orig, rerr := os.ReadFile(backupPath); rerr == nil {
+				targetPath := selinuxConfigPath
+				if realPath, rperr := filepath.EvalSymlinks(selinuxConfigPath); rperr == nil && realPath != "" {
+					targetPath = realPath
+				}
+				perm := os.FileMode(0o644)
+				if st, serr := os.Stat(targetPath); serr == nil {
+					perm = st.Mode().Perm()
+				}
+				_ = writeFileAtomic(targetPath, orig, perm)
+			}
+		}
 		return a.result(proto.CodeFailed, fmt.Sprintf("执行 setenforce %s 失败：%v %s", enforceVal, err, strings.TrimSpace(out)), nil)
 	}
 	a.info(proto.EvInfo, "selinux", "已执行 setenforce %s（当前运行态已切换为 %s）", enforceVal, mode)

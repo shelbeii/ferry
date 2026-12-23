@@ -821,21 +821,12 @@ func (a *Agent) ensureDockerData(s *proto.AppSpec) (int, error) {
 		}
 	}
 	for _, d := range dirs {
-		p := filepath.Join(dataRoot, filepath.FromSlash(d))
-		if !within(a.appDir(s.Name), p) {
-			return 0, fmt.Errorf("sharedDirs 越界：%s", d)
-		}
 		mode := os.FileMode(0o755)
 		if hasUser {
 			mode = 0o750
 		}
-		if err := os.MkdirAll(p, mode); err != nil {
-			return 0, err
-		}
-		if hasUser {
-			if err := a.Sys.Lchown(p, uid, gid); err != nil {
-				return 0, err
-			}
+		if err := ensureSafeDataSubdir(a.Sys, dataRoot, d, mode, uid, gid, hasUser, false); err != nil {
+			return 0, fmt.Errorf("sharedDirs 越界或无效：%s：%w", d, err)
 		}
 	}
 	ctrUID, ctrGID, hasCtrUser := 0, 0, false
@@ -849,22 +840,15 @@ func (a *Agent) ensureDockerData(s *proto.AppSpec) (int, error) {
 			}
 			continue
 		}
-		p := filepath.Join(dataRoot, filepath.FromSlash(rel))
-		if !within(a.appDir(s.Name), p) {
+		if strings.Contains(rel, "..") {
 			return 0, fmt.Errorf("docker.volumes 路径越界：%s", rel)
 		}
-		if fi, err := os.Lstat(p); err == nil {
-			// 已存在且不是目录（如单文件挂载）则不动
-			if !fi.IsDir() {
-				continue
-			}
-		} else {
-			if err := os.MkdirAll(p, 0o755); err != nil {
-				return 0, err
-			}
+		p := filepath.Join(dataRoot, filepath.FromSlash(rel))
+		if !within(dataRoot, p) {
+			return 0, fmt.Errorf("docker.volumes 路径越界：%s", rel)
 		}
-		if hasCtrUser {
-			_ = a.Sys.Lchown(p, ctrUID, ctrGID)
+		if err := ensureSafeDataSubdir(a.Sys, dataRoot, rel, 0o755, ctrUID, ctrGID, hasCtrUser, true); err != nil {
+			return 0, fmt.Errorf("docker.volumes 路径无效：%s：%w", rel, err)
 		}
 	}
 	return gid, nil

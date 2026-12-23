@@ -5,9 +5,7 @@ import (
 	"compress/gzip"
 	"encoding/json"
 	"fmt"
-	"io"
 	"os"
-	"path"
 	"path/filepath"
 	"regexp"
 	goruntime "runtime"
@@ -318,79 +316,15 @@ func extractJDK(src, dst string) error {
 	if err != nil {
 		return err
 	}
+	defer gz.Close()
 	if err := mkdirInstallParents(dst); err != nil {
 		return err
 	}
-	tr := tar.NewReader(gz)
-	for {
-		h, err := tr.Next()
-		if err == io.EOF {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		name := path.Clean(strings.TrimPrefix(h.Name, "./"))
-		_, rest, ok := strings.Cut(name, "/") // 去掉 jdk-17.0.13+11/
-		if !ok || rest == "" {
-			continue
-		}
-		if path.IsAbs(rest) || rest == ".." || strings.HasPrefix(rest, "../") {
-			return fmt.Errorf("压缩包里有越界路径：%s", h.Name)
-		}
-		p := filepath.Join(dst, filepath.FromSlash(rest))
-		if !within(dst, p) {
-			return fmt.Errorf("压缩包里有越界路径：%s", h.Name)
-		}
-		// 去掉组和其他用户的写权限，保留可执行位
-		mode := os.FileMode(h.Mode).Perm()&0o755 | 0o600
-		switch h.Typeflag {
-		case tar.TypeDir:
-			if err := mkdirInstallParents(p); err != nil {
-				return err
-			}
-		case tar.TypeReg:
-			if err := mkdirInstallParents(filepath.Dir(p)); err != nil {
-				return err
-			}
-			out, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
-			if err != nil {
-				return err
-			}
-			if _, err := io.Copy(out, tr); err != nil {
-				out.Close()
-				return err
-			}
-			if err := out.Close(); err != nil {
-				return err
-			}
-			os.Chmod(p, mode)
-		case tar.TypeSymlink, tar.TypeLink:
-			target := h.Linkname
-			var resolved string
-			if h.Typeflag == tar.TypeSymlink {
-				if path.IsAbs(target) {
-					return fmt.Errorf("压缩包里有指向外部的链接：%s → %s", h.Name, target)
-				}
-				resolved = filepath.Join(filepath.Dir(p), filepath.FromSlash(target))
-			} else {
-				_, lr, _ := strings.Cut(path.Clean(target), "/")
-				resolved = filepath.Join(dst, filepath.FromSlash(lr))
-			}
-			if !within(dst, resolved) {
-				return fmt.Errorf("压缩包里有指向外部的链接：%s → %s", h.Name, target)
-			}
-			if err := mkdirInstallParents(filepath.Dir(p)); err != nil {
-				return err
-			}
-			if h.Typeflag == tar.TypeSymlink {
-				err = os.Symlink(target, p)
-			} else {
-				err = os.Link(resolved, p)
-			}
-			if err != nil {
-				return err
-			}
-		}
+	if err := extractTarSafe(tar.NewReader(gz), dst, safeExtractOptions{
+		strip:    1,
+		reserved: []string{".ferry-runtime.json"},
+	}); err != nil {
+		return err
 	}
+	return drainGzipTrailer(gz)
 }
