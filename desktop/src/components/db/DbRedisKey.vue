@@ -1,11 +1,12 @@
 <script setup lang="ts">
 // Redis 的一个键：类型、过期时间、大小；字符串直接改，哈希、列表、集合、有序集合、流一行一项，加、改、删。
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Refresh, Delete, EditPen, Plus, CopyDocument, Timer, Search } from '@element-plus/icons-vue'
 import {
   dbCall, editable, humanSize, redisTypes, rstr, ttlText, type DbConn, type RedisEdit, type RedisItem, type RedisKey, type RedisVal, type RedisValue,
 } from '../../db'
+import { formatJsonPreserve, minifyJsonPreserve } from '../../utils/jsonFormat'
 
 const props = defineProps<{ conn: DbConn; db: string; rkey: RedisKey }>()
 const emit = defineEmits<{ deleted: []; renamed: [key: RedisKey] }>()
@@ -25,7 +26,10 @@ const orig = ref('')
 const view = ref<'text' | 'json'>('text')
 const dirty = computed(() => v.value?.type === 'string' && text.value !== orig.value)
 
+let loadSeq = 0
+
 async function load(more = false) {
+  const seq = ++loadSeq
   loading.value = true
   error.value = ''
   try {
@@ -36,6 +40,7 @@ async function load(more = false) {
         offset: more ? items.value.length : 0, cursor: more ? cur?.cursor ?? '' : '',
       },
     })
+    if (seq !== loadSeq) return
     v.value = r
     items.value = more ? [...items.value, ...(r.items ?? [])] : r.items ?? []
     if (!more && r.type === 'string') {
@@ -45,12 +50,17 @@ async function load(more = false) {
       if (editable(r.value) && !text.value.includes('\n') && text.value.length < 200_000 && pretty(text.value) !== null) setView('json')
     }
   } catch (e) {
+    if (seq !== loadSeq) return
     error.value = (e as Error).message
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
 }
 onMounted(() => void load())
+onBeforeUnmount(() => {
+  loadSeq++
+  clearTimeout(mt)
+})
 
 function globOf(s: string) {
   return /[*?[]/.test(s) ? s : `*${s}*`
@@ -69,43 +79,35 @@ async function edit(e: RedisEdit, ok = '已保存'): Promise<boolean> {
 
 // ---------------------------------------------------------------- 字符串
 function pretty(s: string): string | null {
-  const t = s.trim()
-  if (!t || !'[{'.includes(t[0])) return null
-  try {
-    return JSON.stringify(JSON.parse(t), null, 2)
-  } catch {
-    return null
-  }
+  return formatJsonPreserve(s, 2, true)
 }
 const jsonOK = computed(() => pretty(text.value) !== null)
 function setView(m: 'text' | 'json') {
   if (m === 'json') {
     const p = pretty(text.value)
     if (p === null) return ElMessage.warning('不是 JSON')
-    // 原来是一行的 JSON：格式化只是为了看，存的时候再压回一行
+    // 原来是一行的 JSON：格式化只是为了看，存的时候再压回一行（纯词法保真，绝不损 64 位整数精度）
     text.value = p
   } else if (view.value === 'json' && !orig.value.includes('\n')) {
-    try { text.value = JSON.stringify(JSON.parse(text.value)) } catch { /* 改坏了就原样 */ }
+    const min = minifyJsonPreserve(text.value)
+    if (min !== null) text.value = min === minifyJsonPreserve(orig.value) ? orig.value : min
   }
   view.value = m
 }
 const dirtyJSON = computed(() => {
   if (view.value !== 'json') return dirty.value
-  try {
-    const now = orig.value.includes('\n') ? text.value : JSON.stringify(JSON.parse(text.value))
-    return now !== orig.value
-  } catch {
-    return true
-  }
+  if (orig.value.includes('\n')) return text.value !== orig.value
+  const nowMin = minifyJsonPreserve(text.value)
+  if (nowMin === null) return true
+  const origMin = minifyJsonPreserve(orig.value)
+  return nowMin !== (origMin ?? orig.value)
 })
 async function saveString() {
   let val = text.value
   if (view.value === 'json' && !orig.value.includes('\n')) {
-    try {
-      val = JSON.stringify(JSON.parse(val))
-    } catch {
-      return ElMessage.warning('JSON 格式不对')
-    }
+    const min = minifyJsonPreserve(val)
+    if (min === null) return ElMessage.warning('JSON 格式不对')
+    val = min
   }
   if (await edit({ op: 'set', value: val })) {
     orig.value = val
@@ -227,8 +229,8 @@ async function removeItem(it: RedisItem) {
   if (!op) return
   const e: RedisEdit = t.value === 'list' ? { op, index: it.i, orig: rstr(it.v!) } : { op, field: rstr(it.f!) }
   if (await edit(e, '已删除')) {
-    // 剩下只有它一项时键也没了
-    if ((v.value?.size ?? 0) <= 1) return emit('deleted')
+    // 非 Stream 类型删光最后一项时键会自动消失；Stream 的 XDEL 会保留空流键，不能误报 deleted
+    if (t.value !== 'stream' && (v.value?.size ?? 0) <= 1) return emit('deleted')
     void load()
   }
 }

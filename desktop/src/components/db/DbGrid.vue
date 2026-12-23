@@ -6,6 +6,7 @@ import { ElMessage } from 'element-plus'
 import { CaretTop, CaretBottom } from '@element-plus/icons-vue'
 import { cellText, closeOnOutside, type DbCell, type DbColumn } from '../../db'
 import { nextOverlayZIndex } from '../../overlayZIndex'
+import { formatJsonPreserve } from '../../utils/jsonFormat'
 
 const props = defineProps<{
   columns: DbColumn[]
@@ -46,7 +47,7 @@ watch(() => props.columns, (cols) => {
 // 选中的格子：added 为 true 时是新加的行
 const sel = ref<{ row: number; col: number; added: boolean } | null>(null)
 const selRows = ref<Set<number>>(new Set())
-const editing = ref<{ row: number; col: number; added: boolean; value: string } | null>(null)
+const editing = ref<{ row: number; col: number; added: boolean; value: string; touched: boolean } | null>(null)
 let editInput: HTMLTextAreaElement | null = null
 function setEditInput(el: unknown) {
   editInput = el as HTMLTextAreaElement | null
@@ -92,11 +93,13 @@ const visible = computed(() => {
 })
 const padTop = computed(() => first.value * ROW)
 const padBottom = computed(() => (total.value - last.value) * ROW)
-// 换了一批数据（翻页、刷新）：回到最上面并清理已失效的行选区、内联编辑和右键菜单
+// 换了一批数据（翻页、刷新）：回到最上面并清理已失效的行选区、内联编辑、单元格查看器与右键菜单
 watch(() => props.rows, () => {
   if (wrap.value) wrap.value.scrollTop = 0
   scrollTop.value = 0
   editing.value = null
+  viewerOpen.value = false
+  viewer.value = null
   sel.value = null
   selRows.value = new Set()
   if (menu.value) {
@@ -250,7 +253,7 @@ async function startEdit(row: number, col: number, added: boolean) {
   const v = valueOf(row, col, added)
   const text = typeof v === 'string' ? v : ''
   if (text.length > 200 || text.includes('\n')) return openViewer(row, col, added)
-  editing.value = { row, col, added, value: text }
+  editing.value = { row, col, added, value: text, touched: false }
   await nextTick()
   editInput?.focus()
   editInput?.select()
@@ -259,6 +262,8 @@ function commitEdit(setNull = false) {
   const ed = editing.value
   if (!ed) return
   editing.value = null
+  // 未做任何输入直接失焦/回车时取消编辑，避免把 NULL 或默认值静默改成空字符串
+  if (!setNull && !ed.touched) return
   const v = setNull ? null : ed.value
   const old = valueOf(ed.row, ed.col, ed.added)
   if (old === v) return
@@ -291,11 +296,12 @@ function saveViewer(setNull = false) {
 }
 function prettyJson() {
   if (!viewer.value) return
-  try {
-    viewer.value.text = JSON.stringify(JSON.parse(viewer.value.text), null, 2)
-  } catch {
+  const formatted = formatJsonPreserve(viewer.value.text, 2, false)
+  if (formatted === null) {
     ElMessage.warning('不是 JSON')
+    return
   }
+  viewer.value.text = formatted
 }
 
 async function copy(text: string) {
@@ -508,7 +514,7 @@ defineExpose({ selectedRows: () => [...selRows.value], clearSelection: () => { s
             @dblclick="startEdit(v.row, ci, v.added)"
             @contextmenu="openMenu($event, v.row, ci, v.added)"
           >
-            <textarea v-if="editing && editing.added === v.added && editing.row === v.row && editing.col === ci" :ref="setEditInput" v-model="editing.value" class="cell-input" rows="1" spellcheck="false" @keydown.stop="onEditKey" @blur="commitEdit()" />
+            <textarea v-if="editing && editing.added === v.added && editing.row === v.row && editing.col === ci" :ref="setEditInput" v-model="editing.value" class="cell-input" rows="1" spellcheck="false" @input="editing && (editing.touched = true)" @keydown.stop="onEditKey" @blur="commitEdit()" />
             <template v-else>{{ display(valueOf(v.row, ci, v.added)) }}</template>
           </td>
           <td v-if="columns.length" class="tail" aria-hidden="true" />

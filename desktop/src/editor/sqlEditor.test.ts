@@ -63,4 +63,21 @@ describe('sqlEditor lexer-aware statement splitter', () => {
       'SELECT 2',
     ])
   })
+
+  it('handles PostgreSQL / Kingbase E-escape strings and dollar-tag identifier boundaries (P2-52)', () => {
+    const pgEscape = `SELECT E'it\\'; still inside', e'back\\\\'; SELECT 2;`
+    const parts = splitStatements(pgEscape, 'postgres')
+    expect(parts.map((p) => p.sql)).toEqual([
+      `SELECT E'it\\'; still inside', e'back\\\\';`,
+      'SELECT 2;',
+    ])
+    expect(splitStatements(pgEscape, 'kingbase')).toHaveLength(2)
+
+    // a$b$c must NOT start a $b$ dollar-quoted string
+    const identDollar = `SELECT a$b$c FROM t; SELECT 2;`
+    expect(splitStatements(identDollar, 'postgres').map((p) => p.sql)).toEqual([
+      'SELECT a$b$c FROM t;',
+      'SELECT 2;',
+    ])
+  })
 })

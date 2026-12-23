@@ -1,6 +1,7 @@
 // 「数据库」：调用 ferry db …（internal/dbx）。连接、库、表、查询结果的类型和调用都在这里。
-import { reactive, ref, watch, type Ref } from 'vue'
-import { call, ferry, FerryError, isSecretKind, sessionEnv, type ErrorDetail, type Software } from './ferry'
+import { reactive, ref, type Ref } from 'vue'
+import { call, clearSessionCredential, ferry, FerryError, isSecretKind, sessionEnv, setSessionCredential, type ErrorDetail, type Software } from './ferry'
+import { queuedRequest } from './requestQueue'
 import { secretRequest, trustRequest, startTask } from './state'
 import { dbEndpoint, tcpListens, type Endpoint } from './softwareWeb'
 import { closeQueryHistory, removeQueryHistory } from './dbQueryHistory'
@@ -710,8 +711,28 @@ export async function dbCreds(from: DbFrom): Promise<DbCred> {
   return call<DbCred>(['db', 'creds'], { FERRY_DB_REQ: JSON.stringify({ via: { config: via.config, target: via.target }, cred }) })
 }
 
-/** 要用户填数据库密码 */
-export const dbPasswordRequest = ref<{ conn: DbConn; rejected: boolean; resolve: (ok: boolean) => void } | null>(null)
+export interface DbPasswordRequest {
+  conn: DbConn
+  rejected: boolean
+  resolve: (ok: boolean) => void
+  cancel?: () => void
+}
+
+/** 要用户填数据库密码（队列化管理，避免并发覆盖导致前一个 Promise 永久悬起）。 */
+export const dbPasswordRequest = queuedRequest<DbPasswordRequest>({
+  key: (r) => r.conn.id,
+  merge: (first, next) => {
+    if (next.rejected) first.rejected = true
+    const prevResolve = first.resolve
+    const nextResolve = next.resolve
+    first.resolve = (ok: boolean) => { prevResolve(ok); nextResolve(ok) }
+    const prevCancel = first.cancel
+    const nextCancel = next.cancel
+    if (nextCancel && prevCancel !== nextCancel) {
+      first.cancel = () => { prevCancel?.(); nextCancel() }
+    }
+  },
+})
 
 interface CleanupStatus { pendingCount?: number; cleanupWarning?: string }
 export const pendingCredentials = ref(0)
@@ -767,14 +788,17 @@ function reqEnv(req: DbReq, extra: Record<string, string> = {}): Record<string, 
   return { FERRY_DB_REQ: JSON.stringify(req), ...extra }
 }
 
-/** 弹出主机公钥核对、SSH 密码框：处理好了（retry 被调用）为 true；框都关了也没处理为 false。 */
-function ask<T extends { retry?: () => void }>(r: Ref<T | null>, item: T): Promise<boolean> {
+/** 弹出主机公钥核对、SSH 密码框：处理好了（retry 被调用）为 true；未完成被关闭/取消（cancel 被调用）为 false。 */
+function ask<T extends { retry?: () => void; cancel?: () => void }>(r: Ref<T | null>, item: T): Promise<boolean> {
   return new Promise((resolve) => {
     let settled = false
-    const stop = watch(r, (v) => {
-      if (v === null) setTimeout(() => { if (!settled) { settled = true; stop(); resolve(false) } }, 300)
-    })
-    item.retry = () => { if (!settled) { settled = true; stop(); resolve(true) } }
+    const finish = (ok: boolean) => {
+      if (settled) return
+      settled = true
+      resolve(ok)
+    }
+    item.retry = () => finish(true)
+    item.cancel = () => finish(false)
     r.value = item
   })
 }
@@ -789,7 +813,11 @@ async function withRetry<T>(conn: DbConn | undefined, run: () => Promise<T>, tri
       const d = e.detail
       if (conn && (d?.kind === 'db-password-required' || d?.kind === 'db-password-rejected')) {
         const passwordConn = dbConns.value.find(c => c.id === d.id) ?? conn
-        const ok = await new Promise<boolean>((resolve) => { dbPasswordRequest.value = { conn: passwordConn, rejected: d.kind === 'db-password-rejected', resolve } })
+        const ok = await new Promise<boolean>((resolve) => {
+          let settled = false
+          const finish = (v: boolean) => { if (!settled) { settled = true; resolve(v) } }
+          dbPasswordRequest.value = { conn: passwordConn, rejected: d.kind === 'db-password-rejected', resolve: finish, cancel: () => finish(false) }
+        })
         if (!ok) throw new FerryError('没有填密码', d)
         continue
       }
@@ -800,7 +828,7 @@ async function withRetry<T>(conn: DbConn | undefined, run: () => Promise<T>, tri
         continue
       }
       if (via && d && isSecretKind(d.kind)) {
-        const ok = await ask(secretRequest as Ref<{ detail: ErrorDetail; config: string; retry?: () => void } | null>, { detail: d as ErrorDetail, config: via.config })
+        const ok = await ask(secretRequest as Ref<{ detail: ErrorDetail; config: string; retry?: () => void; cancel?: () => void } | null>, { detail: d as ErrorDetail, config: via.config })
         if (!ok) throw e
         continue
       }
@@ -954,8 +982,12 @@ export async function saveDbConn(c: Partial<DbConn>, password?: string, aiPasswo
   connGeneration++
   pendingCredentials.value = pendingCount ?? 0
   dbConns.value = [...dbConns.value.filter(item => item.id !== saved.id), saved]
-  if (password && !saved.savePassword) sessionEnv[passwordEnv(saved.id)] = password
-  else delete sessionEnv[passwordEnv(saved.id)]
+  if (password !== undefined) {
+    if (password && !saved.savePassword) setSessionCredential(passwordEnv(saved.id), password)
+    else clearSessionCredential(passwordEnv(saved.id))
+  } else if (saved.savePassword) {
+    clearSessionCredential(passwordEnv(saved.id))
+  }
   delete dbOpened[saved.id]
   forgetDbs(saved.id)
   invalidateDbTables(saved.id)
@@ -984,7 +1016,7 @@ export async function removeDbConn(id: string) {
   dbConns.value = dbConns.value.filter(item => item.id !== id)
   delete dbOpened[id]
   forgetDbs(id)
-  delete sessionEnv[passwordEnv(id)]
+  clearSessionCredential(passwordEnv(id))
   invalidateDbTables(id)
   let warning: string | undefined
   try { removeQueryHistory(id) } catch { warning = '查询历史或草稿未完全清除，请检查本地存储' }
@@ -1121,10 +1153,20 @@ export const exportLabels: Record<ExportKind, string> = {
   struct: '导出结构（建表语句）',
   dump: '导出结构和数据',
 }
+/** 各引擎默认模式名（SQL Server 为 dbo，达梦为当前登录用户大写形式，PostgreSQL / 金仓为 public）。 */
+export function defaultSchemaOf(conn: Pick<DbConn, 'kind' | 'user'>): string {
+  if (conn.kind === 'sqlserver') return 'dbo'
+  if (conn.kind === 'dm') {
+    const u = conn.user?.trim() || 'SYSDBA'
+    return u.length > 2 && u.startsWith('"') && u.endsWith('"') ? u.slice(1, -1) : u.toUpperCase()
+  }
+  return 'public'
+}
+
 export async function exportTo(conn: DbConn, db: string, what: { schema?: string; table?: string }, kind: ExportKind, browse: Pick<DbReq, 'where' | 'filters' | 'sorts'> = {}) {
   const { pickSaveFile, reveal } = await import('./platform')
   const { ElMessage } = await import('element-plus')
-  const base = what.table || (what.schema && what.schema !== 'public' ? `${db}.${what.schema}` : db) || conn.name
+  const base = what.table || (what.schema && what.schema !== defaultSchemaOf(conn) ? `${db}.${what.schema}` : db) || conn.name
   const ext = kind === 'csv' || kind === 'csv-null' ? 'csv' : 'sql'
   const suffix = kind === 'struct' ? '_结构' : kind === 'dump' ? '_结构和数据' : ''
   const out = await pickSaveFile(`导出 ${base}`, `${base}${suffix}.${ext}`, ext === 'csv' ? 'CSV 表格' : 'SQL 文件', [ext])

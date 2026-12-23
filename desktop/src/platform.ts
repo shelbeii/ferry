@@ -65,7 +65,7 @@ export function spawnFerry(
       return true
     },
     post: (op, fields) => {
-      if (pending.has(id)) srv.send({ ...fields, id, op }).catch((e) => onErr(String(e)))
+      if (pending.has(id)) srv.send({ id, op, ...fields }).catch((e) => onErr(String(e)))
     },
   }
 }
@@ -200,10 +200,17 @@ function bridgeServer(): Server {
     }),
   }
   let opened!: () => void
-  const ready = new Promise<void>((r) => (opened = r))
+  let failReady!: (e: unknown) => void
+  let readySettled = false
+  const ready = new Promise<void>((res, rej) => {
+    opened = res
+    failReady = rej
+  })
+  ready.catch(() => {})
   ;(async () => {
     try {
       const res = await bridge('/events', {})
+      readySettled = true
       opened()
       const reader = res.body!.pipeThrough(new TextDecoderStream()).getReader()
       let buf = ''
@@ -221,7 +228,10 @@ function bridgeServer(): Server {
       lost(srv, '开发桥接断开')
     } catch (e) {
       if (bridgeSrv === srv) bridgeSrv = undefined
-      opened()
+      if (!readySettled) {
+        readySettled = true
+        failReady(e)
+      }
       lost(srv, `开发桥接不可用：${e}（先运行 node scripts/dev-bridge.mjs）`)
     }
   })()

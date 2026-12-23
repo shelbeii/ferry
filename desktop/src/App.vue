@@ -8,7 +8,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import { isTauri } from './platform'
 import { call, FerryError, type Connection, type Inspect, type SELinuxStatus } from './ferry'
 import type { PaletteItem } from './commandPalette'
-import { appSecretsRequest, connectionsPath as connPath, CONN_PREFIX, formatConnectionTip, pageTerminals, loadTaskHistory, selinuxRequest, selinuxTick } from './state'
+import { appSecretsRequest, connectionsPath as connPath, CONN_PREFIX, formatConnectionTip, pageTerminals, loadTaskHistory, selinuxRequest, selinuxTick, type SELinuxRequest } from './state'
 import { projects, currentPath, loadProjects, addProject, removeProject, relocateProject, selectProject, connGen, hangupConnection, tasks, drawerOpen, browserOpen, browserRequest, localRequest, trustRequest, trustedTick, secretRequest, busyRequest, settingsRequest, onboardingRequest, appSettings, settingsInfo, terminals, terminalShown, terminalHeight, connections, loadConnections, projectSummary, projectTraits, uiPref, setUiPref } from './state'
 import ProjectScene from './components/ProjectScene.vue'
 import { complete, coverageLabel, useCoverageClock } from './projectCoverage'
@@ -310,22 +310,19 @@ function onBusyRetry() {
   completeRequest(request)
   request.retry()
 }
-function onSELinuxUpdated(st: SELinuxStatus) {
-  const request = selinuxRequest.value
+function onSELinuxUpdated(request: SELinuxRequest | null, st: SELinuxStatus) {
   if (request) {
     completeRequest(request)
     request.onUpdated?.(st)
   }
   selinuxTick.value++
 }
-function onSELinuxRetry() {
-  const request = selinuxRequest.value
+function onSELinuxRetry(request: SELinuxRequest | null) {
   if (!request) return
   completeRequest(request)
   request.retry?.()
 }
-function onSELinuxEditRetry() {
-  const request = selinuxRequest.value
+function onSELinuxEditRetry(request: SELinuxRequest | null) {
   if (!request) return
   completeRequest(request)
   request.editRetry?.()
@@ -717,15 +714,16 @@ async function moveConfig(path: string) {
     <SELinuxDialog
       v-if="selinuxRequest && (selinuxRequest.config || current)"
       :key="requestKey(selinuxRequest)"
+      :request="selinuxRequest"
       :config="selinuxRequest.config || current!.path"
       :target="selinuxRequest.target"
       :block="selinuxRequest.block"
       :status="selinuxRequest.status"
       :retry="selinuxRequest.retry"
       :edit-retry="selinuxRequest.editRetry"
-      @updated="onSELinuxUpdated"
-      @retry="onSELinuxRetry"
-      @edit-retry="onSELinuxEditRetry"
+      @updated="(st, req) => onSELinuxUpdated(req ?? selinuxRequest, st)"
+      @retry="(req) => onSELinuxRetry(req ?? selinuxRequest)"
+      @edit-retry="(req) => onSELinuxEditRetry(req ?? selinuxRequest)"
       @close="selinuxRequest = null"
     />
   </el-container>

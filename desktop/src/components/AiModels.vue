@@ -49,6 +49,8 @@ const blank = (): AiModel => ({
 })
 const draft = reactive<AiModel>(blank())
 const draftKey = ref('')
+const draftKeyDeleted = ref(false)
+const draftHasKey = computed(() => !!draft.id && !draftKeyDeleted.value && hasKey(draft.id))
 const testing = ref(false)
 const testResult = ref<{ ok: boolean; msg: string }>()
 
@@ -123,6 +125,7 @@ function openEdit(i: number) {
   levelsCustom.value = !!own?.length
   levelRows.value = own?.length ? own.map((l) => ({ ...l })) : defaultLevels(draft)
   draftKey.value = ''
+  draftKeyDeleted.value = false
   testResult.value = undefined
   editing.value = true
 }
@@ -158,7 +161,11 @@ function saveEdit() {
   if (draftKey.value.trim()) {
     pendingKeys[draft.id] = draftKey.value.trim()
     pendingDeletes.delete(draft.id)
+  } else if (draftKeyDeleted.value && draft.id) {
+    delete pendingKeys[draft.id]
+    pendingDeletes.add(draft.id)
   }
+  draftKeyDeleted.value = false
   editing.value = false
 }
 
@@ -176,8 +183,7 @@ async function remove(i: number) {
 }
 
 function deleteDraftKey() {
-  delete pendingKeys[draft.id]
-  pendingDeletes.add(draft.id)
+  draftKeyDeleted.value = true
   draftKey.value = ''
 }
 
@@ -193,9 +199,9 @@ async function test() {
     FERRY_AI_EFFORT: draftEffort.value,
     FERRY_AI_THINKING: draft.thinking,
   }
-  const key = draftKey.value.trim() || (draft.id ? pendingKeys[draft.id] : '')
+  const key = draftKey.value.trim() || (!draftKeyDeleted.value && draft.id ? pendingKeys[draft.id] : '')
   if (key) env.FERRY_AI_KEY = key
-  else if (draft.id && !pendingDeletes.has(draft.id)) env.FERRY_AI_MODEL_ID = draft.id
+  else if (!draftKeyDeleted.value && draft.id && !pendingDeletes.has(draft.id)) env.FERRY_AI_MODEL_ID = draft.id
   try {
     const r = await call<{ reply: string; model: string; seconds: number }>(['ai-test'], env)
     if (sequence !== testSequence) return
@@ -207,7 +213,7 @@ async function test() {
   }
 }
 let testSequence = 0
-watch(() => [editing.value, JSON.stringify(draft), draftKey.value], () => { testSequence++; testing.value = false; testResult.value = undefined }, { flush: 'sync' })
+watch(() => [editing.value, JSON.stringify(draft), draftKey.value, draftKeyDeleted.value], () => { testSequence++; testing.value = false; testResult.value = undefined }, { flush: 'sync' })
 
 function getSecretChanges() { return aiSecretChanges(pendingKeys, pendingDeletes) }
 function acceptSecretChanges() {
@@ -272,9 +278,9 @@ defineExpose({ getSecretChanges, acceptSecretChanges })
               type="password"
               show-password
               class="mono"
-              :placeholder="draft.id && hasKey(draft.id) ? '已保存（填写则替换）' : '保存在系统凭据库'"
+              :placeholder="draftHasKey ? '已保存（填写则替换）' : '保存在系统凭据库'"
             />
-            <GlassButton v-if="draft.id && hasKey(draft.id)" @click="deleteDraftKey">删除</GlassButton>
+            <GlassButton v-if="draftHasKey" @click="deleteDraftKey">删除</GlassButton>
           </div>
         </el-form-item>
         <el-form-item v-if="draft.provider === 'openai'" label="思考参数">

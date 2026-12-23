@@ -68,3 +68,113 @@ export function edgeScrollSpeed(
   }
   return 0
 }
+
+export interface RenameableDbTab {
+  key: string
+  rev?: number
+  kind: string
+  conn: { id: string }
+  db: string
+  schema?: string
+  table?: string
+  title: string
+  view?: boolean
+}
+
+export interface RenameDbTabsResult<T extends RenameableDbTab> {
+  changed: boolean
+  tabs: T[]
+  active: string
+  evictedKeys: string[]
+  refreshedKeys: string[]
+  migrated: Array<{ oldKey: string; newKey: string }>
+}
+
+/**
+ * 两阶段迁移改名后的表/设计标签：
+ * Pass 1 先剔除所有会被旧表标签取代的目标 key 冲突标签；
+ * Pass 2 使用调用方提供的单调递增 nextRev 迁入匹配旧表标签，并对未被迁移取代的同名陈旧目标标签（如设计器改名或原旧表未打开时遗留的 t:...:new / g:...:new）原地递增 rev 强制重挂载。
+ */
+export function renameDbTabs<T extends RenameableDbTab>(
+  tabs: readonly T[],
+  active: string,
+  loadedTabs: Set<string>,
+  opts: {
+    connId: string
+    db: string
+    schema?: string
+    oldTable: string
+    newTable: string
+    excludeKey?: string
+    view?: boolean
+    nextRev: () => number
+  },
+): RenameDbTabsResult<T> {
+  const normSchema = opts.schema ?? ''
+  const targetTableKey = `t:${opts.connId}:${opts.db}:${normSchema}:${opts.newTable}`
+  const targetDesignKey = `g:${opts.connId}:${opts.db}:${normSchema}:${opts.newTable}`
+  const matching = new Set(
+    tabs.filter(
+      (t) =>
+        t.key !== opts.excludeKey &&
+        t.conn.id === opts.connId &&
+        t.db === opts.db &&
+        (t.schema ?? '') === normSchema &&
+        t.table === opts.oldTable &&
+        (t.kind === 'table' || t.kind === 'design'),
+    ),
+  )
+  const matchingTargetKeys = new Set<string>()
+  for (const t of matching) {
+    matchingTargetKeys.add(t.kind === 'table' ? targetTableKey : targetDesignKey)
+  }
+  const evictedKeys: string[] = []
+  const kept: T[] = []
+  for (const t of tabs) {
+    if (!matching.has(t) && matchingTargetKeys.has(t.key)) {
+      evictedKeys.push(t.key)
+      loadedTabs.delete(t.key)
+      continue
+    }
+    kept.push(t)
+  }
+  let nextActive = active
+  const refreshedKeys: string[] = []
+  const migrated: Array<{ oldKey: string; newKey: string }> = []
+  const nextTabs = kept.map((t) => {
+    if (matching.has(t)) {
+      const oldKey = t.key
+      const newKey = t.kind === 'table' ? targetTableKey : targetDesignKey
+      const replaced: T = {
+        ...t,
+        key: newKey,
+        rev: opts.nextRev(),
+        table: opts.newTable,
+        title: t.kind === 'design' ? `设计 ${opts.newTable}` : opts.newTable,
+        ...(t.kind === 'table' && opts.view !== undefined ? { view: opts.view } : {}),
+      }
+      if (nextActive === oldKey) nextActive = newKey
+      if (loadedTabs.has(oldKey) || nextActive === newKey) {
+        loadedTabs.delete(oldKey)
+        loadedTabs.add(newKey)
+      }
+      migrated.push({ oldKey, newKey })
+      return replaced
+    }
+    // 同名目标标签已存在但对应旧表标签未打开或被 excludeKey 排除（如 DbDesign 保存改名）：原地递增 rev 强制销毁重建，防止沿用已删旧表数据或错误 view 标记
+    if (t.key !== opts.excludeKey && (t.key === targetTableKey || t.key === targetDesignKey)) {
+      refreshedKeys.push(t.key)
+      return {
+        ...t,
+        rev: opts.nextRev(),
+        ...(t.kind === 'table' && opts.view !== undefined ? { view: opts.view } : {}),
+      }
+    }
+    return t
+  })
+  if (!migrated.length && !refreshedKeys.length) {
+    return { changed: false, tabs: tabs.slice(), active, evictedKeys: [], refreshedKeys: [], migrated: [] }
+  }
+  if (nextActive) loadedTabs.add(nextActive)
+  return { changed: true, tabs: nextTabs, active: nextActive, evictedKeys, refreshedKeys, migrated }
+}

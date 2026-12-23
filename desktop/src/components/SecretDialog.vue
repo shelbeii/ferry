@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { ElMessage } from 'element-plus'
-import { call, clearSessionCredential, setSessionCredential, type ErrorDetail } from '../ferry'
+import { call, clearSessionCredential, setOneShotCredential, setSessionCredential, type ErrorDetail } from '../ferry'
 import { useInteractionScope } from '../interactionScope'
 
 const props = defineProps<{ detail: ErrorDetail; config: string }>()
@@ -12,6 +12,7 @@ const captureContext = useInteractionScope(() => visible.value)
 const value = ref('')
 const remember = ref(false)
 const saving = ref(false)
+let settled = false
 const error = ref('')
 
 const isPassphrase = computed(() => props.detail.kind.startsWith('passphrase'))
@@ -21,7 +22,7 @@ const rejected = computed(() => props.detail.kind.endsWith('-rejected'))
 const title = computed(() => isMFA.value ? '二次验证（MFA / TOTP）' : isSudo.value ? 'sudo 密码' : isPassphrase.value ? '私钥密码' : '服务器登录密码')
 
 async function submit() {
-  if (!value.value || saving.value) return
+  if (!value.value || saving.value || settled || !visible.value) return
   const current = captureContext()
   const detail = props.detail, secret = value.value
   saving.value = true
@@ -37,10 +38,14 @@ async function submit() {
       clearSessionCredential(detail.env ?? '')
       if (result.passwordless) ElMessage.info('服务器未要求 sudo 密码')
       else ElMessage.success('已保存到系统凭据库')
+    } else if (isMFA.value && detail.env) {
+      // MFA 一次性验证码仅用于紧接着的这一次重试，绝不驻留 sessionEnv 或写入凭据库
+      setOneShotCredential(detail.env, secret)
     } else if (detail.env) {
-      // 只在本次运行期间记住（MFA 一次性验证码绝不写入凭据库）
+      // 只在本次运行期间记住
       setSessionCredential(detail.env, secret)
     }
+    settled = true
     visible.value = false
     emit('done')
   } catch (e) {
@@ -58,7 +63,7 @@ async function submit() {
       type="error"
       :closable="false"
       show-icon
-      :title="isSudo ? 'sudo 拒绝了这个密码，请重新输入' : isPassphrase ? '私钥密码不正确，请重新输入' : '服务器拒绝了这个密码，请重新输入'"
+      :title="isMFA ? '服务器拒绝了这个验证码，请重新输入' : isSudo ? 'sudo 拒绝了这个密码，请重新输入' : isPassphrase ? '私钥密码不正确，请重新输入' : '服务器拒绝了这个密码，请重新输入'"
       class="mb"
     />
     <p>{{ detail.prompt }}</p>

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { edgeScrollSpeed, moveTab, resolveTabDropIndex, type TabSpan } from './dbTabs'
+import { edgeScrollSpeed, moveTab, renameDbTabs, resolveTabDropIndex, type RenameableDbTab, type TabSpan } from './dbTabs'
 
 function layout(widths: readonly number[]): TabSpan[] {
   let left = 0
@@ -73,5 +73,75 @@ describe('edgeScrollSpeed', () => {
     expect(edgeScrollSpeed(300, 100, 500, 36, 12)).toBe(0)
     expect(edgeScrollSpeed(482, 100, 500, 36, 12)).toBe(6)
     expect(edgeScrollSpeed(500, 100, 500, 36, 12)).toBe(12)
+  })
+})
+
+describe('renameDbTabs', () => {
+  it('keeps renamed active tab loaded when [old, new] order evicts conflicting target tab', () => {
+    let rev = 1
+    const oldKey = 't:c1:app::old_tbl'
+    const newKey = 't:c1:app::new_tbl'
+    const tabs: RenameableDbTab[] = [
+      { key: oldKey, kind: 'table', conn: { id: 'c1' }, db: 'app', table: 'old_tbl', title: 'old_tbl' },
+      // 模拟冲突标签之前曾改名过（rev === 1）
+      { key: newKey, rev: 1, kind: 'table', conn: { id: 'c1' }, db: 'app', table: 'new_tbl', title: 'new_tbl' },
+    ]
+    const loaded = new Set<string>([oldKey, newKey])
+    const res = renameDbTabs(tabs, oldKey, loaded, {
+      connId: 'c1',
+      db: 'app',
+      oldTable: 'old_tbl',
+      newTable: 'new_tbl',
+      nextRev: () => ++rev,
+    })
+    expect(res.changed).toBe(true)
+    expect(res.tabs).toHaveLength(1)
+    expect(res.tabs[0].key).toBe(newKey)
+    expect(res.tabs[0].table).toBe('new_tbl')
+    // 单调递增 rev 绝不与被淘汰标签的 rev=1 撞车
+    expect(res.tabs[0].rev).toBe(2)
+    expect(res.active).toBe(newKey)
+    expect(loaded.has(newKey)).toBe(true)
+    expect(loaded.has(oldKey)).toBe(false)
+    expect(res.evictedKeys).toEqual([newKey])
+    expect(res.migrated).toEqual([{ oldKey, newKey }])
+  })
+
+  it('refreshes stale pre-existing target tabs in place when oldTable tab is absent or excluded', () => {
+    let rev = 10
+    const oldDesignKey = 'g:c1:app::a'
+    const staleTableKey = 't:c1:app::b'
+    const staleDesignKey = 'g:c1:app::b'
+    const tabs: RenameableDbTab[] = [
+      { key: oldDesignKey, kind: 'design', conn: { id: 'c1' }, db: 'app', table: 'a', title: '设计 a' },
+      { key: staleTableKey, rev: 1, kind: 'table', conn: { id: 'c1' }, db: 'app', table: 'b', title: 'b', view: false },
+      { key: staleDesignKey, rev: 2, kind: 'design', conn: { id: 'c1' }, db: 'app', table: 'b', title: '设计 b' },
+    ]
+    const loaded = new Set<string>([oldDesignKey, staleTableKey])
+    // 模拟 DbDesign 保存改名（excludeKey 排除 g:...:a，且 t:...:a 未打开）
+    const res = renameDbTabs(tabs, oldDesignKey, loaded, {
+      connId: 'c1',
+      db: 'app',
+      oldTable: 'a',
+      newTable: 'b',
+      excludeKey: oldDesignKey,
+      view: false,
+      nextRev: () => ++rev,
+    })
+    expect(res.changed).toBe(true)
+    expect(res.refreshedKeys).toEqual([staleTableKey, staleDesignKey])
+    expect(res.tabs.find((t) => t.key === staleTableKey)?.rev).toBe(11)
+    expect(res.tabs.find((t) => t.key === staleDesignKey)?.rev).toBe(12)
+
+    // 模拟树上把视图 v1 重命名覆盖原普通表 b（更新 view: true 并递增 rev）
+    const resView = renameDbTabs(
+      [{ key: staleTableKey, rev: 11, kind: 'table', conn: { id: 'c1' }, db: 'app', table: 'b', title: 'b', view: false }],
+      staleTableKey,
+      new Set([staleTableKey]),
+      { connId: 'c1', db: 'app', oldTable: 'v1', newTable: 'b', view: true, nextRev: () => ++rev },
+    )
+    expect(resView.changed).toBe(true)
+    expect(resView.tabs[0].view).toBe(true)
+    expect(resView.tabs[0].rev).toBe(13)
   })
 })

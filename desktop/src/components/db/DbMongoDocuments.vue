@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { CopyDocument, Delete, EditPen, Plus, Refresh, Search } from '@element-plus/icons-vue'
 import { dbCall, dbRun, type DbConn, type MongoIndexInfo, type MongoResult, type MongoWriteResult } from '../../db'
@@ -39,6 +39,14 @@ const editor = reactive({
   doc: '{\n  \n}',
   busy: false,
 })
+const editLoading = ref(false)
+let editSeq = 0
+let disposed = false
+
+function invalidateEdit() {
+  editSeq++
+  editLoading.value = false
+}
 
 function extractIdObject(rawJson: string): string | null {
   try {
@@ -73,6 +81,7 @@ async function load(
   path = offsets.value,
 ) {
   if (busy.value) return
+  invalidateEdit()
   busy.value = true
   error.value = ''
   const r = dbRun<MongoResult>(props.conn, 'mongo-find', props.db, {
@@ -115,21 +124,55 @@ function stop() {
 }
 
 function openInsert() {
+  invalidateEdit()
   editor.mode = 'insert'
   editor.filter = ''
   editor.doc = '{\n  \n}'
   editor.open = true
 }
 
-function openEdit(rawJson: string) {
-  const idFilter = extractIdObject(rawJson)
+async function openEdit(d: { json: string; cut?: boolean }) {
+  if (d.cut) {
+    ElMessage.warning('预览已截断，暂不支持原地编辑')
+    return
+  }
+  const idFilter = extractIdObject(d.json)
   if (!idFilter) {
     ElMessage.warning('无法从该文档中解析 _id，暂不支持原地编辑')
     return
   }
+  let fullJson = d.json
+  if (appliedProj.value.trim()) {
+    if (editLoading.value) return
+    const seq = ++editSeq
+    editLoading.value = true
+    try {
+      const res = await dbCall<MongoResult>(props.conn, 'mongo-find', props.db, {
+        table: props.collection,
+        mongo: { filter: idFilter, limit: 1 },
+      })
+      if (disposed || seq !== editSeq) return
+      const full = res.documents?.[0]
+      if (!full) {
+        ElMessage.warning('未找到该文档，可能已被删除')
+        return
+      }
+      if (full.cut) {
+        ElMessage.warning('完整文档过大被截断，暂不支持在投影视图下原地替换编辑')
+        return
+      }
+      fullJson = full.json
+    } catch (err) {
+      if (!disposed && seq === editSeq) ElMessage.error((err as Error).message)
+      return
+    } finally {
+      if (!disposed && seq === editSeq) editLoading.value = false
+    }
+  }
+  if (disposed) return
   editor.mode = 'replace'
   editor.filter = idFilter
-  editor.doc = rawJson
+  editor.doc = fullJson
   editor.open = true
 }
 
@@ -158,8 +201,12 @@ async function saveDoc() {
   }
 }
 
-async function deleteDoc(rawJson: string) {
-  const idFilter = extractIdObject(rawJson)
+async function deleteDoc(d: { json: string; cut?: boolean }) {
+  if (d.cut) {
+    ElMessage.warning('预览已截断，无法安全解析 _id 删除')
+    return
+  }
+  const idFilter = extractIdObject(d.json)
   if (!idFilter) {
     ElMessage.warning('无法解析文档 _id')
     return
@@ -248,6 +295,7 @@ async function dropIndex(name: string) {
 }
 
 function switchTab(nextTab: 'docs' | 'indexes') {
+  invalidateEdit()
   tab.value = nextTab
   if (nextTab === 'indexes' && !indexes.value.length) void loadIndexes()
 }
@@ -265,8 +313,17 @@ async function exportJSON() {
   }, { FERRY_DB_REQ: JSON.stringify({ table: props.collection, mongo: { filter: currentFilter }, out }) })
 }
 
+watch(() => [props.conn.id, props.db, props.collection], () => {
+  invalidateEdit()
+  editor.open = false
+})
+
 onMounted(() => void load())
-onBeforeUnmount(() => cancel?.())
+onBeforeUnmount(() => {
+  disposed = true
+  invalidateEdit()
+  cancel?.()
+})
 defineExpose({ reload: () => (tab.value === 'indexes' ? loadIndexes() : load()) })
 </script>
 
@@ -280,7 +337,7 @@ defineExpose({ reload: () => (tab.value === 'indexes' ? loadIndexes() : load()) 
       <template v-if="tab === 'docs'">
         <el-button size="small" type="primary" :icon="Search" :loading="busy" @click="runQuery">查询</el-button>
         <el-button v-if="busy" size="small" type="danger" @click="stop">停止</el-button>
-        <el-button size="small" :icon="Plus" :disabled="ro || busy" @click="openInsert">新建文档</el-button>
+        <el-button size="small" :icon="Plus" :disabled="ro || busy || editLoading" @click="openInsert">新建文档</el-button>
         <el-select v-model="pageSize" size="small" style="width: 96px" @change="runQuery">
           <el-option :value="25" label="25 条/页" />
           <el-option :value="50" label="50 条/页" />
@@ -317,8 +374,8 @@ defineExpose({ reload: () => (tab.value === 'indexes' ? loadIndexes() : load()) 
             <span class="doc-sum mono">{{ docSummary(d.json) }}</span>
             <span style="flex: 1" />
             <el-button link size="small" :icon="CopyDocument" @click.stop="copyDoc(d.json)">复制</el-button>
-            <el-button v-if="!ro && !d.cut" link size="small" :icon="EditPen" @click.stop="openEdit(d.json)">编辑</el-button>
-            <el-button v-if="!ro" link size="small" type="danger" :icon="Delete" @click.stop="deleteDoc(d.json)">删除</el-button>
+            <el-button v-if="!ro && !d.cut" link size="small" :icon="EditPen" :disabled="editLoading" @click.stop="openEdit(d)">编辑</el-button>
+            <el-button v-if="!ro && !d.cut" link size="small" type="danger" :icon="Delete" @click.stop="deleteDoc(d)">删除</el-button>
           </header>
           <pre v-if="!collapsed[i]">{{ d.json }}</pre>
           <span v-if="d.cut" class="cut">预览已截断，完整内容请导出查看。</span>

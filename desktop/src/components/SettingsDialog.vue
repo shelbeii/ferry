@@ -15,6 +15,7 @@ import NotifyChannels from './NotifyChannels.vue'
 import DnsKeys from './DnsKeys.vue'
 import CliMcp from './CliMcp.vue'
 import { appSettings, applyTheme, dropTasks, taskHistoryWarning, loadSettings, loadTaskHistory, onboardingRequest, saveSettings, settingsInfo, settingsRequest, startTask, tasks } from '../state'
+import { refreshDbOpened } from '../db'
 import { appIconPath } from '../appIcon'
 import { THEMES } from '../theme'
 import { normalizeAiStreamEffect } from '../aiStreamEffect'
@@ -784,13 +785,14 @@ async function deleteSecret(e: SecretEntry) {
 
 async function forgetSessionCredentials() {
   try {
-    await ElMessageBox.confirm('清除这次输入的 SSH、私钥和 sudo 密码？正在执行的操作会继续，之后的新操作需要重新连接。', '清除临时凭据', { type: 'warning' })
+    await ElMessageBox.confirm('清除这次输入的 SSH、私钥、sudo 和数据库临时密码？正在执行的操作会继续，之后的新操作需要重新认证。', '清除临时凭据', { type: 'warning' })
   } catch {
     return
   }
-  for (const key of sessionCredentialKeys) clearSessionCredential(key)
+  for (const key of [...sessionCredentialKeys]) clearSessionCredential(key)
   try {
     await call(['secret', 'forget-session'])
+    void refreshDbOpened().catch(() => {})
     ElMessage.success('已清除临时凭据')
   } catch (err) {
     ElMessage.error((err as Error).message)

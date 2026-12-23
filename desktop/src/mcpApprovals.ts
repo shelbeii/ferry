@@ -58,11 +58,44 @@ export function dbSqlSignature(r: McpDbApprovalLike): string {
   return `${r.session}\0${r.dbKind}\0${norm}`
 }
 
-/** 是否允许参与「5 分钟内同连接相同 SQL 自动放行」（高危语句永远禁止）。 */
+/** 提取单库或多库请求的规范化目标列表，用于把自动放行严格绑定到具体数据库目标。 */
+export function dbGrantTargets(r: McpDbApprovalLike): Array<{ db: string; database: string }> {
+  if (r.dbTargets !== undefined) {
+    if (r.dbTargets.length === 0) return []
+    const out: Array<{ db: string; database: string }> = []
+    for (const t of r.dbTargets) {
+      const db = (t.db ?? '').trim()
+      if (!db) return []
+      out.push({ db, database: (t.database ?? '').trim().toLowerCase() })
+    }
+    return out
+  }
+  const db = (r.db ?? '').trim()
+  if (!db) return []
+  return [{ db, database: (r.database ?? '').trim().toLowerCase() }]
+}
+
+/** 计算 5 分钟自动放行的目标绑定授权键：严格绑定 (session, dbKind, db, database, normSQL)。 */
+export function dbSqlGrantKeys(r: McpDbApprovalLike): string[] {
+  if (r.action !== 'db-exec' || !r.session || !r.dbKind) return []
+  const norm = normalizeDbStmts(r.dbKind, r.stmts)
+  if (!norm) return []
+  const targets = dbGrantTargets(r)
+  if (targets.length === 0) return []
+  return targets.map((t) => `${r.session}\0${r.dbKind}\0${t.db}\0${t.database}\0${norm}`)
+}
+
+/** 是否允许参与「5 分钟内同连接相同 SQL 自动放行」（高危语句永远禁止，且必须绑定明确目标库）。 */
 export function canAutoApproveSameSql(r: McpDbApprovalLike): boolean {
   if (r.action !== 'db-exec') return false
   if (r.danger) return false
-  return dbSqlSignature(r) !== ''
+  return dbSqlGrantKeys(r).length > 0
+}
+
+/** 单目标或多目标操作的服务器展示文案（多目标 deploy 完整列出全部目标）。 */
+export function targetDisplayOf(r: { target?: string; targets?: readonly string[] }): string {
+  if (r.targets && r.targets.length > 1) return r.targets.join('、')
+  return r.targets?.[0] || r.target || ''
 }
 
 /** 是否是带多库目标清单的批量改库请求。 */
@@ -102,24 +135,29 @@ export class SameSqlGrantStore {
     }
   }
 
-  /** 为非高危 db-exec 请求登记 5 分钟内相同 SQL 自动放行；高危或无效请求直接返回 false。 */
+  /** 为非高危 db-exec 请求的已批准目标库登记 5 分钟内相同 SQL 自动放行；高危或无效请求直接返回 false。 */
   grant(r: McpDbApprovalLike, now = Date.now()): boolean {
-    if (!canAutoApproveSameSql(r)) return false
-    const sig = dbSqlSignature(r)
-    if (!sig || !r.session) return false
+    if (!canAutoApproveSameSql(r) || !r.session) return false
+    const keys = dbSqlGrantKeys(r)
+    if (keys.length === 0) return false
     this.prune(now)
-    this.grants.set(sig, { session: r.session, expiresAt: now + this.ttlMs })
+    const expiresAt = now + this.ttlMs
+    for (const key of keys) {
+      this.grants.set(key, { session: r.session, expiresAt })
+    }
     return true
   }
 
-  /** 检查请求是否命中有效授权（高危请求永远返回 false）。 */
+  /** 检查请求涉及的全部目标库是否均命中有效授权（高危请求或任何未授权目标库均返回 false）。 */
   hasValid(r: McpDbApprovalLike, now = Date.now()): boolean {
     this.prune(now)
     if (!canAutoApproveSameSql(r)) return false
-    const sig = dbSqlSignature(r)
-    if (!sig) return false
-    const entry = this.grants.get(sig)
-    return !!entry && entry.expiresAt > now
+    const keys = dbSqlGrantKeys(r)
+    if (keys.length === 0) return false
+    return keys.every((key) => {
+      const entry = this.grants.get(key)
+      return !!entry && entry.expiresAt > now
+    })
   }
 
   /** 吊销某个 MCP 会话下的全部短时授权（拉黑或解封/断开时调用）。 */

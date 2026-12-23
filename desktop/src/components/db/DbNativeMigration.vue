@@ -84,6 +84,18 @@ const request = computed<DbNativeMigrationOptions | null>(() => {
     }) : undefined }
 })
 
+let checkSeq = 0
+
+function resetPlan() {
+  checkSeq++
+  checking.value = false
+  plan.value = null
+  problem.value = ''
+  remedy.value = null
+  remedyOpen.value = false
+  installError.value = ''
+}
+
 watch(() => props.source, async source => {
   targetID.value = ''
   targetDB.value = ''
@@ -95,8 +107,7 @@ watch(() => props.source, async source => {
   relay.value = false
   allowLocalInfile.value = false
   threads.value = 4
-  plan.value = null
-  problem.value = ''
+  resetPlan()
   selected.value = source?.table ? [tableKey(source.table)] : []
   scope.value = source?.table ? 'tables' : 'database'
   workerKey.value = source?.conn.via ? key(source.conn.via) : ''
@@ -120,31 +131,31 @@ watch(() => props.source, async source => {
   } catch (error) {
     if (props.source === source) problem.value = (error as Error).message
   }
-})
+}, { immediate: true })
 
-watch(target, async conn => {
+let dbListSeq = 0
+watch(() => target.value?.id, async connId => {
+  const seq = ++dbListSeq
   allowLocalInfile.value = false
   targetDB.value = ''
   targetDatabases.value = []
-  if (!conn) return
+  problem.value = ''
+  const conn = target.value
+  if (!connId || !conn || conn.id !== connId) return
   const source = props.source
   if (!workerKey.value && conn.via) workerKey.value = key(conn.via)
   try {
     const r = await dbCall<{ databases: DbDatabase[] }>(conn, 'databases', undefined)
-    if (props.source === source && target.value === conn) {
+    if (props.source === source && target.value?.id === connId && seq === dbListSeq) {
       targetDatabases.value = r.databases.filter(d => !d.system && (conn.id !== source?.conn.id || d.name !== source?.db))
     }
   } catch (error) {
-    if (props.source === source && target.value === conn) problem.value = (error as Error).message
+    if (props.source === source && target.value?.id === connId && seq === dbListSeq) problem.value = (error as Error).message
   }
 })
 
-watch(request, () => {
-  plan.value = null
-  problem.value = ''
-  remedy.value = null
-  remedyOpen.value = false
-  installError.value = ''
+watch(() => JSON.stringify(request.value), () => {
+  resetPlan()
 })
 
 function showRemedy(message: string, detail?: DbNativeProblem) {
@@ -158,21 +169,22 @@ async function check() {
   const source = props.source
   const options = request.value
   if (!source || !options || checking.value || installing.value) return
+  const seq = ++checkSeq
   remedyOpen.value = false
   checking.value = true
   problem.value = ''
   try {
     const r = await dbNativePlan(source.conn, source.db, options)
-    if (props.source === source && request.value === options) {
+    if (props.source === source && seq === checkSeq) {
       plan.value = r
       remedy.value = null
     }
   } catch (error) {
-    if (props.source === source && request.value === options) {
+    if (props.source === source && seq === checkSeq) {
       showRemedy((error as Error).message, error instanceof FerryError ? error.detail?.nativeProblem : undefined)
     }
   } finally {
-    checking.value = false
+    if (seq === checkSeq) checking.value = false
   }
 }
 
@@ -192,11 +204,12 @@ function installTools(pkg: keyof typeof tools) {
   const source = props.source
   const options = request.value
   if (!source || !options || installing.value || !remedy.value?.detail?.install?.includes(pkg)) return
+  const seq = checkSeq
   installing.value = true
   installError.value = ''
   startTask(`安装迁移工具 · ${tools[pkg]}`, ['db', 'native-install-tools', options.worker.target, pkg, '-c', options.worker.config], task => {
     installing.value = false
-    if (props.source !== source || request.value !== options) return
+    if (props.source !== source || seq !== checkSeq) return
     if (task.status === 'ok') void check()
     else installError.value = task.error || '安装失败，请查看任务详情'
   })
@@ -380,7 +393,7 @@ function run() {
         <el-button @click="remedyOpen = false">返回修改</el-button>
         <template v-if="remedy?.detail?.code !== 'local-infile-restore'">
           <el-button :disabled="installing" @click="check">重新预检</el-button>
-          <el-button v-if="suggestRelay" type="primary" plain @click="retryWithRelay">改用本机中转并预检</el-button>
+          <el-button v-if="suggestRelay" type="primary" plain :disabled="installing" @click="retryWithRelay">改用本机中转并预检</el-button>
           <el-button v-for="pkg in remedy?.detail?.install" :key="pkg" type="primary" plain :disabled="installing" @click="installTools(pkg)">安装 {{ tools[pkg] }}</el-button>
           <el-button v-if="remedy?.detail?.canEnableLocalInfile" type="warning" :disabled="installing" @click="approveLocalInfile">允许临时开启并预检</el-button>
         </template>

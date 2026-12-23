@@ -5,7 +5,7 @@ import { computed, nextTick, onMounted, ref, watch, type Component } from 'vue'
 import {
   Refresh, Search, Grid, View, Plus, Delete, EditPen, Upload, Download, FolderOpened, ArrowDown, ArrowUp, VideoPlay, Document, Box, RefreshLeft, Folder, SwitchButton,
 } from '@element-plus/icons-vue'
-import { dbCall, fetchDbTables, dbCapabilities, humanSize, exportLabels, type DbConn, type DbTable, type DbRoutine, type DbTrigger, type DbFileItem, type DbObjItem, type DbObjWhat } from '../../db'
+import { dbCall, defaultSchemaOf, fetchDbTables, dbCapabilities, humanSize, exportLabels, type DbConn, type DbTable, type DbRoutine, type DbTrigger, type DbFileItem, type DbObjItem, type DbObjWhat } from '../../db'
 
 const props = defineProps<{ conn: DbConn; db: string; schema?: string; what: DbObjWhat }>()
 const emit = defineEmits<{
@@ -28,7 +28,7 @@ const isMongo = computed(() => props.conn.kind === 'mongodb')
 const limitedDesktop = computed(() => dbCapabilities[props.conn.kind].limitedDesktop)
 const ro = computed(() => !!props.conn.readOnly)
 const isTables = computed(() => props.what === 'all' || props.what === 'table' || props.what === 'view')
-const inSchema = (s?: string) => !props.schema || (s || 'public') === props.schema
+const inSchema = (s?: string) => !props.schema || (s || defaultSchemaOf(props.conn)) === props.schema
 
 let seq = 0
 async function load(force = false) {
@@ -76,7 +76,7 @@ onMounted(() => {
 
 /** PostgreSQL 点的是库、里面有好几个模式时多一列「模式」 */
 const showSchema = computed(() => !props.schema && (props.conn.kind === 'sqlserver' || props.conn.kind === 'dm' || props.conn.kind === 'kingbase'
-  || isPg.value && new Set(all.value.map((x) => x.t?.schema || x.r?.schema || x.tr?.schema || 'public')).size > 1))
+  || isPg.value && new Set(all.value.map((x) => x.t?.schema || x.r?.schema || x.tr?.schema || defaultSchemaOf(props.conn))).size > 1))
 
 interface Col { k: string; t: string; w: number; num?: boolean; tip?: string }
 const cols = computed<Col[]>(() => {
@@ -143,7 +143,7 @@ const cols = computed<Col[]>(() => {
 function raw(it: DbObjItem, k: string): string | number | undefined {
   const src = (it.t ?? it.r ?? it.tr ?? it.f) as unknown as Record<string, string | number | undefined>
   if (k === 'name') return it.name
-  if (k === 'schema') return it.t?.schema || it.r?.schema || it.tr?.schema || 'public'
+  if (k === 'schema') return it.t?.schema || it.r?.schema || it.tr?.schema || defaultSchemaOf(props.conn)
   if (k === 'status' && it.tr) return it.tr.enabled === false ? '已禁用' : '已启用'
   if (k === 'statement' && it.tr) return (it.tr.statement || it.tr.def || '').replace(/\s+/g, ' ').trim()
   return src?.[k]

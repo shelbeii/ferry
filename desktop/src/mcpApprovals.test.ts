@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import {
   canAutoApproveSameSql,
+  dbGrantTargets,
+  dbSqlGrantKeys,
   dbSqlSignature,
   dbTargetKey,
   dbTargetLabel,
@@ -11,6 +13,7 @@ import {
   SAME_SQL_GRANT_TTL_MS,
   SameSqlGrantStore,
   sameSqlPeers,
+  targetDisplayOf,
   type McpDbApprovalLike,
 } from './mcpApprovals'
 
@@ -80,35 +83,63 @@ describe('MCP 改数据库辅助逻辑（方案 1 + 2a + 2b）', () => {
     expect(sameSqlPeers(batchReq, [batchReq, r1]).map((p) => p.id)).toEqual(['7'])
   })
 
-  it('方案 2b：5 分钟内同会话相同非高危 SQL 自动放行，且严格拒绝高危、超时与跨会话', () => {
+  it('方案 2b：5 分钟内同会话仅对已批准目标库自动放行，严格拒绝跨库、高危、超时与跨会话', () => {
     const store = new SameSqlGrantStore(SAME_SQL_GRANT_TTL_MS)
     const t0 = 1_700_000_000_000
-    const safe1 = dbReq({ id: '1', db: 'db-1' })
-    const safe2 = dbReq({ id: '2', db: 'db-2', stmts: ['UPDATE orders SET status = 1 WHERE id = 10;'] })
-    const dangerous = dbReq({ id: '3', db: 'db-3', danger: 'DELETE 没写 WHERE' })
+    const safe1 = dbReq({ id: '1', db: 'db-1', database: 'orders' })
+    const safe1SameTarget = dbReq({ id: '2', db: 'db-1', database: 'ORDERS', stmts: ['UPDATE orders SET status = 1 WHERE id = 10;'] })
+    const otherConn = dbReq({ id: '2b', db: 'db-prod', database: 'orders', stmts: ['UPDATE orders SET status = 1 WHERE id = 10;'] })
+    const otherDatabase = dbReq({ id: '2c', db: 'db-1', database: 'billing', stmts: ['UPDATE orders SET status = 1 WHERE id = 10;'] })
+    const dangerous = dbReq({ id: '3', db: 'db-1', danger: 'DELETE 没写 WHERE' })
 
-    // 高危请求永远不允许授权，也不允许命中放行
+    // 高危请求与缺少目标库的请求永远不允许授权，也不允许命中放行
     expect(canAutoApproveSameSql(safe1)).toBe(true)
     expect(canAutoApproveSameSql(dangerous)).toBe(false)
+    expect(canAutoApproveSameSql(dbReq({ db: '' }))).toBe(false)
     expect(store.grant(dangerous, t0)).toBe(false)
     expect(store.activeCount(t0)).toBe(0)
 
-    // 登记非高危授权
+    // 登记非高危授权（绑定 db-1 / orders）
+    expect(dbGrantTargets(safe1)).toEqual([{ db: 'db-1', database: 'orders' }])
+    expect(dbSqlGrantKeys(safe1)).toHaveLength(1)
     expect(store.grant(safe1, t0)).toBe(true)
     expect(store.activeCount(t0)).toBe(1)
 
-    // 5 分钟内相同会话相同 SQL 命中
-    expect(store.hasValid(safe2, t0 + 60_000)).toBe(true)
-    // 高危请求即便 SQL 相同也绝不放行
+    // 5 分钟内相同会话、相同目标库、相同 SQL 命中（库名大小写归一）
+    expect(store.hasValid(safe1SameTarget, t0 + 60_000)).toBe(true)
+    // 跨连接（如测试库 -> 生产库）或跨库绝不自动放行（P0-15）
+    expect(store.hasValid(otherConn, t0 + 60_000)).toBe(false)
+    expect(store.hasValid(otherDatabase, t0 + 60_000)).toBe(false)
+    // 高危请求即便同库同 SQL 也绝不放行
     expect(store.hasValid(dangerous, t0 + 60_000)).toBe(false)
     // 不同 SQL、不同会话、不同类型均不放行
     expect(store.hasValid(dbReq({ stmts: ['UPDATE orders SET status = 2 WHERE id = 10'] }), t0 + 1000)).toBe(false)
     expect(store.hasValid(dbReq({ session: 'sess-b' }), t0 + 1000)).toBe(false)
     expect(store.hasValid(dbReq({ dbKind: 'postgres' }), t0 + 1000)).toBe(false)
 
+    // 批量请求只授权勾选子集，若后续批量包含未授权目标则整体拒绝自动放行
+    const batchApproved = dbReq({
+      id: 'b1',
+      dbTargets: [
+        { db: 'c1', database: 'app' },
+        { db: 'c2', database: 'app' },
+      ],
+    })
+    const batchSuperset = dbReq({
+      id: 'b2',
+      dbTargets: [
+        { db: 'c1', database: 'app' },
+        { db: 'c3', database: 'app' },
+      ],
+    })
+    expect(store.grant(batchApproved, t0)).toBe(true)
+    expect(store.hasValid(dbReq({ db: 'c1', database: 'app' }), t0 + 1000)).toBe(true)
+    expect(store.hasValid(batchApproved, t0 + 1000)).toBe(true)
+    expect(store.hasValid(batchSuperset, t0 + 1000)).toBe(false)
+
     // 超过 5 分钟自动失效
-    expect(store.hasValid(safe2, t0 + SAME_SQL_GRANT_TTL_MS - 1)).toBe(true)
-    expect(store.hasValid(safe2, t0 + SAME_SQL_GRANT_TTL_MS)).toBe(false)
+    expect(store.hasValid(safe1SameTarget, t0 + SAME_SQL_GRANT_TTL_MS - 1)).toBe(true)
+    expect(store.hasValid(safe1SameTarget, t0 + SAME_SQL_GRANT_TTL_MS)).toBe(false)
     expect(store.activeCount(t0 + SAME_SQL_GRANT_TTL_MS)).toBe(0)
 
     // 按会话吊销不影响其他会话
@@ -120,6 +151,10 @@ describe('MCP 改数据库辅助逻辑（方案 1 + 2a + 2b）', () => {
     expect(store.hasValid(sessB, t0 + 1000)).toBe(true)
     store.clear()
     expect(store.activeCount(t0 + 1000)).toBe(0)
+
+    // P1-35：多目标 deploy 展示全部目标
+    expect(targetDisplayOf({ target: 'staging', targets: ['staging', 'prod-a', 'prod-b'] })).toBe('staging、prod-a、prod-b')
+    expect(targetDisplayOf({ target: 'staging' })).toBe('staging')
   })
 
   it('方案 1：批量多库支持取消勾选部分库并同步首目标元信息', () => {

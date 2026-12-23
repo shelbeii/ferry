@@ -145,7 +145,7 @@ const directOptions = computed<DbMigrationOptions | null>(() => {
     targetDb: db,
     whole: false,
     dataOnly: dataOnly.value,
-    createTargetDb: createTargetDb.value,
+    createTargetDb: !dataOnly.value && createTargetDb.value,
     concurrency: concurrency.value,
     ifExists: ifExists.value,
     tables: selectedTables.value,
@@ -177,7 +177,11 @@ const serverOptions = computed<DbNativeMigrationOptions | null>(() => {
 const canCheck = computed(() => (runner.value === 'direct' ? !!directOptions.value : !!serverOptions.value))
 const hasPlan = computed(() => (runner.value === 'direct' ? !!directPlan.value : !!serverPlan.value))
 
+let checkSeq = 0
+
 function resetPlan() {
+  checkSeq++
+  checking.value = false
   directPlan.value = null
   serverPlan.value = null
   problem.value = ''
@@ -231,37 +235,56 @@ watch(
   { immediate: true },
 )
 
-watch(target, async conn => {
+let dbListSeq = 0
+watch(() => target.value?.id, async connId => {
+  const seq = ++dbListSeq
   allowLocalInfile.value = false
   allowDumpFallback.value = false
   targetDB.value = ''
   createTargetDb.value = false
   databases.value = []
-  if (!conn) return
+  const conn = target.value
+  if (!connId || !conn || conn.id !== connId) {
+    databasesLoading.value = false
+    return
+  }
   const source = props.source
   if (!workerKey.value && conn.via) workerKey.value = key(conn.via)
   databasesLoading.value = true
   try {
     const result = await dbCall<{ databases: DbDatabase[] }>(conn, 'databases', undefined)
-    if (props.source === source && target.value === conn) databases.value = result.databases
+    if (props.source === source && target.value?.id === connId && seq === dbListSeq) databases.value = result.databases
   } catch (error) {
-    if (props.source === source && target.value === conn) problem.value = (error as Error).message
+    if (props.source === source && target.value?.id === connId && seq === dbListSeq) problem.value = (error as Error).message
   } finally {
-    if (props.source === source && target.value === conn) databasesLoading.value = false
+    if (props.source === source && target.value?.id === connId && seq === dbListSeq) databasesLoading.value = false
   }
 })
 
-// 手输不存在的新目标库名时自动勾选「自动创建目标库」
+// 手输不存在的新目标库名时自动勾选「自动创建目标库」（仅传数据时不勾选）
 watch(targetDB, name => {
   const trimmed = name.trim()
-  if (trimmed && databases.value.length > 0 && !databases.value.some(d => d.name === trimmed)) {
+  if (!dataOnly.value && trimmed && databases.value.length > 0 && !databases.value.some(d => d.name === trimmed)) {
     createTargetDb.value = true
   }
 })
 
-watch([runner, mode, selected, dataOnly, createTargetDb, concurrency, ifExists, targetID, targetDB, workerKey, relay, threads, tempDir], () => {
+watch([runner, mode], ([r, m]) => {
+  if (r !== 'direct' || m !== 'tables') dataOnly.value = false
+})
+
+watch(dataOnly, v => {
+  if (v) createTargetDb.value = false
+})
+
+// 核心配置变化时重置补救授权与预检计划；补救开关之间（如 createTargetDb / relay / allowLocalInfile / allowDumpFallback）不互相清空
+watch([runner, mode, selected, dataOnly, targetID, targetDB, workerKey], () => {
   allowLocalInfile.value = false
   allowDumpFallback.value = false
+  resetPlan()
+})
+
+watch([createTargetDb, concurrency, ifExists, relay, threads, tempDir, allowLocalInfile, allowDumpFallback], () => {
   resetPlan()
 })
 
@@ -278,42 +301,44 @@ async function check() {
   if (runner.value === 'direct') {
     const request = directOptions.value
     if (!request) return
+    const seq = ++checkSeq
     checking.value = true
     problem.value = ''
     directPlan.value = null
     try {
       const result = await dbCall<DbMigrationPlan>(source.conn, 'migrate-plan', source.db, { migration: request })
-      if (props.source === source && runner.value === 'direct' && directOptions.value === request) {
+      if (props.source === source && runner.value === 'direct' && seq === checkSeq) {
         directPlan.value = result
       }
     } catch (error) {
-      if (props.source === source && runner.value === 'direct') {
+      if (props.source === source && runner.value === 'direct' && seq === checkSeq) {
         problem.value = (error as Error).message
       }
     } finally {
-      checking.value = false
+      if (seq === checkSeq) checking.value = false
     }
     return
   }
 
   const options = serverOptions.value
   if (!options) return
+  const seq = ++checkSeq
   remedyOpen.value = false
   checking.value = true
   problem.value = ''
   serverPlan.value = null
   try {
     const result = await dbNativePlan(source.conn, source.db, options)
-    if (props.source === source && runner.value === 'server' && serverOptions.value === options) {
+    if (props.source === source && runner.value === 'server' && seq === checkSeq) {
       serverPlan.value = result
       remedy.value = null
     }
   } catch (error) {
-    if (props.source === source && runner.value === 'server') {
+    if (props.source === source && runner.value === 'server' && seq === checkSeq) {
       showRemedy((error as Error).message, error instanceof FerryError ? error.detail?.nativeProblem : undefined)
     }
   } finally {
-    checking.value = false
+    if (seq === checkSeq) checking.value = false
   }
 }
 
@@ -352,11 +377,12 @@ function installTools(pkg: ToolPkg) {
   const source = props.source
   const options = serverOptions.value
   if (!source || !options || installing.value || !remedy.value?.detail?.install?.includes(pkg)) return
+  const seq = checkSeq
   installing.value = true
   installError.value = ''
   startTask(`安装迁移工具 · ${toolLabels[pkg]}`, ['db', 'native-install-tools', options.worker.target, pkg, '-c', options.worker.config], task => {
     installing.value = false
-    if (props.source !== source || serverOptions.value !== options) return
+    if (props.source !== source || seq !== checkSeq) return
     if (task.status === 'ok') void check()
     else installError.value = task.error || '安装失败，请查看任务详情'
   })

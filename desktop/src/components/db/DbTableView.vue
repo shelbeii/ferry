@@ -39,7 +39,19 @@ const added = ref<(string | null | undefined)[][]>([])
 const changeCount = computed(() => Object.values(edits).reduce((n, r) => n + Object.keys(r).length, 0) + deleted.value.size + added.value.length)
 const grid = ref<InstanceType<typeof DbGrid>>()
 
-const editable = computed(() => !props.view && !props.conn.readOnly && (info.value?.key.length ?? 0) > 0)
+const hasNonScalarKey = computed(() => {
+  const cols = result.value?.columns ?? []
+  const rows = result.value?.rows ?? []
+  const keys = info.value?.key ?? []
+  if (!keys.length || !rows.length) return false
+  const idxs = keys.map((k) => cols.findIndex((c) => c.name === k))
+  if (idxs.some((i) => i < 0)) return false
+  return rows.some((row) => idxs.some((i) => {
+    const cell = row[i]
+    return cell !== null && typeof cell !== 'string'
+  }))
+})
+const editable = computed(() => !props.view && !props.conn.readOnly && (info.value?.key.length ?? 0) > 0 && !hasNonScalarKey.value)
 const readOnlyCols = computed(() => {
   const cols = result.value?.columns ?? []
   return cols.map((c, i) => (info.value?.columns.find((x) => x.name === c.name)?.generated ? i : -1)).filter((i) => i >= 0)
@@ -48,6 +60,7 @@ const whyReadOnly = computed(() => {
   if (props.view) return '视图不能直接改数据'
   if (props.conn.readOnly) return '这个连接设成了只读'
   if (info.value && !info.value.key.length) return '这张表没有主键（或不可为空的唯一索引），不能直接改数据；可以在查询里写 UPDATE'
+  if (hasNonScalarKey.value) return '主键包含二进制或被截断的长文本，不能直接改数据；可以在查询里写精确 UPDATE / DELETE'
   return ''
 })
 
@@ -166,7 +179,10 @@ async function page(dir: number) {
   offset.value = Math.max(0, offset.value + dir * pageSize.value)
   await load()
 }
-async function changePageSize() {
+async function changePageSize(nextSize: number) {
+  if (nextSize === pageSize.value) return
+  if (!(await confirmDiscard())) return
+  pageSize.value = nextSize
   offset.value = 0
   await load()
 }
@@ -218,7 +234,16 @@ function buildChanges(): DbChange[] {
   const cols = result.value?.columns ?? []
   const keyIdx = (info.value?.key ?? []).map((k) => cols.findIndex((c) => c.name === k))
   if (keyIdx.some((i) => i < 0)) throw new Error('结果里没有主键列')
-  const keyOf = (row: DbCell[]) => Object.fromEntries((info.value?.key ?? []).map((k, j) => [k, row[keyIdx[j]] as string | null]))
+  const keyOf = (row: DbCell[]) =>
+    Object.fromEntries(
+      (info.value?.key ?? []).map((k, j) => {
+        const cell = row[keyIdx[j]]
+        if (cell !== null && typeof cell !== 'string') {
+          throw new Error(`主键列「${k}」包含二进制或被截断的长文本，不支持行内修改或删除`)
+        }
+        return [k, cell]
+      }),
+    )
   const out: DbChange[] = []
   for (const [r, cs] of Object.entries(edits)) {
     const row = result.value!.rows![Number(r)]
@@ -346,7 +371,7 @@ defineExpose({
         <el-button size="small" :icon="ArrowLeft" :disabled="offset === 0 || loading" @click="page(-1)" />
         <span>{{ pageText }}</span>
         <el-button size="small" :icon="ArrowRight" :disabled="!result?.more || loading" @click="page(1)" />
-        <el-select v-model="pageSize" size="small" class="psize" @change="changePageSize">
+        <el-select :model-value="pageSize" size="small" class="psize" @update:model-value="changePageSize">
           <el-option v-for="n in [100, 200, 500, 1000]" :key="n" :value="n" :label="`每页 ${n} 行`" />
         </el-select>
         <span class="muted">

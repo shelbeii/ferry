@@ -9,7 +9,7 @@ import { CaretRight, VideoPlay, CircleClose, Clock, Download, Delete, DocumentCh
 import DbGrid from './DbGrid.vue'
 import { createSqlEditor, type SqlEditor } from '../../editor/sqlEditor'
 import {
-  dbCall, dbRun, confirmSql, sqlCheck, closeDbSession, dbCapabilities, QueryBatchError, exportLabels,
+  dbCall, dbRun, confirmSql, sqlCheck, closeDbSession, dbCapabilities, defaultSchemaOf, QueryBatchError, exportLabels,
   type DbConn, type DbResult, type DbDatabase, type DbTable, type DbTableInfo, type DbExplainResult,
 } from '../../db'
 import { startTask } from '../../state'
@@ -74,7 +74,7 @@ async function loadCompletion() {
       const ck = `${props.conn.id}\0${db}\0${t.schema ?? ''}\0${t.name}`
       const cols = columnCache.get(ck) ?? []
       ns[t.name] = cols
-      if (t.schema && t.schema !== 'public') ns[`${t.schema}.${t.name}`] = cols
+      if (t.schema && t.schema !== defaultSchemaOf(props.conn)) ns[`${t.schema}.${t.name}`] = cols
       if (!columnCache.has(ck) && targets.length < 30) targets.push(t)
     }
     editor?.setSchema({ ...ns })
@@ -89,7 +89,7 @@ async function loadCompletion() {
           const ck = `${props.conn.id}\0${db}\0${t.schema ?? ''}\0${t.name}`
           columnCache.set(ck, cols)
           ns[t.name] = cols
-          if (t.schema && t.schema !== 'public') ns[`${t.schema}.${t.name}`] = cols
+          if (t.schema && t.schema !== defaultSchemaOf(props.conn)) ns[`${t.schema}.${t.name}`] = cols
         } catch {
           // 单张表无权限或已删除时跳过
         }

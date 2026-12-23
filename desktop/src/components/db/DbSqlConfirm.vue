@@ -10,27 +10,38 @@ const shownReq = ref(sqlConfirm.value)
 let decided = false
 const dangers = ref<string[]>([])
 const count = ref(0) // 按语法拆开后几条（查询窗口把整段当一条传来）
+const checking = ref(false)
 watch(sqlConfirm, async (r) => {
   open.value = !!r
-  if (!r) return
+  if (!r) {
+    checking.value = false
+    return
+  }
   decided = false
   shownReq.value = r
   dangers.value = []
   count.value = r.stmts.length
-  if (r.whole) return
+  if (r.whole) {
+    checking.value = false
+    return
+  }
+  checking.value = true
   try {
     const c = await sqlCheck(r.conn, { stmts: r.stmts })
     if (sqlConfirm.value === r) [dangers.value, count.value] = [c.dangers, c.count || count.value]
   } catch {
     // 判断不了时不标；语句照样列出来给用户看
+  } finally {
+    if (sqlConfirm.value === r) checking.value = false
   }
 }, { immediate: true })
 const text = computed(() => (shownReq.value?.stmts ?? []).map((s) => s.trim().replace(/;$/, '') + ';').join('\n\n'))
 
 function done(ok: boolean) {
-  if (decided) return
+  if (decided || (ok && checking.value)) return
   decided = true
   open.value = false
+  checking.value = false
   const r = sqlConfirm.value
   sqlConfirm.value = null
   r?.resolve(ok)
@@ -56,7 +67,7 @@ async function copy() {
     <template #footer>
       <el-button :icon="CopyDocument" @click="copy">复制语句</el-button>
       <el-button @click="done(false)">取消</el-button>
-      <el-button :type="dangers.length ? 'danger' : 'primary'" @click="done(true)">{{ shownReq?.okText || '执行' }}</el-button>
+      <el-button :type="dangers.length ? 'danger' : 'primary'" :loading="checking" :disabled="checking" @click="done(true)">{{ checking ? '检查风险…' : (shownReq?.okText || '执行') }}</el-button>
     </template>
   </el-dialog>
 </template>

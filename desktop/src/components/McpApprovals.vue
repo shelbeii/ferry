@@ -22,6 +22,7 @@ import {
   peerTargetLabel,
   SameSqlGrantStore,
   sameSqlPeers,
+  targetDisplayOf,
   type McpDBTarget,
 } from '../mcpApprovals'
 import SecretForm, { type SecretField, type SecretValue } from './SecretForm.vue'
@@ -146,11 +147,20 @@ const isBatchDB = (r: McpRequest | undefined) => !!r && isMultiTargetDbReq(r)
 const batchApproveDisabled = computed(() => isBatchDB(shown.value) && selectedDbKeys.value.length === 0)
 // 方案 2a：队列里同会话、相同 SQL/命令且风险等级一致的单库排队请求
 const sameSqlBatch = computed(() => sameSqlPeers(current.value, queue.value))
+watch(
+  () => sameSqlBatch.value.map((p) => p.id).join(','),
+  (nextIds, prevIds) => {
+    if (prevIds && nextIds && nextIds !== prevIds && current.value) {
+      armSwitchGuard()
+    }
+  },
+)
 // 方案 2b：非高危 db-exec 才允许 5 分钟同 SQL 自动放行
 const canAllowSameSql = computed(() => !!shown.value && canAutoApproveSameSql(shown.value))
 
 watch(current, (r) => {
   if (r) {
+    if (shown.value && shown.value.id !== r.id) armSwitchGuard()
     shown.value = r
     if (isMultiTargetDbReq(r)) {
       selectedDbKeys.value = r.dbTargets!.map((t) => dbTargetKey(t))
@@ -181,6 +191,17 @@ async function estimateRows(r: McpRequest) {
   }
 }
 const deciding = ref(false)
+const SWITCH_GUARD_MS = 500
+const switchGuardActive = ref(false)
+let switchGuardTimer: number | undefined
+function armSwitchGuard() {
+  switchGuardActive.value = true
+  window.clearTimeout(switchGuardTimer)
+  switchGuardTimer = window.setTimeout(() => {
+    switchGuardActive.value = false
+    switchGuardTimer = undefined
+  }, SWITCH_GUARD_MS)
+}
 const now = ref(Date.now())
 const left = computed(() => {
   if (!current.value) return ''
@@ -200,6 +221,7 @@ const keyOf = (r: McpRequest) =>
     r.session,
     r.config,
     r.target,
+    (r.targets ?? []).join(','),
     r.action,
     (r.apps ?? []).join(','),
     r.software,
@@ -253,7 +275,12 @@ function subscribe() {
   running = ferry(['mcp-approvals'], (l) => {
     const line = l as unknown as Record<string, unknown>
     if (l.kind === 'mcp-request') arrive(line as unknown as McpRequest)
-    else if (l.kind === 'mcp-gone') queue.value = queue.value.filter((r) => r.id !== line.id)
+    else if (l.kind === 'mcp-gone') {
+      const prevHeadId = queue.value[0]?.id
+      queue.value = queue.value.filter((r) => r.id !== line.id)
+      const nextHeadId = queue.value[0]?.id
+      if (prevHeadId && prevHeadId !== nextHeadId) armSwitchGuard()
+    }
     else if (l.kind === 'mcp-cancel') {
       const id = String(line.id ?? '')
       runningTasks.get(id)?.kill?.()
@@ -282,10 +309,11 @@ async function arrive(r: McpRequest) {
     const note = r.confirmNote || `用户已在 ${clientOf(r)} 里确认（${channelLabel(r.confirmChannel)}）`
     if (await reply(r, true, note)) {
       execute(r, { openDrawer: false })
+      const where = targetDisplayOf(r)
       ElNotification({
         type: 'info',
         title: `${clientOf(r)} 请求的操作开始执行`,
-        message: `${titleOf(r)}${r.target ? '（' + r.target + '）' : ''}：已在编程软件里确认，可在任务面板查看或停止`,
+        message: `${titleOf(r)}${where ? '（' + where + '）' : ''}：已在编程软件里确认，可在任务面板查看或停止`,
         duration: 5000,
       })
     }
@@ -304,10 +332,11 @@ async function arrive(r: McpRequest) {
     const note = '已按 5 分钟内同连接相同 SQL 授权自动同意'
     if (await reply(r, true, note)) {
       execute(r, { openDrawer: false })
+      const where = targetDisplayOf(r)
       ElNotification({
         type: 'info',
         title: '已自动放行相同的数据库修改',
-        message: `${titleOf(r)}${r.target ? '（' + r.target + '）' : ''}：命中 5 分钟内相同 SQL 授权`,
+        message: `${titleOf(r)}${where ? '（' + where + '）' : ''}：命中 5 分钟内相同 SQL 授权`,
         duration: 4000,
       })
     }
@@ -315,7 +344,8 @@ async function arrive(r: McpRequest) {
   }
   queue.value.push(r)
   attention()
-  notifyUser(`${clientOf(r)} 请求改动服务器`, `${titleOf(r)}${r.target ? '（' + r.target + '）' : ''}：到 Ferry 里同意或拒绝，5 分钟内有效`, true)
+  const where = targetDisplayOf(r)
+  notifyUser(`${clientOf(r)} 请求改动服务器`, `${titleOf(r)}${where ? '（' + where + '）' : ''}：到 Ferry 里同意或拒绝，5 分钟内有效`, true)
 }
 
 async function attention() {
@@ -353,17 +383,24 @@ async function drainGrantedQueuedPeers(excludeId: string) {
   if (matched.length === 0) return
   const doneIds = new Set<string>()
   for (const peer of matched) {
+    if (!queue.value.some((q) => q.id === peer.id)) continue
+    if (peer.session && blocked.has(peer.session)) continue
+    if (!sameSqlGrants.hasValid(peer)) continue
     doneIds.add(peer.id)
     if (await reply(peer, true, '已按 5 分钟内同连接相同 SQL 授权自动同意')) {
       execute(peer)
     }
   }
-  queue.value = queue.value.filter((x) => !doneIds.has(x.id))
+  if (doneIds.size > 0) {
+    queue.value = queue.value.filter((x) => !doneIds.has(x.id))
+  }
 }
 
-async function decide(approve: boolean, blockSession = false, allowSameSql = false) {
+async function decide(approve: boolean, blockSession = false, allowSameSql = false, expectedId?: string) {
   const r = current.value
-  if (!r) return
+  if (!r || deciding.value || switchGuardActive.value) return
+  if (!expectedId || r.id !== expectedId) return
+  if (!shown.value || r.id !== shown.value.id) return
   if (approve && isMultiTargetDbReq(r) && selectedDbKeys.value.length === 0) {
     ElMessage.warning('请至少勾选一个要执行的数据库')
     return
@@ -379,13 +416,13 @@ async function decide(approve: boolean, blockSession = false, allowSameSql = fal
         const kept = execReq.dbTargets?.length ?? 0
         if (kept < total) notes.push(`用户仅勾选执行 ${kept}/${total} 个数据库`)
       }
-      const granted = allowSameSql && sameSqlGrants.grant(r)
-      if (granted) notes.push('5 分钟内本次连接相同 SQL 自动放行')
+      const willGrant = allowSameSql && canAutoApproveSameSql(execReq)
+      if (willGrant) notes.push('5 分钟内本次连接目标库相同 SQL 自动放行')
       if (await reply(r, true, notes.join('；'))) {
         execute(execReq)
-      }
-      if (granted) {
-        await drainGrantedQueuedPeers(r.id)
+        if (willGrant && sameSqlGrants.grant(execReq)) {
+          await drainGrantedQueuedPeers(r.id)
+        }
       }
     } else {
       rejected.set(keyOf(r), Date.now())
@@ -401,25 +438,40 @@ async function decide(approve: boolean, blockSession = false, allowSameSql = fal
   }
 }
 
-/** 方案 2a：合并同意队列里同会话、相同 SQL/命令的全部排队请求。 */
-async function decideBatch(allowSameSql = false) {
-  const peers = sameSqlPeers(current.value, queue.value)
+/** 方案 2a：合并同意队列里同会话、相同 SQL/命令的全部排队请求（仅限点击瞬间界面已展示的请求集合）。 */
+async function decideBatch(allowSameSql = false, expectedId?: string, expectedPeerIds?: string[]) {
+  const head = current.value
+  if (!head || deciding.value || switchGuardActive.value) return
+  if (!expectedId || head.id !== expectedId) return
+  if (!shown.value || head.id !== shown.value.id) return
+  const allowedIds = expectedPeerIds ? new Set(expectedPeerIds) : null
+  const peers = sameSqlPeers(head, queue.value).filter((p) => !allowedIds || allowedIds.has(p.id))
   if (peers.length <= 1) {
-    await decide(true, false, allowSameSql)
+    await decide(true, false, allowSameSql, head.id)
     return
   }
   deciding.value = true
   const processedIds = new Set<string>()
+  let grantedAny = false
   try {
-    const granted = allowSameSql && sameSqlGrants.grant(peers[0])
-    const note = granted
-      ? `已合并同意本批 ${peers.length} 个相同 SQL 请求，并允许 5 分钟内同连接相同 SQL 自动放行`
+    const canGrantAny = allowSameSql && peers.some((p) => canAutoApproveSameSql(p))
+    const note = canGrantAny
+      ? `已合并同意本批 ${peers.length} 个相同 SQL 请求，并允许 5 分钟内同连接目标库相同 SQL 自动放行`
       : `已合并同意本批 ${peers.length} 个相同 SQL 请求`
     for (const peer of peers) {
+      if (!queue.value.some((q) => q.id === peer.id)) continue
+      if (peer.session && blocked.has(peer.session)) continue
       processedIds.add(peer.id)
       if (await reply(peer, true, note)) {
         execute(peer)
+        if (allowSameSql && sameSqlGrants.grant(peer)) {
+          grantedAny = true
+        }
       }
+    }
+    queue.value = queue.value.filter((x) => !processedIds.has(x.id))
+    if (grantedAny) {
+      await drainGrantedQueuedPeers(head.id)
     }
   } finally {
     queue.value = queue.value.filter((x) => !processedIds.has(x.id))
@@ -435,9 +487,11 @@ function toggleAllBatchTargets(checked: boolean) {
 const scopeOf = (r: McpRequest) => `mcp-${r.session ?? ''}`
 
 /** 填写密码：值交给 Ferry（只记在这次打开的 Ferry 里），编程软件只拿到代号。 */
-async function fill(values: SecretValue[]) {
+async function fill(values: SecretValue[], expectedId?: string) {
   const r = current.value
-  if (!r) return
+  if (!r || deciding.value || switchGuardActive.value) return
+  if (!expectedId || r.id !== expectedId) return
+  if (!shown.value || r.id !== shown.value.id) return
   deciding.value = true
   try {
     await call(['ai-secret', '--scope', scopeOf(r)], { FERRY_AI_SECRETS: JSON.stringify(values) })
@@ -502,7 +556,7 @@ function execute(r: McpRequest, opts?: { openDrawer?: boolean }) {
             : r.action === 'backup-run'
               ? r.backup || '全部'
               : apps.join('、')
-    title = `${VERBS[r.action]} ${r.target}：${what}（${clientOf(r)} 请求）`
+    title = `${VERBS[r.action]} ${targetDisplayOf(r)}：${what}（${clientOf(r)} 请求）`
   }
   const task: Task = startTask(
     title,
@@ -595,6 +649,7 @@ onBeforeUnmount(() => {
   stopped = true
   sameSqlGrants.clear()
   window.clearTimeout(retry)
+  window.clearTimeout(switchGuardTimer)
   running?.kill()
 })
 
@@ -662,7 +717,12 @@ const actionType = (a: string) =>
             <span class="mono">{{ shown.config }}</span>
           </el-descriptions-item>
           <el-descriptions-item v-else label="服务器">
-            {{ shown.target }}<span class="muted mono ml">{{ shown.host }}</span>
+            <template v-if="shown.targets && shown.targets.length > 1">
+              {{ shown.targets.join('、') }}<span class="muted small ml">共 {{ shown.targets.length }} 台</span>
+            </template>
+            <template v-else>
+              {{ targetDisplayOf(shown) }}<span class="muted mono ml">{{ shown.host }}</span>
+            </template>
           </el-descriptions-item>
           <el-descriptions-item v-if="isDB(shown) && estimate?.id === shown.id" label="影响行数">
             <span v-if="estimate.busy" class="muted">正在估算…</span>
@@ -691,7 +751,7 @@ const actionType = (a: string) =>
         <pre class="mono"><span v-for="(ln, k) in detailLines(shown.detail)" :key="k" :class="{ add: ln.startsWith('+ '), del: ln.startsWith('- ') }">{{ ln }}
 </span></pre>
       </div>
-      <SecretForm v-if="shown.action === 'secret' && shown.fields?.length" class="secret" :fields="shown.fields" :disabled="deciding" no-remember @submit="fill" @cancel="decide(false)" />
+      <SecretForm v-if="shown.action === 'secret' && shown.fields?.length" :key="shown.id" class="secret" :fields="shown.fields" :disabled="deciding || switchGuardActive" no-remember @submit="(v) => fill(v, shown?.id)" @cancel="decide(false, false, false, shown?.id)" />
       <div v-if="shown.action === 'create' && shown.content" class="yaml">
         <div class="muted small">将写入的 ferry.yaml（已有文件不会覆盖）：</div>
         <pre class="mono">{{ shown.content }}</pre>
@@ -709,7 +769,7 @@ const actionType = (a: string) =>
     </template>
     <template #footer>
       <span class="muted small left">{{ left }}</span>
-      <el-dropdown split-button :disabled="deciding" trigger="click" @click="decide(false)" @command="decide(false, true)">
+      <el-dropdown split-button :disabled="deciding || switchGuardActive" trigger="click" @click="decide(false, false, false, shown?.id)" @command="decide(false, true, false, shown?.id)">
         拒绝
         <template #dropdown>
           <el-dropdown-menu>
@@ -719,27 +779,27 @@ const actionType = (a: string) =>
       </el-dropdown>
       <template v-if="shown?.action !== 'secret'">
         <template v-if="sameSqlBatch.length > 1 && current?.id === shown?.id">
-          <el-button class="ml" :disabled="deciding" @click="decide(true)">仅同意当前</el-button>
+          <el-button class="ml" :disabled="deciding || switchGuardActive" @click="decide(true, false, false, shown?.id)">仅同意当前</el-button>
           <el-dropdown
             v-if="canAllowSameSql"
             split-button
             type="primary"
             class="ml"
-            :disabled="deciding"
+            :disabled="deciding || switchGuardActive"
             trigger="click"
-            @click="decideBatch(false)"
-            @command="decideBatch(true)"
+            @click="decideBatch(false, shown?.id, sameSqlBatch.map((p) => p.id))"
+            @command="decideBatch(true, shown?.id, sameSqlBatch.map((p) => p.id))"
           >
             合并同意这 {{ sameSqlBatch.length }} 个
             <template #dropdown>
               <el-dropdown-menu>
                 <el-dropdown-item command="allow-same-sql">
-                  合并同意，且 5 分钟内本次连接相同{{ shown?.dbKind === 'redis' ? '命令' : ' SQL ' }}自动放行
+                  合并同意，且 5 分钟内本次连接目标库相同{{ shown?.dbKind === 'redis' ? '命令' : ' SQL ' }}自动放行
                 </el-dropdown-item>
               </el-dropdown-menu>
             </template>
           </el-dropdown>
-          <el-button v-else :type="shown?.danger ? 'danger' : 'primary'" class="ml" :loading="deciding" @click="decideBatch(false)">
+          <el-button v-else :type="shown?.danger ? 'danger' : 'primary'" class="ml" :loading="deciding" :disabled="switchGuardActive" @click="decideBatch(false, shown?.id, sameSqlBatch.map((p) => p.id))">
             合并同意这 {{ sameSqlBatch.length }} 个
           </el-button>
         </template>
@@ -748,16 +808,16 @@ const actionType = (a: string) =>
           split-button
           type="primary"
           class="ml"
-          :disabled="deciding || batchApproveDisabled"
+          :disabled="deciding || switchGuardActive || batchApproveDisabled"
           trigger="click"
-          @click="decide(true)"
-          @command="decide(true, false, true)"
+          @click="decide(true, false, false, shown?.id)"
+          @command="decide(true, false, true, shown?.id)"
         >
           {{ isBatchDB(shown) ? `同意执行（${selectedDbKeys.length} 个库）` : '同意执行' }}
           <template #dropdown>
             <el-dropdown-menu>
               <el-dropdown-item command="allow-same-sql">
-                同意，5 分钟内本次连接相同{{ shown?.dbKind === 'redis' ? '命令' : ' SQL ' }}自动放行
+                同意，5 分钟内本次连接目标库相同{{ shown?.dbKind === 'redis' ? '命令' : ' SQL ' }}自动放行
               </el-dropdown-item>
             </el-dropdown-menu>
           </template>
@@ -767,8 +827,8 @@ const actionType = (a: string) =>
           :type="shown?.danger ? 'danger' : 'primary'"
           class="ml"
           :loading="deciding"
-          :disabled="batchApproveDisabled"
-          @click="decide(true)"
+          :disabled="switchGuardActive || batchApproveDisabled"
+          @click="decide(true, false, false, shown?.id)"
         >
           {{ isBatchDB(shown) ? `同意执行（${selectedDbKeys.length} 个库）` : '同意执行' }}
         </el-button>

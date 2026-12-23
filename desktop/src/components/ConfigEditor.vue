@@ -311,20 +311,26 @@ const reviewing = ref(false)
 const deployment = ref<DeploymentRequest>()
 function saveAndDeploy(request: DeploymentRequest) {
   deployment.value = request
-  void save()
+  void save(true)
 }
 const hunks = computed(() => (reviewing.value ? diffHunks(original.value, text.value) : []))
 const changeCount = computed(() => hunks.value.reduce((n, h) => n + h.lines.filter((l) => l.t !== ' ').length, 0))
 
-async function save() {
-  if (!active || !loaded.value || refreshing.value || loadError.value || saving.value) return
+async function save(fromDeploy = false) {
+  if (!fromDeploy) deployment.value = undefined
+  if (!active || !loaded.value || refreshing.value || loadError.value || saving.value) {
+    deployment.value = undefined
+    return
+  }
   // 表单里正在输入的先写回（离开输入框时才写回）
   ;(document.activeElement as HTMLElement | null)?.blur?.()
   await nextTick()
   if (text.value === original.value) {
+    deployment.value = undefined
     saveMsg.value = { ok: true, text: '没有修改' }
     return
   }
+  saveMsg.value = null
   reviewing.value = true
 }
 
@@ -472,13 +478,18 @@ function cancel() {
       </div>
     </div>
     <template #footer>
-      <template v-if="reviewing"><span class="muted foot-tip">审阅 {{ changeCount }} 行修改<span v-if="deployment">，保存后部署 {{ deployment.apps.join('、') }} 到 {{ deployment.targets.join('、') }}</span></span><el-button @click="reviewing = false; deployment = undefined">返回修改</el-button><el-button type="primary" :loading="saving" @click="doSave">{{ deployment ? '确认保存并部署' : '确认保存' }}</el-button></template>
+      <template v-if="reviewing">
+        <span v-if="saveMsg" :class="saveMsg.ok ? 'ev-ok' : 'ev-error'" class="foot-msg">{{ saveMsg.text }}</span>
+        <span v-else class="muted foot-tip">审阅 {{ changeCount }} 行修改<span v-if="deployment">，保存后部署 {{ deployment.apps.join('、') }} 到 {{ deployment.targets.join('、') }}</span></span>
+        <el-button :disabled="saving" @click="reviewing = false; deployment = undefined; saveMsg = null">返回修改</el-button>
+        <el-button type="primary" :loading="saving" @click="doSave">{{ deployment ? '确认保存并部署' : '确认保存' }}</el-button>
+      </template>
       <template v-else>
       <span v-if="saveMsg" :class="saveMsg.ok ? 'ev-ok' : 'ev-error'" class="foot-msg">{{ saveMsg.text }}</span>
       <span v-else class="muted foot-tip">密码等敏感信息不要写进配置</span>
       <el-button :disabled="text === original" @click="restore">撤销全部修改</el-button>
       <el-button :disabled="saving" @click="cancel">取消</el-button>
-      <el-button type="primary" :loading="saving" :disabled="!loaded || refreshing || !!loadError" @click="save">保存</el-button>
+      <el-button type="primary" :loading="saving" :disabled="!loaded || refreshing || !!loadError" @click="save(false)">保存</el-button>
       </template>
     </template>
 

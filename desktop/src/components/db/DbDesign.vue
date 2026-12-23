@@ -30,6 +30,7 @@ const engine = ref('')
 const charset = ref('')
 const collation = ref('')
 const cols = ref<Col[]>([])
+const pkOrder = ref<number[]>([])
 const idxs = ref<Idx[]>([])
 const triggers = ref<DbTrigger[]>([])
 const triggersLoading = ref(false)
@@ -55,9 +56,13 @@ function newCol(): Col {
   return { key: ++seq, name: '', type: mysql.value ? 'varchar(255)' : 'varchar(255)', nullable: true, default: null, pk: false, hasDefault: false, defaultText: '' }
 }
 
+let loadSeq = 0
+
 async function load() {
+  const reqSeq = ++loadSeq
   error.value = ''
   if (!props.table) {
+    loading.value = false
     name.value = ''
     if (mysql.value) {
       engine.value = 'InnoDB'
@@ -65,6 +70,7 @@ async function load() {
     }
     const id: Col = { ...newCol(), name: 'id', type: mysql.value ? 'bigint' : 'bigint', nullable: false, auto: true, pk: true }
     cols.value = [id, newCol()]
+    pkOrder.value = [id.key]
     idxs.value = []
     triggers.value = []
     selectedTrigger.value = ''
@@ -75,6 +81,7 @@ async function load() {
   loading.value = true
   try {
     const ti = await dbCall<DbTableInfo>(props.conn, 'table', props.db, { schema: props.schema, table: props.table })
+    if (reqSeq !== loadSeq) return
     orig.value = ti
     name.value = ti.name
     comment.value = ti.comment ?? ''
@@ -85,6 +92,9 @@ async function load() {
       key: ++seq, name: c.name, orig: c.name, type: c.type, nullable: c.nullable, default: c.default, auto: c.auto, extra: c.extra, collation: c.collation, comment: c.comment,
       pk: ti.primaryKey.includes(c.name), generated: c.generated, hasDefault: c.default !== null, defaultText: c.default ?? '',
     }))
+    pkOrder.value = ti.primaryKey
+      .map((pkName) => cols.value.find((c) => c.name === pkName)?.key)
+      .filter((k): k is number => k !== undefined)
     idxs.value = ti.indexes.filter((i) => !i.primary).map((i) => ({
       key: ++seq, name: i.name, orig: i.name, columns: [...i.columns], unique: i.unique, method: i.method, def: i.def,
       kind: i.unique ? 'unique' : (i.method ?? '').toUpperCase() === 'FULLTEXT' ? 'fulltext' : 'index',
@@ -92,9 +102,10 @@ async function load() {
     triggers.value = ti.triggers ?? []
     syncTriggerSelection()
   } catch (e) {
+    if (reqSeq !== loadSeq) return
     error.value = (e as Error).message
   } finally {
-    loading.value = false
+    if (reqSeq === loadSeq) loading.value = false
   }
 }
 
@@ -102,6 +113,7 @@ function syncTriggerSelection() {
   if (!triggers.value.length) {
     selectedTrigger.value = ''
     triggerDef.value = ''
+    triggerDefLoading.value = false
     return
   }
   const cur = triggers.value.find((t) => t.name === selectedTrigger.value) ?? triggers.value[0]
@@ -129,6 +141,7 @@ async function reloadTriggers() {
 async function selectTrigger(tr: DbTrigger) {
   selectedTrigger.value = tr.name
   if (tr.def) {
+    triggerDefLoading.value = false
     triggerDef.value = tr.def
     return
   }
@@ -200,9 +213,21 @@ function addCol(after?: number) {
   if (after === undefined) cols.value.push(c)
   else cols.value.splice(after + 1, 0, c)
 }
+function onTogglePk(c: Col) {
+  if (c.pk) {
+    if (!pkOrder.value.includes(c.key)) pkOrder.value = [...pkOrder.value, c.key]
+  } else {
+    pkOrder.value = pkOrder.value.filter((k) => k !== c.key)
+  }
+}
+function pkRank(c: Col): number {
+  if (!c.pk || pkOrder.value.length <= 1) return 0
+  return pkOrder.value.indexOf(c.key) + 1
+}
 function removeCol(i: number) {
   const c = cols.value[i]
   cols.value.splice(i, 1)
+  pkOrder.value = pkOrder.value.filter((k) => k !== c.key)
   for (const ix of idxs.value) ix.columns = ix.columns.filter((x) => x !== c.name && !x.startsWith(c.name + '('))
 }
 function move(i: number, d: number) {
@@ -237,7 +262,12 @@ function design(): DbDesign {
       default: c.hasDefault && c.defaultText.trim() !== '' ? c.defaultText.trim() : null,
       auto: c.auto, extra: c.extra, collation: c.collation, comment: c.comment,
     })),
-    primaryKey: cols.value.filter((c) => c.pk).map((c) => c.name.trim()),
+    primaryKey: [
+      ...pkOrder.value
+        .map((k) => cols.value.find((c) => c.key === k && c.pk))
+        .filter((c): c is Col => !!c && c.name.trim() !== ''),
+      ...cols.value.filter((c) => c.pk && !pkOrder.value.includes(c.key) && c.name.trim() !== ''),
+    ].map((c) => c.name.trim()),
     indexes: idxs.value.map((i) => ({ name: i.name.trim(), orig: i.orig, columns: i.columns, unique: i.kind === 'unique', method: i.kind === 'fulltext' ? 'FULLTEXT' : i.kind === 'unique' || i.kind === 'index' ? (i.method && i.method.toUpperCase() !== 'FULLTEXT' ? i.method : '') : i.method, def: i.def })),
   }
 }
@@ -260,12 +290,16 @@ async function showSQL() {
 }
 
 async function save() {
+  if (ro.value || saving.value) return
   if (!name.value.trim()) {
     error.value = '请填表名'
     return
   }
   saving.value = true
+  error.value = ''
   try {
+    const savedName = name.value.trim()
+    const savedSchema = mysql.value ? undefined : (schemaName.value.trim() || 'public')
     const stmts = await buildSQL()
     if (!stmts) return
     if (!stmts.length) {
@@ -282,7 +316,12 @@ async function save() {
       return
     }
     ElMessage.success(props.table ? '已修改' : '已新建')
-    emit('saved', name.value.trim(), mysql.value ? undefined : schemaName.value)
+    emit('saved', savedName, savedSchema)
+    if (props.table && props.table === savedName) {
+      await load()
+    }
+  } catch (e) {
+    error.value = (e as Error).message
   } finally {
     saving.value = false
   }
@@ -316,7 +355,7 @@ defineExpose({ reload: load, reloadTriggers })
       <span class="grow" />
       <el-button v-if="table" size="small" :icon="Refresh" @click="load">重新读取</el-button>
       <el-button size="small" :icon="View" @click="showSQL">看 SQL</el-button>
-      <el-button size="small" type="primary" :icon="Check" :loading="saving" @click="save">{{ table ? '保存修改' : '新建表' }}</el-button>
+      <el-button size="small" type="primary" :icon="Check" :disabled="ro" :loading="saving" @click="save">{{ table ? '保存修改' : '新建表' }}</el-button>
     </div>
     <el-alert v-if="error" type="error" :closable="false" :title="error" class="err" />
 
@@ -345,7 +384,7 @@ defineExpose({ reload: load, reloadTriggers })
             <td>
               <el-autocomplete v-model="c.type" size="small" :fetch-suggestions="suggestType" :disabled="c.generated" class="type" />
             </td>
-            <td class="w-chk"><el-checkbox v-model="c.pk" :disabled="c.generated" /></td>
+            <td class="w-chk"><el-checkbox v-model="c.pk" :disabled="c.generated || ro" @change="onTogglePk(c)" /><span v-if="pkRank(c)" class="muted" style="font-size: 11px; margin-left: 2px">{{ pkRank(c) }}</span></td>
             <td class="w-chk"><el-checkbox v-model="c.nullable" :disabled="c.pk || c.generated" /></td>
             <td class="w-chk"><el-checkbox v-model="c.auto" :disabled="c.generated" /></td>
             <td>

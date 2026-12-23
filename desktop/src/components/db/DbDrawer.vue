@@ -22,15 +22,16 @@ import DbSqlConfirm from './DbSqlConfirm.vue'
 import DbCsvImport from './DbCsvImport.vue'
 import DbMigrate from './DbMigrate.vue'
 import DbNativeMigration from './DbNativeMigration.vue'
+import DbPasswordDialog from './DbPasswordDialog.vue'
 import {
-  dbOpen, dbConns, closeOnOutside, dbOpened, isDbOpened, markDbOpened, refreshDbOpened, dbRequest, dbPasswordRequest, loadDbConns, dbCall, fetchDbTables, invalidateDbTables, saveDbConn, removeDbConn, closeDbConn, confirmSql, passwordEnv,
+  dbOpen, dbConns, closeOnOutside, dbOpened, isDbOpened, markDbOpened, refreshDbOpened, dbRequest, dbPasswordRequest, loadDbConns, dbCall, fetchDbTables, invalidateDbTables, removeDbConn, closeDbConn, confirmSql, defaultSchemaOf,
   pendingCredentials, retryCredentialCleanup,
   humanSize, kindLabel, formatDbConnTitle, dbCapabilities, exportTo, exportLabels, routineCallSql, buildTriggerTemplate, nextQueryTitle, type ExportKind, type DbConn, type DbDatabase, type DbTable, type DbResult, type DbFrom,
   type DbRoutine, type DbTrigger, type DbFileItem, type DbObjItem, type DbObjWhat, type DbMigrationTable,
 } from '../../db'
-import { edgeScrollSpeed, moveTab, resolveTabDropIndex } from '../../dbTabs'
+import { edgeScrollSpeed, moveTab, renameDbTabs, resolveTabDropIndex } from '../../dbTabs'
 import { nextOverlayZIndex } from '../../overlayZIndex'
-import { sessionEnv } from '../../ferry'
+import { requestKey } from '../../requestQueue'
 import { pickFile, reveal } from '../../platform'
 import { startTask } from '../../state'
 
@@ -127,9 +128,9 @@ async function loadNode(node: Node, resolve: (d: TreeData[]) => void, reject: ()
       const groups: GroupKind[] = kind === 'mongodb' ? ['tables', 'views'] : dbCapabilities[kind].limitedDesktop ? ['tables', 'views', 'queries'] : ['tables', 'views', 'funcs', 'triggers', 'queries', 'backups']
       // 有非默认模式时先列模式，保存的查询和备份按库。
       if (kind === 'postgres' || kind === 'sqlserver' || kind === 'kingbase' || kind === 'dm') {
-        const defaultSchema = kind === 'sqlserver' ? 'dbo' : kind === 'dm' ? d.conn.user : 'public'
+        const defaultSchema = defaultSchemaOf(d.conn)
         const tables = await fetchDbTables(d.conn, d.db!, { detail: !dbCapabilities[kind].limitedDesktop })
-        const schemas = [...new Set(tables.map((t) => t.schema ?? defaultSchema))]
+        const schemas = [...new Set(tables.map((t) => t.schema || defaultSchema))]
         markDbOpened(d.conn.id, d.db!)
         if (schemas.some((s) => s !== defaultSchema)) {
           return resolve([
@@ -144,7 +145,7 @@ async function loadNode(node: Node, resolve: (d: TreeData[]) => void, reject: ()
       const groups: GroupKind[] = dbCapabilities[d.conn.kind].limitedDesktop ? ['tables', 'views'] : ['tables', 'views', 'funcs', 'triggers']
       resolve(groups.map((g) => groupNode(d.conn, d.db!, g, d.schema)))
     } else if (d.type === 'grp') {
-      const inSchema = (s?: string) => !d.schema || (s || 'public') === d.schema
+      const inSchema = (s?: string) => !d.schema || (s || defaultSchemaOf(d.conn)) === d.schema
       if (d.group === 'tables' || d.group === 'views') {
         const tables = await fetchDbTables(d.conn, d.db!, { detail: !dbCapabilities[d.conn.kind].limitedDesktop })
         const want = d.group === 'tables' ? 'table' : 'view'
@@ -260,6 +261,8 @@ function onNodeClick(d: TreeData, node: Node) {
 
 interface Tab {
   key: string
+  /** 重命名替换冲突标签时递增，强制 Vue 销毁旧实例并重新挂载新表视图 */
+  rev?: number
   kind: 'table' | 'query' | 'design' | 'redis' | 'rcmd' | 'objects' | 'routine' | 'trigger'
   title: string
   conn: DbConn
@@ -285,7 +288,19 @@ const tabs = ref<Tab[]>([])
 const active = ref('')
 const loadedTabs = reactive(new Set<string>())
 const refs = reactive<Record<string, { hasChanges?: () => boolean; reload?: () => void; reloadTriggers?: () => void; newKey?: () => void } | null>>({})
+const refOwners = new Map<string, string>()
+const tabVNodeKey = (t: Tab) => (t.rev ? `${t.key}#${t.rev}` : t.key)
+function setPaneRef(key: string, owner: string, el: unknown) {
+  if (el) {
+    refs[key] = el as never
+    refOwners.set(key, owner)
+  } else if (refOwners.get(key) === owner) {
+    delete refs[key]
+    refOwners.delete(key)
+  }
+}
 let qn = 0 // 只用来让标签的 sid 不重复；查询的名字见 nextQueryTitle
+let tabRev = 0 // 组件级单调递增重挂载序号，确保改名/覆盖标签的 VNode key 绝不与被淘汰旧标签撞车
 
 function openTable(d: { conn: DbConn; db?: string; schema?: string; name?: string; type: string }) {
   const key = `t:${d.conn.id}:${d.db}:${d.schema ?? ''}:${d.name}`
@@ -617,7 +632,10 @@ async function closeTabs(keys: string[]) {
   tabs.value = tabs.value.filter((t) => !keys.includes(t.key))
   for (const k of keys) {
     delete refs[k]
+    refOwners.delete(k)
     loadedTabs.delete(k)
+    tabEls.delete(k)
+    tabElOwners.delete(k)
   }
   if (!tabs.value.some((t) => t.key === active.value)) active.value = tabs.value[Math.min(Math.max(before, 0), tabs.value.length - 1)]?.key ?? ''
   saveTabs()
@@ -628,12 +646,18 @@ async function closeTabs(keys: string[]) {
 const tabsScrollEl = ref<HTMLElement>()
 const tabsNavEl = ref<HTMLElement>()
 const tabEls = new Map<string, HTMLElement>()
+const tabElOwners = new Map<string, string>()
 const tabScrollState = reactive({ overflow: false, canPrev: false, canNext: false })
 let tabsResizeObs: ResizeObserver | null = null
 
-function setTabEl(key: string, el: HTMLElement | null) {
-  if (el) tabEls.set(key, el)
-  else tabEls.delete(key)
+function setTabEl(key: string, owner: string, el: HTMLElement | null) {
+  if (el) {
+    tabEls.set(key, el)
+    tabElOwners.set(key, owner)
+  } else if (tabElOwners.get(key) === owner) {
+    tabEls.delete(key)
+    tabElOwners.delete(key)
+  }
 }
 
 function updateTabsScroll() {
@@ -1035,23 +1059,40 @@ function tabTip(t: Tab) {
 }
 
 function onDesignSaved(t: Tab, name: string, schema?: string) {
-  // 刷新树里这个库的表，表的标签重新读
-  refreshGroup(t.conn, t.db, 'tables', schema ?? t.schema)
-  for (const x of tabs.value) {
-    if (x.kind === 'table' && x.conn.id === t.conn.id && x.db === t.db && (x.table === t.table || x.table === name)) refs[x.key]?.reload?.()
+  const effSchema = schema ?? t.schema
+  // 刷新树里这个库的表
+  refreshGroup(t.conn, t.db, 'tables', effSchema)
+  if (t.table && t.table !== name) {
+    // 设计器内将表重命名：先同步已打开的表标签（避免重载已不存在的旧表名并留下失效标签），再关闭设计标签并切到新表标签
+    syncRenamedTabs(t.conn.id, t.db, effSchema, t.table, name, t.key, false)
+    void closeTab(t.key).then(() => openTable({ conn: t.conn, db: t.db, schema: effSchema, name, type: 'table' }))
+    return
   }
-  if (!t.table || t.table !== name) {
-    void closeTab(t.key).then(() => openTable({ conn: t.conn, db: t.db, schema: schema ?? t.schema, name, type: 'table' }))
+  for (const x of tabs.value) {
+    if (x.kind === 'table' && x.conn.id === t.conn.id && x.db === t.db && (x.schema ?? '') === (effSchema ?? '') && x.table === name) {
+      refs[x.key]?.reload?.()
+    }
+  }
+  if (!t.table) {
+    void closeTab(t.key).then(() => openTable({ conn: t.conn, db: t.db, schema: effSchema, name, type: 'table' }))
   }
 }
 
 // 标签恢复独立于执行历史。未开启恢复时，编辑器内容只留在当前窗口。
 let saveTimer = 0
+function flushSaveTabs() {
+  if (saveTimer) {
+    clearTimeout(saveTimer)
+    saveTimer = 0
+  }
+  const qs = tabs.value.filter((t) => t.kind === 'query' && queryHistory(t.conn.id).drafts).map((t) => ({ conn: t.conn.id, db: t.db, sql: t.sql ?? '', title: t.title, saved: t.saved, savedDb: t.savedDb, savedSql: t.savedSql }))
+  try { localStorage.setItem(queryTabsKey, JSON.stringify(qs)) } catch { ElMessage.warning('查询标签未能保存到本机') }
+}
 function saveTabs() {
   clearTimeout(saveTimer)
   saveTimer = window.setTimeout(() => {
-    const qs = tabs.value.filter((t) => t.kind === 'query' && queryHistory(t.conn.id).drafts).map((t) => ({ conn: t.conn.id, db: t.db, sql: t.sql ?? '', title: t.title, saved: t.saved, savedDb: t.savedDb, savedSql: t.savedSql }))
-    try { localStorage.setItem(queryTabsKey, JSON.stringify(qs)) } catch { ElMessage.warning('查询标签未能保存到本机') }
+    saveTimer = 0
+    flushSaveTabs()
   }, 500)
 }
 function restoreTabs() {
@@ -1219,7 +1260,7 @@ function qualified(d: TreeData) {
   if (d.conn.kind === 'clickhouse') return `${quoteId(d.conn, d.db!)}.${quoteId(d.conn, d.name!)}`
   if (d.conn.kind === 'mysql') return quoteId(d.conn, d.name!)
   if (d.conn.kind === 'sqlserver') return `${quoteId(d.conn, d.schema || 'dbo')}.${quoteId(d.conn, d.name!)}`
-  return d.schema && d.schema !== 'public' ? `${quoteId(d.conn, d.schema)}.${quoteId(d.conn, d.name!)}` : quoteId(d.conn, d.name!)
+  return d.schema && d.schema !== defaultSchemaOf(d.conn) ? `${quoteId(d.conn, d.schema)}.${quoteId(d.conn, d.name!)}` : quoteId(d.conn, d.name!)
 }
 
 async function runOp(d: TreeData, op: string, args: string[], title: string, refresh: string, db = d.db): Promise<boolean> {
@@ -1282,18 +1323,42 @@ function exportNode(d: TreeData, kind: ExportKind) {
   void exportTo(d.conn, d.db ?? '', { schema: d.schema, table: d.name }, kind)
 }
 
-/** 重命名表或视图：打开着的标签跟着改 */
+/** 将已打开的旧表/设计标签同步迁移到新表名，并强制刷新任何已存在的陈旧同名目标标签。 */
+function syncRenamedTabs(connId: string, db: string, schema: string | undefined, oldTable: string, newTable: string, excludeKey?: string, view?: boolean) {
+  const res = renameDbTabs(tabs.value, active.value, loadedTabs, {
+    connId,
+    db,
+    schema,
+    oldTable,
+    newTable,
+    excludeKey,
+    view,
+    nextRev: () => ++tabRev,
+  })
+  if (!res.changed) return
+  for (const key of [...res.evictedKeys, ...res.refreshedKeys]) {
+    tabEls.delete(key)
+    tabElOwners.delete(key)
+    delete refs[key]
+    refOwners.delete(key)
+  }
+  for (const { oldKey } of res.migrated) {
+    tabEls.delete(oldKey)
+    tabElOwners.delete(oldKey)
+    delete refs[oldKey]
+    refOwners.delete(oldKey)
+  }
+  active.value = res.active
+  tabs.value = res.tabs
+}
+
+/** 重命名表或视图：同步更新已打开标签的 key / active / loadedTabs / refs（通过 :key 变更自动重挂载加载一次） */
 async function renameNode(d: TreeData) {
   const name = await askName(d.type === 'view' ? '重命名视图' : '重命名表', '新名称', d.name)
   if (!name || name === d.name) return
   const ok = await runOp(d, 'rename', [d.name!, name, d.type], `把 ${d.name} 改名为 ${name}`, parentId(d))
   if (!ok) return
-  for (const t of tabs.value) {
-    if (t.conn.id === d.conn.id && t.db === d.db && (t.schema ?? '') === (d.schema ?? '') && t.table === d.name && t.kind !== 'query') {
-      t.table = name
-      t.title = t.kind === 'design' ? `设计 ${name}` : name
-    }
-  }
+  syncRenamedTabs(d.conn.id, d.db!, d.schema, d.name!, name, undefined, d.type === 'view')
 }
 
 async function menuDo(k: string) {
@@ -1377,7 +1442,7 @@ async function doAction(d: TreeData, k: string) {
     }
     case 'new-table': return openDesign(d.conn, d.db!, d.schema)
     case 'new-view': {
-      const name = d.conn.kind === 'postgres' && d.schema && d.schema !== 'public' ? `${quoteId(d.conn, d.schema)}.v_name` : 'v_name'
+      const name = d.conn.kind === 'postgres' && d.schema && d.schema !== defaultSchemaOf(d.conn) ? `${quoteId(d.conn, d.schema)}.v_name` : 'v_name'
       return openQuery(d.conn, d.db, `-- 新建视图：改好视图名和 SELECT 后执行（Ctrl+Enter）\nCREATE VIEW ${name} AS\nSELECT *\nFROM t\nWHERE 1 = 1;\n`)
     }
     case 'new-func': return newRoutine(d, 'function')
@@ -1505,37 +1570,6 @@ function openConn(c: DbConn) {
   else if (c.database) openObjects({ id: '', label: c.database, type: 'db', conn: c, db: c.database }, 'all')
 }
 
-const pw = reactive({ value: '', remember: false })
-const pwOpen = ref(!!dbPasswordRequest.value)
-const shownPwReq = ref(dbPasswordRequest.value)
-watch(dbPasswordRequest, (r) => {
-  pwOpen.value = !!r
-  if (r) {
-    shownPwReq.value = r
-    pw.value = ''
-    pw.remember = !!r.conn.savePassword
-  }
-}, { flush: 'sync' })
-async function submitPassword(ok: boolean) {
-  const r = dbPasswordRequest.value
-  const secret = pw.value
-  pw.value = ''
-  dbPasswordRequest.value = null
-  pwOpen.value = false
-  if (!r) return
-  if (!ok) return r.resolve(false)
-  if (pw.remember) {
-    try {
-      const { warning } = await saveDbConn({ ...r.conn, savePassword: true }, secret)
-      if (warning) ElMessage.warning('连接已保存。' + warning)
-    } catch (e) {
-      ElMessage.error((e as Error).message)
-    }
-  }
-  sessionEnv[passwordEnv(r.conn.id)] = secret
-  r.resolve(true)
-}
-
 // 「软件」页点了「连接数据库」
 watch(dbRequest, async (r) => {
   if (!r) return
@@ -1574,7 +1608,10 @@ watch(dbOpen, (open) => {
     finishTabDrag(false)
   }
 }, { immediate: true })
-onBeforeUnmount(() => clearInterval(pollTimer))
+onBeforeUnmount(() => {
+  clearInterval(pollTimer)
+  if (saveTimer) flushSaveTabs()
+})
 watch(() => Object.keys(dbOpened).sort().join(','), (now, before) => {
   const live = new Set(now.split(','))
   for (const id of (before ?? '').split(',')) if (id && !live.has(id)) resetNode('c:' + id)
@@ -1692,8 +1729,8 @@ function nodeIcon(d: TreeData) {
                 <div ref="tabsNavEl" class="tabs-nav" role="tablist">
                   <div
                     v-for="(t, i) in tabs"
-                    :key="t.key"
-                    :ref="(el) => setTabEl(t.key, el as HTMLElement | null)"
+                    :key="tabVNodeKey(t)"
+                    :ref="(el) => setTabEl(t.key, tabVNodeKey(t), el as HTMLElement | null)"
                     :id="`tab-${t.key}`"
                     class="tab-item"
                     :class="{ 'is-active': t.key === active, 'is-dragging': dragState.key === t.key }"
@@ -1740,7 +1777,7 @@ function nodeIcon(d: TreeData) {
           <div class="tabs-content">
             <div
               v-for="t in tabs"
-              :key="t.key"
+              :key="tabVNodeKey(t)"
               v-show="t.key === active"
               :id="`pane-${t.key}`"
               class="tab-pane"
@@ -1751,7 +1788,7 @@ function nodeIcon(d: TreeData) {
               <template v-if="loadedTabs.has(t.key)">
                 <DbObjects
                   v-if="t.kind === 'objects'"
-                  :ref="(el) => (refs[t.key] = el as never)"
+                  :ref="(el) => setPaneRef(t.key, tabVNodeKey(t), el)"
                   :conn="t.conn"
                   :db="t.db"
                   :schema="t.schema"
@@ -1762,18 +1799,18 @@ function nodeIcon(d: TreeData) {
                 />
                 <DbBrowseTable
                   v-else-if="t.kind === 'table' && dbCapabilities[t.conn.kind].sql && dbCapabilities[t.conn.kind].limitedDesktop"
-                  :ref="(el) => (refs[t.key] = el as never)"
+                  :ref="(el) => setPaneRef(t.key, tabVNodeKey(t), el)"
                   :conn="t.conn" :db="t.db" :schema="t.schema" :table="t.table!"
                   @query="(sql: string) => openQuery(t.conn, t.db, sql + ';\n')"
                 />
                 <DbMongoDocuments
                   v-else-if="t.kind === 'table' && t.conn.kind === 'mongodb'"
-                  :ref="(el) => (refs[t.key] = el as never)"
+                  :ref="(el) => setPaneRef(t.key, tabVNodeKey(t), el)"
                   :conn="t.conn" :db="t.db" :collection="t.table!"
                 />
                 <DbTableView
                   v-else-if="t.kind === 'table'"
-                  :ref="(el) => (refs[t.key] = el as never)"
+                  :ref="(el) => setPaneRef(t.key, tabVNodeKey(t), el)"
                   :conn="t.conn"
                   :db="t.db"
                   :schema="t.schema"
@@ -1791,14 +1828,14 @@ function nodeIcon(d: TreeData) {
                   :saved="t.saved"
                   :dirty="queryDirty(t)"
                   @save="(as: boolean) => saveQueryTab(t, as)"
-                  @drafts="saveTabs"
+                  @drafts="flushSaveTabs"
                   @import-sql="importSql(t)"
                   @update:sql="(s: string) => { t.sql = s; saveTabs() }"
                   @update:db="(d: string) => { t.db = d; saveTabs() }"
                 />
                 <DbRedis
                   v-else-if="t.kind === 'redis'"
-                  :ref="(el) => (refs[t.key] = el as never)"
+                  :ref="(el) => setPaneRef(t.key, tabVNodeKey(t), el)"
                   :conn="t.conn"
                   :db="t.db"
                   @console="openRedisConsole(t.conn, t.db)"
@@ -1807,7 +1844,7 @@ function nodeIcon(d: TreeData) {
                 <DbRedisConsole v-else-if="t.kind === 'rcmd'" :conn="t.conn" :db="t.db" :sid="t.sid!" @update:db="(d: string) => (t.db = d)" />
                 <DbRoutineEditor
                   v-else-if="t.kind === 'routine'"
-                  :ref="(el) => (refs[t.key] = el as never)"
+                  :ref="(el) => setPaneRef(t.key, tabVNodeKey(t), el)"
                   :conn="t.conn"
                   :db="t.db"
                   :routine="t.routine"
@@ -1817,7 +1854,7 @@ function nodeIcon(d: TreeData) {
                 />
                 <DbTriggerEditor
                   v-else-if="t.kind === 'trigger'"
-                  :ref="(el) => (refs[t.key] = el as never)"
+                  :ref="(el) => setPaneRef(t.key, tabVNodeKey(t), el)"
                   :conn="t.conn"
                   :db="t.db"
                   :schema="t.schema"
@@ -1829,7 +1866,7 @@ function nodeIcon(d: TreeData) {
                 />
                 <DbDesign
                   v-else
-                  :ref="(el) => (refs[t.key] = el as never)"
+                  :ref="(el) => setPaneRef(t.key, tabVNodeKey(t), el)"
                   :conn="t.conn"
                   :db="t.db"
                   :schema="t.schema"
@@ -1868,19 +1905,7 @@ function nodeIcon(d: TreeData) {
     <DbCsvImport :target="csvTarget" @close="csvTarget = null" @done="refreshNode(csvNode)" />
     <DbMigrate :source="migrationSource" @close="migrationSource = null" @done="(conn, db) => { refreshNode(`c:${conn}`); refreshNode(`d:${conn}:${db}`) }" />
     <DbNativeMigration :source="nativeSource" @close="nativeSource = null" @done="(conn, db) => { refreshNode(`c:${conn}`); refreshNode(`d:${conn}:${db}`) }" />
-    <el-dialog v-model="pwOpen" title="数据库密码" width="420px" append-to-body :close-on-click-modal="false" @close="submitPassword(false)" @closed="!pwOpen && (shownPwReq = null)">
-      <template v-if="shownPwReq">
-        <p class="pw-tip">
-          {{ shownPwReq.rejected ? `${shownPwReq.conn.name} 的密码不对，请重新填：` : `请填 ${shownPwReq.conn.name}${shownPwReq.conn.user ? `（${shownPwReq.conn.user}）` : ''}的密码：` }}
-        </p>
-        <el-input v-model="pw.value" type="password" show-password autofocus @keyup.enter="submitPassword(true)" />
-        <el-checkbox v-model="pw.remember" class="pw-remember">记住密码（存在系统凭据库里）</el-checkbox>
-      </template>
-      <template #footer>
-        <el-button @click="submitPassword(false)">取消</el-button>
-        <el-button type="primary" @click="submitPassword(true)">连接</el-button>
-      </template>
-    </el-dialog>
+    <DbPasswordDialog v-if="dbPasswordRequest" :key="requestKey(dbPasswordRequest)" :request="dbPasswordRequest" @close="dbPasswordRequest = null" />
   </el-drawer>
 </template>
 

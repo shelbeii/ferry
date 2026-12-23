@@ -60,8 +60,14 @@ const commonTheme = EditorView.theme({
 })
 const dialects = { mysql: MySQL, postgres: PostgreSQL, sqlserver: MSSQL, sqlite: SQLite, clickhouse: MySQL, dm: PostgreSQL, kingbase: PostgreSQL }
 
+function isIdentChar(ch: string): boolean {
+  return ch === '_' || ch === '$' || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch.charCodeAt(0) >= 0x80
+}
+
 function matchDollarTag(text: string, i: number): string | null {
   if (text[i] !== '$') return null
+  // PostgreSQL dollar-quote 不能紧跟在标识符字符后面（如 a$b$c 中的 $b$ 是标识符而非 dollar-quote）
+  if (i > 0 && isIdentChar(text[i - 1])) return null
   for (let j = i + 1; j < text.length; j++) {
     const ch = text[j]
     if (ch === '$') return text.slice(i, j + 1)
@@ -82,6 +88,7 @@ export function splitStatements(text: string, kind: SqlEditorKind = 'postgres'):
   const n = text.length
   const out: SqlStatementRange[] = []
   const allowBackslash = kind === 'mysql' || kind === 'clickhouse'
+  const allowPGEscape = kind === 'postgres' || kind === 'kingbase'
   const allowBacktick = kind === 'mysql' || kind === 'sqlite' || kind === 'clickhouse'
   const allowHashComment = kind === 'mysql' || kind === 'clickhouse'
   const allowBracketIdent = kind === 'sqlserver' || kind === 'sqlite'
@@ -136,6 +143,27 @@ export function splitStatements(text: string, kind: SqlEditorKind = 'postgres'):
         } else {
           i++
         }
+      }
+      continue
+    }
+    // PostgreSQL / Kingbase E'...' / e'...' 反斜杠转义字符串
+    if (allowPGEscape && (c === 'e' || c === 'E') && i + 1 < n && text[i + 1] === '\'' && (i === 0 || !isIdentChar(text[i - 1]))) {
+      hasCode = true
+      i += 2
+      while (i < n) {
+        if (text[i] === '\\' && i + 1 < n) {
+          i += 2
+          continue
+        }
+        if (text[i] === '\'') {
+          if (i + 1 < n && text[i + 1] === '\'') {
+            i += 2
+            continue
+          }
+          i++
+          break
+        }
+        i++
       }
       continue
     }

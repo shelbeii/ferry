@@ -172,15 +172,153 @@ export interface Running<T> {
 /** 本次运行期间用户输入、但没有要求记住的密码（环境变量名 → 值），每次调用 ferry 都带上。 */
 export const sessionEnv: Record<string, string> = {}
 export const sessionCredentialKeys = reactive(new Set<string>())
+/** 一次性凭据（例如 MFA / TOTP 动态验证码）：不进入 sessionCredentialKeys，仅在短期内随非纯本地调用发出后销毁。 */
+const ONE_SHOT_TTL_MS = 30_000
+const oneShotEnv: Record<string, { value: string; at: number }> = {}
+let oneShotGen = 0
+let oneShotBatchDepth = 0
+let oneShotBatchHold = false
+let oneShotBatchUsed = false
 
 export function setSessionCredential(key: string, value: string) {
+  if (!key) return
+  delete oneShotEnv[key]
   sessionEnv[key] = value
   sessionCredentialKeys.add(key)
 }
 
-export function clearSessionCredential(key: string) {
+export function setOneShotCredential(key: string, value: string) {
+  if (!key) return
   delete sessionEnv[key]
   sessionCredentialKeys.delete(key)
+  oneShotGen++
+  oneShotBatchUsed = false
+  oneShotEnv[key] = { value, at: Date.now() }
+}
+
+export function clearSessionCredential(key: string) {
+  if (!key) return
+  delete sessionEnv[key]
+  delete oneShotEnv[key]
+  sessionCredentialKeys.delete(key)
+}
+
+/** 合并并发重试批次时共享同一批一次性 MFA 凭据（兼容同步与微任务异步续传如 db.ts:ask），微任务刷完后立即清除。 */
+export function runWithOneShotBatch(fn: () => void) {
+  oneShotBatchDepth++
+  oneShotBatchHold = true
+  const gen = oneShotGen
+  try {
+    fn()
+  } finally {
+    oneShotBatchDepth--
+    if (oneShotBatchDepth === 0) {
+      queueMicrotask(() => {
+        queueMicrotask(() => {
+          if (oneShotBatchDepth !== 0) return
+          oneShotBatchHold = false
+          if (oneShotBatchUsed && gen === oneShotGen) {
+            oneShotBatchUsed = false
+            for (const key of Object.keys(oneShotEnv)) delete oneShotEnv[key]
+          }
+        })
+      })
+    }
+  }
+}
+
+const LOCAL_ONLY_COMMANDS = new Set([
+  'task-history',
+  'mcp-decide',
+  'mcp-approvals',
+  'mcp-log',
+  'mcp-downloads',
+  'mcp-tools',
+  'mcp-sessions',
+  'mcp-unblock',
+  'settings',
+  'local',
+  'ai-history',
+  'ai-secret',
+  'ai-key',
+  'ai-image',
+  'ai-test',
+  'dns-key',
+  'version',
+  'path',
+  'datadir',
+  'notify',
+  'validate',
+  'pool',
+  'inspect',
+  'connection',
+  'ssh-config',
+  'move-config',
+  'detect',
+  'create',
+  'disconnect',
+])
+const LOCAL_ONLY_SUBCOMMANDS: Record<string, Set<string>> = {
+  db: new Set([
+    'list', 'saved', 'history', 'save', 'remove', 'delete', 'close', 'danger',
+    'cleanup-credentials', 'csv-preview', 'queries', 'query-load', 'query-save',
+    'query-rename', 'query-delete', 'backups', 'backup-delete',
+  ]),
+  forward: new Set(['list', 'close', 'drain', 'reach', 'save-account', 'forget-account']),
+  update: new Set(['check']),
+  secret: new Set(['list', 'show', 'delete', 'forget-session']),
+  runtime: new Set(['list', 'import', 'remove', 'use']),
+  software: new Set(['templates', 'template', 'latest', 'lib']),
+  probe: new Set(['prepare']),
+}
+const VALUE_FLAGS = new Set(['-c', '--config', '--dir'])
+
+function positionalTokens(args: readonly string[]): [string, string] {
+  const pos: string[] = []
+  for (let i = 0; i < args.length && pos.length < 2; i++) {
+    const a = args[i] ?? ''
+    if (VALUE_FLAGS.has(a)) {
+      i++
+      continue
+    }
+    if (a.startsWith('-')) continue
+    pos.push(a)
+  }
+  return [pos[0] ?? '', pos[1] ?? '']
+}
+
+export function isLocalOnlyCommand(args: readonly string[]): boolean {
+  const [cmd, sub] = positionalTokens(args)
+  if (!cmd) return false
+  if (LOCAL_ONLY_COMMANDS.has(cmd)) return true
+  const subs = LOCAL_ONLY_SUBCOMMANDS[cmd]
+  if (subs && subs.has(sub)) return true
+  return false
+}
+
+export function consumeRunEnv(args: readonly string[], extra: Record<string, string> = {}): Record<string, string> {
+  const now = Date.now()
+  for (const [key, entry] of Object.entries(oneShotEnv)) {
+    if (now - entry.at > ONE_SHOT_TTL_MS) delete oneShotEnv[key]
+  }
+  if (isLocalOnlyCommand(args)) {
+    return { ...sessionEnv, ...extra }
+  }
+  const merged: Record<string, string> = { ...sessionEnv }
+  let hasOneShot = false
+  for (const [key, entry] of Object.entries(oneShotEnv)) {
+    merged[key] = entry.value
+    hasOneShot = true
+  }
+  Object.assign(merged, extra)
+  if (hasOneShot) {
+    if (oneShotBatchHold || oneShotBatchDepth > 0) {
+      oneShotBatchUsed = true
+    } else {
+      for (const key of Object.keys(oneShotEnv)) delete oneShotEnv[key]
+    }
+  }
+  return merged
 }
 
 /** 运行 ferry <args> --json，逐行回调，返回最终结果。 */
@@ -206,7 +344,7 @@ export function ferry<T = unknown>(args: string[], onLine?: (l: FerryLine) => vo
       onLine?.(obj)
     },
     (l) => l.trim() && stderr.push(l.trim()),
-    { ...sessionEnv, ...env },
+    consumeRunEnv(args, env),
   )
   const done = proc.done.then(async (code): Promise<FerryResult<T>> => {
     exited = true
@@ -248,7 +386,7 @@ export function ferryRaw(args: string[], onLine: (line: string) => void): Runnin
   let killed = false
   let killState: Promise<boolean> | undefined
   const stderr: string[] = []
-  const proc = spawnFerry(args, onLine, (l) => l.trim() && stderr.push(l.trim()), { ...sessionEnv })
+  const proc = spawnFerry(args, onLine, (l) => l.trim() && stderr.push(l.trim()), consumeRunEnv(args))
   const done = proc.done.then(async (code): Promise<FerryResult<void>> => {
     exited = true
     const wasKilled = killed || !!proc.wasCancelDelivered?.() || (killState ? await killState : false)
@@ -311,7 +449,7 @@ export function openTerminal(
       else onLine(obj)
     },
     (l) => l.trim() && stderr.push(l.trim()),
-    { ...sessionEnv },
+    consumeRunEnv(['terminal', target]),
     onData,
   )
   return {

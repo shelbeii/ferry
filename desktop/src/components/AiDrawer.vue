@@ -695,14 +695,20 @@ function onLine(l: FerryLine) {
   scroll()
 }
 
+let activeRunDone: Promise<void> | null = null
+
 // 调用一次 ferry ai：说一句话（message，可以附图片），或对待确认的操作做决定（decide）
 async function run(message: string, decide?: { choice: string; id: string; reason?: string }, retry?: () => void, rewind = 0, images: AiImage[] = [], secrets: SecretValue[] = []) {
+  let finishActiveRun!: () => void
+  const thisRunDone = new Promise<void>((resolve) => { finishActiveRun = resolve })
+  activeRunDone = thisRunDone
   running.value = true
   statusText.value = allowChange.value ? '正在准备处理…' : '正在准备查看…'
   startElapsedTimer()
   turnUsage = zeroUsage()
   turnModel = ''
   scroll()
+  try {
   const mode = allowChange.value && !props.noChanges ? 'confirm' : 'readonly'
   const args = ['-c', props.config, 'ai', props.target, '--mode', mode]
   if (curModel.value) args.push('--model', curModel.value.id, '--effort', effort.value || 'none')
@@ -763,12 +769,23 @@ async function run(message: string, decide?: { choice: string; id: string; reaso
   if (r.ok && !waitingItem.value && queuedMsg.value && !disposed && conversation === conversationSeq) {
     const next = queuedMsg.value
     queuedMsg.value = null
-    for (const s of next.secrets) {
-      if (!secureValues.some((x) => x.name === s.name)) secureValues.push(s)
-    }
-    void nextTick(() => send(next.text, false, next.images))
+    void nextTick(() => {
+      if (disposed || conversation !== conversationSeq) return
+      if (adding.value || loadingConversation.value || running.value) {
+        queuedMsg.value = queuedMsg.value ?? next
+        return
+      }
+      for (const s of next.secrets) {
+        if (!secureValues.some((x) => x.name === s.name)) secureValues.push(s)
+      }
+      void send(next.text, false, next.images)
+    })
   }
   return r
+  } finally {
+    if (activeRunDone === thisRunDone) activeRunDone = null
+    finishActiveRun()
+  }
 }
 
 // 改第几句话（从 1 数）重新发；0 = 没有在改
@@ -787,11 +804,11 @@ function cancelEdit() {
   attachments.value = []
 }
 
-async function send(text = input.value, retry = false, images = attachments.value) {
+async function send(text = input.value, retry = false, images = attachments.value, retryRewind = 0) {
   text = text.trim()
   if ((!text && !images.length) || running.value || loadingConversation.value || adding.value) return
   if (!models.value.length) { ElMessage.warning('请先在模型设置里添加一个模型'); return }
-  let rewind = 0
+  let rewind = retry ? retryRewind : 0
   if (!retry && editing.value > 0 && conv.value) {
     // 去掉这句和它后面的，换成新的这句
     rewind = editing.value
@@ -803,6 +820,10 @@ async function send(text = input.value, retry = false, images = attachments.valu
   // 这句话里用到的安全输入的值（随这句交给 Ferry）；仅在发送成功后清理，失败重试或编辑重发时不丢失
   const secrets = secureValues.filter((x) => text.includes(`{{secret:${x.name}}}`))
   const usedNames = new Set(secrets.map((x) => x.name))
+  // 发起新轮次或点击重试时均清空历史错误卡片的旧重试回调，防止成功后残余按钮误用早期 turnRewind 回退删除后续历史
+  for (const x of items.value) {
+    if (x.retry) x.retry = undefined
+  }
   if (!retry) {
     // 有等确认的操作时接着说了别的：那个操作不执行了
     const w = waitingItem.value
@@ -815,6 +836,8 @@ async function send(text = input.value, retry = false, images = attachments.valu
     input.value = ''
     attachments.value = []
   }
+  // 捕获本轮用户消息的 1-based 序号：重试时保留同一位置 --rewind（Go 端会仅在 conv.UserCount() >= rewind 时安全回退，避免重复追加）
+  const turnRewind = rewind > 0 ? rewind : items.value.filter((x) => x.kind === 'user').length
   following.value = scrollFollow.forceFollow()
   const conversation = conversationSeq
   const res = await run(text, undefined, () => {
@@ -822,7 +845,7 @@ async function send(text = input.value, retry = false, images = attachments.valu
     for (const s of secrets) {
       if (!secureValues.some((x) => x.name === s.name)) secureValues.push(s)
     }
-    send(text, true, images)
+    send(text, true, images, turnRewind)
   }, rewind, images, secrets)
   if (res?.ok && conversation === conversationSeq) {
     secureValues = secureValues.filter((x) => !usedNames.has(x.name))
@@ -863,7 +886,17 @@ async function interruptAndSendQueued() {
   const q = queuedMsg.value
   if (!q) return
   queuedMsg.value = null
-  if (running.value) await stop()
+  const conversation = conversationSeq
+  if (running.value) {
+    const waitDone = activeRunDone
+    await stop()
+    if (waitDone) await waitDone
+  }
+  if (disposed || conversation !== conversationSeq) return
+  if (adding.value || loadingConversation.value || running.value) {
+    queuedMsg.value = q
+    return
+  }
   for (const s of q.secrets) {
     if (!secureValues.some((x) => x.name === s.name)) secureValues.push(s)
   }
@@ -898,6 +931,9 @@ async function decide(it: Item, choice: 'approve' | 'approve-batch' | 'always' |
   }
   const id = it.approval.id
   const trimmedReason = choice === 'reject' ? reason.trim() : ''
+  for (const x of items.value) {
+    if (x.retry) x.retry = undefined
+  }
   it.waiting = false
   it.decision = choice
   it.reason = trimmedReason || undefined
