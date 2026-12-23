@@ -115,6 +115,7 @@ func (cl *Client) Dump(ctx context.Context, dbName string, o DumpOptions, progre
 		return nil, err
 	}
 	of.exclusive = o.Backup
+	dbName = cl.databaseName(dbName)
 	d := &dumper{cl: cl, ctx: ctx, tx: tx, w: of.w, kind: kind, db: dbName, whole: len(want) == 0, progress: progress}
 	what := "结构"
 	if o.Data {
@@ -152,7 +153,8 @@ func (cl *Client) Dump(ctx context.Context, dbName string, o DumpOptions, progre
 // ---------------------------------------------------------------- MySQL
 
 func (d *dumper) mysql(tables, views []*TableInfo, data bool) error {
-	d.printf("SET NAMES utf8mb4;\nSET SESSION time_zone = '+00:00';\nSET SESSION sql_mode = CONCAT_WS(',', NULLIF(@@session.sql_mode, ''), 'NO_AUTO_VALUE_ON_ZERO');\nSET FOREIGN_KEY_CHECKS = 0;\n\n")
+	// 剥离 NO_BACKSLASH_ESCAPES，确保导出文件里的反斜杠转义字面量在还原时不被重复转义。
+	d.printf("SET NAMES utf8mb4;\nSET SESSION time_zone = '+00:00';\nSET SESSION sql_mode = CONCAT_WS(',', NULLIF(TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@session.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ',')), ''), 'NO_AUTO_VALUE_ON_ZERO');\nSET FOREIGN_KEY_CHECKS = 0;\n\n")
 	for _, ti := range tables {
 		name := Quote(MySQL, ti.Name)
 		d.section("表", ti.Name)

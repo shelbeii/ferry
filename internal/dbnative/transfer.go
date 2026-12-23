@@ -44,7 +44,7 @@ func Run(ctx context.Context, spec proto.DBTransfer, emit func(proto.DBTransferE
 	t := transfer{spec: spec, output: emit}
 	t.stage("检查原生工具、连接和目标范围")
 	if err := t.plan(ctx); err != nil {
-		return t.result, err
+		return t.result, t.sanitizeErr(err)
 	}
 	defer t.source.Close()
 	if t.target != nil {
@@ -60,7 +60,7 @@ func Run(ctx context.Context, spec proto.DBTransfer, emit func(proto.DBTransferE
 		err = t.logical(ctx)
 	}
 	t.result.ElapsedMs = time.Since(started).Milliseconds()
-	return t.result, err
+	return t.result, t.sanitizeErr(err)
 }
 
 func validate(s proto.DBTransfer) error {
@@ -123,7 +123,7 @@ func (t *transfer) plan(ctx context.Context) (err error) {
 	probe, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	if err = t.source.QueryRowContext(probe, "SELECT VERSION()").Scan(&t.result.SourceVersion); err != nil {
-		return &proto.DBTransferProblem{Code: "source-unreachable", Message: fmt.Sprintf("执行服务器无法访问源库：%v", err)}
+		return &proto.DBTransferProblem{Code: "source-unreachable", Message: fmt.Sprintf("执行服务器无法访问源库：%s", t.filter(err.Error()))}
 	}
 	if t.spec.Target != (proto.DBEndpoint{}) {
 		t.target, err = openDB(t.spec.Engine, t.spec.Target)
@@ -157,7 +157,7 @@ func (t *transfer) plan(ctx context.Context) (err error) {
 				}
 			}
 			if err != nil {
-				return &proto.DBTransferProblem{Code: "target-unreachable", Message: fmt.Sprintf("执行服务器无法访问目标库：%v", err)}
+				return &proto.DBTransferProblem{Code: "target-unreachable", Message: fmt.Sprintf("执行服务器无法访问目标库：%s", t.filter(err.Error()))}
 			}
 		}
 		if t.isMaria() != strings.Contains(strings.ToLower(t.result.TargetVersion), "mariadb") {
@@ -256,7 +256,11 @@ func (t *transfer) progress(label string, done, total int64) {
 }
 
 func (t *transfer) filter(text string) string {
-	for _, pwd := range []string{t.spec.Source.Password, t.spec.Target.Password} {
+	pwds := []string{t.spec.Source.Password, t.spec.Target.Password}
+	if len(pwds[1]) > len(pwds[0]) {
+		pwds[0], pwds[1] = pwds[1], pwds[0]
+	}
+	for _, pwd := range pwds {
 		if pwd != "" {
 			text = strings.ReplaceAll(text, pwd, "***")
 			text = strings.ReplaceAll(text, url.QueryEscape(pwd), "***")
@@ -264,6 +268,24 @@ func (t *transfer) filter(text string) string {
 		}
 	}
 	return text
+}
+
+func (t *transfer) sanitizeErr(err error) error {
+	if err == nil || err == context.Canceled || err == context.DeadlineExceeded {
+		return err
+	}
+	var problem *proto.DBTransferProblem
+	if errors.As(err, &problem) && problem != nil {
+		cp := *problem
+		cp.Message = t.filter(cp.Message)
+		return &cp
+	}
+	orig := err.Error()
+	cleaned := t.filter(orig)
+	if cleaned == orig {
+		return err
+	}
+	return errors.New(cleaned)
 }
 
 func (t *transfer) command(ctx context.Context, env []string, name string, args ...string) error {

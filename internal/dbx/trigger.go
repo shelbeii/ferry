@@ -50,6 +50,7 @@ func (cl *Client) triggersOnDB(ctx context.Context, db *sql.DB, dbName, schema, 
 	out := []Trigger{}
 	switch cl.Conn.Kind {
 	case MySQL:
+		dbName = cl.databaseName(dbName)
 		q := `SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE, IFNULL(ACTION_TIMING, ''), IFNULL(EVENT_MANIPULATION, ''),
 				IFNULL(ACTION_ORIENTATION, ''), IFNULL(DATE_FORMAT(CREATED, '%Y-%m-%d %H:%i:%s'), ''), IFNULL(ACTION_STATEMENT, '')
 			FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = ?`

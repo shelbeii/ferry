@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -16,6 +17,8 @@ import (
 	"github.com/captain/ferry/internal/proto"
 	"github.com/go-sql-driver/mysql"
 )
+
+var reMySQLIdentWord = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
 
 const (
 	pgTools      = "pg_dump / pg_restore"
@@ -267,11 +270,11 @@ func (t *transfer) ensureTargetDatabase(ctx context.Context) error {
 		var charset, collation sql.NullString
 		_ = t.source.QueryRowContext(ctx, "SELECT DEFAULT_CHARACTER_SET_NAME, DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = ?", t.spec.Source.Database).Scan(&charset, &collation)
 		cs := "utf8mb4"
-		if charset.Valid && charset.String != "" && !strings.ContainsAny(charset.String, " ;'\"`") {
+		if charset.Valid && charset.String != "" && reMySQLIdentWord.MatchString(charset.String) {
 			cs = charset.String
 		}
 		stmt := "CREATE DATABASE IF NOT EXISTS " + mysqlIdentifier(t.spec.Target.Database) + " DEFAULT CHARACTER SET " + cs
-		if collation.Valid && collation.String != "" && !strings.ContainsAny(collation.String, " ;'\"`") {
+		if collation.Valid && collation.String != "" && reMySQLIdentWord.MatchString(collation.String) {
 			stmt += " COLLATE " + collation.String
 		}
 		if _, err := t.target.ExecContext(ctx, stmt); err != nil {
@@ -485,17 +488,43 @@ func (t *transfer) mysqlShellWithLocalInfile(ctx context.Context, work string, c
 	cancel()
 	var sqlErr *mysql.MySQLError
 	if errors.As(setErr, &sqlErr) {
-		return &proto.DBTransferProblem{Code: "local-infile-denied", Install: []string{"mydumper"}, Message: fmt.Sprintf("目标 MySQL 拒绝开启 local_infile：%v", sqlErr)}
+		return &proto.DBTransferProblem{Code: "local-infile-denied", Install: []string{"mydumper"}, Message: fmt.Sprintf("目标 MySQL 拒绝开启 local_infile：%s", t.filter(sqlErr.Error()))}
 	}
 	// A lost response can leave the change applied, so try to restore even
 	// when the SET did not return an acknowledgement.
+	keepAliveStop := make(chan struct{})
+	keepAliveDone := make(chan struct{})
+	go func() {
+		defer close(keepAliveDone)
+		ticker := time.NewTicker(45 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-keepAliveStop:
+				return
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				pctx, pcancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_ = conn.PingContext(pctx)
+				pcancel()
+			}
+		}
+	}()
 	defer func() {
-		cleanup, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		close(keepAliveStop)
+		<-keepAliveDone
+		cleanup, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
-		if _, restoreErr := conn.ExecContext(cleanup, "SET GLOBAL local_infile = OFF"); restoreErr != nil {
-			message := fmt.Sprintf("无法确认目标 MySQL 已恢复 local_infile = OFF，请立即检查目标实例：%v", restoreErr)
+		_, restoreErr := conn.ExecContext(cleanup, "SET GLOBAL local_infile = OFF")
+		if restoreErr != nil && t.target != nil {
+			// 长传输期间原锁连接可能因 wait_timeout 断开，切到连接池重连恢复。
+			_, restoreErr = t.target.ExecContext(cleanup, "SET GLOBAL local_infile = OFF")
+		}
+		if restoreErr != nil {
+			message := fmt.Sprintf("无法确认目标 MySQL 已恢复 local_infile = OFF，请立即检查目标实例：%s", t.filter(restoreErr.Error()))
 			if err != nil {
-				message = err.Error() + "。 " + message
+				message = t.filter(err.Error()) + "。 " + message
 			}
 			err = &proto.DBTransferProblem{Code: "local-infile-restore", Message: message}
 		} else {
@@ -511,7 +540,25 @@ func (t *transfer) mysqlShellWithLocalInfile(ctx context.Context, work string, c
 
 func pgIdentifier(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`) + `"` }
 
+func pgpassEscape(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `:`, `\:`).Replace(s)
+}
+
+func pgPassFile(work, name string, e proto.DBEndpoint) (string, error) {
+	p := filepath.Join(work, name)
+	line := fmt.Sprintf("%s:%d:*:%s:%s\n", pgpassEscape(e.Host), e.Port, pgpassEscape(e.User), pgpassEscape(e.Password))
+	return p, os.WriteFile(p, []byte(line), 0o600)
+}
+
 func (t *transfer) pgLogical(ctx context.Context, work string) error {
+	srcPass, err := pgPassFile(work, "source.pgpass", t.spec.Source)
+	if err != nil {
+		return err
+	}
+	dstPass, err := pgPassFile(work, "target.pgpass", t.spec.Target)
+	if err != nil {
+		return err
+	}
 	archive := filepath.Join(work, "dump")
 	jobs := strconv.Itoa(t.spec.Threads)
 	args := []string{"--dbname=" + pgURL(t.spec.Source).String(), "--format=directory", "--jobs=" + jobs, "--file=" + archive, "--no-password", "--verbose"}
@@ -543,7 +590,7 @@ func (t *transfer) pgLogical(ctx context.Context, work string) error {
 		}
 	}
 	t.stage("并行导出 PostgreSQL 数据")
-	if err := t.command(ctx, []string{"PGPASSWORD=" + t.spec.Source.Password}, "pg_dump", args...); err != nil {
+	if err := t.command(ctx, []string{"PGPASSFILE=" + srcPass}, "pg_dump", args...); err != nil {
 		return err
 	}
 	if err := t.checkTarget(ctx); err != nil {
@@ -561,7 +608,7 @@ func (t *transfer) pgLogical(ctx context.Context, work string) error {
 		schemas[name] = true
 	}
 	t.stage("并行恢复 PostgreSQL 数据和索引")
-	return t.command(ctx, []string{"PGPASSWORD=" + t.spec.Target.Password}, "pg_restore",
+	return t.command(ctx, []string{"PGPASSFILE=" + dstPass}, "pg_restore",
 		"--dbname="+pgURL(t.spec.Target).String(), "--jobs="+jobs, "--exit-on-error", "--no-data-for-failed-tables", "--no-owner", "--no-privileges", "--no-password", "--verbose", archive)
 }
 
@@ -681,21 +728,34 @@ func (t *transfer) mysqlDumpStream(ctx context.Context, work string) error {
 	clientHelp, _ := nativeCommand(ctx, clientBin, "--help").CombinedOutput()
 	dumpHelpStr, clientHelpStr := string(dumpHelp), string(clientHelp)
 
-	addTLS := func(args []string, e proto.DBEndpoint, help string) []string {
+	addTLS := func(args []string, e proto.DBEndpoint, help string) ([]string, error) {
 		if e.TLS == "" {
-			return args
+			return args, nil
 		}
 		if strings.Contains(help, "--ssl-mode") {
 			mode := map[string]string{"off": "DISABLED", "require": "REQUIRED", "verify": "VERIFY_IDENTITY"}[e.TLS]
 			if mode != "" {
-				return append(args, "--ssl-mode="+mode)
+				return append(args, "--ssl-mode="+mode), nil
 			}
-		} else if e.TLS == "off" && strings.Contains(help, "--skip-ssl") {
-			return append(args, "--skip-ssl")
-		} else if (e.TLS == "require" || e.TLS == "verify") && strings.Contains(help, "--ssl") {
-			return append(args, "--ssl")
 		}
-		return args
+		switch e.TLS {
+		case "off":
+			if strings.Contains(help, "--skip-ssl") {
+				return append(args, "--skip-ssl"), nil
+			}
+			return args, nil
+		case "require":
+			if strings.Contains(help, "--ssl") {
+				return append(args, "--ssl"), nil
+			}
+			return nil, errors.New("当前数据库客户端不支持强制 TLS 加密（缺少 --ssl-mode 或 --ssl）")
+		case "verify":
+			if strings.Contains(help, "--ssl") && strings.Contains(help, "--ssl-verify-server-cert") {
+				return append(args, "--ssl", "--ssl-verify-server-cert"), nil
+			}
+			return nil, errors.New("当前数据库客户端不支持严格校验证书与主机名（需要 --ssl-mode=VERIFY_IDENTITY 或 --ssl-verify-server-cert）")
+		}
+		return args, nil
 	}
 
 	dumpArgs := []string{
@@ -712,11 +772,14 @@ func (t *transfer) mysqlDumpStream(ctx context.Context, work string) error {
 	if strings.Contains(dumpHelpStr, "--set-gtid-purged") {
 		dumpArgs = append(dumpArgs, "--set-gtid-purged=OFF")
 	}
-	dumpArgs = addTLS(dumpArgs, t.spec.Source, dumpHelpStr)
+	dumpArgs, err = addTLS(dumpArgs, t.spec.Source, dumpHelpStr)
+	if err != nil {
+		return err
+	}
 	if t.spec.Scope == "database" {
-		dumpArgs = append(dumpArgs, "--routines", "--triggers", t.spec.Source.Database)
+		dumpArgs = append(dumpArgs, "--routines", "--triggers", "--", t.spec.Source.Database)
 	} else {
-		dumpArgs = append(dumpArgs, "--skip-triggers", t.spec.Source.Database)
+		dumpArgs = append(dumpArgs, "--skip-triggers", "--", t.spec.Source.Database)
 		for _, table := range t.spec.Tables {
 			dumpArgs = append(dumpArgs, table.Name)
 		}
@@ -728,15 +791,18 @@ func (t *transfer) mysqlDumpStream(ctx context.Context, work string) error {
 		"--port=" + strconv.Itoa(t.spec.Target.Port),
 		"--default-character-set=utf8mb4",
 	}
-	clientArgs = addTLS(clientArgs, t.spec.Target, clientHelpStr)
-	clientArgs = append(clientArgs, t.spec.Target.Database)
+	clientArgs, err = addTLS(clientArgs, t.spec.Target, clientHelpStr)
+	if err != nil {
+		return err
+	}
+	clientArgs = append(clientArgs, "--", t.spec.Target.Database)
 
-	ctx, cancel := context.WithCancel(ctx)
+	streamCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	env := append(os.Environ(), toolPathEnv()...)
-	producer := nativeCommand(ctx, dumpBin, dumpArgs...)
+	producer := nativeCommand(streamCtx, dumpBin, dumpArgs...)
 	producer.Env = env
-	consumer := nativeCommand(ctx, clientBin, clientArgs...)
+	consumer := nativeCommand(streamCtx, clientBin, clientArgs...)
 	consumer.Env = env
 
 	pipe, err := producer.StdoutPipe()

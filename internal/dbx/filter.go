@@ -145,16 +145,45 @@ func WhereSQL(kind, raw string, filters []Filter) (string, []any, error) {
 	}
 	built := b.String()
 	raw = strings.TrimSpace(raw)
-	if raw != "" && strings.Contains(raw, ";") && len(Split(kind, raw)) > 1 {
-		return "", nil, errors.New("筛选条件里不能有分号")
+	if raw != "" {
+		if hasUnterminatedSQL(kind, raw) {
+			return "", nil, errors.New("筛选条件里有未闭合的引号或注释")
+		}
+		if len(Split(kind, raw)) > 1 {
+			return "", nil, errors.New("筛选条件里不能有分号")
+		}
+		if built != "" && rawHasPlaceholder(kind, raw) {
+			return "", nil, errors.New("自定义筛选条件与结构化筛选混用时，不能包含未加引号的参数占位符")
+		}
 	}
 	switch {
 	case raw != "" && built != "":
+		if kind == MySQL {
+			// MySQL 参数插值模式下把参数化条件放在前面，避免原始 WHERE 中复杂表达式影响占位符计数。
+			return "(" + built + ") AND (" + raw + ")", p.args, nil
+		}
 		return "(" + raw + ") AND (" + built + ")", p.args, nil
 	case raw != "":
 		return raw, nil, nil
 	}
 	return built, p.args, nil
+}
+
+func rawHasPlaceholder(kind, raw string) bool {
+	tokens := lexSQL(kind, raw)
+	for i, tok := range tokens {
+		if tok.Kind != tokOther {
+			continue
+		}
+		if kind == MySQL && tok.Text == "?" {
+			return true
+		}
+		if postgresProtocol(kind) && tok.Text == "$" && i+1 < len(tokens) && tokens[i+1].Kind == tokOther &&
+			len(tokens[i+1].Text) == 1 && tokens[i+1].Text[0] >= '1' && tokens[i+1].Text[0] <= '9' {
+			return true
+		}
+	}
+	return false
 }
 
 // OrderSQL 排序 → ORDER BY 后面的部分。
@@ -225,13 +254,34 @@ func (cl *Client) Count(ctx context.Context, dbName, schema, table string, o Bro
 	if w != "" {
 		q += " WHERE " + w
 	}
-	db, err := cl.DB(ctx, dbName)
-	if err != nil {
-		return 0, err
-	}
 	var n int64
 	if strings.TrimSpace(o.Where) != "" {
-		// 有用户手写 WHERE 时仍放进只读事务，避免表达式副作用改数据
+		if adapterSQL(kind) && kind != Kingbase {
+			// 达梦/SQLite/SQLServer/ClickHouse 带手写 WHERE 时走统一只读会话（含达梦 SP_SET_SESSION_READONLY(1) 与只读连接池），避免表达式副作用改数据。
+			rq, done, err := cl.readSession(ctx, dbName)
+			if err != nil {
+				return 0, cl.explain(err)
+			}
+			defer done()
+			rows, err := rq.QueryContext(ctx, q, args...)
+			if err != nil {
+				return 0, cl.explain(err)
+			}
+			defer rows.Close()
+			if rows.Next() {
+				if err := rows.Scan(&n); err != nil {
+					return 0, cl.explain(err)
+				}
+			}
+			if err := rows.Err(); err != nil {
+				return 0, cl.explain(err)
+			}
+			return n, nil
+		}
+		db, err := cl.DB(ctx, dbName)
+		if err != nil {
+			return 0, err
+		}
 		tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 		if err != nil {
 			return 0, cl.explain(err)
@@ -241,6 +291,10 @@ func (cl *Client) Count(ctx context.Context, dbName, schema, table string, o Bro
 			return 0, cl.explain(err)
 		}
 		return n, nil
+	}
+	db, err := cl.DB(ctx, dbName)
+	if err != nil {
+		return 0, err
 	}
 	if err := db.QueryRowContext(ctx, q, args...).Scan(&n); err != nil {
 		return 0, cl.explain(err)

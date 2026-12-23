@@ -46,6 +46,7 @@ var aiBanned = []struct {
 		`PG_CREATE_\w+|PG_DROP_\w+|PG_LOGICAL_\w+|PG_REPLICATION_\w+|PG_PROMOTE|PG_WAL_REPLAY_\w+|PG_NOTIFY|PG_IMPORT_SYSTEM_COLLATIONS|` +
 		`QUERY_TO_XML\w*|CURSOR_TO_XML\w*|TABLE_TO_XML\w*|SCHEMA_TO_XML\w*|DATABASE_TO_XML\w*|NEXTVAL|SETVAL)\s*\(`), "用到了不允许的函数"},
 	{regexp.MustCompile(`\bMYSQL\s*\.\s*(USER|GLOBAL_PRIV)\b|\bPG_(AUTHID|SHADOW|USER_MAPPINGS?)\b|\bSHOW\s+CREATE\s+USER\b`), "不能查账号密码表"},
+	{regexp.MustCompile(`\bINTO\s+(OUTFILE|DUMPFILE)\b`), "不能写服务器上的文件"},
 }
 
 // reSelectInto 在去除字符串字面量和注释的语句上检查 SELECT ... INTO，避免误伤包含英文单词 into 的字符串筛选条件。
@@ -54,23 +55,12 @@ var reSelectInto = regexp.MustCompile(`\bINTO\b`)
 // reUnicodeEscape PostgreSQL 的 U&"…" 能把函数名写成转义（U&"pg\005fsleep"），绕过上面的匹配：在原文上查。
 var reUnicodeEscape = regexp.MustCompile(`(?i)\bU&\s*['"]`)
 
-// aiFlatten 去掉引号、反引号和注释符号，换成空格，再转大写：`pg_sleep`(1)、SLEEP/**/(1) 这类写法也能认出来。
-var aiFlatten = strings.NewReplacer("'", " ", `"`, " ", "`", " ", "/*", " ", "*/", " ", "--", " ", "#", " ", "\n", " ", "\r", " ", "\t", " ")
-
 var aiKingbasePrefix = regexp.MustCompile(`\bSYS_`)
-
-func aiSQLText(kind, stmt string) string {
-	text := strings.ToUpper(aiFlatten.Replace(stmt))
-	if kind == Kingbase {
-		// 金仓同时提供 sys_ 名称和 pg_ 兼容名称，两者使用同样的拦截规则。
-		return aiKingbasePrefix.ReplaceAllString(text, "PG_")
-	}
-	return text
-}
+var reExplainAnalyze = regexp.MustCompile(`\bANALY[ZS]E\b`)
 
 var aiExternalSQL = regexp.MustCompile(`\b(OPENQUERY|OPENROWSET|OPENDATASOURCE|BULK|XP_\w+|SP_OA\w+|UTL_\w+|DBMS_\w+|NEXTVAL|ATTACH|LOAD_EXTENSION)\b`)
 
-var aiClickHouseExternal = regexp.MustCompile(`\b(FILE|URL|S3\w*|AZUREBLOBSTORAGE\w*|HDFS\w*|REMOTE\w*|CLUSTER\w*|MYSQL|POSTGRESQL|ODBC|JDBC|MONGODB|REDIS|EXECUTABLE\w*|INPUT|DICTIONARY\w*|ICEBERG\w*|DELTALAKE\w*)\s*\(|\b(SYSTEM|INFORMATION_SCHEMA)\s*\.|` +
+var aiClickHouseExternal = regexp.MustCompile(`\b(FILE\w*|URL\w*|S3\w*|GCS\w*|OSS\w*|COSN\w*|AZURE\w*|HDFS\w*|HIVE\w*|HUDI\w*|PAIMON\w*|REMOTE\w*|CLUSTER\w*|MYSQL\w*|POSTGRESQL\w*|SQLITE\w*|ODBC\w*|JDBC\w*|MONGODB\w*|REDIS\w*|KAFKA\w*|RABBITMQ\w*|NATS\w*|MATERIALIZED\w*|EXECUTABLE\w*|INPUT|DICTIONARY\w*|ICEBERG\w*|DELTALAKE\w*|DATALAKECATALOG\w*|KEEPERMAP\w*|DISTRIBUTED\w*|EXTERNAL\w*|LOOP|MERGE|ARROWFLIGHT\w*|MEILISEARCH\w*|YTSAURUS\w*)\s*\(|\b(SYSTEM|INFORMATION_SCHEMA)\s*\.|` +
 	`\b(ON\s+CLUSTER|SETTINGS|OUTFILE|NAMED\s+COLLECTION|DICTGET\w*\s*\()`)
 
 var aiPrivateCatalog = regexp.MustCompile(`\b(SQL_LOGINS|SERVER_PRINCIPALS|SYSLOGINS|SYSXLOGINS|SYSAUTH|SYSUSER\w*|DBA_USERS)\b`)
@@ -82,7 +72,7 @@ func checkTiDBRead(dbName, stmt string) error {
 	if err := CheckAIQuery(MySQL, dbName, stmt); err != nil {
 		return err
 	}
-	if tiDBReadWords.MatchString(strings.ToUpper(aiFlatten.Replace(stmt))) {
+	if tiDBReadWords.MatchString(aiSQLText(MySQL, stmt)) {
 		return errors.New("TiDB 的只读查询不允许写语句、锁表或会话变量")
 	}
 	return nil
@@ -114,29 +104,35 @@ func aiQueryStatement(kind, dbName, src string) (string, error) {
 		return "", errors.New("一次只能执行一条查询")
 	}
 	s := stmts[0]
+	if hasUnterminatedSQL(kind, s) {
+		return "", errors.New("查询里有未闭合的引号或注释")
+	}
+	if kind == MySQL && mySQLDirective(s) {
+		return "", errors.New("不能用 MySQL 的 /*! … */、MariaDB 的 /*M! … */ 或 TiDB 的 /*T! … */ 执行指令注释")
+	}
 	switch w := FirstWord(kind, s); {
 	case w == "":
 		return "", errors.New("没有要执行的查询")
 	case !aiStartWords[w]:
 		return "", fmt.Errorf("只能执行查询（SELECT、WITH、SHOW、EXPLAIN 等），不能执行 %s", w)
 	}
-	if kind == MySQL && mySQLDirective(s) {
-		return "", errors.New("不能用 MySQL 的 /*! … */ 或 TiDB 的 /*T! … */ 执行指令注释")
-	}
-	if reUnicodeEscape.MatchString(s) {
+	if hasPGUnicodeEscape(kind, s) {
 		return "", errors.New("不能用 U&'…' 转义写法")
 	}
 	if kind == MySQL && strings.EqualFold(dbName, "mysql") {
 		return "", errors.New("不能在 mysql 系统库里查（里面有账号的密码）")
 	}
 	flat := aiSQLText(kind, s)
+	code := stmtFlat(kind, s)
 	if err := checkAdapterAISQL(kind, dbName, flat); err != nil {
 		return "", err
 	}
-	if !postgresProtocol(kind) && FirstWord(kind, s) == "EXPLAIN" && strings.Contains(flat, "ANALYZE") {
-		return "", errors.New("不能用 EXPLAIN ANALYZE（会执行语句）")
+	if FirstWord(kind, s) == "EXPLAIN" && reExplainAnalyze.MatchString(code) {
+		if !postgresProtocol(kind) || reModify.MatchString(code) {
+			return "", errors.New("不能用 EXPLAIN ANALYZE（会执行语句）")
+		}
 	}
-	if reSelectInto.MatchString(stmtFlat(kind, s)) {
+	if reSelectInto.MatchString(code) {
 		return "", errors.New("不能用 SELECT … INTO（会写文件、变量或建表）：INTO")
 	}
 	for _, b := range aiBanned {
@@ -148,7 +144,7 @@ func aiQueryStatement(kind, dbName, src string) (string, error) {
 }
 
 func mySQLDirective(s string) bool {
-	return strings.Contains(s, "/*!") || strings.Contains(strings.ToUpper(s), "/*T!")
+	return hasSQLDirective(MySQL, s)
 }
 
 func checkAdapterAISQL(kind, dbName, text string) error {

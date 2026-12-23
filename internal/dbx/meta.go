@@ -27,7 +27,7 @@ func Quote(kind, id string) string {
 // Literal 字符串常量（只用于预览、DDL 里的注释和默认值；查询的值用参数）。
 func Literal(kind, s string) string {
 	s = strings.ReplaceAll(s, "'", "''")
-	if kind == MySQL {
+	if kind == MySQL || kind == ClickHouse {
 		s = strings.ReplaceAll(s, `\`, `\\`)
 	}
 	return "'" + s + "'"
@@ -178,6 +178,7 @@ func (cl *Client) tables(ctx context.Context, dbName string, detail bool) ([]Tab
 	extra := ", NULL, NULL, NULL, '', '', '', ''"
 	var rows *sql.Rows
 	if cl.Conn.Kind == MySQL {
+		dbName = cl.databaseName(dbName)
 		if detail {
 			extra = `, AUTO_INCREMENT, DATA_LENGTH, INDEX_LENGTH, IFNULL(DATE_FORMAT(CREATE_TIME, '%Y-%m-%d %H:%i:%s'), ''),
 				IFNULL(DATE_FORMAT(UPDATE_TIME, '%Y-%m-%d %H:%i:%s'), ''), IFNULL(TABLE_COLLATION, ''), ''`
@@ -277,6 +278,8 @@ type IndexInfo struct {
 	Method  string   `json:"method,omitempty"` // BTREE、HASH、FULLTEXT、gin……
 	// Def 不是普通列的索引（表达式、部分索引）的完整定义：结构设计里只能整个删掉或留着
 	Def string `json:"def,omitempty"`
+	// rawDef PostgreSQL pg_get_indexdef 的完整定义（保留 DESC / NULLS FIRST / opclass 等供 pgDDL 与导出使用）
+	rawDef string
 }
 
 // ForeignKey 外键。
@@ -324,6 +327,7 @@ func (cl *Client) TableInfo(ctx context.Context, dbName, schema, table string) (
 	case Dameng:
 		ti, err = damengTable(ctx, db, schema, table)
 	case MySQL:
+		dbName = cl.databaseName(dbName)
 		ti, err = mysqlTable(ctx, db, dbName, table, cl.isMariaDB())
 	default:
 		ti, err = pgTable(ctx, db, schema, table)
@@ -728,9 +732,10 @@ func pgTable(ctx context.Context, db *sql.DB, schema, table string) (*TableInfo,
 			ix.Columns = []string{}
 			for _, c := range strings.Split(colsStr.String, "\x1f") {
 				if c != "" {
-					ix.Columns = append(ix.Columns, strings.Trim(c, `"`))
+					ix.Columns = append(ix.Columns, unquotePGIdent(c))
 				}
 			}
+			ix.rawDef = def
 			if expr {
 				ix.Def = def
 			}
@@ -762,7 +767,7 @@ func pgTable(ctx context.Context, db *sql.DB, schema, table string) (*TableInfo,
 			switch typ {
 			case "f":
 				foreign = append(foreign, ForeignKey{Name: name, Def: def})
-			case "c", "x":
+			case "u", "c", "x":
 				checks = append(checks, "CONSTRAINT "+Quote(Postgres, name)+" "+def)
 			}
 		}
@@ -849,6 +854,10 @@ func pgDDL(ti *TableInfo, checks []string) string {
 			b.WriteString(ix.Def + ";\n")
 			continue
 		}
+		if ix.rawDef != "" {
+			b.WriteString(ix.rawDef + ";\n")
+			continue
+		}
 		b.WriteString(pgIndexSQL(ti.Schema, ti.Name, IndexDef{Name: ix.Name, Columns: ix.Columns, Unique: ix.Unique, Method: ix.Method}) + ";\n")
 	}
 	if ti.Comment != "" {
@@ -860,6 +869,13 @@ func pgDDL(ti *TableInfo, checks []string) string {
 		}
 	}
 	return strings.TrimRight(b.String(), "\n")
+}
+
+func unquotePGIdent(s string) string {
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		return strings.ReplaceAll(s[1:len(s)-1], `""`, `"`)
+	}
+	return s
 }
 
 func quoteList(kind string, cols []string) string {

@@ -29,62 +29,64 @@ const (
 
 // 不给 AI 用的命令和原因
 var aiRedisDeny = map[string]string{
-	"KEYS":         "键多时会卡住 Redis，用 SCAN（如 SCAN 0 MATCH user:* COUNT 200）",
-	"CONFIG":       "配置里有密码",
-	"ACL":          "账号和权限",
-	"AUTH":         "登录",
-	"HELLO":        "登录",
-	"CLIENT":       "别的程序的连接",
-	"SLOWLOG":      "里面有别的程序执行的命令",
-	"MONITOR":      "会一直占着连接",
-	"SUBSCRIBE":    "会一直占着连接",
-	"PSUBSCRIBE":   "会一直占着连接",
-	"SSUBSCRIBE":   "会一直占着连接",
-	"SYNC":         "主从同步",
-	"PSYNC":        "主从同步",
-	"REPLCONF":     "主从同步",
-	"SELECT":       "用 database 参数选库",
-	"SWAPDB":       "会对调两个库",
-	"MOVE":         "不能跨库",
-	"MIGRATE":      "会把键搬到别的 Redis",
-	"FLUSHALL":     "会清空全部库",
-	"FLUSHDB":      "会清空整个库；要清空请用户在 Ferry 的「数据库」里做",
-	"MULTI":        "Ferry 会把这批改动放在一起执行，不用写 MULTI、EXEC",
-	"EXEC":         "Ferry 会把这批改动放在一起执行，不用写 MULTI、EXEC",
-	"DISCARD":      "Ferry 管事务",
-	"WATCH":        "Ferry 管事务",
-	"UNWATCH":      "Ferry 管事务",
-	"EVAL":         "不能执行脚本",
-	"EVALSHA":      "不能执行脚本",
-	"EVAL_RO":      "不能执行脚本",
-	"EVALSHA_RO":   "不能执行脚本",
-	"FCALL":        "不能执行函数",
-	"FCALL_RO":     "不能执行函数",
-	"SCRIPT":       "不能执行脚本",
-	"FUNCTION":     "不能执行函数",
-	"MODULE":       "模块",
-	"CLUSTER":      "集群",
-	"REPLICAOF":    "主从关系",
-	"SLAVEOF":      "主从关系",
-	"FAILOVER":     "主从关系",
-	"SHUTDOWN":     "会关掉 Redis",
-	"DEBUG":        "调试命令",
-	"DUMP":         "是二进制的序列化数据，读值请用 GET、HGETALL 这类命令",
-	"SAVE":         "会让 Redis 停下来存盘",
-	"BGSAVE":       "存盘",
-	"BGREWRITEAOF": "存盘",
-	"WAIT":         "会一直等",
-	"WAITAOF":      "会一直等",
-	"RESET":        "会重置连接",
-	"QUIT":         "会断开连接",
-	"BLPOP":        "会一直等",
-	"BRPOP":        "会一直等",
-	"BRPOPLPUSH":   "会一直等",
-	"BLMOVE":       "会一直等",
-	"BLMPOP":       "会一直等",
-	"BZPOPMIN":     "会一直等",
-	"BZPOPMAX":     "会一直等",
-	"BZMPOP":       "会一直等",
+	"KEYS":           "键多时会卡住 Redis，用 SCAN（如 SCAN 0 MATCH user:* COUNT 200）",
+	"CONFIG":         "配置里有密码",
+	"ACL":            "账号和权限",
+	"AUTH":           "登录",
+	"HELLO":          "登录",
+	"CLIENT":         "别的程序的连接",
+	"SLOWLOG":        "里面有别的程序执行的命令",
+	"MONITOR":        "会一直占着连接",
+	"SUBSCRIBE":      "会一直占着连接",
+	"PSUBSCRIBE":     "会一直占着连接",
+	"SSUBSCRIBE":     "会一直占着连接",
+	"SYNC":           "主从同步",
+	"PSYNC":          "主从同步",
+	"REPLCONF":       "主从同步",
+	"SELECT":         "用 database 参数选库",
+	"SWAPDB":         "会对调两个库",
+	"MOVE":           "不能跨库",
+	"MIGRATE":        "会把键搬到别的 Redis",
+	"FLUSHALL":       "会清空全部库",
+	"FLUSHDB":        "会清空整个库；要清空请用户在 Ferry 的「数据库」里做",
+	"MULTI":          "Ferry 会把这批改动放在一起执行，不用写 MULTI、EXEC",
+	"EXEC":           "Ferry 会把这批改动放在一起执行，不用写 MULTI、EXEC",
+	"DISCARD":        "Ferry 管事务",
+	"WATCH":          "Ferry 管事务",
+	"UNWATCH":        "Ferry 管事务",
+	"EVAL":           "不能执行脚本",
+	"EVALSHA":        "不能执行脚本",
+	"EVAL_RO":        "不能执行脚本",
+	"EVALSHA_RO":     "不能执行脚本",
+	"FCALL":          "不能执行函数",
+	"FCALL_RO":       "不能执行函数",
+	"SCRIPT":         "不能执行脚本",
+	"FUNCTION":       "不能执行函数",
+	"MODULE":         "模块",
+	"CLUSTER":        "集群",
+	"REPLICAOF":      "主从关系",
+	"SLAVEOF":        "主从关系",
+	"FAILOVER":       "主从关系",
+	"SHUTDOWN":       "会关掉 Redis",
+	"DEBUG":          "调试命令",
+	"DUMP":           "是二进制的序列化数据，读值请用 GET、HGETALL 这类命令",
+	"RESTORE":        "会写入原始序列化键，不给 AI 使用",
+	"RESTORE-ASKING": "会写入原始序列化键，不给 AI 使用",
+	"SAVE":           "会让 Redis 停下来存盘",
+	"BGSAVE":         "存盘",
+	"BGREWRITEAOF":   "存盘",
+	"WAIT":           "会一直等",
+	"WAITAOF":        "会一直等",
+	"RESET":          "会重置连接",
+	"QUIT":           "会断开连接",
+	"BLPOP":          "会一直等",
+	"BRPOP":          "会一直等",
+	"BRPOPLPUSH":     "会一直等",
+	"BLMOVE":         "会一直等",
+	"BLMPOP":         "会一直等",
+	"BZPOPMIN":       "会一直等",
+	"BZPOPMAX":       "会一直等",
+	"BZMPOP":         "会一直等",
 }
 
 // aiRedisArgs 拆一条命令并检查是不是给 AI 用的。
@@ -99,6 +101,12 @@ func aiRedisArgs(line string) ([]string, error) {
 	name := strings.ToUpper(args[0])
 	if why, ok := aiRedisDeny[name]; ok {
 		return nil, fmt.Errorf("不能用 %s（%s）", name, why)
+	}
+	if name == "MEMORY" && len(args) >= 2 && strings.EqualFold(args[1], "PURGE") {
+		return nil, errors.New("不能用 MEMORY PURGE（会触发内存回收并影响服务器）")
+	}
+	if name == "LATENCY" && len(args) >= 2 && strings.EqualFold(args[1], "RESET") {
+		return nil, errors.New("不能用 LATENCY RESET（会重置服务器延迟统计）")
 	}
 	for _, a := range args[1:] {
 		u := strings.ToUpper(a)
@@ -182,6 +190,13 @@ func AIRedisDanger(lines []string) string {
 			add("会删掉键或里面的数据（" + name + "）")
 		case name == "RENAME":
 			add("RENAME 会覆盖已有的同名键")
+		case name == "COPY":
+			for _, a := range args[1:] {
+				if strings.EqualFold(a, "REPLACE") {
+					add("COPY REPLACE 会覆盖已有的同名键")
+					break
+				}
+			}
 		}
 	}
 	return strings.Join(out, "；")
@@ -250,6 +265,9 @@ func (cl *Client) AIRedisExec(ctx context.Context, dbName string, lines []string
 	start := time.Now()
 	if cl.Conn.ReadOnly {
 		return nil, ErrRedisReadOnly
+	}
+	if !cl.Conn.AI || !cl.Conn.AIWrite {
+		return nil, ErrAIWriteNotAllowed
 	}
 	if err := CheckAIRedisWriteLines(lines); err != nil {
 		return nil, err

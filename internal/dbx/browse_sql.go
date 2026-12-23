@@ -198,6 +198,20 @@ func (cl *Client) beginReadQuery(ctx context.Context, conn *sql.Conn) (querier, 
 	switch cl.Conn.Kind {
 	case SQLServer, SQLite, ClickHouse:
 		return conn, func() {}, nil
+	case Dameng:
+		// dm@v1.8.23 驱动在回滚后未复位本地 ReadOnly 缓存，显式通过存储过程开启会话只读。
+		if _, err := conn.ExecContext(ctx, "SP_SET_SESSION_READONLY(1)"); err != nil {
+			return nil, nil, err
+		}
+		tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			_, _ = conn.ExecContext(context.Background(), "SP_SET_SESSION_READONLY(0)")
+			return nil, nil, err
+		}
+		return tx, func() {
+			tx.Rollback()
+			_, _ = conn.ExecContext(context.Background(), "SP_SET_SESSION_READONLY(0)")
+		}, nil
 	}
 	if cl.isTiDB() {
 		return conn, func() {}, nil

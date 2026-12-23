@@ -4,9 +4,39 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
+	"regexp"
 	"strings"
 	"unicode/utf8"
 )
+
+var reSQLIdentWord = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
+
+func validPGParamList(params string) bool {
+	if strings.ContainsAny(params, ";\r\n\x00") || strings.Contains(params, "--") || strings.Contains(params, "/*") || strings.Contains(params, "*/") {
+		return false
+	}
+	depth := 0
+	for _, tok := range lexSQL(Postgres, params) {
+		if tok.Unterminated || tok.Kind == tokLineComment || tok.Kind == tokBlockComment {
+			return false
+		}
+		if tok.Kind == tokOther {
+			switch tok.Text {
+			case ";":
+				return false
+			case "(":
+				depth++
+			case ")":
+				depth--
+				if depth < 0 {
+					return false
+				}
+			}
+		}
+	}
+	return depth == 0
+}
 
 // OpSQL 右键菜单里的操作 → 要执行的语句（先给用户看，确认后用 Exec 执行）。
 //
@@ -30,7 +60,7 @@ func OpSQL(kind, db, schema, op string, args []string) ([]string, error) {
 			if len(args) > 1 && args[1] != "" {
 				cs = args[1]
 			}
-			if strings.ContainsAny(cs, " ;'\"`") {
+			if !reSQLIdentWord.MatchString(cs) {
 				return nil, errors.New("字符集不合法")
 			}
 			s += " DEFAULT CHARACTER SET " + cs
@@ -98,7 +128,7 @@ func OpSQL(kind, db, schema, op string, args []string) ([]string, error) {
 		if len(args) > 1 {
 			params = args[1]
 		}
-		if strings.ContainsAny(params, ";") {
+		if !validPGParamList(params) {
 			return nil, errors.New("参数不合法")
 		}
 		return []string{"DROP " + word + " " + TableName(kind, db, schema, args[0]) + "(" + params + ")"}, nil
@@ -186,7 +216,30 @@ func exportText(v any, typ string, sqlLit bool, kind string) string {
 		return s
 	}
 	switch x := v.(type) {
-	case int64, float64, float32:
+	case int64:
+		return s
+	case float64:
+		if math.IsNaN(x) {
+			return Literal(kind, "NaN")
+		}
+		if math.IsInf(x, 1) {
+			return Literal(kind, "Infinity")
+		}
+		if math.IsInf(x, -1) {
+			return Literal(kind, "-Infinity")
+		}
+		return s
+	case float32:
+		f := float64(x)
+		if math.IsNaN(f) {
+			return Literal(kind, "NaN")
+		}
+		if math.IsInf(f, 1) {
+			return Literal(kind, "Infinity")
+		}
+		if math.IsInf(f, -1) {
+			return Literal(kind, "-Infinity")
+		}
 		return s
 	case bool:
 		if kind == MySQL {

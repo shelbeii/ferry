@@ -144,8 +144,17 @@ func (t *transfer) physical(ctx context.Context) error {
 		return fmt.Errorf("创建新目标目录：%w", err)
 	}
 	if t.result.Method == pgPhysical {
+		work, err := os.MkdirTemp("", "ferry-pg-basebackup-")
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(work)
+		passFile, err := pgPassFile(work, "source.pgpass", t.spec.Source)
+		if err != nil {
+			return err
+		}
 		t.stage("流式复制 PostgreSQL 实例文件和 WAL")
-		if err := t.command(ctx, []string{"PGPASSWORD=" + t.spec.Source.Password}, pgPhysical, "--dbname="+pgURL(t.spec.Source).String(),
+		if err := t.command(ctx, []string{"PGPASSFILE=" + passFile}, pgPhysical, "--dbname="+pgURL(t.spec.Source).String(),
 			"--pgdata="+t.spec.Directory, "--wal-method=stream", "--checkpoint=fast", "--progress", "--verbose", "--no-password"); err != nil {
 			return fmt.Errorf("克隆未完成，部分文件所在目录 %s：%w", t.spec.Directory, err)
 		}

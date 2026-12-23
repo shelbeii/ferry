@@ -43,6 +43,9 @@ func (cl *Client) Explain(ctx context.Context, dbName, src string) (*ExplainResu
 	if kind == Redis || kind == MongoDB {
 		return nil, errors.New("此连接不支持 SQL 执行计划")
 	}
+	if kind == SQLServer {
+		return nil, errors.New("SQL Server 暂不支持自动执行计划分析")
+	}
 	stmts := Split(kind, src)
 	if len(stmts) == 0 {
 		return nil, errors.New("请先输入或选中要分析的 SQL 语句")
@@ -51,6 +54,12 @@ func (cl *Client) Explain(ctx context.Context, dbName, src string) (*ExplainResu
 		return nil, errors.New("执行计划一次只能分析一条 SQL 语句，请选中其中一条再点执行计划")
 	}
 	stmt := strings.TrimSpace(stmts[0])
+	if hasUnterminatedSQL(kind, stmt) {
+		return nil, errors.New("SQL 里有未闭合的引号或注释")
+	}
+	if kind == MySQL && mySQLDirective(stmt) {
+		return nil, errors.New("执行计划不支持包含 /*! / /*M! / /*T! 可执行指令注释的语句")
+	}
 	// 防止对写语句或用户误写的 EXPLAIN ANALYZE 触发实际写入
 	first := FirstWord(kind, stmt)
 	if first == "EXPLAIN" {
@@ -61,25 +70,32 @@ func (cl *Client) Explain(ctx context.Context, dbName, src string) (*ExplainResu
 	default:
 		return nil, fmt.Errorf("执行计划仅支持分析 SELECT / WITH 查询语句（当前为 %s）", first)
 	}
+	if reModify.MatchString(stmtFlat(kind, stmt)) {
+		return nil, errors.New("执行计划仅支持只读查询，不能包含数据修改语句")
+	}
+	cleanStmt := strings.TrimSpace(stripAllComments(kind, stmt))
+	if cleanStmt == "" {
+		return nil, errors.New("请先输入或选中要分析的 SQL 语句")
+	}
 
 	start := time.Now()
 	res := &ExplainResult{SQL: stmt, Dialect: kind, Steps: []ExplainStep{}}
 
 	switch kind {
 	case MySQL:
-		if err := cl.explainMySQL(ctx, dbName, stmt, res); err != nil {
+		if err := cl.explainMySQL(ctx, dbName, cleanStmt, res); err != nil {
 			return nil, cl.explain(err)
 		}
 	case Postgres, Kingbase:
-		if err := cl.explainPostgres(ctx, dbName, stmt, res); err != nil {
+		if err := cl.explainPostgres(ctx, dbName, cleanStmt, res); err != nil {
 			return nil, cl.explain(err)
 		}
 	case SQLite:
-		if err := cl.explainSQLite(ctx, dbName, stmt, res); err != nil {
+		if err := cl.explainSQLite(ctx, dbName, cleanStmt, res); err != nil {
 			return nil, cl.explain(err)
 		}
 	default:
-		if err := cl.explainGeneric(ctx, dbName, "EXPLAIN "+stmt, res); err != nil {
+		if err := cl.explainGeneric(ctx, dbName, "EXPLAIN "+cleanStmt, res); err != nil {
 			return nil, cl.explain(err)
 		}
 	}

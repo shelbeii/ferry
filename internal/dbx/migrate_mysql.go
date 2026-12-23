@@ -427,6 +427,9 @@ func mySQLMigrationTable(ctx context.Context, src *sql.Tx, dc *sql.Conn, table *
 		return 0, err
 	}
 	defer target.Rollback()
+	if err := migrationExistingTriggers(ctx, target, MySQL, targetDB, key); err != nil {
+		return 0, err
+	}
 	if replace {
 		if _, err := target.ExecContext(ctx, "SET SESSION FOREIGN_KEY_CHECKS = 0"); err != nil {
 			return 0, err
@@ -439,9 +442,6 @@ func mySQLMigrationTable(ctx context.Context, src *sql.Tx, dc *sql.Conn, table *
 		if err := migrationTableEmpty(ctx, target, key, MySQL, true); err != nil {
 			return 0, err
 		}
-	}
-	if err := migrationExistingTriggers(ctx, target, MySQL, targetDB, key); err != nil {
-		return 0, err
 	}
 	readCtx, stopRead := context.WithCancel(ctx)
 	defer stopRead()

@@ -77,30 +77,61 @@ func splitScan(kind, src, delim string, final, importFile bool, onStatement func
 		case isSQLQuote(kind, c):
 			hasSQL = true
 			i = skipQuoted(kind, src, i)
-		case c == '-' && i+1 < n && src[i+1] == '-' && (kind != MySQL || i+2 >= n || src[i+2] == ' ' || src[i+2] == '\t' || src[i+2] == '\n' || src[i+2] == '\r'):
-			j := strings.IndexByte(src[i:], '\n')
+		case postgresProtocol(kind) && (c == 'E' || c == 'e') && i+1 < n && src[i+1] == '\'' && !isPrevWordChar(kind, src, i):
+			hasSQL = true
+			j, _ := scanPGEscapeString(src, i+1)
+			i = j
+		case c == '-' && i+1 < n && src[i+1] == '-' && (kind != MySQL || isMySQLLineComment(src, i)):
+			j := lineCommentStop(kind, src[i+2:])
 			if j < 0 {
-				j = n - i
+				i = n
+			} else {
+				i += 2 + j
 			}
-			i += j
 		case c == '#' && (kind == MySQL || kind == ClickHouse):
 			j := strings.IndexByte(src[i:], '\n')
 			if j < 0 {
 				j = n - i
 			}
 			i += j
+		case c == '/' && i+1 < n && src[i+1] == '/' && (kind == ClickHouse || kind == Dameng):
+			j := lineCommentStop(kind, src[i+2:])
+			if j < 0 {
+				i = n
+			} else {
+				i += 2 + j
+			}
 		case c == '/' && i+1 < n && src[i+1] == '*':
-			if importFile && kind == MySQL && (strings.HasPrefix(src[i:], "/*!") || strings.HasPrefix(src[i:], "/*M!")) {
+			if importFile && isExecutableBlockComment(kind, src[i:]) {
 				hasSQL = true // mysqldump / mariadb-dump 的会话设置可以单独写在可执行注释里
 			}
-			j := strings.Index(src[i+2:], "*/")
-			if j < 0 {
-				j = n
+			if nestedBlockComment(kind) {
+				depth := 1
+				j := i + 2
+				for j < n && depth > 0 {
+					if src[j] == '/' && j+1 < n && src[j+1] == '*' {
+						depth++
+						j += 2
+						continue
+					}
+					if src[j] == '*' && j+1 < n && src[j+1] == '/' {
+						depth--
+						j += 2
+						continue
+					}
+					j++
+				}
+				i = j
 			} else {
-				j = i + 2 + j + 2
+				j := strings.Index(src[i+2:], "*/")
+				if j < 0 {
+					j = n
+				} else {
+					j = i + 2 + j + 2
+				}
+				i = j
 			}
-			i = j
-		case c == '$' && (postgresProtocol(kind) || kind == ClickHouse):
+		case c == '$' && (postgresProtocol(kind) || kind == ClickHouse) && !isPrevWordChar(kind, src, i):
 			hasSQL = true
 			if tag, ok := dollarTag(src[i:]); ok {
 				end := strings.Index(src[i+len(tag):], tag)
@@ -147,29 +178,17 @@ func isSQLQuote(kind string, c byte) bool {
 
 func skipQuoted(kind, s string, i int) int {
 	q := s[i]
-	j := i + 1
 	if q == '[' {
-		if end := strings.IndexByte(s[j:], ']'); end >= 0 {
-			return j + end + 1
-		}
-		return len(s)
+		end, _ := scanBracketIdent(s, i, kind == SQLServer)
+		return end
 	}
-	for j < len(s) {
-		c := s[j]
-		if c == '\\' && (kind == ClickHouse || kind == MySQL && q != '`') {
-			j += 2
-			continue
-		}
-		if c == q {
-			if j+1 < len(s) && s[j+1] == q { // '' 转义
-				j += 2
-				continue
-			}
-			return j + 1
-		}
-		j++
+	if q == '\'' && postgresProtocol(kind) {
+		end, _ := scanPGQuotedString(s, i, false)
+		return end
 	}
-	return len(s)
+	bs := kind == ClickHouse || (kind == MySQL && q != '`')
+	end, _ := scanQuotedString(s, i, q, bs)
+	return end
 }
 
 // dollarTag $$ 或 $tag$。
@@ -220,56 +239,42 @@ func isPGCopyFromStdin(stmt string) bool {
 	return false
 }
 
-func stripComments(kind, s string) string {
-	var b strings.Builder
-	for i := 0; i < len(s); {
-		c := s[i]
-		switch {
-		case isSQLQuote(kind, c):
-			j := skipQuoted(kind, s, i)
-			b.WriteString(s[i:j])
-			i = j
-		case c == '-' && i+1 < len(s) && s[i+1] == '-', c == '#' && (kind == MySQL || kind == ClickHouse):
-			j := strings.IndexByte(s[i:], '\n')
-			if j < 0 {
-				return b.String()
-			}
-			i += j
-		case c == '/' && i+1 < len(s) && s[i+1] == '*':
-			j := strings.Index(s[i+2:], "*/")
-			if j < 0 {
-				return b.String()
-			}
-			b.WriteByte(' ')
-			i += j + 4
-		default:
-			b.WriteByte(c)
-			i++
-		}
-	}
-	return b.String()
-}
-
 // FirstWord 语句的第一个关键字（大写，跳过注释和左括号）。
 func FirstWord(kind, stmt string) string {
-	s := strings.TrimLeft(stmt, " \t\r\n(")
-	if strings.HasPrefix(s, "--") || strings.HasPrefix(s, "/*") || strings.HasPrefix(s, "#") {
-		s = strings.TrimLeft(stripComments(kind, s), " \t\r\n(")
+	for _, tok := range lexSQL(kind, stmt) {
+		switch tok.Kind {
+		case tokSpace, tokLineComment:
+			continue
+		case tokBlockComment:
+			if tok.Executable {
+				return ""
+			}
+			continue
+		case tokOther:
+			if tok.Text == "(" {
+				continue
+			}
+			return ""
+		case tokWord:
+			return strings.ToUpper(tok.Text)
+		default:
+			return ""
+		}
 	}
-	end := strings.IndexFunc(s, func(r rune) bool {
-		return !(r == '_' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z')
-	})
-	if end < 0 {
-		end = len(s)
-	}
-	return strings.ToUpper(s[:end])
+	return ""
 }
 
 var readOnlyWords = map[string]bool{"SELECT": true, "SHOW": true, "DESC": true, "DESCRIBE": true, "EXPLAIN": true,
 	"WITH": true, "VALUES": true, "TABLE": true, "USE": true, "HELP": true}
 
 // IsReadOnly 只读连接能执行的语句（另外还放在只读事务里执行，WITH … DELETE 这类会被数据库拒绝）。
-func IsReadOnly(kind, stmt string) bool { return readOnlyWords[FirstWord(kind, stmt)] }
+func IsReadOnly(kind, stmt string) bool {
+	w := FirstWord(kind, stmt)
+	if w == "USE" && postgresProtocol(kind) {
+		return false
+	}
+	return readOnlyWords[w]
+}
 
 // Writes src 里会改动数据库的语句（不是 SELECT、SHOW 这类只读开头的）：记审计用。
 func Writes(kind, src string) []string {
@@ -289,8 +294,10 @@ func returnsRows(kind, stmt string) bool {
 		return true
 	}
 	// PostgreSQL / Kingbase：INSERT … RETURNING
-	return postgresProtocol(kind) && strings.Contains(strings.ToUpper(stripComments(kind, stmt)), "RETURNING")
+	return postgresProtocol(kind) && reReturning.MatchString(stmtFlat(kind, stmt))
 }
+
+var reReturning = regexp.MustCompile(`\bRETURNING\b`)
 
 // reModify 会改数据的关键字（判断 WITH 里有没有 INSERT、UPDATE……用）
 var reModify = regexp.MustCompile(`\b(INSERT|UPDATE|DELETE|MERGE|REPLACE)\b`)
@@ -435,6 +442,10 @@ func firstLine(s string) string {
 // runOne 执行一条语句。id 是这条连接在数据库里的编号：点了停止时让数据库停下这条语句；
 // 查询读够 max 行时也让数据库停下（不然驱动会把剩下的结果全部读完再丢掉，表大时要传很久）。
 func (cl *Client) runOne(ctx context.Context, conn *sql.Conn, dbName, id, stmt string, max int) (Result, error) {
+	return cl.runOneOpts(ctx, conn, dbName, id, stmt, max, true)
+}
+
+func (cl *Client) runOneOpts(ctx context.Context, conn *sql.Conn, dbName, id, stmt string, max int, allowStop bool) (Result, error) {
 	kind := cl.Conn.Kind
 	start := time.Now()
 	if id != "" {
@@ -473,7 +484,7 @@ func (cl *Client) runOne(ctx context.Context, conn *sql.Conn, dbName, id, stmt s
 		q = tx
 	}
 	if returnsRows(kind, stmt) {
-		canStop := id != "" && stoppable(kind, stmt)
+		canStop := allowStop && id != "" && stoppable(kind, stmt)
 		// PostgreSQL / Kingbase：停下用户事务里的语句会让整个事务作废，先设保存点，停了以后退回到这里
 		savepoint := canStop && tx == nil && postgresProtocol(kind) && pgInTx(conn)
 		if savepoint {
@@ -484,6 +495,17 @@ func (cl *Client) runOne(ctx context.Context, conn *sql.Conn, dbName, id, stmt s
 		rows, err := q.QueryContext(ctx, stmt)
 		if err != nil {
 			return fail(err)
+		}
+		if !allowStop && max <= 0 {
+			for rows.Next() {
+			}
+			err = rows.Err()
+			rows.Close()
+			if err != nil {
+				return fail(err)
+			}
+			r.Ms = time.Since(start).Milliseconds()
+			return r, nil
 		}
 		cols, data, more, err := readRows(rows, max)
 		stopped := more && canStop

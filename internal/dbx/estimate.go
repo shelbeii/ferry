@@ -52,8 +52,14 @@ func (cl *Client) EstimateRows(ctx context.Context, dbName string, stmts []strin
 		tx.ExecContext(ctx, "SET LOCAL statement_timeout = 5000")
 	}
 	for _, i := range todo {
-		// 去掉注释再加 EXPLAIN：MySQL 的 /*! ANALYZE */ 会让它真的执行
-		stmt := strings.TrimSpace(stripComments(kind, stmts[i]))
+		if hasUnterminatedSQL(kind, stmts[i]) || (kind == MySQL && mySQLDirective(stmts[i])) {
+			continue
+		}
+		// 去掉全部注释（含 MySQL 可执行指令）再加 EXPLAIN，避免 /*! ANALYZE */ 真执行
+		stmt := strings.TrimSpace(stripAllComments(kind, stmts[i]))
+		if stmt == "" || len(Split(kind, stmt)) != 1 {
+			continue
+		}
 		verb := "改"
 		if FirstWord(kind, stmts[i]) == "DELETE" {
 			verb = "删"

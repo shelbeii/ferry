@@ -42,6 +42,7 @@ func (cl *Client) Routines(ctx context.Context, dbName string) ([]Routine, error
 	}
 	out := []Routine{}
 	if cl.Conn.Kind == MySQL {
+		dbName = cl.databaseName(dbName)
 		rows, err := db.QueryContext(ctx, `SELECT ROUTINE_NAME, ROUTINE_TYPE, IFNULL(DTD_IDENTIFIER, ''),
 				IFNULL(DATE_FORMAT(CREATED, '%Y-%m-%d %H:%i:%s'), ''), IFNULL(DATE_FORMAT(LAST_ALTERED, '%Y-%m-%d %H:%i:%s'), ''), IFNULL(ROUTINE_COMMENT, '')
 			FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = ? ORDER BY ROUTINE_NAME`, dbName)
@@ -116,6 +117,7 @@ func (cl *Client) RoutineDef(ctx context.Context, dbName string, r RoutineRef) (
 		return "", err
 	}
 	if cl.Conn.Kind == MySQL {
+		dbName = cl.databaseName(dbName)
 		def, err := mysqlRoutineDef(ctx, db, dbName, r)
 		if err != nil {
 			return "", err

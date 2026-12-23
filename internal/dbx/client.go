@@ -98,6 +98,7 @@ type Manager struct {
 	clients map[string]*Client // 连接 ID → 状态
 	// opening 正在打开的连接：同一个连接同时来的请求等它打开完再复用（不然后一个会把前一个正在用的关掉）
 	opening map[string]chan struct{}
+	gen     uint64 // 全量失效代次：防止 InvalidateAll/Close("") 期间并发 connect 完的连接再被回填缓存
 	keep    bool
 	once    sync.Once
 }
@@ -166,7 +167,9 @@ func (m *Manager) OpenCached(c *Conn, envPassword string) (*Client, func(), bool
 		return nil, nil, false
 	}
 	cl := m.clients[c.ID]
-	if cl == nil || cl.connKey != ck || (cl.tn != nil && !cl.tn.Alive()) || (envPassword != "" && cl.password != envPassword) {
+	if cl == nil || cl.connKey != ck || (cl.tn != nil && !cl.tn.Alive()) ||
+		(envPassword != "" && cl.password != envPassword) ||
+		(envPassword == "" && !c.SavePassword && c.Software == "" && cl.password != "") {
 		m.mu.Unlock()
 		return nil, nil, false
 	}
@@ -180,8 +183,20 @@ func (m *Manager) OpenCached(c *Conn, envPassword string) (*Client, func(), bool
 // Open 取得打开着的连接（复用或新建）；用完调用 release。
 func (m *Manager) Open(ctx context.Context, c *Conn, password string, open OpenTunnel) (*Client, func(), error) {
 	key := clientKey(c, password)
+	m.mu.Lock()
+	entryGen := m.gen
+	m.mu.Unlock()
 	for {
 		m.mu.Lock()
+		if m.gen != entryGen {
+			// 等待或进入前已发生全量/凭据失效：本次请求独立建连完成当前操作，不读取也不污染新缓存。
+			m.mu.Unlock()
+			cl, err := connect(ctx, c, key, password, open)
+			if err != nil {
+				return nil, nil, err
+			}
+			return cl, func() { cl.close() }, nil
+		}
 		if ch := m.opening[c.ID]; ch != nil {
 			m.mu.Unlock()
 			select {
@@ -223,15 +238,23 @@ func (m *Manager) Open(ctx context.Context, c *Conn, password string, open OpenT
 		m.mu.Lock()
 		delete(m.opening, c.ID)
 		close(ch)
+		invalidated := false
 		if err == nil {
-			if old := m.clients[c.ID]; old != nil {
-				old.retire()
+			if m.gen != entryGen {
+				invalidated = true
+			} else {
+				if old := m.clients[c.ID]; old != nil {
+					old.retire()
+				}
+				m.clients[c.ID] = cl
 			}
-			m.clients[c.ID] = cl
 		}
 		m.mu.Unlock()
 		if err != nil {
 			return nil, nil, err
+		}
+		if invalidated {
+			return cl, func() { cl.close() }, nil
 		}
 		return cl, m.releaser(cl), nil
 	}
@@ -335,11 +358,28 @@ func (m *Manager) releaser(cl *Client) func() {
 func (m *Manager) Close(id string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.gen++
 	for k, c := range m.clients {
 		if id == "" || k == id || strings.HasPrefix(k, id+"#") {
 			delete(m.clients, k)
 			c.close()
 		}
+	}
+}
+
+// InvalidateAll 清空已缓存连接使后续请求重新验证凭据，但对正在执行的查询仅做 retire（待当前操作结束后自动关闭），
+// 不中断进行中的操作，同时推进 gen 防止并发建立中的连接回填缓存。
+func (m *Manager) InvalidateAll() {
+	m.mu.Lock()
+	m.gen++
+	toRetire := make([]*Client, 0, len(m.clients))
+	for k, c := range m.clients {
+		delete(m.clients, k)
+		toRetire = append(toRetire, c)
+	}
+	m.mu.Unlock()
+	for _, c := range toRetire {
+		c.retire()
 	}
 }
 
@@ -357,6 +397,7 @@ func (m *Manager) CloseByCredential(account string) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.gen++
 	for k, c := range m.clients {
 		if c.Conn.Software != "" {
 			delete(m.clients, k)
@@ -589,7 +630,7 @@ func (cl *Client) pool(name string, role poolRole) (*sql.DB, error) {
 			cfg.TLSConfig = cl.tlsConfig()
 		}
 		cfg.RuntimeParams = map[string]string{"application_name": "Ferry"}
-		cfg.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
+		cfg.DefaultQueryExecMode = pgx.QueryExecModeExec
 		cfg.DialFunc = func(ctx context.Context, _, _ string) (net.Conn, error) { return cl.dial(ctx) }
 		cfg.LookupFunc = func(ctx context.Context, host string) ([]string, error) { return []string{host}, nil }
 		db = stdlib.OpenDB(*cfg)
@@ -632,8 +673,13 @@ func (cl *Client) pool(name string, role poolRole) (*sql.DB, error) {
 		// 打开表时 rows（1 条）+ TableInfo（最多 4 条并发查询）瞬时需要 5 条连接；
 		// 空闲上限与最大连接数对齐，避免每次并发查完元数据后立刻销毁连接、下次刷新重新握手建连。
 		db.SetMaxOpenConns(5)
-		db.SetMaxIdleConns(5)
-		db.SetConnMaxIdleTime(5 * time.Minute)
+		if cl.Conn.Kind == Dameng && role == roleRead {
+			// dm 驱动在回滚后可能未重置客户端侧 ReadOnly 缓存，只读池不复用空闲连接。
+			db.SetMaxIdleConns(0)
+		} else {
+			db.SetMaxIdleConns(5)
+			db.SetConnMaxIdleTime(5 * time.Minute)
+		}
 	}
 	cl.dbs[key] = db
 	return db, nil

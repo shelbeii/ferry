@@ -25,34 +25,42 @@ type Stmt struct {
 	One  bool // 必须正好影响一行
 }
 
-// Preview 把参数代入后的语句（给用户看；执行时仍用参数）。
+// Preview 把参数代入后的语句（给用户看；执行时仍用参数），跳过引号与注释内的占位符字符。
 func (s Stmt) Preview(kind string) string {
 	if len(s.Args) == 0 {
 		return s.SQL
 	}
+	tokens := lexSQL(kind, s.SQL)
 	var b strings.Builder
 	n := 0
-	for i := 0; i < len(s.SQL); i++ {
-		ch := s.SQL[i]
-		if kind == MySQL && ch == '?' && n < len(s.Args) {
+	for i := 0; i < len(tokens); i++ {
+		tok := tokens[i]
+		if tok.Kind != tokOther {
+			b.WriteString(tok.Text)
+			continue
+		}
+		if kind == MySQL && tok.Text == "?" && n < len(s.Args) {
 			b.WriteString(literalArg(kind, s.Args[n]))
 			n++
 			continue
 		}
-		if postgresProtocol(kind) && ch == '$' && i+1 < len(s.SQL) && s.SQL[i+1] >= '1' && s.SQL[i+1] <= '9' {
+		if postgresProtocol(kind) && tok.Text == "$" && i+1 < len(tokens) && tokens[i+1].Kind == tokOther &&
+			len(tokens[i+1].Text) == 1 && tokens[i+1].Text[0] >= '1' && tokens[i+1].Text[0] <= '9' {
 			j := i + 1
-			for j < len(s.SQL) && s.SQL[j] >= '0' && s.SQL[j] <= '9' {
+			var num strings.Builder
+			for j < len(tokens) && tokens[j].Kind == tokOther && len(tokens[j].Text) == 1 && tokens[j].Text[0] >= '0' && tokens[j].Text[0] <= '9' {
+				num.WriteString(tokens[j].Text)
 				j++
 			}
 			var k int
-			fmt.Sscan(s.SQL[i+1:j], &k)
+			fmt.Sscan(num.String(), &k)
 			if k >= 1 && k <= len(s.Args) {
 				b.WriteString(literalArg(kind, s.Args[k-1]))
 				i = j - 1
 				continue
 			}
 		}
-		b.WriteByte(ch)
+		b.WriteString(tok.Text)
 	}
 	return b.String()
 }

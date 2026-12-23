@@ -114,23 +114,51 @@ func migratePostgres(ctx context.Context, sc, dc *sql.Conn, src *Client, srcDB s
 		return result, nil
 	}
 
+	hasReplace := false
+	for _, t := range toCopy {
+		if !t.Create && t.Replace {
+			hasReplace = true
+			break
+		}
+	}
+	prepTarget := func(t migrationTableCheck) error {
+		if _, err := target.ExecContext(ctx, "LOCK TABLE "+t.sqlName(Postgres)+" IN ACCESS EXCLUSIVE MODE"); err != nil {
+			return err
+		}
+		if err := migrationExistingTriggers(ctx, target, Postgres, o.TargetDB, t.MigrationTable); err != nil {
+			return err
+		}
+		if t.Replace {
+			if _, err := target.ExecContext(ctx, "DELETE FROM "+t.sqlName(Postgres)); err != nil {
+				return err
+			}
+		} else {
+			if err := migrationTableEmpty(ctx, target, t.MigrationTable, Postgres, false); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	preCleared := hasReplace && len(toCopy) > 1
+	if preCleared {
+		// 多表且包含覆盖模式时，先按逆拓扑顺序（子表先于父表）加锁并校验/清空已有目标表，避免 DELETE 违反外键约束或级联删除失败。
+		for i := len(toCopy) - 1; i >= 0; i-- {
+			t := toCopy[i]
+			if t.Create {
+				continue
+			}
+			result.Phase, result.Table = "准备目标表数据", &t.MigrationTable
+			progress.step("准备目标表 " + t.String())
+			if err := prepTarget(t); err != nil {
+				return fail(err)
+			}
+		}
+	}
 	for _, t := range toCopy {
 		result.Phase, result.Table = "复制数据", &t.MigrationTable
 		progress.step("复制 " + t.String())
-		if !t.Create {
-			if _, err := target.ExecContext(ctx, "LOCK TABLE "+t.sqlName(Postgres)+" IN ACCESS EXCLUSIVE MODE"); err != nil {
-				return fail(err)
-			}
-			if t.Replace {
-				if _, err := target.ExecContext(ctx, "DELETE FROM "+t.sqlName(Postgres)); err != nil {
-					return fail(err)
-				}
-			} else {
-				if err := migrationTableEmpty(ctx, target, t.MigrationTable, Postgres, false); err != nil {
-					return fail(err)
-				}
-			}
-			if err := migrationExistingTriggers(ctx, target, Postgres, o.TargetDB, t.MigrationTable); err != nil {
+		if !t.Create && !preCleared {
+			if err := prepTarget(t); err != nil {
 				return fail(err)
 			}
 		}
@@ -156,6 +184,43 @@ func migratePostgres(ctx context.Context, sc, dc *sql.Conn, src *Client, srcDB s
 	}
 	result.Phase, result.Created, result.Completed, result.Rows = "完成", created, completed, rows
 	return result, nil
+}
+
+func (p *MigrationPlan) checkPGReplaceForeignKeys(ctx context.Context, dst *sql.DB) error {
+	replacing := map[MigrationTable]bool{}
+	covered := map[MigrationTable]bool{}
+	for _, c := range p.checks {
+		if !c.Skip {
+			covered[c.MigrationTable] = true
+		}
+		if c.Replace {
+			replacing[c.MigrationTable] = true
+		}
+	}
+	if len(replacing) == 0 {
+		return nil
+	}
+	rows, err := dst.QueryContext(ctx, `SELECT DISTINCT ns.nspname, c.relname, np.nspname, p.relname
+		FROM pg_constraint fk
+		JOIN pg_class c ON c.oid = fk.conrelid
+		JOIN pg_class p ON p.oid = fk.confrelid
+		JOIN pg_namespace ns ON ns.oid = c.relnamespace
+		JOIN pg_namespace np ON np.oid = p.relnamespace
+		WHERE fk.contype = 'f' AND fk.conrelid <> fk.confrelid`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var child, parent MigrationTable
+		if err := rows.Scan(&child.Schema, &child.Name, &parent.Schema, &parent.Name); err != nil {
+			return err
+		}
+		if replacing[parent] && !covered[child] {
+			return fmt.Errorf("目标表 %s 存在未纳入覆盖的外键引用表 %s，覆盖清空可能失败或级联清空未选表的数据，请一并覆盖或改用跳过模式", parent.String(), child.String())
+		}
+	}
+	return rows.Err()
 }
 
 func pgMigrationExecDDL(ctx context.Context, tx *sql.Tx, script string, ignoreExists bool) error {
@@ -292,14 +357,14 @@ func pgMigrationParallel(ctx context.Context, src *Client, srcDB string, dst *Cl
 						if _, err := dstTx.ExecContext(runCtx, "LOCK TABLE "+t.sqlName(Postgres)+" IN ACCESS EXCLUSIVE MODE"); err != nil {
 							return err
 						}
+						if err := migrationExistingTriggers(runCtx, dstTx, Postgres, o.TargetDB, t.MigrationTable); err != nil {
+							return err
+						}
 						if t.Replace {
 							if _, err := dstTx.ExecContext(runCtx, "DELETE FROM "+t.sqlName(Postgres)); err != nil {
 								return err
 							}
 						} else if err := migrationTableEmpty(runCtx, dstTx, t.MigrationTable, Postgres, false); err != nil {
-							return err
-						}
-						if err := migrationExistingTriggers(runCtx, dstTx, Postgres, o.TargetDB, t.MigrationTable); err != nil {
 							return err
 						}
 					}

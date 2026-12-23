@@ -270,6 +270,11 @@ func (src *Client) PlanMigration(ctx context.Context, srcDB string, dst *Client,
 	if err := p.orderTables(targetObjects); err != nil {
 		return nil, err
 	}
+	if src.Conn.Kind == Postgres && replaceCount > 0 && ddb != nil {
+		if err := p.checkPGReplaceForeignKeys(ctx, ddb); err != nil {
+			return nil, err
+		}
+	}
 	if src.Conn.Kind == Postgres && !o.Whole && !o.DataOnly && !targetMissing {
 		if err := p.planPostgresEnums(ctx, sdb, ddb); err != nil {
 			return nil, err
@@ -442,10 +447,10 @@ func createMigrationDatabase(ctx context.Context, src *Client, srcDB string, dst
 	if sdb, err := src.DB(ctx, srcDB); err == nil {
 		var c, col sql.NullString
 		if sdb.QueryRowContext(ctx, "SELECT DEFAULT_CHARACTER_SET_NAME, DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = ?", srcDB).Scan(&c, &col) == nil {
-			if c.Valid && c.String != "" && !strings.ContainsAny(c.String, " ;'\"`") {
+			if c.Valid && c.String != "" && reSQLIdentWord.MatchString(c.String) {
 				cs = c.String
 			}
-			if col.Valid && col.String != "" && !strings.ContainsAny(col.String, " ;'\"`") {
+			if col.Valid && col.String != "" && reSQLIdentWord.MatchString(col.String) {
 				collation = col.String
 			}
 		}

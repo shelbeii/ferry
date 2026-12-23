@@ -203,15 +203,7 @@ func DeleteQuery(connID, db, name string) error {
 }
 
 func writeFileAtomic(p string, b []byte) error {
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, p); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	return nil
+	return appdir.WriteFileAtomic(p, b, 0o600)
 }
 
 // ListBackups 备份，新的在前。

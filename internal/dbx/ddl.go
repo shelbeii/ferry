@@ -43,7 +43,54 @@ type IndexDef struct {
 	Def     string   `json:"def,omitempty"` // 表达式索引：原样保留
 }
 
-func (d *Design) check() error {
+func validDDLClause(kind, s string, allowNewline bool) bool {
+	if s == "" {
+		return true
+	}
+	if strings.ContainsAny(s, ";\x00") || (!allowNewline && strings.ContainsAny(s, "\r\n")) {
+		return false
+	}
+	depth := 0
+	for _, tok := range lexSQL(kind, s) {
+		if tok.Unterminated || tok.Kind == tokLineComment || tok.Kind == tokBlockComment {
+			return false
+		}
+		if tok.Kind == tokOther {
+			switch tok.Text {
+			case ";":
+				return false
+			case ",":
+				if depth == 0 {
+					return false
+				}
+			case "(":
+				depth++
+			case ")":
+				depth--
+				if depth < 0 {
+					return false
+				}
+			}
+		}
+	}
+	return depth == 0
+}
+
+func validIndexMethod(method string) bool {
+	if method == "" {
+		return true
+	}
+	if i := strings.Index(method, "（约束 "); i >= 0 {
+		method = strings.TrimSpace(method[:i])
+	}
+	switch strings.ToUpper(method) {
+	case "BTREE", "HASH", "FULLTEXT", "SPATIAL", "GIN", "GIST", "BRIN", "SPGIST", "RTREE":
+		return true
+	}
+	return false
+}
+
+func (d *Design) check(kind string) error {
 	d.Name = strings.TrimSpace(d.Name)
 	if d.Name == "" {
 		return errors.New("请填表名")
@@ -51,19 +98,39 @@ func (d *Design) check() error {
 	if len(d.Columns) == 0 {
 		return errors.New("至少要有一列")
 	}
+	if d.Engine != "" && !reSQLIdentWord.MatchString(d.Engine) {
+		return errors.New("存储引擎名称不合法")
+	}
+	if d.Charset != "" && !reSQLIdentWord.MatchString(d.Charset) {
+		return errors.New("字符集名称不合法")
+	}
+	if d.Collation != "" && kind == MySQL && !reSQLIdentWord.MatchString(d.Collation) {
+		return errors.New("排序规则名称不合法")
+	}
 	seen := map[string]bool{}
 	for i := range d.Columns {
 		c := &d.Columns[i]
 		c.Name = strings.TrimSpace(c.Name)
 		c.Type = strings.TrimSpace(c.Type)
+		c.Extra = strings.TrimSpace(c.Extra)
+		c.Collation = strings.TrimSpace(c.Collation)
 		if c.Name == "" {
 			return fmt.Errorf("第 %d 列没有名字", i+1)
 		}
 		if c.Type == "" {
 			return fmt.Errorf("列 %s 没有类型", c.Name)
 		}
-		if strings.ContainsAny(c.Type, ";") {
+		if !validDDLClause(kind, c.Type, false) {
 			return fmt.Errorf("列 %s 的类型不合法", c.Name)
+		}
+		if c.Default != nil && !validDDLClause(kind, *c.Default, false) {
+			return fmt.Errorf("列 %s 的默认值表达式不合法", c.Name)
+		}
+		if c.Extra != "" && !validDDLClause(kind, c.Extra, false) {
+			return fmt.Errorf("列 %s 的附加定义不合法", c.Name)
+		}
+		if c.Collation != "" && kind == MySQL && !reSQLIdentWord.MatchString(c.Collation) {
+			return fmt.Errorf("列 %s 的排序规则不合法", c.Name)
 		}
 		if seen[strings.ToLower(c.Name)] {
 			return fmt.Errorf("列名 %s 重复了", c.Name)
@@ -79,6 +146,7 @@ func (d *Design) check() error {
 	for i := range d.Indexes {
 		ix := &d.Indexes[i]
 		ix.Name = strings.TrimSpace(ix.Name)
+		ix.Method = strings.TrimSpace(ix.Method)
 		if ix.Name == "" {
 			return fmt.Errorf("第 %d 个索引没有名字", i+1)
 		}
@@ -86,6 +154,9 @@ func (d *Design) check() error {
 			return fmt.Errorf("索引名 %s 重复了", ix.Name)
 		}
 		names[strings.ToLower(ix.Name)] = true
+		if !validIndexMethod(ix.Method) {
+			return fmt.Errorf("索引 %s 的类型 %q 不合法", ix.Name, ix.Method)
+		}
 		if ix.Def == "" && len(ix.Columns) == 0 {
 			return fmt.Errorf("索引 %s 没有选列", ix.Name)
 		}
@@ -104,7 +175,7 @@ func (d *Design) check() error {
 
 // DesignSQL 设计 → 要执行的语句。orig 为原来的表结构（新建时为 nil）。
 func DesignSQL(kind, db string, d Design, orig *TableInfo) ([]string, error) {
-	if err := d.check(); err != nil {
+	if err := d.check(kind); err != nil {
 		return nil, err
 	}
 	if kind == MySQL {
@@ -424,6 +495,9 @@ func pgCreate(d Design) []string {
 	}
 	out := []string{"CREATE TABLE " + reg + " (\n" + strings.Join(lines, ",\n") + "\n)"}
 	for _, ix := range d.Indexes {
+		if ix.Def != "" {
+			continue
+		}
 		out = append(out, pgIndexSQL(d.Schema, d.Name, ix))
 	}
 	if d.Comment != "" {
