@@ -59,9 +59,7 @@ func (s *session) audit(e proto.AuditEntry) {
 	if s.e != nil && s.e.Pool != nil && s.conn != nil {
 		eng := *s.e
 		eng.Rep = quietReporter{}
-		sc := *s
-		sc.e = &eng
-		sc.release = func() {}
+		sc := &session{conn: s.conn, e: &eng, t: s.t, release: func() {}, agent: s.agent, arch: s.arch}
 		if s.e.Pool.goAudit(s.conn, func() { sc.writeRemoteAudit(e, false) }) {
 			return
 		}
@@ -76,8 +74,7 @@ func (s *session) writeRemoteAudit(e proto.AuditEntry, warnUser bool) {
 		eng := *s.e
 		eng.Ctx = ctx
 		eng.Rep = quietReporter{}
-		sc := *s
-		sc.e = &eng
+		sc := &session{conn: s.conn, e: &eng, t: s.t, release: func() {}, agent: s.agent, arch: s.arch}
 		remoteEntry := e
 		remoteEntry.Host = ""
 		if err := sc.callData("audit", &proto.Request{Audit: &remoteEntry}, nil); err == nil {

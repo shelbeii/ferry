@@ -15,7 +15,7 @@ func LoadProbeContent(data []byte, path string) (*File, error) {
 	}
 	project := f.Kind != KindConnections
 	f.Kind = KindConnections
-	f.Apps, f.Builds, f.Backups = nil, nil, nil
+	f.Apps, f.Builds, f.Backups, f.Rollout = nil, nil, nil, nil
 	for _, t := range f.Targets {
 		if t != nil {
 			t.Apps = nil

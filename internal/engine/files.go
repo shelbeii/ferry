@@ -4,12 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/pkg/sftp"
 
 	"github.com/captain/ferry/internal/ai"
 	"github.com/captain/ferry/internal/remote"
@@ -196,7 +200,7 @@ func (e *Engine) withClientOpts(target string, retryable bool, fn func(f *remote
 		f, releaseFiles, err := s.fileClient(e.FileSudo)
 		if err == nil {
 			opErr := fn(f, s)
-			releaseFiles(opErr != nil && (!isBenignFileErr(opErr) || !s.c.Alive()))
+			releaseFiles(opErr != nil && (!isBenignFileErr(opErr) || !f.Alive() || !s.c.Alive()))
 			err = opErr
 		}
 		close(watchDone)
@@ -223,14 +227,35 @@ func (e *Engine) withClientOpts(target string, retryable bool, fn func(f *remote
 	return errors.New("连接已断开")
 }
 
-// isBenignFileErr 正常的业务/权限错误不代表底层提权 SFTP 管道损坏，可继续复用会话。
+// isTransportFileErr 判断错误是否属于底层 SSH/SFTP 管道或协议故障（需要驱逐提权 SFTP 会话）。
+func isTransportFileErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return remote.ConnLost(err) ||
+		errors.Is(err, sftp.ErrSSHFxConnectionLost) ||
+		errors.Is(err, sftp.ErrSSHFxNoConnection) ||
+		errors.Is(err, sftp.ErrSSHFxBadMessage) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, io.ErrClosedPipe) ||
+		errors.Is(err, net.ErrClosed)
+}
+
+// isBenignFileErr 正常的业务/权限/存在性/归档错误不代表底层提权 SFTP 管道损坏，可继续复用会话。
 func isBenignFileErr(err error) bool {
+	if err == nil {
+		return false
+	}
 	var perm remote.FilePermissionError
 	var changed *remote.FileChangedError
 	var exists *ExistsError
-	return errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) ||
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) ||
 		errors.Is(err, remote.ErrCanceled) || errors.As(err, &perm) ||
-		errors.As(err, &changed) || errors.As(err, &exists)
+		errors.As(err, &changed) || errors.As(err, &exists) {
+		return true
+	}
+	return !isTransportFileErr(err)
 }
 
 // ListDir 列出目录；空路径使用登录用户的主目录，文件路径打开所在目录并返回定位项。
@@ -292,8 +317,10 @@ func (e *Engine) CheckAIReadPath(target, p string) error {
 		return nil
 	})
 	if err != nil {
-		// 文件不存在或权限不足留给后续 PreviewFile/Download 返回一致错误；仅当解析出真实路径时复核敏感规则。
-		if resolved == "" {
+		// 仅明确不存在或权限不足留给后续 PreviewFile/Download 返回一致错误；软链环路、瞬时 SFTP 故障等一律 fail-closed。
+		var perm remote.FilePermissionError
+		var access *fileAccessError
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) || errors.As(err, &perm) || errors.As(err, &access) {
 			return nil
 		}
 		return err

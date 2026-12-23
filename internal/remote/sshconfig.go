@@ -70,7 +70,7 @@ func ParseSSHConfig(configPath string) ([]SSHConfigHost, error) {
 
 	out := make([]SSHConfigHost, 0, len(aliases))
 	for _, alias := range aliases {
-		h := SSHConfigHost{Alias: alias, Port: 22}
+		h := SSHConfigHost{Alias: alias}
 		// OpenSSH 语义：先匹配到的指令优先生效（first match wins）
 		for _, b := range blocks {
 			if !matchHostPatterns(alias, b.patterns) {
@@ -79,7 +79,7 @@ func ParseSSHConfig(configPath string) ([]SSHConfigHost, error) {
 			if h.HostName == "" && b.hostName != "" {
 				h.HostName = b.hostName
 			}
-			if h.Port == 22 && b.port > 0 {
+			if h.Port == 0 && b.port > 0 {
 				h.Port = b.port
 			}
 			if h.User == "" && b.user != "" {
@@ -94,6 +94,9 @@ func ParseSSHConfig(configPath string) ([]SSHConfigHost, error) {
 			if b.ignoredProxyCommand {
 				h.IgnoredProxyCommand = true
 			}
+		}
+		if h.Port == 0 {
+			h.Port = 22
 		}
 		if h.HostName == "" {
 			h.HostName = alias

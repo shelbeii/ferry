@@ -62,7 +62,7 @@ apps:
 		rep := ui.NewJSON(&output)
 		rep.Verbose = true
 		e := &Engine{File: f, Rep: rep}
-		err = e.runBuilds(target, apps, nil, map[string]time.Time{})
+		err = e.runBuilds(target, apps, nil, map[string]builtStep{})
 		if (err != nil) != fail {
 			t.Fatalf("build error=%v", err)
 		}

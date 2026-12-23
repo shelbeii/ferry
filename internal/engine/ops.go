@@ -379,43 +379,71 @@ func followCmd(o LogOptions, file string) string {
 	newest := "ls -1t -- " + shGlob(file) +
 		" 2>/dev/null | grep -vE '(^|/)(\\.ferry-secrets\\.env|\\.ferry-compose-runtime\\.env)(\\.tmp-[^/]*)?$' | head -n 1"
 	if !o.Follow {
-		return "sh -c " + shQuote(fmt.Sprintf(`f=$(%s); [ -n "$f" ] || { echo "没有匹配 %s 的日志文件" >&2; exit 1; }; echo "==> $f"; tail -n %d -- "$f"`, newest, file, o.Lines))
+		return "sh -c " + shQuote(fmt.Sprintf(`f=$(%s); [ -n "$f" ] || { printf '没有匹配 %%s 的日志文件\n' %s >&2; exit 1; }; printf '==> %%s\n' "$f"; tail -n %d -- "$f"`, newest, shQuote(file), o.Lines))
 	}
 	script := fmt.Sprintf(`cur=; pid=
+trap '[ -n "$pid" ] && kill "$pid" 2>/dev/null' EXIT INT TERM HUP
 newest() { %s; }
 cur=$(newest)
-if [ -n "$cur" ]; then echo "==> $cur"; tail -n %d -F -- "$cur" & pid=$!; else echo "还没有匹配 %s 的日志文件，出现后自动显示"; fi
+if [ -n "$cur" ]; then printf '==> %%s\n' "$cur"; tail -n %d -F -- "$cur" & pid=$!; else printf '还没有匹配 %%s 的日志文件，出现后自动显示\n' %s; fi
 while sleep 5; do
   f=$(newest)
   if [ -n "$f" ] && [ "$f" != "$cur" ]; then
-    [ -n "$pid" ] && kill $pid 2>/dev/null
-    echo "==> 换到新的日志文件：$f"
+    [ -n "$pid" ] && kill "$pid" 2>/dev/null
+    printf '==> 换到新的日志文件：%%s\n' "$f"
     cur=$f; tail -n +1 -F -- "$cur" & pid=$!
   fi
-done`, newest, o.Lines, file)
+done`, newest, o.Lines, shQuote(file))
 	return "sh -c " + shQuote(script)
 }
 
-// shGlob 给 sh 用的通配符路径：通配符以外的部分加引号。
+// shGlob 给 sh 用的通配符路径：通配符（含安全字符类 [...]）以外的部分加单引号，杜绝元字符注入。
 func shGlob(p string) string {
 	var b strings.Builder
-	lit := ""
+	var lit strings.Builder
 	flush := func() {
-		if lit != "" {
-			b.WriteString(shQuote(lit))
-			lit = ""
+		if lit.Len() > 0 {
+			b.WriteString(shQuote(lit.String()))
+			lit.Reset()
 		}
 	}
-	for _, r := range p {
-		if r == '*' || r == '?' {
+	for i := 0; i < len(p); i++ {
+		c := p[i]
+		if c == '*' || c == '?' {
 			flush()
-			b.WriteRune(r)
+			b.WriteByte(c)
 			continue
 		}
-		lit += string(r)
+		if c == '[' {
+			if end := safeGlobClassEnd(p, i); end > i {
+				flush()
+				b.WriteString(p[i : end+1])
+				i = end
+				continue
+			}
+		}
+		lit.WriteByte(c)
 	}
 	flush()
 	return b.String()
+}
+
+func safeGlobClassEnd(p string, start int) int {
+	for i := start + 1; i < len(p); i++ {
+		c := p[i]
+		if c == ']' {
+			if i == start+1 {
+				return -1
+			}
+			return i
+		}
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '.' || c == '!' || c == '^' || c == ',' || c == ':' {
+			continue
+		}
+		return -1
+	}
+	return -1
 }
 
 // SearchOptions 搜索日志。
@@ -469,6 +497,9 @@ func (e *Engine) SearchLogs(target, app string, o SearchOptions) (*proto.LogSear
 			if err := s.streamPriv("sh -c "+shQuote(cmd), &buf, false, e.ctx().Done()); err != nil {
 				return err
 			}
+			if e.ctx().Err() != nil {
+				return ErrCanceled
+			}
 			out = parseGrep(buf.String(), min(max(o.Context, 0), 10))
 			for i := range out.Matches {
 				out.Matches[i].File = svc
@@ -509,6 +540,9 @@ func (e *Engine) SearchLogs(target, app string, o SearchOptions) (*proto.LogSear
 		var buf strings.Builder
 		if err := s.streamPriv("sh -c "+shQuote(cmd), &buf, false, e.ctx().Done()); err != nil {
 			return err
+		}
+		if e.ctx().Err() != nil {
+			return ErrCanceled
 		}
 		out = parseGrep(buf.String(), ctxLines)
 		if len(out.Matches) > o.Limit {

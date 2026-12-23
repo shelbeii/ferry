@@ -438,10 +438,11 @@ func runStreamCommand(ctx context.Context, cmd *exec.Cmd, logFile *os.File, out 
 
 // LocalDockerImageInfo 本机 docker image inspect 结果。
 type LocalDockerImageInfo struct {
-	ID   string
-	Size int64
-	Arch string
-	OS   string
+	ID     string // 平台特定镜像 ID（用于本机与远端 FastPath 对比）
+	SaveID string // 顶层镜像/索引不可变 ID（用于 docker save；Docker 28+ containerd 存储下与 --platform 子 manifest ID 不同）
+	Size   int64
+	Arch   string
+	OS     string
 }
 
 // InspectLocalDockerImage 读取本机镜像的 ID、大小、架构和操作系统。
@@ -463,10 +464,13 @@ func InspectLocalDockerImage(ctx context.Context, imageRef string, wantArch ...s
 		}
 		return cmd.CombinedOutput()
 	}
+	usedPlatform := false
 	if arch != "" {
 		out, err = runInspect("image", "inspect", "--platform", "linux/"+arch, "--format", format, imageRef)
 		if err != nil && strings.Contains(strings.ToLower(string(out)), "unknown flag") {
 			out, err = runInspect("image", "inspect", "--format", format, imageRef)
+		} else if err == nil {
+			usedPlatform = true
 		}
 	} else {
 		out, err = runInspect("image", "inspect", "--format", format, imageRef)
@@ -487,6 +491,7 @@ func InspectLocalDockerImage(ctx context.Context, imageRef string, wantArch ...s
 		return nil, fmt.Errorf("无法解析本机镜像 %s 的元数据", imageRef)
 	}
 	info := &LocalDockerImageInfo{ID: strings.TrimSpace(parts[0])}
+	info.SaveID = info.ID
 	if len(parts) >= 2 {
 		info.Size, _ = strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
 	}
@@ -495,6 +500,17 @@ func InspectLocalDockerImage(ctx context.Context, imageRef string, wantArch ...s
 	}
 	if len(parts) >= 4 {
 		info.OS = strings.ToLower(strings.TrimSpace(parts[3]))
+	}
+	if usedPlatform {
+		if topOut, topErr := runInspect("image", "inspect", "--format", "{{.Id}}", imageRef); topErr == nil {
+			topLine := strings.TrimSpace(string(topOut))
+			if i := strings.IndexByte(topLine, '\n'); i >= 0 {
+				topLine = strings.TrimSpace(topLine[:i])
+			}
+			if topLine != "" {
+				info.SaveID = topLine
+			}
+		}
 	}
 	return info, nil
 }
@@ -570,6 +586,11 @@ func SaveDockerImageTar(ctx context.Context, imageRef, targetArch, outTar string
 
 // ExportAndSplitDockerImage 从本机 dockerd 导出镜像 tar 并按 diffID 增量拆分，仅提取服务器没有的层。
 func ExportAndSplitDockerImage(ctx context.Context, imageRef, targetArch string, haveDiffIDs map[string]bool, outDir, layerDir, prefix string, full bool) (*DockerSplitResult, error) {
+	return ExportAndSplitDockerImageAs(ctx, imageRef, imageRef, targetArch, haveDiffIDs, outDir, layerDir, prefix, full)
+}
+
+// ExportAndSplitDockerImageAs 从本机 dockerd 按 saveRef（推荐不可变 ImageID）导出并拆分镜像，同时将 sourceTag 记录为计划来源标签。
+func ExportAndSplitDockerImageAs(ctx context.Context, saveRef, sourceTag, targetArch string, haveDiffIDs map[string]bool, outDir, layerDir, prefix string, full bool) (*DockerSplitResult, error) {
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		return nil, err
 	}
@@ -579,10 +600,10 @@ func ExportAndSplitDockerImage(ctx context.Context, imageRef, targetArch string,
 	tmpTar := filepath.Join(outDir, prefix+".export.tar")
 	defer os.Remove(tmpTar)
 
-	if err := SaveDockerImageTar(ctx, imageRef, targetArch, tmpTar); err != nil {
+	if err := SaveDockerImageTar(ctx, saveRef, targetArch, tmpTar); err != nil {
 		return nil, err
 	}
-	res, err := SplitDockerImageTar(tmpTar, imageRef, targetArch, haveDiffIDs, outDir, layerDir, prefix, full)
+	res, err := SplitDockerImageTar(tmpTar, sourceTag, targetArch, haveDiffIDs, outDir, layerDir, prefix, full)
 	if err != nil {
 		return nil, err
 	}
@@ -639,8 +660,9 @@ func SplitDockerImageTar(tarPath, sourceTag, targetArch string, haveDiffIDs map[
 	}
 	defer f.Close()
 
-	// Pass 1：扫描归档，记录每个条目大小，顺便读取小体积元数据文件（manifest.json、index.json、*.json、<=4MB 的 blobs/sha256/*）
+	// Pass 1：扫描归档，记录每个条目大小与硬链指向，顺便读取小体积元数据文件（manifest.json、index.json、*.json）
 	sizes := map[string]int64{}
+	hardlinks := map[string]string{}
 	metaBlobs := map[string][]byte{}
 	tr := tar.NewReader(f)
 	for {
@@ -652,6 +674,10 @@ func SplitDockerImageTar(tarPath, sourceTag, targetArch string, haveDiffIDs map[
 			return nil, fmt.Errorf("读取镜像归档失败：%w", err)
 		}
 		name := cleanTarPath(h.Name)
+		if h.Typeflag == tar.TypeLink {
+			hardlinks[name] = cleanTarPath(h.Linkname)
+			continue
+		}
 		if h.Typeflag != tar.TypeReg && h.Typeflag != tar.TypeRegA {
 			continue
 		}
@@ -665,9 +691,20 @@ func SplitDockerImageTar(tarPath, sourceTag, targetArch string, haveDiffIDs map[
 			metaBlobs[name] = b
 		}
 	}
+	resolveTarName := func(p string) string {
+		cur := cleanTarPath(p)
+		for range 8 {
+			target, ok := hardlinks[cur]
+			if !ok || target == "" || target == cur {
+				break
+			}
+			cur = target
+		}
+		return cur
+	}
 
 	readBlob := func(tarName string) ([]byte, error) {
-		tarName = cleanTarPath(tarName)
+		tarName = resolveTarName(tarName)
 		if b, ok := metaBlobs[tarName]; ok {
 			return b, nil
 		}
@@ -683,7 +720,7 @@ func SplitDockerImageTar(tarPath, sourceTag, targetArch string, haveDiffIDs map[
 			if err != nil {
 				return nil, err
 			}
-			if cleanTarPath(h.Name) == tarName {
+			if (h.Typeflag == tar.TypeReg || h.Typeflag == tar.TypeRegA) && cleanTarPath(h.Name) == tarName {
 				b, err := io.ReadAll(io.LimitReader(r, 16<<20))
 				if err != nil {
 					return nil, err
@@ -733,7 +770,7 @@ func SplitDockerImageTar(tarPath, sourceTag, targetArch string, haveDiffIDs map[
 			return nil, fmt.Errorf("镜像层 diffID 无效：%q", rawDiff)
 		}
 		diffIDs[i] = diffID
-		lp := cleanTarPath(layerPaths[i])
+		lp := resolveTarName(layerPaths[i])
 		sz := sizes[lp]
 		imageSize += sz
 		if !full && haveDiffIDs != nil && haveDiffIDs[diffID] {
@@ -769,6 +806,9 @@ func SplitDockerImageTar(tarPath, sourceTag, targetArch string, haveDiffIDs map[
 			if err != nil {
 				return nil, fmt.Errorf("提取镜像层失败：%w", err)
 			}
+			if h.Typeflag != tar.TypeReg && h.Typeflag != tar.TypeRegA {
+				continue
+			}
 			name := cleanTarPath(h.Name)
 			diffID, ok := needExtract[name]
 			if !ok {
@@ -798,7 +838,7 @@ func SplitDockerImageTar(tarPath, sourceTag, targetArch string, haveDiffIDs map[
 		if !full && haveDiffIDs != nil && haveDiffIDs[diffID] {
 			planLayers[i] = proto.DockerPlanLayer{
 				DiffID: diffID,
-				Size:   sizes[cleanTarPath(layerPaths[i])],
+				Size:   sizes[resolveTarName(layerPaths[i])],
 				Reused: true,
 			}
 		} else {

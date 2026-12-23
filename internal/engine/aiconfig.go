@@ -305,6 +305,9 @@ func schemaView(n *config.SchemaNode, norm string) map[string]any {
 
 // ConfigRead 现在的配置：path 不填 = 整个文件；local 时看这台电脑的本机设置。
 func ConfigRead(configPath, path string, local bool) (any, error) {
+	if fi, err := os.Lstat(configPath); err == nil && !fi.Mode().IsRegular() {
+		return nil, errors.New("项目配置文件必须是普通文件，拒绝读取符号链接")
+	}
 	src, err := os.ReadFile(configPath)
 	if err != nil {
 		return nil, err

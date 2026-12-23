@@ -316,6 +316,9 @@ func (e *Engine) SoftwareInstall(target string, o SoftwareOptions) (*SoftwareRes
 			portMap[p.Key] = n
 			for _, off := range append([]int{0}, p.Offsets...) {
 				q := n + off
+				if q < 1 || q > 65535 {
+					return nil, fmt.Errorf("%s 的附加端口 %d 超出有效范围（1～65535），请换一个端口", label, q)
+				}
 				what := label
 				if off != 0 {
 					what = fmt.Sprintf("%s +%d", label, off)

@@ -191,7 +191,7 @@ func TestSessionCallUsesServer(t *testing.T) {
 	d.mu.Lock()
 	execs := append([]string(nil), d.execs...)
 	d.mu.Unlock()
-	if len(execs) != 1 || execs[0] != "/opt/ferry/ferry-agent-x serve" {
+	if len(execs) != 1 || execs[0] != "'/opt/ferry/ferry-agent-x' serve" {
 		t.Fatalf("两次查看只应启动一次常驻的 agent：%v", execs)
 	}
 	// 改动服务器的命令：单独运行（这个假 sshd 上会失败，说明没有交给常驻的）
@@ -201,7 +201,7 @@ func TestSessionCallUsesServer(t *testing.T) {
 	d.mu.Lock()
 	last := d.execs[len(d.execs)-1]
 	d.mu.Unlock()
-	if last != "/opt/ferry/ferry-agent-x control" {
+	if last != "'/opt/ferry/ferry-agent-x' control" {
 		t.Fatalf("control 应单独运行：%s", last)
 	}
 	// 常驻的退出了、又启动不起来时：单独运行
@@ -214,7 +214,7 @@ func TestSessionCallUsesServer(t *testing.T) {
 	d.mu.Lock()
 	last = d.execs[len(d.execs)-1]
 	d.mu.Unlock()
-	if last != "/opt/ferry/ferry-agent-x history" {
+	if last != "'/opt/ferry/ferry-agent-x' history" {
 		t.Fatalf("常驻的用不了时应单独运行：%v", d.execs)
 	}
 }
@@ -238,7 +238,7 @@ func TestSessionCallMixedServeRouting(t *testing.T) {
 	d.mu.Lock()
 	execs := append([]string(nil), d.execs...)
 	d.mu.Unlock()
-	if len(execs) != 1 || execs[0] != "/opt/ferry/ferry-agent-x serve" {
+	if len(execs) != 1 || execs[0] != "'/opt/ferry/ferry-agent-x' serve" {
 		t.Fatalf("两次只读子动作应复用同一常驻 agent：%v", execs)
 	}
 
@@ -253,7 +253,7 @@ func TestSessionCallMixedServeRouting(t *testing.T) {
 	d.mu.Lock()
 	got := append([]string(nil), d.execs...)
 	d.mu.Unlock()
-	if len(got) != 3 || got[1] != "/opt/ferry/ferry-agent-x audit" || got[2] != "/opt/ferry/ferry-agent-x backup" {
+	if len(got) != 3 || got[1] != "'/opt/ferry/ferry-agent-x' audit" || got[2] != "'/opt/ferry/ferry-agent-x' backup" {
 		t.Fatalf("写子动作应单独执行：%v", got)
 	}
 }

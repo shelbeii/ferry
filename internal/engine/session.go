@@ -62,12 +62,9 @@ type conn struct {
 	osInfo   string
 
 	// 提权 SFTP 会话缓存：仅在显式 FileSudo 且非 readOnly 时复用，与普通登录 SFTP 物理隔离，空闲自动关闭
-	sudoSftpMu    sync.Mutex
-	sudoSftp      *remote.FileClient
-	sudoSftpClose func()
-	sudoSftpUsers int
-	sudoSftpTimer *time.Timer
-	sudoSftpIdle  time.Duration
+	sudoSftpMu   sync.Mutex
+	sudoSftp     *sudoSftpEntry
+	sudoSftpIdle time.Duration
 
 	// 按文件操作身份缓存主目录（登录用户 / sudo:root 各自独立），减少每次 ListDir 的 SFTP REALPATH(".")
 	homeMu    sync.Mutex
@@ -252,15 +249,28 @@ func (c *conn) uploadExtraLocalPorts() []int {
 	return ports
 }
 
+type sudoSftpEntry struct {
+	fc      *remote.FileClient
+	closeFn func()
+	users   int
+	failed  bool
+	timer   *time.Timer
+}
+
 func (c *conn) closeSudoFiles() {
 	c.sudoSftpMu.Lock()
-	if c.sudoSftpTimer != nil {
-		c.sudoSftpTimer.Stop()
-		c.sudoSftpTimer = nil
-	}
-	cl := c.sudoSftpClose
+	ent := c.sudoSftp
 	c.sudoSftp = nil
-	c.sudoSftpClose = nil
+	var cl func()
+	if ent != nil {
+		if ent.timer != nil {
+			ent.timer.Stop()
+			ent.timer = nil
+		}
+		ent.failed = true
+		cl = ent.closeFn
+		ent.closeFn = nil
+	}
 	c.sudoSftpMu.Unlock()
 	if cl != nil {
 		cl()
@@ -270,24 +280,27 @@ func (c *conn) closeSudoFiles() {
 func (c *conn) acquireSudoFiles(open func() (*remote.FileClient, func(), error)) (*remote.FileClient, func(failed bool), error) {
 	var staleClose func()
 	c.sudoSftpMu.Lock()
-	if c.sudoSftp != nil {
-		if c.sudoSftp.Alive() && (c.c == nil || c.c.Alive()) {
-			if c.sudoSftpTimer != nil {
-				c.sudoSftpTimer.Stop()
-				c.sudoSftpTimer = nil
+	if ent := c.sudoSftp; ent != nil {
+		if !ent.failed && ent.fc.Alive() && (c.c == nil || c.c.Alive()) {
+			if ent.timer != nil {
+				ent.timer.Stop()
+				ent.timer = nil
 			}
-			f := c.sudoSftp
-			c.sudoSftpUsers++
+			ent.users++
 			c.sudoSftpMu.Unlock()
-			return f, c.releaseSudoFiles(f), nil
+			return ent.fc, c.releaseSudoFiles(ent), nil
 		}
-		// 缓存的提权 SFTP 管道已失效：立刻驱逐并重建，避免把死管道交给后续上传/下载
-		if c.sudoSftpTimer != nil {
-			c.sudoSftpTimer.Stop()
-			c.sudoSftpTimer = nil
+		// 缓存的提权 SFTP 管道已失效或待驱逐：从缓存摘除，无在途用户时立刻关闭，否则由最后一位用户释放时关闭
+		if ent.timer != nil {
+			ent.timer.Stop()
+			ent.timer = nil
 		}
-		staleClose = c.sudoSftpClose
-		c.sudoSftp, c.sudoSftpClose, c.sudoSftpUsers = nil, nil, 0
+		ent.failed = true
+		c.sudoSftp = nil
+		if ent.users == 0 {
+			staleClose = ent.closeFn
+			ent.closeFn = nil
+		}
 	}
 	c.sudoSftpMu.Unlock()
 	if staleClose != nil {
@@ -298,56 +311,85 @@ func (c *conn) acquireSudoFiles(open func() (*remote.FileClient, func(), error))
 	if err != nil {
 		return nil, nil, err
 	}
+	var oldClose func()
 	c.sudoSftpMu.Lock()
-	if c.sudoSftp != nil && c.sudoSftp.Alive() && (c.c == nil || c.c.Alive()) {
+	if existing := c.sudoSftp; existing != nil && !existing.failed && existing.fc.Alive() && (c.c == nil || c.c.Alive()) {
 		// 并发下已有另一协程建好，复用已有会话并关闭刚建的多余副本
-		existing := c.sudoSftp
-		if c.sudoSftpTimer != nil {
-			c.sudoSftpTimer.Stop()
-			c.sudoSftpTimer = nil
+		if existing.timer != nil {
+			existing.timer.Stop()
+			existing.timer = nil
 		}
-		c.sudoSftpUsers++
+		existing.users++
 		c.sudoSftpMu.Unlock()
 		if closeFn != nil {
 			closeFn()
 		}
-		return existing, c.releaseSudoFiles(existing), nil
+		return existing.fc, c.releaseSudoFiles(existing), nil
 	}
-	oldClose := c.sudoSftpClose
-	c.sudoSftp, c.sudoSftpClose, c.sudoSftpUsers = f, closeFn, 1
+	if old := c.sudoSftp; old != nil {
+		if old.timer != nil {
+			old.timer.Stop()
+			old.timer = nil
+		}
+		old.failed = true
+		if old.users == 0 {
+			oldClose = old.closeFn
+			old.closeFn = nil
+		}
+	}
+	ent := &sudoSftpEntry{fc: f, closeFn: closeFn, users: 1}
+	c.sudoSftp = ent
 	c.sudoSftpMu.Unlock()
 	if oldClose != nil {
 		oldClose()
 	}
-	return f, c.releaseSudoFiles(f), nil
+	return f, c.releaseSudoFiles(ent), nil
 }
 
-func (c *conn) releaseSudoFiles(f *remote.FileClient) func(failed bool) {
+func (c *conn) releaseSudoFiles(ent *sudoSftpEntry) func(failed bool) {
 	var once sync.Once
 	return func(failed bool) {
 		once.Do(func() {
 			var toClose func()
 			c.sudoSftpMu.Lock()
-			if c.sudoSftp == f {
-				c.sudoSftpUsers--
-				if failed || !f.Alive() || (c.c != nil && !c.c.Alive()) {
-					if c.sudoSftpTimer != nil {
-						c.sudoSftpTimer.Stop()
-						c.sudoSftpTimer = nil
+			if ent.users > 0 {
+				ent.users--
+			}
+			bad := failed || !ent.fc.Alive() || (c.c != nil && !c.c.Alive())
+			if bad {
+				ent.failed = true
+				if c.sudoSftp == ent {
+					if ent.timer != nil {
+						ent.timer.Stop()
+						ent.timer = nil
 					}
-					toClose = c.sudoSftpClose
-					c.sudoSftp, c.sudoSftpClose = nil, nil
-				} else if c.sudoSftpUsers == 0 {
+					c.sudoSftp = nil
+				}
+			}
+			if ent.users == 0 {
+				if ent.failed || c.sudoSftp != ent {
+					if ent.timer != nil {
+						ent.timer.Stop()
+						ent.timer = nil
+					}
+					toClose = ent.closeFn
+					ent.closeFn = nil
+				} else {
 					idle := c.sudoSftpIdle
 					if idle <= 0 {
 						idle = defaultSudoSftpIdle
 					}
-					c.sudoSftpTimer = time.AfterFunc(idle, func() {
+					if ent.timer != nil {
+						ent.timer.Stop()
+					}
+					ent.timer = time.AfterFunc(idle, func() {
 						var cl func()
 						c.sudoSftpMu.Lock()
-						if c.sudoSftp == f && c.sudoSftpUsers == 0 {
-							cl = c.sudoSftpClose
-							c.sudoSftp, c.sudoSftpClose, c.sudoSftpTimer = nil, nil, nil
+						if c.sudoSftp == ent && ent.users == 0 {
+							c.sudoSftp = nil
+							ent.timer = nil
+							cl = ent.closeFn
+							ent.closeFn = nil
 						}
 						c.sudoSftpMu.Unlock()
 						if cl != nil {
@@ -471,6 +513,8 @@ type session struct {
 	agent        string
 	arch         string
 	fileIdentity string
+	reconMu      sync.Mutex
+	closed       bool
 }
 
 // connect 取得到目标的连接：有连接池时复用，否则新建（用完关闭）。
@@ -576,19 +620,77 @@ func identity(f *config.File, t *config.Target) string {
 	return f.ExpandTargetIdentity(t)
 }
 
-func (s *session) close() { s.release() }
+func (s *session) close() {
+	s.reconMu.Lock()
+	s.closed = true
+	rel := s.release
+	s.release = func() {}
+	s.reconMu.Unlock()
+	if rel != nil {
+		rel()
+	}
+}
+
+// snapshot 在 reconMu 保护下拷贝当前会话的连接与 agent 视图，
+// 确保单次请求执行期间即使并发发生 reconnectFrom 也不会无锁读写 s.conn / s.agent / s.arch 或跨连接解错 srvMu。
+func (s *session) snapshot() *session {
+	s.reconMu.Lock()
+	defer s.reconMu.Unlock()
+	return &session{
+		conn:         s.conn,
+		e:            s.e,
+		t:            s.t,
+		release:      func() {},
+		agent:        s.agent,
+		arch:         s.arch,
+		fileIdentity: s.fileIdentity,
+	}
+}
+
+// currentConn 在互斥锁保护下读取当前底层连接，避免并发 reconnect 时无锁竞态。
+func (s *session) currentConn() *conn {
+	s.reconMu.Lock()
+	defer s.reconMu.Unlock()
+	return s.conn
+}
 
 // reconnect 连接断了：换一条新连接（连接池里的旧连接作废），本次操作接着用 s。
+// 使用互斥锁与连接代次 singleflight，且仅在新连接建立成功后才替换并释放旧连接，避免并发竞态与引用泄漏。
 func (s *session) reconnect() error {
-	s.broken.Store(true)
-	s.c.Abort()
-	s.release()
-	s.release = func() {}
+	return s.reconnectFrom(s.currentConn())
+}
+
+func (s *session) reconnectFrom(failedConn *conn) error {
+	s.reconMu.Lock()
+	defer s.reconMu.Unlock()
+	if s.closed {
+		return errors.New("会话已关闭")
+	}
+	if failedConn != nil && s.conn != failedConn && s.conn != nil && s.conn.c != nil && s.conn.c.Alive() {
+		return nil
+	}
+	oldConn := s.conn
+	oldRelease := s.release
+	if oldConn != nil {
+		oldConn.broken.Store(true)
+		if oldConn.c != nil {
+			oldConn.c.Abort()
+		}
+	}
 	ns, err := s.e.connect(s.t)
 	if err != nil {
 		return err
 	}
+	if s.closed {
+		if ns.release != nil {
+			ns.release()
+		}
+		return errors.New("会话已关闭")
+	}
 	s.conn, s.release, s.agent, s.arch = ns.conn, ns.release, ns.agent, ns.arch
+	if oldRelease != nil {
+		oldRelease()
+	}
 	return nil
 }
 
@@ -670,12 +772,14 @@ func (e *Engine) ensureAgent(s *session) error {
 		prefix = ""
 	}
 	check := fmt.Sprintf(`uname -m; command -v zstd >/dev/null 2>&1 && echo has-zstd || { command -v gzip >/dev/null 2>&1 && echo has-gzip || echo no-compress; }; `+
-		`unsafe=0; d=%[1]s; while [ -n "$d" ] && [ "$d" != / ]; do if [ -e "$d" ] || [ -L "$d" ]; then u=$(stat -c %%u "$d"); m=$(stat -c %%a "$d"); `+
-		`if [ "$u" != 0 ] || [ $((0$m & 022)) -ne 0 ]; then echo "unsafe $d $u $m"; unsafe=1; fi; fi; d=$(dirname "$d"); done; `+
+		`unsafe=0; d=%[1]s; while [ -n "$d" ] && [ "$d" != / ]; do if [ -L "$d" ]; then echo "unsafe $d symlink symlink"; unsafe=1; elif [ -e "$d" ]; then `+
+		`u=$(stat -c %%u "$d" 2>/dev/null) || u=; m=$(stat -c %%a "$d" 2>/dev/null) || m=; `+
+		`if [ -z "$u" ] || [ -z "$m" ] || [ "$u" != 0 ] || [ $((0$m & 022)) -ne 0 ]; then echo "unsafe $d ${u:-?} ${m:-?}"; unsafe=1; fi; fi; d=$(dirname "$d"); done; `+
 		`case "$(uname -m)" in x86_64|amd64) arch=amd64; a=%[2]s; want=%[3]s; size=%[4]d;; aarch64|arm64) arch=arm64; a=%[5]s; want=%[6]s; size=%[7]d;; *) arch=;; esac; `+
 		`if [ "$unsafe" = 0 ] && [ -n "$arch" ]; then `+
 		`if [ %[8]d = 1 ] && [ %[9]s = "$want" ] && [ %[10]s = "$arch" ] && [ %[11]d = "$size" ] && [ -f "$a" ] && [ -x "$a" ] && [ ! -L "$a" ] `+
-		`&& [ "$(stat -c %%u "$a")" = 0 ] && [ $((0$(stat -c %%a "$a") & 022)) -eq 0 ]; then `+
+		`&& au=$(stat -c %%u "$a" 2>/dev/null) && am=$(stat -c %%a "$a" 2>/dev/null) && asz=$(stat -c %%s "$a" 2>/dev/null) `+
+		`&& [ "$au" = 0 ] && [ $((0$am & 022)) -eq 0 ] && [ "$asz" = "$size" ]; then `+
 		`echo @@agent; echo trusted; `+
 		`else actual=$(sha256sum < "$a" 2>/dev/null) && [ "${actual%%%% *}" = "$want" ] || exit 0; echo @@agent; `+
 		`t0=$(date +%%s%%N); %[12]s"$a" version 2>/dev/null; t1=$(date +%%s%%N); echo; echo "@@took $t0 $t1"; fi; fi`,
@@ -813,10 +917,7 @@ func (e *Engine) ensureAgent(s *session) error {
 }
 
 func (s *session) agentCommand(cmd string) string {
-	if s.passwordSudo() {
-		return shQuote(s.agent) + " " + cmd
-	}
-	return s.agent + " " + cmd
+	return shQuote(s.agent) + " " + cmd
 }
 
 func (s *session) agentOK(sha string) error {
@@ -881,7 +982,7 @@ func (s *session) prepareRequest(req *proto.Request) {
 
 // call 调用 agent 命令：事件实时交给 Reporter，返回最后的结果。
 func (s *session) call(cmd string, req *proto.Request) (*proto.Result, error) {
-	s.prepareRequest(req)
+	s.snapshot().prepareRequest(req)
 	body, err := json.Marshal(req)
 	if err != nil {
 		return nil, err
@@ -911,9 +1012,13 @@ func (s *session) call(cmd string, req *proto.Request) (*proto.Result, error) {
 	// 只读的查看交给常驻的 agent：少几次网络往返；若复用的连接刚半开断死，自动重连透明重试一次。
 	readOnly := proto.ServeEligible(cmd, req)
 	for attempt := range 2 {
+		op := s.snapshot()
+		if op.conn == nil {
+			return nil, errors.New("连接已断开")
+		}
 		result = nil
 		if readOnly {
-			code, ok, err := s.callServe(cmd, req, onLine)
+			code, ok, err := op.callServe(cmd, req, onLine)
 			if ok {
 				if err == nil {
 					if result == nil {
@@ -922,44 +1027,44 @@ func (s *session) call(cmd string, req *proto.Request) (*proto.Result, error) {
 					return result, nil
 				}
 				if errors.Is(err, remote.ErrCanceled) {
-					if !s.c.OKWithin(reuseCheckAfter) {
-						s.broken.Store(true)
+					if op.c == nil || !op.c.OKWithin(reuseCheckAfter) {
+						op.broken.Store(true)
 					}
 					return nil, err
 				}
-				if attempt == 0 && s.canAutoReconnect() && (errors.Is(err, errServeConnDead) || !s.c.Alive() || remote.ConnLost(err)) {
-					s.e.Rep.Info("到 %s 的连接已断开，正在重新连接…", s.label)
-					if rerr := s.reconnect(); rerr == nil {
+				if attempt == 0 && s.canAutoReconnect() && (errors.Is(err, errServeConnDead) || op.c == nil || !op.c.Alive() || remote.ConnLost(err)) {
+					s.e.Rep.Info("到 %s 的连接已断开，正在重新连接…", op.label)
+					if rerr := s.reconnectFrom(op.conn); rerr == nil {
 						continue
 					}
 				}
-				s.broken.Store(true)
+				op.broken.Store(true)
 				return nil, err
 			}
-			if attempt == 0 && !s.c.Alive() && s.canAutoReconnect() {
-				s.e.Rep.Info("到 %s 的连接已断开，正在重新连接…", s.label)
-				if rerr := s.reconnect(); rerr == nil {
+			if attempt == 0 && (op.c == nil || !op.c.Alive()) && s.canAutoReconnect() {
+				s.e.Rep.Info("到 %s 的连接已断开，正在重新连接…", op.label)
+				if rerr := s.reconnectFrom(op.conn); rerr == nil {
 					continue
 				}
 			}
 			result = nil
 		}
-		res, err := s.runPriv(s.e.ctx(), s.agentCommand(cmd), body, onLine)
+		res, err := op.runPriv(s.e.ctx(), op.agentCommand(cmd), body, onLine)
 		if err != nil {
 			var need *secret.NeedError
 			if errors.As(err, &need) {
 				return nil, err
 			}
 			if errors.Is(err, remote.ErrCanceled) {
-				if !s.c.OKWithin(reuseCheckAfter) {
-					s.broken.Store(true)
+				if op.c == nil || !op.c.OKWithin(reuseCheckAfter) {
+					op.broken.Store(true)
 				}
 				return nil, err
 			}
-			s.broken.Store(true)
-			if readOnly && attempt == 0 && s.canAutoReconnect() && (!s.c.Alive() || remote.ConnLost(err)) {
-				s.e.Rep.Info("到 %s 的连接已断开，正在重新连接…", s.label)
-				if rerr := s.reconnect(); rerr == nil {
+			op.broken.Store(true)
+			if readOnly && attempt == 0 && s.canAutoReconnect() && (op.c == nil || !op.c.Alive() || remote.ConnLost(err)) {
+				s.e.Rep.Info("到 %s 的连接已断开，正在重新连接…", op.label)
+				if rerr := s.reconnectFrom(op.conn); rerr == nil {
 					continue
 				}
 			}
@@ -972,7 +1077,7 @@ func (s *session) call(cmd string, req *proto.Request) (*proto.Result, error) {
 			}
 			return nil, continuesNote(cmd, fmt.Errorf("agent %s 没有返回结果：%s", cmd, msg))
 		}
-		s.auditLocal(cmd, req, result)
+		op.auditLocal(cmd, req, result)
 		return result, nil
 	}
 	return nil, errors.New("连接已断开")
@@ -1041,19 +1146,22 @@ func (s *session) callData(cmd string, req *proto.Request, out any) error {
 
 // discardStage 取消后也尝试清理本次上传和依赖；连接已断时由下次 prepare 回收残留。
 func (s *session) discardStage(stage string) {
-	if stage == "" {
+	if stage == "" || s == nil {
 		return
 	}
-	if s.e != nil && s.e.ctx().Err() != nil && s.e.Pool != nil {
+	op := s.snapshot()
+	if op.conn == nil {
+		return
+	}
+	if op.e != nil && op.e.ctx().Err() != nil && op.e.Pool != nil {
 		// 常驻连接池下用户主动取消：最多同步等 500ms，若慢速链路仍在排空缓冲则转后台完成，不拖慢任务退出。
 		done := make(chan struct{})
-		eCopy := *s.e
+		eCopy := *op.e
 		eCopy.Rep = quietReporter{}
-		sCopy := *s
-		sCopy.e = &eCopy
+		sCopy := &session{conn: op.conn, e: &eCopy, t: op.t, release: func() {}, agent: op.agent, arch: op.arch}
 		go func() {
 			defer close(done)
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(op.e.ctx()), 5*time.Second)
 			defer cancel()
 			eCopy.Ctx = ctx
 			_ = sCopy.callData("discard", &proto.Request{Stage: stage}, nil)
@@ -1065,17 +1173,16 @@ func (s *session) discardStage(stage string) {
 		return
 	}
 	timeout := 10 * time.Second
-	if s.e != nil && s.e.ctx().Err() != nil {
+	if op.e != nil && op.e.ctx().Err() != nil {
 		timeout = 3 * time.Second
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(op.e.ctx()), timeout)
 	defer cancel()
-	e := *s.e
+	e := *op.e
 	e.Ctx = ctx
-	sc := *s
-	sc.e = &e
+	sc := &session{conn: op.conn, e: &e, t: op.t, release: func() {}, agent: op.agent, arch: op.arch}
 	if err := sc.callData("discard", &proto.Request{Stage: stage}, nil); err != nil {
-		s.e.Rep.Warn("上传残留暂未清理，下次连接并准备上传时重试：%v", err)
+		op.e.Rep.Warn("上传残留暂未清理，下次连接并准备上传时重试：%v", err)
 	}
 }
 

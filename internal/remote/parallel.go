@@ -679,14 +679,14 @@ func UploadParallelWithOptions(ctx context.Context, primary *Client, opts Upload
 					connFailed atomic.Bool
 					connErrMu  sync.Mutex
 					connErr    error
-					inFlight   atomic.Int32
-					lastAck    atomic.Int64
+					stallMu    sync.Mutex
+					inFlight   int32
+					lastAck    = time.Now()
 					stalled    atomic.Bool
 					swg        sync.WaitGroup
 					connStopCh = make(chan struct{})
 					connStop   sync.Once
 				)
-				lastAck.Store(time.Now().UnixNano())
 				setConnErr := func(err error) {
 					connErrMu.Lock()
 					if connErr == nil {
@@ -709,7 +709,10 @@ func UploadParallelWithOptions(ctx context.Context, primary *Client, opts Upload
 						case <-watchDone:
 							return
 						case <-tk.C:
-							if inFlight.Load() > 0 && time.Since(time.Unix(0, lastAck.Load())) > stallTimeout {
+							stallMu.Lock()
+							isStalled := inFlight > 0 && time.Since(lastAck) > stallTimeout
+							stallMu.Unlock()
+							if isStalled {
 								stalled.Store(true)
 								c.Close()
 								return
@@ -735,12 +738,17 @@ func UploadParallelWithOptions(ctx context.Context, primary *Client, opts Upload
 								freeBufs <- job.buf
 								continue
 							}
-							if inFlight.Add(1) == 1 {
-								lastAck.Store(time.Now().UnixNano())
+							stallMu.Lock()
+							if inFlight == 0 {
+								lastAck = time.Now()
 							}
+							inFlight++
+							stallMu.Unlock()
 							_, err := job.h.WriteAt(job.buf[:job.n], job.off)
-							inFlight.Add(-1)
-							lastAck.Store(time.Now().UnixNano())
+							stallMu.Lock()
+							inFlight--
+							lastAck = time.Now()
+							stallMu.Unlock()
 							freeBufs <- job.buf
 							if err != nil {
 								job.ct.failed.Store(true)
@@ -811,8 +819,12 @@ func UploadParallelWithOptions(ctx context.Context, primary *Client, opts Upload
 							break
 						}
 						n := min(int64(writeSize), t.offset+t.length-off)
-						if _, rerr := locals[t.item].ReadAt(buf[:n], off); rerr != nil && !errors.Is(rerr, io.EOF) {
+						rn, rerr := locals[t.item].ReadAt(buf[:n], off)
+						if (rerr != nil && !errors.Is(rerr, io.EOF)) || int64(rn) != n {
 							freeBufs <- buf
+							if rerr == nil || errors.Is(rerr, io.EOF) {
+								rerr = fmt.Errorf("本地文件 %s 在上传过程中被截断或修改（期望 %d 字节，实际 %d 字节）", items[t.item].Local, n, rn)
+							}
 							setConnErr(rerr)
 							abortedFeed = true
 							break

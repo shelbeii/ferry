@@ -4,7 +4,10 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net"
+	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/captain/ferry/internal/config"
 	"github.com/captain/ferry/internal/remote"
@@ -13,6 +16,7 @@ import (
 
 // credentials 一次连接用到的凭据：记录来源，连接成功后决定是否询问「记住」，失败时判断是否是凭据错误。
 type credentials struct {
+	mu       sync.Mutex
 	e        *Engine
 	t        *config.Target
 	pwSource secret.Source
@@ -23,10 +27,35 @@ type credentials struct {
 	forcePassword bool
 	// missingKey 目标指定的私钥在这台电脑上不存在（改用默认私钥、ssh-agent 试）
 	missingKey string
+	// mfaUsed 本次认证使用了键盘交互 MFA/TOTP 验证码
+	mfaUsed   bool
+	mfaPrompt string
+	// jumps 跳板机链上各跳对应的凭据记录，用于统一翻译拒绝错误与询问记住密码
+	jumps []*credentials
 }
 
 func (e *Engine) credentials(t *config.Target) *credentials {
 	return &credentials{e: e, t: t, keyPaths: map[string]secret.Source{}, keyPass: map[string]string{}}
+}
+
+func (c *credentials) addJump(jc *credentials) {
+	if c == nil || jc == nil {
+		return
+	}
+	c.mu.Lock()
+	c.jumps = append(c.jumps, jc)
+	c.mu.Unlock()
+}
+
+func (c *credentials) addrLabel() string {
+	if c == nil || c.t == nil {
+		return ""
+	}
+	port := c.t.Port
+	if port == 0 {
+		port = 22
+	}
+	return c.t.User + "@" + net.JoinHostPort(c.t.Host, strconv.Itoa(port))
 }
 
 func (c *credentials) passwordNeed(rejected bool) *secret.NeedError {
@@ -40,9 +69,13 @@ func (c *credentials) passwordNeed(rejected bool) *secret.NeedError {
 
 // Password 取服务器密码：环境变量 → 系统凭据库 → 终端询问。
 func (c *credentials) Password() (string, error) {
+	c.mu.Lock()
 	if c.password != "" {
-		return c.password, nil // 多路上传的额外连接复用同一个密码，不再询问
+		p := c.password
+		c.mu.Unlock()
+		return p, nil // 多路上传的额外连接复用同一个密码，不再询问
 	}
+	c.mu.Unlock()
 	need := c.passwordNeed(false)
 	v, src, err := secret.Lookup(func(key string) string {
 		if v := c.e.getenv(key); v != "" {
@@ -61,15 +94,24 @@ func (c *credentials) Password() (string, error) {
 	if src == secret.FromNone {
 		return "", need
 	}
-	c.password, c.pwSource = v, src
+	c.mu.Lock()
+	if c.password == "" {
+		c.password, c.pwSource = v, src
+	} else {
+		v = c.password
+	}
+	c.mu.Unlock()
 	return v, nil
 }
 
 // Passphrase 取私钥密码：环境变量 → 系统凭据库 → 终端询问。
 func (c *credentials) Passphrase(keyPath string) (string, error) {
+	c.mu.Lock()
 	if v := c.keyPass[keyPath]; v != "" {
+		c.mu.Unlock()
 		return v, nil
 	}
+	c.mu.Unlock()
 	need := c.passphraseNeed(keyPath, false)
 	v, src, err := secret.Lookup(c.e.getenv, need.Env, need.Account)
 	if err != nil {
@@ -83,7 +125,19 @@ func (c *credentials) Passphrase(keyPath string) (string, error) {
 	if src == secret.FromNone {
 		return "", need
 	}
-	c.keyPaths[keyPath], c.keyPass[keyPath] = src, v
+	c.mu.Lock()
+	if c.keyPaths == nil {
+		c.keyPaths = map[string]secret.Source{}
+	}
+	if c.keyPass == nil {
+		c.keyPass = map[string]string{}
+	}
+	if cur := c.keyPass[keyPath]; cur != "" {
+		v = cur
+	} else {
+		c.keyPaths[keyPath], c.keyPass[keyPath] = src, v
+	}
+	c.mu.Unlock()
 	return v, nil
 }
 
@@ -94,18 +148,90 @@ func (c *credentials) passphraseNeed(keyPath string, rejected bool) *secret.Need
 	}
 }
 
-// translate 把连接错误换成凭据错误（密码 / 私钥密码不对时，告诉 GUI 重新询问）。
+func (c *credentials) allCreds() []*credentials {
+	c.mu.Lock()
+	jumps := append([]*credentials(nil), c.jumps...)
+	c.mu.Unlock()
+	out := make([]*credentials, 0, 1+len(jumps))
+	out = append(out, c)
+	for _, j := range jumps {
+		out = append(out, j.allCreds()...)
+	}
+	return out
+}
+
+// translate 把连接错误换成凭据错误（密码 / 私钥密码不对时，告诉 GUI 重新询问，完整覆盖跳板机链路）。
 func (c *credentials) translate(err error) error {
+	all := c.allCreds()
 	var pr *remote.PassphraseRejectedError
 	if errors.As(err, &pr) {
+		for _, cand := range all {
+			cand.mu.Lock()
+			_, used := cand.keyPaths[pr.Key]
+			cand.mu.Unlock()
+			if used {
+				return cand.passphraseNeed(pr.Key, true)
+			}
+		}
 		return c.passphraseNeed(pr.Key, true)
 	}
 	var af *remote.AuthFailedError
-	if errors.As(err, &af) && (c.t.Auth == "password" || c.forcePassword) && c.pwSource != secret.FromNone {
-		return c.passwordNeed(true)
+	if errors.As(err, &af) {
+		matched := false
+		checkCand := func(cand *credentials) error {
+			cand.mu.Lock()
+			pwSrc := cand.pwSource
+			missing := cand.missingKey
+			mfaUsed := cand.mfaUsed
+			mfaPrompt := cand.mfaPrompt
+			cand.mu.Unlock()
+			if mfaUsed {
+				account := secret.MFAAccount(cand.t.User, cand.t.Host, cand.t.Port)
+				prompt := mfaPrompt
+				if prompt == "" {
+					prompt = fmt.Sprintf("%s@%s:%d 二次验证：动态验证码（MFA / TOTP）", cand.t.User, cand.t.Host, cand.t.Port)
+				}
+				return &secret.NeedError{
+					Kind:     secret.KindMFA,
+					Target:   cand.t.Name,
+					Env:      secret.SessionEnv(account),
+					Account:  account,
+					Rejected: true,
+					Prompt:   prompt,
+				}
+			}
+			if (cand.t.Auth == "password" || cand.forcePassword) && pwSrc != secret.FromNone {
+				return cand.passwordNeed(true)
+			}
+			if missing != "" && !cand.forcePassword {
+				return &MissingKeyError{Target: cand.t.Name, Key: cand.t.IdentityFile, Path: missing, Local: cand.t.Local != nil && cand.t.Local.IdentityFile != ""}
+			}
+			return nil
+		}
+		for _, cand := range all {
+			if af.Addr != "" && af.Addr != cand.addrLabel() {
+				continue
+			}
+			matched = true
+			if translated := checkCand(cand); translated != nil {
+				return translated
+			}
+		}
+		if !matched {
+			if translated := checkCand(c); translated != nil {
+				return translated
+			}
+		}
 	}
-	if c.missingKey != "" && !c.forcePassword && (errors.As(err, &af) || errors.Is(err, remote.ErrNoKey)) {
-		return &MissingKeyError{Target: c.t.Name, Key: c.t.IdentityFile, Path: c.missingKey, Local: c.t.Local != nil && c.t.Local.IdentityFile != ""}
+	if errors.Is(err, remote.ErrNoKey) {
+		for _, cand := range all {
+			cand.mu.Lock()
+			missing := cand.missingKey
+			cand.mu.Unlock()
+			if missing != "" && !cand.forcePassword {
+				return &MissingKeyError{Target: cand.t.Name, Key: cand.t.IdentityFile, Path: missing, Local: cand.t.Local != nil && cand.t.Local.IdentityFile != ""}
+			}
+		}
 	}
 	return err
 }
@@ -139,25 +265,37 @@ func (e *MissingKeyError) JSONDetail() map[string]any {
 	return map[string]any{"kind": "key-missing", "target": e.Target, "key": e.Path, "local": e.Local}
 }
 
-// offerRemember 连接成功后：终端里输入的密码，问一次要不要保存到系统凭据库。
+// offerRemember 连接成功后：终端里输入的密码（含跳板机），问一次要不要保存到系统凭据库。
 func (c *credentials) offerRemember() {
-	if c.pwSource == secret.FromPrompt {
+	for _, cand := range c.allCreds() {
+		cand.offerRememberSelf()
+	}
+}
+
+func (c *credentials) offerRememberSelf() {
+	c.mu.Lock()
+	pwSrc, pw := c.pwSource, c.password
+	var promptKeys []struct{ key, pass string }
+	for key, src := range c.keyPaths {
+		if src == secret.FromPrompt {
+			promptKeys = append(promptKeys, struct{ key, pass string }{key, c.keyPass[key]})
+		}
+	}
+	c.mu.Unlock()
+	if pwSrc == secret.FromPrompt {
 		need := c.passwordNeed(false)
 		if c.e.Rep.Confirm("把 " + need.Prompt + "保存到系统凭据库（以后不再询问）？") {
-			if err := secret.Set(need.Account, c.password); err != nil {
+			if err := secret.Set(need.Account, pw); err != nil {
 				c.e.Rep.Warn("%v", err)
 			} else {
 				c.e.Rep.Info("已保存，可用 ferry secret delete %s 删除", c.t.Name)
 			}
 		}
 	}
-	for key, src := range c.keyPaths {
-		if src != secret.FromPrompt {
-			continue
-		}
-		need := c.passphraseNeed(key, false)
+	for _, kp := range promptKeys {
+		need := c.passphraseNeed(kp.key, false)
 		if c.e.Rep.Confirm("把" + need.Prompt + "保存到系统凭据库？") {
-			if err := secret.Set(need.Account, c.keyPass[key]); err != nil {
+			if err := secret.Set(need.Account, kp.pass); err != nil {
 				c.e.Rep.Warn("%v", err)
 			}
 		}
@@ -201,7 +339,7 @@ func (e *Engine) buildDialOptions(t *config.Target, cred *credentials, jumpLabel
 		}
 	}
 	if !t.Jump.Empty() && depth < config.MaxJumpHops {
-		o.Jump = e.resolveJumpOptions(t.Jump, visited, depth)
+		o.Jump = e.resolveJumpOptions(t.Jump, cred, visited, depth)
 		if o.Jump != nil && o.ProxyURL != "" {
 			applyLeafProxy(o.Jump, o.ProxyURL)
 			o.ProxyURL = ""
@@ -210,7 +348,7 @@ func (e *Engine) buildDialOptions(t *config.Target, cred *credentials, jumpLabel
 	return o
 }
 
-func (e *Engine) resolveJumpOptions(j *config.JumpSpec, visited map[string]bool, depth int) *remote.Options {
+func (e *Engine) resolveJumpOptions(j *config.JumpSpec, parentCred *credentials, visited map[string]bool, depth int) *remote.Options {
 	if j == nil || j.Empty() || depth >= config.MaxJumpHops {
 		return nil
 	}
@@ -234,7 +372,9 @@ func (e *Engine) resolveJumpOptions(j *config.JumpSpec, visited map[string]bool,
 		if jt.Auth == "" {
 			jt.Auth = "key"
 		}
-		opt := e.buildDialOptions(jt, e.credentials(jt), jt.StringLabel(), visited, depth+1)
+		jc := e.credentials(jt)
+		parentCred.addJump(jc)
+		opt := e.buildDialOptions(jt, jc, jt.StringLabel(), visited, depth+1)
 		return &opt
 	}
 
@@ -258,7 +398,9 @@ func (e *Engine) resolveJumpOptions(j *config.JumpSpec, visited map[string]bool,
 					nextVisited[k] = v
 				}
 				nextVisited[part] = true
-				opt = e.buildDialOptions(refTarget, e.credentials(refTarget), part, nextVisited, curDepth+1)
+				jc := e.credentials(refTarget)
+				parentCred.addJump(jc)
+				opt = e.buildDialOptions(refTarget, jc, part, nextVisited, curDepth+1)
 				if chain != nil {
 					// 如果当前跳本身没有上级跳板机，则挂到前一个逗号跳上
 					attachLeafJump(&opt, chain)
@@ -278,7 +420,9 @@ func (e *Engine) resolveJumpOptions(j *config.JumpSpec, visited map[string]bool,
 			port = 22
 		}
 		jt := &config.Target{Name: "jump-" + host, Host: host, Port: port, User: user, Auth: "key"}
-		opt = e.buildDialOptions(jt, e.credentials(jt), part, visited, curDepth+1)
+		jc := e.credentials(jt)
+		parentCred.addJump(jc)
+		opt = e.buildDialOptions(jt, jc, part, visited, curDepth+1)
 		opt.Jump = chain
 		chain = &opt
 		curDepth++
@@ -313,6 +457,7 @@ func (c *credentials) Challenge(name, instruction string, questions []string, ec
 	account := secret.MFAAccount(t.User, t.Host, t.Port)
 	envName := secret.SessionEnv(account)
 	answers := make([]string, len(questions))
+	firstPrompt := ""
 	for i, q := range questions {
 		qText := strings.TrimSpace(q)
 		if qText == "" {
@@ -321,6 +466,9 @@ func (c *credentials) Challenge(name, instruction string, questions []string, ec
 		prompt := fmt.Sprintf("%s@%s:%d 二次验证：%s", t.User, t.Host, t.Port, qText)
 		if instruction != "" && i == 0 {
 			prompt = fmt.Sprintf("%s@%s:%d（%s）%s", t.User, t.Host, t.Port, strings.TrimSpace(instruction), qText)
+		}
+		if i == 0 {
+			firstPrompt = prompt
 		}
 		// 1. 优先读取一次性环境变量（桌面端弹窗或 CI 传入）
 		if v := strings.TrimSpace(c.e.getenv(envName)); v != "" && i == 0 {
@@ -345,6 +493,10 @@ func (c *credentials) Challenge(name, instruction string, questions []string, ec
 			Prompt:  prompt,
 		}
 	}
+	c.mu.Lock()
+	c.mfaUsed = true
+	c.mfaPrompt = firstPrompt
+	c.mu.Unlock()
 	return answers, nil
 }
 

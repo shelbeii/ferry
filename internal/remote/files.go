@@ -265,7 +265,8 @@ func (c *FileClient) RemoveAll(p string) error {
 	if err != nil {
 		return err
 	}
-	if p == "/" || p == "" {
+	clean := path.Clean(p)
+	if p == "" || clean == "/" || clean == "." || clean == ".." {
 		return errors.New("不能删除根目录")
 	}
 	if _, err := s.Lstat(p); err != nil {
@@ -818,18 +819,10 @@ func (c *FileClient) downloadTree(ctx context.Context, remotes []string, dir str
 			return fileErr("读取", r, err)
 		}
 		st := lst
-		walkRoot := r
 		if lst.Mode()&fs.ModeSymlink != 0 {
 			st, err = s.Stat(r)
 			if err != nil {
 				return fileErr("读取", r, err)
-			}
-			if st.IsDir() {
-				realDir, rerr := s.RealPath(r)
-				if rerr != nil {
-					return fileErr("读取", r, rerr)
-				}
-				walkRoot = path.Clean(realDir)
 			}
 		}
 		if !st.IsDir() && !st.Mode().IsRegular() {
@@ -869,68 +862,86 @@ func (c *FileClient) downloadTree(ctx context.Context, remotes []string, dir str
 			total += st.Size()
 			continue
 		}
-		parents := map[string]string{walkRoot: root}
-		walkPrefix := walkRoot
-		if !strings.HasSuffix(walkPrefix, "/") {
-			walkPrefix += "/"
+		// 直接使用 ReadDirContext 遍历目录：不依赖 SFTP RealPath 是否展开符号链接（pkg/sftp.NewServer 与部分受限服务端不解引用软链），
+		// 根目录本身是目录软链时可稳定进入；子层级遇到目录软链则按 Lstat 模式跳过，避免成环，且始终保留原始软链路径前缀。
+		const maxRemoteWalkDepth = 128
+		items = append(items, item{remote: r, local: root, dir: true})
+		type dirTask struct {
+			remote string
+			local  string
+			depth  int
 		}
-		w := s.Walk(walkRoot)
-		for ctx.Err() == nil && w.Step() {
-			if err := scan(len(items) + 1); err != nil {
+		stack := []dirTask{{remote: r, local: root, depth: 0}}
+		for len(stack) > 0 && ctx.Err() == nil {
+			cur := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			if err := scan(len(items)); err != nil {
 				return err
 			}
-			if ctx.Err() != nil {
-				return ErrCanceled
+			entries, rerr := s.ReadDirContext(ctx, cur.remote)
+			if rerr != nil {
+				return fileErr("读取", cur.remote, rerr)
 			}
-			if err := w.Err(); err != nil {
-				return fileErr("读取", w.Path(), err)
-			}
-			fi := w.Stat()
-			wp := w.Path()
-			displayRemote := wp
-			if walkRoot != r {
-				if wp == walkRoot {
-					displayRemote = r
-				} else if rel, ok := strings.CutPrefix(wp, walkPrefix); ok {
-					displayRemote = path.Join(r, rel)
+			sort.Slice(entries, func(i, j int) bool {
+				return entries[i].Name() < entries[j].Name()
+			})
+			var subdirs []dirTask
+			for _, fi := range entries {
+				if err := scan(len(items) + 1); err != nil {
+					return err
 				}
-			}
-			var size int64
-			isDir := fi.IsDir()
-			switch {
-			case isDir:
-			case fi.Mode()&fs.ModeSymlink != 0:
-				// 目录里的链接：指向文件的照常下载，指向目录或失效链接跳过（避免绕圈与无效占位）
-				t, serr := s.Stat(wp)
-				if serr != nil || !t.Mode().IsRegular() {
+				if ctx.Err() != nil {
+					return ErrCanceled
+				}
+				name := fi.Name()
+				if name == "" || name == "." || name == ".." {
 					continue
 				}
-				size = t.Size()
-			case !fi.Mode().IsRegular():
-				continue
-			default:
-				size = fi.Size()
-			}
-			local := root
-			if wp != walkRoot {
-				parent, ok := parents[path.Dir(wp)]
-				if !ok {
-					return fmt.Errorf("下载目录结构异常 %s", displayRemote)
+				wp := path.Join(cur.remote, name)
+				var size int64
+				isDir := false
+				switch {
+				case fi.Mode()&fs.ModeSymlink != 0:
+					// 目录里的链接：指向文件的照常下载，指向目录或失效链接跳过（避免绕圈与无效占位）
+					t, serr := s.Stat(wp)
+					if serr != nil {
+						if ctx.Err() != nil {
+							return ErrCanceled
+						}
+						continue
+					}
+					if !t.Mode().IsRegular() {
+						continue
+					}
+					size = t.Size()
+				case fi.IsDir():
+					if cur.depth+1 > maxRemoteWalkDepth {
+						return fmt.Errorf("远程目录层级超过 %d 层，可能存在循环挂载：%s", maxRemoteWalkDepth, wp)
+					}
+					isDir = true
+				case fi.Mode().IsRegular():
+					size = fi.Size()
+				default:
+					continue
 				}
-				local, err = names.reserve(parent, path.Base(wp), isDir)
+				local, err := names.reserve(cur.local, name, isDir)
 				if err != nil {
 					return err
 				}
+				renamed := filepath.Base(local) != name
+				it := item{remote: wp, local: local, dir: isDir, size: size, renamed: renamed}
+				if renamed {
+					*mappings = append(*mappings, DownloadMapping{Remote: wp, Local: local, Renamed: true})
+				}
+				total += size
+				items = append(items, it)
 				if isDir {
-					parents[wp] = local
+					subdirs = append(subdirs, dirTask{remote: wp, local: local, depth: cur.depth + 1})
 				}
 			}
-			it := item{remote: wp, local: local, dir: isDir, size: size, renamed: wp != walkRoot && filepath.Base(local) != path.Base(wp)}
-			if it.renamed {
-				*mappings = append(*mappings, DownloadMapping{Remote: displayRemote, Local: it.local, Renamed: true})
+			for i := len(subdirs) - 1; i >= 0; i-- {
+				stack = append(stack, subdirs[i])
 			}
-			total += it.size
-			items = append(items, it)
 		}
 	}
 	// 先建好本机的目录，再同时下载几个文件
@@ -1097,7 +1108,7 @@ func fileErr(op, p string, err error) error {
 	case errors.Is(err, fs.ErrNotExist) || strings.Contains(msg, "not exist") || strings.Contains(msg, "no such file"):
 		return fmt.Errorf("%s %s 失败：不存在", op, p)
 	}
-	return fmt.Errorf("%s %s 失败：%v", op, p, err)
+	return fmt.Errorf("%s %s 失败：%w", op, p, err)
 }
 
 // 使用小批次枚举本地目录，避免首个大目录读完、排序后才响应取消。

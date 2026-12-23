@@ -50,6 +50,9 @@ func PlanEdit(configPath string, edits []Edit) (*EditPlan, error) {
 	if len(edits) == 0 {
 		return nil, errors.New("没有要改的（edits 是空的）")
 	}
+	if fi, err := os.Lstat(configPath); err == nil && !fi.Mode().IsRegular() {
+		return nil, errors.New("项目配置文件必须是普通文件，拒绝编辑符号链接")
+	}
 	src, err := os.ReadFile(configPath)
 	if err != nil {
 		return nil, err
@@ -108,11 +111,22 @@ func (p *EditPlan) Write() error {
 	if len(p.Problems) > 0 {
 		return errors.New("改后的配置有问题，没有写入：\n" + strings.Join(p.Problems, "\n"))
 	}
+	checkPath := p.File
+	if p.Local {
+		checkPath = p.Config
+	}
+	if fi, err := os.Lstat(checkPath); err == nil && !fi.Mode().IsRegular() {
+		return errors.New("项目配置文件必须是普通文件，拒绝写入符号链接")
+	}
 	cur, err := os.ReadFile(p.File)
 	if err != nil && !(p.Local && errors.Is(err, os.ErrNotExist)) {
 		return err
 	}
-	if digest(cur) != p.Base {
+	curBase := digest(cur)
+	if p.Local && errors.Is(err, os.ErrNotExist) {
+		curBase = "absent"
+	}
+	if curBase != p.Base {
 		return fmt.Errorf("%s 在确认期间被改过了，没有写入：请重新读一遍再改", p.File)
 	}
 	if p.Local {
@@ -131,6 +145,9 @@ func (p *EditPlan) Write() error {
 func PlanLocalEdit(configPath string, edits []Edit) (*EditPlan, error) {
 	if len(edits) == 0 {
 		return nil, errors.New("没有要改的（edits 是空的）")
+	}
+	if fi, err := os.Lstat(configPath); err == nil && !fi.Mode().IsRegular() {
+		return nil, errors.New("项目配置文件必须是普通文件，拒绝编辑符号链接")
 	}
 	f, err := Load(configPath)
 	if err != nil {
@@ -205,7 +222,7 @@ func PlanLocalEdit(configPath string, edits []Edit) (*EditPlan, error) {
 	}
 	p := &EditPlan{Config: f.Path, Local: true, File: file, Base: digest(raw), local: &nl, Old: before, New: localJSON(&nl)}
 	if raw == nil {
-		p.Base = ""
+		p.Base = "absent"
 	}
 	if err := CheckLocal(f, &nl); err != nil {
 		p.Problems = problemLines(err)

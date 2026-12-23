@@ -107,12 +107,17 @@ func serveNetProxy(ln net.Listener) *netProxy {
 
 func (p *netProxy) track(c net.Conn, on bool) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if on {
+		if p.ctx.Err() != nil {
+			p.mu.Unlock()
+			c.Close()
+			return
+		}
 		p.conns[c] = true
 	} else {
 		delete(p.conns, c)
 	}
+	p.mu.Unlock()
 }
 
 // Close 关掉服务器上的端口和还开着的连接。
@@ -197,34 +202,48 @@ func (p *netProxy) tunnel(c net.Conn, br *bufio.Reader, host string) {
 		fmt.Fprintf(c, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
 		return
 	}
+	p.track(up, true)
+	defer p.track(up, false)
 	defer up.Close()
 	if _, err := io.WriteString(c, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		return
 	}
+	closeWrite := func(conn net.Conn) {
+		if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+	}
 	done := make(chan struct{}, 2)
 	go func() {
+		defer func() { done <- struct{}{} }()
 		defer safe.Recover("下载代理转发", nil)
 		io.Copy(up, br) // 客户端在 CONNECT 后马上发的数据可能已经读进 br 里了
-		if tc, ok := up.(*net.TCPConn); ok {
-			tc.CloseWrite()
-		}
-		done <- struct{}{}
+		closeWrite(up)
 	}()
 	go func() {
+		defer func() { done <- struct{}{} }()
 		defer safe.Recover("下载代理转发", nil)
 		n, _ := io.Copy(c, up)
 		p.bytes.Add(n)
-		done <- struct{}{}
+		closeWrite(c)
 	}()
 	<-done
-	c.SetDeadline(time.Now().Add(5 * time.Second))
-	<-done
+	// SSH 反向通道可能忽略 SetDeadline，给另一方向短暂排空后强制双端关闭防协程与上游套接字泄漏。
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	_ = up.SetDeadline(time.Now().Add(5 * time.Second))
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		_ = up.Close()
+		_ = c.Close()
+		<-done
+	}
 }
 
 // forward 普通 http 请求：代为请求、原样写回。返回能不能接着在这条连接上读下一个请求。
 func (p *netProxy) forward(c net.Conn, req *http.Request) bool {
 	if req.URL == nil || req.URL.Host == "" {
-		io.WriteString(c, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+		io.WriteString(c, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
 		return false
 	}
 	out := req.Clone(p.ctx)
@@ -236,15 +255,19 @@ func (p *netProxy) forward(c net.Conn, req *http.Request) bool {
 	if err != nil {
 		p.fail(req.URL.Host, err)
 		msg := "这台电脑也连不上 " + req.URL.Host + "：" + shortNetErr(err)
-		fmt.Fprintf(c, "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: %d\r\n\r\n%s", len(msg), msg)
-		return !req.Close
+		fmt.Fprintf(c, "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: %d\r\n\r\n%s", len(msg), msg)
+		return false
 	}
 	defer resp.Body.Close()
-	resp.Close = req.Close
+	canKeepAlive := !req.Close && !resp.Close &&
+		(resp.ContentLength >= 0 || len(resp.TransferEncoding) > 0 ||
+			resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotModified ||
+			req.Method == http.MethodHead)
+	resp.Close = !canKeepAlive
 	cw := &countWriter{w: c}
 	err = resp.Write(cw)
 	p.bytes.Add(cw.n)
-	return err == nil && !req.Close && !resp.Close
+	return err == nil && canKeepAlive
 }
 
 type countWriter struct {

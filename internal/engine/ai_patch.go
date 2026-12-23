@@ -196,9 +196,12 @@ check
 mv -fT -- "$tmp" "$f"
 `
 			serverLog(s, t, conv, "局部修改文件："+a.Path)
-			out, err := runChange(ctx, s, t, "sh -c "+ai.ShellQuote(script), []byte(patched), nil, true)
+			out, code, err := runChangeWithCode(ctx, s, t, "sh -c "+ai.ShellQuote(script), []byte(patched), nil, true)
 			if err != nil {
 				return out, err
+			}
+			if code != 0 {
+				return out, fmt.Errorf("局部修改 %s 失败（退出码 %d）：%s", a.Path, code, strings.TrimSpace(out))
 			}
 			return fmt.Sprintf("%s\n已局部修改 %s（替换 %d 处，现 %d 字节）", out, a.Path, count, len(patched)), nil
 		},

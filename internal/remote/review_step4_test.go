@@ -155,6 +155,49 @@ func TestDownloadRootSymlinkDirViaRealSFTP(t *testing.T) {
 				t.Fatalf("case-collision mapping under symlink dir leaked real path: %+v", m)
 			}
 		}
+
+		// 5. 多跳目录软链（chain -> rel-link -> real-sub）、目录内文件软链、空软链目录与自循环根软链
+		if err := os.Symlink("data.txt", filepath.Join(realSub, "inner-file-link.txt")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("real-sub", filepath.Join(remoteDir, "rel-link")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("rel-link", filepath.Join(remoteDir, "chain-link")); err != nil {
+			t.Fatal(err)
+		}
+		chainOut := t.TempDir()
+		if _, err := fc.DownloadTreeWithOptions(t.Context(), []string{"chain-link"}, chainOut, DownloadOptions{}, nil); err != nil {
+			t.Fatalf("multi-hop symlink dir download failed: %v", err)
+		}
+		if got, err := os.ReadFile(filepath.Join(chainOut, "chain-link", "inner-file-link.txt")); err != nil || string(got) != "from-symlink-dir" {
+			t.Fatalf("nested file symlink inside multi-hop symlink dir missing: got=%q err=%v", got, err)
+		}
+		if _, err := os.Lstat(filepath.Join(chainOut, "chain-link", "loop")); !os.IsNotExist(err) {
+			t.Fatalf("loop inside multi-hop symlink dir must be skipped: %v", err)
+		}
+
+		emptyReal := filepath.Join(remoteDir, "empty-real")
+		if err := os.MkdirAll(emptyReal, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(emptyReal, filepath.Join(remoteDir, "empty-link")); err != nil {
+			t.Fatal(err)
+		}
+		emptyOut := t.TempDir()
+		if _, err := fc.DownloadTreeWithOptions(t.Context(), []string{"empty-link"}, emptyOut, DownloadOptions{}, nil); err != nil {
+			t.Fatalf("empty symlink dir download failed: %v", err)
+		}
+		if st, err := os.Lstat(filepath.Join(emptyOut, "empty-link")); err != nil || !st.IsDir() {
+			t.Fatalf("empty symlink dir must be created locally as directory: st=%v err=%v", st, err)
+		}
+
+		if err := os.Symlink("self-loop", filepath.Join(remoteDir, "self-loop")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fc.DownloadTreeWithOptions(t.Context(), []string{"self-loop"}, t.TempDir(), DownloadOptions{}, nil); err == nil {
+			t.Fatal("self-referencing root symlink loop must fail")
+		}
 	}
 }
 

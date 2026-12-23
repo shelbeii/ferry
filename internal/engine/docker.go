@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/captain/ferry/internal/appdir"
 	"github.com/captain/ferry/internal/artifact"
@@ -15,10 +17,11 @@ import (
 
 // dockerImageArtifact 本机构建或拉取完成、准备交付到目标服务器的镜像信息。
 type dockerImageArtifact struct {
-	Ref  string // 本机镜像引用（用于 docker save / inspect）
-	ID   string // sha256:...
-	Arch string // amd64 / arm64
-	Size int64
+	Ref    string // 本机镜像引用（用于展示与计划元数据）
+	ID     string // 平台特定镜像 sha256:...（用于 FastPath 对比）
+	SaveID string // 顶层不可变镜像/索引 sha256:...（用于 docker save）
+	Arch   string // amd64 / arm64
+	Size   int64
 }
 
 func needsLocalDocker(plans []*targetPlan) bool {
@@ -132,7 +135,7 @@ func (e *Engine) prepareDockerItem(p *targetPlan, it *item, o DeployOptions, bui
 		if tag == "" {
 			tag = artifact.LocalBuildTag(e.File.Project, a.Name, wantArch)
 		}
-		cacheKey := dockerBuildKey(contextDir, dockerfile, targetStage, platform, tag, transfer, buildArgs)
+		cacheKey := dockerBuildKey(contextDir, dockerfile, targetStage, platform, tag, transfer, buildArgs, it.buildKey, it.notBefore)
 		if prev, ok := built[cacheKey]; ok {
 			it.dockerImage = prev
 			e.Rep.Info("%-12s 复用本次已构建镜像 %s（%s，%s）", a.Name, prev.Ref, prev.Arch, humanBytes(prev.Size))
@@ -176,7 +179,7 @@ func (e *Engine) prepareDockerItem(p *targetPlan, it *item, o DeployOptions, bui
 				return err
 			}
 		}
-		art := &dockerImageArtifact{Ref: tag, ID: info.ID, Arch: info.Arch, Size: info.Size}
+		art := &dockerImageArtifact{Ref: tag, ID: info.ID, SaveID: info.SaveID, Arch: info.Arch, Size: info.Size}
 		built[cacheKey] = art
 		it.dockerImage = art
 		e.Rep.Info("%-12s Docker 镜像 %s（linux/%s，%s）", a.Name, tag, info.Arch, humanBytes(info.Size))
@@ -212,12 +215,12 @@ func (e *Engine) prepareDockerItem(p *targetPlan, it *item, o DeployOptions, bui
 	if err := artifact.CheckImagePlatform(info, wantArch); err != nil {
 		return fmt.Errorf("%s：%w", a.Name, err)
 	}
-	it.dockerImage = &dockerImageArtifact{Ref: ref, ID: info.ID, Arch: info.Arch, Size: info.Size}
+	it.dockerImage = &dockerImageArtifact{Ref: ref, ID: info.ID, SaveID: info.SaveID, Arch: info.Arch, Size: info.Size}
 	e.Rep.Info("%-12s Docker 镜像 %s（linux/%s，%s）", a.Name, ref, info.Arch, humanBytes(info.Size))
 	return nil
 }
 
-func dockerBuildKey(ctxDir, dockerfile, target, platform, tag, transfer string, args map[string]string) string {
+func dockerBuildKey(ctxDir, dockerfile, target, platform, tag, transfer string, args map[string]string, buildKey string, notBefore time.Time) string {
 	keys := make([]string, 0, len(args))
 	for k := range args {
 		keys = append(keys, k)
@@ -227,7 +230,11 @@ func dockerBuildKey(ctxDir, dockerfile, target, platform, tag, transfer string, 
 	for _, k := range keys {
 		argParts = append(argParts, k+"="+args[k])
 	}
-	return strings.Join([]string{ctxDir, dockerfile, target, platform, tag, transfer, strings.Join(argParts, "\x00")}, "\x01")
+	var nb string
+	if !notBefore.IsZero() {
+		nb = strconv.FormatInt(notBefore.UnixNano(), 10)
+	}
+	return strings.Join([]string{ctxDir, dockerfile, target, platform, tag, transfer, strings.Join(argParts, "\x00"), buildKey, nb}, "\x01")
 }
 
 func shortDockerDigest(d string) string {

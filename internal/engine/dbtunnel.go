@@ -129,11 +129,12 @@ func (tn *Tunnel) FetchSQLiteSnapshot(ctx context.Context, remotePath, localDest
 	}
 	script := fmt.Sprintf(
 		`set -e
+umask 077
 src=%s
 dir=%s
 dst=%s
 [ -f "$src" ] || { echo "文件不存在：$src" >&2; exit 1; }
-mkdir -p "$dir"
+mkdir -m 700 -p "$dir"
 if command -v sqlite3 >/dev/null 2>&1; then
   sqlite3 -readonly "$src" ".timeout 5000" ".backup '$dst'" 2>/dev/null || sqlite3 "$src" ".timeout 5000" ".backup '$dst'"
 else

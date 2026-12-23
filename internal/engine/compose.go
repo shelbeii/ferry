@@ -264,7 +264,7 @@ func (e *Engine) prepareComposeItem(p *targetPlan, it *item, o DeployOptions, tm
 		if tag == "" {
 			tag = artifact.LocalBuildTag(e.File.Project, a.Name+"-"+bs.Name, wantArch)
 		}
-		cacheKey := dockerBuildKey(bs.ContextDir, bs.Dockerfile, bs.Target, platform, tag, transfer, bs.Args)
+		cacheKey := dockerBuildKey(bs.ContextDir, bs.Dockerfile, bs.Target, platform, tag, transfer, bs.Args, it.buildKey, it.notBefore)
 		if prev, ok := built[cacheKey]; ok {
 			it.composeImages[bs.Name] = prev
 			e.Rep.Info("%-12s 复用本次已构建服务镜像 %s（%s，%s）", a.Name+"/"+bs.Name, prev.Ref, prev.Arch, humanBytes(prev.Size))
@@ -307,7 +307,7 @@ func (e *Engine) prepareComposeItem(p *targetPlan, it *item, o DeployOptions, tm
 				return err
 			}
 		}
-		art := &dockerImageArtifact{Ref: tag, ID: info.ID, Arch: info.Arch, Size: info.Size}
+		art := &dockerImageArtifact{Ref: tag, ID: info.ID, SaveID: info.SaveID, Arch: info.Arch, Size: info.Size}
 		built[cacheKey] = art
 		it.composeImages[bs.Name] = art
 		e.Rep.Info("%-12s Compose 服务镜像 %s（linux/%s，%s）", a.Name+"/"+bs.Name, tag, info.Arch, humanBytes(info.Size))

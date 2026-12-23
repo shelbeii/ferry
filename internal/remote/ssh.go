@@ -110,9 +110,11 @@ type Client struct {
 	ping      *rttProbe    // 正在进行的连通性探活（见 PingContext）
 	probeSend func() error // 测试用钩子：替代真实 SSH keepalive 发送
 
-	opts    Options    // 建这条连接用的参数：会话数到了服务器的上限时，用它再建连接
-	extraMu sync.Mutex // 保护 extra
-	extra   []*Client  // 会话数到了上限后另建的连接（见 overflow.go，级联释放各自的 jump）
+	opts       Options         // 建这条连接用的参数：会话数到了服务器的上限时，用它再建连接
+	lifeCtx    context.Context // 客户端生命周期上下文，Close() 时取消在途溢出拨号
+	lifeCancel context.CancelFunc
+	extraMu    sync.Mutex // 保护 extra
+	extra      []*Client  // 会话数到了上限后另建的连接（见 overflow.go，级联释放各自的 jump）
 }
 
 // activityConn 包装底层 net.Conn，在真实读到服务器字节时记录最近入站时间戳，
@@ -234,9 +236,11 @@ func DialContext(ctx context.Context, o Options) (*Client, error) {
 		}
 	}
 
-	cl := &Client{jump: jumpClient, Addr: addr, opts: o}
+	lifeCtx, lifeCancel := context.WithCancel(context.Background())
+	cl := &Client{jump: jumpClient, Addr: addr, opts: o, lifeCtx: lifeCtx, lifeCancel: lifeCancel}
 	nc, c, err := dialSSHTransport(ctx, addr, cfg, hd, jumpClient, o.ProxyURL, &cl.rxAt)
 	if err != nil {
+		lifeCancel()
 		if jumpClient != nil {
 			_ = jumpClient.Close()
 		}
@@ -705,6 +709,9 @@ func (c *Client) Close() error {
 		return nil
 	}
 	c.dead.Store(true)
+	if c.lifeCancel != nil {
+		c.lifeCancel()
+	}
 	c.sftpMu.Lock()
 	abort := c.sftpAbort
 	s := c.sftp
@@ -716,11 +723,11 @@ func (c *Client) Close() error {
 	if abort != nil {
 		abort()
 	}
-	c.closeExtra()
 	var err error
 	if c.ssh != nil {
 		err = c.ssh.Close()
 	}
+	c.closeExtra()
 	if s != nil {
 		if abort != nil || c.ssh != nil {
 			safe.Go("关闭 SFTP 会话", func() { _ = s.Close() })
@@ -778,7 +785,10 @@ func authMethods(o Options) ([]ssh.AuthMethod, error) {
 						break
 					}
 				}
-				if needsChallenge && o.Challenge != nil {
+				if needsChallenge {
+					if o.Challenge == nil {
+						return nil, errors.New("服务器要求二次验证（MFA / OTP），当前模式无法交互提供验证码")
+					}
 					return o.Challenge(name, instruction, questions, echos)
 				}
 				answers := make([]string, len(questions))
@@ -1690,6 +1700,27 @@ func (c *countingReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+type lockedStopWriter struct {
+	mu      sync.Mutex
+	w       io.Writer
+	stopped bool
+}
+
+func (l *lockedStopWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.stopped || l.w == nil {
+		return len(p), nil
+	}
+	return l.w.Write(p)
+}
+
+func (l *lockedStopWriter) stop() {
+	l.mu.Lock()
+	l.stopped = true
+	l.mu.Unlock()
+}
+
 // Stream 执行命令，输出原样写到 out，直到命令结束或 stop 关闭。
 // pty 为 true 时申请伪终端：断开时远端进程收到 SIGHUP 退出（用于 journalctl -f、tail -F）。
 func (c *Client) Stream(cmd string, out io.Writer, pty bool, stop <-chan struct{}) error {
@@ -1703,7 +1734,8 @@ func (c *Client) Stream(cmd string, out io.Writer, pty bool, stop <-chan struct{
 			return err
 		}
 	}
-	s.Stdout = out
+	sw := &lockedStopWriter{w: out}
+	s.Stdout = sw
 	var stderr bytes.Buffer
 	s.Stderr = &limitedBuffer{buf: &stderr, max: 16 << 10}
 	if err := s.Start(cmd); err != nil {
@@ -1719,7 +1751,12 @@ func (c *Client) Stream(cmd string, out io.Writer, pty bool, stop <-chan struct{
 		}
 		return err
 	case <-stop:
-		s.Close()
+		sw.stop()
+		_ = s.Close()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+		}
 		return nil
 	}
 }
@@ -1778,7 +1815,11 @@ func (c *Client) Shell(ctx context.Context, o ShellOptions) (int, error) {
 				return -1, errors.New("连接断开了")
 			}
 			return -1, err
-		case sz := <-o.Resize:
+		case sz, ok := <-o.Resize:
+			if !ok {
+				o.Resize = nil
+				continue
+			}
 			s.WindowChange(max(sz[1], 1), max(sz[0], 1))
 		case <-ctx.Done():
 			s.Close()

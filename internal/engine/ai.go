@@ -1495,9 +1495,12 @@ check
 mv -fT -- "$tmp" "$f"
 `
 			serverLog(s, t, conv, "写文件："+a.Path)
-			out, err := runChange(ctx, s, t, "sh -c "+ai.ShellQuote(script), []byte(content), nil, true)
+			out, code, err := runChangeWithCode(ctx, s, t, "sh -c "+ai.ShellQuote(script), []byte(content), nil, true)
 			if err != nil {
 				return out, err
+			}
+			if code != 0 {
+				return out, fmt.Errorf("写入 %s 失败（退出码 %d）：%s", a.Path, code, strings.TrimSpace(out))
 			}
 			return fmt.Sprintf("%s\n已写入 %s（%d 字节）", out, a.Path, len(content)), nil
 		},
@@ -1673,12 +1676,19 @@ func serverLog(s *session, t *config.Target, conv, what string) {
 
 // runReadOnly 执行一条（已检查过的）只读命令，返回输出与退出码。最多 60 秒。
 func runReadOnly(ctx context.Context, s *session, t *config.Target, cmd string) (string, error) {
-	return runWatched(ctx, s, t, cmd, nil, nil, commandTimeout, false, false)
+	out, _, err := runWatched(ctx, s, t, cmd, nil, nil, commandTimeout, false, false)
+	return out, err
 }
 
 // runChange 执行一条改动服务器的命令（用户已确认）：输出实时交给界面，最多 30 分钟。stdin 不为空时交给命令（写文件用）。
 // env 是命令要用的用户填的值（FERRY_SECRET_*）：经标准输入传过去，不出现在命令行上。
 func runChange(ctx context.Context, s *session, t *config.Target, cmd string, stdin []byte, env map[string]string, privileged bool) (string, error) {
+	out, _, err := runWatched(ctx, s, t, cmd, stdin, env, changeTimeout, true, privileged)
+	return out, err
+}
+
+// runChangeWithCode 同 runChange，额外返回远端脚本退出码，供 write_file / patch_file 严格判定成功。
+func runChangeWithCode(ctx context.Context, s *session, t *config.Target, cmd string, stdin []byte, env map[string]string, privileged bool) (string, int, error) {
 	return runWatched(ctx, s, t, cmd, stdin, env, changeTimeout, true, privileged)
 }
 
@@ -1711,12 +1721,16 @@ func wrapCommand(cmd string, stdin []byte, env map[string]string, guard string) 
 		stdin = append(ai.SecretEnvLine(env), stdin...)
 		setEnv = `IFS= read -r fe; eval "$(printf %s "$fe" | base64 -d)"; fe=; `
 	}
-	return fmt.Sprintf(`sh -c 'echo "%s$$"; me=$$; %s %seval "$(echo %s | base64 -d)"%s' %s 2>&1`, pidMark, guard, setEnv, enc, inner, input), stdin
+	suffix := ""
+	if input != "" {
+		suffix = " " + input
+	}
+	return fmt.Sprintf(`sh -c 'echo "%s$$"; me=$$; %s %s{ eval "$(echo %s | base64 -d)"%s; } 2>&1'%s`, pidMark, guard, setEnv, enc, inner, suffix), stdin
 }
 
 // runWatched 在服务器上执行命令：输出（含 stderr）收集起来，live 时实时交给界面；不能交互（没有 stdin 时接 /dev/null）。
 // 超时或用户停止时马上结束它和它启动的所有进程（只关掉 SSH 会话的话，服务器上的命令会接着运行）。
-func runWatched(ctx context.Context, s *session, t *config.Target, cmd string, stdin []byte, env map[string]string, timeout time.Duration, live, privileged bool) (string, error) {
+func runWatched(ctx context.Context, s *session, t *config.Target, cmd string, stdin []byte, env map[string]string, timeout time.Duration, live, privileged bool) (string, int, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	wrapped, stdin := wrapCommand(cmd, stdin, env, watchdog)
@@ -1788,13 +1802,13 @@ func runWatched(ctx context.Context, s *session, t *config.Target, cmd string, s
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			if timeout >= time.Minute {
-				return out, fmt.Errorf("运行超过 %d 分钟，已停止", int(timeout.Minutes()))
+				return out, res.Code, fmt.Errorf("运行超过 %d 分钟，已停止", int(timeout.Minutes()))
 			}
-			return out, fmt.Errorf("运行超过 %d 秒，已停止", int(timeout.Seconds()))
+			return out, res.Code, fmt.Errorf("运行超过 %d 秒，已停止", int(timeout.Seconds()))
 		}
-		return out, err
+		return out, res.Code, err
 	}
-	return fmt.Sprintf("%s[退出码 %d]", out, res.Code), nil
+	return fmt.Sprintf("%s[退出码 %d]", out, res.Code), res.Code, nil
 }
 
 // headTail 收集命令输出：保留开头和结尾（出错信息一般在最后），中间太长的省略。

@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"gopkg.in/yaml.v3"
 
@@ -44,7 +45,7 @@ func Find(dir string) (string, error) {
 	}
 	for {
 		p := filepath.Join(dir, DefaultFileName)
-		if _, err := os.Stat(p); err == nil {
+		if fi, err := os.Lstat(p); err == nil && fi.Mode().IsRegular() {
 			return p, nil
 		}
 		parent := filepath.Dir(dir)
@@ -232,6 +233,7 @@ func (f *File) normalize(setupTarget string) error {
 		if t.Root == "" {
 			t.Root = "/opt/" + f.Project
 		}
+		t.Root = strings.TrimRight(t.Root, "/")
 		if err := checkRoot(t.Root); err != nil {
 			bad("%s：root %v", where, err)
 		}
@@ -239,10 +241,10 @@ func (f *File) normalize(setupTarget string) error {
 			t.FerryDir = DefaultFerryDir
 		}
 		t.FerryDir = strings.TrimRight(t.FerryDir, "/")
-		if err := checkRoot(t.FerryDir); err != nil && !strings.HasPrefix(t.FerryDir, "/usr/local/") {
+		if err := checkRoot(t.FerryDir); err != nil {
 			bad("%s：ferryDir %v", where, err)
 		}
-		if t.FerryDir == t.Root || strings.HasPrefix(t.FerryDir, t.Root+"/apps") {
+		if t.FerryDir == t.Root || t.FerryDir == t.Root+"/apps" || strings.HasPrefix(t.FerryDir, t.Root+"/apps/") {
 			bad("%s：ferryDir 不能是部署目录或在它的 apps 里", where)
 		}
 		if t.RunAs == "root" {
@@ -970,10 +972,15 @@ func normalizeStaticHealth(h *Health, where string, bad func(string, ...any)) {
 	}
 }
 
-// checkRoot 服务器上的路径：绝对路径、至少两级、不能是系统目录。
+// checkRoot 服务器上的路径：绝对路径、至少两级、不能是系统目录、不能包含空白或 shell 元字符。
 func checkRoot(p string) error {
 	if !strings.HasPrefix(p, "/") {
 		return fmt.Errorf("%q 必须是绝对路径", p)
+	}
+	for _, r := range p {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || strings.ContainsRune("'\"`$;|&()<>\\*?[]{}~#", r) {
+			return fmt.Errorf("%q 不能包含空白、控制字符或特殊符号", p)
+		}
 	}
 	clean := strings.TrimRight(p, "/")
 	parts := strings.Split(strings.Trim(clean, "/"), "/")

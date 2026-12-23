@@ -297,11 +297,23 @@ func Download(ctx context.Context, source, series, arch, dir string, progress jd
 	if err != nil {
 		return nil, err
 	}
-	if algo, want, ok := strings.Cut(e.Checksum, ":"); ok {
-		got := map[string]string{"sha1": sum.sha1, "sha256": sum.sha256}[algo]
-		if got != "" && !strings.EqualFold(got, want) {
-			return nil, fmt.Errorf("下载的文件校验失败（%s 不符），请重试或换一个下载源", algo)
-		}
+	algo, want, ok := strings.Cut(strings.TrimSpace(e.Checksum), ":")
+	algo = strings.ToLower(strings.TrimSpace(algo))
+	want = strings.TrimSpace(want)
+	if !ok || want == "" {
+		return nil, errors.New("下载源缺少有效的校验和信息，拒绝安装未校验的文件")
+	}
+	var got string
+	switch algo {
+	case "sha1":
+		got = sum.sha1
+	case "sha256":
+		got = sum.sha256
+	default:
+		return nil, fmt.Errorf("下载源使用了不支持的校验算法 %q", algo)
+	}
+	if !strings.EqualFold(got, want) {
+		return nil, fmt.Errorf("下载的文件校验失败（%s 不符），请重试或换一个下载源", algo)
 	}
 	if err := checkELF(tmp.Name()); err != nil {
 		return nil, err

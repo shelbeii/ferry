@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/captain/ferry/internal/appdir"
 	"gopkg.in/yaml.v3"
 )
 
@@ -101,15 +102,7 @@ func mapValue(m *yaml.Node, key string) *yaml.Node {
 func yamlQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
 
 func writeAtomic(path string, data []byte) error {
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	return nil
+	return appdir.WriteFileAtomic(path, data, 0o644)
 }
 
 // SoftwareBackup Ferry 装的数据库的一项备份（AddBackup 写进配置）。

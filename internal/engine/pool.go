@@ -274,6 +274,10 @@ func (p *Pool) Acquire(e *Engine, t *config.Target) (*conn, func(), error) {
 			}
 			waitedEnt = nil
 		}
+		if p.closed {
+			p.mu.Unlock()
+			return nil, nil, errors.New("连接池已关闭")
+		}
 		ent := p.entries[key]
 		if ent != nil && ent.dialing != nil { // 另一个请求正在连同一台服务器：等它的结果
 			if e.Background {
@@ -365,7 +369,7 @@ func (p *Pool) Acquire(e *Engine, t *config.Target) (*conn, func(), error) {
 			ent.dialErr = err
 			ent.dialCancel = nil
 			ent.dialing = nil
-			if err != nil || ent.stale || ent.dialWaiters <= 0 {
+			if err != nil || ent.stale || p.closed || ent.dialWaiters <= 0 {
 				if p.entries[key] == ent {
 					delete(p.entries, key)
 				}
@@ -565,18 +569,87 @@ func targetConnDesc(t *config.Target) string {
 }
 
 func poolCredentials(f *config.File, t *config.Target) []string {
-	accounts := []string{secret.SudoAccount(t.User, t.Host, t.Port)}
-	if t.Auth == "password" {
-		return append(accounts, secret.PasswordAccount(t.User, t.Host, t.Port))
-	}
-	if key := identity(f, t); key != "" {
-		return append(accounts, secret.PassphraseAccount(key))
-	}
-	if home, err := os.UserHomeDir(); err == nil {
-		for _, key := range []string{"id_ed25519", "id_ecdsa", "id_rsa"} {
-			accounts = append(accounts, secret.PassphraseAccount(filepath.Join(home, ".ssh", key)))
+	var accounts []string
+	seen := map[string]bool{}
+	add := func(acc string) {
+		if acc != "" && !seen[acc] {
+			seen[acc] = true
+			accounts = append(accounts, acc)
 		}
 	}
+	var walk func(cur *config.Target, visited map[string]bool, depth int)
+	walk = func(cur *config.Target, visited map[string]bool, depth int) {
+		if cur == nil || depth > config.MaxJumpHops {
+			return
+		}
+		port := cur.Port
+		if port == 0 {
+			port = 22
+		}
+		user := cur.User
+		if user == "" {
+			user = "root"
+		}
+		add(secret.SudoAccount(user, cur.Host, port))
+		if cur.Auth == "password" {
+			add(secret.PasswordAccount(user, cur.Host, port))
+		} else if key := identity(f, cur); key != "" {
+			add(secret.PassphraseAccount(key))
+		} else if home, err := os.UserHomeDir(); err == nil {
+			for _, key := range []string{"id_ed25519", "id_ecdsa", "id_rsa"} {
+				add(secret.PassphraseAccount(filepath.Join(home, ".ssh", key)))
+			}
+		}
+		j := cur.Jump
+		if j == nil || j.Empty() || depth >= config.MaxJumpHops {
+			return
+		}
+		if j.Ref == "" {
+			jt := &config.Target{
+				Name: "jump-" + j.Host, Host: j.Host, Port: j.Port, User: j.User,
+				Auth: j.Auth, IdentityFile: j.IdentityFile,
+			}
+			if jt.Port == 0 {
+				jt.Port = 22
+			}
+			if jt.User == "" {
+				jt.User = "root"
+			}
+			if jt.Auth == "" {
+				jt.Auth = "key"
+			}
+			walk(jt, visited, depth+1)
+			return
+		}
+		for _, part := range config.SplitJumpRefs(j.Ref) {
+			if f != nil {
+				if ref, ok := f.Targets[part]; ok && ref != nil && !visited[part] {
+					nextVisited := make(map[string]bool, len(visited)+1)
+					for k, v := range visited {
+						nextVisited[k] = v
+					}
+					nextVisited[part] = true
+					walk(ref, nextVisited, depth+1)
+					continue
+				}
+			}
+			u, h, pt, _, err := config.ParseJumpRef(part)
+			if err != nil {
+				continue
+			}
+			if h == "" {
+				h = part
+			}
+			if u == "" {
+				u = "root"
+			}
+			if pt == 0 {
+				pt = 22
+			}
+			walk(&config.Target{Name: "jump-" + h, Host: h, Port: pt, User: u, Auth: "key"}, visited, depth+1)
+		}
+	}
+	walk(t, map[string]bool{t.Name: true}, 0)
 	return accounts
 }
 
@@ -637,11 +710,22 @@ func (p *Pool) goAudit(cn *conn, fn func()) bool {
 	return true
 }
 
-// Close 关闭全部连接并停止后台检查（ferry serve 退出时）；先短暂等待在途异步审计写完。
+// Close 关闭全部连接并停止后台检查（ferry serve 退出时）；先取消在途拨号并短暂等待在途异步审计写完。
 func (p *Pool) Close() {
 	p.mu.Lock()
 	p.closed = true
+	var cancels []context.CancelFunc
+	for _, ent := range p.entries {
+		ent.stale = true
+		if ent.dialCancel != nil {
+			cancels = append(cancels, ent.dialCancel)
+			ent.dialCancel = nil
+		}
+	}
 	p.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
 	p.once.Do(func() { close(p.quit) })
 	done := make(chan struct{})
 	go func() { p.auditWG.Wait(); close(done) }()
@@ -650,13 +734,22 @@ func (p *Pool) Close() {
 	case <-time.After(3 * time.Second):
 	}
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	var conns []*conn
 	for _, ent := range p.entries {
+		ent.stale = true
+		if ent.dialCancel != nil {
+			go ent.dialCancel()
+			ent.dialCancel = nil
+		}
 		if ent.cn != nil {
-			ent.cn.close()
+			conns = append(conns, ent.cn)
 		}
 	}
 	p.entries = map[string]*poolEntry{}
+	p.mu.Unlock()
+	for _, cn := range conns {
+		cn.close()
+	}
 }
 
 // reap 定期关闭空闲太久或已经断开的连接。

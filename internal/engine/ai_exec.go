@@ -78,8 +78,22 @@ func (e *Engine) AIExec(target, scope, tool string, input json.RawMessage, state
 	if err != nil {
 		return "", err
 	}
-	if readOnly, ok := AIExecTools[tool]; ok && !readOnly && (!t.AllowAIChanges() || t.Production) {
-		return "", errors.New("这台服务器不允许经 MCP 执行改动")
+	if readOnly, ok := AIExecTools[tool]; ok && !readOnly {
+		if !t.AllowAIChanges() || t.Production {
+			return "", errors.New("这台服务器不允许经 MCP 执行改动")
+		}
+		if !e.Settings.MCP.AllowChanges {
+			return "", errors.New("Ferry 没有允许编程软件改动")
+		}
+		if len(e.Settings.MCP.Targets) > 0 && !mcpTargetWhitelisted(e.Settings.MCP.Targets, e.File.Project, t.Name) {
+			return "", fmt.Errorf("目标 %s 不在 MCP 允许改动的白名单中", t.Name)
+		}
+		if grp := aiExecToolGroup(tool); grp != "" && e.Settings.MCP.ToolGroupDisabled(grp) {
+			return "", fmt.Errorf("工具 %s 所属模块「%s」已在 Ferry 设置中关闭", tool, grp)
+		}
+		if strings.TrimSpace(approvedScope) == "" {
+			return "", errors.New("缺少服务器确认快照，请重新确认")
+		}
 	}
 	agentPolicy := e.DisableAgentInstall
 	e.DisableAgentInstall = true
@@ -124,6 +138,27 @@ func (e *Engine) AIExec(target, scope, tool string, input json.RawMessage, state
 
 // TakeAISecrets 记下用户在 Ferry 里填的（编程软件经 MCP 请求填写时，scope 是那次连接）。
 func TakeAISecrets(scope string, in []AISecret) error { return takeAISecrets(scope, in) }
+
+func mcpTargetWhitelisted(allow []string, project, target string) bool {
+	key := project + "/" + target
+	for _, a := range allow {
+		if a == key {
+			return true
+		}
+	}
+	return false
+}
+
+func aiExecToolGroup(tool string) string {
+	switch tool {
+	case "run_command", "write_file", "patch_file", "files_upload":
+		return "files"
+	case "software_install", "save_software_template", "software_upgrade", "software_restore", "software_backup", "software_config_edit", "backup_fetch":
+		return "software"
+	default:
+		return ""
+	}
+}
 
 // SecretTokens 填好后交回编程软件的说明：每项的代号和命令里用的环境变量。
 func SecretTokens(fields []ai.SecretField) string {

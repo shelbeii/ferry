@@ -186,7 +186,9 @@ func Inspect(p string) (*Meta, error) {
 			hasJava = true
 		}
 	}
-	io.Copy(io.Discard, f) // 读完，sha256 才完整
+	if _, err := io.Copy(h, f); err != nil { // 读完剩余 tar 填充和 gzip 尾部，sha256 才完整
+		return nil, fmt.Errorf("读取 %s 失败：%w", filepath.Base(p), err)
+	}
 	if release == nil || !hasJava {
 		return nil, fmt.Errorf("%s 不是 JDK 压缩包（没有 release 或 bin/java）", filepath.Base(p))
 	}
@@ -374,7 +376,7 @@ func downloadTo(ctx context.Context, link, sum, dir string, progress Progress, c
 		return nil, err
 	}
 	if sum != "" && !strings.EqualFold(sum, got) {
-		return nil, fmt.Errorf("下载的文件校验失败（sha256 %s，应为 %s），请重试或换一个下载源", got[:12], sum[:12])
+		return nil, fmt.Errorf("下载的文件校验失败（sha256 %s，应为 %s），请重试或换一个下载源", got[:min(len(got), 12)], sum[:min(len(sum), 12)])
 	}
 	m, err := Inspect(tmp.Name())
 	if err != nil {

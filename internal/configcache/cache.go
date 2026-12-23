@@ -1,6 +1,7 @@
 package configcache
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +12,18 @@ import (
 	"github.com/captain/ferry/internal/config"
 	"github.com/captain/ferry/internal/settings"
 )
+
+func cloneSettings(st settings.Settings) settings.Settings {
+	b, err := json.Marshal(st)
+	if err != nil {
+		return st
+	}
+	var out settings.Settings
+	if err := json.Unmarshal(b, &out); err != nil {
+		return st
+	}
+	return out
+}
 
 // racyStatAge 文件修改后至少过了这么久，才允许只凭 (ModTime, Size) 命中缓存（防同毫秒/同秒同字节覆盖导致读旧数据）。
 var racyStatAge = 2 * time.Second
@@ -65,7 +78,7 @@ func LoadSettings() (settings.Settings, error) {
 	if statOK {
 		settingsCache.mu.Lock()
 		if settingsCache.ok && settingsCache.path == p && settingsCache.sig.freshMatch(sig, now) {
-			v := settingsCache.val
+			v := cloneSettings(settingsCache.val)
 			settingsCache.mu.Unlock()
 			return v, nil
 		}
@@ -79,7 +92,7 @@ func LoadSettings() (settings.Settings, error) {
 		settingsCache.mu.Lock()
 		settingsCache.path = p
 		settingsCache.sig = sig2
-		settingsCache.val = st
+		settingsCache.val = cloneSettings(st)
 		settingsCache.ok = true
 		settingsCache.mu.Unlock()
 	}

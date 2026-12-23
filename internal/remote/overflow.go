@@ -107,45 +107,76 @@ func (c *Client) onSessionConn(open func(conn *ssh.Client) error) error {
 		return err
 	}
 	c.extraMu.Lock()
-	defer c.extraMu.Unlock()
-	for i := 0; i < len(c.extra); i++ {
-		e := c.extra[i]
+	existing := append([]*Client(nil), c.extra...)
+	c.extraMu.Unlock()
+	for _, e := range existing {
+		if c.dead.Load() {
+			return err
+		}
 		err2 := open(e.ssh)
 		if err2 == nil {
 			return nil
 		}
 		if !isSessionLimit(err2) { // 这条另建的连接断了：去掉，试下一条
-			e.Close()
-			c.extra = append(c.extra[:i], c.extra[i+1:]...)
-			i--
+			c.extraMu.Lock()
+			for i, cur := range c.extra {
+				if cur == e {
+					c.extra = append(c.extra[:i], c.extra[i+1:]...)
+					break
+				}
+			}
+			c.extraMu.Unlock()
+			safe.Go("关闭失效溢出连接", func() { _ = e.Close() })
 		}
 	}
+	c.extraMu.Lock()
 	if len(c.extra) >= maxExtra || c.dead.Load() {
+		c.extraMu.Unlock()
 		return err
 	}
-	e, derr := dialExtra(c.opts)
+	dialCtx := c.lifeCtx
+	opts := c.opts
+	c.extraMu.Unlock()
+	if dialCtx == nil {
+		dialCtx = context.Background()
+	}
+	e, derr := dialExtraContext(dialCtx, opts)
 	if derr != nil {
 		return err // 再建连接也失败：报原来「会话数到了上限」的错，比连接错误好懂
 	}
+	if c.dead.Load() {
+		_ = e.Close()
+		return err
+	}
 	if err2 := open(e.ssh); err2 != nil {
-		e.Close()
+		_ = e.Close()
 		return err2
 	}
+	c.extraMu.Lock()
+	if c.dead.Load() || len(c.extra) >= maxExtra {
+		c.extraMu.Unlock()
+		_ = e.Close()
+		return err
+	}
 	c.extra = append(c.extra, e)
+	c.extraMu.Unlock()
 	return nil
 }
 
-// dialExtra 用同样的参数再建一条连接。保活和 Dial 里的一样，连接关闭后自己结束。
-func dialExtra(o Options) (*Client, error) {
-	return Dial(o)
+// dialExtraContext 用同样的参数在可取消上下文下再建一条连接。保活和 Dial 里的一样，连接关闭后自己结束。
+func dialExtraContext(ctx context.Context, o Options) (*Client, error) {
+	return DialContext(ctx, o)
 }
 
 // closeExtra 关闭另建的连接（主连接关闭时）。
 func (c *Client) closeExtra() {
 	c.extraMu.Lock()
-	defer c.extraMu.Unlock()
-	for _, e := range c.extra {
-		e.Close()
-	}
+	extras := c.extra
 	c.extra = nil
+	c.extraMu.Unlock()
+	for _, e := range extras {
+		if e != nil {
+			_ = e.Close()
+		}
+	}
 }

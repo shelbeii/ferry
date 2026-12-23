@@ -14,6 +14,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -160,15 +161,17 @@ var ErrNotConnected = errors.New("没有连着服务器，不自动连接")
 
 // item 一个要部署的应用及其产物。
 type item struct {
-	app       *config.App
-	spec      proto.AppSpec
-	secrets   *proto.AppSecretValues
-	local     string // 本机产物路径（static 为目录）
-	file      string // 要上传的文件（static 为打好的 tar.gz）
-	sha       string
-	size      int64
-	notBefore time.Time
-	info      *artifact.Info
+	app          *config.App
+	spec         proto.AppSpec
+	secrets      *proto.AppSecretValues
+	local        string // 本机产物路径（static 为目录）
+	file         string // 要上传的文件（static 为打好的 tar.gz）
+	sha          string
+	size         int64
+	buildKey     string // 本目标该应用命中的构建键（用于隔离多目标打包缓存）
+	notBefore    time.Time
+	localMutable bool // 多目标共享同一本机路径且存在不同构建时为 true，避免增量读取已被后续目标覆盖的目录
+	info         *artifact.Info
 	// 附带文件：本机路径与放到的位置；打好的 tar.gz 与它的 sha256、大小
 	files     []artifact.ExtraFile
 	filesTar  string
@@ -375,12 +378,15 @@ func (e *Engine) deploy(targets []string, names []string, o DeployOptions) ([]*D
 		return nil, err
 	}
 	defer os.RemoveAll(tmp)
-	built := map[string]time.Time{}
+	built := map[string]builtStep{}
 	builtDocker := map[string]*dockerImageArtifact{}
 	packs := newPackCache()
-	// 1. 依次构建、检查产物、打包（各目标的变量可能不同；同样的构建与打包只执行一次）
-	for _, p := range healthyPlans(plans) {
-		if err := e.readyTarget(p, filepath.Join(tmp, p.t.Name), o, built, builtDocker, packs); err != nil {
+	ready := healthyPlans(plans)
+	mutableLocals := e.mutableBuildLocals(ready, o.SkipBuild)
+	// 1. 按构建签名稳定分组后再依次构建、检查产物、打包（防止 [prod-a, staging, prod-b] 交叉覆盖后误复用）；
+	//    上传与滚动切换仍严格按原始 plans 顺序执行。
+	for _, p := range e.groupPlansByBuild(ready, o.SkipBuild) {
+		if err := e.readyTarget(p, filepath.Join(tmp, p.t.Name), o, built, builtDocker, packs, mutableLocals); err != nil {
 			return nil, fmt.Errorf("%s：%w", p.t.Name, err)
 		}
 	}
@@ -456,8 +462,117 @@ func (e *Engine) deploy(targets []string, names []string, o DeployOptions) ([]*D
 	return merged, fmt.Errorf("%s 失败；%w", strings.Join(preFailed, "、"), switchErr)
 }
 
+type builtStep struct {
+	start   time.Time
+	workdir string
+}
+
+func normLocalPath(p string) string {
+	c := filepath.Clean(p)
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(c)
+	}
+	return c
+}
+
+func buildStepsSignature(steps []*build.Step) string {
+	if len(steps) == 0 {
+		return ""
+	}
+	parts := make([]string, len(steps))
+	for i, st := range steps {
+		parts[i] = st.Key()
+	}
+	return strings.Join(parts, "\x00")
+}
+
+// groupPlansByBuild 按目标构建签名稳定分组（不改变同一分组内或上传/切换阶段的原始目标顺序），
+// 确保共享构建签名（如 [prod-a, staging, prod-b] 中的 prod-a 与 prod-b）连续打包/快照，避免中间其他环境构建覆盖工作区产物。
+func (e *Engine) groupPlansByBuild(plans []*targetPlan, skipBuild bool) []*targetPlan {
+	if skipBuild || len(plans) <= 2 {
+		return plans
+	}
+	var order []string
+	groups := map[string][]*targetPlan{}
+	for _, p := range plans {
+		steps, _ := build.Plan(e.File, p.t, p.apps)
+		sig := buildStepsSignature(steps)
+		if _, seen := groups[sig]; !seen {
+			order = append(order, sig)
+		}
+		groups[sig] = append(groups[sig], p)
+	}
+	out := make([]*targetPlan, 0, len(plans))
+	for _, sig := range order {
+		out = append(out, groups[sig]...)
+	}
+	return out
+}
+
+// mutableBuildLocals 检测多目标部署中是否存在同一本机产物路径被不同构建步骤覆盖的情况。
+func (e *Engine) mutableBuildLocals(plans []*targetPlan, skipBuild bool) map[string]bool {
+	if skipBuild || len(plans) <= 1 {
+		return nil
+	}
+	keysByLocal := map[string]map[string]bool{}
+	for _, p := range plans {
+		steps, err := build.Plan(e.File, p.t, p.apps)
+		if err != nil {
+			continue
+		}
+		targetSig := buildStepsSignature(steps)
+		appBuildKey := map[*config.App]string{}
+		for _, st := range steps {
+			k := st.Key()
+			for _, a := range st.Apps {
+				appBuildKey[a] = k
+			}
+		}
+		for _, it := range p.items {
+			if proto.IsContainer(it.app.Type) || it.local == "" {
+				continue
+			}
+			clean := normLocalPath(it.local)
+			if keysByLocal[clean] == nil {
+				keysByLocal[clean] = map[string]bool{}
+			}
+			k := appBuildKey[it.app]
+			if k == "" {
+				// 共享多模块构建输出的次级应用本身未显式挂 build 时，继承当前目标的完整构建签名参与隔离判定
+				k = targetSig
+			}
+			keysByLocal[clean][k] = true
+		}
+	}
+	mutable := map[string]bool{}
+	for clean, keys := range keysByLocal {
+		if len(keys) > 1 {
+			mutable[clean] = true
+		}
+	}
+	return mutable
+}
+
+func snapshotArtifactFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		_ = os.Remove(dst)
+		return err
+	}
+	return out.Close()
+}
+
 // readyTarget 一个目标上：构建、检查产物、打包（还没连服务器做改动）。
-func (e *Engine) readyTarget(p *targetPlan, tmp string, o DeployOptions, built map[string]time.Time, builtDocker map[string]*dockerImageArtifact, packs *packCache) error {
+func (e *Engine) readyTarget(p *targetPlan, tmp string, o DeployOptions, built map[string]builtStep, builtDocker map[string]*dockerImageArtifact, packs *packCache, mutableLocals map[string]bool) error {
 	t, s, items := p.t, p.s, p.items
 	if len(e.File.Targets) > 1 {
 		e.Rep.Step("目标 %s", t.Name)
@@ -513,7 +628,7 @@ func (e *Engine) readyTarget(p *targetPlan, tmp string, o DeployOptions, built m
 		it.file = it.local
 		if proto.DirService(it.app.Type) {
 			excludes := artifact.Excludes(it.app)
-			key := dirPackKey(it.app.Type, it.local, excludes, it.spec.Executables)
+			key := dirPackKey(it.app.Type, it.local, excludes, it.spec.Executables, it.buildKey, it.notBefore)
 			if packs != nil {
 				if cached, ok := packs.dirPacks[key]; ok {
 					it.file, it.sha, it.size = cached.file, cached.sha, cached.size
@@ -543,8 +658,11 @@ func (e *Engine) readyTarget(p *targetPlan, tmp string, o DeployOptions, built m
 			continue
 		}
 		if it.app.Type == proto.TypeStatic {
+			if mutableLocals[normLocalPath(it.local)] {
+				it.localMutable = true
+			}
 			excludes := artifact.Excludes(it.app)
-			key := dirPackKey(it.app.Type, it.local, excludes, nil)
+			key := dirPackKey(it.app.Type, it.local, excludes, nil, it.buildKey, it.notBefore)
 			if packs != nil {
 				if cached, ok := packs.dirPacks[key]; ok {
 					it.file, it.sha, it.size, it.site = cached.file, cached.sha, cached.size, cached.site
@@ -566,6 +684,33 @@ func (e *Engine) readyTarget(p *targetPlan, tmp string, o DeployOptions, built m
 			}
 			if packs != nil {
 				packs.dirPacks[key] = packedDir{file: it.file, sha: it.sha, size: it.size, site: it.site}
+			}
+			if err := e.packFiles(it, tmp, packs); err != nil {
+				return err
+			}
+			continue
+		}
+		if mutableLocals[normLocalPath(it.local)] {
+			snapKey := fileSnapKey(normLocalPath(it.local), it.buildKey, it.notBefore)
+			if packs != nil {
+				if cached, ok := packs.fileSnaps[snapKey]; ok {
+					it.file, it.sha, it.size = cached.file, cached.sha, cached.size
+					if err := e.packFiles(it, tmp, packs); err != nil {
+						return err
+					}
+					continue
+				}
+			}
+			snap := filepath.Join(tmp, it.app.Name+".artifact")
+			if err := snapshotArtifactFile(it.local, snap); err != nil {
+				return fmt.Errorf("%s 快照构建产物失败：%w", it.app.Name, err)
+			}
+			it.file = snap
+			if it.sha, it.size, err = zipx.FileSHA256(it.file); err != nil {
+				return err
+			}
+			if packs != nil {
+				packs.fileSnaps[snapKey] = packedFile{file: it.file, sha: it.sha, size: it.size}
 			}
 			if err := e.packFiles(it, tmp, packs); err != nil {
 				return err
@@ -655,7 +800,7 @@ func (e *Engine) packFiles(it *item, tmp string, packs *packCache) error {
 	if len(it.files) == 0 {
 		return nil
 	}
-	key := extraPackKey(it.files)
+	key := extraPackKey(it.files, it.buildKey, it.notBefore)
 	if packs != nil {
 		if cached, ok := packs.extraPacks[key]; ok {
 			it.filesTar, it.filesSHA, it.filesSize = cached.tar, cached.sha, cached.size
@@ -1015,8 +1160,8 @@ func (e *Engine) dockerCtx() context.Context {
 	return artifact.WithDockerEnv(e.ctx(), e.buildEnv())
 }
 
-// runBuilds 执行构建。built 记录本次已执行过的构建（命令、目录、环境完全相同的不再执行），值为开始时间。
-func (e *Engine) runBuilds(t *config.Target, apps []*config.App, items []*item, built map[string]time.Time) error {
+// runBuilds 执行构建。built 记录本次已执行过的构建（命令、目录、环境完全相同的不再执行），值为开始时间与工作目录。
+func (e *Engine) runBuilds(t *config.Target, apps []*config.App, items []*item, built map[string]builtStep) error {
 	steps, err := build.Plan(e.File, t, apps)
 	if err != nil {
 		return err
@@ -1036,9 +1181,12 @@ func (e *Engine) runBuilds(t *config.Target, apps []*config.App, items []*item, 
 			runner.OmitEnv = append(runner.OmitEnv, secret.AppEnv(app.Name, ref.Name))
 		}
 	}
+	targetSig := buildStepsSignature(steps)
+	var latestStart time.Time
 	for _, st := range steps {
 		key := st.Key()
-		start, done := built[key]
+		prev, done := built[key]
+		start := prev.start
 		if done {
 			e.Rep.Info("构建 %s 本次已执行过，复用产物", st.Name)
 		} else {
@@ -1056,19 +1204,46 @@ func (e *Engine) runBuilds(t *config.Target, apps []*config.App, items []*item, 
 				}
 				return err
 			}
-			built[key] = start
+			// 新的构建可能覆盖工作目录内先前构建写入的产物：失效所有同目录或嵌套目录的旧 built 缓存，杜绝跨环境复用到被覆盖的旧产物
+			curDir := normLocalPath(st.Workdir)
+			for bk, bs := range built {
+				if bk != key && (curDir == "" || bs.workdir == "" || pathsOverlap(curDir, bs.workdir)) {
+					delete(built, bk)
+				}
+			}
+			built[key] = builtStep{start: start, workdir: curDir}
 			e.Settings.CleanBuildLogs(runner.LogDir)
 			e.Rep.Info("构建完成（%s）", time.Since(start).Round(time.Second))
+		}
+		if start.After(latestStart) {
+			latestStart = start
 		}
 		for _, a := range st.Apps {
 			for _, it := range items {
 				if it.app == a {
 					it.notBefore = start
+					it.buildKey = key
 				}
 			}
 		}
 	}
+	if targetSig != "" {
+		for _, it := range items {
+			if it.buildKey == "" {
+				it.buildKey = targetSig
+				it.notBefore = latestStart
+			}
+		}
+	}
 	return nil
+}
+
+func pathsOverlap(a, b string) bool {
+	if a == b {
+		return true
+	}
+	sep := string(filepath.Separator)
+	return strings.HasPrefix(a, b+sep) || strings.HasPrefix(b, a+sep)
 }
 
 // upload 准备上传目录并上传；delta 时 Java 应用只传服务器没有的依赖和其余字节。
@@ -1154,7 +1329,7 @@ func (e *Engine) upload(s *session, items []*item, id string, gits DeployGit, tm
 					total += img.Size
 					e.Rep.Info("%-12s 镜像 %s 服务器已存在，0 字节跳过上传", it.app.Name, shortDockerDigest(img.ID))
 				} else {
-					splitRes, err := e.exportAndSplitDocker(img.Ref, img.Arch, haveDockerLayers, dtmp, dockerLayerDir, it.app.Name, !delta)
+					splitRes, err := e.exportAndSplitDocker(img, haveDockerLayers, dtmp, dockerLayerDir, it.app.Name, !delta)
 					if err != nil {
 						return nil, 0, 0, err
 					}
@@ -1245,7 +1420,7 @@ func (e *Engine) upload(s *session, items []*item, id string, gits DeployGit, tm
 							total += img.Size
 							e.Rep.Info("%-12s 镜像 %s 服务器已存在，0 字节跳过上传", it.app.Name+"/"+svc, shortDockerDigest(img.ID))
 						} else {
-							splitRes, err := e.exportAndSplitDocker(img.Ref, img.Arch, haveDockerLayers, dtmp, dockerLayerDir, it.app.Name+"-"+svc, !delta)
+							splitRes, err := e.exportAndSplitDocker(img, haveDockerLayers, dtmp, dockerLayerDir, it.app.Name+"-"+svc, !delta)
 							if err != nil {
 								return nil, 0, 0, err
 							}
@@ -1442,7 +1617,7 @@ func (e *Engine) siteDelta(it *item, rel *proto.ReleaseSpec, remote []proto.Site
 		return manifest, nil, err
 	}
 	rel.Site = manifest.remote
-	if !delta || remote == nil {
+	if !delta || remote == nil || it.localMutable {
 		return manifest, nil, nil
 	}
 	var total int64
@@ -1475,17 +1650,24 @@ func (e *Engine) siteDelta(it *item, rel *proto.ReleaseSpec, remote []proto.Site
 	return manifest, &p, nil
 }
 
-// exportAndSplitDocker 导出并增量拆分 Docker 镜像：多目标并行上传时共享同一次 docker save 归档。
-func (e *Engine) exportAndSplitDocker(imageRef, targetArch string, haveDiffIDs map[string]bool, outDir, layerDir, prefix string, full bool) (*artifact.DockerSplitResult, error) {
+// exportAndSplitDocker 导出并增量拆分 Docker 镜像：优先按不可变顶层 SaveID 导出（保留 img.Ref 作为展示元数据），多目标并行上传时共享同一次 docker save 归档。
+func (e *Engine) exportAndSplitDocker(img *dockerImageArtifact, haveDiffIDs map[string]bool, outDir, layerDir, prefix string, full bool) (*artifact.DockerSplitResult, error) {
 	dctx := e.dockerCtx()
+	saveRef := strings.TrimSpace(img.SaveID)
+	if saveRef == "" {
+		saveRef = strings.TrimSpace(img.ID)
+	}
+	if saveRef == "" {
+		saveRef = img.Ref
+	}
 	if e.dockerSave != nil {
-		tarPath, err := e.dockerSave.get(dctx, imageRef, targetArch)
+		tarPath, err := e.dockerSave.get(dctx, saveRef, img.Arch)
 		if err != nil {
 			return nil, err
 		}
-		return artifact.SplitDockerImageTar(tarPath, imageRef, targetArch, haveDiffIDs, outDir, layerDir, prefix, full)
+		return artifact.SplitDockerImageTar(tarPath, img.Ref, img.Arch, haveDiffIDs, outDir, layerDir, prefix, full)
 	}
-	return artifact.ExportAndSplitDockerImage(dctx, imageRef, targetArch, haveDiffIDs, outDir, layerDir, prefix, full)
+	return artifact.ExportAndSplitDockerImageAs(dctx, saveRef, img.Ref, img.Arch, haveDiffIDs, outDir, layerDir, prefix, full)
 }
 
 // parallelMin 小于这个大小时不开额外连接（建连接的开销比省下的时间多）。

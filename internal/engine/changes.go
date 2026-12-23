@@ -354,21 +354,28 @@ func (e *Engine) Changes(target string, names []string) ([]AppChange, error) {
 				withKeep = append(withKeep, sp)
 			}
 		}
-		// 三条查看互不相干：同时发给常驻 agent（以前一条一条等，一次预览多花两个往返）
+		// 三条查看互不相干：同时发给常驻 agent（各协程使用独立 session 包装，避免并发重连时竞争写同一 *session 字段）
+		forkSession := func() *session {
+			return &session{conn: s.conn, e: s.e, t: s.t, release: func() {}, agent: s.agent, arch: s.arch}
+		}
 		var wg sync.WaitGroup
 		var relsErr error
 		wg.Add(3)
 		safe.Go("读取线上版本", func() {
 			defer wg.Done()
-			if err := s.callData("releases", &proto.Request{Apps: specs, Detail: true}, &rels); err != nil {
+			gs := forkSession()
+			defer gs.close()
+			if err := gs.callData("releases", &proto.Request{Apps: specs, Detail: true}, &rels); err != nil {
 				relsErr = err
 			}
 		})
 		safe.Go("检查端口占用", func() {
 			defer wg.Done()
+			gs := forkSession()
+			defer gs.close()
 			// 端口有没有被别的程序占着、服务器上已有哪些 JDK 和 nginx（读不到——服务器上的组件太旧等——不影响看改动）
 			var got proto.PortCheck
-			if err := s.callData("portcheck", &proto.Request{Apps: specs}, &got); err == nil {
+			if err := gs.callData("portcheck", &proto.Request{Apps: specs}, &got); err == nil {
 				pc = &got
 			}
 		})
@@ -377,9 +384,11 @@ func (e *Engine) Changes(target string, names []string) ([]AppChange, error) {
 			if len(withKeep) == 0 {
 				return
 			}
+			gs := forkSession()
+			defer gs.close()
 			// 读不到（服务器上的 agent 太旧等）不影响看改动
 			var got []proto.KeepScan
-			if err := s.callData("keepscan", &proto.Request{Apps: withKeep}, &got); err == nil {
+			if err := gs.callData("keepscan", &proto.Request{Apps: withKeep}, &got); err == nil {
 				keeps = got
 			}
 		})

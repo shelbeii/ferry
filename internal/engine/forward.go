@@ -725,19 +725,28 @@ func (f *forward) serve() {
 }
 
 func copyTCP(a, b net.Conn) {
-	done := make(chan struct{})
+	done := make(chan struct{}, 2)
 	pipe := func(dst, src net.Conn) {
 		_, _ = io.Copy(dst, src)
 		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		}
+		done <- struct{}{}
 	}
-	go func() {
-		defer close(done)
-		pipe(a, b)
-	}()
-	pipe(b, a)
+	go pipe(a, b)
+	go pipe(b, a)
 	<-done
+	// 首方向结束后给反向短暂排空窗口；SSH 通道可能忽略 SetDeadline，超时后强制关双端避免泄漏。
+	deadline := time.Now().Add(5 * time.Second)
+	_ = a.SetReadDeadline(deadline)
+	_ = b.SetReadDeadline(deadline)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		_ = a.Close()
+		_ = b.Close()
+		<-done
+	}
 }
 
 // serveHTTP 按域名转发网站：nginx 按请求里的 Host 选网站，原样转 TCP 的话 Host 是本机的地址，只能看到默认站点。
@@ -1033,8 +1042,18 @@ func DrainForward(id string) error {
 	srv := f.httpServer
 	f.mu.Unlock()
 	if srv != nil {
-		// 立即关闭空闲的 HTTP/1.1 连接，在途响应完成后不再复用连接。
+		// Shutdown 立即停止监听并关闭所有空闲 HTTP/1.1 Keep-Alive 连接，同时等待在途响应完成。
 		srv.SetKeepAlivesEnabled(false)
+		if empty {
+			f.close()
+			return nil
+		}
+		safe.Go("排空网站转发", func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			_ = srv.Shutdown(ctx)
+		})
+		return nil
 	}
 	if empty {
 		f.close()

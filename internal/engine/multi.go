@@ -611,10 +611,11 @@ func healthyPlans(plans []*targetPlan) []*targetPlan {
 	return out
 }
 
-// packCache 多台服务器部署同一份本地目录或附带文件时，避免重复打包与重复算 SHA256。
+// packCache 多台服务器部署同一份本地目录、单文件产物快照或附带文件时，避免重复打包/快照与重复算 SHA256。
 type packCache struct {
 	dirPacks   map[string]packedDir
 	extraPacks map[string]packedExtra
+	fileSnaps  map[string]packedFile
 }
 
 type packedDir struct {
@@ -631,19 +632,31 @@ type packedExtra struct {
 	count int
 }
 
+type packedFile struct {
+	file string
+	sha  string
+	size int64
+}
+
 func newPackCache() *packCache {
 	return &packCache{
 		dirPacks:   map[string]packedDir{},
 		extraPacks: map[string]packedExtra{},
+		fileSnaps:  map[string]packedFile{},
 	}
 }
 
-func dirPackKey(kind, local string, excludes, execs []string) string {
-	return kind + "|" + local + "|" + strings.Join(excludes, ",") + "|" + strings.Join(execs, ",")
+func fileSnapKey(local, buildKey string, notBefore time.Time) string {
+	return fmt.Sprintf("%s|%s|%d", local, buildKey, notBefore.UnixNano())
 }
 
-func extraPackKey(files []artifact.ExtraFile) string {
+func dirPackKey(kind, local string, excludes, execs []string, buildKey string, notBefore time.Time) string {
+	return fmt.Sprintf("%s|%s|%s|%s|%s|%d", kind, local, strings.Join(excludes, ","), strings.Join(execs, ","), buildKey, notBefore.UnixNano())
+}
+
+func extraPackKey(files []artifact.ExtraFile, buildKey string, notBefore time.Time) string {
 	var b strings.Builder
+	fmt.Fprintf(&b, "%s|%d|", buildKey, notBefore.UnixNano())
 	for _, f := range files {
 		fmt.Fprintf(&b, "%s->%s:%v;", f.Local, f.To, f.Exec)
 	}
@@ -676,13 +689,20 @@ func (c *dockerSaveCache) get(ctx context.Context, imageRef, targetArch string) 
 		ent = &dockerSaveEntry{done: make(chan struct{})}
 		c.m[key] = ent
 		c.mu.Unlock()
-		sum := sha256.Sum256([]byte(key))
-		tarPath := filepath.Join(c.dir, "docker-save-"+hex.EncodeToString(sum[:8])+".tar")
-		ent.err = artifact.SaveDockerImageTar(ctx, imageRef, targetArch, tarPath)
-		if ent.err == nil {
-			ent.path = tarPath
-		}
-		close(ent.done)
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					ent.err = fmt.Errorf("导出镜像异常：%v", r)
+				}
+				close(ent.done)
+			}()
+			sum := sha256.Sum256([]byte(key))
+			tarPath := filepath.Join(c.dir, "docker-save-"+hex.EncodeToString(sum[:8])+".tar")
+			ent.err = artifact.SaveDockerImageTar(ctx, imageRef, targetArch, tarPath)
+			if ent.err == nil {
+				ent.path = tarPath
+			}
+		}()
 		return ent.path, ent.err
 	}
 	c.mu.Unlock()

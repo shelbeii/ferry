@@ -212,7 +212,9 @@ func addRemoteZIPEntry(ctx context.Context, s *sftp.Client, z *zip.Writer, src, 
 		return err
 	}
 	if !info.IsDir() {
-		progress(name)
+		if progress != nil {
+			progress(name)
+		}
 		in, err := s.Open(src)
 		if err != nil {
 			return err
@@ -313,7 +315,9 @@ func extractRemoteArchive(ctx context.Context, s *sftp.Client, src, dst string, 
 		if err := s.MkdirAll(path.Dir(out)); err != nil {
 			return err
 		}
-		progress(name)
+		if progress != nil {
+			progress(name)
+		}
 		f, err := s.OpenFile(out, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
 		if err != nil {
 			return err

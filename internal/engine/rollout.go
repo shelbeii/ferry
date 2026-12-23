@@ -350,23 +350,31 @@ func (e *Engine) switchAllWithMulti(plans []*targetPlan, multiTarget bool, ups [
 			}
 		case bi == canaryBatchIdx && bi < len(batches)-1:
 			left := rest(plans, batches[bi+1:])
-			if failedIdx, err := e.canaryGate(plans, tried, left, rp, id); err != nil {
-				if failedIdx >= 0 {
-					if reports[failedIdx] == nil {
-						reports[failedIdx] = &DeployReport{Target: plans[failedIdx].t.Name, Release: id}
-					}
-					reports[failedIdx].Error = err.Error()
-					e.emitTargetState(plans[failedIdx].t.Name, "failed", err.Error())
+			var canaryOK []int
+			for _, idx := range tried {
+				if errs[idx] == nil {
+					canaryOK = append(canaryOK, idx)
 				}
-				if failedIdx >= 0 && rp.cont() && e.allowFailedCanary(err, left) {
-					allFailed = append(allFailed, plans[failedIdx].t.Name)
-					if firstAllErr == nil {
-						firstAllErr = err
+			}
+			if len(canaryOK) > 0 {
+				if failedIdx, err := e.canaryGate(plans, canaryOK, left, rp, id); err != nil {
+					if failedIdx >= 0 {
+						if reports[failedIdx] == nil {
+							reports[failedIdx] = &DeployReport{Target: plans[failedIdx].t.Name, Release: id}
+						}
+						reports[failedIdx].Error = err.Error()
+						e.emitTargetState(plans[failedIdx].t.Name, "failed", err.Error())
 					}
-					e.Rep.Warn("%v，已确认继续部署：%s", err, strings.Join(left, "、"))
-					continue
+					if failedIdx >= 0 && rp.cont() && e.allowFailedCanary(err, left) {
+						allFailed = append(allFailed, plans[failedIdx].t.Name)
+						if firstAllErr == nil {
+							firstAllErr = err
+						}
+						e.Rep.Warn("%v，已确认继续部署：%s", err, strings.Join(left, "、"))
+						continue
+					}
+					stop, head = err, "先发的之后停下了"
 				}
-				stop, head = err, "先发的之后停下了"
 			}
 		}
 		if stop == nil {
@@ -991,6 +999,9 @@ func (e *Engine) canaryGate(plans []*targetPlan, first []int, left []string, rp 
 		for {
 			for _, i := range first {
 				if p := healthOf(e, plans[i], id); p != "" {
+					if e.ctx().Err() != nil {
+						return -1, ErrCanceled
+					}
 					return i, fmt.Errorf("%s 观察期间出了问题：%s", plans[i].t.Name, p)
 				}
 			}
@@ -1007,9 +1018,15 @@ func (e *Engine) canaryGate(plans []*targetPlan, first []int, left []string, rp 
 		note = "，观察了 " + humanDuration(rp.observe) + "，一直正常"
 		e.Rep.Info("%s 观察结束%s", who, note)
 	}
+	if e.ctx().Err() != nil {
+		return -1, ErrCanceled
+	}
 	q := fmt.Sprintf("先发的 %s 已上线%s。继续部署剩下的 %s？", who, note, strings.Join(left, "、"))
 	if a, ok := e.Rep.(Asker); ok {
 		if yes, asked := a.Ask(q); asked {
+			if e.ctx().Err() != nil {
+				return -1, ErrCanceled
+			}
 			if !yes {
 				return -1, errCanaryStopped
 			}
@@ -1017,11 +1034,20 @@ func (e *Engine) canaryGate(plans []*targetPlan, first []int, left []string, rp 
 		}
 	}
 	if e.Yes {
+		if e.ctx().Err() != nil {
+			return -1, ErrCanceled
+		}
 		e.Rep.Info("先发的 %s 已上线%s，接着部署剩下的（--yes 不暂停）", who, note)
 		return -1, nil
 	}
 	if !e.Rep.Confirm(q) {
+		if e.ctx().Err() != nil {
+			return -1, ErrCanceled
+		}
 		return -1, errCanaryStopped
+	}
+	if e.ctx().Err() != nil {
+		return -1, ErrCanceled
 	}
 	return -1, nil
 }
@@ -1086,15 +1112,19 @@ func (e *Engine) revertSwitchedWithMulti(plans []*targetPlan, multiTarget bool, 
 	if useMulti {
 		prog = &mergedProgress{rep: e.Rep, done: make([]int64, len(todo)), total: make([]int64, len(todo))}
 	}
+	revCtx, revCancel := context.WithTimeout(context.WithoutCancel(e.ctx()), 5*time.Minute)
+	defer revCancel()
 	for idx, i := range todo {
 		wg.Add(1)
 		go func(idx, i int) {
 			defer wg.Done()
-			ec := e
+			cp := *e
+			cp.Ctx = revCtx
 			if useMulti {
-				cp := *e
 				cp.Rep = &targetReporter{Reporter: e.Rep, target: plans[i].t.Name, prog: prog, i: idx}
-				ec = &cp
+			}
+			ec := &cp
+			if plans[i].s != nil {
 				defer plans[i].s.useEngine(&cp)()
 			}
 			r := reports[i]
@@ -1243,6 +1273,10 @@ func (e *Engine) revertTarget(p *targetPlan, r *DeployReport, rep Reporter) []st
 			continue
 		}
 		rep.Info("回滚 %s 到 %s", a.App, to)
+		if p.s == nil {
+			fail("连接不可用，无法执行自动回滚")
+			continue
+		}
 		expected := r.Release
 		var out proto.AppOutcome
 		if err := rollbackApp(p.s, "rollback", &proto.Request{Apps: []proto.AppSpec{sp}, To: to, ExpectCurrent: &expected}, &out); err != nil {

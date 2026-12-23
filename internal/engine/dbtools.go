@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -25,6 +26,13 @@ const (
 	mysqlShellModernVersion = "8.4.10"
 	mysqlShellLegacyVersion = "8.0.42"
 )
+
+// mysqlShellSHA256 官方 cdn.mysql.com 发行归档的固定 SHA-256 校验值（防止镜像投毒或传输损坏）。
+var mysqlShellSHA256 = map[string]string{
+	"mysql-shell-8.4.10-linux-glibc2.28-x86-64bit.tar.gz": "b73c90f5e5c5e40b6bfc203eb829a7b5f8c9dc3c3185d4caf74fa9bf41d7a169",
+	"mysql-shell-8.4.10-linux-glibc2.28-arm-64bit.tar.gz": "2b40d0310829b7362a1dcfc04b9a9db953744628a37c512423e88627b6edfdb7",
+	"mysql-shell-8.0.42-linux-glibc2.17-x86-64bit.tar.gz": "576c94133074fa6d9f7b2693f8ae2cacfcdbe30976f4f78c89604e001518d3f7",
+}
 
 var reGlibcVersion = regexp.MustCompile(`(\d+)\.(\d+)\s*$`)
 
@@ -117,14 +125,18 @@ func (e *Engine) installMySQLShellBinary(target string) error {
 	if err != nil {
 		return err
 	}
+	wantSHA := mysqlShellSHA256[file]
+	if wantSHA == "" {
+		return fmt.Errorf("缺少 %s 的官方 SHA-256 校验值，无法安全安装该架构/glibc 组合的 MySQL Shell 通用包", file)
+	}
 
 	cacheDir := appdir.SubDir("dbtools")
 	localPath := filepath.Join(cacheDir, file)
-	if cachedGzipOK(localPath) {
-		e.Rep.Step("复用本机已缓存的 %s", file)
+	if cachedFileSHA256OK(localPath, wantSHA) {
+		e.Rep.Step("复用本机已缓存并校验通过的 %s", file)
 	} else {
 		e.Rep.Step("在本机下载 %s（支持复用 MySQL 镜像源）", file)
-		if err := e.downloadDBTool(ctx, urls, localPath, file); err != nil {
+		if err := e.downloadDBTool(ctx, urls, localPath, file, wantSHA); err != nil {
 			return err
 		}
 	}
@@ -202,7 +214,26 @@ func cachedGzipOK(p string) bool {
 	return err == nil && magic[0] == 0x1f && magic[1] == 0x8b
 }
 
-func (e *Engine) downloadDBTool(ctx context.Context, urls []string, dst, label string) error {
+func cachedFileSHA256OK(p, wantSHA string) bool {
+	if wantSHA == "" || !cachedGzipOK(p) {
+		return false
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return false
+	}
+	return strings.EqualFold(hex.EncodeToString(h.Sum(nil)), wantSHA)
+}
+
+func (e *Engine) downloadDBTool(ctx context.Context, urls []string, dst, label, wantSHA string) error {
+	if wantSHA == "" {
+		return fmt.Errorf("缺少 %s 的 SHA-256 校验值，拒绝下载未校验文件", label)
+	}
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
@@ -211,7 +242,7 @@ func (e *Engine) downloadDBTool(ctx context.Context, urls []string, dst, label s
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		err := fetchGzipTo(ctx, u, dst, func(done, total int64) {
+		err := fetchGzipTo(ctx, u, dst, wantSHA, func(done, total int64) {
 			e.Rep.Progress("下载 "+label, done, total)
 		})
 		if err == nil {
@@ -225,7 +256,10 @@ func (e *Engine) downloadDBTool(ctx context.Context, urls []string, dst, label s
 	return fmt.Errorf("下载 %s 失败（可在「设置 → 运行环境」配置 MySQL 镜像源）：%s", label, strings.Join(errs, "；"))
 }
 
-func fetchGzipTo(ctx context.Context, u, dst string, progress func(done, total int64)) error {
+func fetchGzipTo(ctx context.Context, u, dst, wantSHA string, progress func(done, total int64)) error {
+	if wantSHA == "" {
+		return errors.New("缺少 SHA-256 校验值")
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return err
@@ -239,11 +273,17 @@ func fetchGzipTo(ctx context.Context, u, dst string, progress func(done, total i
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	part := dst + ".part"
-	f, err := os.Create(part)
+	f, err := os.CreateTemp(filepath.Dir(dst), "."+filepath.Base(dst)+".part-*")
 	if err != nil {
 		return err
 	}
+	part := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(part)
+		}
+	}()
 	total := resp.ContentLength
 	if total < 0 {
 		total = 0
@@ -253,6 +293,7 @@ func fetchGzipTo(ctx context.Context, u, dst string, progress func(done, total i
 	buf := make([]byte, 256<<10)
 	var first2 [2]byte
 	haveHeader := 0
+	h := sha256.New()
 	for {
 		n, rerr := resp.Body.Read(buf)
 		if n > 0 {
@@ -260,9 +301,9 @@ func fetchGzipTo(ctx context.Context, u, dst string, progress func(done, total i
 				copied := copy(first2[haveHeader:], buf[:n])
 				haveHeader += copied
 			}
+			_, _ = h.Write(buf[:n])
 			if _, werr := f.Write(buf[:n]); werr != nil {
-				f.Close()
-				os.Remove(part)
+				_ = f.Close()
 				return werr
 			}
 			done += int64(n)
@@ -275,8 +316,7 @@ func fetchGzipTo(ctx context.Context, u, dst string, progress func(done, total i
 			break
 		}
 		if rerr != nil {
-			f.Close()
-			os.Remove(part)
+			_ = f.Close()
 			return rerr
 		}
 	}
@@ -284,15 +324,20 @@ func fetchGzipTo(ctx context.Context, u, dst string, progress func(done, total i
 		progress(done, total)
 	}
 	if err := f.Close(); err != nil {
-		os.Remove(part)
 		return err
 	}
 	if haveHeader < 2 || first2[0] != 0x1f || first2[1] != 0x8b {
-		os.Remove(part)
 		return errors.New("下载到的不是有效的 tar.gz 压缩包")
 	}
-	_ = os.Remove(dst)
-	return os.Rename(part, dst)
+	gotSHA := hex.EncodeToString(h.Sum(nil))
+	if !strings.EqualFold(gotSHA, wantSHA) {
+		return fmt.Errorf("SHA-256 校验失败（实际 %s，预期 %s）", gotSHA[:min(len(gotSHA), 12)], wantSHA[:min(len(wantSHA), 12)])
+	}
+	if err := os.Rename(part, dst); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 // prepareUserAgent 在普通 SSH 用户（无 root/sudo）的家目录下准备对应架构的 ferry-agent，
