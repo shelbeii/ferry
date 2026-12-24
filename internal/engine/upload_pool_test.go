@@ -151,6 +151,76 @@ func TestConnUploadPoolReuseIdleAndPorts(t *testing.T) {
 	}
 }
 
+// TestEnrichSSHReportRecognizesCurrentConnUploadAndSpeedExtras 验证当前连接的并行上传与网络测速辅助连接
+// 通过真实 enrichSSHReport 路径能直接归类为 ferry-pool（本机 Ferry），不会误落入「同 IP 其他设备」或「本机其他进程」。
+func TestEnrichSSHReportRecognizesCurrentConnUploadAndSpeedExtras(t *testing.T) {
+	addr, key := startTinySSH(t)
+	dial := func() *remote.Client {
+		c, err := remote.Dial(remote.Options{
+			Host:     "127.0.0.1",
+			Port:     addr.Port,
+			User:     "root",
+			Auth:     "password",
+			Password: func() (string, error) { return "p", nil },
+			HostKey:  ssh.FingerprintSHA256(key),
+			Timeout:  3 * time.Second,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		return c
+	}
+
+	primary := dial()
+	upEx := dial()
+	spEx := dial()
+
+	cn := &conn{c: primary, uploadPoolIdle: time.Minute}
+	defer cn.closeUploadPool()
+	cn.trackUploadExtra(upEx)
+	cn.releaseUploadExtra(upEx, true)
+	cn.trackSpeedExtra(spEx)
+	defer cn.untrackSpeedExtras([]*remote.Client{spEx})
+
+	// 即使本机 TCP 反查返回空表，只要端口已登记在当前连接的 uploadPool / speedActive，仍应准确归类为 ferry-pool
+	origLookup := localTCPLookup
+	localTCPLookup = func(string, int) (map[int]localTCPProc, bool) {
+		return map[int]localTCPProc{}, true
+	}
+	t.Cleanup(func() { localTCPLookup = origLookup })
+
+	s := &session{conn: cn}
+	rep := &SSHReport{
+		Priv: "root",
+		Me:   "root",
+		Now:  time.Now().Unix(),
+		Sessions: []SSHSession{
+			{PID: 100, User: "root", From: "10.92.2.1", FromPort: primary.LocalPort(), Kind: "ferry", Self: true},
+			{PID: 200, User: "root", From: "10.92.2.1", FromPort: upEx.LocalPort(), Kind: "sftp", Kick: true},
+			{PID: 300, User: "root", From: "10.92.2.1", FromPort: spEx.LocalPort(), Kind: "sftp", Kick: true},
+		},
+	}
+	enrichSSHReport(s, rep, map[int]int{})
+
+	by := map[int]SSHSession{}
+	for _, item := range rep.Sessions {
+		by[item.PID] = item
+	}
+	if got := by[200]; got.Origin != "ferry-pool" || got.OriginLabel != "本机 Ferry（并行上传）" {
+		t.Fatalf("当前连接的并行上传连接归属识别错误：%+v", got)
+	}
+	if got := by[300]; got.Origin != "ferry-pool" || got.OriginLabel != "本机 Ferry（网络测速）" {
+		t.Fatalf("当前连接的网络测速连接归属识别错误：%+v", got)
+	}
+
+	// untrackSpeedExtras 后端口应立即移除
+	cn.untrackSpeedExtras([]*remote.Client{spEx})
+	if ports := cn.speedExtraLocalPorts(); len(ports) != 0 {
+		t.Fatalf("untrackSpeedExtras 后不应残留测速端口：%v", ports)
+	}
+}
+
 func TestCompressAgentZstdAndGzip(t *testing.T) {
 	// 若本机已构建真实 agent 二进制则直接实测，否则使用可压缩载荷验证往返正确性
 	var raw []byte

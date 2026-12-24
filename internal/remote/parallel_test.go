@@ -164,7 +164,41 @@ func startTestSFTPServer(t *testing.T, oneWayDelay time.Duration, sharedBW float
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { ln.Close() })
+
+	var (
+		connMu   sync.Mutex
+		conns    = map[net.Conn]struct{}{}
+		closed   bool
+		activeWG sync.WaitGroup
+	)
+	trackConn := func(c net.Conn) bool {
+		connMu.Lock()
+		defer connMu.Unlock()
+		if closed {
+			return false
+		}
+		conns[c] = struct{}{}
+		return true
+	}
+	untrackConn := func(c net.Conn) {
+		connMu.Lock()
+		delete(conns, c)
+		connMu.Unlock()
+	}
+	t.Cleanup(func() {
+		ln.Close()
+		connMu.Lock()
+		closed = true
+		list := make([]net.Conn, 0, len(conns))
+		for c := range conns {
+			list = append(list, c)
+		}
+		connMu.Unlock()
+		for _, c := range list {
+			_ = c.Close()
+		}
+		activeWG.Wait()
+	})
 
 	var tb *tokenBucket
 	if sharedBW > 0 {
@@ -172,10 +206,18 @@ func startTestSFTPServer(t *testing.T, oneWayDelay time.Duration, sharedBW float
 	}
 
 	serveConn := func(raw net.Conn) {
+		defer activeWG.Done()
+		defer untrackConn(raw)
 		defer raw.Close()
 		var nc net.Conn = raw
 		if oneWayDelay > 0 || tb != nil {
 			a, b := net.Pipe()
+			if !trackConn(a) {
+				a.Close()
+				b.Close()
+				return
+			}
+			defer untrackConn(a)
 			go relayPipe(b, raw, oneWayDelay, tb)
 			go relayPipe(raw, b, oneWayDelay, nil)
 			nc = a
@@ -187,6 +229,8 @@ func startTestSFTPServer(t *testing.T, oneWayDelay time.Duration, sharedBW float
 		}
 		defer sc.Close()
 		go ssh.DiscardRequests(reqs)
+		var chWG sync.WaitGroup
+		defer chWG.Wait()
 		for newCh := range chans {
 			if newCh.ChannelType() != "session" {
 				newCh.Reject(ssh.UnknownChannelType, "")
@@ -196,7 +240,9 @@ func startTestSFTPServer(t *testing.T, oneWayDelay time.Duration, sharedBW float
 			if err != nil {
 				continue
 			}
+			chWG.Add(1)
 			go func(ch ssh.Channel, reqs <-chan *ssh.Request) {
+				defer chWG.Done()
 				defer ch.Close()
 				for req := range reqs {
 					if req.Type == "subsystem" && len(req.Payload) >= 4 && string(req.Payload[4:]) == "sftp" {
@@ -221,6 +267,11 @@ func startTestSFTPServer(t *testing.T, oneWayDelay time.Duration, sharedBW float
 			if err != nil {
 				return
 			}
+			if !trackConn(nc) {
+				nc.Close()
+				continue
+			}
+			activeWG.Add(1)
 			go serveConn(nc)
 		}
 	}()
@@ -775,5 +826,66 @@ func TestUploadParallelProgressStrictlyMonotonicAndSerialized(t *testing.T) {
 	}
 	if gotSHA := fileSHA256(t, filepath.Join(srv.dir, "monotonic.bin")); gotSHA != wantSHA {
 		t.Fatalf("SHA256 不一致：got=%s want=%s", gotSHA, wantSHA)
+	}
+}
+
+// TestUploadParallelCancelClosesExtrasGracefullyWithoutRST 验证慢速链路上中途取消多路并行上传时，
+// 全部额外连接均通过可靠 TCP FIN 优雅关闭（零 SetLinger(0) RST），服务端不残留僵尸 SSH/SFTP 会话且取消响应迅速。
+func TestUploadParallelCancelClosesExtrasGracefullyWithoutRST(t *testing.T) {
+	srv, activeConns, activeSFTP, rstCount := startTrackingSFTPServer(t, 15*time.Millisecond, 256<<10)
+	primary, err := srv.dial(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer primary.Close()
+
+	var extras []*Client
+	for range 5 {
+		c, err := srv.dial(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		extras = append(extras, c)
+	}
+
+	const size = 18 << 20
+	local, _ := writeRandomFile(t, t.TempDir(), "cancel-clean.bin", size)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var (
+		canceled atomic.Bool
+		cancelAt time.Time
+	)
+	err = UploadParallelWithOptions(ctx, primary, UploadOptions{
+		Extra:      extras,
+		MaxStreams: 8,
+		DialExtra:  srv.dial,
+		OnExtraDone: func(c *Client, _ bool) {
+			_ = c.Close()
+		},
+	}, []UploadItem{{Local: local, Remote: "cancel-clean.bin", Mode: 0o644, Size: size}}, nil, func(done int64, _ string) {
+		if done >= 256<<10 && canceled.CompareAndSwap(false, true) {
+			cancelAt = time.Now()
+			cancel()
+		}
+	})
+	if !canceled.Load() {
+		t.Fatalf("未触发中途取消（err=%v）", err)
+	}
+	if !errors.Is(err, ErrCanceled) {
+		t.Fatalf("取消上传应返回 ErrCanceled，实际：%v", err)
+	}
+	if d := time.Since(cancelAt); d > 2*time.Second {
+		t.Fatalf("取消并行上传耗时过长：%v", d)
+	}
+	if !primary.Alive() {
+		t.Fatal("取消上传不应断开底层共享主 SSH 连接")
+	}
+	waitZeroOrTarget(t, "取消上传后服务端连接数（仅剩 primary）", activeConns, 1, 3*time.Second)
+	waitZeroOrTarget(t, "取消上传后服务端 SFTP 数", activeSFTP, 0, 3*time.Second)
+	if got := rstCount.Load(); got != 0 {
+		t.Fatalf("取消并行上传关闭额外连接时不应发送 SetLinger(0) RST（实际检测到 %d 次 RST）", got)
 	}
 }

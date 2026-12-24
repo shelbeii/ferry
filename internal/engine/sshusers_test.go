@@ -220,6 +220,8 @@ func TestEnrichSSHReportAttribution(t *testing.T) {
 			{PID: 100, User: "root", From: "172.21.106.3", FromPort: 58338, Kind: "ferry", Self: true, Kick: false},
 			{PID: 200, User: "root", From: "172.21.106.3", FromPort: 59319, Kind: "ferry", Kick: true},
 			{PID: 250, User: "root", From: "172.21.106.3", FromPort: 59400, Kind: "sftp", Kick: true},
+			{PID: 260, User: "root", From: "172.21.106.3", FromPort: 59401, Kind: "sftp", Kick: true},
+			{PID: 270, User: "root", From: "172.21.106.3", FromPort: 59402, Kind: "sftp", Kick: true},
 			{PID: 300, User: "root", From: "172.21.106.3", FromPort: 55763, Kind: "terminal", Kick: true},
 			{PID: 350, User: "root", From: "172.21.106.3", FromPort: 55800, Kind: "ferry", Kick: true},
 			{PID: 400, User: "root", From: "172.21.106.3", FromPort: 60111, Kind: "terminal", Kick: true},
@@ -227,12 +229,14 @@ func TestEnrichSSHReportAttribution(t *testing.T) {
 		},
 	}
 	enrichSSHReportWith(enrichInput{
-		CurrentConn:    curConn,
-		CurrentRef:     "gztunnel / 172.22.18.28-集群版",
-		SelfLocalPort:  58338,
-		SelfExtraPorts: []int{59400},
-		RemoteIP:       "172.22.18.28",
-		RemotePort:     22,
+		CurrentConn:     curConn,
+		CurrentRef:      "gztunnel / 172.22.18.28-集群版",
+		SelfLocalPort:   58338,
+		SelfExtraPorts:  []int{59400},
+		SelfUploadPorts: []int{59401},
+		SelfSpeedPorts:  []int{59402},
+		RemoteIP:        "172.22.18.28",
+		RemotePort:      22,
 		PoolSnaps: []poolConnSnap{
 			{
 				Conn:        otherConn,
@@ -269,6 +273,12 @@ func TestEnrichSSHReportAttribution(t *testing.T) {
 	}
 	if s := by[250]; s.Origin != "ferry-pool" || !strings.Contains(s.OriginLabel, "并发扩展") {
 		t.Errorf("ferry-pool extra: %+v", s)
+	}
+	if s := by[260]; s.Origin != "ferry-pool" || !strings.Contains(s.OriginLabel, "并行上传") {
+		t.Errorf("ferry-pool upload extra: %+v", s)
+	}
+	if s := by[270]; s.Origin != "ferry-pool" || !strings.Contains(s.OriginLabel, "网络测速") {
+		t.Errorf("ferry-pool speedtest extra: %+v", s)
 	}
 	if s := by[300]; s.Origin != "local-proc" || s.OriginLabel != "本机 · goland64.exe" || s.LocalPID != 7788 {
 		t.Errorf("local-proc ide: %+v", s)
