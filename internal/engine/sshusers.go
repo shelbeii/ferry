@@ -240,44 +240,52 @@ func enrichSSHReport(s *session, rep *SSHReport, descToTop map[int]int) {
 	remoteIP, remotePort := "", 0
 	selfLocalPort := 0
 	hostFP := ""
-	var selfExtraPorts []int
+	var selfExtraPorts, selfUploadPorts, selfSpeedPorts []int
 	if s.c != nil {
 		remoteIP, remotePort = s.c.RemoteAddr()
 		selfLocalPort = s.c.LocalPort()
 		hostFP = s.c.HostFingerprint
 		selfExtraPorts = s.c.ExtraLocalPorts()
 	}
+	if s.conn != nil {
+		selfUploadPorts = s.conn.uploadExtraLocalPorts()
+		selfSpeedPorts = s.conn.speedExtraLocalPorts()
+	}
 	var poolSnaps []poolConnSnap
 	if s.e != nil && s.e.Pool != nil {
 		poolSnaps = s.e.Pool.snapshotForServer(hostFP, remoteIP, remotePort)
 	}
 	enrichSSHReportWith(enrichInput{
-		CurrentConn:    s.conn,
-		CurrentRef:     currentSessionRefLabel(s),
-		SelfLocalPort:  selfLocalPort,
-		SelfExtraPorts: selfExtraPorts,
-		RemoteIP:       remoteIP,
-		RemotePort:     remotePort,
-		PoolSnaps:      poolSnaps,
-		DescToTop:      descToTop,
-		LocalPID:       os.Getpid(),
-		LocalProcName:  selfProcessName(),
-		LookupTCP:      localTCPLookup,
+		CurrentConn:     s.conn,
+		CurrentRef:      currentSessionRefLabel(s),
+		SelfLocalPort:   selfLocalPort,
+		SelfExtraPorts:  selfExtraPorts,
+		SelfUploadPorts: selfUploadPorts,
+		SelfSpeedPorts:  selfSpeedPorts,
+		RemoteIP:        remoteIP,
+		RemotePort:      remotePort,
+		PoolSnaps:       poolSnaps,
+		DescToTop:       descToTop,
+		LocalPID:        os.Getpid(),
+		LocalProcName:   selfProcessName(),
+		LookupTCP:       localTCPLookup,
 	}, rep)
 }
 
 type enrichInput struct {
-	CurrentConn    *conn
-	CurrentRef     string
-	SelfLocalPort  int
-	SelfExtraPorts []int
-	RemoteIP       string
-	RemotePort     int
-	PoolSnaps      []poolConnSnap
-	DescToTop      map[int]int
-	LocalPID       int
-	LocalProcName  string
-	LookupTCP      func(remoteIP string, remotePort int) (map[int]localTCPProc, bool)
+	CurrentConn     *conn
+	CurrentRef      string
+	SelfLocalPort   int
+	SelfExtraPorts  []int
+	SelfUploadPorts []int
+	SelfSpeedPorts  []int
+	RemoteIP        string
+	RemotePort      int
+	PoolSnaps       []poolConnSnap
+	DescToTop       map[int]int
+	LocalPID        int
+	LocalProcName   string
+	LookupTCP       func(remoteIP string, remotePort int) (map[int]localTCPProc, bool)
 }
 
 func enrichSSHReportWith(in enrichInput, rep *SSHReport) {
@@ -324,6 +332,34 @@ func enrichSSHReportWith(in enrichInput, rep *SSHReport) {
 				ss.OriginDetail = fmt.Sprintf("当前连接（%s）因会话数达到服务器上限自动扩展的并发连接（本机 PID %d）", in.CurrentRef, in.LocalPID)
 			} else {
 				ss.OriginDetail = fmt.Sprintf("本机 Ferry 因会话数达到上限自动扩展的并发连接（本机 PID %d）", in.LocalPID)
+			}
+			ss.LocalPID = in.LocalPID
+			ss.LocalProcess = in.LocalProcName
+			continue
+		}
+
+		// 当前连接的并行上传辅助连接（活跃中或 60 秒短时复用缓存中）
+		if !natTranslated && sameIP && ss.FromPort > 0 && slices.Contains(in.SelfUploadPorts, ss.FromPort) {
+			ss.Origin = "ferry-pool"
+			ss.OriginLabel = "本机 Ferry（并行上传）"
+			if in.CurrentRef != "" {
+				ss.OriginDetail = fmt.Sprintf("当前连接（%s）用于多路并行上传或短时复用的辅助连接（本机 PID %d，空闲 60 秒自动关闭）", in.CurrentRef, in.LocalPID)
+			} else {
+				ss.OriginDetail = fmt.Sprintf("本机 Ferry 用于多路并行上传或短时复用的辅助连接（本机 PID %d，空闲 60 秒自动关闭）", in.LocalPID)
+			}
+			ss.LocalPID = in.LocalPID
+			ss.LocalProcess = in.LocalProcName
+			continue
+		}
+
+		// 当前连接正在进行网络测速的临时连接
+		if !natTranslated && sameIP && ss.FromPort > 0 && slices.Contains(in.SelfSpeedPorts, ss.FromPort) {
+			ss.Origin = "ferry-pool"
+			ss.OriginLabel = "本机 Ferry（网络测速）"
+			if in.CurrentRef != "" {
+				ss.OriginDetail = fmt.Sprintf("当前连接（%s）正在进行网络测速的临时连接（本机 PID %d，测速结束自动关闭）", in.CurrentRef, in.LocalPID)
+			} else {
+				ss.OriginDetail = fmt.Sprintf("本机 Ferry 正在进行网络测速的临时连接（本机 PID %d，测速结束自动关闭）", in.LocalPID)
 			}
 			ss.LocalPID = in.LocalPID
 			ss.LocalProcess = in.LocalProcName

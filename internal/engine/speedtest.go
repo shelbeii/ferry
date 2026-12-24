@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"sync"
 	"time"
 
 	"github.com/captain/ferry/internal/proto"
@@ -34,10 +35,28 @@ func (e *Engine) SpeedTest(target string, p SpeedTestParams) (*proto.SpeedTestRe
 
 		opts := s.opts
 		opts.OnNewHostKey = nil // 主连接已完成主机公钥校验
-		var dialFn func(context.Context) (*remote.Client, error)
+		var (
+			dialedMu sync.Mutex
+			dialed   []*remote.Client
+			dialFn   func(context.Context) (*remote.Client, error)
+		)
+		defer func() {
+			dialedMu.Lock()
+			list := dialed
+			dialedMu.Unlock()
+			s.conn.untrackSpeedExtras(list)
+		}()
 		if opts.Host != "" {
 			dialFn = func(ctx context.Context) (*remote.Client, error) {
-				return remote.DialContext(ctx, opts)
+				c, err := remote.DialContext(ctx, opts)
+				if err != nil {
+					return nil, err
+				}
+				dialedMu.Lock()
+				dialed = append(dialed, c)
+				dialedMu.Unlock()
+				s.conn.trackSpeedExtra(c)
+				return c, nil
 			}
 		}
 

@@ -934,6 +934,9 @@ func (p *Pool) snapshotForServer(hostFingerprint, remoteIP string, remotePort in
 		if up := ent.cn.uploadExtraLocalPorts(); len(up) > 0 {
 			extraPorts = append(append([]int(nil), extraPorts...), up...)
 		}
+		if sp := ent.cn.speedExtraLocalPorts(); len(sp) > 0 {
+			extraPorts = append(append([]int(nil), extraPorts...), sp...)
+		}
 		out = append(out, poolConnSnap{
 			Conn:            ent.cn,
 			Label:           ent.cn.label,

@@ -82,6 +82,7 @@ type conn struct {
 	uploadPoolTimer *time.Timer
 	uploadPoolIdle  time.Duration
 	uploadActive    map[*remote.Client]struct{}
+	speedActive     map[*remote.Client]struct{}
 }
 
 const (
@@ -240,6 +241,52 @@ func (c *conn) uploadExtraLocalPorts() []int {
 		}
 	}
 	for cl := range c.uploadActive {
+		if cl != nil && cl.Alive() {
+			if p := cl.LocalPort(); p > 0 {
+				ports = append(ports, p)
+			}
+		}
+	}
+	return ports
+}
+
+// trackSpeedExtra 登记正在执行网络测速的临时连接（供 ferry who 识别为 ferry-pool）。
+func (c *conn) trackSpeedExtra(cl *remote.Client) {
+	if c == nil || cl == nil {
+		return
+	}
+	c.uploadPoolMu.Lock()
+	if c.speedActive == nil {
+		c.speedActive = map[*remote.Client]struct{}{}
+	}
+	c.speedActive[cl] = struct{}{}
+	c.uploadPoolMu.Unlock()
+}
+
+// untrackSpeedExtras 测速结束后移除临时连接登记。
+func (c *conn) untrackSpeedExtras(list []*remote.Client) {
+	if c == nil || len(list) == 0 {
+		return
+	}
+	c.uploadPoolMu.Lock()
+	for _, cl := range list {
+		delete(c.speedActive, cl)
+	}
+	c.uploadPoolMu.Unlock()
+}
+
+// speedExtraLocalPorts 返回正在测速的临时连接的本机源端口（供 ferry who 归类）。
+func (c *conn) speedExtraLocalPorts() []int {
+	if c == nil {
+		return nil
+	}
+	c.uploadPoolMu.Lock()
+	defer c.uploadPoolMu.Unlock()
+	if len(c.speedActive) == 0 {
+		return nil
+	}
+	ports := make([]int, 0, len(c.speedActive))
+	for cl := range c.speedActive {
 		if cl != nil && cl.Alive() {
 			if p := cl.LocalPort(); p > 0 {
 				ports = append(ports, p)
