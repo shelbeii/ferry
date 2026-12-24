@@ -98,12 +98,15 @@ type Client struct {
 	Addr            string
 	HostFingerprint string // SHA-256 of the verified SSH host key
 
-	sftpMu sync.Mutex
-	dead   atomic.Bool  // 保活失败或已关闭
-	rtt    atomic.Int64 // 最近一次量的往返时间（纳秒），见 Latency
-	rttAt  atomic.Int64 // 量的时间（UnixNano）；0 = 还没量过
-	okAt   atomic.Int64 // 最近一次确认连接通的时间（UnixNano）：保活、量延迟、远程命令正常结束
-	rxAt   atomic.Int64 // 最近一次底层传输读到对端字节的时间（UnixNano）：含 SFTP ACK、终端、转发等
+	sftpMu    sync.Mutex
+	dead      atomic.Bool   // 保活失败或已关闭
+	aborted   atomic.Bool   // 已调用 Abort() 强拆
+	closeOnce sync.Once     // 保证底层传输只关闭一次
+	waitDone  chan struct{} // c.ssh.Wait() 返回后关闭，供优雅关闭等待对端 FIN
+	rtt       atomic.Int64  // 最近一次量的往返时间（纳秒），见 Latency
+	rttAt     atomic.Int64  // 量的时间（UnixNano）；0 = 还没量过
+	okAt      atomic.Int64  // 最近一次确认连接通的时间（UnixNano）：保活、量延迟、远程命令正常结束
+	rxAt      atomic.Int64  // 最近一次底层传输读到对端字节的时间（UnixNano）：含 SFTP ACK、终端、转发等
 
 	probeMu   sync.Mutex   // 保护 probe 与 ping
 	probe     *rttProbe    // 正在进行的测延迟（见 Latency）
@@ -263,6 +266,7 @@ func DialContext(ctx context.Context, o Options) (*Client, error) {
 	}
 	cl.rawConn = nc
 	cl.ssh = c
+	cl.waitDone = make(chan struct{})
 	cl.HostFingerprint = fingerprint
 	cl.opts.OnNewHostKey = nil // 再建连接（会话数到了上限）时：主机公钥这次已经核对过
 	cl.markOK()
@@ -295,6 +299,7 @@ func DialContext(ctx context.Context, o Options) (*Client, error) {
 	safe.Go("连接监视", func() {
 		c.Wait() // 连接断开（对端关闭、网络中断）时返回
 		cl.dead.Store(true)
+		close(cl.waitDone)
 	})
 	return cl, nil
 }
@@ -534,12 +539,15 @@ func (c *Client) AbortSFTP() {
 	}
 }
 
-// Abort 立即丢弃内核发送缓冲区尚未发出的字节并关闭额外连接（避免取消后数 MB 残余包继续占满慢速上行链路）。
+// Abort 强制中断已确认断死/黑洞的连接（设置 SO_LINGER=0 立即释放本地套接字并丢弃未发缓冲）。
+// 注意：SO_LINGER=0 仅发不可靠的单次 TCP RST，在 VPN/防火墙或 Linux RFC 5961 下容易导致远端 sshd 残留半开僵尸会话；
+// 对仍可达的连接（如测速结束、并行上传取消或回收）必须调用 Close() 发送可靠重传的 TCP FIN。
 func (c *Client) Abort() {
 	if c == nil {
 		return
 	}
 	c.dead.Store(true)
+	c.aborted.Store(true)
 	if c.rawConn != nil {
 		if tc, ok := c.rawConn.(*net.TCPConn); ok {
 			_ = tc.SetLinger(0)
@@ -703,6 +711,10 @@ func (c *Client) runProbe(p *rttProbe) {
 // ErrSlow 量往返时间时超时（网络很慢或卡住了）。
 var ErrSlow = errors.New("超时")
 
+// gracefulCloseWait 优雅关闭发出 TCP FIN 后，后台等待对端回 FIN 的最长宽限时间（不阻塞 Close() 调用方）。
+// 慢速 VPN 下多路上传/测速的内核发送缓冲可能需要数秒才能排空并把 FIN 送达对端，留足 15 秒避免提前 close(fd) 退化为 RST。
+const gracefulCloseWait = 15 * time.Second
+
 // Close 关闭连接（如经跳板机连接，同时级联关闭跳板机连接）。
 func (c *Client) Close() error {
 	if c == nil {
@@ -723,10 +735,6 @@ func (c *Client) Close() error {
 	if abort != nil {
 		abort()
 	}
-	var err error
-	if c.ssh != nil {
-		err = c.ssh.Close()
-	}
 	c.closeExtra()
 	if s != nil {
 		if abort != nil || c.ssh != nil {
@@ -735,10 +743,39 @@ func (c *Client) Close() error {
 			_ = s.Close()
 		}
 	}
-	if c.jump != nil {
-		_ = c.jump.Close()
-	}
-	return err
+
+	var closeErr error
+	c.closeOnce.Do(func() {
+		// 对未强拆且支持写端半关闭的连接（*net.TCPConn / 跳板 ssh.Channel）：
+		// 先调用 CloseWrite() 发送可靠可重传的 TCP FIN / CHANNEL_EOF，由后台协程等待对端回 FIN（吸收在途 SFTP ACK），
+		// 彻底避免 RFC 1122 接收缓冲仍有未读数据时直接 close(fd) 触发 TCP RST 导致 VPN/Linux 服务器残留僵尸 sshd。
+		if !c.aborted.Load() && c.ssh != nil && c.waitDone != nil {
+			if cw, ok := c.rawConn.(interface{ CloseWrite() error }); ok && cw.CloseWrite() == nil {
+				waitDone := c.waitDone
+				sshClient := c.ssh
+				safe.Go("优雅关闭 SSH 连接", func() {
+					timer := time.NewTimer(gracefulCloseWait)
+					defer timer.Stop()
+					select {
+					case <-waitDone:
+					case <-timer.C:
+					}
+					_ = sshClient.Close()
+				})
+				if c.jump != nil {
+					_ = c.jump.Close()
+				}
+				return
+			}
+		}
+		if c.ssh != nil {
+			closeErr = c.ssh.Close()
+		}
+		if c.jump != nil {
+			_ = c.jump.Close()
+		}
+	})
+	return closeErr
 }
 
 // isMFAPrompt 判断 keyboard-interactive 提问是否属于一次性 MFA / OTP 验证码挑战。

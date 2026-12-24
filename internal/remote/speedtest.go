@@ -24,7 +24,7 @@ type SpeedTestOptions struct {
 	PhaseDuration time.Duration
 	// RTTProbes SSH 往返延迟采样次数（<= 0 时默认 5 次）。
 	RTTProbes int
-	// Dial 建立临时测试连接（测完立即 Abort 丢弃内核未发完缓冲，不污染共享主连接）；为空时回退复用 primary。
+	// Dial 建立临时测试连接（测完立即 Close 发送可靠 TCP FIN 干净退出远端 sshd，不污染共享主连接）；为空时回退复用 primary。
 	Dial func(ctx context.Context) (*Client, error)
 	// UploadSinkPath 远端无落盘写入目标，默认 "/dev/null"（测试可替换为临时文件）。
 	UploadSinkPath string
@@ -234,7 +234,7 @@ func dialSpeedClients(ctx context.Context, primary *Client, dial func(context.Co
 	for start := 0; start < want; start += 6 {
 		if ctx.Err() != nil {
 			for _, c := range clients {
-				c.Abort()
+				_ = c.Close()
 			}
 			return nil, nil, ErrCanceled
 		}
@@ -262,7 +262,7 @@ func dialSpeedClients(ctx context.Context, primary *Client, dial func(context.Co
 	}
 	if ctx.Err() != nil {
 		for _, c := range clients {
-			c.Abort()
+			_ = c.Close()
 		}
 		return nil, nil, ErrCanceled
 	}
@@ -273,14 +273,16 @@ func dialSpeedClients(ctx context.Context, primary *Client, dial func(context.Co
 		return nil, nil, errors.New("无法建立测速连接")
 	}
 	var once sync.Once
-	abortAll := func() {
+	closeAll := func() {
 		once.Do(func() {
+			// 使用优雅 Close（先本地切断 SFTP 管道立即解除阻塞，再经 TCP FIN 可靠通知远端退出），
+			// 避免 SetLinger(0) 发送不可靠 RST 在 VPN/防火墙或 Linux RFC 5961 下残留远端 sshd/sftp-server 僵尸会话。
 			for _, c := range clients {
-				c.Abort()
+				_ = c.Close()
 			}
 		})
 	}
-	return clients, abortAll, nil
+	return clients, closeAll, nil
 }
 
 func measureUploadBandwidth(ctx context.Context, primary *Client, dial func(context.Context) (*Client, error), streams int, sinkPath string, payload []byte, dur time.Duration) (bps int64, used int, err error) {

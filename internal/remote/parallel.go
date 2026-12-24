@@ -391,7 +391,9 @@ func UploadParallelWithOptions(ctx context.Context, primary *Client, opts Upload
 		extraMu.Unlock()
 		for _, te := range list {
 			te.unhealthy.Store(true)
-			te.c.Abort()
+			// 使用 Close 先本地切断 SFTP 桥接管道立即唤醒阻塞协程，再发可靠 TCP FIN 通知远端 sshd 干净退出，
+			// 避免 SetLinger(0) 发送不可靠 RST 在 VPN/防火墙下残留远端僵尸 SFTP 会话。
+			_ = te.c.Close()
 		}
 	}
 	finishExtras := func() {
