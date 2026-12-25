@@ -14,11 +14,11 @@ type linkInfo struct {
 	broken bool
 }
 
-// linkTargetsCommand 一条命令列出目录里各项「类型 大小 名字」，-L 跟着链接看它指向的东西。
-// -maxdepth 1 只看这一层，不进目录；远端也设时限，通道关了命令不会一直跑。
+// linkTargetsCommand 一条命令列出目录里各项「类型 大小 名字 链接目标」，-L 跟着链接看它指向的东西。
+// 用 sh -c 包裹确保 sudo -n 在 Defaults env_reset 下不会因前置环境变量 LC_ALL=C 报错，同时把 2>/dev/null 留在子 shell 内。
 func linkTargetsCommand(dir string) string {
-	quoted := "'" + strings.ReplaceAll(dir, "'", `'\''`) + "'"
-	return "LC_ALL=C timeout -k 5s 60s find -L " + quoted + ` -maxdepth 1 -mindepth 1 -printf '%y\t%s\t%f\n' 2>/dev/null`
+	inner := "LC_ALL=C timeout -k 5s 60s find -L " + sudoQuote(dir) + ` -maxdepth 1 -mindepth 1 -printf '%y\t%s\t%f\n' 2>/dev/null`
+	return "sh -c " + sudoQuote(inner)
 }
 
 // parseLinkTargets 解析上面那条命令的输出。名字里有制表符也没关系：只按前两个字段切。

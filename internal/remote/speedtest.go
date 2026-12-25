@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -48,12 +49,15 @@ type SpeedTestMetrics struct {
 }
 
 const (
-	defaultSpeedStreams  = 6
-	maxSpeedStreams      = 32
-	defaultPhaseDuration = 1600 * time.Millisecond
-	defaultRTTProbes     = 5
-	initialSpeedPktSize  = 16 << 10
+	defaultSpeedStreams   = 6
+	maxSpeedStreams       = 32
+	defaultPhaseDuration  = 1600 * time.Millisecond
+	defaultRTTProbes      = 5
+	initialSpeedPktSize   = 16 << 10
+	speedDialStraggleWait = 3 * time.Second
 )
+
+var speedRTTProbeTimeout = 5 * time.Second
 
 // RunSpeedTest 依次测量本机到服务器的 SSH 往返延迟/抖动、单路上传、多路并行上传与下载吞吐（全程无磁盘落盘）。
 func RunSpeedTest(ctx context.Context, primary *Client, opts SpeedTestOptions) (*SpeedTestMetrics, error) {
@@ -111,9 +115,39 @@ func RunSpeedTest(ctx context.Context, primary *Client, opts SpeedTestOptions) (
 	}
 	out.RTTMin, out.RTTAvg, out.RTTMax, out.Jitter = rMin, rAvg, rMax, jitter
 
+	// 提供 Dial 时预建 1 条可复用测速连接，跨「单路上传 → 多路上传首流 → 下载」三阶段复用，
+	// 减少 2 次冗余 SSH 握手，同时结束时统一经可靠 TCP FIN 关闭（零 RST、不污染共享主连接）。
+	var baseConn *Client
+	var closeBaseOnce sync.Once
+	closeBase := func() {
+		closeBaseOnce.Do(func() {
+			if baseConn != nil {
+				_ = baseConn.Close()
+			}
+		})
+	}
+	if opts.Dial != nil {
+		c, derr := opts.Dial(ctx)
+		if derr != nil {
+			if ctx.Err() != nil {
+				return nil, ErrCanceled
+			}
+			return nil, derr
+		}
+		baseConn = c
+		defer closeBase()
+		stopBase := context.AfterFunc(ctx, closeBase)
+		defer stopBase()
+	}
+
 	// 2. 测量单路上传吞吐
 	notify("测试单路上传速度…", 1)
-	singleBps, _, err := measureUploadBandwidth(ctx, primary, opts.Dial, 1, sinkPath, payload, phaseDur)
+	var singleBps int64
+	if baseConn != nil {
+		singleBps, _, err = measureUploadBandwidthWith(ctx, primary, nil, []*Client{baseConn}, true, 1, sinkPath, payload, phaseDur)
+	} else {
+		singleBps, _, err = measureUploadBandwidth(ctx, primary, opts.Dial, 1, sinkPath, payload, phaseDur)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -126,7 +160,11 @@ func RunSpeedTest(ctx context.Context, primary *Client, opts SpeedTestOptions) (
 		out.UploadMultiBps = singleBps
 		out.Streams = 1
 	} else {
-		multiBps, usedStreams, err := measureUploadBandwidth(ctx, primary, opts.Dial, streams, sinkPath, payload, phaseDur)
+		var existing []*Client
+		if baseConn != nil && baseConn.Alive() {
+			existing = []*Client{baseConn}
+		}
+		multiBps, usedStreams, err := measureUploadBandwidthWith(ctx, primary, opts.Dial, existing, len(existing) > 0, streams, sinkPath, payload, phaseDur)
 		if err != nil {
 			return nil, err
 		}
@@ -136,7 +174,12 @@ func RunSpeedTest(ctx context.Context, primary *Client, opts SpeedTestOptions) (
 
 	// 4. 测量下载吞吐
 	notify("测试下载速度…", 3)
-	downBps, err := measureDownloadBandwidth(ctx, primary, opts.Dial, srcPath, phaseDur)
+	var downBps int64
+	if baseConn != nil && baseConn.Alive() {
+		downBps, err = measureDownloadBandwidthWith(ctx, baseConn, true, srcPath, phaseDur)
+	} else {
+		downBps, err = measureDownloadBandwidth(ctx, primary, opts.Dial, srcPath, phaseDur)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -163,7 +206,8 @@ func measureSSHLatency(ctx context.Context, c *Client, count int) (minD, avgD, m
 		if ctx.Err() != nil {
 			return 0, 0, 0, 0, ErrCanceled
 		}
-		pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		rxBefore := c.rxAt.Load()
+		pctx, cancel := context.WithTimeout(ctx, speedRTTProbeTimeout)
 		done := make(chan error, 1)
 		t0 := time.Now()
 		safe.Go("SSH 延迟采样", func() {
@@ -176,6 +220,11 @@ func measureSSHLatency(ctx context.Context, c *Client, count int) (minD, avgD, m
 			cancel()
 			if ctx.Err() != nil {
 				return 0, 0, 0, 0, ErrCanceled
+			}
+			// 探测窗内零入站字节说明底层 SSH 链路已黑洞半开：主动释放死连接并触发上层无感重连。
+			if c.rxAt.Load() == rxBefore {
+				c.Abort()
+				return 0, 0, 0, 0, fmt.Errorf("测量 SSH 延迟超时（连接无响应）：%w", net.ErrClosed)
 			}
 			return 0, 0, 0, 0, errors.New("测量 SSH 延迟超时")
 		}
@@ -221,62 +270,105 @@ func measureSSHLatency(ctx context.Context, c *Client, count int) (minD, avgD, m
 }
 
 // dialSpeedClients 并行建立最多 want 条临时测速连接；至少成功 1 条即可开始测试（兼容服务器 MaxStartups 限制）。
+// 当已有可用连接（含复用连接）后，对同波次中个别掉包慢连施加短尾截止（3s），避免单个 SYN 丢包拖慢整场测速 15s。
 func dialSpeedClients(ctx context.Context, primary *Client, dial func(context.Context) (*Client, error), want int) (clients []*Client, cleanup func(), err error) {
-	if dial == nil {
+	return dialSpeedClientsWith(ctx, primary, dial, nil, false, want)
+}
+
+func dialSpeedClientsWith(ctx context.Context, primary *Client, dial func(context.Context) (*Client, error), existing []*Client, keepExisting bool, want int) (clients []*Client, cleanup func(), err error) {
+	if dial == nil && len(existing) == 0 {
 		return []*Client{primary}, func() { primary.AbortSFTP() }, nil
 	}
-	var (
-		mu      sync.Mutex
-		wg      sync.WaitGroup
-		firstEr error
-	)
-	// 分小波并发握手，避免瞬间打满 sshd MaxStartups
-	for start := 0; start < want; start += 6 {
+	clients = append(clients, existing...)
+	need := want - len(clients)
+	var extra []*Client
+	if need > 0 && dial != nil {
+		var (
+			mu      sync.Mutex
+			firstEr error
+		)
+		// 分小波并发握手，避免瞬间打满 sshd MaxStartups
+		for start := 0; start < need; start += 6 {
+			if ctx.Err() != nil {
+				for _, c := range extra {
+					_ = c.Close()
+				}
+				return nil, nil, ErrCanceled
+			}
+			waveCtx, waveCancel := context.WithCancel(ctx)
+			var straggleOnce sync.Once
+			var straggleTimer *time.Timer
+			armStraggle := func() {
+				straggleOnce.Do(func() {
+					straggleTimer = time.AfterFunc(speedDialStraggleWait, waveCancel)
+				})
+			}
+			if len(clients)+len(extra) > 0 {
+				armStraggle()
+			}
+			batch := min(6, need-start)
+			var wg sync.WaitGroup
+			for range batch {
+				wg.Add(1)
+				safe.Go("建立测速连接", func() {
+					defer wg.Done()
+					c, derr := dial(waveCtx)
+					if derr != nil {
+						mu.Lock()
+						if firstEr == nil {
+							firstEr = derr
+						}
+						mu.Unlock()
+						return
+					}
+					if ctx.Err() != nil {
+						_ = c.Close()
+						return
+					}
+					mu.Lock()
+					extra = append(extra, c)
+					mu.Unlock()
+					armStraggle()
+				})
+			}
+			wg.Wait()
+			if straggleTimer != nil {
+				straggleTimer.Stop()
+			}
+			waveCancel()
+			if len(clients)+len(extra) == 0 && firstEr != nil {
+				break
+			}
+		}
 		if ctx.Err() != nil {
-			for _, c := range clients {
+			for _, c := range extra {
 				_ = c.Close()
 			}
 			return nil, nil, ErrCanceled
 		}
-		batch := min(6, want-start)
-		for range batch {
-			wg.Add(1)
-			safe.Go("建立测速连接", func() {
-				defer wg.Done()
-				c, derr := dial(ctx)
-				mu.Lock()
-				defer mu.Unlock()
-				if derr != nil {
-					if firstEr == nil {
-						firstEr = derr
-					}
-					return
-				}
-				clients = append(clients, c)
-			})
+		clients = append(clients, extra...)
+		if len(clients) == 0 {
+			if firstEr != nil {
+				return nil, nil, firstEr
+			}
+			return nil, nil, errors.New("无法建立测速连接")
 		}
-		wg.Wait()
-		if len(clients) == 0 && firstEr != nil {
-			break
-		}
-	}
-	if ctx.Err() != nil {
-		for _, c := range clients {
-			_ = c.Close()
-		}
-		return nil, nil, ErrCanceled
-	}
-	if len(clients) == 0 {
-		if firstEr != nil {
-			return nil, nil, firstEr
-		}
-		return nil, nil, errors.New("无法建立测速连接")
 	}
 	var once sync.Once
 	closeAll := func() {
 		once.Do(func() {
-			// 使用优雅 Close（先本地切断 SFTP 管道立即解除阻塞，再经 TCP FIN 可靠通知远端退出），
+			// 复用的连接只中止其 SFTP 子通道（保留底层 SSH 供下一阶段复用），
+			// 新增临时连接使用优雅 Close（先本地切断 SFTP 管道立即解除阻塞，再经 TCP FIN 可靠通知远端退出），
 			// 避免 SetLinger(0) 发送不可靠 RST 在 VPN/防火墙或 Linux RFC 5961 下残留远端 sshd/sftp-server 僵尸会话。
+			if keepExisting {
+				for _, c := range existing {
+					c.AbortSFTP()
+				}
+				for _, c := range extra {
+					_ = c.Close()
+				}
+				return
+			}
 			for _, c := range clients {
 				_ = c.Close()
 			}
@@ -286,7 +378,11 @@ func dialSpeedClients(ctx context.Context, primary *Client, dial func(context.Co
 }
 
 func measureUploadBandwidth(ctx context.Context, primary *Client, dial func(context.Context) (*Client, error), streams int, sinkPath string, payload []byte, dur time.Duration) (bps int64, used int, err error) {
-	clients, abortAll, err := dialSpeedClients(ctx, primary, dial, streams)
+	return measureUploadBandwidthWith(ctx, primary, dial, nil, false, streams, sinkPath, payload, dur)
+}
+
+func measureUploadBandwidthWith(ctx context.Context, primary *Client, dial func(context.Context) (*Client, error), existing []*Client, keepExisting bool, streams int, sinkPath string, payload []byte, dur time.Duration) (bps int64, used int, err error) {
+	clients, abortAll, err := dialSpeedClientsWith(ctx, primary, dial, existing, keepExisting, streams)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -436,7 +532,27 @@ func measureDownloadBandwidth(ctx context.Context, primary *Client, dial func(co
 	stopWatch := context.AfterFunc(ctx, abortAll)
 	defer stopWatch()
 
-	c := clients[0]
+	return measureDownloadOnClient(ctx, clients[0], abortAll, srcPath, dur)
+}
+
+func measureDownloadBandwidthWith(ctx context.Context, c *Client, keepConn bool, srcPath string, dur time.Duration) (int64, error) {
+	var once sync.Once
+	abortAll := func() {
+		once.Do(func() {
+			if keepConn {
+				c.AbortSFTP()
+			} else {
+				_ = c.Close()
+			}
+		})
+	}
+	defer abortAll()
+	stopWatch := context.AfterFunc(ctx, abortAll)
+	defer stopWatch()
+	return measureDownloadOnClient(ctx, c, abortAll, srcPath, dur)
+}
+
+func measureDownloadOnClient(ctx context.Context, c *Client, abortAll func(), srcPath string, dur time.Duration) (int64, error) {
 	s, err := c.sftpClientContext(ctx)
 	if err == nil {
 		if f, ferr := s.OpenFile(srcPath, os.O_RDONLY); ferr == nil {

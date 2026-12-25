@@ -669,7 +669,7 @@ func (p *Pool) Disconnect(f *config.File, t *config.Target) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	ent := p.entries[poolKey(f, t)]
-	if ent == nil || ent.dialing != nil || ent.stale {
+	if ent == nil || ent.stale {
 		return false
 	}
 	p.invalidate(ent)

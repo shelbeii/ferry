@@ -41,7 +41,12 @@ func (c *FileClient) editMetadata(ctx context.Context, operation string, paths [
 	for _, p := range paths {
 		args = append(args, sudoQuote(p))
 	}
-	queryCtx, stop := context.WithTimeout(ctx, 15*time.Second)
+	timeout := 15 * time.Second
+	if operation == "save" {
+		// 慢速 VPN 下上传 1 MiB 文本可能超过 15 秒；坏连接由 RunContext 的读活跃探活在 ~8 秒内兜底断开。
+		timeout = 90 * time.Second
+	}
+	queryCtx, stop := context.WithTimeout(ctx, timeout)
 	defer stop()
 	var out strings.Builder
 	res, err := c.run(queryCtx, "/usr/bin/python3 -I -c "+strings.Join(args, " "), input, func(line string) { out.WriteString(line) })
@@ -95,12 +100,20 @@ func (c *FileClient) PreviewEditTail(ctx context.Context, p string) (*FilePrevie
 
 func (c *FileClient) previewEdit(ctx context.Context, p string, tail bool) (*FilePreview, string, editMetadata, error) {
 	var meta editMetadata
-	s, err := c.sftpClient()
+	if ctx.Err() != nil {
+		return nil, "", meta, ErrCanceled
+	}
+	s, err := c.sftp(ctx)
 	if err != nil {
 		return nil, "", meta, err
 	}
+	stopScan := c.watchScan(ctx, s)
+	defer stopScan()
 	target, err := resolveFileTarget(s, p)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, "", meta, ErrCanceled
+		}
 		return nil, "", meta, fileErr("读取", p, err)
 	}
 	doc, _, err := readSFTPPreview(ctx, s, p, target, tail)
@@ -111,6 +124,11 @@ func (c *FileClient) previewEdit(ctx context.Context, p string, tail bool) (*Fil
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, target, meta, ErrCanceled
+		}
+		// 仅缺少/错误密码（可弹窗补填凭据）或连接断开时中止预览；
+		// 最小 sudoers 仅授权 sftp-server 而未授权 python3（sudo-denied / sudo-auth-mode）时保留只读预览并明确告知原因。
+		if isCredentialOrConnErr(err) {
+			return nil, target, meta, err
 		}
 		doc.ReadOnly = err.Error()
 	} else if meta.Links != 1 {

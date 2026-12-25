@@ -79,7 +79,9 @@ type forward struct {
 	local       int
 	remotePort  int
 	since       time.Time
-	// open 重新连服务器（到服务器的连接断了时）：用的是不跟随请求取消的 Engine
+	lifeCtx     context.Context
+	lifeCancel  context.CancelFunc
+	// open 重新连服务器（到服务器的连接断了时）：用的是受隧道生命周期约束的 Engine
 	open func() (*Tunnel, error)
 
 	reopen     sync.Mutex
@@ -178,18 +180,22 @@ func (e *Engine) OpenForward(spec ForwardSpec) (*ForwardInfo, error) {
 		}
 	}
 
-	// 之后重连用：不随这次请求取消，不往这次请求输出
+	// 之后重连用：受隧道生命周期控制（关闭隧道时立即取消重连），不随单次请求取消，不往这次请求输出
+	lifeCtx, lifeCancel := context.WithCancel(context.Background())
 	bg := *e
-	bg.Ctx, bg.Rep = context.Background(), silent{}
+	bg.Ctx, bg.Rep = lifeCtx, silent{}
 	f = &forward{id: forwardID(key), key: key, config: e.File.Path, spec: spec, since: time.Now(), last: time.Now(),
+		lifeCtx: lifeCtx, lifeCancel: lifeCancel,
 		open: func() (*Tunnel, error) { return bg.OpenTunnel(spec.Target) }}
 	tn, err := e.OpenTunnel(spec.Target) // 第一次用这次请求的 Engine：要密码、核对主机公钥时能问用户
 	if err != nil {
+		lifeCancel()
 		return nil, err
 	}
 	f.tn = tn
 	c, err := f.dial(e.ctx())
 	if err != nil {
+		lifeCancel()
 		tn.Close()
 		return nil, err
 	}
@@ -199,6 +205,7 @@ func (e *Engine) OpenForward(spec ForwardSpec) (*ForwardInfo, error) {
 	if spec.LocalPort > 0 {
 		ln, err = net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(spec.LocalPort)))
 		if err != nil {
+			lifeCancel()
 			tn.Close()
 			return nil, fmt.Errorf("本机端口 127.0.0.1:%d 监听失败：%w", spec.LocalPort, err)
 		}
@@ -208,6 +215,7 @@ func (e *Engine) OpenForward(spec ForwardSpec) (*ForwardInfo, error) {
 			ln, err = net.Listen("tcp", "127.0.0.1:0")
 		}
 		if err != nil {
+			lifeCancel()
 			tn.Close()
 			return nil, fmt.Errorf("这台电脑上开不了端口：%w", err)
 		}
@@ -465,19 +473,23 @@ func (e *Engine) OpenSocksForward(target string, localPort int) (*ForwardInfo, e
 		}
 	}
 
+	lifeCtx, lifeCancel := context.WithCancel(context.Background())
 	bg := *e
-	bg.Ctx, bg.Rep = context.Background(), silent{}
+	bg.Ctx, bg.Rep = lifeCtx, silent{}
 	f := &forward{
-		id:     forwardID(key),
-		key:    key,
-		config: e.File.Path,
-		spec:   spec,
-		since:  time.Now(),
-		last:   time.Now(),
-		open:   func() (*Tunnel, error) { return bg.OpenTunnel(target) },
+		id:         forwardID(key),
+		key:        key,
+		config:     e.File.Path,
+		spec:       spec,
+		since:      time.Now(),
+		last:       time.Now(),
+		lifeCtx:    lifeCtx,
+		lifeCancel: lifeCancel,
+		open:       func() (*Tunnel, error) { return bg.OpenTunnel(target) },
 	}
 	tn, err := e.OpenTunnel(target)
 	if err != nil {
+		lifeCancel()
 		return nil, err
 	}
 	f.tn = tn
@@ -487,6 +499,7 @@ func (e *Engine) OpenSocksForward(target string, localPort int) (*ForwardInfo, e
 	}
 	ln, err := net.Listen("tcp", listenAddr)
 	if err != nil {
+		lifeCancel()
 		tn.Close()
 		return nil, fmt.Errorf("本机 SOCKS5 端口 %s 监听失败：%w", listenAddr, err)
 	}
@@ -507,7 +520,11 @@ func (f *forward) dialRemoteAddr(ctx context.Context, addr string) (net.Conn, er
 		f.reopen.Unlock()
 		return nil, errors.New("转发已关闭")
 	}
-	if tn == nil || !tn.Alive() {
+	if tn == nil || !tn.EnsureAlive(ctx) {
+		if ctx.Err() != nil {
+			f.reopen.Unlock()
+			return nil, ctx.Err()
+		}
 		if tn != nil {
 			tn.Close()
 		}
@@ -666,7 +683,11 @@ func (f *forward) dial(ctx context.Context) (net.Conn, error) {
 		f.reopen.Unlock()
 		return nil, errors.New("转发已关闭")
 	}
-	if tn == nil || !tn.Alive() {
+	if tn == nil || !tn.EnsureAlive(ctx) {
+		if ctx.Err() != nil {
+			f.reopen.Unlock()
+			return nil, ctx.Err()
+		}
 		if tn != nil {
 			tn.Close()
 		}
@@ -908,7 +929,11 @@ func (f *forward) close() {
 	}
 	tn := f.tn
 	f.tn = nil
+	lifeCancel := f.lifeCancel
 	f.mu.Unlock()
+	if lifeCancel != nil {
+		lifeCancel()
+	}
 	for _, c := range streams {
 		c.Close()
 	}

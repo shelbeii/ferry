@@ -20,10 +20,11 @@ type FileSize struct {
 }
 
 func fileSizeCommand(p string) string {
-	quoted := "'" + strings.ReplaceAll(p, "'", `'\''`) + "'"
+	// 用 sh -c 包裹避免 sudo -n 在 Defaults env_reset 下拒绝前置 LC_ALL=C。
 	// 远端也设时限：SSH 通道关闭后仍未结束的 du 不会一直运行。
 	// -b 为逻辑字节数；-l 让硬链接按目录项计数，与 SFTP 回退一致。
-	return "LC_ALL=C timeout -k 5s 120s du -sblP -- " + quoted
+	inner := "LC_ALL=C timeout -k 5s 120s du -sblP -- " + sudoQuote(p)
+	return "sh -c " + sudoQuote(inner)
 }
 
 func parseFileSize(out string) (int64, error) {
@@ -58,10 +59,15 @@ func (c *FileClient) FileSize(parent context.Context, p string) (*FileSize, erro
 	if p == "" || strings.ContainsRune(p, '\x00') {
 		return nil, errors.New("请提供有效的文件或目录路径")
 	}
-	s, err := c.sftpClient()
+	s, err := c.sftp(ctx)
 	if err != nil {
+		if stopped := canceled(); stopped != nil {
+			return nil, stopped
+		}
 		return nil, err
 	}
+	stopScan := c.watchScan(ctx, s)
+	defer stopScan()
 	target, err := resolveFileTarget(s, p)
 	if err != nil {
 		return nil, fileErr("统计大小", p, err)
@@ -88,6 +94,11 @@ func (c *FileClient) FileSize(parent context.Context, p string) (*FileSize, erro
 		})
 		if err := canceled(); err != nil {
 			return nil, err
+		}
+		if err != nil {
+			if isCredentialOrConnErr(err) {
+				return nil, err
+			}
 		}
 		if err == nil && r.Code == 0 {
 			if n, err := parseFileSize(out.String()); err == nil {

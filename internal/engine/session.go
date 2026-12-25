@@ -49,6 +49,7 @@ type conn struct {
 	// 常驻的 agent（见 agentserve.go）
 	srvMu       sync.Mutex
 	srv         *agentServer
+	srvStarting *srvStartFlight
 	srvFailedAt time.Time
 
 	// 「服务器信息」上次读到的 CPU 计数：下次和它比，不用在服务器上等一秒再读
@@ -102,7 +103,12 @@ func (c *conn) close() {
 	c.srvMu.Lock()
 	srv := c.srv
 	c.srv = nil
+	starting := c.srvStarting
+	c.srvStarting = nil
 	c.srvMu.Unlock()
+	if starting != nil {
+		starting.cancel()
+	}
 	if srv != nil {
 		srv.close()
 	}

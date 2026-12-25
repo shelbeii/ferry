@@ -327,42 +327,129 @@ func (a *agentServer) cancel(id string) {
 	})
 }
 
+type srvStartFlight struct {
+	done    chan struct{}
+	cancel  context.CancelFunc
+	waiters int
+	srv     *agentServer
+	err     error
+}
+
 // server 这条连接上常驻的 agent：还没有、已经退出的启动一个；最近启动失败过的返回 nil（单独运行）。
+// 启动过程不持 srvMu，等待中的并发调用方可按各自 ctx 独立取消，不再发生 15 秒队头阻塞。
 func (s *session) server() (*agentServer, error) {
+	ctx := s.e.ctx()
+	if ctx.Err() != nil {
+		return nil, remote.ErrCanceled
+	}
 	s.srvMu.Lock()
-	defer s.srvMu.Unlock()
 	if s.srv != nil && s.srv.alive() {
-		return s.srv, nil
+		srv := s.srv
+		s.srvMu.Unlock()
+		return srv, nil
 	}
 	if s.srv != nil && s.srv.served.Load() == 0 { // 上一个一个请求都没做完就退出了（sudo 要密码等）：一段时间内不再试
 		s.srv, s.srvFailedAt = nil, time.Now()
 	}
 	if !s.srvFailedAt.IsZero() && time.Since(s.srvFailedAt) < serveRetryAfter {
+		s.srvMu.Unlock()
 		return nil, nil
 	}
-	if s.passwordSudo() {
-		ctx, cancel := context.WithTimeout(s.e.ctx(), serveStartTimeout)
-		defer cancel()
-		p, err := s.c.StartSudoPipe(ctx, s.agentCommand("serve"), s.sudoPassword)
-		if err != nil {
-			return nil, s.sudoError(err)
-		}
-		s.srv, s.srvFailedAt = newAgentServer(s.c, p), time.Time{}
-		return s.srv, nil
+	// passwordSudo 模式下需要绑定当前请求的 sudoPassword 回调，仍走单飞复用启动结果但仅在无进行中启动时创建。
+	fl := s.srvStarting
+	if fl == nil {
+		startCtx, cancel := context.WithTimeout(context.Background(), serveStartTimeout)
+		fl = &srvStartFlight{done: make(chan struct{}), cancel: cancel}
+		s.srvStarting = fl
+		passwordSudo := s.passwordSudo()
+		agentCmd := s.agentCommand("serve")
+		sudoPrefix := s.sudo
+		sudoPass := s.sudoPassword
+		sudoErrFn := s.sudoError
+		c := s.c
+		safe.Go("启动常驻 agent", func() {
+			defer cancel()
+			var (
+				srv *agentServer
+				err error
+			)
+			if passwordSudo {
+				var p *remote.Pipe
+				p, err = c.StartSudoPipe(startCtx, agentCmd, sudoPass)
+				if err != nil {
+					err = sudoErrFn(err)
+				} else {
+					srv = newAgentServer(c, p)
+				}
+			} else {
+				srv, err = startAgentServerContext(startCtx, c, sudoPrefix+agentCmd)
+			}
+			var discard *agentServer
+			s.srvMu.Lock()
+			if s.srvStarting == fl {
+				s.srvStarting = nil
+			}
+			if err != nil {
+				if errors.Is(err, remote.ErrCanceled) || startCtx.Err() != nil {
+					fl.err = remote.ErrCanceled
+				} else if !c.Alive() || remote.ConnLost(err) {
+					fl.err = errServeConnDead
+				} else if passwordSudo {
+					fl.err = err
+				} else {
+					s.srvFailedAt = time.Now()
+				}
+			} else if !c.Alive() || (s.srv != nil && s.srv.alive()) || fl.waiters <= 0 {
+				discard = srv
+				if !c.Alive() {
+					fl.err = errServeConnDead
+				} else if s.srv != nil && s.srv.alive() {
+					fl.srv = s.srv
+				} else {
+					fl.err = remote.ErrCanceled
+				}
+			} else {
+				s.srv, s.srvFailedAt = srv, time.Time{}
+				fl.srv = srv
+			}
+			s.srvMu.Unlock()
+			if discard != nil {
+				discard.close()
+			}
+			close(fl.done)
+		})
 	}
-	srv, err := startAgentServerContext(s.e.ctx(), s.c, s.sudo+s.agentCommand("serve"))
-	if err != nil {
-		if errors.Is(err, remote.ErrCanceled) || s.e.ctx().Err() != nil {
-			return nil, remote.ErrCanceled
+	fl.waiters++
+	s.srvMu.Unlock()
+
+	release := func(cancelIfLast bool) {
+		var doCancel bool
+		s.srvMu.Lock()
+		fl.waiters--
+		if cancelIfLast && fl.waiters <= 0 && s.srvStarting == fl {
+			s.srvStarting = nil
+			doCancel = true
 		}
-		if !s.c.Alive() || remote.ConnLost(err) {
-			return nil, errServeConnDead
+		s.srvMu.Unlock()
+		if doCancel {
+			fl.cancel()
 		}
-		s.srvFailedAt = time.Now()
-		return nil, nil
 	}
-	s.srv, s.srvFailedAt = srv, time.Time{}
-	return srv, nil
+
+	select {
+	case <-fl.done:
+		release(false)
+		if fl.err != nil {
+			if ctx.Err() != nil {
+				return nil, remote.ErrCanceled
+			}
+			return nil, fl.err
+		}
+		return fl.srv, nil
+	case <-ctx.Done():
+		release(true)
+		return nil, remote.ErrCanceled
+	}
 }
 
 // callServe 交给常驻的 agent 做；常驻的用不了时 ok 为 false（调用方改为单独运行）。

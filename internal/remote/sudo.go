@@ -9,8 +9,11 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/captain/ferry/internal/safe"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -24,6 +27,25 @@ type SudoError struct {
 func (e *SudoError) Error() string { return e.Message }
 func (e *SudoError) JSONDetail() map[string]any {
 	return map[string]any{"kind": e.Kind}
+}
+
+// isCredentialOrConnErr 判断错误是否为缺失/错误的认证凭据（需弹窗交互）或底层连接断开；
+// 最小 sudoers 仅授权 sftp-server 而未授权某条 shell 子命令（sudo-denied / sudo-auth-mode）返回 false，允许按只读预览或 SFTP 回退。
+func isCredentialOrConnErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrSudoRejected) || ConnLost(err) {
+		return true
+	}
+	var need interface{ JSONDetail() map[string]any }
+	if errors.As(err, &need) {
+		switch k, _ := need.JSONDetail()["kind"].(string); k {
+		case "sudo-required", "sudo-rejected", "password-required", "password-rejected", "passphrase-required", "passphrase-rejected", "unknown-host":
+			return true
+		}
+	}
+	return false
 }
 
 func ExplainSudoError(output string) error {
@@ -168,61 +190,182 @@ func (s *sudoSignals) Write(p []byte) (int, error) {
 }
 
 func (c *Client) RunSudo(ctx context.Context, cmd string, input []byte, password func() (string, error), onLine func(string)) (RunResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	p, err := c.StartSudoPipe(ctx, cmd, password)
 	if err != nil {
 		return RunResult{}, err
 	}
-	defer p.Close()
-	stop := context.AfterFunc(ctx, func() { p.Close() })
-	defer stop()
-	go func() {
+	safe.Go("写入 sudo 命令输入", func() {
 		if len(input) > 0 {
 			p.In.Write(input)
 		}
 		p.In.Close()
-	}()
-	sc := bufio.NewScanner(p.Out)
-	sc.Buffer(make([]byte, 64<<10), 16<<20)
-	for sc.Scan() {
-		if onLine != nil {
-			onLine(sc.Text())
+	})
+	var readActivity atomic.Int64
+	readActivity.Store(time.Now().UnixNano())
+	watchDone := make(chan struct{})
+	runReadProbeAfter, runReadProbeTimeout := c.opts.runReadProbeAfter, c.opts.runReadProbeTimeout
+	if runReadProbeAfter == 0 {
+		runReadProbeAfter = 5 * time.Second
+	}
+	if runReadProbeTimeout <= 0 {
+		runReadProbeTimeout = 3 * time.Second
+	}
+	if runReadProbeAfter > 0 && c.ssh != nil {
+		safe.Go("sudo 命令探活", func() {
+			t := time.NewTicker(runReadProbeAfter)
+			defer t.Stop()
+			slack := min(100*time.Millisecond, runReadProbeAfter/5)
+			for {
+				select {
+				case <-watchDone:
+					return
+				case <-ctx.Done():
+					return
+				case <-t.C:
+					if c.dead.Load() {
+						return
+					}
+					if time.Since(time.Unix(0, readActivity.Load())) < runReadProbeAfter-slack || c.OKWithin(runReadProbeAfter-slack) {
+						continue
+					}
+					perr := c.PingContext(ctx, runReadProbeTimeout)
+					if perr != nil && !errors.Is(perr, ErrSlow) && !errors.Is(perr, ErrCanceled) {
+						_ = p.Close()
+						return
+					}
+				}
+			}
+		})
+	}
+
+	var lineMu sync.Mutex
+	lineStopped := false
+	emitLine := func(line string) {
+		if onLine == nil {
+			return
+		}
+		lineMu.Lock()
+		stopped := lineStopped
+		lineMu.Unlock()
+		if !stopped {
+			onLine(line)
 		}
 	}
-	if err := sc.Err(); err != nil {
-		p.Close()
+	stopLine := func() {
+		lineMu.Lock()
+		lineStopped = true
+		lineMu.Unlock()
 	}
-	res, err := sudoResult(p)
-	if ctx.Err() != nil {
-		return res, ErrCanceled
+
+	type sudoOutcome struct {
+		res RunResult
+		err error
 	}
-	if err == nil {
-		c.markOK()
-		err = sc.Err()
+	done := make(chan sudoOutcome, 1)
+	safe.Go("执行 sudo 命令", func() {
+		defer close(watchDone)
+		defer p.Close()
+		sc := bufio.NewScanner(p.Out)
+		sc.Buffer(make([]byte, 64<<10), 16<<20)
+		for sc.Scan() {
+			readActivity.Store(time.Now().UnixNano())
+			emitLine(sc.Text())
+		}
+		scanErr := sc.Err()
+		if scanErr != nil {
+			p.Close()
+		}
+		res, werr := sudoResult(p)
+		if ctx.Err() != nil {
+			done <- sudoOutcome{res: res, err: ErrCanceled}
+			return
+		}
+		if werr == nil {
+			c.markOK()
+			werr = scanErr
+		}
+		done <- sudoOutcome{res: res, err: werr}
+	})
+
+	select {
+	case o := <-done:
+		return o.res, o.err
+	case <-ctx.Done():
+		stopLine()
+		_ = p.Close()
+		select {
+		case o := <-done:
+			return o.res, ErrCanceled
+		case <-time.After(runCancelGrace):
+		}
+		safe.Go("回收已取消的 sudo 命令会话", func() {
+			select {
+			case <-done:
+				return
+			case <-time.After(2 * time.Second):
+			}
+			if !c.dead.Load() && c.ssh != nil && !c.OKWithin(2*time.Second) {
+				_ = c.Ping(3 * time.Second)
+			}
+			<-done
+		})
+		return RunResult{}, ErrCanceled
 	}
-	return res, err
 }
 
 func (c *Client) StreamSudo(ctx context.Context, cmd string, dst io.Writer, password func() (string, error)) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	p, err := c.StartSudoPipe(ctx, cmd, password)
 	if err != nil {
 		return err
 	}
-	defer p.Close()
-	stop := context.AfterFunc(ctx, func() { p.Close() })
-	defer stop()
 	p.In.Close()
-	_, copyErr := io.Copy(dst, p.Out)
-	if copyErr != nil {
-		p.Close()
-	}
-	res, err := sudoResult(p)
-	if ctx.Err() != nil {
+	sw := &lockedStopWriter{w: dst}
+	done := make(chan error, 1)
+	safe.Go("执行 sudo 流式命令", func() {
+		defer p.Close()
+		_, copyErr := io.Copy(sw, p.Out)
+		if copyErr != nil {
+			p.Close()
+		}
+		res, werr := sudoResult(p)
+		if ctx.Err() != nil {
+			done <- ErrCanceled
+			return
+		}
+		if werr == nil && res.Code != 0 {
+			werr = fmt.Errorf("退出码 %d：%s", res.Code, strings.TrimSpace(res.Stderr))
+		}
+		done <- errors.Join(copyErr, werr)
+	})
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		sw.stop()
+		_ = p.Close()
+		select {
+		case <-done:
+		case <-time.After(runCancelGrace):
+		}
+		safe.Go("回收已取消的 sudo 流式会话", func() {
+			select {
+			case <-done:
+				return
+			case <-time.After(2 * time.Second):
+			}
+			if !c.dead.Load() && c.ssh != nil && !c.OKWithin(2*time.Second) {
+				_ = c.Ping(3 * time.Second)
+			}
+			<-done
+		})
 		return ErrCanceled
 	}
-	if err == nil && res.Code != 0 {
-		err = fmt.Errorf("退出码 %d：%s", res.Code, strings.TrimSpace(res.Stderr))
-	}
-	return errors.Join(copyErr, err)
 }
 
 func sudoResult(p *Pipe) (RunResult, error) {

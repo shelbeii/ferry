@@ -38,7 +38,7 @@ func TestLinkTargetsOneCommand(t *testing.T) {
 	calls := 0
 	c := &FileClient{run: func(_ context.Context, cmd string, _ []byte, onLine func(string)) (RunResult, error) {
 		calls++
-		if !strings.Contains(cmd, "find -L '/usr/lib64'") || !strings.Contains(cmd, "-maxdepth 1") {
+		if cmd != linkTargetsCommand("/usr/lib64") || !strings.Contains(cmd, "find -L ") || !strings.Contains(cmd, "-maxdepth 1") {
 			t.Errorf("命令不对：%s", cmd)
 		}
 		for _, l := range []string{"d\t4096\tlibdir", "f\t123\tlibfile"} {

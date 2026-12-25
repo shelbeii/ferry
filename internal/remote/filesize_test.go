@@ -102,8 +102,9 @@ func TestFileSizeCancelKeepsSFTPSessionUsable(t *testing.T) {
 
 func TestFileSizeCommandAndParsing(t *testing.T) {
 	p := "/site/it's $(touch forbidden)\n--help"
-	if command := fileSizeCommand(p); command != "LC_ALL=C timeout -k 5s 120s du -sblP -- '/site/it'\\''s $(touch forbidden)\n--help'" {
-		t.Fatal("路径必须作为单个字面量参数，不能解释文件名里的命令：", command)
+	want := "sh -c " + sudoQuote("LC_ALL=C timeout -k 5s 120s du -sblP -- "+sudoQuote(p))
+	if command := fileSizeCommand(p); command != want {
+		t.Fatalf("路径必须作为单个字面量参数且经 sh -c 隔离环境变量：\ngot:  %s\nwant: %s", command, want)
 	}
 	for _, out := range []string{"42\t/normal\n", "42\t/path with spaces\n123\tfile\n"} {
 		if n, err := parseFileSize(out); err != nil || n != 42 {

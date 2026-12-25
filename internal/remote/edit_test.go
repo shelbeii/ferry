@@ -238,7 +238,13 @@ func editMemoryClient(t *testing.T, handlers sftp.Handlers) *Client {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { ftp.Close() })
-	return &Client{sftp: ftp}
+	return &Client{
+		sftp: ftp,
+		sftpAbort: func() {
+			_ = clientConn.Close()
+			_ = serverConn.Close()
+		},
+	}
 }
 
 func writeEditFixture(t *testing.T, c *Client, p, content string) {

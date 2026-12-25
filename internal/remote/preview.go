@@ -28,12 +28,17 @@ func (c *FileClient) previewFileMode(ctx context.Context, p string, tail bool) (
 	if ctx.Err() != nil {
 		return nil, ErrCanceled
 	}
-	s, err := c.sftpClient()
+	s, err := c.sftp(ctx)
 	if err != nil {
 		return nil, err
 	}
+	stopScan := c.watchScan(ctx, s)
+	defer stopScan()
 	target, err := resolveFileTarget(s, p)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ErrCanceled
+		}
 		return nil, fileErr("读取", p, err)
 	}
 	return previewFile(ctx, s, p, target, tail)
@@ -48,9 +53,15 @@ func previewFile(ctx context.Context, s *sftp.Client, p, target string, tail boo
 }
 
 func readSFTPPreview(ctx context.Context, s *sftp.Client, p, target string, tail bool) (*FilePreview, os.FileInfo, error) {
+	if ctx.Err() != nil {
+		return nil, nil, ErrCanceled
+	}
 	// 在打开之前排除目录、设备、管道，避免在特殊文件上一直等待读取。
 	st, err := s.Stat(target)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, nil, ErrCanceled
+		}
 		return nil, nil, fileErr("读取", p, err)
 	}
 	if !st.Mode().IsRegular() {
@@ -58,21 +69,26 @@ func readSFTPPreview(ctx context.Context, s *sftp.Client, p, target string, tail
 	}
 	src, err := s.Open(target)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, nil, ErrCanceled
+		}
 		return nil, nil, fileErr("读取", p, err)
 	}
-	stop := context.AfterFunc(ctx, func() { src.Close() })
-	defer stop()
 	defer src.Close()
 	st, err = src.Stat()
 	if err == nil && !st.Mode().IsRegular() {
 		return nil, nil, fmt.Errorf("%s：仅支持查看普通文件的内容", p)
 	}
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, nil, ErrCanceled
+		}
 		return nil, nil, fileErr("读取", p, err)
 	}
+	csrc := ctxReadSeeker{ctx: ctx, rs: src}
 	var out *FilePreview
 	if !tail && filetext.ImageExtMime(p) != "" {
-		imgDoc, matched, imgErr := filetext.DecodeImage(p, src, st.Size())
+		imgDoc, matched, imgErr := filetext.DecodeImage(p, csrc, st.Size())
 		if ctx.Err() != nil {
 			return nil, nil, ErrCanceled
 		}
@@ -87,9 +103,9 @@ func readSFTPPreview(ctx context.Context, s *sftp.Client, p, target string, tail
 		}
 	}
 	if tail {
-		out, err = filetext.DecodeTail(src, st.Size())
+		out, err = filetext.DecodeTail(csrc, st.Size())
 	} else {
-		out, err = readFilePreview(src)
+		out, err = readFilePreview(csrc)
 	}
 	if ctx.Err() != nil {
 		return nil, nil, ErrCanceled

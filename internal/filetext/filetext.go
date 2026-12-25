@@ -115,10 +115,28 @@ func DecodeImage(filePath string, r io.Reader, size int64) (*Document, bool, err
 
 const unsupportedMessage = "此文件包含二进制数据或使用了暂不支持的编码，请下载后查看。支持 UTF-8、带 BOM 的 UTF-16 及 GB18030（GBK）文本。"
 
+const binarySniffBytes = 8192
+
 func Decode(r io.Reader) (*Document, error) {
-	b, err := io.ReadAll(io.LimitReader(r, Limit+1))
+	// 先嗅探前 8 KiB（1 个 SFTP 数据包）：遇到已知二进制魔数立即拒绝，
+	// 避免误点 .jar/.tar.gz/.so/.sqlite 等二进制文件时先白下 1 MiB。
+	// 使用 io.ReadAll(LimitReader) 而不是 io.ReadFull，避免误吞底层返回的真实 io.ErrUnexpectedEOF。
+	head, err := io.ReadAll(io.LimitReader(r, binarySniffBytes))
 	if err != nil {
 		return nil, err
+	}
+	if len(head) > 0 && hasBinaryMagic(head) {
+		return &Document{Limit: Limit, Unsupported: unsupportedMessage}, nil
+	}
+	b := head
+	if len(head) == binarySniffBytes {
+		rest, err := io.ReadAll(io.LimitReader(r, int64(Limit+1-len(head))))
+		if err != nil {
+			return nil, err
+		}
+		b = make([]byte, 0, len(head)+len(rest))
+		b = append(b, head...)
+		b = append(b, rest...)
 	}
 	out := &Document{Limit: Limit, Truncated: len(b) > Limit}
 	digest := fmt.Sprintf("%x", sha256.Sum256(b))

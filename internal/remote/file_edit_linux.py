@@ -20,9 +20,6 @@ def attributes(fd):
 
 
 def replace(requested, target, expected):
-    content = sys.stdin.buffer.read(1048577)
-    if len(content) > 1048576:
-        return {"kind": "metadata", "message": "编辑内容超过 1 MiB"}
     parent, name = os.path.split(target)
     with contextlib.ExitStack() as stack:
         parent_fd = os.open(parent, os.O_DIRECTORY | os.O_PATH)
@@ -43,6 +40,9 @@ def replace(requested, target, expected):
         saved_attributes = attributes(original)
         if "security.capability" in saved_attributes:
             return {"kind": "metadata", "message": "文件带有 Linux capabilities，无法安全编辑"}
+        content = sys.stdin.buffer.read(1048577)
+        if len(content) > 1048576:
+            return {"kind": "metadata", "message": "编辑内容超过 1 MiB"}
         # The private directory keeps the staged inode inaccessible to other
         # users, even when the destination parent is shared.
         stage = tempfile.mkdtemp(prefix=".ferry-edit-", dir="/proc/self/fd/" + str(parent_fd))

@@ -15,8 +15,10 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/pkg/sftp"
 )
@@ -33,7 +35,7 @@ type remoteArchiveResult struct {
 	Message string `json:"message"`
 }
 
-func (c *FileClient) runRemoteArchive(ctx context.Context, op string, args []string, progress func(string)) error {
+func (c *FileClient) runRemoteArchive(ctx context.Context, op string, args []string, progress TransferProgress) error {
 	if c.run == nil {
 		return errArchiveFallback
 	}
@@ -44,9 +46,18 @@ func (c *FileClient) runRemoteArchive(ctx context.Context, op string, args []str
 	}
 	var rawResult string
 	res, err := c.run(ctx, "/usr/bin/python3 -I -c "+strings.Join(cmdArgs, " "), nil, func(line string) {
-		if name, ok := strings.CutPrefix(line, "P\t"); ok {
+		if rest, ok := strings.CutPrefix(line, "P\t"); ok {
 			if progress != nil {
-				progress(name)
+				parts := strings.Split(rest, "\t")
+				if len(parts) >= 3 {
+					done, err1 := strconv.ParseInt(parts[1], 10, 64)
+					total, err2 := strconv.ParseInt(parts[2], 10, 64)
+					if err1 == nil && err2 == nil {
+						progress(parts[0], done, total)
+						return
+					}
+				}
+				progress(parts[0], 0, 0)
 			}
 			return
 		}
@@ -58,8 +69,7 @@ func (c *FileClient) runRemoteArchive(ctx context.Context, op string, args []str
 		return ErrCanceled
 	}
 	if err != nil {
-		var sudo *SudoError
-		if errors.As(err, &sudo) {
+		if isCredentialOrConnErr(err) {
 			return err
 		}
 		return errArchiveFallback
@@ -91,7 +101,7 @@ func (c *FileClient) runRemoteArchive(ctx context.Context, op string, args []str
 	return errors.New("服务器归档操作失败")
 }
 
-func (c *FileClient) absArchivePaths(paths ...string) ([]string, error) {
+func (c *FileClient) absArchivePaths(ctx context.Context, paths ...string) ([]string, error) {
 	var home string
 	out := make([]string, len(paths))
 	for i, p := range paths {
@@ -99,7 +109,7 @@ func (c *FileClient) absArchivePaths(paths ...string) ([]string, error) {
 		if !path.IsAbs(p) {
 			if home == "" {
 				var err error
-				home, err = c.Home()
+				home, err = c.HomeContext(ctx)
 				if err != nil {
 					return nil, err
 				}
@@ -115,12 +125,24 @@ func (c *FileClient) absArchivePaths(paths ...string) ([]string, error) {
 // Prefer running under the same SSH/sudo identity directly on the server to avoid 2x network transfer;
 // fall back transparently to SFTP when command execution or python3 is unavailable.
 func (c *FileClient) CompressFiles(ctx context.Context, sources []string, destination string, progress func(string)) error {
+	var tp TransferProgress
+	if progress != nil {
+		tp = func(name string, _, _ int64) { progress(name) }
+	}
+	return c.CompressFilesProgress(ctx, sources, destination, tp)
+}
+
+// CompressFilesProgress 同 CompressFiles，支持字节级进度回调。
+func (c *FileClient) CompressFilesProgress(ctx context.Context, sources []string, destination string, progress TransferProgress) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	dst := path.Clean(destination)
 	if len(sources) == 0 || !strings.EqualFold(path.Ext(dst), ".zip") {
 		return fileErr("压缩", dst, errors.New("请选择要压缩的项目并指定 .zip 文件名"))
 	}
 	if c.run != nil {
-		if abs, err := c.absArchivePaths(append([]string{dst}, sources...)...); err == nil {
+		if abs, err := c.absArchivePaths(ctx, append([]string{dst}, sources...)...); err == nil {
 			rerr := c.runRemoteArchive(ctx, "compress", abs, progress)
 			if !errors.Is(rerr, errArchiveFallback) {
 				if ctx.Err() != nil && rerr != nil {
@@ -128,13 +150,21 @@ func (c *FileClient) CompressFiles(ctx context.Context, sources []string, destin
 				}
 				return fileErr("压缩", dst, rerr)
 			}
+		} else if ctx.Err() != nil {
+			return ErrCanceled
 		}
 	}
-	s, err := c.sftpClient()
+	s, err := c.sftp(ctx)
 	if err != nil {
 		return err
 	}
-	err = writeRemoteZIP(ctx, s, sources, dst, progress)
+	stopXfer := c.watchTransfer(ctx, s)
+	defer stopXfer()
+	var nameProgress func(string)
+	if progress != nil {
+		nameProgress = func(name string) { progress(name, 0, 0) }
+	}
+	err = writeRemoteZIP(ctx, s, sources, dst, nameProgress)
 	if ctx.Err() != nil && err != nil {
 		return ErrCanceled
 	}
@@ -155,12 +185,10 @@ func writeRemoteZIP(ctx context.Context, s *sftp.Client, sources []string, dst s
 	}
 	defer s.Remove(tmp)
 	defer out.Close()
-	stop := context.AfterFunc(ctx, func() { out.Close() })
-	defer stop()
 	if err := out.Chmod(0o600); err != nil {
 		return err
 	}
-	buffer := bufio.NewWriterSize(out, 256<<10)
+	buffer := bufio.NewWriterSize(ctxWriter{ctx: ctx, w: out}, 256<<10)
 	z := zip.NewWriter(buffer)
 	added := make(map[string]bool, len(sources))
 	for _, src := range sources {
@@ -220,9 +248,7 @@ func addRemoteZIPEntry(ctx context.Context, s *sftp.Client, z *zip.Writer, src, 
 			return err
 		}
 		defer in.Close()
-		stop := context.AfterFunc(ctx, func() { in.Close() })
-		defer stop()
-		_, err = io.Copy(dst, in)
+		_, err = io.Copy(ctxWriter{ctx: ctx, w: dst}, ctxReader{ctx: ctx, r: in})
 		return err
 	}
 	children, err := s.ReadDirContext(ctx, src)
@@ -243,9 +269,21 @@ func addRemoteZIPEntry(ctx context.Context, s *sftp.Client, z *zip.Writer, src, 
 // ExtractArchive expands an archive into a new directory beside it.
 // Prefer running directly on the server under the same identity; fall back to SFTP if unavailable.
 func (c *FileClient) ExtractArchive(ctx context.Context, source, destination string, progress func(string)) error {
+	var tp TransferProgress
+	if progress != nil {
+		tp = func(name string, _, _ int64) { progress(name) }
+	}
+	return c.ExtractArchiveProgress(ctx, source, destination, tp)
+}
+
+// ExtractArchiveProgress 同 ExtractArchive，支持字节级进度回调。
+func (c *FileClient) ExtractArchiveProgress(ctx context.Context, source, destination string, progress TransferProgress) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	src, dst := path.Clean(source), path.Clean(destination)
 	if c.run != nil {
-		if abs, err := c.absArchivePaths(src, dst); err == nil {
+		if abs, err := c.absArchivePaths(ctx, src, dst); err == nil {
 			rerr := c.runRemoteArchive(ctx, "extract", abs, progress)
 			if !errors.Is(rerr, errArchiveFallback) {
 				if ctx.Err() != nil && rerr != nil {
@@ -253,13 +291,21 @@ func (c *FileClient) ExtractArchive(ctx context.Context, source, destination str
 				}
 				return fileErr("解压", source, rerr)
 			}
+		} else if ctx.Err() != nil {
+			return ErrCanceled
 		}
 	}
-	s, err := c.sftpClient()
+	s, err := c.sftp(ctx)
 	if err != nil {
 		return err
 	}
-	err = extractRemoteArchive(ctx, s, src, dst, progress)
+	stopXfer := c.watchTransfer(ctx, s)
+	defer stopXfer()
+	var nameProgress func(string)
+	if progress != nil {
+		nameProgress = func(name string) { progress(name, 0, 0) }
+	}
+	err = extractRemoteArchive(ctx, s, src, dst, nameProgress)
 	if ctx.Err() != nil && err != nil {
 		return ErrCanceled
 	}
@@ -509,9 +555,7 @@ func (e *sftpArchiveExtractor) addRegular(raw string, mode fs.FileMode, contents
 	if err != nil {
 		return err
 	}
-	stop := context.AfterFunc(e.ctx, func() { f.Close() })
-	defer stop()
-	_, err = io.Copy(f, contents)
+	_, err = io.Copy(ctxWriter{ctx: e.ctx, w: f}, ctxReader{ctx: e.ctx, r: contents})
 	if err == nil {
 		err = f.Chmod(0o600 | (mode.Perm() & 0o100))
 	}
@@ -585,15 +629,11 @@ func (e *sftpArchiveExtractor) copyRegularFileNoOverwrite(srcPath, dstPath strin
 		return err
 	}
 	defer in.Close()
-	stopIn := context.AfterFunc(e.ctx, func() { in.Close() })
-	defer stopIn()
 	out, err := e.s.OpenFile(dstPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
 	if err != nil {
 		return err
 	}
-	stopOut := context.AfterFunc(e.ctx, func() { out.Close() })
-	defer stopOut()
-	_, err = io.Copy(out, in)
+	_, err = io.Copy(ctxWriter{ctx: e.ctx, w: out}, ctxReader{ctx: e.ctx, r: in})
 	if err == nil {
 		err = out.Chmod(0o600 | (mode.Perm() & 0o100))
 	}
@@ -672,11 +712,16 @@ func (e *sftpArchiveExtractor) finalizeLinks() error {
 }
 
 func (e *sftpArchiveExtractor) cleanup() {
-	// 先显式 unlink 已创建的符号链接，再递归清理临时目录，避免任何不标准 SFTP 服务端误跟随目录软链。
+	// 先显式 unlink 已创建的符号链接，再有界并发清理临时目录，避免不标准 SFTP 误跟目录软链或取消后长时间阻塞。
+	cleanCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	for i := len(e.createdSymlinks) - 1; i >= 0; i-- {
+		if cleanCtx.Err() != nil {
+			return
+		}
 		_ = e.s.Remove(e.createdSymlinks[i])
 	}
-	_ = e.s.RemoveAll(e.tmp)
+	_ = removeAllSFTP(cleanCtx, e.s, e.tmp)
 }
 
 func extractRemoteArchive(ctx context.Context, s *sftp.Client, src, dst string, progress func(string)) error {
@@ -700,8 +745,6 @@ func extractRemoteArchive(ctx context.Context, s *sftp.Client, src, dst string, 
 		return err
 	}
 	defer in.Close()
-	stop := context.AfterFunc(ctx, func() { in.Close() })
-	defer stop()
 	tmp := path.Join(path.Dir(dst), ".ferry-extract-"+rand.Text())
 	if err := s.Mkdir(tmp); err != nil {
 		return err

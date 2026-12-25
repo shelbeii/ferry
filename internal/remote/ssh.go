@@ -310,19 +310,35 @@ func DialContext(ctx context.Context, o Options) (*Client, error) {
 	// 保活：长时间等待服务启动时不被中间设备断开；带超时探活，半开黑洞连接超时后立即判死并关闭底层传输。
 	keepaliveInterval, keepaliveTimeout := o.keepaliveInterval, o.keepaliveTimeout
 	if keepaliveInterval <= 0 {
-		keepaliveInterval = 25 * time.Second
+		keepaliveInterval = 15 * time.Second
 	}
 	if keepaliveTimeout <= 0 {
-		keepaliveTimeout = 10 * time.Second
+		keepaliveTimeout = 8 * time.Second
 	}
 	safe.Go("保活", func() {
 		t := time.NewTicker(keepaliveInterval)
 		defer t.Stop()
-		for range t.C {
+		lastWall := time.Now().Round(0)
+		var lifeDone <-chan struct{}
+		if cl.lifeCtx != nil {
+			lifeDone = cl.lifeCtx.Done()
+		}
+		for {
+			select {
+			case <-lifeDone:
+				return
+			case <-cl.waitDone:
+				return
+			case <-t.C:
+			}
 			if cl.dead.Load() {
 				return
 			}
-			if cl.OKWithin(keepaliveInterval / 2) {
+			wallNow := time.Now().Round(0)
+			slept := wallNow.Sub(lastWall) > keepaliveInterval+5*time.Second
+			lastWall = wallNow
+			// 笔记本休眠唤醒时单调时钟曾暂停，跳过近期 OKWithin 缓存直接探活。
+			if !slept && cl.OKWithin(keepaliveInterval/2) {
 				continue
 			}
 			if err := cl.Ping(keepaliveTimeout); err != nil {
@@ -769,11 +785,15 @@ func (c *Client) Latency(timeout, maxAge time.Duration) (time.Duration, error) {
 	c.probeMu.Lock()
 	p := c.probe
 	if p == nil {
-		p = &rttProbe{done: make(chan struct{})}
+		p = &rttProbe{done: make(chan struct{}), started: time.Now(), rxBefore: c.rxAt.Load()}
 		c.probe = p
 		safe.Go("测延迟", func() { c.runProbe(p) })
 	}
 	c.probeMu.Unlock()
+	// 若同一探针已挂起超过 8 秒且期间零入站字节，触发一次带保护的 Ping(3s) 核验是否真黑洞（活跃慢链路仍返回 ErrSlow 不误杀）。
+	if time.Since(p.started) >= 8*time.Second && c.rxAt.Load() == p.rxBefore && !c.dead.Load() && p.escalated.CompareAndSwap(false, true) {
+		safe.Go("延迟探针半开核验", func() { _ = c.Ping(3 * time.Second) })
+	}
 	select {
 	case <-p.done:
 		return p.d, p.err
@@ -784,9 +804,12 @@ func (c *Client) Latency(timeout, maxAge time.Duration) (time.Duration, error) {
 
 // rttProbe 一次进行中的测延迟。done 关闭后 d、err 才有效。
 type rttProbe struct {
-	done chan struct{}
-	d    time.Duration
-	err  error
+	done      chan struct{}
+	started   time.Time
+	rxBefore  int64
+	escalated atomic.Bool
+	d         time.Duration
+	err       error
 }
 
 func (c *Client) runProbe(p *rttProbe) {
@@ -1272,6 +1295,10 @@ func (c *Client) Run(cmd string, stdin []byte, onLine func(string)) (RunResult, 
 	return c.RunContext(context.Background(), cmd, stdin, onLine)
 }
 
+// runCancelGrace 取消远程命令后，等待远端会话自然退出的短宽限（测试可缩短）：
+// 超出后立即返回 ErrCanceled 解阻塞前端，同时后台静默排空输出（不向远端发 SIGTERM，绝不打断 ferry-agent 原子切换）。
+var runCancelGrace = 250 * time.Millisecond
+
 // RunContext 同 Run；ctx 取消时关闭这个通道（不影响同一连接上的其他操作）。
 func (c *Client) RunContext(ctx context.Context, cmd string, stdin []byte, onLine func(string)) (RunResult, error) {
 	if ctx == nil {
@@ -1281,9 +1308,6 @@ func (c *Client) RunContext(ctx context.Context, cmd string, stdin []byte, onLin
 	if err != nil {
 		return RunResult{}, err
 	}
-	stopWatch := context.AfterFunc(ctx, func() { s.Close() })
-	defer stopWatch()
-	defer s.Close()
 	if stdin != nil {
 		s.Stdin = bytes.NewReader(stdin)
 	}
@@ -1291,6 +1315,7 @@ func (c *Client) RunContext(ctx context.Context, cmd string, stdin []byte, onLin
 	s.Stderr = &limitedBuffer{buf: &stderr, max: 64 << 10}
 	out, err := s.StdoutPipe()
 	if err != nil {
+		_ = s.Close()
 		return RunResult{}, err
 	}
 	var readActivity atomic.Int64
@@ -1307,6 +1332,8 @@ func (c *Client) RunContext(ctx context.Context, cmd string, stdin []byte, onLin
 		safe.Go("命令执行探活", func() {
 			t := time.NewTicker(runReadProbeAfter)
 			defer t.Stop()
+			// 减去 100ms 消除墙钟与 Ticker 抖动，避免 5s 探活被跳过推迟到 10s。
+			slack := min(100*time.Millisecond, runReadProbeAfter/5)
 			for {
 				select {
 				case <-watchDone:
@@ -1317,7 +1344,7 @@ func (c *Client) RunContext(ctx context.Context, cmd string, stdin []byte, onLin
 					if c.dead.Load() {
 						return
 					}
-					if time.Since(time.Unix(0, readActivity.Load())) < runReadProbeAfter || c.OKWithin(runReadProbeAfter) {
+					if time.Since(time.Unix(0, readActivity.Load())) < runReadProbeAfter-slack || c.OKWithin(runReadProbeAfter-slack) {
 						continue
 					}
 					perr := c.PingContext(ctx, runReadProbeTimeout)
@@ -1329,45 +1356,101 @@ func (c *Client) RunContext(ctx context.Context, cmd string, stdin []byte, onLin
 			}
 		})
 	}
-	defer close(watchDone)
-	if err := s.Start(cmd); err != nil {
+	var lineMu sync.Mutex
+	lineStopped := false
+	emitLine := func(line string) {
+		if onLine == nil {
+			return
+		}
+		lineMu.Lock()
+		stopped := lineStopped
+		lineMu.Unlock()
+		if !stopped {
+			onLine(line)
+		}
+	}
+	stopLine := func() {
+		lineMu.Lock()
+		lineStopped = true
+		lineMu.Unlock()
+	}
+
+	type runOutcome struct {
+		res RunResult
+		err error
+	}
+	done := make(chan runOutcome, 1)
+	safe.Go("执行远程命令", func() {
+		defer close(watchDone)
+		defer s.Close()
+		if err := s.Start(cmd); err != nil {
+			if ctx.Err() != nil {
+				done <- runOutcome{err: ErrCanceled}
+				return
+			}
+			done <- runOutcome{err: err}
+			return
+		}
+		sc := bufio.NewScanner(out)
+		sc.Buffer(make([]byte, min(64<<10, runLineLimit)), runLineLimit)
+		for sc.Scan() {
+			readActivity.Store(time.Now().UnixNano())
+			emitLine(sc.Text())
+		}
+		scanErr := sc.Err() // 单行超过上限、读出错：输出少了半截，不能当作读完了
+		werr := s.Wait()
+		res := RunResult{Stderr: stderr.String()}
 		if ctx.Err() != nil {
-			return RunResult{}, ErrCanceled
+			done <- runOutcome{res: res, err: ErrCanceled}
+			return
 		}
-		return RunResult{}, err
-	}
-	sc := bufio.NewScanner(out)
-	sc.Buffer(make([]byte, min(64<<10, runLineLimit)), runLineLimit)
-	for sc.Scan() {
-		readActivity.Store(time.Now().UnixNano())
-		if onLine != nil {
-			onLine(sc.Text())
+		if scanErr != nil {
+			done <- runOutcome{res: res, err: fmt.Errorf("命令输出没有读完：%v", scanErr)}
+			return
 		}
-	}
-	scanErr := sc.Err() // 单行超过上限、读出错：输出少了半截，不能当作读完了
-	err = s.Wait()
-	res := RunResult{Stderr: stderr.String()}
-	if ctx.Err() != nil {
-		return res, ErrCanceled
-	}
-	if scanErr != nil {
-		return res, fmt.Errorf("命令输出没有读完：%v", scanErr)
-	}
-	var ee *ssh.ExitError
-	switch {
-	case err == nil:
-		c.markOK()
-	case errors.As(err, &ee):
-		c.markOK()
-		res.Code = ee.ExitStatus()
-	default:
-		var missing *ssh.ExitMissingError
-		if errors.As(err, &missing) {
-			return res, errors.New("连接中断，远程命令的结果未知：用 ferry status 查看服务器状态")
+		var ee *ssh.ExitError
+		switch {
+		case werr == nil:
+			c.markOK()
+		case errors.As(werr, &ee):
+			c.markOK()
+			res.Code = ee.ExitStatus()
+		default:
+			var missing *ssh.ExitMissingError
+			if errors.As(werr, &missing) {
+				done <- runOutcome{res: res, err: errors.New("连接中断，远程命令的结果未知：用 ferry status 查看服务器状态")}
+				return
+			}
+			done <- runOutcome{res: res, err: werr}
+			return
 		}
-		return res, err
+		done <- runOutcome{res: res}
+	})
+
+	select {
+	case o := <-done:
+		return o.res, o.err
+	case <-ctx.Done():
+		stopLine()
+		_ = s.Close()
+		select {
+		case o := <-done:
+			return o.res, ErrCanceled
+		case <-time.After(runCancelGrace):
+		}
+		safe.Go("回收已取消的远程命令会话", func() {
+			select {
+			case <-done:
+				return
+			case <-time.After(2 * time.Second):
+			}
+			if !c.dead.Load() && c.ssh != nil && !c.OKWithin(2*time.Second) {
+				_ = c.Ping(3 * time.Second)
+			}
+			<-done
+		})
+		return RunResult{}, ErrCanceled
 	}
-	return res, nil
 }
 
 // Output 执行命令并返回 stdout 全文。
@@ -2131,38 +2214,82 @@ func (l *lockedStopWriter) stop() {
 // Stream 执行命令，输出原样写到 out，直到命令结束或 stop 关闭。
 // pty 为 true 时申请伪终端：断开时远端进程收到 SIGHUP 退出（用于 journalctl -f、tail -F）。
 func (c *Client) Stream(cmd string, out io.Writer, pty bool, stop <-chan struct{}) error {
-	s, err := c.newSession()
-	if err != nil {
-		return err
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if stop != nil {
+		safe.Go("监听流式取消", func() {
+			select {
+			case <-stop:
+				cancel()
+			case <-ctx.Done():
+			}
+		})
 	}
-	defer s.Close()
-	if pty {
-		if err := s.RequestPty("dumb", 40, 200, ssh.TerminalModes{ssh.ECHO: 0}); err != nil {
-			return err
+	s, err := c.newSessionCtx(ctx)
+	if err != nil {
+		if stop != nil {
+			select {
+			case <-stop:
+				return nil
+			default:
+			}
 		}
+		return err
 	}
 	sw := &lockedStopWriter{w: out}
 	s.Stdout = sw
 	var stderr bytes.Buffer
 	s.Stderr = &limitedBuffer{buf: &stderr, max: 16 << 10}
-	if err := s.Start(cmd); err != nil {
-		return err
+
+	setupErrCh := make(chan error, 1)
+	safe.Go("启动流式命令", func() {
+		if pty {
+			if err := s.RequestPty("dumb", 40, 200, ssh.TerminalModes{ssh.ECHO: 0}); err != nil {
+				setupErrCh <- err
+				return
+			}
+		}
+		setupErrCh <- s.Start(cmd)
+	})
+	select {
+	case err = <-setupErrCh:
+		if err != nil {
+			_ = s.Close()
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+	case <-ctx.Done():
+		sw.stop()
+		_ = s.Close()
+		safe.Go("回收流式启动会话", func() { <-setupErrCh; _ = s.Close() })
+		return nil
 	}
+
 	done := make(chan error, 1)
-	go func() { done <- s.Wait() }()
+	safe.Go("等待流式命令结束", func() {
+		err := s.Wait()
+		_ = s.Close()
+		done <- err
+	})
 	select {
 	case err := <-done:
 		var ee *ssh.ExitError
-		if errors.As(err, &ee) {
+		var missing *ssh.ExitMissingError
+		switch {
+		case errors.As(err, &ee):
 			return fmt.Errorf("退出码 %d：%s", ee.ExitStatus(), strings.TrimSpace(stderr.String()))
+		case errors.As(err, &missing):
+			return errors.New("连接已断开")
 		}
 		return err
-	case <-stop:
+	case <-ctx.Done():
 		sw.stop()
 		_ = s.Close()
 		select {
 		case <-done:
-		case <-time.After(2 * time.Second):
+		case <-time.After(runCancelGrace):
 		}
 		return nil
 	}
@@ -2180,25 +2307,85 @@ type ShellOptions struct {
 
 // Shell 打开登录用户的交互式 shell（申请伪终端），直到 shell 退出、连接断开或 ctx 取消。返回 shell 的退出码。
 func (c *Client) Shell(ctx context.Context, o ShellOptions) (int, error) {
-	s, err := c.newSession()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s, err := c.newSessionCtx(ctx)
 	if err != nil {
 		return -1, err
+	}
+	sw := &lockedStopWriter{w: o.Stdout}
+	s.Stdout = sw
+	s.Stderr = sw
+
+	type shellStart struct {
+		in  io.WriteCloser
+		err error
+	}
+	startCh := make(chan shellStart, 1)
+	safe.Go("启动交互式终端", func() {
+		modes := ssh.TerminalModes{ssh.ECHO: 1, ssh.TTY_OP_ISPEED: 14400, ssh.TTY_OP_OSPEED: 14400}
+		if err := s.RequestPty(o.Term, max(o.Rows, 1), max(o.Cols, 1), modes); err != nil {
+			startCh <- shellStart{err: fmt.Errorf("申请终端失败：%w", err)}
+			return
+		}
+		// 输入自己转发：交给 s.Stdin 的话，Wait 要等输入结束才返回（shell 已经退出也一样）
+		in, err := s.StdinPipe()
+		if err != nil {
+			startCh <- shellStart{err: err}
+			return
+		}
+		if err := s.Shell(); err != nil {
+			startCh <- shellStart{err: fmt.Errorf("启动 shell 失败：%w", err)}
+			return
+		}
+		startCh <- shellStart{in: in}
+	})
+
+	var in io.WriteCloser
+	var probeC <-chan time.Time
+	var probeTimer *time.Timer
+	if sessionOpenProbeAfter > 0 && c.ssh != nil {
+		probeTimer = time.NewTimer(sessionOpenProbeAfter)
+		defer probeTimer.Stop()
+		probeC = probeTimer.C
+	}
+	var pingCh <-chan error
+	for in == nil {
+		select {
+		case st := <-startCh:
+			if st.err != nil {
+				_ = s.Close()
+				if ctx.Err() != nil {
+					return -1, ErrCanceled
+				}
+				return -1, st.err
+			}
+			in = st.in
+		case <-probeC:
+			probeC = nil
+			pCh := make(chan error, 1)
+			pingCh = pCh
+			safe.Go("启动终端探活", func() {
+				pCh <- c.PingContext(ctx, sessionOpenProbeTimeout)
+			})
+		case perr := <-pingCh:
+			pingCh = nil
+			if (perr == nil || errors.Is(perr, ErrSlow)) && probeTimer != nil {
+				probeTimer.Reset(sessionOpenProbeAfter)
+				probeC = probeTimer.C
+			}
+		case <-ctx.Done():
+			sw.stop()
+			_ = s.Close()
+			safe.Go("回收已取消的终端会话", func() { <-startCh; _ = s.Close() })
+			return -1, ErrCanceled
+		}
+	}
+	if probeTimer != nil {
+		probeTimer.Stop()
 	}
 	defer s.Close()
-	modes := ssh.TerminalModes{ssh.ECHO: 1, ssh.TTY_OP_ISPEED: 14400, ssh.TTY_OP_OSPEED: 14400}
-	if err := s.RequestPty(o.Term, max(o.Rows, 1), max(o.Cols, 1), modes); err != nil {
-		return -1, fmt.Errorf("申请终端失败：%w", err)
-	}
-	// 输入自己转发：交给 s.Stdin 的话，Wait 要等输入结束才返回（shell 已经退出也一样）
-	in, err := s.StdinPipe()
-	if err != nil {
-		return -1, err
-	}
-	s.Stdout = o.Stdout
-	s.Stderr = o.Stdout
-	if err := s.Shell(); err != nil {
-		return -1, fmt.Errorf("启动 shell 失败：%w", err)
-	}
 	safe.Go("终端输入", func() {
 		io.Copy(in, o.Stdin)
 		in.Close()
@@ -2207,7 +2394,7 @@ func (c *Client) Shell(ctx context.Context, o ShellOptions) (int, error) {
 		o.OnStart()
 	}
 	done := make(chan error, 1)
-	go func() { done <- s.Wait() }()
+	safe.Go("等待终端退出", func() { done <- s.Wait() })
 	for {
 		select {
 		case err := <-done:
@@ -2229,6 +2416,7 @@ func (c *Client) Shell(ctx context.Context, o ShellOptions) (int, error) {
 			}
 			s.WindowChange(max(sz[1], 1), max(sz[0], 1))
 		case <-ctx.Done():
+			sw.stop()
 			s.Close()
 			return -1, ErrCanceled
 		}

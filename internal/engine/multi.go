@@ -149,8 +149,18 @@ func (r *interactiveSafeReporter) Secret(prompt string) (string, bool) {
 
 // runTargetsLimited 对 0..n-1 并行执行 fn，并发度不超过 limit（limit <= 1 时顺序执行）。
 func runTargetsLimited(n, limit int, fn func(i int)) {
+	runTargetsLimitedContext(context.Background(), n, limit, fn)
+}
+
+func runTargetsLimitedContext(ctx context.Context, n, limit int, fn func(i int)) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if n <= 1 || limit <= 1 {
 		for i := range n {
+			if ctx.Err() != nil {
+				return
+			}
 			fn(i)
 		}
 		return
@@ -158,7 +168,17 @@ func runTargetsLimited(n, limit int, fn func(i int)) {
 	sem := make(chan struct{}, min(n, limit))
 	var wg sync.WaitGroup
 	for i := range n {
-		sem <- struct{}{}
+		select {
+		case <-ctx.Done():
+			wg.Wait()
+			return
+		case sem <- struct{}{}:
+		}
+		if ctx.Err() != nil {
+			<-sem
+			wg.Wait()
+			return
+		}
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
@@ -195,7 +215,7 @@ func (e *Engine) connectAndPreflightAll(plans []*targetPlan, mode string, cont b
 	prog := &mergedProgress{rep: e.Rep, done: make([]int64, len(plans)), total: make([]int64, len(plans))}
 	errs := make([]error, len(plans))
 
-	runTargetsLimited(len(plans), maxDeployPrepParallel, func(i int) {
+	runTargetsLimitedContext(e.ctx(), len(plans), maxDeployPrepParallel, func(i int) {
 		p := plans[i]
 		defer safe.Recover("连接预检 "+p.t.Name, &errs[i])
 		ec := *e
@@ -260,7 +280,7 @@ func (e *Engine) fetchReleasesAll(plans []*targetPlan, git DeployGit) {
 	}
 	results := make([][]proto.AppReleases, len(plans))
 	okFlags := make([]bool, len(plans))
-	runTargetsLimited(len(plans), maxDeployPrepParallel, func(i int) {
+	runTargetsLimitedContext(e.ctx(), len(plans), maxDeployPrepParallel, func(i int) {
 		p := plans[i]
 		if p.failed != nil || p.s == nil {
 			return
@@ -356,7 +376,7 @@ func (e *Engine) fixPermsAll(plans []*targetPlan, cont bool) error {
 	e.Rep.Step("同时自动修正 %d 台服务器上的权限问题", len(todo))
 	errs := make([]error, len(todo))
 	prog := &mergedProgress{rep: e.Rep, done: make([]int64, len(todo)), total: make([]int64, len(todo))}
-	runTargetsLimited(len(todo), maxDeployPrepParallel, func(i int) {
+	runTargetsLimitedContext(e.ctx(), len(todo), maxDeployPrepParallel, func(i int) {
 		p := todo[i]
 		defer safe.Recover("修正权限 "+p.t.Name, &errs[i])
 		ec := *e
@@ -470,6 +490,9 @@ func (e *Engine) installRuntimesAll(plans []*targetPlan, cont bool) error {
 	}
 	var readyTodo []*targetPlan
 	for _, p := range todo {
+		if e.ctx().Err() != nil {
+			return remote.ErrCanceled
+		}
 		arch := jdk.ArchOf(p.s.arch)
 		var targetErr error
 		for _, pn := range p.needPins {
@@ -517,6 +540,9 @@ func (e *Engine) installRuntimesAll(plans []*targetPlan, cont bool) error {
 		}
 		ngxArch := nginxrt.ArchOf(p.s.arch)
 		for _, l := range p.needNginx {
+			if e.ctx().Err() != nil {
+				return remote.ErrCanceled
+			}
 			series := strings.TrimPrefix(strings.TrimPrefix(l, "nginx"), "-")
 			k := series + "|" + ngxArch
 			if seenNginx[k] {
@@ -524,6 +550,9 @@ func (e *Engine) installRuntimesAll(plans []*targetPlan, cont bool) error {
 			}
 			seenNginx[k] = true
 			if _, err := e.nginxPackage(series, ngxArch); err != nil {
+				if shouldAbortContinue(err) || e.ctx().Err() != nil {
+					return remote.ErrCanceled
+				}
 				// 非必需 HTTPS nginx 允许失败并继续，在各自 installNginx 中按原策略降级处理
 				e.Rep.Warn("下载 nginx %s 失败：%v", orStable(series), err)
 			}
@@ -542,7 +571,7 @@ func (e *Engine) installRuntimesAll(plans []*targetPlan, cont bool) error {
 	e.Rep.Step("同时为 %d 台服务器安装运行环境", len(todo))
 	errs := make([]error, len(todo))
 	prog := &mergedProgress{rep: e.Rep, done: make([]int64, len(todo)), total: make([]int64, len(todo))}
-	runTargetsLimited(len(todo), maxDeployPrepParallel, func(i int) {
+	runTargetsLimitedContext(e.ctx(), len(todo), maxDeployPrepParallel, func(i int) {
 		p := todo[i]
 		defer safe.Recover("安装运行环境 "+p.t.Name, &errs[i])
 		ec := *e
@@ -754,7 +783,7 @@ func (e *Engine) uploadAll(plans []*targetPlan, multiTarget bool, id string, git
 	e.Rep.Step("同时上传到 %d 台服务器", len(plans))
 	prog := &mergedProgress{rep: e.Rep, done: make([]int64, len(plans)), total: make([]int64, len(plans))}
 	dockerCache := newDockerSaveCache(tmp)
-	runTargetsLimited(len(plans), multiUploadStreamCap, func(i int) {
+	runTargetsLimitedContext(e.ctx(), len(plans), multiUploadStreamCap, func(i int) {
 		p := plans[i]
 		defer safe.Recover("上传到 "+p.t.Name, &out[i].err)
 		if e.ctx().Err() != nil {

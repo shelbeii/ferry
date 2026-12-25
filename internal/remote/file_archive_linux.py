@@ -8,6 +8,7 @@ import shutil
 import stat
 import sys
 import tarfile
+import time
 import zipfile
 
 
@@ -166,8 +167,19 @@ def copy_regular_file_no_overwrite(src_path, dst_path, file_mode):
     os.chmod(dst_path, file_mode)
 
 
-def emit_progress(name):
-    sys.stdout.write("P\t" + name + "\n")
+_last_progress_at = 0.0
+
+
+def emit_progress(name, done=0, total=0, force=False):
+    global _last_progress_at
+    now = time.monotonic()
+    if not force and now - _last_progress_at < 0.2:
+        return
+    _last_progress_at = now
+    if total > 0:
+        sys.stdout.write(f"P\t{name}\t{done}\t{total}\n")
+    else:
+        sys.stdout.write("P\t" + name + "\n")
     sys.stdout.flush()
 
 
@@ -204,13 +216,34 @@ def compress_zip(dst, sources):
         added.add(name)
         clean_sources.append((src, name))
 
+    total_bytes = 0
+
+    def scan_size(src_path, rel_name):
+        nonlocal total_bytes
+        info = os.lstat(src_path)
+        if not valid_entry_name(rel_name) or (not stat.S_ISDIR(info.st_mode) and not stat.S_ISREG(info.st_mode)):
+            raise ValueError(f"压缩包不支持此文件类型或名称：{rel_name}")
+        if stat.S_ISDIR(info.st_mode):
+            for entry in os.scandir(src_path):
+                child = entry.name
+                if not valid_entry_name(child) or "/" in child:
+                    raise ValueError(f"不支持的文件名：{child}")
+                scan_size(posixpath.join(src_path, child), rel_name + "/" + child)
+            return
+        total_bytes += max(info.st_size, 0)
+
+    for src_path, name in clean_sources:
+        scan_size(src_path, name)
+
     tmp = posixpath.join(parent, ".ferry-archive-" + secrets.token_hex(12))
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     published = False
+    done_bytes = 0
     try:
         with os.fdopen(fd, "wb") as out:
             with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
                 def add_entry(src_path, rel_name):
+                    nonlocal done_bytes
                     info = os.lstat(src_path)
                     if not valid_entry_name(rel_name) or (not stat.S_ISDIR(info.st_mode) and not stat.S_ISREG(info.st_mode)):
                         raise ValueError(f"压缩包不支持此文件类型或名称：{rel_name}")
@@ -223,11 +256,22 @@ def compress_zip(dst, sources):
                                 raise ValueError(f"不支持的文件名：{child}")
                             add_entry(posixpath.join(src_path, child), rel_name + "/" + child)
                         return
-                    emit_progress(rel_name)
-                    zf.write(src_path, arcname=rel_name, compress_type=zipfile.ZIP_DEFLATED)
+                    emit_progress(rel_name, done_bytes, total_bytes)
+                    zi = zipfile.ZipInfo.from_file(src_path, rel_name)
+                    zi.compress_type = zipfile.ZIP_DEFLATED
+                    with open(src_path, "rb") as in_f, zf.open(zi, "w") as zout:
+                        while True:
+                            chunk = in_f.read(256 * 1024)
+                            if not chunk:
+                                break
+                            zout.write(chunk)
+                            done_bytes += len(chunk)
+                            emit_progress(rel_name, done_bytes, total_bytes)
 
                 for src_path, name in clean_sources:
                     add_entry(src_path, name)
+        # 落盘前强刷一次进度：若客户端已取消关闭管道，会在此处触发 BrokenPipeError 并中止发布、清理 tmp。
+        emit_progress(posixpath.basename(dst), done_bytes, total_bytes, force=True)
         if not publish_file_no_overwrite(tmp, dst):
             return {"kind": "exists", "message": f"{dst} 已经存在，请使用其他名字"}
         published = True
@@ -301,18 +345,28 @@ def extract_archive(src, dst):
             register_dir(name, raw_name)
             os.makedirs(posixpath.join(tmp, name), exist_ok=True)
 
+        done_bytes = 0
+        total_bytes = 0
+
         def write_regular(raw_name, mode, reader):
+            nonlocal done_bytes
             name, _ = normalize_entry_name(raw_name, False)
             if name is None:
                 raise ValueError(f"压缩包包含不支持的路径或文件类型：{raw_name}")
             register_non_dir(name, raw_name)
             ensure_parent_dir(name)
             out_path = posixpath.join(tmp, name)
-            emit_progress(name)
+            emit_progress(name, done_bytes, total_bytes)
             file_mode = 0o600 | (mode & 0o100)
             fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, file_mode)
             with os.fdopen(fd, "wb") as out_f:
-                shutil.copyfileobj(reader, out_f, 256 * 1024)
+                while True:
+                    chunk = reader.read(256 * 1024)
+                    if not chunk:
+                        break
+                    out_f.write(chunk)
+                    done_bytes += len(chunk)
+                    emit_progress(name, done_bytes, total_bytes)
             os.chmod(out_path, file_mode)
             reg_files.add(name)
 
@@ -343,7 +397,9 @@ def extract_archive(src, dst):
 
         if is_zip:
             with zipfile.ZipFile(src, "r") as zf:
-                for zi in zf.infolist():
+                infos = zf.infolist()
+                total_bytes = sum(max(zi.file_size, 0) for zi in infos if not zi.is_dir())
+                for zi in infos:
                     raw_mode = zi.external_attr >> 16
                     fmt = stat.S_IFMT(raw_mode)
                     is_link = fmt == stat.S_IFLNK
@@ -430,6 +486,8 @@ def extract_archive(src, dst):
                 if reason is not None:
                     raise ValueError(f"压缩包包含指向外部的链接：{raw_name} → {target}（{reason}）")
 
+        # 落盘前强刷一次进度：客户端已取消时立即触发 BrokenPipeError，确保不发布已取消的解压目录。
+        emit_progress(posixpath.basename(dst), done_bytes, total_bytes, force=True)
         if os.path.lexists(dst):
             return {"kind": "exists", "message": f"{dst} 已经存在，请使用其他名字"}
         os.rename(tmp, dst)
@@ -449,6 +507,8 @@ try:
         result = extract_archive(sys.argv[2], sys.argv[3])
     else:
         result = {"kind": "bad", "message": "未知归档操作"}
+except BrokenPipeError:
+    sys.exit(1)
 except ValueError as exc:
     result = {"kind": "bad", "message": str(exc)}
 except PermissionError as exc:
@@ -460,5 +520,8 @@ except FileExistsError:
 except (zipfile.BadZipFile, tarfile.TarError, EOFError, OSError) as exc:
     result = {"kind": "failed", "message": str(exc)}
 
-sys.stdout.write("R\t" + json.dumps(result, ensure_ascii=False) + "\n")
-sys.stdout.flush()
+try:
+    sys.stdout.write("R\t" + json.dumps(result, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+except BrokenPipeError:
+    sys.exit(1)

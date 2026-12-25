@@ -72,11 +72,22 @@ var linkTargetsBatchMin = 6
 
 // Home 登录用户的主目录（SFTP 会话的起始目录）。
 func (c *FileClient) Home() (string, error) {
-	s, err := c.sftpClient()
+	return c.HomeContext(context.Background())
+}
+
+// HomeContext 同 Home，支持 ctx 取消。
+func (c *FileClient) HomeContext(ctx context.Context) (string, error) {
+	s, err := c.sftp(ctx)
 	if err != nil {
 		return "", err
 	}
-	return s.Getwd()
+	stopScan := c.watchScan(ctx, s)
+	defer stopScan()
+	wd, err := s.Getwd()
+	if ctx.Err() != nil {
+		return "", ErrCanceled
+	}
+	return wd, err
 }
 
 // ResolveTarget 解析远程路径（跟随符号链接）并返回最终规范路径。
@@ -120,10 +131,12 @@ func (c *FileClient) ListDirOrdered(ctx context.Context, dir string, sorted bool
 	if ctx.Err() != nil {
 		return "", nil, ErrCanceled
 	}
-	s, err := c.sftpClient()
+	s, err := c.sftp(ctx)
 	if err != nil {
 		return "", nil, err
 	}
+	stopScan := c.watchScan(ctx, s)
+	defer stopScan()
 	if real, err := s.RealPath(dir); err == nil {
 		dir = real
 	}
@@ -210,11 +223,24 @@ func (c *FileClient) CreateFile(p string) error {
 
 // Chmod 修改远程文件或目录权限。
 func (c *FileClient) Chmod(p string, mode os.FileMode) error {
-	s, err := c.sftpClient()
+	return c.ChmodContext(context.Background(), p, mode)
+}
+
+// ChmodContext 同 Chmod，支持 ctx 取消。
+func (c *FileClient) ChmodContext(ctx context.Context, p string, mode os.FileMode) error {
+	s, err := c.sftp(ctx)
 	if err != nil {
 		return err
 	}
-	return fileErr("修改权限", p, s.Chmod(p, mode))
+	stopScan := c.watchScan(ctx, s)
+	defer stopScan()
+	if err := s.Chmod(p, mode); err != nil {
+		if ctx.Err() != nil {
+			return ErrCanceled
+		}
+		return fileErr("修改权限", p, err)
+	}
+	return nil
 }
 
 // MkdirOwned publishes a new owned directory only under trusted parents.
@@ -260,30 +286,133 @@ func (c *FileClient) MkdirOwned(p string, uid, gid int) error {
 
 // Rename 改名或移动（目标已存在时报错）。
 func (c *FileClient) Rename(from, to string) error {
-	s, err := c.sftpClient()
+	return c.RenameContext(context.Background(), from, to)
+}
+
+// RenameContext 同 Rename，支持 ctx 取消。
+func (c *FileClient) RenameContext(ctx context.Context, from, to string) error {
+	s, err := c.sftp(ctx)
 	if err != nil {
 		return err
 	}
+	stopScan := c.watchScan(ctx, s)
+	defer stopScan()
 	if _, err := s.Lstat(to); err == nil {
 		return fmt.Errorf("%s 已经存在", to)
 	}
-	return fileErr("改名", from, s.Rename(from, to))
+	if ctx.Err() != nil {
+		return ErrCanceled
+	}
+	if err := s.Rename(from, to); err != nil {
+		if ctx.Err() != nil {
+			return ErrCanceled
+		}
+		return fileErr("改名", from, err)
+	}
+	return nil
 }
 
 // RemoveAll 删除远程文件或整个目录。
 func (c *FileClient) RemoveAll(p string) error {
-	s, err := c.sftpClient()
-	if err != nil {
-		return err
+	return c.RemoveAllContext(context.Background(), p)
+}
+
+// RemoveAllContext 删除远程文件、符号链接或目录（不跟随目录符号链接），支持 ctx 取消与并发删文件。
+func (c *FileClient) RemoveAllContext(ctx context.Context, p string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return ErrCanceled
 	}
 	clean := path.Clean(p)
 	if p == "" || clean == "/" || clean == "." || clean == ".." {
 		return errors.New("不能删除根目录")
 	}
-	if _, err := s.Lstat(p); err != nil {
+	s, err := c.sftp(ctx)
+	if err != nil {
+		return err
+	}
+	stopXfer := c.watchTransfer(ctx, s)
+	defer stopXfer()
+	if err := removeAllSFTP(ctx, s, p); err != nil {
+		if ctx.Err() != nil {
+			return ErrCanceled
+		}
 		return fileErr("删除", p, err)
 	}
-	return fileErr("删除", p, s.RemoveAll(p))
+	return nil
+}
+
+// removeAllSFTP 安全递归删除：基于 Lstat 绝不跟随目录软链，文件/软链并发删除，空目录自底向上清理。
+func removeAllSFTP(ctx context.Context, s *sftp.Client, root string) error {
+	lst, err := s.Lstat(root)
+	if err != nil {
+		return err
+	}
+	if lst.Mode()&fs.ModeSymlink != 0 || !lst.IsDir() {
+		return s.Remove(root)
+	}
+	dirs := []string{root}
+	var allDirs []string
+	var leafFiles []string
+	for len(dirs) > 0 {
+		if ctx.Err() != nil {
+			return ErrCanceled
+		}
+		cur := dirs[len(dirs)-1]
+		dirs = dirs[:len(dirs)-1]
+		allDirs = append(allDirs, cur)
+		entries, err := s.ReadDirContext(ctx, cur)
+		if err != nil {
+			return err
+		}
+		for _, ent := range entries {
+			child := path.Join(cur, ent.Name())
+			if ent.Mode()&fs.ModeSymlink == 0 && ent.IsDir() {
+				dirs = append(dirs, child)
+			} else {
+				leafFiles = append(leafFiles, child)
+			}
+		}
+	}
+	if len(leafFiles) > 0 {
+		var firstErr error
+		var errMu sync.Mutex
+		eachLimit(len(leafFiles), 16, func(i int) {
+			if ctx.Err() != nil {
+				return
+			}
+			errMu.Lock()
+			failed := firstErr != nil
+			errMu.Unlock()
+			if failed {
+				return
+			}
+			if rerr := s.Remove(leafFiles[i]); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+				errMu.Lock()
+				if firstErr == nil {
+					firstErr = rerr
+				}
+				errMu.Unlock()
+			}
+		})
+		if ctx.Err() != nil {
+			return ErrCanceled
+		}
+		if firstErr != nil {
+			return firstErr
+		}
+	}
+	for i := len(allDirs) - 1; i >= 0; i-- {
+		if ctx.Err() != nil {
+			return ErrCanceled
+		}
+		if err := s.RemoveDirectory(allDirs[i]); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
 }
 
 // ExistsRemote 这些路径里已经存在的（上传前检查会不会覆盖），支持 ctx 取消。
@@ -499,21 +628,55 @@ func (c *FileClient) UploadTree(ctx context.Context, locals []string, dir string
 	if progress != nil {
 		progress(fmt.Sprintf("扫描完成，共 %d 项", len(items)), 0, total)
 	}
+	stopXfer := c.watchTransfer(ctx, s)
+	defer stopXfer()
 	var files []item
+	var dirsToMake []string
 	for _, it := range items {
+		if !it.dir {
+			files = append(files, it)
+		} else {
+			dirsToMake = append(dirsToMake, it.remote)
+		}
+	}
+	// walkUpload 已保证父目录在子目录之前：跟踪已建目录避免对每层目录重复 MkdirAll 祖先 Stat。
+	ensuredDirs := map[string]bool{path.Clean(dir): true}
+	var lastDirProg time.Time
+	for idx, d := range dirsToMake {
 		if ctx.Err() != nil {
 			return ErrCanceled
 		}
-		if !it.dir {
-			files = append(files, it)
-			continue
+		if progress != nil && len(dirsToMake) >= 8 && (lastDirProg.IsZero() || time.Since(lastDirProg) > 200*time.Millisecond) {
+			progress(fmt.Sprintf("创建目录 %d / %d", idx+1, len(dirsToMake)), 0, total)
+			lastDirProg = time.Now()
 		}
-		if err := s.MkdirAll(it.remote); err != nil {
-			return fileErr("新建文件夹", it.remote, err)
+		parent := path.Dir(d)
+		var mkErr error
+		if ensuredDirs[parent] {
+			mkErr = s.Mkdir(d)
+			if mkErr != nil {
+				// 目标目录可能已存在，校验确实是目录则复用，否则回退 MkdirAll 获取明确错误
+				if st, serr := s.Stat(d); serr == nil && st.IsDir() {
+					mkErr = nil
+				} else {
+					mkErr = s.MkdirAll(d)
+				}
+			}
+		} else {
+			mkErr = s.MkdirAll(d)
 		}
+		if mkErr != nil {
+			if ctx.Err() != nil {
+				return ErrCanceled
+			}
+			return fileErr("新建文件夹", d, mkErr)
+		}
+		ensuredDirs[d] = true
 	}
 	tr := newTransfer(ctx, total, progress)
 	defer tr.cancel()
+	stopBatch := c.watchTransfer(tr.ctx, s)
+	defer stopBatch()
 	eachLimit(len(files), transferParallel, func(i int) {
 		it := files[i]
 		if tr.ctx.Err() != nil {
@@ -687,7 +850,7 @@ func (c *FileClient) downloadTree(ctx context.Context, remotes []string, dir str
 	if err := scan(0); err != nil {
 		return err
 	}
-	s, err := c.sftpClient()
+	s, err := c.sftp(ctx)
 	if err != nil {
 		return err
 	}
@@ -1029,16 +1192,22 @@ func (c *FileClient) downloadTree(ctx context.Context, remotes []string, dir str
 }
 
 func (c *FileClient) downloadFile(ctx context.Context, remotePath, local string, overwrite bool, progress func(done int64)) (int64, error) {
-	s, err := c.sftpClient()
+	if ctx.Err() != nil {
+		return 0, ErrCanceled
+	}
+	s, err := c.sftp(ctx)
 	if err != nil {
 		return 0, err
 	}
+	stopXfer := c.watchTransfer(ctx, s)
+	defer stopXfer()
 	src, err := s.Open(remotePath)
 	if err != nil {
+		if ctx.Err() != nil {
+			return 0, ErrCanceled
+		}
 		return 0, fileErr("下载", remotePath, err)
 	}
-	stop := context.AfterFunc(ctx, func() { src.Close() })
-	defer stop()
 	defer src.Close()
 	tmp := filepath.Join(filepath.Dir(local), ".ferry-download-"+rand.Text()+".part")
 	dst, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
@@ -1046,7 +1215,7 @@ func (c *FileClient) downloadFile(ctx context.Context, remotePath, local string,
 		return 0, err
 	}
 	defer os.Remove(tmp)
-	w := &progressWriter{w: dst, progress: progress}
+	w := &progressWriter{ctx: ctx, w: dst, progress: progress}
 	n, err := src.WriteTo(w)
 	if cerr := dst.Close(); err == nil {
 		err = cerr
@@ -1088,7 +1257,63 @@ func commitNewDownload(tmp, local string) error {
 	return fmt.Errorf("无法无覆盖保存到 %s，请检查写入权限以及文件系统是否支持无覆盖移动或硬链接（移动失败：%v）：%w", local, moveErr, err)
 }
 
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(p []byte) (int, error) {
+	if c.ctx != nil && c.ctx.Err() != nil {
+		return 0, ErrCanceled
+	}
+	n, err := c.r.Read(p)
+	if c.ctx != nil && c.ctx.Err() != nil {
+		return n, ErrCanceled
+	}
+	return n, err
+}
+
+type ctxReadSeeker struct {
+	ctx context.Context
+	rs  io.ReadSeeker
+}
+
+func (c ctxReadSeeker) Read(p []byte) (int, error) {
+	if c.ctx != nil && c.ctx.Err() != nil {
+		return 0, ErrCanceled
+	}
+	n, err := c.rs.Read(p)
+	if c.ctx != nil && c.ctx.Err() != nil {
+		return n, ErrCanceled
+	}
+	return n, err
+}
+
+func (c ctxReadSeeker) Seek(offset int64, whence int) (int64, error) {
+	if c.ctx != nil && c.ctx.Err() != nil {
+		return 0, ErrCanceled
+	}
+	return c.rs.Seek(offset, whence)
+}
+
+type ctxWriter struct {
+	ctx context.Context
+	w   io.Writer
+}
+
+func (c ctxWriter) Write(p []byte) (int, error) {
+	if c.ctx != nil && c.ctx.Err() != nil {
+		return 0, ErrCanceled
+	}
+	n, err := c.w.Write(p)
+	if c.ctx != nil && c.ctx.Err() != nil {
+		return n, ErrCanceled
+	}
+	return n, err
+}
+
 type progressWriter struct {
+	ctx      context.Context
 	w        io.Writer
 	done     int64
 	last     time.Time
@@ -1096,8 +1321,14 @@ type progressWriter struct {
 }
 
 func (p *progressWriter) Write(b []byte) (int, error) {
+	if p.ctx != nil && p.ctx.Err() != nil {
+		return 0, ErrCanceled
+	}
 	n, err := p.w.Write(b)
 	p.done += int64(n)
+	if p.ctx != nil && p.ctx.Err() != nil {
+		return n, ErrCanceled
+	}
 	if p.progress != nil && time.Since(p.last) > 200*time.Millisecond {
 		p.last = time.Now()
 		p.progress(p.done)
@@ -1200,12 +1431,25 @@ func scanProgress(ctx context.Context, progress TransferProgress) func(int) erro
 	}
 }
 
+// transferCancelGrace 传输在 ctx 取消后允许排空在途 SFTP 包的宽限期（测试可缩短）：
+// 正常网络下几十毫秒即可优雅退出并复用当前 SFTP 会话；若弱网/卡顿超过宽限期仍未结束，
+// 则主动中断该 SFTP 子会话（不断开主 SSH 连接），确保取消耗时有严格上界。
+var transferCancelGrace = 800 * time.Millisecond
+
 // 正常枚举可直接退出。远端阻塞超过宽限期时只中断当前 SFTP 子会话。
 func (c *FileClient) watchScan(ctx context.Context, s *sftp.Client) func() {
+	return c.watchCancelGrace(ctx, s, 150*time.Millisecond)
+}
+
+func (c *FileClient) watchTransfer(ctx context.Context, s *sftp.Client) func() {
+	return c.watchCancelGrace(ctx, s, transferCancelGrace)
+}
+
+func (c *FileClient) watchCancelGrace(ctx context.Context, s *sftp.Client, grace time.Duration) func() {
 	done, exited := make(chan struct{}), make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
 		defer close(exited)
-		timer := time.NewTimer(150 * time.Millisecond)
+		timer := time.NewTimer(grace)
 		defer timer.Stop()
 		select {
 		case <-done:

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pkg/sftp"
@@ -169,41 +170,14 @@ func (e *Engine) withClientOpts(target string, retryable bool, fn func(f *remote
 		if err != nil {
 			return err
 		}
-		watchDone := make(chan struct{})
-		probeAfter, probeTimeout := fileOpProbeAfter, fileOpProbeTimeout
-		if probeAfter > 0 && s.c != nil {
-			ctx := e.ctx()
-			safe.Go("文件会话探活", func() {
-				tk := time.NewTicker(probeAfter)
-				defer tk.Stop()
-				for {
-					select {
-					case <-watchDone:
-						return
-					case <-ctx.Done():
-						return
-					case <-tk.C:
-						if !s.c.Alive() {
-							return
-						}
-						if s.c.OKWithin(probeAfter) {
-							continue
-						}
-						perr := s.c.PingContext(ctx, probeTimeout)
-						if perr != nil && !errors.Is(perr, remote.ErrSlow) && !errors.Is(perr, remote.ErrCanceled) {
-							return
-						}
-					}
-				}
-			})
-		}
+		stopProbe := e.startFileOpProbe(s)
 		f, releaseFiles, err := s.fileClient(e.FileSudo)
 		if err == nil {
 			opErr := fn(f, s)
 			releaseFiles(opErr != nil && (!isBenignFileErr(opErr) || !f.Alive() || !s.c.Alive()))
 			err = opErr
 		}
-		close(watchDone)
+		stopProbe()
 		if err == nil {
 			s.close()
 			return nil
@@ -562,6 +536,39 @@ func (e *Engine) CreateFile(target, p string) error {
 }
 
 // MoveFiles 将一个或多个远程文件/目录移动到目标目录 dstDir 下，拒绝同名覆盖或移入自身子目录。
+func (e *Engine) startFileOpProbe(s *session) func() {
+	probeAfter, probeTimeout := fileOpProbeAfter, fileOpProbeTimeout
+	if probeAfter <= 0 || s == nil || s.c == nil {
+		return func() {}
+	}
+	watchDone := make(chan struct{})
+	ctx := e.ctx()
+	safe.Go("文件会话探活", func() {
+		tk := time.NewTicker(probeAfter)
+		defer tk.Stop()
+		for {
+			select {
+			case <-watchDone:
+				return
+			case <-ctx.Done():
+				return
+			case <-tk.C:
+				if !s.c.Alive() {
+					return
+				}
+				if s.c.OKWithin(probeAfter) {
+					continue
+				}
+				perr := s.c.PingContext(ctx, probeTimeout)
+				if perr != nil && !errors.Is(perr, remote.ErrSlow) && !errors.Is(perr, remote.ErrCanceled) {
+					return
+				}
+			}
+		}
+	})
+	return func() { close(watchDone) }
+}
+
 func (e *Engine) MoveFiles(target string, sources []string, dstDir string) error {
 	if len(sources) == 0 || dstDir == "" || strings.ContainsRune(dstDir, 0) {
 		return errors.New("请指定要移动的项目和目标目录")
@@ -595,7 +602,10 @@ func (e *Engine) MoveFiles(target string, sources []string, dstDir string) error
 			return fmt.Errorf("目标目录已存在：%s", strings.Join(baseNames(exist), "、"))
 		}
 		for i, src := range sources {
-			if err := c.Rename(path.Clean(src), dsts[i]); err != nil {
+			if e.ctx().Err() != nil {
+				return remote.ErrCanceled
+			}
+			if err := c.RenameContext(e.ctx(), path.Clean(src), dsts[i]); err != nil {
 				return err
 			}
 		}
@@ -649,31 +659,58 @@ func (e *Engine) ChmodFiles(target, modeStr string, paths []string) error {
 		}
 	}
 	return e.withChange(target, "file-chmod", strings.Join(paths, "、"), "权限改为 "+label, func(_ *session, c *remote.FileClient) error {
+		var firstErr error
+		var errMu sync.Mutex
+		ctx := e.ctx()
+		sem := make(chan struct{}, min(len(paths), 12))
+		var wg sync.WaitGroup
 		for _, p := range paths {
-			if err := c.Chmod(p, mode); err != nil {
-				return err
+			if ctx.Err() != nil {
+				break
 			}
+			errMu.Lock()
+			failed := firstErr != nil
+			errMu.Unlock()
+			if failed {
+				break
+			}
+			sem <- struct{}{}
+			wg.Add(1)
+			go func(targetPath string) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				if ctx.Err() != nil {
+					return
+				}
+				if err := c.ChmodContext(ctx, targetPath, mode); err != nil {
+					errMu.Lock()
+					if firstErr == nil {
+						firstErr = err
+					}
+					errMu.Unlock()
+				}
+			}(p)
 		}
-		return nil
+		wg.Wait()
+		if ctx.Err() != nil {
+			return remote.ErrCanceled
+		}
+		return firstErr
 	})
 }
 
 // CompressFiles packs files in the same directory into a new ZIP.
 func (e *Engine) CompressFiles(target string, sources []string, destination string) error {
 	return e.withChange(target, "file-compress", destination, strings.Join(baseNames(sources), "、"), func(_ *session, c *remote.FileClient) error {
-		return c.CompressFiles(e.ctx(), sources, destination, e.archiveProgress)
+		return c.CompressFilesProgress(e.ctx(), sources, destination, e.Rep.Progress)
 	})
 }
 
 // ExtractArchive writes the contents of an archive into a new directory.
 func (e *Engine) ExtractArchive(target, source, destination string) error {
 	return e.withChange(target, "file-extract", source, destination, func(_ *session, c *remote.FileClient) error {
-		return c.ExtractArchive(e.ctx(), source, destination, e.archiveProgress)
+		return c.ExtractArchiveProgress(e.ctx(), source, destination, e.Rep.Progress)
 	})
-}
-
-func (e *Engine) archiveProgress(name string) {
-	e.Rep.Progress(name, 0, 0)
 }
 
 // buildSudoRemoveScript 构造单次提权删除脚本：逐项校验存在性并用索引回传结果，
@@ -737,7 +774,11 @@ func (e *Engine) RemoveFiles(target string, paths []string) error {
 			if seen > 0 {
 				// 脚本已执行：对 rm 失败的项再尝试经 SFTP 获取明确错误（或兜底带 stderr 报错）
 				for _, fp := range failedPaths {
-					if err := c.RemoveAll(fp); err != nil {
+					if e.ctx().Err() != nil {
+						failures = append(failures, remote.ErrCanceled)
+						break
+					}
+					if err := c.RemoveAllContext(e.ctx(), fp); err != nil {
 						failures = append(failures, err)
 					} else {
 						completed = append(completed, fp)
@@ -759,11 +800,11 @@ func (e *Engine) RemoveFiles(target string, paths []string) error {
 			}
 			// sudoers 不允许执行 shell 命令时，完整回退到提权 SFTP 逐项删除
 			for _, p := range paths {
-				if err := e.ctx().Err(); err != nil {
-					failures = append(failures, err)
+				if e.ctx().Err() != nil {
+					failures = append(failures, remote.ErrCanceled)
 					break
 				}
-				if err := c.RemoveAll(p); err != nil {
+				if err := c.RemoveAllContext(e.ctx(), p); err != nil {
 					failures = append(failures, err)
 				} else {
 					completed = append(completed, p)
@@ -774,9 +815,11 @@ func (e *Engine) RemoveFiles(target string, paths []string) error {
 			}
 			return errors.Join(failures...)
 		}
-		// 先用一条 rm -rf 删：SFTP 每个文件、目录都要一次往返，几百个文件的文件夹（如 JDK）经过隧道要好几分钟
-		if _, res, err := s.c.Output("rm -rf -- " + strings.Join(quoted, " ")); err == nil && res.Code == 0 {
+		// 先用一条 rm -rf 删（支持 ctx 取消）：SFTP 每个文件、目录都要一次往返，几百个文件的文件夹经过隧道要好几分钟
+		if res, err := s.c.RunContext(e.ctx(), "rm -rf -- "+strings.Join(quoted, " "), nil, nil); err == nil && res.Code == 0 {
 			return nil
+		} else if e.ctx().Err() != nil {
+			return remote.ErrCanceled
 		}
 		// 没删干净（没权限），或这个账号不能执行命令（只开了 SFTP）：用 SFTP 删剩下的，出错时说清楚是哪个
 		left, err := c.ExistsRemote(e.ctx(), paths)
@@ -784,7 +827,10 @@ func (e *Engine) RemoveFiles(target string, paths []string) error {
 			return err
 		}
 		for _, p := range left {
-			if err := c.RemoveAll(p); err != nil {
+			if e.ctx().Err() != nil {
+				return remote.ErrCanceled
+			}
+			if err := c.RemoveAllContext(e.ctx(), p); err != nil {
 				return err
 			}
 		}
@@ -992,16 +1038,17 @@ func buildFileSearchScript(dir, query, mode string, maxDepth, maxResults int) (s
 		if !strings.ContainsAny(pattern, "*?") {
 			pattern = "*" + pattern + "*"
 		}
-		// GNU find 支持 -printf '%y\t%p\n' 区分目录与文件；BusyBox 等精简 find 自动回退 -print
+		// GNU find 支持 -printf '%y\t%p\n' 区分目录与文件；BusyBox 等精简 find 自动回退 -print；
+		// 远端同样包裹 timeout（若存在）防止客户端取消或超时后 find 仍在服务器上空转。
 		script := fmt.Sprintf(
-			`d=%s; q=%s; if find /dev/null -maxdepth 0 -printf '' 2>/dev/null; then find "$d" -maxdepth %d \( -name .git -o -name node_modules -o -name .venv \) -prune -o -iname "$q" -printf '%%y\t%%p\n' 2>/dev/null; else find "$d" -maxdepth %d \( -name .git -o -name node_modules -o -name .venv \) -prune -o -iname "$q" -print 2>/dev/null; fi | head -n %d`,
+			`d=%s; q=%s; t=""; command -v timeout >/dev/null 2>&1 && t="timeout -k 5s 15s"; if find /dev/null -maxdepth 0 -printf '' 2>/dev/null; then $t find "$d" -maxdepth %d \( -name .git -o -name node_modules -o -name .venv \) -prune -o -iname "$q" -printf '%%y\t%%p\n' 2>/dev/null; else $t find "$d" -maxdepth %d \( -name .git -o -name node_modules -o -name .venv \) -prune -o -iname "$q" -print 2>/dev/null; fi | head -n %d`,
 			shQuote(dir), shQuote(pattern), maxDepth, maxDepth, limit,
 		)
 		return script, nil
 	}
-	// 内容搜索：固定字符串 -F + -e <query> 彻底防止连字符参数注入与正则 ReDoS
+	// 内容搜索：固定字符串 -F + -e <query> 彻底防止连字符参数注入与正则 ReDoS；远端包裹 timeout 防泄露失控 grep。
 	script := fmt.Sprintf(
-		`grep -rnIF --max-count=5 --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=.venv -e %s -- %s 2>/dev/null | head -n %d`,
+		`t=""; command -v timeout >/dev/null 2>&1 && t="timeout -k 5s 15s"; $t grep -rnIF --max-count=5 --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=.venv -e %s -- %s 2>/dev/null | head -n %d`,
 		shQuote(query), shQuote(dir), limit,
 	)
 	return script, nil
@@ -1092,6 +1139,9 @@ func (e *Engine) SearchFiles(target, dir, query, mode string, maxDepth, maxResul
 		_, err := run(ctx, "sh -c "+shQuote(script), nil, func(line string) {
 			lines = append(lines, line)
 		})
+		if e.ctx().Err() != nil {
+			return remote.ErrCanceled
+		}
 		if err != nil && len(lines) == 0 {
 			if ctx.Err() == context.DeadlineExceeded && s.c.Alive() {
 				return errors.New("搜索超时（目录过大，请缩小搜索范围或关键词）")
