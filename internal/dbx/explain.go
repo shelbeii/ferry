@@ -116,7 +116,14 @@ func (cl *Client) explainMySQL(ctx context.Context, dbName, stmt string, out *Ex
 	if err != nil {
 		return err
 	}
-	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	stop := cl.withCancelStop(ctx, dbName, conn)
+	defer stop()
+	tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return err
 	}
@@ -150,7 +157,14 @@ func (cl *Client) explainPostgres(ctx context.Context, dbName, stmt string, out 
 	if err != nil {
 		return err
 	}
-	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	stop := cl.withCancelStop(ctx, dbName, conn)
+	defer stop()
+	tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return err
 	}

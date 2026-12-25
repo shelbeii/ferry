@@ -14,11 +14,13 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/captain/ferry/internal/agentbin"
 	"github.com/captain/ferry/internal/appdir"
 	"github.com/captain/ferry/internal/dbnative"
+	"github.com/captain/ferry/internal/jdk"
 	"github.com/captain/ferry/internal/swpkg"
 )
 
@@ -145,7 +147,7 @@ func (e *Engine) installMySQLShellBinary(target string) error {
 	_, _ = rand.Read(nonce[:])
 	remoteTmp := fmt.Sprintf("/tmp/ferry-mysqlsh-%s.tar.gz", hex.EncodeToString(nonce[:]))
 	e.Rep.Step("上传 %s 到执行服务器", file)
-	if err := s.c.Upload(localPath, remoteTmp, 0o600, func(done, total int64) {
+	if err := s.c.UploadContext(ctx, localPath, remoteTmp, 0o600, func(done, total int64) {
 		e.Rep.Progress("上传 "+file, done, total)
 	}); err != nil {
 		return fmt.Errorf("上传 MySQL Shell 到执行服务器失败：%w", err)
@@ -265,7 +267,7 @@ func fetchGzipTo(ctx context.Context, u, dst, wantSHA string, progress func(done
 		return err
 	}
 	req.Header.Set("User-Agent", "ferry")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := jdk.DownloadClient().Do(req)
 	if err != nil {
 		return err
 	}
@@ -294,9 +296,16 @@ func fetchGzipTo(ctx context.Context, u, dst, wantSHA string, progress func(done
 	var first2 [2]byte
 	haveHeader := 0
 	h := sha256.New()
+	var stalled atomic.Bool
+	stallTimer := time.AfterFunc(45*time.Second, func() {
+		stalled.Store(true)
+		_ = resp.Body.Close()
+	})
+	defer stallTimer.Stop()
 	for {
 		n, rerr := resp.Body.Read(buf)
 		if n > 0 {
+			stallTimer.Reset(45 * time.Second)
 			if haveHeader < 2 {
 				copied := copy(first2[haveHeader:], buf[:n])
 				haveHeader += copied
@@ -317,6 +326,12 @@ func fetchGzipTo(ctx context.Context, u, dst, wantSHA string, progress func(done
 		}
 		if rerr != nil {
 			_ = f.Close()
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if stalled.Load() {
+				return errors.New("下载停滞超时（超过 45 秒无数据）")
+			}
 			return rerr
 		}
 	}
@@ -390,7 +405,9 @@ func (e *Engine) prepareUserAgent(s *session) (string, error) {
 	}
 	part := agentPath + ".part"
 	e.Rep.Step("上传用户态迁移组件（免 sudo）")
-	if err := s.c.Upload(tmpPath, part, 0o700, nil); err != nil {
+	if err := s.c.UploadContext(ctx, tmpPath, part, 0o700, func(done, total int64) {
+		e.Rep.Progress("上传用户态迁移组件", done, total)
+	}); err != nil {
 		return "", fmt.Errorf("上传用户态迁移组件失败：%w", err)
 	}
 	if res, err := s.c.RunContext(ctx, "mv -f "+shQuote(part)+" "+shQuote(agentPath)+" && chmod 700 "+shQuote(agentPath), nil, nil); err != nil || res.Code != 0 {

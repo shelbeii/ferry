@@ -12,7 +12,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/captain/ferry/internal/remote"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -46,6 +48,13 @@ func (tn *Tunnel) Dial(ctx context.Context, addr string) (net.Conn, error) {
 		if errors.As(err, &oe) && oe.Reason == ssh.Prohibited {
 			return nil, fmt.Errorf("服务器 %s 不允许 SSH 端口转发（要在 /etc/ssh/sshd_config 里把 AllowTcpForwarding 设成 yes，再重启 sshd）：%w", tn.s.label, err)
 		}
+		// 非 sshd 明确拒绝且调用方未取消时，复核底层 SSH 是否已半开失联，避免把 SSH 断线误报成数据库未启动。
+		if oe == nil && ctx.Err() == nil && !tn.s.c.OKWithin(5*time.Second) {
+			perr := tn.s.c.PingContext(ctx, 2*time.Second)
+			if perr != nil && !errors.Is(perr, remote.ErrSlow) && ctx.Err() == nil {
+				return nil, fmt.Errorf("到服务器 %s 的连接已断开：%w", tn.s.label, net.ErrClosed)
+			}
+		}
 		return nil, fmt.Errorf("从服务器 %s 上连不上 %s（程序没在运行，或地址、端口不对）：%w", tn.s.label, addr, err)
 	}
 	return c, nil
@@ -65,6 +74,27 @@ func (tn *Tunnel) ListenRemote(addr string) (net.Listener, error) {
 
 // Alive 到服务器的连接还在。
 func (tn *Tunnel) Alive() bool { return tn.s.c.Alive() }
+
+// EnsureAlive 复核底层 SSH 隧道是否仍可用：10 秒内刚确认过活跃时零开销放行；否则发一次 3 秒探活（慢速活跃 VPN 返回 ErrSlow 视为存活）。
+func (tn *Tunnel) EnsureAlive(ctx context.Context) bool {
+	if !tn.s.c.Alive() {
+		return false
+	}
+	if tn.s.c.OKWithin(10 * time.Second) {
+		return true
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	err := tn.s.c.PingContext(ctx, 3*time.Second)
+	if err == nil || errors.Is(err, remote.ErrSlow) {
+		return true
+	}
+	if ctx.Err() != nil {
+		return true
+	}
+	return false
+}
 
 // Label user@host:port
 func (tn *Tunnel) Label() string { return tn.s.label }
@@ -117,7 +147,12 @@ func (tn *Tunnel) FetchSQLiteSnapshot(ctx context.Context, remotePath, localDest
 		run = tn.s.runPriv
 	}
 	defer func() {
-		_, _ = run(context.Background(), "rm -rf -- "+shQuote(remoteDir), nil, nil)
+		if !tn.Alive() {
+			return
+		}
+		cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = run(cctx, "rm -rf -- "+shQuote(remoteDir), nil, nil)
 	}()
 
 	// 优先用 sqlite3 .backup 生成 WAL 安全的一致性快照；未装 sqlite3 CLI 时回退只读拷贝

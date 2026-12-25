@@ -216,6 +216,7 @@ func (cl *Client) fetchRemoteSQLiteLocked(ctx context.Context) error {
 }
 
 // RefreshSQLite 重新从 SSH 服务器拉取远程 SQLite 的最新只读快照并重置连接池。
+// 网络下载在锁外完成，避免持 cl.mu 阻塞关闭/回收，且下载失败或取消时保留原快照不受影响。
 func (cl *Client) RefreshSQLite(ctx context.Context) error {
 	if cl.Conn.Kind != SQLite || cl.Conn.Via == nil {
 		return errors.New("只有经 SSH 连接的远程 SQLite 需要刷新快照")
@@ -225,20 +226,43 @@ func (cl *Client) RefreshSQLite(ctx context.Context) error {
 		cl.mu.Unlock()
 		return errors.New("连接已关闭，请重试")
 	}
-	for k, s := range cl.sessions {
-		_ = s.conn.Close()
-		delete(cl.sessions, k)
-	}
-	for k, db := range cl.dbs {
-		_ = db.Close()
-		delete(cl.dbs, k)
-	}
-	cl.tiCache = nil
-	err := cl.fetchRemoteSQLiteLocked(ctx)
+	fetcher, ok := cl.tn.(RemoteSQLiteFetcher)
+	remoteFile := cl.Conn.File
 	cl.mu.Unlock()
+	if !ok {
+		return errors.New("当前连接通道不支持拉取远程 SQLite 快照")
+	}
+	f, err := os.CreateTemp("", "ferry-sqlite-*.db")
 	if err != nil {
 		return err
 	}
+	tmp := f.Name()
+	_ = f.Close()
+	if err := fetcher.FetchSQLiteSnapshot(ctx, remoteFile, tmp); err != nil {
+		removeSQLiteTemp(tmp)
+		return err
+	}
+	cl.mu.Lock()
+	if cl.closed {
+		cl.mu.Unlock()
+		removeSQLiteTemp(tmp)
+		return errors.New("连接已关闭，请重试")
+	}
+	oldSessions := cl.sessions
+	cl.sessions = map[string]*session{}
+	oldDBs := cl.dbs
+	cl.dbs = map[string]*sql.DB{}
+	cl.tiCache = nil
+	oldTemp := cl.sqliteTemp
+	cl.sqliteTemp = tmp
+	cl.mu.Unlock()
+	for _, s := range oldSessions {
+		_ = s.conn.Close()
+	}
+	for _, db := range oldDBs {
+		_ = db.Close()
+	}
+	removeSQLiteTemp(oldTemp)
 	db, err := cl.DB(ctx, "")
 	if err != nil {
 		return err

@@ -995,3 +995,137 @@ func quoteIndexCol(kind, c string) string {
 	}
 	return Quote(kind, c)
 }
+
+// SchemaColumns 单次往返批量读取库中全部表/视图的列名（用于 SQL 编辑器自动补全，取代逐表 N+1 查询）。
+// 多模式方言（PostgreSQL / Kingbase / SQL Server）同时以 "schema.table" 与无冲突的 "table" 作为键。
+func (cl *Client) SchemaColumns(ctx context.Context, dbName string) (map[string][]string, error) {
+	out := map[string][]string{}
+	if cl.Conn.Kind == Redis || cl.Conn.Kind == MongoDB {
+		return out, nil
+	}
+	db, err := cl.DB(ctx, dbName)
+	if err != nil {
+		return nil, err
+	}
+	const maxCols = 50000
+	count := 0
+	addCol := func(schema, table, col string) {
+		if table == "" || col == "" || count >= maxCols {
+			return
+		}
+		count++
+		if schema != "" {
+			full := schema + "." + table
+			out[full] = append(out[full], col)
+		}
+		out[table] = append(out[table], col)
+	}
+	switch cl.Conn.Kind {
+	case SQLite:
+		ts, err := sqliteTables(ctx, db)
+		if err != nil {
+			return nil, cl.explain(err)
+		}
+		for _, t := range ts {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			rows, err := db.QueryContext(ctx, "PRAGMA table_info("+Quote(SQLite, t.Name)+")")
+			if err != nil {
+				continue
+			}
+			for rows.Next() {
+				var cid int
+				var name, typ string
+				var notNull, pk int
+				var def sql.NullString
+				if rows.Scan(&cid, &name, &typ, &notNull, &def, &pk) == nil {
+					addCol("", t.Name, name)
+				}
+			}
+			rows.Close()
+		}
+		return out, nil
+	case MySQL:
+		rows, err := db.QueryContext(ctx, `SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME, ORDINAL_POSITION LIMIT 50000`, cl.databaseName(dbName))
+		if err != nil {
+			return nil, cl.explain(err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var tbl, col sql.NullString
+			if err := rows.Scan(&tbl, &col); err != nil {
+				return nil, err
+			}
+			addCol("", tbl.String, col.String)
+		}
+		return out, rows.Err()
+	case Postgres, Kingbase:
+		rows, err := db.QueryContext(ctx, `SELECT n.nspname, c.relname, a.attname
+			FROM pg_attribute a
+			JOIN pg_class c ON c.oid = a.attrelid
+			JOIN pg_namespace n ON n.oid = c.relnamespace
+			WHERE a.attnum > 0 AND NOT a.attisdropped
+			  AND c.relkind IN ('r','p','v','m','f')
+			  AND n.nspname NOT IN ('pg_catalog','information_schema')
+			  AND n.nspname NOT LIKE 'pg_toast%'
+			  AND n.nspname NOT LIKE 'pg_temp_%'
+			ORDER BY n.nspname, c.relname, a.attnum
+			LIMIT 50000`)
+		if err != nil {
+			return nil, cl.explain(err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var sch, tbl, col sql.NullString
+			if err := rows.Scan(&sch, &tbl, &col); err != nil {
+				return nil, err
+			}
+			addCol(sch.String, tbl.String, col.String)
+		}
+		return out, rows.Err()
+	case SQLServer:
+		rows, err := db.QueryContext(ctx, `SELECT TOP 50000 TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION`)
+		if err != nil {
+			return nil, cl.explain(err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var sch, tbl, col sql.NullString
+			if err := rows.Scan(&sch, &tbl, &col); err != nil {
+				return nil, err
+			}
+			addCol(sch.String, tbl.String, col.String)
+		}
+		return out, rows.Err()
+	case ClickHouse:
+		rows, err := db.QueryContext(ctx, `SELECT table, name FROM system.columns WHERE database = ? ORDER BY table, position LIMIT 50000`, cl.databaseName(dbName))
+		if err != nil {
+			return nil, cl.explain(err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var tbl, col sql.NullString
+			if err := rows.Scan(&tbl, &col); err != nil {
+				return nil, err
+			}
+			addCol("", tbl.String, col.String)
+		}
+		return out, rows.Err()
+	case Dameng:
+		rows, err := db.QueryContext(ctx, `SELECT TABLE_NAME, COLUMN_NAME FROM USER_TAB_COLUMNS ORDER BY TABLE_NAME, COLUMN_ID`)
+		if err != nil {
+			return nil, cl.explain(err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var tbl, col sql.NullString
+			if err := rows.Scan(&tbl, &col); err != nil {
+				return nil, err
+			}
+			addCol("", tbl.String, col.String)
+		}
+		return out, rows.Err()
+	}
+	return out, nil
+}

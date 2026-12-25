@@ -38,6 +38,8 @@ type ImportSQLOptions struct {
 	StartOffset  int64 // 兼容旧请求，非零偏移在执行前拒绝
 	// AllowExternalDeps 显式确认忽略备份/脚本外的新增视图、外键或其他外部依赖后继续执行。
 	AllowExternalDeps bool
+	// OnPreflight 预检大 SQL 文件时的可选物理字节进度回调。
+	OnPreflight func(done, total int64)
 }
 
 // ImportError 执行出错的一条。
@@ -170,7 +172,7 @@ func (cl *Client) ImportSQL(ctx context.Context, dbName string, o ImportSQLOptio
 	}
 	if cl.Conn.Kind == Postgres || cl.Conn.Kind == MySQL {
 		// 确认后也要复核目标库，避免重新按路径打开不同的文件。
-		chk, err := cl.checkRestoreFile(ctx, dbName, f)
+		chk, err := cl.checkRestoreFileWithProgress(ctx, dbName, f, o.OnPreflight)
 		if err != nil {
 			var scanErr restoreScanError
 			if errors.As(err, &scanErr) {
@@ -692,6 +694,8 @@ func (cl *Client) ImportCSV(ctx context.Context, dbName string, o CSVImport, pro
 			return nil, err
 		}
 		defer conn.Close()
+		stop := cl.withCancelStop(ctx, dbName, conn)
+		defer stop()
 		if err := enableMySQLStrictCSVSession(ctx, conn, o.Conflict); err != nil {
 			return nil, csvWriteError(0, 0, 0, fmt.Errorf("启用 MySQL 严格模式失败：%w", cl.explain(err)))
 		}
@@ -701,7 +705,14 @@ func (cl *Client) ImportCSV(ctx context.Context, dbName string, o CSVImport, pro
 		if err != nil {
 			return nil, err
 		}
-		beginTx = func() (*sql.Tx, error) { return db.BeginTx(ctx, nil) }
+		conn, err := db.Conn(ctx)
+		if err != nil {
+			return nil, cl.explain(err)
+		}
+		defer conn.Close()
+		stop := cl.withCancelStop(ctx, dbName, conn)
+		defer stop()
+		beginTx = func() (*sql.Tx, error) { return conn.BeginTx(ctx, nil) }
 	}
 	tx, err = beginTx()
 	if err != nil {
@@ -864,6 +875,8 @@ func (cl *Client) importCSVPostgresCopy(ctx context.Context, dbName string, o CS
 		return nil, err
 	}
 	defer conn.Close()
+	stop := cl.withCancelStop(ctx, dbName, conn)
+	defer stop()
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, cl.explain(err)
@@ -922,6 +935,8 @@ func (cl *Client) tryImportCSVMySQLLoad(ctx context.Context, dbName string, o CS
 		return false, nil, nil
 	}
 	defer conn.Close()
+	stop := cl.withCancelStop(ctx, dbName, conn)
+	defer stop()
 	var local bool
 	if err := conn.QueryRowContext(ctx, "SELECT @@global.local_infile").Scan(&local); err != nil || !local {
 		return false, nil, nil
@@ -1158,8 +1173,16 @@ func pgCopyTextEscape(dst []byte, s string) []byte {
 type sqlReader struct {
 	io.Reader
 	gz          *gzip.Reader
+	rawRead     *countReader
 	bom         int64
 	transformed bool
+}
+
+func (r *sqlReader) rawBytes() int64 {
+	if r == nil || r.rawRead == nil {
+		return 0
+	}
+	return r.rawRead.n
 }
 
 func (r *sqlReader) progress(offset, size, read int64, complete bool) (int64, int64) {
@@ -1180,12 +1203,13 @@ func (r *sqlReader) progress(offset, size, read int64, complete bool) (int64, in
 
 // openSQLReader 从文件头顺序读取，支持 gzip、UTF-8 BOM 和 GB18030。
 func openSQLReader(src io.Reader) (*sqlReader, error) {
-	br := bufio.NewReaderSize(src, 1<<20)
+	cr := &countReader{r: src}
+	br := bufio.NewReaderSize(cr, 1<<20)
 	head, err := br.Peek(2)
 	if err != nil && err != io.EOF {
 		return nil, err
 	}
-	r := &sqlReader{}
+	r := &sqlReader{rawRead: cr}
 	if bytes.Equal(head, []byte{0x1f, 0x8b}) {
 		r.gz, err = gzip.NewReader(br)
 		if err != nil {

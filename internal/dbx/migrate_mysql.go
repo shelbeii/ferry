@@ -30,8 +30,8 @@ func migrateMySQL(ctx context.Context, sc, dc *sql.Conn, src *Client, srcDB stri
 	}
 	sourceID, targetID := src.connID(ctx, sc), dst.connID(ctx, dc)
 	stop := context.AfterFunc(ctx, func() {
-		dst.stopStmt(o.TargetDB, targetID)
-		src.stopStmt(srcDB, sourceID)
+		go dst.stopStmt(o.TargetDB, targetID)
+		go src.stopStmt(srcDB, sourceID)
 	})
 	defer stop()
 	source, err := sc.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})

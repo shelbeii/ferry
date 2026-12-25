@@ -3,6 +3,7 @@ package dbx
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"strings"
@@ -165,9 +166,13 @@ func (cl *Client) readOnlySQLExport(ctx context.Context, dbName string, o Export
 			return nil, cl.explain(serr)
 		}
 		if inTx, txErr := cl.connInTransaction(ctx, conn); txErr != nil {
-			relSess()
+			var detached *sql.Conn
 			if ctx.Err() != nil || isConnError(txErr) {
-				cl.dropSessionIf(o.Session, sess)
+				detached = cl.detachSessionIf(o.Session, sess)
+			}
+			relSess()
+			if detached != nil {
+				_ = detached.Close()
 			}
 			return nil, cl.explain(txErr)
 		} else if inTx {
@@ -183,9 +188,13 @@ func (cl *Client) readOnlySQLExport(ctx context.Context, dbName string, o Export
 			if stopCancel != nil {
 				stopCancel()
 			}
-			relSess()
+			var detached *sql.Conn
 			if ctx.Err() != nil || isConnError(txErr) {
-				cl.dropSessionIf(o.Session, sess)
+				detached = cl.detachSessionIf(o.Session, sess)
+			}
+			relSess()
+			if detached != nil {
+				_ = detached.Close()
 			}
 			return nil, cl.explain(txErr)
 		}
@@ -195,10 +204,13 @@ func (cl *Client) readOnlySQLExport(ctx context.Context, dbName string, o Export
 			if stopCancel != nil {
 				stopCancel()
 			}
-			drop := dropSession || rbErr != nil || ctx.Err() != nil
+			var detached *sql.Conn
+			if dropSession || rbErr != nil || ctx.Err() != nil {
+				detached = cl.detachSessionIf(o.Session, sess)
+			}
 			relSess()
-			if drop {
-				cl.dropSessionIf(o.Session, sess)
+			if detached != nil {
+				_ = detached.Close()
 			}
 		}
 	} else {
@@ -244,12 +256,18 @@ func (cl *Client) readSession(ctx context.Context, db string) (querier, func(), 
 	if err != nil {
 		return nil, nil, err
 	}
+	stop := cl.withCancelStop(ctx, db, conn)
 	q, rollback, err := cl.beginReadQuery(ctx, conn)
 	if err != nil {
+		stop()
 		conn.Close()
 		return nil, nil, err
 	}
-	return q, func() { rollback(); conn.Close() }, nil
+	return q, func() {
+		rollback()
+		stop()
+		conn.Close()
+	}, nil
 }
 
 func (cl *Client) beginReadQuery(ctx context.Context, conn *sql.Conn) (querier, func(), error) {
@@ -271,12 +289,21 @@ func (cl *Client) beginReadQueryErr(ctx context.Context, conn *sql.Conn) (querie
 		}
 		tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 		if err != nil {
-			_, _ = conn.ExecContext(context.Background(), "SP_SET_SESSION_READONLY(0)")
+			rctx, rcancel := context.WithTimeout(context.Background(), 2*time.Second)
+			if _, rerr := conn.ExecContext(rctx, "SP_SET_SESSION_READONLY(0)"); rerr != nil {
+				_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+			}
+			rcancel()
 			return nil, nil, err
 		}
 		return tx, func() error {
 			err1 := tx.Rollback()
-			_, err2 := conn.ExecContext(context.Background(), "SP_SET_SESSION_READONLY(0)")
+			rctx, rcancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_, err2 := conn.ExecContext(rctx, "SP_SET_SESSION_READONLY(0)")
+			rcancel()
+			if err2 != nil {
+				_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+			}
 			if err1 != nil && !errors.Is(err1, sql.ErrTxDone) {
 				return err1
 			}

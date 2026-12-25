@@ -86,16 +86,74 @@ type cachedTableInfo struct {
 	at   time.Time
 }
 
+// tunnelProber 可选的通道探活能力（engine.Tunnel 实现），用于休眠/断网后在几秒内发现半开死隧道。
+type tunnelProber interface {
+	EnsureAlive(ctx context.Context) bool
+}
+
+func tunnelEnsureAlive(ctx context.Context, tn Tunnel) bool {
+	if tn == nil {
+		return true
+	}
+	if !tn.Alive() {
+		return false
+	}
+	if p, ok := tn.(tunnelProber); ok {
+		return p.EnsureAlive(ctx)
+	}
+	return true
+}
+
+// TunnelAlive 返回底层 SSH 隧道当前是否存活（无隧道时返回 true）。
+func (cl *Client) TunnelAlive() bool {
+	return cl.tn == nil || cl.tn.Alive()
+}
+
+// EnsureTunnelAlive 复核底层 SSH 隧道是否可用（支持休眠唤醒快速探活）。
+func (cl *Client) EnsureTunnelAlive(ctx context.Context) bool {
+	return tunnelEnsureAlive(ctx, cl.tn)
+}
+
 // sessionPingInterval 查询窗口会话刚使用过不久时跳过前置 Ping（省 1 次 RTT），超时后再先 Ping 探活。
 var sessionPingInterval = 30 * time.Second
 
 type session struct {
-	mu       sync.Mutex
+	sem      chan struct{} // 容量 1 的可取消会话互斥信号量，防止慢查询阻塞后续请求无法取消
 	db       string
 	conn     *sql.Conn
 	id       string // 这条连接在数据库里的编号（停止语句时用，见 connID）
 	rev      uint64 // 会话状态版本：每次执行改会话状态/事务的语句递增
 	lastUsed time.Time
+}
+
+func newSession(db string, conn *sql.Conn, id string) *session {
+	return &session{sem: make(chan struct{}, 1), db: db, conn: conn, id: id, rev: nextSessionRev(), lastUsed: time.Now()}
+}
+
+func (s *session) lock(ctx context.Context) error {
+	if ctx == nil {
+		s.sem <- struct{}{}
+		return nil
+	}
+	select {
+	case s.sem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *session) tryLock() bool {
+	select {
+	case s.sem <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *session) unlock() {
+	<-s.sem
 }
 
 // Manager 打开着的连接。桌面版（ferry serve）里请求之间复用；命令行下用完就关。
@@ -137,10 +195,10 @@ func (m *Manager) reap() {
 			// 查询窗口的会话单独按空闲时间关（正在执行查询或导出的活跃会话不回收），
 			// 且严禁在持锁期间调用 s.conn.Close()，避免与 stopStmt -> cl.pool -> cl.mu 发生锁顺序死锁。
 			for sid, s := range c.sessions {
-				if time.Since(s.lastUsed) > IdleClose && s.mu.TryLock() {
+				if time.Since(s.lastUsed) > IdleClose && s.tryLock() {
 					delete(c.sessions, sid)
 					expiredConns = append(expiredConns, s.conn)
-					s.mu.Unlock()
+					s.unlock()
 				}
 			}
 			for sid, s := range c.rsess {
@@ -177,8 +235,29 @@ func clientKey(c *Conn, password string) string {
 // ApprovalKey 绑定确认框所展示的连接配置和实际执行，避免确认期间连接被改到另一台库。
 func (c *Conn) ApprovalKey() string { return clientKey(c, "") }
 
+// Retire 将仍挂载在缓存中的指定连接实例淘汰（避免误删并发新建的新连接），待无引用时关闭。
+func (m *Manager) Retire(id string, target *Client) {
+	if id == "" || target == nil {
+		return
+	}
+	m.mu.Lock()
+	matched := m.clients[id] == target
+	if matched {
+		delete(m.clients, id)
+	}
+	m.mu.Unlock()
+	if matched {
+		target.retire()
+	}
+}
+
 // OpenCached 若连接已打开且配置未变（且没有通过环境变量传入不同的新密码），直接复用，避免每次请求重复查系统凭据库或读配置。
 func (m *Manager) OpenCached(c *Conn, envPassword string) (*Client, func(), bool) {
+	return m.OpenCachedContext(context.Background(), c, envPassword)
+}
+
+// OpenCachedContext 同 OpenCached，并在锁外用 ctx 复核底层 SSH 隧道探活，避免休眠/VPN 断线后复用到半开死隧道。
+func (m *Manager) OpenCachedContext(ctx context.Context, c *Conn, envPassword string) (*Client, func(), bool) {
 	if c == nil || c.ID == "" {
 		return nil, nil, false
 	}
@@ -199,7 +278,13 @@ func (m *Manager) OpenCached(c *Conn, envPassword string) (*Client, func(), bool
 	cl.users++
 	cl.mu.Unlock()
 	m.mu.Unlock()
-	return cl, m.releaser(cl), true
+	rel := m.releaser(cl)
+	if cl.tn != nil && !tunnelEnsureAlive(ctx, cl.tn) {
+		m.Retire(c.ID, cl)
+		rel()
+		return nil, nil, false
+	}
+	return cl, rel, true
 }
 
 // Open 取得打开着的连接（复用或新建）；用完调用 release。
@@ -239,7 +324,16 @@ func (m *Manager) Open(ctx context.Context, c *Conn, password string, open OpenT
 			cl.users++
 			cl.mu.Unlock()
 			m.mu.Unlock()
-			return cl, m.releaser(cl), nil
+			rel := m.releaser(cl)
+			if cl.tn != nil && !tunnelEnsureAlive(ctx, cl.tn) {
+				m.Retire(c.ID, cl)
+				rel()
+				if ctx.Err() != nil {
+					return nil, nil, ctx.Err()
+				}
+				continue
+			}
+			return cl, rel, nil
 		}
 		if !m.keep {
 			m.mu.Unlock()
@@ -849,9 +943,9 @@ func (cl *Client) acquireSessionRef(ctx context.Context, sid, dbName string) (*s
 		delete(cl.sessions, sid)
 		cl.mu.Unlock()
 		safe.Go("关闭切库旧查询会话", func() {
-			s.mu.Lock()
+			_ = s.lock(context.Background())
 			_ = s.conn.Close()
-			s.mu.Unlock()
+			s.unlock()
 		})
 		s = nil
 		cl.mu.Lock()
@@ -862,7 +956,9 @@ func (cl *Client) acquireSessionRef(ctx context.Context, sid, dbName string) (*s
 	}
 	if s != nil {
 		cl.mu.Unlock()
-		s.mu.Lock()
+		if err := s.lock(ctx); err != nil {
+			return nil, nil, nil, false, err
+		}
 		// 拿到会话互斥锁后复核会话未被并发 Drop/替换或关闭
 		cl.mu.Lock()
 		still := !cl.closed && cl.sessions[sid] == s && s.db == dbKey
@@ -872,14 +968,14 @@ func (cl *Client) acquireSessionRef(ctx context.Context, sid, dbName string) (*s
 		}
 		cl.mu.Unlock()
 		if recent {
-			return s.conn, s, func() { s.mu.Unlock() }, true, nil
+			return s.conn, s, func() { s.unlock() }, true, nil
 		}
 		if still {
 			if err := s.conn.PingContext(ctx); err == nil {
 				cl.mu.Lock()
 				s.lastUsed = time.Now()
 				cl.mu.Unlock()
-				return s.conn, s, func() { s.mu.Unlock() }, false, nil
+				return s.conn, s, func() { s.unlock() }, false, nil
 			}
 			cl.mu.Lock()
 			if cl.sessions[sid] == s {
@@ -888,7 +984,10 @@ func (cl *Client) acquireSessionRef(ctx context.Context, sid, dbName string) (*s
 			cl.mu.Unlock()
 			_ = s.conn.Close()
 		}
-		s.mu.Unlock()
+		s.unlock()
+		if ctx.Err() != nil {
+			return nil, nil, nil, false, ctx.Err()
+		}
 		cl.mu.Lock()
 		if cl.closed {
 			cl.mu.Unlock()
@@ -918,12 +1017,12 @@ func (cl *Client) acquireSessionRef(ctx context.Context, sid, dbName string) (*s
 		return nil, nil, nil, false, cl.explain(err)
 	}
 	id := cl.connID(ctx, c)
-	ns := &session{db: dbKey, conn: c, id: id, rev: nextSessionRev(), lastUsed: time.Now()}
-	ns.mu.Lock()
+	ns := newSession(dbKey, c, id)
+	_ = ns.lock(context.Background())
 	cl.mu.Lock()
 	if cl.closed {
 		cl.mu.Unlock()
-		ns.mu.Unlock()
+		ns.unlock()
 		_ = c.Close()
 		return nil, nil, nil, false, errors.New("连接已关闭")
 	}
@@ -932,32 +1031,34 @@ func (cl *Client) acquireSessionRef(ctx context.Context, sid, dbName string) (*s
 	}
 	if old := cl.sessions[sid]; old != nil && old.db == dbKey { // 同一个窗口同时来了两个请求：留先建好的
 		cl.mu.Unlock()
-		ns.mu.Unlock()
+		ns.unlock()
 		_ = c.Close()
-		old.mu.Lock()
+		if err := old.lock(ctx); err != nil {
+			return nil, nil, nil, false, err
+		}
 		cl.mu.Lock()
 		if !cl.closed && cl.sessions[sid] == old {
 			old.lastUsed = time.Now()
 			cl.mu.Unlock()
-			return old.conn, old, func() { old.mu.Unlock() }, false, nil
+			return old.conn, old, func() { old.unlock() }, false, nil
 		}
 		cl.mu.Unlock()
-		old.mu.Unlock()
+		old.unlock()
 		return cl.acquireSessionRef(ctx, sid, dbName)
 	} else if old != nil {
-		// 严禁在持有 ns.mu 时再去锁 old.mu（会导致跨会话 AB-BA 死锁），交由后台协程释放旧会话。
+		// 严禁在持有 ns.sem 时再去锁 old.sem（会导致跨会话 AB-BA 死锁），交由后台协程释放旧会话。
 		cl.sessions[sid] = ns
 		cl.mu.Unlock()
 		safe.Go("关闭被替换的旧查询会话", func() {
-			old.mu.Lock()
+			_ = old.lock(context.Background())
 			_ = old.conn.Close()
-			old.mu.Unlock()
+			old.unlock()
 		})
-		return c, ns, func() { ns.mu.Unlock() }, false, nil
+		return c, ns, func() { ns.unlock() }, false, nil
 	}
 	cl.sessions[sid] = ns
 	cl.mu.Unlock()
-	return c, ns, func() { ns.mu.Unlock() }, false, nil
+	return c, ns, func() { ns.unlock() }, false, nil
 }
 
 // acquireExistingSession 严格复用查询窗口已有的活跃会话（供导出结果保留 search_path、USE、会话变量与临时表）。
@@ -976,17 +1077,19 @@ func (cl *Client) acquireExistingSessionRef(ctx context.Context, sid, dbName str
 	if closed || s == nil || s.db != dbKey {
 		return nil, nil, "", nil, errors.New("当前查询会话已关闭或已切换库，请重新执行查询后再导出")
 	}
-	s.mu.Lock()
+	if err := s.lock(ctx); err != nil {
+		return nil, nil, "", nil, err
+	}
 	cl.mu.Lock()
 	valid := !cl.closed && cl.sessions[sid] == s && s.db == dbKey
 	curRev := s.rev
 	cl.mu.Unlock()
 	if !valid {
-		s.mu.Unlock()
+		s.unlock()
 		return nil, nil, "", nil, errors.New("当前查询会话已重置，请重新执行查询后再导出")
 	}
 	if expectedRev > 0 && curRev != expectedRev {
-		s.mu.Unlock()
+		s.unlock()
 		return nil, nil, "", nil, errors.New("查询窗口的会话状态已变化，请重新执行查询后再导出")
 	}
 	if err := s.conn.PingContext(ctx); err != nil {
@@ -996,7 +1099,7 @@ func (cl *Client) acquireExistingSessionRef(ctx context.Context, sid, dbName str
 		}
 		cl.mu.Unlock()
 		_ = s.conn.Close()
-		s.mu.Unlock()
+		s.unlock()
 		return nil, nil, "", nil, errors.New("当前查询会话已断开，请重新执行查询后再导出")
 	}
 	cl.mu.Lock()
@@ -1006,7 +1109,7 @@ func (cl *Client) acquireExistingSessionRef(ctx context.Context, sid, dbName str
 		cl.mu.Lock()
 		s.lastUsed = time.Now()
 		cl.mu.Unlock()
-		s.mu.Unlock()
+		s.unlock()
 	}, nil
 }
 
@@ -1176,13 +1279,24 @@ func (cl *Client) connInTransaction(ctx context.Context, conn *sql.Conn) (bool, 
 	}
 }
 
+// withCancelStop 在 ctx 取消时通过控制连接向数据库发送 KILL QUERY / pg_cancel_backend，真正中止服务端慢查询。
+func (cl *Client) withCancelStop(ctx context.Context, dbName string, conn *sql.Conn) func() {
+	id := cl.connID(ctx, conn)
+	if id == "" {
+		return func() {}
+	}
+	stop := context.AfterFunc(ctx, func() { cl.stopStmt(dbName, id) })
+	return func() { stop() }
+}
+
 // DropSession 会话出错断开了：下次重新建。
 func (cl *Client) DropSession(sid string) {
 	cl.dropSessionIf(sid, nil)
 }
 
-// dropSessionIf 当 target 非空时仅移除指向该会话实例的条目，避免误杀并发新建的会话；严禁在持锁期间关闭底层连接。
-func (cl *Client) dropSessionIf(sid string, target *session) {
+// detachSessionIf 在仍持有会话锁期间仅从 cl.sessions 摘除该实例并返回底层连接，
+// 调用方释放会话锁后再关闭返回连接，彻底杜绝「刚解锁就被下一次请求复用到将要关闭的旧连接」竞态。
+func (cl *Client) detachSessionIf(sid string, target *session) *sql.Conn {
 	cl.mu.Lock()
 	s := cl.sessions[sid]
 	if s != nil && (target == nil || s == target) {
@@ -1192,7 +1306,15 @@ func (cl *Client) dropSessionIf(sid string, target *session) {
 	}
 	cl.mu.Unlock()
 	if s != nil {
-		_ = s.conn.Close()
+		return s.conn
+	}
+	return nil
+}
+
+// dropSessionIf 当 target 非空时仅移除指向该会话实例的条目，避免误杀并发新建的会话；严禁在持锁期间关闭底层连接。
+func (cl *Client) dropSessionIf(sid string, target *session) {
+	if conn := cl.detachSessionIf(sid, target); conn != nil {
+		_ = conn.Close()
 	}
 }
 
@@ -1200,6 +1322,12 @@ func (cl *Client) dropSessionIf(sid string, target *session) {
 func (cl *Client) explain(err error) error {
 	if err == nil {
 		return nil
+	}
+	if cl.tn != nil && (!cl.tn.Alive() || errors.Is(err, io.ErrClosedPipe)) {
+		return fmt.Errorf("到服务器的 SSH 隧道已断开，请重试操作以自动重连：%w", err)
+	}
+	if strings.Contains(err.Error(), "的连接已断开") {
+		return err
 	}
 	if s := err.Error(); strings.Contains(s, "without any password configured") || strings.Contains(s, "no password is set") {
 		return errors.New("这个 Redis 没有设密码：在连接里把密码清空（修改连接，清掉记住的密码）")

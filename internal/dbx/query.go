@@ -240,26 +240,127 @@ func isPGCopyFromStdin(stmt string) bool {
 }
 
 // FirstWord 语句的第一个关键字（大写，跳过注释和左括号）。
+// 直接按方言流式扫描首词，零整句词法分配，保持与 lexSQL 100% 一致的方言语义（含 MySQL 可执行注释返回空串）。
 func FirstWord(kind, stmt string) string {
-	for _, tok := range lexSQL(kind, stmt) {
-		switch tok.Kind {
-		case tokSpace, tokLineComment:
+	n := len(stmt)
+	for i := 0; i < n; {
+		c := stmt[i]
+		// 1. ASCII 空白
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v' {
+			i++
 			continue
-		case tokBlockComment:
-			if tok.Executable {
+		}
+		// 2. 行注释：--、#（MySQL/ClickHouse）、//（ClickHouse/Dameng）
+		if c == '-' && i+1 < n && stmt[i+1] == '-' && (kind != MySQL || isMySQLLineComment(stmt, i)) {
+			j := lineCommentStop(kind, stmt[i+2:])
+			if j < 0 {
 				return ""
 			}
+			i = i + 2 + j
 			continue
-		case tokOther:
-			if tok.Text == "(" {
+		}
+		if c == '#' && (kind == MySQL || kind == ClickHouse) {
+			j := strings.IndexByte(stmt[i+1:], '\n')
+			if j < 0 {
+				return ""
+			}
+			i = i + 1 + j
+			continue
+		}
+		if c == '/' && i+1 < n && stmt[i+1] == '/' && (kind == ClickHouse || kind == Dameng) {
+			j := lineCommentStop(kind, stmt[i+2:])
+			if j < 0 {
+				return ""
+			}
+			i = i + 2 + j
+			continue
+		}
+		// 3. 块注释 /* ... */（MySQL 可执行注释 /*! / /*M! / /*T! 与 lexSQL 一致直接返回空串）
+		if c == '/' && i+1 < n && stmt[i+1] == '*' {
+			if isExecutableBlockComment(kind, stmt[i:]) {
+				return ""
+			}
+			if nestedBlockComment(kind) {
+				depth := 1
+				j := i + 2
+				for j < n && depth > 0 {
+					if stmt[j] == '/' && j+1 < n && stmt[j+1] == '*' {
+						depth++
+						j += 2
+						continue
+					}
+					if stmt[j] == '*' && j+1 < n && stmt[j+1] == '/' {
+						depth--
+						j += 2
+						continue
+					}
+					j++
+				}
+				i = j
 				continue
 			}
-			return ""
-		case tokWord:
-			return strings.ToUpper(tok.Text)
-		default:
+			j := strings.Index(stmt[i+2:], "*/")
+			if j < 0 {
+				return ""
+			}
+			i = i + 2 + j + 2
+			continue
+		}
+		// 4. 左括号继续向内查找首关键字
+		if c == '(' {
+			i++
+			continue
+		}
+		// 5. PostgreSQL / Kingbase C 风格转义字符串 E'...' / e'...' 不是关键字
+		if postgresProtocol(kind) && (c == 'E' || c == 'e') && i+1 < n && stmt[i+1] == '\'' {
 			return ""
 		}
+		// 6. ASCII 关键字 / 标识符词
+		if isSQLWordStartByte(c) {
+			j := i + 1
+			for j < n {
+				if stmt[j] < utf8.RuneSelf {
+					if !isSQLWordContByte(kind, stmt[j]) {
+						break
+					}
+					j++
+				} else {
+					r, sz := utf8.DecodeRuneInString(stmt[j:])
+					if !unicode.IsLetter(r) && !unicode.IsDigit(r) && !unicode.IsMark(r) && r != '_' {
+						break
+					}
+					j += sz
+				}
+			}
+			return strings.ToUpper(stmt[i:j])
+		}
+		// 7. 非 ASCII 空白或 Unicode 词首
+		if c >= utf8.RuneSelf {
+			r, sz := utf8.DecodeRuneInString(stmt[i:])
+			if unicode.IsSpace(r) {
+				i += sz
+				continue
+			}
+			if unicode.IsLetter(r) || unicode.IsMark(r) {
+				j := i + sz
+				for j < n {
+					if stmt[j] < utf8.RuneSelf {
+						if !isSQLWordContByte(kind, stmt[j]) {
+							break
+						}
+						j++
+					} else {
+						r2, sz2 := utf8.DecodeRuneInString(stmt[j:])
+						if !unicode.IsLetter(r2) && !unicode.IsDigit(r2) && !unicode.IsMark(r2) && r2 != '_' {
+							break
+						}
+						j += sz2
+					}
+				}
+				return strings.ToUpper(stmt[i:j])
+			}
+		}
+		return ""
 	}
 	return ""
 }
@@ -385,11 +486,13 @@ func (cl *Client) Query(ctx context.Context, dbName, src string, o QueryOptions)
 	invalidThrough := -1
 	for i, s := range stmts {
 		r, rawErr := cl.runOne(ctx, conn, dbName, id, s, o.Max)
-		// 跳过前置 Ping 后如果首句因长连接已断开而失败：先释放旧会话锁再移除并重连，杜绝跨会话锁嵌套死锁。
+		// 跳过前置 Ping 后如果首句因长连接已断开而失败：先在持锁期间摘除旧会话，再解锁并关闭底层连接，杜绝竞态与死锁。
 		if i == 0 && skippedPing && o.Session != "" && rawErr != nil && ctx.Err() == nil && isConnError(rawErr) {
-			oldSess := sess
+			oldConn := cl.detachSessionIf(o.Session, sess)
 			releaseOnce()
-			cl.dropSessionIf(o.Session, oldSess)
+			if oldConn != nil {
+				_ = oldConn.Close()
+			}
 			sess = nil
 			if errors.Is(rawErr, driver.ErrBadConn) || !queryWrite(kind, s) {
 				if conn2, sess2, release2, _, err2 := cl.acquireSessionRef(ctx, o.Session, dbName); err2 == nil {
@@ -453,9 +556,14 @@ func (cl *Client) Query(ctx context.Context, dbName, src string, o QueryOptions)
 		}
 		cl.touchSession(o.Session)
 	}
-	releaseOnce()
+	var closeDetached *sql.Conn
 	if dropSess != nil {
-		cl.dropSessionIf(o.Session, dropSess)
+		// 仍在持有会话锁时从 cl.sessions 摘除，再解锁关闭底层连接，彻底杜绝取消后立刻重跑复用待关连接的竞态。
+		closeDetached = cl.detachSessionIf(o.Session, dropSess)
+	}
+	releaseOnce()
+	if closeDetached != nil {
+		_ = closeDetached.Close()
 	}
 	if o.Session == "" {
 		// 临时调用没有窗口可以继续这笔事务。禁止把状态未明的连接交回普通连接池。
@@ -478,11 +586,11 @@ func isConnError(err error) bool {
 		return false
 	}
 	if errors.Is(err, driver.ErrBadConn) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
-		errors.Is(err, net.ErrClosed) || errors.Is(err, mysql.ErrInvalidConn) {
+		errors.Is(err, io.ErrClosedPipe) || errors.Is(err, net.ErrClosed) || errors.Is(err, mysql.ErrInvalidConn) {
 		return true
 	}
 	s := strings.ToLower(err.Error())
-	for _, sub := range []string{"bad connection", "invalid connection", "broken pipe", "connection reset", "closed network connection", "unexpected eof", "server has gone away", "conn closed"} {
+	for _, sub := range []string{"bad connection", "invalid connection", "broken pipe", "closed pipe", "connection reset", "closed network connection", "unexpected eof", "server has gone away", "conn closed"} {
 		if strings.Contains(s, sub) {
 			return true
 		}

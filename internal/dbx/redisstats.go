@@ -120,14 +120,21 @@ func (cl *Client) RedisStats(ctx context.Context, slowLimit int) (*RedisServerSt
 	if err != nil {
 		return nil, err
 	}
-	infoRaw, err := r.Info(ctx).Result()
+	// 单次 Pipeline 合并 INFO、SLOWLOG GET 与 CLIENT LIST，将 3 次串行 RTT 压为 1 次；
+	// 托管 Redis 禁用 SLOWLOG / CLIENT LIST 时各自返回子错误，不阻塞整个页面。
+	pipe := r.Pipeline()
+	infoCmd := pipe.Info(ctx)
+	slowCmd := pipe.SlowLogGet(ctx, int64(slowLimit))
+	clientCmd := pipe.ClientList(ctx)
+	_, _ = pipe.Exec(ctx)
+
+	infoRaw, err := infoCmd.Result()
 	if err != nil {
 		return nil, cl.explain(err)
 	}
 	stats := parseRedisServerStats(infoRaw)
 
-	// 慢日志（托管 Redis 禁用 SLOWLOG 时不阻塞整个页面）
-	slows, err := r.SlowLogGet(ctx, int64(slowLimit)).Result()
+	slows, err := slowCmd.Result()
 	if err != nil {
 		stats.SlowLogError = err.Error()
 	} else {
@@ -144,8 +151,7 @@ func (cl *Client) RedisStats(ctx context.Context, slowLimit int) (*RedisServerSt
 		}
 	}
 
-	// 活跃客户端列表（CLIENT LIST）
-	clientRaw, err := r.ClientList(ctx).Result()
+	clientRaw, err := clientCmd.Result()
 	if err != nil {
 		stats.ClientsError = err.Error()
 	} else {

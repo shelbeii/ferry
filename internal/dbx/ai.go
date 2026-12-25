@@ -222,7 +222,9 @@ func (cl *Client) aiRun(ctx context.Context, conn *sql.Conn, dbName, stmt string
 		}
 		if _, err := conn.ExecContext(ctx, set); err == nil {
 			defer func() {
-				if _, err := conn.ExecContext(context.Background(), reset); err != nil {
+				rctx, rcancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer rcancel()
+				if _, err := conn.ExecContext(rctx, reset); err != nil {
 					conn.Raw(func(any) error { return driver.ErrBadConn })
 				}
 			}()

@@ -22,6 +22,12 @@ const pgMigrationSessionSettings = `SET LOCAL DateStyle = 'ISO, YMD'; SET LOCAL 
 func migratePostgres(ctx context.Context, sc, dc *sql.Conn, src *Client, srcDB string, dst *Client, o MigrationOptions, p *MigrationPlan, progress *migrationProgress) (*MigrationResult, error) {
 	result := &MigrationResult{Phase: "准备"}
 	fail := func(err error) (*MigrationResult, error) { return result, &migrationError{*result, err} }
+	sourceID, targetID := src.connID(ctx, sc), dst.connID(ctx, dc)
+	stop := context.AfterFunc(ctx, func() {
+		go dst.stopStmt(o.TargetDB, targetID)
+		go src.stopStmt(srcDB, sourceID)
+	})
+	defer stop()
 	source, err := sc.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
 		return fail(err)
@@ -293,6 +299,8 @@ func pgMigrationParallel(ctx context.Context, src *Client, srcDB string, dst *Cl
 				return
 			}
 			defer wSrc.Close()
+			wSrcStop := src.withCancelStop(runCtx, srcDB, wSrc)
+			defer wSrcStop()
 			wDst, err := migrationConn(runCtx, dst, o.TargetDB)
 			if err != nil {
 				mu.Lock()
@@ -304,6 +312,8 @@ func pgMigrationParallel(ctx context.Context, src *Client, srcDB string, dst *Cl
 				return
 			}
 			defer wDst.Close()
+			wDstStop := dst.withCancelStop(runCtx, o.TargetDB, wDst)
+			defer wDstStop()
 
 			srcTx, err := wSrc.BeginTx(runCtx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 			if err != nil {

@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 )
 
 // RestoreDependency 描述库内不在本次备份中、但依赖被还原目标的外部对象。
@@ -35,6 +36,11 @@ type restoreTarget struct {
 
 // CheckRestoreSQL 扫描备份 SQL 文件中的 DROP 目标并查询目标库，找出可能受影响的外部视图或外部表外键。
 func (cl *Client) CheckRestoreSQL(ctx context.Context, dbName, filePath string) (*RestoreCheckResult, error) {
+	return cl.CheckRestoreSQLWithProgress(ctx, dbName, filePath, nil)
+}
+
+// CheckRestoreSQLWithProgress 同 CheckRestoreSQL，并在扫描大 SQL / .sql.gz 文件时按物理已读字节回报进度。
+func (cl *Client) CheckRestoreSQLWithProgress(ctx context.Context, dbName, filePath string, onProgress func(done, total int64)) (*RestoreCheckResult, error) {
 	kind := cl.Conn.Kind
 	if kind != Postgres && kind != MySQL {
 		return &RestoreCheckResult{}, nil
@@ -44,7 +50,7 @@ func (cl *Client) CheckRestoreSQL(ctx context.Context, dbName, filePath string) 
 		return nil, err
 	}
 	defer f.Close()
-	return cl.checkRestoreFile(ctx, dbName, f)
+	return cl.checkRestoreFileWithProgress(ctx, dbName, f, onProgress)
 }
 
 // restoreScanError 标记预检阶段读取或解析 SQL 流失败，向调用方仅暴露固定脱敏文案，并保留原始 Cause 供分类。
@@ -62,8 +68,16 @@ func (e restoreScanError) Error() string {
 func (e restoreScanError) Unwrap() error { return e.err }
 
 func (cl *Client) checkRestoreFile(ctx context.Context, dbName string, f *os.File) (*RestoreCheckResult, error) {
+	return cl.checkRestoreFileWithProgress(ctx, dbName, f, nil)
+}
+
+func (cl *Client) checkRestoreFileWithProgress(ctx context.Context, dbName string, f *os.File, onProgress func(done, total int64)) (*RestoreCheckResult, error) {
 	kind := cl.Conn.Kind
 	res := &RestoreCheckResult{}
+	var totalSize int64
+	if st, err := f.Stat(); err == nil && st.Size() > 0 {
+		totalSize = st.Size()
+	}
 	rd, err := openSQLReader(f)
 	if err != nil {
 		return nil, restoreScanError{err: err}
@@ -71,10 +85,26 @@ func (cl *Client) checkRestoreFile(ctx context.Context, dbName string, f *os.Fil
 	if rd.gz != nil {
 		defer rd.gz.Close()
 	}
-	targets, hasCascade, err := scanRestoreDropTargets(ctx, kind, rd)
+	var lastReport time.Time
+	report := func(force bool) {
+		if onProgress == nil || totalSize <= 0 {
+			return
+		}
+		if !force && time.Since(lastReport) < 200*time.Millisecond {
+			return
+		}
+		lastReport = time.Now()
+		done := rd.rawBytes()
+		if force || done > totalSize {
+			done = totalSize
+		}
+		onProgress(done, totalSize)
+	}
+	targets, hasCascade, err := scanRestoreDropTargetsWithProgress(ctx, kind, rd, func() { report(false) })
 	if err != nil {
 		return nil, err
 	}
+	report(true)
 	res.HasCascade = hasCascade
 	relCount := 0
 	for _, t := range targets {
@@ -125,6 +155,10 @@ func (cl *Client) checkRestoreFile(ctx context.Context, dbName string, f *os.Fil
 }
 
 func scanRestoreDropTargets(ctx context.Context, kind string, rd io.Reader) ([]restoreTarget, bool, error) {
+	return scanRestoreDropTargetsWithProgress(ctx, kind, rd, nil)
+}
+
+func scanRestoreDropTargetsWithProgress(ctx context.Context, kind string, rd io.Reader, tick func()) ([]restoreTarget, bool, error) {
 	seen := map[string]bool{}
 	var targets []restoreTarget
 	hasCascade := false
@@ -134,7 +168,11 @@ func scanRestoreDropTargets(ctx context.Context, kind string, rd io.Reader) ([]r
 	var ioErr error
 	defaultSchema := "public"
 	var read int64
+	var copyBuf []byte
 	err := eachStatementWithCopy(ctx, kind, rd, 1<<20, &read, func(stmts []string, _ []int64) bool {
+		if tick != nil {
+			tick()
+		}
 		for _, stmt := range stmts {
 			if ctx.Err() != nil {
 				return false
@@ -203,8 +241,25 @@ func scanRestoreDropTargets(ctx context.Context, kind string, rd io.Reader) ([]r
 		}
 		return true
 	}, func(_ string, data io.Reader, _ func() int64) bool {
-		_, ioErr = io.Copy(io.Discard, data)
-		return ioErr == nil && ctx.Err() == nil
+		if copyBuf == nil {
+			copyBuf = make([]byte, 256<<10)
+		}
+		for {
+			if ctx.Err() != nil {
+				return false
+			}
+			_, rerr := data.Read(copyBuf)
+			if tick != nil {
+				tick()
+			}
+			if rerr == io.EOF {
+				return ctx.Err() == nil
+			}
+			if rerr != nil {
+				ioErr = rerr
+				return false
+			}
+		}
 	})
 	if semanticErr != nil {
 		return nil, hasCascade, semanticErr

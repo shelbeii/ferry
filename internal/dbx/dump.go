@@ -239,6 +239,8 @@ func (cl *Client) Dump(ctx context.Context, dbName string, o DumpOptions, progre
 		return nil, cl.explain(err)
 	}
 	defer conn.Close()
+	stop := cl.withCancelStop(ctx, dbName, conn)
+	defer stop()
 	if kind == MySQL {
 		if _, err := conn.ExecContext(ctx, "SET SESSION time_zone = '+00:00'"); err != nil {
 			return nil, cl.explain(err)
@@ -1063,6 +1065,11 @@ func (cl *Client) writeInserts(ctx context.Context, q querier, w io.Writer, quer
 	}
 	var n int64
 	for rows.Next() {
+		if n&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return n, err
+			}
+		}
 		if err := rows.Scan(ptrs...); err != nil {
 			return n, err
 		}

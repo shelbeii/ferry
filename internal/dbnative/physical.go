@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/captain/ferry/internal/proto"
 )
@@ -175,9 +176,52 @@ func (t *transfer) mysqlClone(ctx context.Context) error {
 		return err
 	}
 	defer dst.Close()
+	var connID uint64
+	if err := dst.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&connID); err == nil && connID > 0 {
+		stopKill := context.AfterFunc(ctx, func() {
+			kctx, kcancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer kcancel()
+			_, _ = t.target.ExecContext(kctx, "KILL QUERY "+strconv.FormatUint(connID, 10))
+		})
+		defer stopKill()
+	}
 	if _, err := dst.ExecContext(ctx, "SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES'"); err != nil {
 		return err
 	}
+	pollDone := make(chan struct{})
+	go func() {
+		tk := time.NewTicker(2 * time.Second)
+		defer tk.Stop()
+		for {
+			select {
+			case <-pollDone:
+				return
+			case <-ctx.Done():
+				return
+			case <-tk.C:
+			}
+			pctx, pcancel := context.WithTimeout(ctx, 2*time.Second)
+			rows, qerr := t.target.QueryContext(pctx, `SELECT STAGE, STATE, COALESCE(ESTIMATE, 0), COALESCE(DATA, 0) FROM performance_schema.clone_progress`)
+			if qerr == nil {
+				var curStage string
+				var curEst, curData int64
+				for rows.Next() {
+					var stage, state string
+					var est, data int64
+					if rows.Scan(&stage, &state, &est, &data) == nil && (state == "In Progress" || curStage == "") {
+						curStage, curEst, curData = stage, est, data
+					}
+				}
+				rows.Close()
+				if curStage != "" && (curData > 0 || curEst > 0) {
+					t.progress("MySQL 克隆 · "+curStage, curData, curEst)
+				}
+			}
+			pcancel()
+		}
+	}()
+	defer close(pollDone)
+
 	e := t.spec.Source
 	quote := func(value string) string { return "'" + strings.ReplaceAll(value, "'", "''") + "'" }
 	ssl := " REQUIRE SSL"

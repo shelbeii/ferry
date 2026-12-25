@@ -206,9 +206,10 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 		return "", false, nil
 	}
 	open := func(cn *dbx.Conn, fresh bool) (*dbx.Client, func(), error) {
-		// 热路径：已打开且配置未变的连接直接复用，避免每次翻页/刷新都串行查系统凭据库或读配置。
+		// 热路径：已打开且配置未变的连接直接复用，避免每次翻页/刷新都串行查系统凭据库或读配置；
+		// 经 SSH 隧道的连接同步复核探活，休眠/VPN 断线后透明回退新建隧道。
 		if !fresh && cn != nil && cn.ID != "" {
-			if cl, release, ok := dbx.Default.OpenCached(cn, cio.getenv(dbx.PasswordEnv(cn.ID))); ok {
+			if cl, release, ok := dbx.Default.OpenCachedContext(cio.ctx, cn, cio.getenv(dbx.PasswordEnv(cn.ID))); ok {
 				return cl, release, nil
 			}
 		}
@@ -682,9 +683,30 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 	if err != nil {
 		return fail(err)
 	}
-	defer release()
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
 	ctx := cio.ctx
 	db := dbArg()
+	// 严格只读操作遇 SSH 隧道突发断开时自动淘汰死连接并无感重连 1 次（绝不重试写操作）。
+	canRetryRead := func() bool {
+		if sub == "ai-exec" || sub == "estimate" || cn.Via == nil || ctx.Err() != nil || cl.TunnelAlive() {
+			return false
+		}
+		dbx.Default.Retire(cn.ID, cl)
+		if release != nil {
+			release()
+			release = nil
+		}
+		cl2, rel2, oerr := open(cn, false)
+		if oerr != nil {
+			return false
+		}
+		cl, release = cl2, rel2
+		return true
+	}
 	// auditDB 改动数据库：记审计（经服务器连的记到那台服务器上和这台电脑上，直接连的只记这台电脑上）
 	auditDB := func(detail string, err error) {
 		kind, obj := "db-exec", cn.Name
@@ -757,53 +779,87 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 		return nil
 	}
 
+	for attempt := 0; attempt < 2; attempt++ {
+		switch sub {
+		case "info", "databases":
+			dbs, err := cl.Databases(ctx)
+			if err != nil {
+				if attempt == 0 && canRetryRead() {
+					continue
+				}
+				return fail(err)
+			}
+			return out(map[string]any{"version": cl.Version, "kind": cn.Kind, "readOnly": cn.ReadOnly, "databases": dbs})
+		case "tables":
+			if err := needDB(); err != nil {
+				return fail(err)
+			}
+			get := cl.Tables
+			if req.Detail {
+				get = cl.TablesDetail
+			}
+			ts, err := get(ctx, db)
+			if err != nil {
+				if attempt == 0 && canRetryRead() {
+					continue
+				}
+				return fail(err)
+			}
+			return out(map[string]any{"tables": ts})
+		case "columns":
+			if err := needDB(); err != nil {
+				return fail(err)
+			}
+			cols, err := cl.SchemaColumns(ctx, db)
+			if err != nil {
+				if attempt == 0 && canRetryRead() {
+					continue
+				}
+				return fail(err)
+			}
+			return out(map[string]any{"columns": cols})
+		case "table":
+			if err := needTable(); err != nil {
+				return fail(err)
+			}
+			ti, err := cl.TableInfo(ctx, db, req.Schema, req.Table)
+			if err != nil {
+				if attempt == 0 && canRetryRead() {
+					continue
+				}
+				return fail(err)
+			}
+			return out(ti)
+		case "rows":
+			if err := needTable(); err != nil {
+				return fail(err)
+			}
+			r, err := cl.Rows(ctx, db, req.Schema, req.Table, req.browse())
+			if err != nil {
+				if attempt == 0 && canRetryRead() {
+					continue
+				}
+				return fail(err)
+			}
+			return out(r)
+		case "count":
+			if err := needTable(); err != nil {
+				return fail(err)
+			}
+			n, err := cl.Count(ctx, db, req.Schema, req.Table, req.browse())
+			if err != nil {
+				if attempt == 0 && canRetryRead() {
+					continue
+				}
+				return fail(err)
+			}
+			return out(map[string]any{"count": n})
+		default:
+			goto nonRetrySwitch
+		}
+	}
+nonRetrySwitch:
 	switch sub {
-	case "info", "databases":
-		dbs, err := cl.Databases(ctx)
-		if err != nil {
-			return fail(err)
-		}
-		return out(map[string]any{"version": cl.Version, "kind": cn.Kind, "readOnly": cn.ReadOnly, "databases": dbs})
-	case "tables":
-		if err := needDB(); err != nil {
-			return fail(err)
-		}
-		get := cl.Tables
-		if req.Detail {
-			get = cl.TablesDetail
-		}
-		ts, err := get(ctx, db)
-		if err != nil {
-			return fail(err)
-		}
-		return out(map[string]any{"tables": ts})
-	case "table":
-		if err := needTable(); err != nil {
-			return fail(err)
-		}
-		ti, err := cl.TableInfo(ctx, db, req.Schema, req.Table)
-		if err != nil {
-			return fail(err)
-		}
-		return out(ti)
-	case "rows":
-		if err := needTable(); err != nil {
-			return fail(err)
-		}
-		r, err := cl.Rows(ctx, db, req.Schema, req.Table, req.browse())
-		if err != nil {
-			return fail(err)
-		}
-		return out(r)
-	case "count":
-		if err := needTable(); err != nil {
-			return fail(err)
-		}
-		n, err := cl.Count(ctx, db, req.Schema, req.Table, req.browse())
-		if err != nil {
-			return fail(err)
-		}
-		return out(map[string]any{"count": n})
 	case "query":
 		rs, err := cl.Query(ctx, db, req.SQL, dbx.QueryOptions{Session: req.Session, Max: req.Max, Stop: req.Stop, ContinueOnError: req.ContinueOnError})
 		if !cn.ReadOnly {
@@ -942,13 +998,18 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 		if strings.TrimSpace(req.File) == "" {
 			return fail(errors.New("没有选 SQL 文件"))
 		}
-		r, err := cl.CheckRestoreSQL(ctx, db, req.File)
+		r, err := cl.CheckRestoreSQLWithProgress(ctx, db, req.File, func(done, total int64) {
+			rep.Progress("预检 SQL 文件", done, total)
+		})
 		if err != nil {
 			return fail(err)
 		}
 		return out(r)
 	case "explain":
 		r, err := cl.Explain(ctx, db, req.SQL)
+		if err != nil && canRetryRead() {
+			r, err = cl.Explain(ctx, db, req.SQL)
+		}
 		if err != nil {
 			return fail(err)
 		}
@@ -1071,9 +1132,25 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 		if strings.TrimSpace(req.File) == "" {
 			return fail(errors.New("没有选 SQL 文件"))
 		}
-		rep.Step("在 %s 执行 %s", cn.Name, req.File)
-		opts := dbx.ImportSQLOptions{File: req.File, Continue: req.Continue, BatchInserts: req.BatchInserts, StartOffset: req.StartOffset, AllowExternalDeps: req.AllowExternalDeps}
+		if cn.Kind == dbx.Postgres || cn.Kind == dbx.MySQL {
+			rep.Step("预检 SQL 文件依赖…")
+		}
+		startedExec := false
+		opts := dbx.ImportSQLOptions{
+			File:              req.File,
+			Continue:          req.Continue,
+			BatchInserts:      req.BatchInserts,
+			StartOffset:       req.StartOffset,
+			AllowExternalDeps: req.AllowExternalDeps,
+			OnPreflight: func(done, total int64) {
+				rep.Progress("预检 SQL 文件", done, total)
+			},
+		}
 		r, err := cl.ImportSQL(ctx, db, opts, func(done, total, n int64) {
+			if !startedExec {
+				startedExec = true
+				rep.Step("在 %s 执行 %s", cn.Name, req.File)
+			}
 			rep.Progress(fmt.Sprintf("已执行 %d 条语句", n), done, total)
 		})
 		if r != nil {
@@ -1183,7 +1260,7 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 
 func limitedDBCommand(cn *dbx.Conn, sub string) bool {
 	switch sub {
-	case "info", "databases", "tables", "ai-exec", "estimate":
+	case "info", "databases", "tables", "columns", "ai-exec", "estimate":
 		return true
 	case "table", "rows", "query", "export", "explain":
 		return cn.Kind != dbx.MongoDB

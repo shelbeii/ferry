@@ -159,9 +159,13 @@ func (cl *Client) Export(ctx context.Context, dbName string, o ExportOptions, pr
 		}
 		// 检查会话上是否存在未结束的显式/隐式事务，避免在未提交事务内误导出脏数据或触发驱动错误。
 		if inTx, txErr := cl.connInTransaction(ctx, conn); txErr != nil {
-			relSess()
+			var detached *sql.Conn
 			if ctx.Err() != nil || isConnError(txErr) {
-				cl.dropSessionIf(o.Session, sess)
+				detached = cl.detachSessionIf(o.Session, sess)
+			}
+			relSess()
+			if detached != nil {
+				_ = detached.Close()
 			}
 			return nil, cl.explain(txErr)
 		} else if inTx {
@@ -177,9 +181,13 @@ func (cl *Client) Export(ctx context.Context, dbName string, o ExportOptions, pr
 			if stopCancel != nil {
 				stopCancel()
 			}
-			relSess()
+			var detached *sql.Conn
 			if ctx.Err() != nil || isConnError(txErr) {
-				cl.dropSessionIf(o.Session, sess)
+				detached = cl.detachSessionIf(o.Session, sess)
+			}
+			relSess()
+			if detached != nil {
+				_ = detached.Close()
 			}
 			return nil, cl.explain(txErr)
 		}
@@ -189,10 +197,13 @@ func (cl *Client) Export(ctx context.Context, dbName string, o ExportOptions, pr
 			if stopCancel != nil {
 				stopCancel()
 			}
-			drop := dropSession || rbErr != nil || ctx.Err() != nil
+			var detached *sql.Conn
+			if dropSession || rbErr != nil || ctx.Err() != nil {
+				detached = cl.detachSessionIf(o.Session, sess)
+			}
 			relSess()
-			if drop {
-				cl.dropSessionIf(o.Session, sess)
+			if detached != nil {
+				_ = detached.Close()
 			}
 		}
 	} else {
@@ -272,6 +283,11 @@ func writeCSV(ctx context.Context, q querier, w io.Writer, query string, args []
 	rec := make([]string, len(names))
 	var n int64
 	for rows.Next() {
+		if n&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return n, err
+			}
+		}
 		if err := rows.Scan(ptrs...); err != nil {
 			return n, err
 		}

@@ -641,7 +641,9 @@ func (cl *Client) AIExec(ctx context.Context, dbName string, stmts []string) (*A
 		// 等锁的时间：别的程序锁着表时不一直等（改完改回默认值，改不回去就不再用这个连接）
 		if _, err := conn.ExecContext(ctx, fmt.Sprintf("SET SESSION innodb_lock_wait_timeout = %d, SESSION lock_wait_timeout = %d", lock, lock)); err == nil {
 			defer func() {
-				if _, err := conn.ExecContext(context.Background(), "SET SESSION innodb_lock_wait_timeout = DEFAULT, SESSION lock_wait_timeout = DEFAULT"); err != nil {
+				rctx, rcancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer rcancel()
+				if _, err := conn.ExecContext(rctx, "SET SESSION innodb_lock_wait_timeout = DEFAULT, SESSION lock_wait_timeout = DEFAULT"); err != nil {
 					conn.Raw(func(any) error { return driver.ErrBadConn })
 				}
 			}()

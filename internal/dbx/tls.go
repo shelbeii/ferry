@@ -71,11 +71,19 @@ func (cl *Client) redisTLS(ctx context.Context, c net.Conn) (net.Conn, error) {
 func (cl *Client) checkEncrypted(ctx context.Context, db *sql.DB) {
 	switch cl.Conn.Kind {
 	case MySQL:
+		if cl.tlsMode() == TLSOff {
+			cl.Encrypted = false
+			return
+		}
 		var name, v string
 		if db.QueryRowContext(ctx, "SHOW SESSION STATUS LIKE 'Ssl_cipher'").Scan(&name, &v) == nil {
 			cl.Encrypted = v != ""
 		}
 	case Postgres, Kingbase:
+		if cl.tlsMode() == TLSOff {
+			cl.Encrypted = false
+			return
+		}
 		var on bool
 		if db.QueryRowContext(ctx, "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()").Scan(&on) == nil {
 			cl.Encrypted = on
