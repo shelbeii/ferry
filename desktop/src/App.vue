@@ -19,6 +19,7 @@ import { completeRequest, requestKey } from './requestQueue'
 import { dbOpen, dbRequest } from './db'
 import { sweepQueryHistory } from './dbQueryHistory'
 import { activeSpeedTarget, speedTestDialog } from './speedtest'
+import { initTunnels, openTunnelDrawer, refreshSavedTunnels, resetAutoStartForServer, runningTunnelCount, tunnelDrawerOpen } from './tunnels'
 import { openUpdateDialog, startAutoCheck, updater } from './update'
 import { notifyLayoutChanged } from './glass/runtime'
 
@@ -46,7 +47,7 @@ const TunnelDrawer = defineAsyncComponent(() => import('./components/TunnelDrawe
 const CommandPalette = defineAsyncComponent(() => import('./components/CommandPalette.vue'))
 const OVERVIEW_PATH = '__overview__'
 const overviewOpen = computed(() => currentPath.value === OVERVIEW_PATH)
-const tunnelOpen = ref(false)
+const tunnelOpen = tunnelDrawerOpen
 const paletteOpen = ref(false)
 const speedTestOpen = ref(false)
 watch(speedTestDialog, (v) => { speedTestOpen.value = !!v }, { flush: 'sync' })
@@ -148,9 +149,9 @@ const paletteItems = computed<PaletteItem[]>(() => {
       id: 'act-tunnels',
       kind: 'action',
       title: 'SSH 隧道管理',
-      subtitle: '查看、新建或关闭本地 (-L) / 反向 (-R) / SOCKS5 (-D) 隧道',
+      subtitle: '管理已保存的本地 (-L) / 反向 (-R) / SOCKS5 (-D) 端口映射规则与活跃隧道',
       keywords: 'tunnel forward socks proxy suidao',
-      run: () => { tunnelOpen.value = true },
+      run: () => { openTunnelDrawer(null) },
     },
     {
       id: 'act-db',
@@ -237,6 +238,7 @@ async function initialize() {
   } finally {
     loaded.value = true
   }
+  void initTunnels()
   // 以前的任务（重启后还能看到）
   loadTaskHistory(true).catch((e) => ElMessage.warning({ message: `读取任务记录失败：${(e as Error).message}`, duration: 6000 }))
 }
@@ -367,7 +369,9 @@ async function removeConn(c: Connection) {
     await call(['connection', 'remove', c.name])
     // 后台保留着的这个连接的页面关掉终端；再建同名的连接时是新的页面
     connGen[c.name] = (connGen[c.name] ?? 0) + 1
+    resetAutoStartForServer(connPath.value, c.name)
     await loadConnections()
+    void refreshSavedTunnels(true).catch(() => {})
     if (currentPath.value === CONN_PREFIX + c.name) await selectProject(projects.value[0]?.path ?? '')
   } catch (e) {
     ElMessage.error((e as Error).message)
@@ -423,6 +427,7 @@ async function moveConfig(path: string) {
     try {
       const r = await call<{ to: string; dataDir?: string }>(['move-config', to, '-c', path, ...(force ? ['--force'] : [])])
       await relocateProject(path, r.to)
+      void refreshSavedTunnels(true).catch(() => {})
       ElMessage.success(r.dataDir ? `已移到 ${r.to}，本机设置、部署历史、构建日志都跟着搬过去了` : `已移到 ${r.to}`)
       return
     } catch (e) {
@@ -476,9 +481,11 @@ async function moveConfig(path: string) {
         </template>
       </el-dropdown>
       <span class="rail-gap" />
-      <el-tooltip :show-after="HOVER_DELAY" :trigger-keys="[]" content="SSH 隧道" placement="right">
-        <button class="rail-btn" :class="{ on: tunnelOpen }" aria-label="SSH 隧道" @click="tunnelOpen = !tunnelOpen">
-          <el-icon :size="18"><Share /></el-icon>
+      <el-tooltip :show-after="HOVER_DELAY" :trigger-keys="[]" :content="runningTunnelCount ? `SSH 隧道：${runningTunnelCount} 条运行中` : 'SSH 隧道'" placement="right">
+        <button class="rail-btn" :class="{ on: tunnelOpen }" aria-label="SSH 隧道" @click="tunnelOpen ? (tunnelOpen = false) : openTunnelDrawer(null)">
+          <el-badge :value="runningTunnelCount" :hidden="runningTunnelCount === 0" type="success" class="rail-badge">
+            <el-icon :size="18"><Share /></el-icon>
+          </el-badge>
         </button>
       </el-tooltip>
       <el-tooltip :show-after="HOVER_DELAY" :trigger-keys="[]" content="数据库" placement="right">
@@ -605,11 +612,12 @@ async function moveConfig(path: string) {
               class="pmore"
               :class="{ open: menuOpen === CONN_PREFIX + c.name }"
               @visible-change="(v: boolean) => (menuOpen = v ? CONN_PREFIX + c.name : menuOpen === CONN_PREFIX + c.name ? '' : menuOpen)"
-              @command="(cmd: string) => (cmd === 'speedtest' ? (speedTestDialog = { config: connPath, target: c.name, title: c.title }) : cmd === 'edit' ? (connEdit = c) : cmd === 'hangup' ? hangupConnection(c.name, c.title) : removeConn(c))"
+              @command="(cmd: string) => (cmd === 'tunnels' ? openTunnelDrawer({ config: connPath, target: c.name, title: c.title }) : cmd === 'speedtest' ? (speedTestDialog = { config: connPath, target: c.name, title: c.title }) : cmd === 'edit' ? (connEdit = c) : cmd === 'hangup' ? (resetAutoStartForServer(connPath, c.name), hangupConnection(c.name, c.title)) : removeConn(c))"
             >
               <el-button :icon="MoreFilled" text size="small" :aria-label="`${c.title} 更多操作`" @click.stop />
               <template #dropdown>
                 <el-dropdown-menu>
+                  <el-dropdown-item command="tunnels" :icon="Share">SSH 隧道…</el-dropdown-item>
                   <el-dropdown-item command="speedtest" :icon="Odometer">网络测速…</el-dropdown-item>
                   <el-dropdown-item v-if="connState[c.name]" command="hangup" :icon="SwitchButton">断开连接</el-dropdown-item>
                   <el-dropdown-item command="edit" :icon="EditPen">修改连接…</el-dropdown-item>
@@ -641,7 +649,7 @@ async function moveConfig(path: string) {
         v-if="overviewOpen && !startupError"
         class="ferry-view-enter"
         :tunnel-open="tunnelOpen"
-        @open-tunnels="tunnelOpen = true"
+        @open-tunnels="openTunnelDrawer(null)"
         @open-palette="paletteOpen = true"
         @new-project="newOpen = true"
         @add-project="add"

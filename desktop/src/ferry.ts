@@ -566,12 +566,21 @@ export interface FileSearchResult {
   identity: string
 }
 
+export type TunnelKind = 'local' | 'reverse' | 'socks'
+
 /** SSH 端口转发隧道信息（ferry forward list / open / reverse / socks） */
 export interface ForwardInfo {
   id?: string
-  kind?: 'local' | 'reverse' | 'socks'
+  kind?: TunnelKind
   local: number
   remotePort?: number
+  host?: string
+  port?: number
+  localAddr?: string
+  container?: string
+  vhost?: string
+  presetId?: string
+  persistent?: boolean
   target: string
   to: string
   server: string
@@ -580,6 +589,23 @@ export interface ForwardInfo {
   active: number
   draining?: boolean
   failure?: string
+}
+
+/** 本机保存的 SSH 隧道端口映射规则（ferry forward saved list / save / remove） */
+export interface SavedTunnel {
+  id: string
+  name?: string
+  config: string
+  target: string
+  kind: TunnelKind
+  host?: string
+  port?: number
+  localPort?: number
+  localAddr?: string
+  container?: string
+  autoStart?: boolean
+  createdAt?: string
+  updatedAt?: string
 }
 
 export class FerryError extends Error {

@@ -2,7 +2,7 @@
 import LoadingBlock from './LoadingBlock.vue'
 import { computed, defineAsyncComponent, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowReactive, watch, type Component } from 'vue'
 import { ElMessage, ElMessageBox, type TableInstance } from 'element-plus'
-import { Refresh, Upload, VideoPlay, VideoPause, RefreshRight, Clock, EditPen, Key, Monitor, ChatDotRound, Grid, List, SwitchButton, Setting, ArrowDown, Tools, Bell, Box, Connection, User, DataLine, Document, Cpu } from '@element-plus/icons-vue'
+import { Refresh, Upload, VideoPlay, VideoPause, RefreshRight, Clock, EditPen, Key, Monitor, ChatDotRound, Grid, List, SwitchButton, Setting, ArrowDown, Tools, Bell, Box, Connection, User, DataLine, Document, Cpu, Share } from '@element-plus/icons-vue'
 import { call, FerryError, latencyInfo, latencyTip, shortCommit, time, type AppStatus, type JobRun, type ConnStatus, type LockHolder, type ExtraPort, type Inspect, type InspectTarget } from '../ferry'
 import { addProject, addTerminal, aiAskRequest, deployReviewRequest, configWritten, startTask, trustRequest, trustedTick, secretRequest, localRequest, appSettings, tasks, projectSummary, projectTraits, type Project } from '../state'
 import { authorizedTargets, beginSample, configureCoverage, forgetCoverage, isTargetDisconnected, markTargetDisconnected } from '../projectCoverage'
@@ -17,6 +17,7 @@ import { useInteractionScope } from '../interactionScope'
 import { sessionFilterLabel, type SessionFilter } from '../sshSessions'
 import ServerClock from './ServerClock.vue'
 import { activeSpeedTarget, speedTestDialog } from '../speedtest'
+import { countServerTunnels, openTunnelDrawer, resetAutoStartForServer, triggerAutoStartTunnels } from '../tunnels'
 import { serverInfoCards } from '../serverinfo'
 import { pickFile, readConfig } from '../platform'
 import { confirmProduction } from '../ui'
@@ -552,6 +553,9 @@ async function loadStatus(background = false, t = activeTarget.value, signal?: A
       staleTargets.delete(t)
       now.value = Date.now()
       delete statusError.value[t]
+      if (!background) {
+        void triggerAutoStartTunnels(props.project.path, t, target.value?.title || t)
+      }
       return true
     }, {
       signal,
@@ -679,6 +683,7 @@ async function disconnect() {
   try {
     await call(['disconnect', target, '-c', path])
     markTargetDisconnected(path, target, projectSummary)
+    resetAutoStartForServer(path, target)
   } catch (e) {
     ElMessage.error((e as Error).message)
   }
@@ -1597,6 +1602,16 @@ watch(deployReviewRequest, async request => {
         >
           <GlassButton size="small" :icon="Tools" class="server-glass-button" @click="localOpen = true">本机设置<span v-if="localOn(target)" class="local-on">已生效</span></GlassButton>
         </el-tooltip>
+        <el-tooltip :show-after="HOVER_DELAY" content="管理这台服务器的已保存与运行中 SSH 隧道端口映射" placement="bottom">
+          <GlassButton
+            size="small"
+            :icon="Share"
+            class="server-glass-button"
+            @click="openTunnelDrawer({ config: project.path, target: target.name, title: `${project.name} · ${target.title || target.name}` })"
+          >
+            SSH 隧道<span v-if="countServerTunnels(project.path, target.name).active" class="local-on">{{ countServerTunnels(project.path, target.name).active }}</span><span v-else-if="countServerTunnels(project.path, target.name).saved" class="local-on tunnel-saved-pill">{{ countServerTunnels(project.path, target.name).saved }}</span>
+          </GlassButton>
+        </el-tooltip>
         <el-tooltip :show-after="HOVER_DELAY" content="服务器上定时检查应用、磁盘、证书、端口，有问题发到群里（可以随时打开、关闭）" placement="bottom">
           <GlassButton size="small" :icon="Bell" class="server-glass-button" @click="monitorOpen = true">服务器告警</GlassButton>
         </el-tooltip>
@@ -2510,6 +2525,10 @@ watch(deployReviewRequest, async request => {
   line-height: 16px;
   color: var(--el-color-success);
   background: var(--el-color-success-light-9);
+}
+.tunnel-saved-pill {
+  color: var(--el-text-color-regular);
+  background: var(--el-fill-color-dark);
 }
 .field {
   cursor: pointer;

@@ -2,9 +2,10 @@
 // 「新建连接」保存的服务器：在右边显示连接信息和终端（可以开多个），文件点「文件」、连着的 SSH 点「登录用户」后从右边滑出。
 import { computed, defineAsyncComponent, onActivated, onBeforeUnmount, onDeactivated, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessageBox } from 'element-plus'
-import { ChatDotRound, Close, Delete, EditPen, FolderOpened, Monitor, Plus, SwitchButton, User } from '@element-plus/icons-vue'
+import { ChatDotRound, Close, Delete, EditPen, FolderOpened, Monitor, Plus, Share, SwitchButton, User } from '@element-plus/icons-vue'
 import { type Connection } from '../ferry'
 import { connGen, freeNumber, hangupConnection, newTermTab, pageTerminals, resolvedTheme, type TermTab } from '../state'
+import { countServerTunnels, openTunnelDrawer, resetAutoStartForServer, triggerAutoStartTunnels } from '../tunnels'
 import { themeDef } from '../theme'
 import SshPanel from './SshPanel.vue'
 import ServerInfoPanel from './ServerInfoPanel.vue'
@@ -40,6 +41,20 @@ const aiStatus = ref({ running: false, pending: false })
 const addr = computed(() => `${props.conn.user}@${props.conn.host}:${props.conn.port}`)
 // 有终端连着（或正在连接）：显示「断开」
 const live = computed(() => tabs.some((t) => t.state !== 'closed'))
+const hasOpenTerminal = computed(() => tabs.some((t) => t.state === 'open'))
+const tunnelStats = computed(() => countServerTunnels(props.config, props.conn.name))
+
+// 终端首次成功连通后，按需触发该服务器勾选了「自动开启」的已保存 SSH 隧道
+watch(hasOpenTerminal, (isOpen, wasOpen) => {
+  if (isOpen && !wasOpen) {
+    void triggerAutoStartTunnels(props.config, props.conn.name, props.conn.title)
+  }
+})
+
+async function disconnectConn() {
+  await hangupConnection(props.conn.name, props.conn.title)
+  resetAutoStartForServer(props.config, props.conn.name)
+}
 const termCardStyle = computed(() => {
   const pal = themeDef(resolvedTheme.value).terminal
   return {
@@ -131,6 +146,11 @@ onBeforeUnmount(() => tabs.forEach(drop))
         <el-tooltip :show-after="HOVER_DELAY" content="谁连着这台服务器：登录用户、来源 IP、连了多久、在干什么，可以断开" placement="bottom">
           <GlassButton :icon="User" @click="(sshUsed = true), (sshOpen = true)">登录用户</GlassButton>
         </el-tooltip>
+        <el-tooltip :show-after="HOVER_DELAY" content="管理这台服务器的已保存与运行中 SSH 隧道端口映射" placement="bottom">
+          <GlassButton :icon="Share" @click="openTunnelDrawer({ config, target: conn.name, title: conn.title })">
+            SSH 隧道<span v-if="tunnelStats.active" class="tunnel-pill on">{{ tunnelStats.active }}</span><span v-else-if="tunnelStats.saved" class="tunnel-pill">{{ tunnelStats.saved }}</span>
+          </GlassButton>
+        </el-tooltip>
         <el-tooltip :show-after="HOVER_DELAY" content="系统、CPU、内存和各挂载点的资源使用情况" placement="bottom">
           <GlassButton :icon="Monitor" @click="(serverUsed = true), (serverOpen = true)">服务器信息</GlassButton>
         </el-tooltip>
@@ -144,7 +164,7 @@ onBeforeUnmount(() => tabs.forEach(drop))
           </GlassButton>
         </el-tooltip>
         <el-tooltip :show-after="HOVER_DELAY" content="断开这台服务器的所有终端和 SSH 连接（终端标签留着，按回车重新连接）" placement="bottom">
-          <GlassButton v-if="live" :icon="SwitchButton" @click="hangupConnection(conn.name, conn.title)">断开</GlassButton>
+          <GlassButton v-if="live" :icon="SwitchButton" @click="disconnectConn">断开</GlassButton>
         </el-tooltip>
         <GlassButton :icon="EditPen" @click="emit('edit')">修改</GlassButton>
         <GlassButton tone="danger" :icon="Delete" @click="emit('remove')">删除</GlassButton>
@@ -303,6 +323,19 @@ h2 {
 .ai-btn-dot.running {
   background: var(--el-color-primary);
   animation: ai-dot-pulse 1.2s ease-in-out infinite;
+}
+.tunnel-pill {
+  margin-left: 5px;
+  padding: 0 5px;
+  border-radius: 99px;
+  font-size: 11px;
+  line-height: 16px;
+  background: var(--el-fill-color-dark);
+  color: var(--el-text-color-regular);
+}
+.tunnel-pill.on {
+  background: var(--el-color-success-light-8);
+  color: var(--el-color-success-dark-2);
 }
 @keyframes ai-dot-pulse {
   0%, 100% { opacity: 1; }

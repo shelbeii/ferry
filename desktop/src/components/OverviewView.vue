@@ -44,6 +44,16 @@ import {
   type Task,
 } from '../state'
 import { speedTestDialog } from '../speedtest'
+import {
+  formatSavedRuleRoute,
+  formatSavedRuleTitle,
+  isTunnelLive,
+  matchActiveTunnel,
+  savedTunnels,
+  startSavedTunnel,
+  tunnelBusyIds,
+  tunnelKindLabel,
+} from '../tunnels'
 import { useTaskList } from '../taskList'
 import { HOVER_DELAY } from '../ui'
 import {
@@ -323,6 +333,13 @@ const shortcutHint = computed(() =>
 const health = computed(() => computeProjectHealth(projects.value, projectSummary, now.value))
 const activeTunnels = computed(() => tunnels.value.filter(t => !t.failure).length)
 const tunnelCount = computed(() => tunnelError.value || !tunnelLoaded.value ? '—' : activeTunnels.value)
+const stoppedSavedTunnels = computed(() =>
+  savedTunnels.value.filter((rule) => !isTunnelLive(matchActiveTunnel(rule, tunnels.value))),
+)
+async function quickStartSavedTunnel(rule: (typeof savedTunnels.value)[number]) {
+  const res = await startSavedTunnel(rule)
+  if (res.ok) await loadTunnels(true)
+}
 const runningTasks = computed(() => tasks.filter((t) => t.status === 'running').length)
 const failedTasks = computed(() => tasks.filter(t => taskBadge(t).state === 'failed').length)
 const openTermsCount = computed(
@@ -686,35 +703,80 @@ function clearConnFilters() {
             <el-button class="ov-tunnel-retry" size="small" :loading="loadingTunnels" @click="loadTunnels(false)">重试</el-button>
           </div>
           <div v-else-if="!tunnelLoaded" class="ov-tunnel-empty ov-tunnel-loading" role="status">正在读取隧道…</div>
+          <template v-else-if="!tunnels.length && stoppedSavedTunnels.length">
+            <ul class="ov-tunnel-list">
+              <li
+                v-for="rule in stoppedSavedTunnels.slice(0, 4)"
+                :key="rule.id"
+                class="ov-tunnel-item ov-tunnel-saved"
+                @click="emit('openTunnels')"
+              >
+                <div class="ov-tunnel-row-top">
+                  <div class="ov-tunnel-ident">
+                    <span class="ov-chip primary mono">{{ tunnelKindLabel(rule.kind) }}</span>
+                    <button
+                      type="button"
+                      class="ov-open ov-tunnel-name"
+                      :title="formatSavedRuleTitle(rule)"
+                      :aria-label="'管理隧道 ' + formatSavedRuleTitle(rule)"
+                      @click.stop="emit('openTunnels')"
+                    >{{ formatSavedRuleTitle(rule) }}</button>
+                  </div>
+                  <el-button
+                    size="small"
+                    type="primary"
+                    plain
+                    :loading="!!tunnelBusyIds[rule.id]"
+                    @click.stop="quickStartSavedTunnel(rule)"
+                  >开启</el-button>
+                </div>
+                <div class="ov-tunnel-route mono" :title="formatSavedRuleRoute(rule)">
+                  {{ rule.target }} · {{ formatSavedRuleRoute(rule) }}
+                </div>
+              </li>
+            </ul>
+            <div v-if="stoppedSavedTunnels.length > 4" class="ov-tunnel-more">
+              <el-button link size="small" type="primary" @click="emit('openTunnels')">
+                查看全部 {{ stoppedSavedTunnels.length }} 条已保存规则 →
+              </el-button>
+            </div>
+          </template>
           <div v-else-if="!tunnels.length" class="ov-tunnel-empty">
             <div class="ov-tunnel-empty-text">
               <div class="ov-tunnel-empty-title">暂无运行中隧道</div>
-              <div class="ov-tunnel-empty-sub">支持本地转发 (-L)、反向 (-R) 与 SOCKS5 (-D)</div>
+              <div class="ov-tunnel-empty-sub">支持保存常用端口映射，一键开启本地 (-L)、反向 (-R) 与 SOCKS5 (-D)</div>
             </div>
             <el-button size="small" @click="emit('openTunnels')">+ 新建</el-button>
           </div>
 
-          <ul v-else class="ov-tunnel-list">
-            <li
-              v-for="t in tunnels"
-              :key="t.id || `${t.kind}:${t.local}`"
-              class="ov-tunnel-item"
-              @click="emit('openTunnels')"
-            >
-              <div class="ov-tunnel-row-top">
-                <div class="ov-tunnel-ident">
-                  <span class="ov-chip primary mono">{{ tunnelKindTag(t.kind) }}</span>
-                  <button type="button" class="ov-open ov-tunnel-name" :title="t.server || t.target" :aria-label="'管理隧道 ' + (t.server || t.target) + ' ' + tunnelRouteText(t)" @click.stop="emit('openTunnels')">{{ t.server || t.target }}</button>
+          <template v-else>
+            <ul class="ov-tunnel-list">
+              <li
+                v-for="t in tunnels"
+                :key="t.id || `${t.kind}:${t.local}`"
+                class="ov-tunnel-item"
+                @click="emit('openTunnels')"
+              >
+                <div class="ov-tunnel-row-top">
+                  <div class="ov-tunnel-ident">
+                    <span class="ov-chip primary mono">{{ tunnelKindTag(t.kind) }}</span>
+                    <button type="button" class="ov-open ov-tunnel-name" :title="t.server || t.target" :aria-label="'管理隧道 ' + (t.server || t.target) + ' ' + tunnelRouteText(t)" @click.stop="emit('openTunnels')">{{ t.server || t.target }}</button>
+                  </div>
+                  <span v-if="t.failure" class="ov-chip warn" :title="t.failure">监听异常，已关闭</span>
+                  <span v-else-if="t.draining" class="ov-chip warn mono">已停止接入，剩余 {{ t.active }} 连接</span>
+                  <span v-else class="ov-chip ok mono">{{ t.active }} 连接</span>
                 </div>
-                <span v-if="t.failure" class="ov-chip warn" :title="t.failure">监听异常，已关闭</span>
-                <span v-else-if="t.draining" class="ov-chip warn mono">已停止接入，剩余 {{ t.active }} 连接</span>
-                <span v-else class="ov-chip ok mono">{{ t.active }} 连接</span>
-              </div>
-              <div class="ov-tunnel-route mono" :title="tunnelRouteText(t)">
-                {{ tunnelRouteText(t) }}
-              </div>
-            </li>
-          </ul>
+                <div class="ov-tunnel-route mono" :title="tunnelRouteText(t)">
+                  {{ tunnelRouteText(t) }}
+                </div>
+              </li>
+            </ul>
+            <div v-if="stoppedSavedTunnels.length" class="ov-tunnel-more">
+              <el-button link size="small" type="primary" @click="emit('openTunnels')">
+                另有 {{ stoppedSavedTunnels.length }} 条已保存规则未开启 →
+              </el-button>
+            </div>
+          </template>
         </div>
       </section>
 
@@ -1654,6 +1716,11 @@ function clearConnFilters() {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.ov-tunnel-more {
+  margin-top: 6px;
+  display: flex;
+  justify-content: flex-end;
 }
 
 /* ---------------- 分段筛选条 ---------------- */
