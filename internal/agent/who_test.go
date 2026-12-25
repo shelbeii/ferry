@@ -174,8 +174,8 @@ func TestWhoProbeCommandOptimization(t *testing.T) {
 	}
 	p.collect()
 	joined := strings.Join(cmds, "\n")
-	if !strings.Contains(joined, "ss -Htnp state established") || !strings.Contains(joined, "ss -atnp") {
-		t.Errorf("ss 应优先使用 state established 过滤并保留降级：%s", joined)
+	if !strings.Contains(joined, "ss -Htnp '( state established or state listening )'") || !strings.Contains(joined, "ss -atnp") {
+		t.Errorf("ss 应优先使用 established/listening 复合过滤（保留 State 列）并保留降级：%s", joined)
 	}
 	if !strings.Contains(joined, "-g 'Accepted '") || !strings.Contains(joined, "grep 'Accepted '") {
 		t.Errorf("auth 日志应优先使用 journalctl -g 过滤并保留管道降级：%s", joined)

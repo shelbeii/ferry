@@ -369,6 +369,9 @@ func (e *Engine) Logs(target, app string, o LogOptions, out io.Writer, stop <-ch
 		if t.Stream { // diagLogs 不在应用目录下、要持续看的文件有通配符或还不存在：直接 tail
 			fo := o
 			fo.Follow = o.Follow && t.Run.Current && o.Around == 0 && o.AroundOffset == 0 && !isGz(t.Path)
+			if fo.Follow && o.Loaded != nil {
+				o.Loaded()
+			}
 			return s.streamPriv(followCmd(fo, t.Path), out, fo.Follow, stop)
 		}
 		switch {

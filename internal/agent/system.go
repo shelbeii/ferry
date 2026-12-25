@@ -117,6 +117,16 @@ func (realSystem) Systemctl(args ...string) error {
 }
 
 func (realSystem) AccessAs(name, path string, flag byte) (bool, error) {
+	return (realSystem{}).AccessAsContext(context.Background(), name, path, flag)
+}
+
+func (realSystem) AccessAsContext(ctx context.Context, name, path string, flag byte) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return false, errCanceled
+	}
 	runuser, err := exec.LookPath("runuser")
 	if err != nil {
 		return false, errors.New("服务器上没有 runuser 命令")
@@ -125,12 +135,18 @@ func (realSystem) AccessAs(name, path string, flag byte) (bool, error) {
 	if err != nil {
 		test = "test"
 	}
+	tctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
 	var stderr bytes.Buffer
-	cmd := exec.Command(runuser, "-u", name, "--", test, "-"+string(flag), path)
+	cmd := exec.CommandContext(tctx, runuser, "-u", name, "--", test, "-"+string(flag), path)
 	cmd.Stderr = &stderr
+	setPgid(cmd)
 	err = cmd.Run()
 	if err == nil {
 		return true, nil
+	}
+	if ctx.Err() != nil {
+		return false, errCanceled
 	}
 	var ee *exec.ExitError
 	if errors.As(err, &ee) && ee.ExitCode() == 1 && strings.TrimSpace(stderr.String()) == "" {
@@ -172,7 +188,17 @@ func (realSystem) SetFACL(user, path string, flag byte) (bool, error) {
 }
 
 func (realSystem) JavaVersion(java string) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	return (realSystem{}).JavaVersionContext(context.Background(), java)
+}
+
+func (realSystem) JavaVersionContext(parent context.Context, java string) (string, error) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	if parent.Err() != nil {
+		return "", errCanceled
+	}
+	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
 	defer cancel()
 	target := java
 	if !filepath.IsAbs(target) {
@@ -181,7 +207,12 @@ func (realSystem) JavaVersion(java string) (string, error) {
 		}
 	}
 	if realBin, err := resolveRootOwnedExec(target); err == nil {
-		out, err := exec.CommandContext(ctx, realBin, "-version").CombinedOutput()
+		cmd := exec.CommandContext(ctx, realBin, "-version")
+		setPgid(cmd)
+		out, err := cmd.CombinedOutput()
+		if parent.Err() != nil {
+			return "", errCanceled
+		}
 		return string(out), err
 	}
 	// 非 root 所有或位于用户可写目录的 JDK 绝不以 root 执行：降权为 nobody 探测版本。
@@ -191,7 +222,11 @@ func (realSystem) JavaVersion(java string) (string, error) {
 	}
 	cmd := exec.CommandContext(ctx, runuser, "-u", "nobody", "--", target, "-version")
 	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=/nonexistent", "LANG=C"}
+	setPgid(cmd)
 	out, err := cmd.CombinedOutput()
+	if parent.Err() != nil {
+		return "", errCanceled
+	}
 	return string(out), err
 }
 
@@ -334,7 +369,24 @@ func parseProps(s string) UnitProps {
 }
 
 func (realSystem) Journal(unit string, n int, since time.Time) []string {
-	out, _ := exec.Command("journalctl", journalArgs(unit, n, since)...).Output()
+	return (realSystem{}).JournalContext(context.Background(), unit, n, since)
+}
+
+func (realSystem) JournalContext(parent context.Context, unit string, n int, since time.Time) []string {
+	if parent == nil {
+		parent = context.Background()
+	}
+	if parent.Err() != nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "journalctl", journalArgs(unit, n, since)...)
+	setPgid(cmd)
+	out, _ := cmd.Output()
+	if parent.Err() != nil {
+		return nil
+	}
 	return keepLast(splitLines(string(out)), n)
 }
 
@@ -479,7 +531,17 @@ func (c *cappedBuffer) String() string {
 }
 
 func (realSystem) Pipe(cmd string, env []string, stdin io.Reader, stdout io.Writer, timeout time.Duration) error {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	return (realSystem{}).PipeContext(context.Background(), cmd, env, stdin, stdout, timeout)
+}
+
+func (realSystem) PipeContext(parent context.Context, cmd string, env []string, stdin io.Reader, stdout io.Writer, timeout time.Duration) error {
+	if parent == nil {
+		parent = context.Background()
+	}
+	if parent.Err() != nil {
+		return errCanceled
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	c := exec.CommandContext(ctx, "/bin/sh", "-c", cmd)
 	c.Env = append(os.Environ(), env...)
@@ -488,6 +550,9 @@ func (realSystem) Pipe(cmd string, env []string, stdin io.Reader, stdout io.Writ
 	c.Stderr = &stderr
 	setPgid(c)
 	err := c.Run()
+	if parent.Err() != nil {
+		return errCanceled
+	}
 	if ctx.Err() != nil {
 		return fmt.Errorf("超时（%s）", timeout)
 	}
@@ -532,21 +597,38 @@ func newHealthHTTPClient() *http.Client {
 }
 
 func (realSystem) Probe(h proto.Health) error {
+	return (realSystem{}).ProbeContext(context.Background(), h)
+}
+
+func (realSystem) ProbeContext(ctx context.Context, h proto.Health) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return errCanceled
+	}
 	if h.TCP != "" {
-		c, err := net.DialTimeout("tcp", h.TCP, 2*time.Second)
+		c, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "tcp", h.TCP)
 		if err != nil {
+			if ctx.Err() != nil {
+				return errCanceled
+			}
 			return fmt.Errorf("%s 未监听", h.TCP)
 		}
 		c.Close()
 	}
 	if h.HTTP != "" {
-		return probeHTTP(healthHTTPClient, h)
+		return probeHTTPContext(ctx, healthHTTPClient, h)
 	}
 	return nil
 }
 
 func probeHTTP(client *http.Client, h proto.Health) error {
-	req, err := http.NewRequest(http.MethodGet, h.HTTP, nil)
+	return probeHTTPContext(context.Background(), client, h)
+}
+
+func probeHTTPContext(ctx context.Context, client *http.Client, h proto.Health) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, h.HTTP, nil)
 	if err != nil {
 		return err
 	}
@@ -555,6 +637,9 @@ func probeHTTP(client *http.Client, h proto.Health) error {
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		if ctx.Err() != nil {
+			return errCanceled
+		}
 		return fmt.Errorf("%s：%v", h.HTTP, shortErr(err))
 	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
@@ -1121,6 +1206,78 @@ func (s ctxSys) NginxDump() (string, error) {
 		return "", errCanceled
 	}
 	return s.System.NginxDump()
+}
+
+func (s ctxSys) AccessAs(name, path string, flag byte) (bool, error) {
+	if ac, ok := s.System.(interface {
+		AccessAsContext(context.Context, string, string, byte) (bool, error)
+	}); ok {
+		return ac.AccessAsContext(s.ctx, name, path, flag)
+	}
+	if s.ctx.Err() != nil {
+		return false, errCanceled
+	}
+	return s.System.AccessAs(name, path, flag)
+}
+
+func (s ctxSys) JavaVersion(java string) (string, error) {
+	if jc, ok := s.System.(interface {
+		JavaVersionContext(context.Context, string) (string, error)
+	}); ok {
+		return jc.JavaVersionContext(s.ctx, java)
+	}
+	if s.ctx.Err() != nil {
+		return "", errCanceled
+	}
+	return s.System.JavaVersion(java)
+}
+
+func (s ctxSys) Journal(unit string, n int, since time.Time) []string {
+	if jc, ok := s.System.(interface {
+		JournalContext(context.Context, string, int, time.Time) []string
+	}); ok {
+		return jc.JournalContext(s.ctx, unit, n, since)
+	}
+	if s.ctx.Err() != nil {
+		return nil
+	}
+	return s.System.Journal(unit, n, since)
+}
+
+func (s ctxSys) Pipe(cmd string, env []string, stdin io.Reader, stdout io.Writer, timeout time.Duration) error {
+	if pc, ok := s.System.(interface {
+		PipeContext(context.Context, string, []string, io.Reader, io.Writer, time.Duration) error
+	}); ok {
+		return pc.PipeContext(s.ctx, cmd, env, stdin, stdout, timeout)
+	}
+	if s.ctx.Err() != nil {
+		return errCanceled
+	}
+	return s.System.Pipe(cmd, env, stdin, stdout, timeout)
+}
+
+func (s ctxSys) Probe(h proto.Health) error {
+	if pc, ok := s.System.(interface {
+		ProbeContext(context.Context, proto.Health) error
+	}); ok {
+		return pc.ProbeContext(s.ctx, h)
+	}
+	if s.ctx.Err() != nil {
+		return errCanceled
+	}
+	return s.System.Probe(h)
+}
+
+func (s ctxSys) Sleep(d time.Duration) {
+	if d <= 0 || s.ctx.Err() != nil {
+		return
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-s.ctx.Done():
+	case <-timer.C:
+	}
 }
 
 // canceled 本机已经不要这次的结果了（常驻 agent 收到取消）：长时间的扫描在合适的地方停下。

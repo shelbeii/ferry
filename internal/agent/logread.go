@@ -54,9 +54,22 @@ func newestGlob(pattern string) string {
 
 // logSource 某次运行的日志：当前运行（Base 为当前版本目录或 data）、版本目录里的、以前没压缩的（Base 为待压缩目录）或 tar.gz。
 type logSource struct {
-	Base  string // 普通目录
-	TarGz string // 归档文件
-	Files []proto.LogFile
+	Base     string // 普通目录
+	TarGz    string // 归档文件
+	Files    []proto.LogFile
+	canceled func() bool
+	wrap     func(io.Reader) io.Reader
+}
+
+func (src *logSource) isCanceled() bool {
+	return src != nil && src.canceled != nil && src.canceled()
+}
+
+func (src *logSource) cancelable(r io.Reader) io.Reader {
+	if src != nil && src.wrap != nil {
+		return src.wrap(r)
+	}
+	return r
 }
 
 func (a *Agent) logSource(s *proto.AppSpec, rel, run string) (*logSource, error) {
@@ -68,7 +81,7 @@ func (a *Agent) logSource(s *proto.AppSpec, rel, run string) (*logSource, error)
 		}
 		base, dirs := a.currentLogs(s, cur)
 		files, _ := listFiles(base, dirs)
-		return &logSource{Base: base, Files: files}, nil
+		return &logSource{Base: base, Files: files, canceled: a.canceled, wrap: a.cancelable}, nil
 	}
 	if !reRunID.MatchString(run) || !reID.MatchString(rel) {
 		return nil, errors.New("归档名无效")
@@ -78,13 +91,13 @@ func (a *Agent) logSource(s *proto.AppSpec, rel, run string) (*logSource, error)
 			continue
 		}
 		if r.Dir != "" { // 放在版本目录里的
-			return &logSource{Base: r.Dir, Files: r.Files}, nil
+			return &logSource{Base: r.Dir, Files: r.Files, canceled: a.canceled, wrap: a.cancelable}, nil
 		}
 		dir := a.logsDir(s.Name, rel)
 		if p := filepath.Join(dir, ".pending-"+run); isDir(p) {
-			return &logSource{Base: p, Files: r.Files}, nil
+			return &logSource{Base: p, Files: r.Files, canceled: a.canceled, wrap: a.cancelable}, nil
 		}
-		return &logSource{TarGz: filepath.Join(dir, run+".tar.gz"), Files: r.Files}, nil
+		return &logSource{TarGz: filepath.Join(dir, run+".tar.gz"), Files: r.Files, canceled: a.canceled, wrap: a.cancelable}, nil
 	}
 	return nil, errors.New("没有这次运行的日志归档")
 }
@@ -136,15 +149,18 @@ func (src *logSource) each(files []proto.LogFile, tail int64, fn func(name strin
 	}
 	if src.TarGz == "" {
 		for _, f := range files {
+			if src.isCanceled() {
+				return errCanceled
+			}
 			file, err := openRegular(src.Base, filepath.FromSlash(f.Path))
 			if err != nil {
 				return fmt.Errorf("%s：%v", f.Path, err)
 			}
-			var r io.Reader = file
+			var r io.Reader = src.cancelable(file)
 			var skip int64
 			if tail > 0 && f.Size > tail && !strings.HasSuffix(strings.ToLower(f.Path), ".gz") {
 				if _, err := file.Seek(f.Size-tail, io.SeekStart); err == nil {
-					br := bufio.NewReader(file)
+					br := bufio.NewReader(src.cancelable(file))
 					head, _ := br.ReadString('\n') // 开头多半是半行，丢掉
 					skip = f.Size - tail + int64(len(head))
 					r = br
@@ -161,23 +177,35 @@ func (src *logSource) each(files []proto.LogFile, tail int64, fn func(name strin
 		}
 		return nil
 	}
+	if src.isCanceled() {
+		return errCanceled
+	}
 	f, err := os.Open(src.TarGz)
 	if err != nil {
 		return errors.New("没有这次运行的日志归档")
 	}
 	defer f.Close()
-	gz, err := gzip.NewReader(f)
+	gz, err := gzip.NewReader(src.cancelable(f))
 	if err != nil {
+		if errors.Is(err, errCanceled) || src.isCanceled() {
+			return errCanceled
+		}
 		return errors.New("日志归档已损坏：" + err.Error())
 	}
 	defer gz.Close()
 	tr := tar.NewReader(gz)
 	for {
+		if src.isCanceled() {
+			return errCanceled
+		}
 		h, err := tr.Next()
 		if err == io.EOF {
 			return nil
 		}
 		if err != nil {
+			if errors.Is(err, errCanceled) || src.isCanceled() {
+				return errCanceled
+			}
 			return errors.New("日志归档已损坏：" + err.Error())
 		}
 		if h.Typeflag != tar.TypeReg || !want[h.Name] {

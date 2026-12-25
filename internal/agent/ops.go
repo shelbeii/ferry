@@ -1044,8 +1044,20 @@ func (a *Agent) appStatus(s *proto.AppSpec, nginx func() (string, error)) proto.
 				if p.Active == "active" {
 					checkSpec := *s
 					checkSpec.Compose = composeSpec
-					expected, configErr := a.composeExpected(&checkSpec)
-					svcs, ok, prob := a.checkComposeHealth(composeSpec, expected)
+					var (
+						expected  map[string]int
+						configErr error
+						psSvcs    []proto.ComposeServiceStatus
+						psErr     error
+					)
+					eachParallel(2, 2, func(i int) {
+						if i == 0 {
+							expected, configErr = a.composeExpected(&checkSpec)
+						} else {
+							psSvcs, psErr = a.composePS(composeSpec.Project)
+						}
+					})
+					svcs, ok, prob := a.checkComposeHealthWithPS(composeSpec, expected, psSvcs, psErr)
 					if configErr != nil {
 						ok, prob = false, configErr.Error()
 					}

@@ -73,7 +73,9 @@ func (p *whoProbe) collect() []string {
 			if p.run == nil {
 				return
 			}
-			if out, err := p.run("ss -Htnp state established 2>/dev/null || ss -atnp 2>/dev/null", 10*time.Second); err == nil {
+			// 请求多个状态（established + listening）让 iproute2 ss 输出 State 列（ESTAB/LISTEN），
+			// 避免单状态过滤 `state established` 省略 State 列导致上层解析丢弃全部 ss 行并丢失 LISTEN 端口。
+			if out, err := p.run("ss -Htnp '( state established or state listening )' 2>/dev/null || ss -atnp 2>/dev/null", 10*time.Second); err == nil {
 				for _, line := range splitLines(out) {
 					if strings.Contains(line, "sshd") {
 						ssLines = append(ssLines, line)

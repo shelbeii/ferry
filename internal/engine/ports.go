@@ -166,12 +166,19 @@ func (e *Engine) PortCheck(target string, ports []int, timeout time.Duration) ([
 		go func() {
 			defer wg.Done()
 			defer safe.Recover("测端口", nil)
-			sem <- struct{}{}
+			select {
+			case sem <- struct{}{}:
+			case <-e.ctx().Done():
+				return
+			}
 			defer func() { <-sem }()
 			out[i] = probePortWithDial(e.ctx(), t.Host, p, timeout, dialFn)
 		}()
 	}
 	wg.Wait()
+	if e.ctx().Err() != nil {
+		return nil, ErrCanceled
+	}
 	return out, nil
 }
 
@@ -190,7 +197,7 @@ func probePortWithDial(ctx context.Context, host string, port int, timeout time.
 		c, err = dialFn(dctx, addr)
 		cancel()
 	} else {
-		c, err = net.DialTimeout("tcp", addr, timeout)
+		c, err = (&net.Dialer{Timeout: timeout}).DialContext(ctx, "tcp", addr)
 	}
 	r.Ms = time.Since(start).Milliseconds()
 	if err == nil {
@@ -255,6 +262,9 @@ func (e *Engine) verifyAndConfirmFirewallEnable(s *session, out *proto.PortRepor
 	}
 	var last error
 	for i := 0; i < 3; i++ {
+		if e.ctx().Err() != nil {
+			return ErrCanceled
+		}
 		if !s.t.Jump.Empty() {
 			opts := e.dialOptions(s.t, e.credentials(s.t))
 			opts.Timeout = 10 * time.Second
@@ -274,7 +284,7 @@ func (e *Engine) verifyAndConfirmFirewallEnable(s *session, out *proto.PortRepor
 			}
 			last = err
 		} else {
-			c, err := net.DialTimeout("tcp", addr, 10*time.Second)
+			c, err := (&net.Dialer{Timeout: 10 * time.Second}).DialContext(e.ctx(), "tcp", addr)
 			if err == nil {
 				c.Close()
 				last = nil
@@ -282,7 +292,18 @@ func (e *Engine) verifyAndConfirmFirewallEnable(s *session, out *proto.PortRepor
 			}
 			last = err
 		}
-		time.Sleep(2 * time.Second)
+		if e.ctx().Err() != nil {
+			return ErrCanceled
+		}
+		if i < 2 {
+			t := time.NewTimer(2 * time.Second)
+			select {
+			case <-t.C:
+			case <-e.ctx().Done():
+				t.Stop()
+				return ErrCanceled
+			}
+		}
 	}
 	if last != nil {
 		return fmt.Errorf("打开防火墙后，新的连接连不上 %s（%v）：几分钟内防火墙会自动关掉，恢复原样", addr, last)
@@ -684,7 +705,7 @@ func (e *Engine) verifySSHKeyLive(t *config.Target, wantFP string) error {
 	cred := e.credentials(t)
 	opts := e.dialOptions(t, cred)
 	opts.Auth = "key"
-	c, err := remote.Dial(opts)
+	c, err := remote.DialContext(e.ctx(), opts)
 	if err != nil {
 		return err
 	}

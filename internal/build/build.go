@@ -214,12 +214,15 @@ func (r *Runner) Run(s *Step) (time.Time, error) {
 		max = time.Hour
 	}
 	lockPath := filepath.Join(r.LockDir, s.Lock+".lock")
-	unlock, err := flock.Lock(lockPath, max, func() {
+	unlock, err := flock.LockContext(r.Ctx, lockPath, max, func() {
 		if r.OnWait != nil {
 			r.OnWait(s.Lock)
 		}
 	})
 	if err != nil {
+		if r.Ctx != nil && r.Ctx.Err() != nil {
+			return time.Time{}, ErrCanceled
+		}
 		return time.Time{}, fmt.Errorf("构建锁 %s：%w", s.Lock, err)
 	}
 	defer unlock()

@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/captain/ferry/internal/config"
 	"github.com/captain/ferry/internal/proto"
+	"github.com/captain/ferry/internal/remote"
 )
 
 // BackupOptions 指定备份项、文件及恢复或补传决策所需的确认信息。
@@ -268,7 +270,7 @@ func (e *Engine) BackupDownload(target, name, file, dir string) (string, error) 
 		if f.SHA256 == "" {
 			e.Rep.Warn("服务器没有 %s 的原始摘要，下载只能核对大小", file)
 		}
-		return saveBackupDownload(local, *f, func(w io.Writer) error { return s.streamPriv("cat "+shQuote(f.Path), w, false, nil) }, func(done, total int64) { e.Rep.Progress(file, done, total) })
+		return saveBackupDownloadContext(e.ctx(), local, *f, func(w io.Writer) error { return s.streamPriv("cat "+shQuote(f.Path), w, false, e.ctx().Done()) }, func(done, total int64) { e.Rep.Progress(file, done, total) })
 	})
 	if err != nil {
 		return "", err
@@ -277,19 +279,32 @@ func (e *Engine) BackupDownload(target, name, file, dir string) (string, error) 
 }
 
 func saveBackupDownload(local string, f proto.BackupFile, stream func(io.Writer) error, report func(int64, int64)) error {
+	return saveBackupDownloadContext(context.Background(), local, f, stream, report)
+}
+
+func saveBackupDownloadContext(ctx context.Context, local string, f proto.BackupFile, stream func(io.Writer) error, report func(int64, int64)) error {
+	if ctx != nil && ctx.Err() != nil {
+		return remote.ErrCanceled
+	}
 	w, err := os.CreateTemp(filepath.Dir(local), ".ferry-download-*.part")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(w.Name())
 	h := sha256.New()
-	pw := &progressWriter{w: io.MultiWriter(w, h), total: f.Size, report: report}
+	pw := &progressWriter{ctx: ctx, w: io.MultiWriter(w, h), total: f.Size, report: report}
 	err = stream(pw)
 	if cerr := w.Close(); err == nil {
 		err = cerr
 	}
 	if err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return remote.ErrCanceled
+		}
 		return err
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return remote.ErrCanceled
 	}
 	if pw.done != f.Size {
 		return fmt.Errorf("没下载完（%s / %s）", humanBytes(pw.done), humanBytes(f.Size))
@@ -301,6 +316,7 @@ func saveBackupDownload(local string, f proto.BackupFile, stream func(io.Writer)
 }
 
 type progressWriter struct {
+	ctx         context.Context
 	w           io.Writer
 	done, total int64
 	last        int64
@@ -308,8 +324,14 @@ type progressWriter struct {
 }
 
 func (p *progressWriter) Write(b []byte) (int, error) {
+	if p.ctx != nil && p.ctx.Err() != nil {
+		return 0, remote.ErrCanceled
+	}
 	n, err := p.w.Write(b)
 	p.done += int64(n)
+	if p.ctx != nil && p.ctx.Err() != nil {
+		return n, remote.ErrCanceled
+	}
 	if p.done-p.last >= 1<<20 || p.done == p.total {
 		p.last = p.done
 		p.report(p.done, p.total)

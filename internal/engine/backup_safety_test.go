@@ -1,14 +1,18 @@
 package engine
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"github.com/captain/ferry/internal/proto"
 	"io"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/captain/ferry/internal/proto"
+	"github.com/captain/ferry/internal/remote"
 )
 
 func TestBackupFailureRetainsDetails(t *testing.T) {
@@ -42,5 +46,35 @@ func TestBackupDownloadComparesDigestBeforePublish(t *testing.T) {
 	}
 	if err := save("good"); err == nil {
 		t.Fatal("overwrote existing download")
+	}
+}
+
+func TestBackupDownloadContextCancelCleansTempFile(t *testing.T) {
+	dir := t.TempDir()
+	dest := filepath.Join(dir, "db.gz")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	chunksWritten := 0
+	err := saveBackupDownloadContext(ctx, dest, proto.BackupFile{Name: "db.gz", Size: 10 << 20}, func(w io.Writer) error {
+		chunk := make([]byte, 32<<10)
+		for i := 0; i < 320; i++ {
+			if _, err := w.Write(chunk); err != nil {
+				return err
+			}
+			chunksWritten++
+			if chunksWritten == 2 {
+				cancel()
+			}
+		}
+		return nil
+	}, func(int64, int64) {})
+	if !errors.Is(err, remote.ErrCanceled) {
+		t.Fatalf("期望返回 remote.ErrCanceled，实际：%v", err)
+	}
+	if chunksWritten > 3 {
+		t.Fatalf("取消后未立即停止写入，已写入 %d 块", chunksWritten)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Fatalf("取消备份下载后不应残留临时文件：%v, %v", entries, err)
 	}
 }

@@ -569,6 +569,10 @@ func (a *Agent) composeExpected(s *proto.AppSpec) (map[string]int, error) {
 
 func (a *Agent) checkComposeHealth(c *proto.ComposeSpec, expected map[string]int) ([]proto.ComposeServiceStatus, bool, string) {
 	svcs, err := a.composePS(c.Project)
+	return a.checkComposeHealthWithPS(c, expected, svcs, err)
+}
+
+func (a *Agent) checkComposeHealthWithPS(c *proto.ComposeSpec, expected map[string]int, svcs []proto.ComposeServiceStatus, err error) ([]proto.ComposeServiceStatus, bool, string) {
 	if err != nil {
 		return nil, false, fmt.Sprintf("查询 Compose 容器状态失败：%v", err)
 	}

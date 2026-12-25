@@ -27,6 +27,13 @@ type (
 // 临时文件系统也采集，由界面决定是否显示；不加总多个挂载点，避免 bind mount 重复计算容量。
 const serverInfoScript = `export LC_ALL=C
 [ "$(uname -s)" = Linux ] || { echo '仅支持 Linux 服务器' >&2; exit 2; }
+echo @@cpu1
+grep '^cpu' /proc/stat 2>/dev/null
+_cpu_sleep=
+if [ "$FERRY_CPU_PREV" != 1 ]; then
+sleep 1 &
+_cpu_sleep=$!
+fi
 echo @@system
 printf 'hostname\t%s\n' "$(hostname 2>/dev/null || uname -n)"
 printf 'kernel\t'; uname -r
@@ -45,13 +52,6 @@ echo @@memory
 cat /proc/meminfo 2>/dev/null
 echo @@load
 cat /proc/loadavg 2>/dev/null
-echo @@cpu1
-grep '^cpu' /proc/stat 2>/dev/null
-if [ "$FERRY_CPU_PREV" != 1 ]; then
-sleep 1
-echo @@cpu2
-grep '^cpu' /proc/stat 2>/dev/null
-fi
 echo @@disks
 if command -v timeout >/dev/null 2>&1; then timeout 8 df -a -P -T -k 2>/dev/null; else df -a -P -T -k 2>/dev/null; fi
 [ $? = 0 ] || echo '@@note 部分挂载点的容量无法读取（可能未挂载、无权限或网络文件系统超时）'
@@ -65,6 +65,11 @@ if command -v getenforce >/dev/null 2>&1; then printf 'getenforce\t%s\n' "$(gete
 if [ -r /sys/kernel/security/lsm ]; then printf 'lsm\t%s\n' "$(cat /sys/kernel/security/lsm 2>/dev/null)"; fi
 if command -v semanage >/dev/null 2>&1; then printf 'semanage\t1\n'; fi
 if [ -r /etc/selinux/config ]; then printf 'config_exists\t1\n'; awk -F= '/^[[:space:]]*SELINUX[[:space:]]*=/{gsub(/[[:space:]"\047]/,"",$2); sub(/#.*/,"",$2); val=$2} END{if(val!="") printf "config\t%s\n", val}' /etc/selinux/config 2>/dev/null; fi
+if [ -n "$_cpu_sleep" ]; then
+wait "$_cpu_sleep" 2>/dev/null
+echo @@cpu2
+grep '^cpu' /proc/stat 2>/dev/null
+fi
 echo @@end
 `
 

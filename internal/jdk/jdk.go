@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -22,6 +23,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -522,13 +525,45 @@ func mirrorSum(ctx context.Context, u string) string {
 	return ""
 }
 
+var (
+	downloadClientOnce sync.Once
+	downloadClientInst *http.Client
+)
+
+const downloadStallTimeout = 45 * time.Second
+
+// DownloadClient 返回带建连、TLS 握手与响应头超时的共享下载客户端（保留代理/环境设置，避免故障镜像无限挂起）。
+func DownloadClient() *http.Client {
+	if http.DefaultClient != nil && http.DefaultClient.Transport != nil && http.DefaultClient.Transport != http.DefaultTransport {
+		return http.DefaultClient
+	}
+	downloadClientOnce.Do(func() {
+		var tr *http.Transport
+		if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+			tr = base.Clone()
+		} else {
+			tr = &http.Transport{Proxy: http.ProxyFromEnvironment}
+		}
+		tr.DialContext = (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+		tr.TLSHandshakeTimeout = 15 * time.Second
+		tr.ResponseHeaderTimeout = 30 * time.Second
+		downloadClientInst = &http.Client{Transport: tr}
+	})
+	return downloadClientInst
+}
+
 func get(ctx context.Context, u string, limit int64) ([]byte, error) {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", "ferry")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := DownloadClient().Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -541,7 +576,7 @@ func get(ctx context.Context, u string, limit int64) ([]byte, error) {
 
 // fetch 下载到 w，返回 sha256。
 func fetch(ctx context.Context, u string, w io.Writer, progress Progress) (string, error) {
-	return FetchWithClient(ctx, http.DefaultClient, u, w, progress)
+	return FetchWithClient(ctx, DownloadClient(), u, w, progress)
 }
 
 // FetchWithClient 下载到 w，调用方可为大包单独设置 HTTP 连接和超时。
@@ -570,9 +605,16 @@ func FetchWithClient(ctx context.Context, client *http.Client, u string, w io.Wr
 	br := bufio.NewReaderSize(resp.Body, 256<<10)
 	buf := make([]byte, 256<<10)
 	last := time.Time{}
+	var stalled atomic.Bool
+	stallTimer := time.AfterFunc(downloadStallTimeout, func() {
+		stalled.Store(true)
+		_ = resp.Body.Close()
+	})
+	defer stallTimer.Stop()
 	for {
 		n, err := br.Read(buf)
 		if n > 0 {
+			stallTimer.Reset(downloadStallTimeout)
 			if _, werr := w.Write(buf[:n]); werr != nil {
 				return "", werr
 			}
@@ -587,6 +629,12 @@ func FetchWithClient(ctx context.Context, client *http.Client, u string, w io.Wr
 			break
 		}
 		if err != nil {
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			if stalled.Load() {
+				return "", fmt.Errorf("下载停滞超时（超过 %v 无数据）", downloadStallTimeout)
+			}
 			return "", fmt.Errorf("下载中断：%w", err)
 		}
 	}

@@ -125,7 +125,8 @@ echo "@@auth"
 if [ "$(id -u)" = 0 ]; then
   A=""
   if command -v journalctl >/dev/null 2>&1; then
-    A=$(journalctl -t sshd -t sshd-session --no-pager -o short -n 2000 2>/dev/null | grep 'Accepted ' | tail -n 200)
+    t=""; command -v timeout >/dev/null 2>&1 && t="timeout -k 2s 3s"
+    A=$($t journalctl -t sshd -t sshd-session --no-pager -o short -n 2000 2>/dev/null | grep 'Accepted ' | tail -n 200)
   fi
   if [ -z "$A" ]; then
     A=$(tail -n 1000 /var/log/auth.log /var/log/secure 2>/dev/null | grep 'Accepted ' | tail -n 200)
@@ -739,7 +740,12 @@ func parseSSHInternal(lines []string, me string, sshPort int) (*SSHReport, map[i
 			case strings.HasPrefix(trimmed, "LISTEN"):
 				state = "LISTEN"
 			default:
-				continue
+				// 兼容旧版 agent 的 `ss -Htnp state established`（iproute2 单状态过滤省略 State 列，行首为数字 Recv-Q）
+				if len(trimmed) > 0 && trimmed[0] >= '0' && trimmed[0] <= '9' {
+					state = "ESTAB"
+				} else {
+					continue
+				}
 			}
 			m := reSSHPeer.FindStringSubmatch(l)
 			if m == nil {

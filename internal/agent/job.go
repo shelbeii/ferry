@@ -283,8 +283,41 @@ func (a *Agent) runJob(s *proto.AppSpec) proto.JobRun {
 		a.info(proto.EvInfo, s.Name, "此任务使用应用密钥，输出已自动脱敏")
 	}
 	seen := 0
+	cursor := ""
+	useCursor := isRealSystem(a.Sys)
+	since := start.Add(-time.Second)
 	emit := func() {
-		lines := a.Sys.Journal(s.Unit, 2000, start.Add(-time.Second))
+		if useCursor {
+			var cmd string
+			if cursor != "" {
+				cmd = fmt.Sprintf("journalctl -u %s --no-pager --show-cursor -o short-iso --after-cursor=%s -n 2000 2>/dev/null",
+					shellQuote(s.Unit), shellQuote(cursor))
+			} else {
+				cmd = fmt.Sprintf("journalctl -u %s --no-pager --show-cursor -o short-iso --since @%d -n 2000 2>/dev/null",
+					shellQuote(s.Unit), since.Unix())
+			}
+			out, err := a.Sys.Shell(cmd, 10*time.Second)
+			if err == nil {
+				lines, nextCursor := parseJournalCursor(out)
+				if nextCursor != "" {
+					for _, l := range lines {
+						a.info(proto.EvLogs, s.Name, "%s", red.Redact(l))
+					}
+					cursor = nextCursor
+					return
+				}
+				// 空输出且尚无游标（任务刚启动还没写日志）：继续等待下轮即可，不退回旧逻辑
+				if len(lines) == 0 && cursor == "" {
+					return
+				}
+			}
+			if cursor != "" {
+				// 已有游标但本轮查询失败/超时：不退回无游标重放，留待下轮重试
+				return
+			}
+			useCursor = false
+		}
+		lines := a.Sys.Journal(s.Unit, 2000, since)
 		for _, l := range lines[min(seen, len(lines)):] {
 			a.info(proto.EvLogs, s.Name, "%s", red.Redact(l))
 		}
@@ -292,6 +325,9 @@ func (a *Agent) runJob(s *proto.AppSpec) proto.JobRun {
 	}
 	for began := false; ; {
 		a.Sys.Sleep(time.Second)
+		if a.canceled() {
+			break
+		}
 		emit()
 		p := a.Sys.UnitProps(s.Unit)
 		if p.Active == "activating" || p.Active == "active" {
@@ -304,7 +340,9 @@ func (a *Agent) runJob(s *proto.AppSpec) proto.JobRun {
 			break
 		}
 	}
-	emit()
+	if !a.canceled() {
+		emit()
+	}
 	st := a.jobStatus(s)
 	run := proto.JobRun{Result: "unknown"}
 	if st.Last != nil {
@@ -319,6 +357,24 @@ func (a *Agent) runJob(s *proto.AppSpec) proto.JobRun {
 		a.fail(proto.EvFail, s.Name, "运行失败：%s", jobResultText(run))
 	}
 	return run
+}
+
+// parseJournalCursor 拆分 journalctl --show-cursor 的日志行与末尾游标行（"-- cursor: ..."）。
+func parseJournalCursor(out string) ([]string, string) {
+	raw := splitLines(out)
+	cursor := ""
+	lines := make([]string, 0, len(raw))
+	for _, l := range raw {
+		if strings.HasPrefix(l, "-- cursor: ") {
+			cursor = strings.TrimSpace(strings.TrimPrefix(l, "-- cursor: "))
+			continue
+		}
+		if strings.HasPrefix(l, "-- No entries --") || strings.HasPrefix(l, "-- Logs begin") || strings.HasPrefix(l, "-- Journal begins") {
+			continue
+		}
+		lines = append(lines, l)
+	}
+	return lines, cursor
 }
 
 // runjob 命令：现在运行一次定时任务。

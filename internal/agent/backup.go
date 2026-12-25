@@ -943,6 +943,10 @@ func backupFilePath(root, name, file string) (string, error) {
 
 // 在同一文件句柄上计算压缩文件摘要、读取完整 gzip 流，避免两次读盘得到不同版本。
 func verifyArchive(p, item, name string) proto.BackupVerifyResult {
+	return verifyArchiveCancelable(p, item, name, nil)
+}
+
+func verifyArchiveCancelable(p, item, name string, wrap func(io.Reader) io.Reader) proto.BackupVerifyResult {
 	res := proto.BackupVerifyResult{Item: item, File: name, State: "failed"}
 	m, err := checkedBackupMeta(p)
 	if err != nil {
@@ -956,14 +960,26 @@ func verifyArchive(p, item, name string) proto.BackupVerifyResult {
 		return res
 	}
 	defer f.Close()
+	var src io.Reader = f
+	if wrap != nil {
+		src = wrap(src)
+	}
 	h := sha256.New()
-	reader := io.TeeReader(f, h)
+	reader := io.TeeReader(src, h)
 	gz, gzipErr := gzip.NewReader(reader)
 	if gzipErr == nil {
 		_, gzipErr = io.Copy(io.Discard, gz)
 		gz.Close()
 	}
+	if errors.Is(gzipErr, errCanceled) {
+		res.Error = errCanceled.Error()
+		return res
+	}
 	if _, err := io.Copy(io.Discard, reader); err != nil {
+		if errors.Is(err, errCanceled) {
+			res.Error = errCanceled.Error()
+			return res
+		}
 		res.Error = "读取文件失败：" + err.Error()
 		return res
 	}
@@ -1016,8 +1032,14 @@ func (a *Agent) backupVerify(root string, cfg backupConfig, st backupState, b *p
 		})
 	}
 	for _, bf := range targets {
+		if a.canceled() {
+			return a.result(proto.CodeFailed, errCanceled.Error(), nil)
+		}
 		p := filepath.FromSlash(bf.Path)
-		res := verifyArchive(p, bf.Item, bf.Name)
+		res := verifyArchiveCancelable(p, bf.Item, bf.Name, a.cancelable)
+		if a.canceled() {
+			return a.result(proto.CodeFailed, errCanceled.Error(), nil)
+		}
 		switch res.State {
 		case "failed":
 			failed++

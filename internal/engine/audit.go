@@ -145,6 +145,7 @@ func (e *Engine) withChangeDetail(target, kind, object string, detail func() str
 		return err
 	}
 	defer s.close()
+	stopProbe := e.startFileOpProbe(s)
 	f, releaseFiles, err := s.fileClient(e.FileSudo)
 	if err == nil {
 		var opErr error
@@ -152,6 +153,7 @@ func (e *Engine) withChangeDetail(target, kind, object string, detail func() str
 		opErr = fn(s, f)
 		err = opErr
 	}
+	stopProbe()
 	if err != nil && !s.c.Alive() {
 		s.broken.Store(true)
 	}

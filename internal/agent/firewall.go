@@ -215,25 +215,29 @@ func (sc *fwScan) report() (*proto.PortReport, *fwState) {
 	var st *fwState
 	var names map[string]string
 	var dockerNote string
+	var dockerOut string
+	var dockerErr error
 	var dockerActive bool
 	var invKV map[string]string
-	// 读防火墙（要起 firewall-cmd，最慢）、读监听端口/Docker、查 docker 服务状态、探测防火墙安装清单同时做：互不相干
-	eachParallel(4, 4, func(i int) {
+	// 读防火墙（要起 firewall-cmd，最慢）、读监听端口、查 Docker 容器端口、查 docker 服务状态、探测防火墙安装清单同时做：互不相干
+	eachParallel(5, 5, func(i int) {
 		switch i {
 		case 0:
 			st = sc.firewallState()
 		case 1:
 			sc.scanListen(byKey)
-			names, dockerNote = sc.docker(func(port int, pr string) *proto.PortInfo { return addPort(byKey, port, pr) })
 		case 2:
+			dockerOut, dockerErr = sc.run("command -v docker >/dev/null 2>&1 || exit 0; docker ps --no-trunc --format '{{.ID}}\t{{.Names}}\t{{.Ports}}\t{{.Labels}}' 2>&1", 15*time.Second)
+		case 3:
 			out, _ := sc.run("systemctl is-active docker 2>/dev/null", 10*time.Second)
 			dockerActive = strings.TrimSpace(out) == "active"
-		case 3:
+		case 4:
 			if out, err := sc.run(fwInventoryProbeCmd, 15*time.Second); err == nil {
 				invKV = parseKVOutput(out)
 			}
 		}
 	})
+	names, dockerNote = parseDockerPorts(dockerOut, dockerErr, func(port int, pr string) *proto.PortInfo { return addPort(byKey, port, pr) })
 	if st == nil {
 		// 端口页取消等待共享扫描后没有可用状态，不能继续生成报告。
 		return nil, nil
@@ -615,6 +619,10 @@ func socketPIDs(proc string, want map[string]bool) map[string]int {
 // docker 运行中的容器映射到主机的端口，以及容器是怎么建的（1Panel、compose）。返回容器短 ID → 容器名，读不到时返回说明。
 func (sc *fwScan) docker(add func(int, string) *proto.PortInfo) (map[string]string, string) {
 	out, err := sc.run("command -v docker >/dev/null 2>&1 || exit 0; docker ps --no-trunc --format '{{.ID}}\t{{.Names}}\t{{.Ports}}\t{{.Labels}}' 2>&1", 15*time.Second)
+	return parseDockerPorts(out, err, add)
+}
+
+func parseDockerPorts(out string, err error, add func(int, string) *proto.PortInfo) (map[string]string, string) {
 	if err != nil {
 		msg := strings.TrimSpace(out)
 		if strings.Contains(msg, "Cannot connect to the Docker daemon") || strings.Contains(msg, "Is the docker daemon running") {
@@ -738,9 +746,20 @@ func (sc *fwScan) firewall() *fwState {
 			kind = "ufw"
 		}
 	}
-	// 都没开：INPUT 链里有没有别的拦截规则（含多级自定义子链与 IPv6）
-	v4Out, v4Chains, v4Order, v4OK := sc.fetchIptablesFilter("iptables")
-	v6Out, v6Chains, v6Order, v6OK := sc.fetchIptablesFilter("ip6tables")
+	// 都没开：INPUT 链里有没有别的拦截规则（含多级自定义子链与 IPv6），IPv4 与 IPv6 并行探测
+	var (
+		v4Out, v6Out       string
+		v4Chains, v6Chains map[string]string
+		v4Order, v6Order   []string
+		v4OK, v6OK         bool
+	)
+	eachParallel(2, 2, func(i int) {
+		if i == 0 {
+			v4Out, v4Chains, v4Order, v4OK = sc.fetchIptablesFilter("iptables")
+		} else {
+			v6Out, v6Chains, v6Order, v6OK = sc.fetchIptablesFilter("ip6tables")
+		}
+	})
 	if (v4OK && iptablesFilteringWithChains(v4Out, v4Chains)) || (v6OK && iptablesFilteringWithChains(v6Out, v6Chains)) {
 		return sc.iptablesState(v4Out, v6Out, v4Chains, v6Chains, v4Order, v6Order)
 	}

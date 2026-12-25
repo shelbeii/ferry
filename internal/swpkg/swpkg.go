@@ -417,16 +417,28 @@ func Latest(ctx context.Context, src Sources, p *swtpl.Package) (string, error) 
 			return p.Fallback, nil
 		}
 		best := ""
+		var lastNetErr error
 		for i := n; i < n+12; i++ {
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
 			v := p.Fallback[:dot+1] + strconv.Itoa(i)
 			u, _ := swtpl.Vars{"version": v}.Expand(p.Probe)
-			if exists(ctx, src.Rewrite(u)) {
+			ok, netErr := exists(ctx, src.Rewrite(u))
+			if netErr != nil {
+				lastNetErr = netErr
+				break
+			}
+			if ok {
 				best = v
 			} else if best != "" {
 				break
 			}
 		}
 		if best == "" {
+			if lastNetErr != nil {
+				return "", fmt.Errorf("查询最新版本失败：%w", lastNetErr)
+			}
 			return "", errors.New("查询最新版本失败：下载地址都打不开")
 		}
 		return best, nil
@@ -456,15 +468,15 @@ func validPkgFileName(file string) bool {
 	return file != "" && filepath.Base(file) == file && !strings.ContainsAny(file, "/\\\x00") && file != "." && file != ".." && !strings.Contains(file, "..")
 }
 
-func exists(ctx context.Context, u string) bool {
+func exists(ctx context.Context, u string) (bool, error) {
 	req, _ := http.NewRequestWithContext(ctx, http.MethodHead, u, nil)
 	req.Header.Set("User-Agent", "ferry")
 	resp, err := noRedirect.Do(req)
 	if err != nil {
-		return false
+		return false, err
 	}
 	resp.Body.Close()
-	return resp.StatusCode == http.StatusOK
+	return resp.StatusCode == http.StatusOK, nil
 }
 
 // Download 下载某个模板的安装包（version 版本）到库里。

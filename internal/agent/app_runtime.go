@@ -148,17 +148,31 @@ func (a *Agent) programRuntimeChoices(s *proto.AppSpec, r *proto.AppRuntimeChoic
 		r.Notes = append(r.Notes, "检测运行环境失败："+err.Error())
 		return
 	}
+	type candidate struct {
+		alias string
+		real  string
+	}
+	var cands []candidate
 	seen := map[string]bool{}
 	for _, line := range strings.Split(out, "\n") {
 		alias, real, ok := strings.Cut(line, "\t")
 		if !ok || !path.IsAbs(real) || strings.ContainsAny(real, "\r\n\x00") || seen[real] || !runtimeMatches(s.Type, ProcessSnapshot{Exe: real}) {
 			continue
 		}
-		if len(r.Choices) >= 64 {
+		if len(cands) >= 64 {
 			r.Notes = append(r.Notes, "最多显示 64 个运行环境，请移除不再使用的版本后重新检测。")
 			break
 		}
 		seen[real] = true
+		cands = append(cands, candidate{alias: alias, real: real})
+	}
+	probed := make([]proto.AppRuntimeChoice, len(cands))
+	doneFlags := make([]bool, len(cands))
+	eachParallel(len(cands), 4, func(i int) {
+		if a.canceled() {
+			return
+		}
+		alias, real := cands[i].alias, cands[i].real
 		program := real
 		if custom[alias] && s.Type != proto.TypeJava {
 			program = alias // 保留安装清单中的入口，例如 bin/python3；它也用于创建 venv。
@@ -171,7 +185,7 @@ func (a *Agent) programRuntimeChoices(s *proto.AppSpec, r *proto.AppRuntimeChoic
 			choice.Disabled = "运行用户 " + s.User + " 无法执行该程序"
 		} else if isRealSystem(a.Sys) && !trustedRuntimeBinaryForUser(real, s.User) {
 			choice.Disabled = "程序属主既不是 root 也不是当前运行用户，已拒绝探测"
-		} else {
+		} else if !a.canceled() {
 			flag := runtimeVersionFlag(s.Type, real)
 			if s.Type == proto.TypeDotnet {
 				flag = "--list-runtimes"
@@ -195,7 +209,16 @@ func (a *Agent) programRuntimeChoices(s *proto.AppSpec, r *proto.AppRuntimeChoic
 				choice.Disabled = "无法以运行用户验证版本：" + err.Error()
 			}
 		}
-		r.Choices = append(r.Choices, choice)
+		if a.canceled() {
+			return
+		}
+		probed[i] = choice
+		doneFlags[i] = true
+	})
+	for i := range probed {
+		if doneFlags[i] {
+			r.Choices = append(r.Choices, probed[i])
+		}
 	}
 	sort.SliceStable(r.Choices, func(i, j int) bool {
 		if r.Choices[i].Current != r.Choices[j].Current {
