@@ -2,14 +2,14 @@
 // 新建、修改数据库连接：这台电脑直接连，或经项目里的一台服务器（SSH 转发）连；经服务器时可以从那台服务器的「软件」里直接选数据库。
 // 从「软件」页点「连接数据库」打开时（conn.from）：默认用服务器地址直接连，两种连法切换时地址、端口跟着换；
 // 先从服务器上读账号密码替用户填好，读不到的说明为什么、请用户填。
-import { computed, nextTick, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Connection, Search } from '@element-plus/icons-vue'
 import GlassToggle from '../glass/GlassToggle.vue'
 import { call, FerryError, type Inspect, type PortProbe, type SoftwareReport, type Software } from '../../ferry'
 import { projects, connections, connectionsPath, secretRequest } from '../../state'
 import { pickFile } from '../../platform'
-import { saveDbConn, testDbConn, connFromSoftware, isDbSoftware, defaultPort, defaultUser, kindLabel, dbCapabilities, dbCreds, type DbConn, type DbKind, type DbFrom } from '../../db'
+import { saveDbConn, testDbConnRun, connFromSoftware, isDbSoftware, defaultPort, defaultUser, kindLabel, dbCapabilities, dbCreds, type DbConn, type DbKind, type DbFrom } from '../../db'
 
 const props = defineProps<{ conn: (Partial<DbConn> & { from?: DbFrom }) | null }>()
 const emit = defineEmits<{ close: []; saved: [conn: DbConn] }>()
@@ -134,6 +134,11 @@ const credMsg = ref<{ ok: boolean; text: string } | null>(null)
 const pwInput = ref<{ focus: () => void }>()
 const userInput = ref<{ focus: () => void }>()
 let credSeq = 0
+let userTouchedUser = false
+let userTouchedPassword = false
+let testSeq = 0
+let activeTestCancel: (() => void) | null = null
+let activeAutoCancel: (() => void) | null = null
 
 /** 两种连法的地址、端口 */
 function applyMode() {
@@ -160,16 +165,21 @@ async function loadCreds(fr: DbFrom) {
   try {
     const c = await dbCreds(fr)
     if (seq !== credSeq) return
-    if (c.user && !isRedis.value) f.user = c.user
+    if (c.user && !isRedis.value && !userTouchedUser) f.user = c.user
     if (c.found) {
-      f.password = c.password ?? ''
+      if (!userTouchedPassword) f.password = c.password ?? ''
       const what = isRedis.value ? '密码' : '账号密码'
       serverVerified = !!c.verified
       credOkText = c.password ? `读到了${what}（${c.from}），已经填好` : `${c.from}：没有设密码，留空就行`
-      if (c.verified) credMsg.value = { ok: true, text: c.password ? `读到了${what}（${c.from}），从服务器上试过能登录，已经填好` : `${c.from}：没有设密码，留空就行（从服务器上试过能登录）` }
-      else credMsg.value = { ok: false, text: `已填好读到的${what}（${c.from}），但${c.note || '没能试对不对'}；连不上时请改成正确的密码` }
+      if (userTouchedPassword) {
+        credMsg.value = { ok: true, text: `已检测到服务器${what}（${c.from}），已保留你手动输入的密码` }
+      } else if (c.verified) {
+        credMsg.value = { ok: true, text: c.password ? `读到了${what}（${c.from}），从服务器上试过能登录，已经填好` : `${c.from}：没有设密码，留空就行（从服务器上试过能登录）` }
+      } else {
+        credMsg.value = { ok: false, text: `已填好读到的${what}（${c.from}），但${c.note || '没能试对不对'}；连不上时请改成正确的密码` }
+      }
       credFilled = true
-      void autoTest()
+      if (!userTouchedPassword && !userTouchedUser) void autoTest()
     } else {
       credMsg.value = { ok: false, text: c.note || '没读到账号密码：请填写' }
       void nextTick(() => (isRedis.value || f.user ? pwInput.value : userInput.value)?.focus())
@@ -196,12 +206,16 @@ let credFilled = false
 let credOkText = ''
 async function autoTest() {
   const seq = ++autoSeq
+  activeAutoCancel?.()
+  activeAutoCancel = null
   auto.value = null
   if (!from.value || !credFilled || check()) return
   const how = f.via ? '经服务器' : '用服务器地址直接'
   auto.value = { state: 'testing', text: `正在${how}连一次…` }
+  const run = testDbConnRun(payload(), f.password || undefined)
+  activeAutoCancel = run.cancel
   try {
-    const r = await testDbConn(payload(), f.password || undefined)
+    const r = await run.done
     if (seq !== autoSeq) return
     auto.value = { state: 'ok', text: `${how}连过，能连上（${r.version}）` }
     // 从服务器上没试成，但这样连上了：密码是对的
@@ -214,6 +228,8 @@ async function autoTest() {
     } else {
       auto.value = { state: 'fail', text: `${how}没连上：${msg}` }
     }
+  } finally {
+    if (seq === autoSeq) activeAutoCancel = null
   }
 }
 
@@ -242,6 +258,14 @@ watch(() => props.conn, (c) => {
   autoSeq++
   credSeq++
   probeSeq++
+  testSeq++
+  activeTestCancel?.()
+  activeTestCancel = null
+  activeAutoCancel?.()
+  activeAutoCancel = null
+  testing.value = false
+  userTouchedUser = false
+  userTouchedPassword = false
   if (!c) return
   shownConn.value = c
   testMsg.value = null
@@ -371,13 +395,25 @@ async function chooseSQLiteFile() {
   }
 }
 
+function cancelTest() {
+  testSeq++
+  activeTestCancel?.()
+  activeTestCancel = null
+  testing.value = false
+}
+
 async function test() {
   const err = check()
   if (err) return (testMsg.value = { ok: false, text: err })
+  cancelTest()
+  const seq = ++testSeq
   testing.value = true
   testMsg.value = null
+  const run = testDbConnRun(payload(), !isSQLite.value && f.password || undefined, useAIAccount.value && f.aiPassword || undefined)
+  activeTestCancel = run.cancel
   try {
-    const r = await testDbConn(payload(), !isSQLite.value && f.password || undefined, useAIAccount.value && f.aiPassword || undefined)
+    const r = await run.done
+    if (seq !== testSeq) return
     if (isSQLite.value) {
       testMsg.value = { ok: true, text: '已打开 ' + r.version + (f.readOnly ? '（只读）' : '') }
       return
@@ -387,9 +423,13 @@ async function test() {
     const ai = useAIAccount.value ? `，AI 的账号 ${f.aiUser.trim()} 也能连上` : ''
     testMsg.value = { ok: true, text: (isRedis.value ? `连上了：${r.version}，一共 ${keys.toLocaleString()} 个键` : `连上了：${r.version}，有 ${r.databases.length} 个库`) + `（${enc}）${ai}` }
   } catch (e) {
+    if (seq !== testSeq) return
     testMsg.value = { ok: false, text: (e as Error).message }
   } finally {
-    testing.value = false
+    if (seq === testSeq) {
+      activeTestCancel = null
+      testing.value = false
+    }
   }
 }
 
@@ -411,11 +451,21 @@ async function save() {
 }
 function onClosed() {
   if (open.value) return
+  cancelTest()
+  autoSeq++
+  activeAutoCancel?.()
+  activeAutoCancel = null
   f.password = ''
   f.aiPassword = ''
   shownConn.value = null
   emit('close')
 }
+onBeforeUnmount(() => {
+  cancelTest()
+  autoSeq++
+  activeAutoCancel?.()
+  activeAutoCancel = null
+})
 </script>
 
 <template>
@@ -521,10 +571,10 @@ function onClosed() {
         </div>
       </el-form-item>
       <el-form-item label="用户名">
-        <el-input ref="userInput" v-model="f.user" :placeholder="isRedis ? '使用 ACL 用户时填写' : isMongo ? '未启用认证时留空' : ''" />
+        <el-input ref="userInput" v-model="f.user" :placeholder="isRedis ? '使用 ACL 用户时填写' : isMongo ? '未启用认证时留空' : ''" @input="userTouchedUser = true" />
       </el-form-item>
       <el-form-item label="密码">
-        <el-input ref="pwInput" v-model="f.password" type="password" show-password :placeholder="editing ? '不改就留空' : f.software && f.via ? '可以不填：用 Ferry 安装时保存的密码' : '没有密码就留空'" autocomplete="new-password" />
+        <el-input ref="pwInput" v-model="f.password" type="password" show-password :placeholder="editing ? '不改就留空' : f.software && f.via ? '可以不填：用 Ferry 安装时保存的密码' : '没有密码就留空'" autocomplete="new-password" @input="userTouchedPassword = true" />
         <GlassToggle v-model="f.savePassword" class="mt">记住密码（存在系统凭据库里）；不记住时每次打开 Ferry 后第一次连接要填</GlassToggle>
       </el-form-item>
       <el-form-item label="加密">
@@ -590,6 +640,7 @@ function onClosed() {
     <el-alert v-if="testMsg" :type="testMsg.ok ? 'success' : 'error'" :closable="false" :title="testMsg.text" class="msg" />
     <template #footer>
       <el-button :loading="testing" @click="test">测试连接</el-button>
+      <el-button v-if="testing" type="warning" plain @click="cancelTest">停止测试</el-button>
       <el-button @click="open = false">取消</el-button>
       <el-button type="primary" :loading="busy" @click="save">保存</el-button>
     </template>

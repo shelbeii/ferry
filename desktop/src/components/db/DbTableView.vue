@@ -200,6 +200,12 @@ async function count() {
   }
 }
 
+function stopLoading() {
+  activeLoad = null
+  loader.cancel()
+  cancelCount()
+}
+
 onBeforeUnmount(() => {
   loader.dispose()
   cancelCount()
@@ -460,9 +466,13 @@ defineExpose({
       <template v-if="tab === 'data'">
         <DbFilterBar v-model:panel="panel" :columns="filterColumns" :filters="filters" :sorts="sorts" :where="where" :disabled="editLocked" @apply="applyFilter">
           <el-button size="small" :icon="Refresh" :loading="loading" :disabled="saving" @click="reload">刷新</el-button>
+          <el-button v-if="loading && !saving" size="small" type="warning" plain @click="stopLoading">停止</el-button>
         </DbFilterBar>
       </template>
-      <el-button v-else size="small" :icon="Refresh" :loading="infoLoading" :disabled="saving" @click="reloadStructure">刷新</el-button>
+      <template v-else>
+        <el-button size="small" :icon="Refresh" :loading="infoLoading" :disabled="saving" @click="reloadStructure">刷新</el-button>
+        <el-button v-if="infoLoading && !saving" size="small" type="warning" plain @click="stopLoading">停止</el-button>
+      </template>
       <span class="grow" />
       <el-button v-if="!view" size="small" :icon="EditPen" :disabled="conn.readOnly || saving" @click="emit('design')">设计表</el-button>
       <el-dropdown trigger="click" :disabled="saving" @command="exportTable">
@@ -530,6 +540,7 @@ defineExpose({
           <template v-else>
             <template v-if="estimatedRows !== undefined">约 {{ estimatedRows.toLocaleString() }} 行 · </template>
             <el-button link size="small" :loading="counting" :disabled="editLocked" @click="count">数一下共多少行</el-button>
+            <el-button v-if="counting" link size="small" type="warning" @click="cancelCount">停止</el-button>
           </template>
         </span>
         <span class="grow" />

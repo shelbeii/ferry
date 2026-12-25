@@ -122,6 +122,15 @@ export function createTableViewLoader(deps: TableViewLoaderDeps) {
     }
   }
 
+  function cancel() {
+    rowsSeq++
+    infoSeq++
+    cancelRows()
+    cancelInfo()
+    deps.onRowsLoading(false)
+    deps.onInfoLoading(false)
+  }
+
   function dispose() {
     rowsSeq++
     infoSeq++
@@ -129,5 +138,5 @@ export function createTableViewLoader(deps: TableViewLoaderDeps) {
     cancelInfo()
   }
 
-  return { loadRows, loadInfo, dispose }
+  return { loadRows, loadInfo, cancel, dispose }
 }

@@ -24,7 +24,7 @@ import DbMigrate from './DbMigrate.vue'
 import DbNativeMigration from './DbNativeMigration.vue'
 import DbPasswordDialog from './DbPasswordDialog.vue'
 import {
-  dbOpen, dbConns, closeOnOutside, dbOpened, isDbOpened, markDbOpened, refreshDbOpened, dbRequest, dbPasswordRequest, loadDbConns, dbCall, fetchDbTables, invalidateDbTables, removeDbConn, closeDbConn, confirmSql, defaultSchemaOf,
+  dbOpen, dbConns, closeOnOutside, dbOpened, isDbOpened, markDbOpened, refreshDbOpened, dbRequest, dbPasswordRequest, loadDbConns, dbCall, dbRun, fetchDbTables, invalidateDbTables, removeDbConn, closeDbConn, confirmSql, defaultSchemaOf,
   pendingCredentials, retryCredentialCleanup,
   humanSize, kindLabel, formatDbConnTitle, dbCapabilities, exportTo, exportLabels, routineCallSql, buildTriggerTemplate, nextQueryTitle, type ExportKind, type DbConn, type DbDatabase, type DbTable, type DbResult, type DbFrom,
   type DbRoutine, type DbTrigger, type DbFileItem, type DbObjItem, type DbObjWhat, type DbMigrationTable,
@@ -604,6 +604,34 @@ function restoreDepLabel(dep: RestoreDependency): string {
             : '外部外键'
   return `${tag} ${dep.object} → 依赖 ${dep.target}`
 }
+const preflightState = ref<{ file: string; label: string; done: number; total: number; cancel: () => void } | null>(null)
+const preflightOpen = computed({
+  get: () => !!preflightState.value,
+  set: (v: boolean) => { if (!v) preflightState.value?.cancel() },
+})
+
+async function runRestorePreflight(conn: DbConn, db: string | undefined, filePath: string): Promise<RestoreCheckResult> {
+  const name = filePath.split(/[\\/]/).pop() || filePath
+  const run = dbRun<RestoreCheckResult>(
+    conn,
+    'backup-check',
+    db,
+    { file: filePath },
+    undefined,
+    (p) => {
+      if (preflightState.value) {
+        preflightState.value = { ...preflightState.value, label: p.label || '预检 SQL 文件', done: p.done, total: p.total }
+      }
+    },
+  )
+  preflightState.value = { file: name, label: '正在扫描 SQL 依赖…', done: 0, total: 0, cancel: run.cancel }
+  try {
+    return await run.done
+  } finally {
+    preflightState.value = null
+  }
+}
+
 async function restoreBackup(d: TreeData) {
   if (checkingRestore) return
   checkingRestore = true
@@ -611,7 +639,7 @@ async function restoreBackup(d: TreeData) {
   try {
     if (d.file?.path && (d.conn.kind === 'postgres' || d.conn.kind === 'mysql')) {
       try {
-        check = await dbCall<RestoreCheckResult>(d.conn, 'backup-check', d.db, { file: d.file.path })
+        check = await runRestorePreflight(d.conn, d.db, d.file.path)
       } catch (e) {
         if (isUserCanceledError(e)) return
         ElMessage.error('SQL 预检失败，未执行任何语句。' + (e as Error).message)
@@ -1399,7 +1427,7 @@ async function importSql(d: Pick<TreeData, 'conn' | 'db'> & { id?: string }) {
   let check: RestoreCheckResult | null = null
   if (d.conn.kind === 'postgres' || d.conn.kind === 'mysql') {
     try {
-      check = await dbCall<RestoreCheckResult>(d.conn, 'backup-check', d.db, { file })
+      check = await runRestorePreflight(d.conn, d.db, file)
     } catch (e) {
       if (isUserCanceledError(e)) return
       ElMessage.error('SQL 预检失败，未执行任何语句。' + (e as Error).message)
@@ -1747,6 +1775,7 @@ watch(dbOpen, (open) => {
   }
 }, { immediate: true })
 onBeforeUnmount(() => {
+  preflightState.value?.cancel()
   clearInterval(pollTimer)
   if (saveTimer) flushSaveTabs()
 })
@@ -2045,6 +2074,21 @@ function nodeIcon(d: TreeData) {
     <DbMigrate :source="migrationSource" @close="migrationSource = null" @done="(conn, db) => { refreshNode(`c:${conn}`); refreshNode(`d:${conn}:${db}`) }" />
     <DbNativeMigration :source="nativeSource" @close="nativeSource = null" @done="(conn, db) => { refreshNode(`c:${conn}`); refreshNode(`d:${conn}:${db}`) }" />
     <DbPasswordDialog v-if="dbPasswordRequest" :key="requestKey(dbPasswordRequest)" :request="dbPasswordRequest" @close="dbPasswordRequest = null" />
+    <el-dialog v-model="preflightOpen" title="正在预检 SQL 文件" width="440px" append-to-body :close-on-click-modal="false">
+      <div v-if="preflightState" style="display: flex; flex-direction: column; gap: 10px">
+        <div class="mono" style="font-size: 12px; word-break: break-all">{{ preflightState.file }}</div>
+        <el-progress
+          :percentage="preflightState.total > 0 ? Math.min(100, Math.round((preflightState.done * 100) / preflightState.total)) : 100"
+          :indeterminate="preflightState.total <= 0"
+        />
+        <div class="muted" style="font-size: 12px">
+          {{ preflightState.label }}<template v-if="preflightState.total > 0"> · {{ humanSize(preflightState.done) }} / {{ humanSize(preflightState.total) }}</template>
+        </div>
+      </div>
+      <template #footer>
+        <el-button type="warning" plain @click="preflightState?.cancel()">取消预检</el-button>
+      </template>
+    </el-dialog>
   </el-drawer>
 </template>
 

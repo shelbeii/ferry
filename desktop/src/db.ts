@@ -859,13 +859,29 @@ export class QueryBatchError extends Error {
   constructor(message: string, public results: DbResult[]) { super(message) }
 }
 
-/** 能取消的调用（查询、导出）。 */
-export function dbRun<T>(conn: DbConn, sub: string, db: string | undefined, req: DbReq, onInfo?: (msg: string) => void): { done: Promise<T>; cancel: () => void } {
+/** 能取消的调用（查询、导出、SQL 预检、表加载）。 */
+export function dbRun<T>(
+  conn: DbConn,
+  sub: string,
+  db: string | undefined,
+  req: DbReq,
+  onInfo?: (msg: string) => void,
+  onProgress?: (p: { label: string; done: number; total: number }) => void,
+): { done: Promise<T>; cancel: () => void } {
   let current: { kill: () => Promise<void> } | null = null
   let canceled = false
   const done = withRetry(conn, async () => {
     if (canceled) throw new FerryError('已取消')
-    const p = ferry<T>(['db', sub, conn.id, ...(db !== undefined ? [db] : [])], (l) => l.kind === 'info' && l.msg && onInfo?.(l.msg), reqEnv(req))
+    const p = ferry<T>(
+      ['db', sub, conn.id, ...(db !== undefined ? [db] : [])],
+      (l) => {
+        if (l.kind === 'info' && l.msg) onInfo?.(l.msg)
+        else if (l.kind === 'progress' && l.done !== undefined && l.total !== undefined) {
+          onProgress?.({ label: l.label ?? '', done: l.done, total: l.total })
+        }
+      },
+      reqEnv(req),
+    )
     current = p
     const r = await p.done
     if (canceled) throw new FerryError('已取消')
@@ -970,8 +986,50 @@ export function fetchDbTables(conn: DbConn, db: string, opts?: { detail?: boolea
   return tableCache.fetch(conn, db, opts)
 }
 
+const schemaColsCache = new Map<string, { columns: Record<string, string[]>; at: number }>()
+const schemaColsInflight = new Map<string, Promise<Record<string, string[]>>>()
+const SCHEMA_COLS_TTL_MS = 60_000
+
+/** 单次往返批量拉取库中全部表/视图列名（供 SQL 补全共享复用，替代逐表 30+ 次 N+1 查询）。 */
+export function fetchDbSchemaColumns(conn: DbConn, db: string, force = false): Promise<Record<string, string[]>> {
+  const k = `${conn.id}${DB_SEP}${db}`
+  if (!force) {
+    const hit = schemaColsCache.get(k)
+    if (hit && Date.now() - hit.at <= SCHEMA_COLS_TTL_MS) return Promise.resolve(hit.columns)
+    const cur = schemaColsInflight.get(k)
+    if (cur) return cur
+  }
+  const p = dbCall<{ columns?: Record<string, string[]> }>(conn, 'columns', db)
+    .then((r) => {
+      if (schemaColsInflight.get(k) === p) schemaColsInflight.delete(k)
+      const cols = r?.columns ?? {}
+      schemaColsCache.set(k, { columns: cols, at: Date.now() })
+      return cols
+    })
+    .catch((err) => {
+      if (schemaColsInflight.get(k) === p) schemaColsInflight.delete(k)
+      throw err
+    })
+  schemaColsInflight.set(k, p)
+  return p
+}
+
 export function invalidateDbTables(connId?: string, db?: string) {
   tableCache.invalidate(connId, db)
+  if (!connId) {
+    schemaColsCache.clear()
+    schemaColsInflight.clear()
+    return
+  }
+  if (db !== undefined) {
+    const k = `${connId}${DB_SEP}${db}`
+    schemaColsCache.delete(k)
+    schemaColsInflight.delete(k)
+    return
+  }
+  const prefix = connId + DB_SEP
+  for (const k of schemaColsCache.keys()) if (k.startsWith(prefix)) schemaColsCache.delete(k)
+  for (const k of schemaColsInflight.keys()) if (k.startsWith(prefix)) schemaColsInflight.delete(k)
 }
 
 export function getCachedTableRows(connId: string, db: string, schema: string | undefined, table: string): number | undefined {
@@ -1012,6 +1070,30 @@ export async function testDbConn(c: Partial<DbConn>, password?: string, aiPasswo
   if (password) env.FERRY_DB_NEW_PASSWORD = password
   else if (c.id && sessionEnv[passwordEnv(c.id)]) env.FERRY_DB_NEW_PASSWORD = sessionEnv[passwordEnv(c.id)]
   return withRetry({ ...(c as DbConn) }, () => call(['db', 'test'], env), 2)
+}
+
+/** 可取消的连接测试（测试慢连/错误端口/休眠隧道时可随时中止）。 */
+export function testDbConnRun(
+  c: Partial<DbConn>,
+  password?: string,
+  aiPassword?: string,
+): { done: Promise<{ version: string; databases: DbDatabase[]; encrypted: boolean; viaSSH: boolean }>; cancel: () => void } {
+  const env: Record<string, string> = { FERRY_DB_CONN: JSON.stringify(c) }
+  if (aiPassword) env.FERRY_DB_NEW_AI_PASSWORD = aiPassword
+  if (password) env.FERRY_DB_NEW_PASSWORD = password
+  else if (c.id && sessionEnv[passwordEnv(c.id)]) env.FERRY_DB_NEW_PASSWORD = sessionEnv[passwordEnv(c.id)]
+  let current: { kill: () => Promise<void> } | null = null
+  let canceled = false
+  const done = withRetry({ ...(c as DbConn) }, async () => {
+    if (canceled) throw new FerryError('已取消')
+    const p = ferry<{ version: string; databases: DbDatabase[]; encrypted: boolean; viaSSH: boolean }>(['db', 'test'], undefined, env)
+    current = p
+    const r = await p.done
+    if (canceled) throw new FerryError('已取消')
+    if (!r.ok) throw new FerryError(r.error ?? '未知错误', r.detail)
+    return r.data as { version: string; databases: DbDatabase[]; encrypted: boolean; viaSSH: boolean }
+  }, 2)
+  return { done, cancel: () => { canceled = true; void current?.kill() } }
 }
 
 export async function removeDbConn(id: string) {

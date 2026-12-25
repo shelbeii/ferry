@@ -9,8 +9,8 @@ import { CaretRight, VideoPlay, CircleClose, Clock, Download, Delete, DocumentCh
 import DbGrid from './DbGrid.vue'
 import { createSqlEditor, type SqlEditor } from '../../editor/sqlEditor'
 import {
-  dbCall, dbRun, confirmSql, sqlCheck, closeDbSession, dbCapabilities, defaultSchemaOf, QueryBatchError, exportLabels,
-  type DbConn, type DbResult, type DbDatabase, type DbTable, type DbTableInfo, type DbExplainResult,
+  dbCall, dbRun, fetchDbSchemaColumns, invalidateDbTables, confirmSql, sqlCheck, closeDbSession, dbCapabilities, QueryBatchError, exportLabels,
+  type DbConn, type DbResult, type DbDatabase, type DbExplainResult,
 } from '../../db'
 import { startTask } from '../../state'
 import { pickSaveFile, reveal } from '../../platform'
@@ -57,8 +57,7 @@ function toggleDrafts(enabled: boolean) {
   emit('drafts')
 }
 
-// 表与列名补全缓存：先立即喂表名，随后在后台按小批次拉取前 30 张表的列名更新 CodeMirror SQL 补全
-const columnCache = new Map<string, string[]>()
+// 表与列名补全缓存：单次 1-RTT 批量读取整库表列并跨标签共享，彻底替代逐表 N+1 查询风暴
 let completionSeq = 0
 
 async function loadCompletion() {
@@ -66,36 +65,9 @@ async function loadCompletion() {
   const db = dbName.value
   if (!db && props.conn.kind === 'mysql') return editor?.setSchema(undefined)
   try {
-    const r = await dbCall<{ tables: DbTable[] }>(props.conn, 'tables', db)
+    const cols = await fetchDbSchemaColumns(props.conn, db)
     if (seq !== completionSeq) return
-    const ns: Record<string, string[]> = {}
-    const targets: DbTable[] = []
-    for (const t of r.tables) {
-      const ck = `${props.conn.id}\0${db}\0${t.schema ?? ''}\0${t.name}`
-      const cols = columnCache.get(ck) ?? []
-      ns[t.name] = cols
-      if (t.schema && t.schema !== defaultSchemaOf(props.conn)) ns[`${t.schema}.${t.name}`] = cols
-      if (!columnCache.has(ck) && targets.length < 30) targets.push(t)
-    }
-    editor?.setSchema({ ...ns })
-    // 后台并发拉取列名（每批 4 张表，避免突发占满连接池）
-    for (let i = 0; i < targets.length; i += 4) {
-      if (seq !== completionSeq) return
-      const chunk = targets.slice(i, i + 4)
-      await Promise.all(chunk.map(async (t) => {
-        try {
-          const ti = await dbCall<DbTableInfo>(props.conn, 'table', db, { schema: t.schema, table: t.name })
-          const cols = (ti.columns ?? []).map((c) => c.name)
-          const ck = `${props.conn.id}\0${db}\0${t.schema ?? ''}\0${t.name}`
-          columnCache.set(ck, cols)
-          ns[t.name] = cols
-          if (t.schema && t.schema !== defaultSchemaOf(props.conn)) ns[`${t.schema}.${t.name}`] = cols
-        } catch {
-          // 单张表无权限或已删除时跳过
-        }
-      }))
-      if (seq === completionSeq) editor?.setSchema({ ...ns })
-    }
+    editor?.setSchema({ ...cols })
   } catch { /* 补全不是必须的 */ }
 }
 
@@ -123,7 +95,6 @@ watch([dbName, () => props.conn, () => props.conn.id, () => props.sid, () => his
     explainResult.value = null
     continueOnError.value = false
     completionSeq++
-    columnCache.clear()
     if (db !== prevDb && db !== props.db) emit('update:db', db)
     if (conn !== prevConn || db !== prevDb || props.sid !== prevSid || conn.id !== prevId) {
       closeDbSession(prevId, prevSid)
@@ -182,7 +153,7 @@ async function run(text: string) {
     active.value = batchFailed.value || hasTransaction.value || firstRows < 0 ? 'msg' : String(firstRows)
     recordQuery(hist, revision, { sql, db, at: Date.now(), ok: !batchFailed.value, ms: totalMs.value })
     if (out.results.some(x => x.state === 'success' && /^\s*(CREATE|DROP|ALTER|RENAME)\b/i.test(x.sql))) {
-      columnCache.clear()
+      invalidateDbTables(props.conn.id, dbName.value)
       void loadCompletion()
     }
   } catch (e) {
@@ -232,7 +203,7 @@ async function refreshRemoteSnapshot() {
   try {
     await dbCall(props.conn, 'sqlite-refresh', 'main')
     if (seq !== requestSeq) return
-    columnCache.clear()
+    invalidateDbTables(props.conn.id)
     ElMessage.success('已从服务器拉取最新 SQLite 快照')
     void loadCompletion()
   } catch (e) {

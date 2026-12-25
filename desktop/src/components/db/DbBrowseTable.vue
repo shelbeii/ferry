@@ -28,6 +28,9 @@ const where = ref('')
 const panel = ref<'' | 'filter' | 'sort'>('')
 const totalCount = ref<number | null>(null)
 const counting = ref(false)
+let countCancel: (() => void) | undefined
+let loadSeq = 0
+let countSeq = 0
 
 async function ensureInfo() {
   if (info.value) return
@@ -48,6 +51,7 @@ interface BrowseState {
 
 async function load(path = offsets.value, nextBrowse?: BrowseState) {
   if (busy.value) return
+  const seq = ++loadSeq
   busy.value = true
   error.value = ''
   const target = { schema: props.schema, table: props.table }
@@ -56,7 +60,11 @@ async function load(path = offsets.value, nextBrowse?: BrowseState) {
   const qWhere = nextBrowse ? nextBrowse.where : where.value
   try {
     if (mode.value === 'columns') {
-      info.value = await dbCall<DbTableInfo>(props.conn, 'table', props.db, target)
+      const r = dbRun<DbTableInfo>(props.conn, 'table', props.db, target)
+      cancel = r.cancel
+      const data = await r.done
+      if (seq !== loadSeq) return
+      info.value = data
     } else {
       const browseReq = canFilter.value
         ? { ...target, offset: path.at(-1), limit: pageSize, filters: qFilters, sorts: qSorts, where: qWhere }
@@ -64,6 +72,7 @@ async function load(path = offsets.value, nextBrowse?: BrowseState) {
       const r = dbRun<DbResult>(props.conn, 'rows', props.db, browseReq)
       cancel = r.cancel
       const data = await r.done
+      if (seq !== loadSeq) return
       if (data.error) throw new Error(data.error)
       if (nextBrowse) {
         filters.value = nextBrowse.filters
@@ -76,28 +85,53 @@ async function load(path = offsets.value, nextBrowse?: BrowseState) {
       offsets.value = path
     }
   } catch (err) {
+    if (seq !== loadSeq) return
     error.value = (err as Error).message
   } finally {
-    cancel = undefined
-    busy.value = false
+    if (seq === loadSeq) {
+      cancel = undefined
+      busy.value = false
+    }
   }
+}
+
+function stopLoad() {
+  loadSeq++
+  cancel?.()
+  cancel = undefined
+  busy.value = false
+}
+
+function stopCount() {
+  countSeq++
+  countCancel?.()
+  countCancel = undefined
+  counting.value = false
 }
 
 async function countRows() {
   if (!canFilter.value || counting.value) return
+  const seq = ++countSeq
   counting.value = true
+  const run = dbRun<{ count: number }>(props.conn, 'count', props.db, {
+    schema: props.schema,
+    table: props.table,
+    filters: filters.value,
+    where: where.value,
+  })
+  countCancel = run.cancel
   try {
-    const r = await dbCall<{ count: number }>(props.conn, 'count', props.db, {
-      schema: props.schema,
-      table: props.table,
-      filters: filters.value,
-      where: where.value,
-    })
+    const r = await run.done
+    if (seq !== countSeq) return
     totalCount.value = r.count
   } catch (err) {
+    if (seq !== countSeq) return
     ElMessage.error((err as Error).message)
   } finally {
-    counting.value = false
+    if (seq === countSeq) {
+      countCancel = undefined
+      counting.value = false
+    }
   }
 }
 
@@ -149,7 +183,7 @@ function next() {
 }
 
 onMounted(() => void load())
-onBeforeUnmount(() => cancel?.())
+onBeforeUnmount(() => { stopLoad(); stopCount() })
 defineExpose({ reload: () => load() })
 </script>
 
@@ -161,6 +195,7 @@ defineExpose({ reload: () => load() })
         <el-button size="small" :type="mode === 'columns' ? 'primary' : 'default'" :disabled="busy" @click="show('columns')">列结构</el-button>
       </el-button-group>
       <el-button size="small" :loading="busy" @click="load()">刷新</el-button>
+      <el-button v-if="busy" size="small" type="warning" plain @click="stopLoad">停止</el-button>
       <el-button v-if="isRemoteSQLite" size="small" :icon="Refresh" :loading="refreshingSnap" @click="refreshRemoteSnapshot">刷新远端快照</el-button>
       <DbFilterBar
         v-if="canFilter && mode === 'rows'"
@@ -218,6 +253,7 @@ defineExpose({ reload: () => load() })
         <span class="sep">·</span>
         <span v-if="totalCount !== null">共 {{ totalCount.toLocaleString() }} 行</span>
         <el-button v-else link size="small" :loading="counting" @click="countRows">统计总行数</el-button>
+        <el-button v-if="counting" link size="small" type="warning" @click="stopCount">停止</el-button>
       </template>
     </div>
   </div>
