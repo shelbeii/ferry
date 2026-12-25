@@ -206,11 +206,23 @@ func (e *Engine) RollbackPreview(target, app, to string) (current, destination s
 	if len(reports) != 1 {
 		return "", "", fmt.Errorf("无法确认应用 %s 的版本", app)
 	}
-	report := reports[0]
+	return resolveRollbackPreview(reports[0], to)
+}
+
+func resolveRollbackPreview(report proto.AppReleases, to string) (current, destination string, err error) {
 	for _, r := range report.Releases {
 		if r.Current {
 			current = r.ID
 			break
+		}
+	}
+	if to == "" && report.Previous != nil {
+		to = *report.Previous
+		if to == "" {
+			if report.Legacy {
+				return current, "legacy", nil
+			}
+			return "", "", fmt.Errorf("没有可回滚的版本")
 		}
 	}
 	if to == current && to != "" {
@@ -227,7 +239,7 @@ func (e *Engine) RollbackPreview(target, app, to string) (current, destination s
 		}
 		return "", "", fmt.Errorf("没有可回滚的版本")
 	}
-	// 默认回滚目标：严格遵循 agent 返回的新 → 旧排序，取 current 之后首个未失败版本（兼容同秒部署）
+	// 兼容未携带前驱的旧 agent，使用返回的新 → 旧排序，取 current 之后首个未失败版本（兼容同秒部署）
 	seenCurrent := current == ""
 	for _, r := range report.Releases {
 		if !seenCurrent {

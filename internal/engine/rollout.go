@@ -225,6 +225,22 @@ func (e *Engine) checkPreparedRollout(plans []*targetPlan, rp rolloutPlan, o *Ro
 		if len(required) > 0 {
 			return fmt.Errorf("首台 %s 的一次性前置任务未执行，停止后续发布：%w", plans[0].t.Name, plans[0].failed)
 		}
+		if onceApps := transferableOnceApps(plans[0]); len(onceApps) > 0 {
+			for _, app := range onceApps {
+				receiver := ""
+				for _, next := range plans[1:] {
+					if next.failed == nil && planHasApp(next, app.name) {
+						receiver = next.t.Name
+						break
+					}
+				}
+				if receiver != "" {
+					e.Rep.Warn("首台 %s 准备失败，应用 %s 的 %s 一次性钩子（once: true）将改由首个部署该应用的存活目标 %s 执行", plans[0].t.Name, app.name, app.phases, receiver)
+				} else {
+					e.Rep.Warn("首台 %s 准备失败，应用 %s 的 %s 一次性钩子（once: true）在其余存活目标上不存在，本次发布不会执行该钩子", plans[0].t.Name, app.name, app.phases)
+				}
+			}
+		}
 	}
 	if rp.canary <= 0 || rp.canary >= len(plans) {
 		return nil
@@ -331,24 +347,12 @@ func (e *Engine) switchAllWithMulti(plans []*targetPlan, multiTarget bool, ups [
 		}
 		var stop error
 		head := strings.Join(failed, "、") + " 失败"
-		switch {
-		case first != nil:
-			if rp.cont() && !canceled && onceErr == nil && e.ctx().Err() == nil &&
-				(bi > canaryBatchIdx || e.allowFailedCanary(first, rest(plans, batches[bi+1:]))) {
-				allFailed = append(allFailed, failed...)
-				if firstAllErr == nil {
-					firstAllErr = first
-				}
-				if left := rest(plans, batches[bi+1:]); len(left) > 0 {
-					e.Rep.Warn("%s，按配置忽略失败，继续部署其余服务器：%s", head, strings.Join(left, "、"))
-				}
-				continue
-			}
-			stop = first
-			if len(failed) > 1 {
-				stop = fmt.Errorf("%s（%w）", head, first)
-			}
-		case bi == canaryBatchIdx && bi < len(batches)-1:
+		batchErr := first
+		if len(failed) > 1 && first != nil {
+			batchErr = fmt.Errorf("%s（%w）", head, first)
+		}
+		isCanaryGate := bi == canaryBatchIdx && bi < len(batches)-1
+		if isCanaryGate {
 			left := rest(plans, batches[bi+1:])
 			var canaryOK []int
 			for _, idx := range tried {
@@ -356,25 +360,118 @@ func (e *Engine) switchAllWithMulti(plans []*targetPlan, multiTarget bool, ups [
 					canaryOK = append(canaryOK, idx)
 				}
 			}
-			if len(canaryOK) > 0 {
-				if failedIdx, err := e.canaryGate(plans, canaryOK, left, rp, id); err != nil {
+			if first != nil {
+				if !rp.cont() || canceled || onceErr != nil || e.ctx().Err() != nil {
+					stop = batchErr
+				} else if len(canaryOK) == 0 {
+					// 全部灰度节点均失败：由操作者一次性二次确认是否继续后续批次
+					if e.allowFailedCanary(batchErr, left) {
+						allFailed = append(allFailed, failed...)
+						if firstAllErr == nil {
+							firstAllErr = batchErr
+						}
+						e.Rep.Warn("%s，按配置忽略失败，继续部署其余服务器：%s", head, strings.Join(left, "、"))
+					} else {
+						stop = batchErr
+					}
+				} else {
+					// 部分灰度节点失败但仍有健康灰度节点：先观察健康灰度节点，再合并为单次明确确认，避免背靠背弹窗两次。
+					allFailed = append(allFailed, failed...)
+					if firstAllErr == nil {
+						firstAllErr = batchErr
+					}
+					obsFailed, obsErr, obsNote, surviving := e.observeCanaryResilient(plans, canaryOK, rp.observe, reports, errs, id)
+					for _, fi := range obsFailed {
+						failed = append(failed, plans[fi].t.Name)
+						allFailed = append(allFailed, plans[fi].t.Name)
+					}
+					if errors.Is(obsErr, ErrCanceled) {
+						stop = ErrCanceled
+					} else {
+						var summary string
+						if len(surviving) > 0 {
+							var okNames []string
+							for _, si := range surviving {
+								okNames = append(okNames, plans[si].t.Name)
+							}
+							summary = fmt.Sprintf("灰度部分失败（%s）；其余灰度节点 %s 已上线%s", strings.Join(failed, "、"), strings.Join(okNames, "、"), obsNote)
+						} else {
+							summary = fmt.Sprintf("灰度节点全部异常（%s）", strings.Join(failed, "、"))
+						}
+						cause := fmt.Errorf("%s（%w）", summary, firstAllErr)
+						if e.allowFailedCanary(cause, left) {
+							e.Rep.Warn("%s，已确认继续部署其余服务器：%s", summary, strings.Join(left, "、"))
+						} else {
+							stop = errors.Join(firstAllErr, errCanaryStopped)
+							head = summary
+						}
+					}
+				}
+			} else if len(canaryOK) > 0 {
+				// 全部灰度节点切换成功：若开启 onFailure=continue，对所有灰度节点完整观察后再合并为单次确认；
+				// 否则沿用严格模式 canaryGate（任意节点观察期异常立即停止）。
+				if rp.cont() {
+					obsFailed, obsErr, obsNote, surviving := e.observeCanaryResilient(plans, canaryOK, rp.observe, reports, errs, id)
+					if errors.Is(obsErr, ErrCanceled) {
+						stop = ErrCanceled
+					} else if len(obsFailed) > 0 {
+						var degNames []string
+						var firstObsErr error
+						for _, fi := range obsFailed {
+							degNames = append(degNames, plans[fi].t.Name)
+							allFailed = append(allFailed, plans[fi].t.Name)
+							if firstObsErr == nil {
+								firstObsErr = errs[fi]
+							}
+						}
+						if firstAllErr == nil {
+							firstAllErr = firstObsErr
+						}
+						cause := firstObsErr
+						if len(obsFailed) > 1 {
+							cause = fmt.Errorf("%s 观察期间出了问题（%w）", strings.Join(degNames, "、"), firstObsErr)
+						}
+						if e.allowFailedCanary(cause, left) {
+							e.Rep.Warn("%v，已确认继续部署：%s", cause, strings.Join(left, "、"))
+						} else {
+							stop = cause
+							head = "先发的之后停下了"
+						}
+					} else {
+						// 全部灰度节点观察均健康，执行常规放行确认
+						var okNames []string
+						for _, si := range surviving {
+							okNames = append(okNames, plans[si].t.Name)
+						}
+						if err := e.confirmHealthyCanary(strings.Join(okNames, "、"), obsNote, left); err != nil {
+							stop = err
+							head = "先发的之后停下了"
+						}
+					}
+				} else if failedIdx, err := e.canaryGate(plans, canaryOK, left, rp, id); err != nil {
 					if failedIdx >= 0 {
 						if reports[failedIdx] == nil {
 							reports[failedIdx] = &DeployReport{Target: plans[failedIdx].t.Name, Release: id}
 						}
 						reports[failedIdx].Error = err.Error()
+						errs[failedIdx] = err
 						e.emitTargetState(plans[failedIdx].t.Name, "failed", err.Error())
-					}
-					if failedIdx >= 0 && rp.cont() && e.allowFailedCanary(err, left) {
-						allFailed = append(allFailed, plans[failedIdx].t.Name)
-						if firstAllErr == nil {
-							firstAllErr = err
-						}
-						e.Rep.Warn("%v，已确认继续部署：%s", err, strings.Join(left, "、"))
-						continue
 					}
 					stop, head = err, "先发的之后停下了"
 				}
+			}
+		} else if first != nil {
+			if rp.cont() && !canceled && onceErr == nil && e.ctx().Err() == nil &&
+				(bi > canaryBatchIdx || e.allowFailedCanary(batchErr, rest(plans, batches[bi+1:]))) {
+				allFailed = append(allFailed, failed...)
+				if firstAllErr == nil {
+					firstAllErr = batchErr
+				}
+				if left := rest(plans, batches[bi+1:]); len(left) > 0 {
+					e.Rep.Warn("%s，按配置忽略失败，继续部署其余服务器：%s", head, strings.Join(left, "、"))
+				}
+			} else {
+				stop = batchErr
 			}
 		}
 		if stop == nil {
@@ -546,57 +643,124 @@ func (e *Engine) confirmOnce(p *targetPlan, id string, required []string, r *Dep
 	return nil
 }
 
-// prepareOnceHooks 多目标部署时：将第 2 台及后续目标的 once: true 钩子剥离并提示跳过。
-// 返回首台是否包含 once: true 的 beforeSwitch 钩子（需要首台先完成切换再并行后续节点）。
+// prepareOnceHooks 按应用维度去重 once: true 钩子：
+// 每个应用首个包含该钩子的存活目标保留执行，后续部署同一应用的目标剥离并记录归属，
+// 避免不同目标部署不同应用时误剥离非首台独占应用的 once: true 钩子。
 func (e *Engine) prepareOnceHooks(plans []*targetPlan, ups []uploaded) bool {
 	if len(plans) <= 1 {
 		return false
 	}
+	ownerBefore := map[string]string{}
+	ownerAfter := map[string]string{}
 	firstHasBefore := false
-	firstName := plans[0].t.Name
-	for _, it := range plans[0].items {
-		if it != nil && it.spec.Hooks != nil {
-			for _, h := range it.spec.Hooks.BeforeSwitch {
-				if h.Once {
-					firstHasBefore = true
-					break
-				}
+
+	hasOnceBefore := func(h *proto.Hooks) bool {
+		if h == nil {
+			return false
+		}
+		for _, item := range h.BeforeSwitch {
+			if item.Once {
+				return true
 			}
 		}
+		return false
 	}
-	if !firstHasBefore && len(ups) > 0 && ups[0].req != nil {
-		for _, sp := range ups[0].req.Apps {
-			if sp.Hooks != nil {
-				for _, h := range sp.Hooks.BeforeSwitch {
-					if h.Once {
-						firstHasBefore = true
-						break
-					}
-				}
+	hasOnceAfter := func(h *proto.Hooks) bool {
+		if h == nil {
+			return false
+		}
+		for _, item := range h.AfterSwitch {
+			if item.Once {
+				return true
 			}
 		}
+		return false
 	}
-	for i := 1; i < len(plans); i++ {
+	stripPhaseOnce := func(h *proto.Hooks, dropBefore, dropAfter bool) (*proto.Hooks, int, int) {
+		if h == nil || (!dropBefore && !dropAfter) {
+			return h, 0, 0
+		}
+		cp := *h
+		var sb, sa int
+		if dropBefore && len(h.BeforeSwitch) > 0 {
+			keep := make([]proto.Hook, 0, len(h.BeforeSwitch))
+			for _, item := range h.BeforeSwitch {
+				if item.Once {
+					sb++
+					continue
+				}
+				keep = append(keep, item)
+			}
+			cp.BeforeSwitch = keep
+		}
+		if dropAfter && len(h.AfterSwitch) > 0 {
+			keep := make([]proto.Hook, 0, len(h.AfterSwitch))
+			for _, item := range h.AfterSwitch {
+				if item.Once {
+					sa++
+					continue
+				}
+				keep = append(keep, item)
+			}
+			cp.AfterSwitch = keep
+		}
+		return &cp, sb, sa
+	}
+
+	for i := 0; i < len(plans); i++ {
+		targetName := plans[i].t.Name
 		logged := map[string]bool{}
-		logSkip := func(app, phase string) {
+		logSkip := func(app, phase, owner string) {
 			k := app + ":" + phase
 			if logged[k] {
 				return
 			}
 			logged[k] = true
-			e.Rep.Info("%s：%s 的 %s 钩子设了 once: true，计划仅在首台 %s 执行", plans[i].t.Name, app, phase, firstName)
+			e.Rep.Info("%s：%s 的 %s 钩子设了 once: true，计划仅在 %s 执行", targetName, app, phase, owner)
+		}
+		appDropBefore := map[string]bool{}
+		appDropAfter := map[string]bool{}
+		inspectApp := func(appName string, h *proto.Hooks) {
+			if hasOnceBefore(h) {
+				if owner, ok := ownerBefore[appName]; ok && owner != targetName {
+					appDropBefore[appName] = true
+				} else if !ok {
+					ownerBefore[appName] = targetName
+					if i == 0 {
+						firstHasBefore = true
+					}
+				}
+			}
+			if hasOnceAfter(h) {
+				if owner, ok := ownerAfter[appName]; ok && owner != targetName {
+					appDropAfter[appName] = true
+				} else if !ok {
+					ownerAfter[appName] = targetName
+				}
+			}
+		}
+		for _, it := range plans[i].items {
+			if it != nil {
+				inspectApp(it.spec.Name, it.spec.Hooks)
+			}
+		}
+		if i < len(ups) && ups[i].req != nil {
+			for k := range ups[i].req.Apps {
+				sp := &ups[i].req.Apps[k]
+				inspectApp(sp.Name, sp.Hooks)
+			}
 		}
 		for _, it := range plans[i].items {
 			if it == nil || it.spec.Hooks == nil {
 				continue
 			}
-			h, sb, sa := stripOnceHooks(it.spec.Hooks)
+			h, sb, sa := stripPhaseOnce(it.spec.Hooks, appDropBefore[it.spec.Name], appDropAfter[it.spec.Name])
 			it.spec.Hooks = h
 			if sb > 0 {
-				logSkip(it.spec.Name, "beforeSwitch")
+				logSkip(it.spec.Name, "beforeSwitch", ownerBefore[it.spec.Name])
 			}
 			if sa > 0 {
-				logSkip(it.spec.Name, "afterSwitch")
+				logSkip(it.spec.Name, "afterSwitch", ownerAfter[it.spec.Name])
 			}
 		}
 		if i < len(ups) && ups[i].req != nil {
@@ -605,18 +769,64 @@ func (e *Engine) prepareOnceHooks(plans []*targetPlan, ups []uploaded) bool {
 				if sp.Hooks == nil {
 					continue
 				}
-				h, sb, sa := stripOnceHooks(sp.Hooks)
+				h, sb, sa := stripPhaseOnce(sp.Hooks, appDropBefore[sp.Name], appDropAfter[sp.Name])
 				sp.Hooks = h
 				if sb > 0 {
-					logSkip(sp.Name, "beforeSwitch")
+					logSkip(sp.Name, "beforeSwitch", ownerBefore[sp.Name])
 				}
 				if sa > 0 {
-					logSkip(sp.Name, "afterSwitch")
+					logSkip(sp.Name, "afterSwitch", ownerAfter[sp.Name])
 				}
 			}
 		}
 	}
 	return firstHasBefore
+}
+
+type transferableOnceApp struct {
+	name   string
+	phases string
+}
+
+func transferableOnceApps(p *targetPlan) []transferableOnceApp {
+	if p == nil {
+		return nil
+	}
+	var out []transferableOnceApp
+	for _, it := range p.items {
+		if it == nil || it.spec.Hooks == nil {
+			continue
+		}
+		var phases []string
+		for _, h := range it.spec.Hooks.BeforeSwitch {
+			if h.Once && h.Optional {
+				phases = append(phases, "beforeSwitch(optional)")
+				break
+			}
+		}
+		for _, h := range it.spec.Hooks.AfterSwitch {
+			if h.Once {
+				phases = append(phases, "afterSwitch")
+				break
+			}
+		}
+		if len(phases) > 0 {
+			out = append(out, transferableOnceApp{name: it.spec.Name, phases: strings.Join(phases, " / ")})
+		}
+	}
+	return out
+}
+
+func planHasApp(p *targetPlan, appName string) bool {
+	if p == nil {
+		return false
+	}
+	for _, it := range p.items {
+		if it != nil && it.spec.Name == appName {
+			return true
+		}
+	}
+	return false
 }
 
 func stripOnceHooks(in *proto.Hooks) (*proto.Hooks, int, int) {
@@ -985,6 +1195,57 @@ func (e *Engine) waitDrain(d time.Duration) error {
 // observeTick 观察期间多久查一次。
 var observeTick = 10 * time.Second
 
+// observeCanaryResilient 观察已切换成功的灰度节点（支持部分失败后先观察再统一确认，不再背靠背弹窗两次）。
+func (e *Engine) observeCanaryResilient(plans []*targetPlan, alive []int, dur time.Duration, reports []*DeployReport, errs []error, id string) (degraded []int, fatalErr error, note string, surviving []int) {
+	surviving = append([]int(nil), alive...)
+	if dur <= 0 || len(surviving) == 0 {
+		return nil, nil, "", surviving
+	}
+	var names []string
+	for _, i := range surviving {
+		names = append(names, plans[i].t.Name)
+	}
+	e.Rep.Step("观察其余灰度节点 %s %s：健康检查一直要通过", strings.Join(names, "、"), humanDuration(dur))
+	end := time.Now().Add(dur)
+	for len(surviving) > 0 {
+		next := make([]int, 0, len(surviving))
+		for _, i := range surviving {
+			if p := healthOf(e, plans[i], id); p != "" {
+				if e.ctx().Err() != nil {
+					return degraded, ErrCanceled, "", next
+				}
+				obsErr := fmt.Errorf("%s 观察期间出了问题：%s", plans[i].t.Name, p)
+				errs[i] = obsErr
+				if reports[i] == nil {
+					reports[i] = &DeployReport{Target: plans[i].t.Name, Release: id}
+				}
+				reports[i].Error = obsErr.Error()
+				e.emitTargetState(plans[i].t.Name, "failed", obsErr.Error())
+				degraded = append(degraded, i)
+				continue
+			}
+			next = append(next, i)
+		}
+		surviving = next
+		if len(surviving) == 0 {
+			break
+		}
+		rem := time.Until(end)
+		if rem <= 0 {
+			break
+		}
+		select {
+		case <-time.After(min(rem, observeTick)):
+		case <-e.ctx().Done():
+			return degraded, ErrCanceled, "", surviving
+		}
+	}
+	if len(surviving) > 0 {
+		note = "，观察了 " + humanDuration(dur) + "，一直正常"
+	}
+	return degraded, nil, note, surviving
+}
+
 // canaryGate 先切换的那几台上线后：观察一会儿（健康检查一直要通过），再问要不要继续。
 func (e *Engine) canaryGate(plans []*targetPlan, first []int, left []string, rp rolloutPlan, id string) (int, error) {
 	var names []string
@@ -1021,35 +1282,45 @@ func (e *Engine) canaryGate(plans []*targetPlan, first []int, left []string, rp 
 	if e.ctx().Err() != nil {
 		return -1, ErrCanceled
 	}
+	if err := e.confirmHealthyCanary(who, note, left); err != nil {
+		return -1, err
+	}
+	return -1, nil
+}
+
+func (e *Engine) confirmHealthyCanary(who, note string, left []string) error {
+	if e.ctx().Err() != nil {
+		return ErrCanceled
+	}
 	q := fmt.Sprintf("先发的 %s 已上线%s。继续部署剩下的 %s？", who, note, strings.Join(left, "、"))
 	if a, ok := e.Rep.(Asker); ok {
 		if yes, asked := a.Ask(q); asked {
 			if e.ctx().Err() != nil {
-				return -1, ErrCanceled
+				return ErrCanceled
 			}
 			if !yes {
-				return -1, errCanaryStopped
+				return errCanaryStopped
 			}
-			return -1, nil
+			return nil
 		}
 	}
 	if e.Yes {
 		if e.ctx().Err() != nil {
-			return -1, ErrCanceled
+			return ErrCanceled
 		}
 		e.Rep.Info("先发的 %s 已上线%s，接着部署剩下的（--yes 不暂停）", who, note)
-		return -1, nil
+		return nil
 	}
 	if !e.Rep.Confirm(q) {
 		if e.ctx().Err() != nil {
-			return -1, ErrCanceled
+			return ErrCanceled
 		}
-		return -1, errCanaryStopped
+		return errCanaryStopped
 	}
 	if e.ctx().Err() != nil {
-		return -1, ErrCanceled
+		return ErrCanceled
 	}
-	return -1, nil
+	return nil
 }
 
 // 灰度异常时 --yes 不代替二次确认。无交互通道时停止。
