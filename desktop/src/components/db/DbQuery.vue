@@ -283,13 +283,15 @@ async function exportResult(r: DbResult, kind: 'csv' | 'csv-null' | 'sql') {
   const { id, name } = props.conn
   const db = resultDb.value
   const out = await pickSaveFile('导出查询结果', `查询结果.${format}`, format === 'csv' ? 'CSV 表格' : 'SQL 文件', [format])
-  if (!out || seq !== requestSeq) return
+  if (!out || seq !== requestSeq || !canExport(r)) return
+  const payload: Record<string, unknown> = { sql: r.sql, session: props.sid, format, nullMarker: kind === 'csv-null', out, table: '导出' }
+  if (r.sessionRev) payload.sessionRev = r.sessionRev
   startTask(`导出 ${name} 的查询结果`, ['db', 'export', id, db], (t) => {
     if (t.status === 'ok') {
       ElMessage.success({ message: `已导出到 ${out}`, duration: 4000 })
       void reveal(out)
     }
-  }, { FERRY_DB_REQ: JSON.stringify({ sql: r.sql, format, nullMarker: kind === 'csv-null', out, table: '导出' }) })
+  }, { FERRY_DB_REQ: JSON.stringify(payload) })
 }
 
 let stopSplitDrag: (() => void) | undefined
@@ -362,7 +364,11 @@ onBeforeUnmount(() => {
   closeDbSession(props.conn.id, props.sid)
 })
 
-defineExpose({ focus: () => editor?.focus(), insert: (s: string) => { if (editor) { const v = editor.view; v.dispatch(v.state.replaceSelection(s)); v.focus() } } })
+defineExpose({
+  focus: () => editor?.focus(),
+  insert: (s: string) => { if (editor) { const v = editor.view; v.dispatch(v.state.replaceSelection(s)); v.focus() } },
+  hasChanges: () => !!props.dirty,
+})
 </script>
 
 <template>

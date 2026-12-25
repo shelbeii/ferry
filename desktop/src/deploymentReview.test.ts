@@ -67,6 +67,19 @@ describe('部署目标审阅', () => {
 
 describe('上一个可用版本', () => {
   const release = (id: string, current = false, failed = false, deployedAt?: string) => ({ id, current, failed, deployedAt }) as ReleaseInfo
+  it('跨时区时用服务端部署时间，收到真实切换前驱时以其为准', () => {
+    const first = release('20261224-090000-000aaaa', false, false, '2026-12-24T01:00:00Z')
+    const current = release('20261224-010100-000bbbb', true, false, '2026-12-24T01:01:00Z')
+    const older = release('20261224-005900-000cccc', false, false, '2026-12-24T00:59:00Z')
+    expect(previousRelease([current, first])).toBe(first)
+    const all = [current, first, older]
+    expect(previousRelease(all)).toBe(first)
+    expect(previousRelease(all, older.id)).toBe(older)
+    expect(previousRelease(all, '')).toBeUndefined()
+    expect(previousRelease(all, current.id)).toBeUndefined()
+    expect(previousRelease(all, 'missing')).toBeUndefined()
+    expect(previousRelease([current, { ...older, failed: true }], older.id)).toBeUndefined()
+  })
   it('跳过失败版本和当前版本之后的记录', () => {
     expect(previousRelease([release('004'), release('003', true), release('002', false, true), release('001')])?.id).toBe('001')
   })

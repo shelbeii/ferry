@@ -7,6 +7,7 @@ import DbGrid from './DbGrid.vue'
 import DbFilterBar from './DbFilterBar.vue'
 import { dbCall, dbRun, getCachedTableRows, confirmSql, exportTo, exportLabels, type DbConn, type DbResult, type DbTableInfo, type DbChange, type DbCell, type DbFilter, type DbSort, type ExportKind } from '../../db'
 import { createTableViewLoader, fallbackFilterColumns } from '../../dbTableLoad'
+import type { ErrorDetail } from '../../ferry'
 import { HOVER_DELAY } from '../../ui'
 
 const props = defineProps<{ conn: DbConn; db: string; schema?: string; table: string; view?: boolean }>()
@@ -31,6 +32,11 @@ const offset = ref(0)
 const total = ref<number | null>(null)
 const counting = ref(false)
 const saving = ref(false)
+const staleAfterSave = ref(false)
+const editLocked = computed(() => loading.value || saving.value || staleAfterSave.value)
+// 部分写入后的未执行改动按原主键找回。执行结果未知或当前页定位不到的改动只供人工核对。
+const pendingRecovery = shallowRef<DbChange[]>([])
+const reviewOnly = shallowRef<DbChange[]>([])
 
 // 改动
 const edits = reactive<Record<number, Record<number, string | null>>>({})
@@ -96,17 +102,70 @@ function cancelCount() {
   counting.value = false
 }
 
+interface QueryState {
+  filters: DbFilter[]
+  sorts: DbSort[]
+  where: string
+  offset: number
+  pageSize: number
+}
+const currentQuery = (): QueryState => ({
+  filters: filters.value,
+  sorts: sorts.value,
+  where: where.value,
+  offset: offset.value,
+  pageSize: pageSize.value,
+})
+// 事务式查询状态：仅在对应行的 rows 请求成功返回后才提交新的筛选/排序/翻页/页大小，
+// 加载失败时页面状态与展示数据保持 100% 一致（不出现旧数据配新页码/新排序/新导出条件）。
+let nextLoad: { query: QueryState; keepCount: boolean } | null = null
+let activeLoad: { query: QueryState; keepCount: boolean } | null = null
+
 const loader = createTableViewLoader({
-  fetchRows: () => dbRun<DbResult>(props.conn, 'rows', props.db, { schema: props.schema, table: props.table, ...browse(), offset: offset.value, limit: pageSize.value }),
+  fetchRows: () => {
+    const reqLoad = nextLoad ?? { query: currentQuery(), keepCount: true }
+    nextLoad = null
+    activeLoad = reqLoad
+    const q = reqLoad.query
+    return dbRun<DbResult>(props.conn, 'rows', props.db, {
+      schema: props.schema,
+      table: props.table,
+      where: q.where,
+      filters: q.filters,
+      sorts: q.sorts,
+      offset: q.offset,
+      limit: q.pageSize,
+    })
+  },
   fetchInfo: () => dbRun<DbTableInfo>(props.conn, 'table', props.db, { schema: props.schema, table: props.table }),
   getInfo: () => info.value,
   onRows: (r) => {
+    const committed = activeLoad
+    activeLoad = null
+    if (committed) {
+      filters.value = committed.query.filters
+      sorts.value = committed.query.sorts
+      where.value = committed.query.where
+      offset.value = committed.query.offset
+      pageSize.value = committed.query.pageSize
+      if (!committed.keepCount) {
+        cancelCount()
+        total.value = null
+      }
+    }
+    staleAfterSave.value = false
     result.value = r
     resetChanges()
+    recoverDrafts(r)
     grid.value?.clearSelection()
     if (!r.more && offset.value === 0) total.value = r.rows?.length ?? 0
   },
-  onRowsError: (msg) => { error.value = msg },
+  onRowsError: (msg) => {
+    // createTableViewLoader 在发起新 fetchRows 前会同步调用 onRowsError('') 清空旧错误，
+    // 只有真正的错误（msg 非空）才清理在途 activeLoad，绝不能清空刚排队准备发出的 nextLoad。
+    if (msg) activeLoad = null
+    error.value = msg
+  },
   onRowsLoading: (v) => { loading.value = v },
   onInfo: (ti) => { info.value = ti },
   onInfoError: (msg) => { infoError.value = msg },
@@ -117,12 +176,9 @@ async function loadInfo(force = false) {
   await loader.loadInfo(force)
 }
 
-async function load(keepCount = true, refreshInfo = false) {
-  if (!keepCount) {
-    cancelCount()
-    total.value = null
-  }
-  await loader.loadRows({ refreshInfo })
+async function load(keepCount = true, refreshInfo = false, nextQuery?: QueryState): Promise<boolean> {
+  nextLoad = { query: nextQuery ?? currentQuery(), keepCount }
+  return loader.loadRows({ refreshInfo })
 }
 
 async function count() {
@@ -150,6 +206,7 @@ onBeforeUnmount(() => {
 })
 
 async function reload() {
+  if (saving.value) return
   if (!(await confirmDiscard())) return
   // 「数据」页点刷新只刷行数据，保留已缓存的表结构（列集合变化时后台会自动同步结构）
   await load(false)
@@ -158,33 +215,29 @@ async function reloadStructure() {
   await loadInfo(true)
 }
 async function applyFilter(f: DbFilter[], s: DbSort[], w: string) {
+  if (saving.value) return
   if (!(await confirmDiscard())) return
   const filterChanged = JSON.stringify([f, w]) !== JSON.stringify([filters.value, where.value])
-  filters.value = f
-  sorts.value = s
-  where.value = w
-  offset.value = 0
-  await load(!filterChanged)
+  await load(!filterChanged, false, { ...currentQuery(), filters: f, sorts: s, where: w, offset: 0 })
 }
 // 点表头：只按这一列，升序 → 降序 → 不排序
 async function sortBy(col: string) {
+  if (saving.value) return
   if (!(await confirmDiscard())) return
   const cur = sorts.value.length === 1 && sorts.value[0].col === col ? sorts.value[0] : null
-  sorts.value = !cur ? [{ col, desc: false }] : !cur.desc ? [{ col, desc: true }] : []
-  offset.value = 0
-  await load()
+  const nextSorts = !cur ? [{ col, desc: false }] : !cur.desc ? [{ col, desc: true }] : []
+  await load(true, false, { ...currentQuery(), sorts: nextSorts, offset: 0 })
 }
 async function page(dir: number) {
+  if (saving.value) return
   if (!(await confirmDiscard())) return
-  offset.value = Math.max(0, offset.value + dir * pageSize.value)
-  await load()
+  const nextOffset = Math.max(0, offset.value + dir * pageSize.value)
+  await load(true, false, { ...currentQuery(), offset: nextOffset })
 }
 async function changePageSize(nextSize: number) {
-  if (nextSize === pageSize.value) return
+  if (saving.value || nextSize === pageSize.value) return
   if (!(await confirmDiscard())) return
-  pageSize.value = nextSize
-  offset.value = 0
-  await load()
+  await load(true, false, { ...currentQuery(), pageSize: nextSize, offset: 0 })
 }
 
 const pageText = computed(() => {
@@ -193,8 +246,9 @@ const pageText = computed(() => {
   return `第 ${offset.value + 1}–${offset.value + n} 行`
 })
 
-// 改格子、加行、删行
+// 改格子、加行、删行（保存进行期间或保存后刷新失败处于陈旧态时全部锁定，防止新编辑丢失或基于过期行提交）
 function onEdit(row: number, col: number, v: string | null) {
+  if (editLocked.value) return
   const orig = result.value?.rows?.[row]?.[col]
   if (!edits[row]) edits[row] = {}
   if (orig === v) {
@@ -205,14 +259,17 @@ function onEdit(row: number, col: number, v: string | null) {
   }
 }
 function onEditAdded(row: number, col: number, v: string | null | undefined) {
+  if (editLocked.value) return
   const r = [...added.value[row]]
   r[col] = v
   added.value[row] = r
 }
 function addRow() {
+  if (editLocked.value) return
   added.value = [...added.value, (result.value?.columns ?? []).map(() => undefined)]
 }
 function onRemove(rows: number[]) {
+  if (editLocked.value) return
   const s = new Set(deleted.value)
   const allDeleted = rows.every((r) => s.has(r))
   for (const r of rows) {
@@ -222,12 +279,18 @@ function onRemove(rows: number[]) {
   deleted.value = s
 }
 function removeSelected() {
+  if (editLocked.value) return
   const rows = grid.value?.selectedRows() ?? []
   if (!rows.length) return ElMessage.info('先点选要删的行（按住 Ctrl 或 Shift 可以选多行）')
   onRemove(rows)
 }
 function onRemoveAdded(row: number) {
+  if (editLocked.value) return
   added.value = added.value.filter((_, i) => i !== row)
+}
+function discardChanges() {
+  if (saving.value) return
+  resetChanges()
 }
 
 function buildChanges(): DbChange[] {
@@ -246,6 +309,7 @@ function buildChanges(): DbChange[] {
     )
   const out: DbChange[] = []
   for (const [r, cs] of Object.entries(edits)) {
+    if (!Object.keys(cs).length) continue
     const row = result.value!.rows![Number(r)]
     if (deleted.value.has(Number(r))) continue
     out.push({ op: 'update', key: keyOf(row), values: Object.fromEntries(Object.entries(cs).map(([c, v]) => [cols[Number(c)].name, v])) })
@@ -259,20 +323,98 @@ function buildChanges(): DbChange[] {
   return out
 }
 
+function recoverDrafts(result: DbResult) {
+  if (!pendingRecovery.value.length) return
+  const cols = result.columns?.map(c => c.name) ?? []
+  const unresolved: DbChange[] = []
+  for (const change of pendingRecovery.value) {
+    const values = change.values ?? {}
+    if (Object.keys(values).some(name => !cols.includes(name))) {
+      unresolved.push(change)
+      continue
+    }
+    if (change.op === 'insert') {
+      added.value.push(cols.map(name => Object.hasOwn(values, name) ? values[name] : undefined))
+      continue
+    }
+    const keys = Object.entries(change.key ?? {})
+    const matches: number[] = []
+    if (keys.length) result.rows?.forEach((row, i) => {
+      if (keys.every(([key, v]) => cols.includes(key) && row[cols.indexOf(key)] === v)) matches.push(i)
+    })
+    if (matches.length !== 1) {
+      unresolved.push(change)
+      continue
+    }
+    const i = matches[0]
+    if (change.op === 'delete') deleted.value.add(i)
+    else edits[i] = Object.fromEntries(Object.entries(values).map(([key, v]) => [cols.indexOf(key), v]))
+  }
+  reviewOnly.value = [...reviewOnly.value, ...unresolved]
+  pendingRecovery.value = []
+}
+
+function recordNonTxFailure(e: unknown, changes: DbChange[]): boolean {
+  const detail = (e as { detail?: ErrorDetail })?.detail
+  const n = detail?.completed
+  if (detail?.kind === 'non-transactional-apply' && typeof n === 'number' && Number.isInteger(n)
+    && n >= 0 && n <= changes.length && ['not-applied', 'applied', 'unknown'].includes(detail.outcome ?? '')) {
+    if (n === 0 && detail.outcome === 'not-applied') return false
+    if (detail.outcome === 'unknown' && n < changes.length) {
+      reviewOnly.value = [...reviewOnly.value, changes[n]]
+    }
+    pendingRecovery.value = changes.slice(detail.outcome === 'not-applied' ? n : n + 1)
+  } else {
+    // 兼容旧 CLI。连接中断或缺少可靠的执行位置时绝不自动重放。
+    if ((e as Error).message?.startsWith('第 1 条没执行成功（尚未生效）')) return false
+    reviewOnly.value = [...reviewOnly.value, ...changes]
+  }
+  return true
+}
+
 async function save() {
-  if (!changeCount.value) return
+  if (!changeCount.value || editLocked.value) return
   saving.value = true
+  let isNonTx = false
+  let applySent = false
+  let changes: DbChange[] = []
   try {
-    const changes = buildChanges()
+    changes = buildChanges()
     const req = { schema: props.schema, table: props.table, changes }
-    const pre = await dbCall<{ sql: string[] }>(props.conn, 'apply', props.db, { ...req, preview: true })
-    if (!(await confirmSql(props.conn, '保存改动', pre.sql, { okText: '保存', note: '在一个事务里执行：有一条没改到正好一行（比如这一行已经被别人改了），全部撤销。' }))) return
+    const pre = await dbCall<{ sql: string[]; transactional?: boolean; engine?: string }>(props.conn, 'apply', props.db, { ...req, preview: true })
+    isNonTx = pre.transactional === false
+    const note = isNonTx
+      ? `当前表使用 ${pre.engine || '非事务'} 引擎，不支持事务回滚；若中途某条失败，前面已执行的改动不会自动撤销，请核对后再保存。`
+      : '在一个事务里执行：有一条没改到正好一行（比如这一行已经被别人改了），全部撤销。'
+    if (!(await confirmSql(props.conn, '保存改动', pre.sql, { okText: '保存', note }))) return
+    applySent = true
     const r = await dbCall<{ affected: number; ms: number }>(props.conn, 'apply', props.db, req)
-    ElMessage.success(`已保存（影响 ${r.affected} 行，${r.ms} 毫秒）`)
+    // 数据库提交成功后立刻取消在途行数统计并清空本地待提交改动，防止后续刷新失败残留脏改动导致重复提交 INSERT。
+    resetChanges()
+    grid.value?.clearSelection()
+    cancelCount()
     total.value = null
-    await load()
+    ElMessage.success(`已保存（影响 ${r.affected} 行，${r.ms} 毫秒）`)
+    const reloaded = await load(false)
+    if (!reloaded) {
+      staleAfterSave.value = true
+      ElMessage.warning('改动已保存，但刷新数据失败，请点击重试读取重新加载')
+    }
   } catch (e) {
-    ElMessageBox.alert((e as Error).message, '保存失败', { type: 'error' })
+    try {
+      await ElMessageBox.alert((e as Error).message, '保存失败', { type: 'error' })
+    } catch {
+      // 忽略关闭弹窗取消
+    }
+    if (isNonTx && applySent && recordNonTxFailure(e, changes)) {
+      // 非事务引擎中途失败时前序语句可能已永久生效：清空待提交队列并强制刷新表数据，避免再次点保存重放已提交的 INSERT/UPDATE。
+      resetChanges()
+      grid.value?.clearSelection()
+      cancelCount()
+      total.value = null
+      const reloaded = await load(false)
+      if (!reloaded) staleAfterSave.value = true
+    }
   } finally {
     saving.value = false
   }
@@ -298,8 +440,9 @@ async function openStructure(t: 'structure' | 'ddl') {
 onMounted(() => load(false))
 
 defineExpose({
-  hasChanges: () => changeCount.value > 0,
+  hasChanges: () => changeCount.value > 0 || !!reviewOnly.value.length || !!pendingRecovery.value.length,
   reload: () => {
+    if (saving.value || changeCount.value) return Promise.resolve(false)
     info.value = null
     return load(false, true)
   },
@@ -309,21 +452,21 @@ defineExpose({
 <template>
   <div class="tv">
     <div class="bar">
-      <el-radio-group v-model="tab" size="small">
+      <el-radio-group v-model="tab" size="small" :disabled="saving">
         <el-radio-button value="data">数据</el-radio-button>
         <el-radio-button value="structure" @click="openStructure('structure')">结构</el-radio-button>
         <el-radio-button value="ddl" @click="openStructure('ddl')">{{ view ? '视图定义' : '建表语句' }}</el-radio-button>
       </el-radio-group>
       <template v-if="tab === 'data'">
-        <DbFilterBar v-model:panel="panel" :columns="filterColumns" :filters="filters" :sorts="sorts" :where="where" @apply="applyFilter">
-          <el-button size="small" :icon="Refresh" :loading="loading" @click="reload">刷新</el-button>
+        <DbFilterBar v-model:panel="panel" :columns="filterColumns" :filters="filters" :sorts="sorts" :where="where" :disabled="editLocked" @apply="applyFilter">
+          <el-button size="small" :icon="Refresh" :loading="loading" :disabled="saving" @click="reload">刷新</el-button>
         </DbFilterBar>
       </template>
-      <el-button v-else size="small" :icon="Refresh" :loading="infoLoading" @click="reloadStructure">刷新</el-button>
+      <el-button v-else size="small" :icon="Refresh" :loading="infoLoading" :disabled="saving" @click="reloadStructure">刷新</el-button>
       <span class="grow" />
-      <el-button v-if="!view" size="small" :icon="EditPen" :disabled="conn.readOnly" @click="emit('design')">设计表</el-button>
-      <el-dropdown trigger="click" @command="exportTable">
-        <el-button size="small" :icon="Download">导出</el-button>
+      <el-button v-if="!view" size="small" :icon="EditPen" :disabled="conn.readOnly || saving" @click="emit('design')">设计表</el-button>
+      <el-dropdown trigger="click" :disabled="saving" @command="exportTable">
+        <el-button size="small" :icon="Download" :disabled="saving">导出</el-button>
         <template #dropdown>
           <el-dropdown-menu>
             <el-dropdown-item command="struct">{{ exportLabels.struct }}</el-dropdown-item>
@@ -338,22 +481,30 @@ defineExpose({
 
     <template v-if="tab === 'data'">
       <div v-if="editable || changeCount" class="bar edit-bar">
-        <el-button size="small" :icon="Plus" @click="addRow">加一行</el-button>
-        <el-button size="small" :icon="Delete" @click="removeSelected">删除选中行</el-button>
+        <el-button size="small" :icon="Plus" :disabled="editLocked" @click="addRow">加一行</el-button>
+        <el-button size="small" :icon="Delete" :disabled="editLocked" @click="removeSelected">删除选中行</el-button>
         <span v-if="changeCount" class="changes">{{ changeCount }} 处改动没保存</span>
-        <el-button size="small" type="primary" :icon="Check" :disabled="!changeCount" :loading="saving" @click="save">保存</el-button>
-        <el-button size="small" :icon="RefreshLeft" :disabled="!changeCount" @click="resetChanges">撤销改动</el-button>
+        <el-button size="small" type="primary" :icon="Check" :disabled="!changeCount || editLocked" :loading="saving" @click="save">保存</el-button>
+        <el-button size="small" :icon="RefreshLeft" :disabled="!changeCount || saving" @click="discardChanges">撤销改动</el-button>
         <span class="tip">双击格子修改，回车确认；按住拖动选多行；右键可以设为 NULL</span>
       </div>
       <el-alert v-else-if="whyReadOnly && result" type="info" :closable="false" :title="whyReadOnly" class="ro" />
+      <details v-if="reviewOnly.length" class="recovery">
+        <summary>有 {{ reviewOnly.length }} 条改动需要人工核对，已从提交队列移出，展开可复制</summary>
+        <pre>{{ JSON.stringify(reviewOnly, null, 2) }}</pre>
+        <el-button size="small" @click="reviewOnly = []">已核对，移除记录</el-button>
+      </details>
+      <el-alert v-if="staleAfterSave" type="warning" :closable="false" title="刷新数据失败，当前显示可能已过期，已锁定编辑" class="err">
+        <el-button link type="primary" :loading="loading" @click="reload">重试读取</el-button>
+      </el-alert>
       <el-alert v-if="error" type="error" :closable="false" :title="error" class="err" />
-      <div v-loading="loading" class="grid-box">
+      <div v-loading="loading || saving" class="grid-box">
         <DbGrid
           v-if="result"
           ref="grid"
           :columns="result.columns ?? []"
           :rows="result.rows ?? []"
-          :editable="editable"
+          :editable="editable && !editLocked"
           :read-only-cols="readOnlyCols"
           :edits="edits"
           :deleted="deleted"
@@ -368,23 +519,23 @@ defineExpose({
         />
       </div>
       <div class="foot">
-        <el-button size="small" :icon="ArrowLeft" :disabled="offset === 0 || loading" @click="page(-1)" />
+        <el-button size="small" :icon="ArrowLeft" :disabled="offset === 0 || loading || saving" @click="page(-1)" />
         <span>{{ pageText }}</span>
-        <el-button size="small" :icon="ArrowRight" :disabled="!result?.more || loading" @click="page(1)" />
-        <el-select :model-value="pageSize" size="small" class="psize" @update:model-value="changePageSize">
+        <el-button size="small" :icon="ArrowRight" :disabled="!result?.more || loading || saving" @click="page(1)" />
+        <el-select :model-value="pageSize" size="small" class="psize" :disabled="loading || saving" @update:model-value="changePageSize">
           <el-option v-for="n in [100, 200, 500, 1000]" :key="n" :value="n" :label="`每页 ${n} 行`" />
         </el-select>
         <span class="muted">
           <template v-if="total !== null">共 {{ total.toLocaleString() }} 行</template>
           <template v-else>
             <template v-if="estimatedRows !== undefined">约 {{ estimatedRows.toLocaleString() }} 行 · </template>
-            <el-button link size="small" :loading="counting" @click="count">数一下共多少行</el-button>
+            <el-button link size="small" :loading="counting" :disabled="editLocked" @click="count">数一下共多少行</el-button>
           </template>
         </span>
         <span class="grow" />
         <span v-if="result" class="muted">{{ result.ms }} 毫秒</span>
         <el-tooltip :show-after="HOVER_DELAY" content="在查询窗口里打开这条 SELECT" placement="top">
-          <el-button v-if="result" link size="small" @click="emit('query', result.sql)">在查询里打开</el-button>
+          <el-button v-if="result" link size="small" :disabled="saving" @click="emit('query', result.sql)">在查询里打开</el-button>
         </el-tooltip>
       </div>
     </template>
@@ -456,6 +607,8 @@ defineExpose({
   border-bottom: 1px solid var(--el-border-color-lighter);
   flex-wrap: wrap;
 }
+.recovery { max-height: 35%; overflow: auto; padding: 6px 10px; color: var(--el-color-warning); }
+.recovery pre { user-select: text; white-space: pre-wrap; }
 .edit-bar {
   padding-top: 4px;
   padding-bottom: 4px;

@@ -38,22 +38,40 @@ async function ensureInfo() {
   }
 }
 
-async function load(path = offsets.value) {
+interface BrowseState {
+  filters: DbFilter[]
+  sorts: DbSort[]
+  where: string
+  clearCount?: boolean
+  closePanel?: boolean
+}
+
+async function load(path = offsets.value, nextBrowse?: BrowseState) {
   if (busy.value) return
   busy.value = true
   error.value = ''
   const target = { schema: props.schema, table: props.table }
+  const qFilters = nextBrowse ? nextBrowse.filters : filters.value
+  const qSorts = nextBrowse ? nextBrowse.sorts : sorts.value
+  const qWhere = nextBrowse ? nextBrowse.where : where.value
   try {
     if (mode.value === 'columns') {
       info.value = await dbCall<DbTableInfo>(props.conn, 'table', props.db, target)
     } else {
       const browseReq = canFilter.value
-        ? { ...target, offset: path.at(-1), limit: pageSize, filters: filters.value, sorts: sorts.value, where: where.value }
+        ? { ...target, offset: path.at(-1), limit: pageSize, filters: qFilters, sorts: qSorts, where: qWhere }
         : { ...target, offset: path.at(-1), limit: pageSize }
       const r = dbRun<DbResult>(props.conn, 'rows', props.db, browseReq)
       cancel = r.cancel
       const data = await r.done
       if (data.error) throw new Error(data.error)
+      if (nextBrowse) {
+        filters.value = nextBrowse.filters
+        sorts.value = nextBrowse.sorts
+        where.value = nextBrowse.where
+        if (nextBrowse.clearCount) totalCount.value = null
+        if (nextBrowse.closePanel) panel.value = ''
+      }
       result.value = data
       offsets.value = path
     }
@@ -84,12 +102,7 @@ async function countRows() {
 }
 
 function applyBrowse(nextFilters: DbFilter[], nextSorts: DbSort[], nextWhere: string) {
-  filters.value = nextFilters
-  sorts.value = nextSorts
-  where.value = nextWhere
-  totalCount.value = null
-  panel.value = ''
-  void load([0])
+  void load([0], { filters: nextFilters, sorts: nextSorts, where: nextWhere, clearCount: true, closePanel: true })
 }
 
 const filterColumns = computed(() =>
@@ -105,8 +118,8 @@ watch(panel, (p) => {
 function sortBy(col: string) {
   if (!canFilter.value || busy.value) return
   const cur = sorts.value.length === 1 && sorts.value[0].col === col ? sorts.value[0] : null
-  sorts.value = !cur ? [{ col, desc: false }] : !cur.desc ? [{ col, desc: true }] : []
-  void load([0])
+  const nextSorts = !cur ? [{ col, desc: false }] : !cur.desc ? [{ col, desc: true }] : []
+  void load([0], { filters: filters.value, sorts: nextSorts, where: where.value })
 }
 
 async function refreshRemoteSnapshot() {

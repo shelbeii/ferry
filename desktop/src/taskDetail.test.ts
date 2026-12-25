@@ -26,15 +26,18 @@ describe('历史任务输出读取', () => {
     expect(task.error).toBe('应用启动超时')
   })
 
-  it('加载中重复选中不会重复请求，已加载记录复用结果', async () => {
+  it('加载中重复选中不会重复请求且共享在途 Promise，已加载记录复用结果', async () => {
     const task = record()
     let finish!: (value: unknown) => void
     mockedCall.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }) as ReturnType<typeof call>)
     const first = loadTaskDetail(task)
-    await loadTaskDetail(task)
+    let secondResolved = false
+    const second = loadTaskDetail(task).then((ok) => { secondResolved = true; return ok })
+    await Promise.resolve()
+    expect(secondResolved).toBe(false)
     expect(mockedCall).toHaveBeenCalledTimes(1)
     finish({ lines: [] })
-    await first
+    expect(await Promise.all([first, second])).toEqual([true, true])
     await loadTaskDetail(task)
     expect(mockedCall).toHaveBeenCalledTimes(1)
     expect(task.loadingDetail).toBe(false)

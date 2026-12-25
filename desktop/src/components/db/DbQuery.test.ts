@@ -70,6 +70,16 @@ afterEach(() => {
 })
 
 describe('查询窗口', () => {
+  it('从对象树导出带点号的表时传递模式和未经拆分的原名', async () => {
+    vi.mocked(pickSaveFile).mockResolvedValue('copy.sql')
+    const conn = { id: 'db1', name: '测试库', kind: 'postgres' } as DbConn
+    await exportTo(conn, 'A', { schema: 'public', table: 'public.items' }, 'dump')
+    const [, args, , env] = vi.mocked(startTask).mock.calls[0]
+    expect(args).toEqual(['db', 'dump', 'db1', 'A'])
+    expect(JSON.parse(env!.FERRY_DB_REQ)).toMatchObject({
+      schema: 'public', tables: ['public.items'], literalTables: true, data: true,
+    })
+  })
   it.each(['csv', 'csv-null'] as const)('从表导出 %s 时保留当前筛选和 NULL 选项', async kind => {
     vi.mocked(pickSaveFile).mockResolvedValue('items.csv')
     const conn = { id: 'db1', name: '测试库', kind: 'sqlite' } as DbConn
@@ -81,11 +91,11 @@ describe('查询窗口', () => {
       table: 'items', out: 'items.csv', where: 'id > 1', format: 'csv', nullMarker: kind === 'csv-null',
     })
   })
-  it.each(['csv', 'csv-null'])('重新执行查询导出 %s 时保留 CSV 扩展名和 NULL 选项', async kind => {
+  it.each(['csv', 'csv-null'])('重新执行查询导出 %s 时保留 CSV 扩展名、session 与 sessionRev', async kind => {
     const page = mount()
     const sql = 'SELECT 1'
     vi.mocked(ferry).mockReturnValue({ kill: vi.fn(), done: Promise.resolve({ ok: true, data: { results: [
-      { sql, state: 'success', canExport: true, columns: [{}], rows: [[1]], ms: 1 },
+      { sql, state: 'success', canExport: true, sessionRev: 7, columns: [{}], rows: [[1]], ms: 1 },
     ] } }) })
     vi.mocked(pickSaveFile).mockResolvedValue('example.csv')
     editor.run(sql)
@@ -94,7 +104,7 @@ describe('查询窗口', () => {
     await exportResult(kind)
     expect(pickSaveFile).toHaveBeenCalledWith('导出查询结果', '查询结果.csv', 'CSV 表格', ['csv'])
     const env = vi.mocked(startTask).mock.calls[0][3]!
-    expect(JSON.parse(env.FERRY_DB_REQ)).toMatchObject({ sql, format: 'csv', nullMarker: kind === 'csv-null' })
+    expect(JSON.parse(env.FERRY_DB_REQ)).toMatchObject({ sql, session: 's1', sessionRev: 7, format: 'csv', nullMarker: kind === 'csv-null' })
   })
   it('预检期间双击、全部执行和快捷键连按只提交一次，使用初始目标和 SQL', async () => {
     const pending = deferred<unknown>()
@@ -218,5 +228,26 @@ describe('查询窗口', () => {
     current.resolve(ok)
     await vi.waitFor(() => expect(page.history.entries).toHaveLength(1))
     expect(page.history.entries[0].db).toBe('B')
+  })
+
+  it('F08 导出查询结果时透传当前查询标签的 session ID', async () => {
+    const page = mount()
+    const sql = 'SELECT * FROM items'
+    vi.mocked(ferry).mockReturnValue({
+      kill: vi.fn(),
+      done: Promise.resolve({
+        ok: true,
+        data: { results: [{ sql, state: 'success', canExport: true, columns: [{ name: 'id' }], rows: [['1']], ms: 1 }] },
+      }),
+    })
+    vi.mocked(pickSaveFile).mockResolvedValue('out.csv')
+    editor.run(sql)
+    await vi.waitFor(() => expect(page.text()).toContain('导出全部'))
+    const exportResult = page.find('el-dropdown', '导出全部').onCommand as (f: string) => Promise<void>
+    await exportResult('csv')
+    await vi.waitFor(() => expect(startTask).toHaveBeenCalled())
+    const [, args, , env] = vi.mocked(startTask).mock.calls[0]
+    expect(args).toEqual(['db', 'export', page.props.conn.id, 'A'])
+    expect(JSON.parse(env!.FERRY_DB_REQ)).toMatchObject({ sql, session: 's1', format: 'csv', out: 'out.csv' })
   })
 })

@@ -12,6 +12,7 @@ const props = defineProps<{
   where: string
   /** 现在打开的面板 */
   panel: '' | 'filter' | 'sort'
+  disabled?: boolean
 }>()
 const emit = defineEmits<{
   apply: [filters: DbFilter[], sorts: DbSort[], where: string]
@@ -53,22 +54,24 @@ function moveSort(i: number, d: number) {
 }
 
 function apply() {
+  if (props.disabled) return
   const filters = textMode.value ? [] : fs.value.filter((f) => f.col && (opOf(f.op)?.noValue || f.value !== undefined))
   const sorts = ss.value.filter((s) => s.col)
   emit('apply', filters, sorts, textMode.value ? text.value.trim() : '')
 }
 function clearFilters() {
-  fs.value = []
-  text.value = ''
+  if (props.disabled) return
+  // 不提前清空本地草稿 fs/text：交由父组件加载成功并回传新 props 后通过 watch 自动同步，失败时保持原样。
   emit('apply', [], props.sorts, '')
 }
 function clearSorts() {
-  ss.value = []
+  if (props.disabled) return
   emit('apply', props.filters, [], props.where)
 }
 
 const activeFilters = computed(() => props.filters.filter((f) => !f.off).length + (props.where ? 1 : 0))
 function toggle(p: 'filter' | 'sort') {
+  if (props.disabled) return
   emit('update:panel', props.panel === p ? '' : p)
 }
 defineExpose({ activeFilters })
@@ -94,14 +97,14 @@ function hideTip() {
 <template>
   <div class="fb">
     <div class="btns">
-      <el-button size="small" :type="panel === 'filter' || activeFilters ? 'primary' : ''" :plain="panel !== 'filter'" :icon="Filter" @click="toggle('filter')">
+      <el-button size="small" :disabled="disabled" :type="panel === 'filter' || activeFilters ? 'primary' : ''" :plain="panel !== 'filter'" :icon="Filter" @click="toggle('filter')">
         筛选<template v-if="activeFilters">（{{ activeFilters }}）</template>
       </el-button>
-      <el-button size="small" :type="panel === 'sort' || sorts.length ? 'primary' : ''" :plain="panel !== 'sort'" :icon="Sort" @click="toggle('sort')">
+      <el-button size="small" :disabled="disabled" :type="panel === 'sort' || sorts.length ? 'primary' : ''" :plain="panel !== 'sort'" :icon="Sort" @click="toggle('sort')">
         排序<template v-if="sorts.length">（{{ sorts.length }}）</template>
       </el-button>
-      <el-button v-if="activeFilters" size="small" link :icon="Close" @click="clearFilters">清除筛选</el-button>
-      <el-button v-if="sorts.length" size="small" link :icon="Close" @click="clearSorts">清除排序</el-button>
+      <el-button v-if="activeFilters" size="small" link :disabled="disabled" :icon="Close" @click="clearFilters">清除筛选</el-button>
+      <el-button v-if="sorts.length" size="small" link :disabled="disabled" :icon="Close" @click="clearSorts">清除排序</el-button>
       <slot />
     </div>
 
@@ -141,7 +144,7 @@ function hideTip() {
         <el-button v-if="!textMode" size="small" :icon="Plus" @click="addFilter">加条件</el-button>
         <el-button size="small" link :icon="EditPen" @click="textMode = !textMode">{{ textMode ? '用条件列表' : '直接写条件' }}</el-button>
         <el-button size="small" class="act-sep" @click="emit('update:panel', '')">收起</el-button>
-        <el-button size="small" type="primary" :icon="Check" @click="apply">应用</el-button>
+        <el-button size="small" type="primary" :icon="Check" :disabled="disabled" @click="apply">应用</el-button>
       </div>
     </div>
 
@@ -165,7 +168,7 @@ function hideTip() {
       <div class="actions">
         <el-button size="small" :icon="Plus" @click="addSort">加排序列</el-button>
         <el-button size="small" class="act-sep" @click="emit('update:panel', '')">收起</el-button>
-        <el-button size="small" type="primary" :icon="Check" @click="apply">应用</el-button>
+        <el-button size="small" type="primary" :icon="Check" :disabled="disabled" @click="apply">应用</el-button>
         <span class="tip">也可以点表头：升序 → 降序 → 不排序</span>
       </div>
     </div>

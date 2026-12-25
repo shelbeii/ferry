@@ -178,3 +178,22 @@ export function renameDbTabs<T extends RenameableDbTab>(
   if (nextActive) loadedTabs.add(nextActive)
   return { changed: true, tabs: nextTabs, active: nextActive, evictedKeys, refreshedKeys, migrated }
 }
+
+export interface QueryTabLike {
+  kind: string
+  sql?: string
+  saved?: string
+  savedSql?: string
+  initialSql?: string
+}
+
+/** 未保存的查询标签在用户输入或修改了非空草稿时视为未保存草稿，关闭前需要二次确认。 */
+export function isQueryTabUnsavedDraft(t: QueryTabLike): boolean {
+  return t.kind === 'query' && !t.saved && !!(t.sql ?? '').trim() && (t.sql ?? '') !== (t.initialSql ?? '')
+}
+
+/** 查询标签是否存在未保存内容（已保存查询被修改，或未保存查询存在非空草稿）。 */
+export function isQueryTabDirty(t: QueryTabLike): boolean {
+  if (t.kind !== 'query') return false
+  return t.saved ? (t.sql ?? '') !== (t.savedSql ?? '') : isQueryTabUnsavedDraft(t)
+}

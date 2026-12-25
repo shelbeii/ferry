@@ -770,6 +770,8 @@ let saveTimer: number | undefined
 
 /** 保存任务记录：开始时、进行中每 15 秒（有新输出时）、结束时各存一次。保存失败不影响任务本身。 */
 function saveTask(t: Task) {
+  // 历史任务尚未从磁盘加载完整 lines/data 时绝不允许全量覆写，防止把旧日志清空。
+  if (t.loaded === false) return
   const s = saved.get(t.hid) ?? { lines: -1, chain: Promise.resolve() }
   s.lines = t.received ?? t.lines.length
   s.progress = t.progress?.done
@@ -872,6 +874,9 @@ export async function loadTaskHistory(interrupt = false) {
 
 // 重启后对中断的安装任务查状态：连续查询按 5 → 15 → 30 秒退避，别一直每 5 秒打服务器
 const reconcileWaits = new Map<string, number>()
+const reconcilingInstalls = new Set<string>()
+/** 记录详情尚未加载成功时产生的新状态，待详情补读成功后立刻补写完整历史记录。 */
+const reconcilePendingSave = new Set<string>()
 
 /** 第 n 次查询之后隔多久再查（毫秒）。 */
 export function installPollDelay(tries: number): number {
@@ -879,7 +884,8 @@ export function installPollDelay(tries: number): number {
 }
 
 export async function reconcileInstallTask(t: Task) {
-  if (!t.installId || !t.target || !t.config) return
+  if (!t.installId || !t.target || !t.config || reconcilingInstalls.has(t.hid)) return
+  reconcilingInstalls.add(t.hid)
   try {
     const state = await call<{ phase: string; status: 'ok' | 'failed' | 'running' | 'needs-confirmation' | 'interrupted' } | null>(
       ['software', 'status', t.target, t.installId, '-c', t.config],
@@ -888,15 +894,22 @@ export async function reconcileInstallTask(t: Task) {
     const hadEnded = t.endedAt !== undefined
     if (state.status === 'running') {
       const changedPhase = t.step?.text !== state.phase
+      // 先加载历史详情再应用新状态，既避免未加载完就 saveTask 擦除磁盘日志，也避免旧 r.error 回填覆盖清空后的错误。
+      const detailLoaded = hadEnded || t.loaded === false ? await loadTaskDetail(t) : true
+      if (!tasks.includes(t)) return
       t.status = 'running'
       t.cancelled = false
       t.error = undefined
       t.endedAt = undefined
-      t.step = { text: state.phase, at: t.step?.text === state.phase ? t.step.at : Date.now() }
+      if (changedPhase) t.progress = undefined
+      t.step = { text: state.phase, at: changedPhase ? Date.now() : (t.step?.at ?? Date.now()) }
       t.lastAt = Date.now()
-      if (hadEnded) await loadTaskDetail(t)
-      if (hadEnded || changedPhase) {
+      const needsSave = hadEnded || changedPhase || reconcilePendingSave.has(t.hid)
+      if (detailLoaded && needsSave) {
+        reconcilePendingSave.delete(t.hid)
         saveTask(t)
+      } else if (!detailLoaded && needsSave) {
+        reconcilePendingSave.add(t.hid)
       }
       const tries = (reconcileWaits.get(t.hid) ?? 0) + 1
       reconcileWaits.set(t.hid, tries)
@@ -905,48 +918,76 @@ export async function reconcileInstallTask(t: Task) {
     }
     reconcileWaits.delete(t.hid)
     if (!t.cancelled && t.status === 'failed' && state.status === 'failed') return // 保留当前任务的完整失败原因
-    await loadTaskDetail(t)
+    const detailLoaded = await loadTaskDetail(t)
+    if (!tasks.includes(t)) return
     if (t.cancelled && state.status !== 'interrupted') {
       t.cancelled = false
       t.error = undefined
     }
     t.status = state.status === 'needs-confirmation' ? 'failed' : state.status
     t.endedAt = Date.now()
-    t.error = t.status === 'ok' ? undefined : (t.error?.startsWith('桌面版关闭') || !t.error
-      ? `服务器安装任务${state.status === 'needs-confirmation' ? '需要确认包变更' : t.status === 'interrupted' ? '已退出，结果待核对' : '失败'}（${state.phase}）`
-      : t.error)
+    t.progress = undefined
+    t.error = t.status === 'ok' ? undefined : (
+      t.error?.startsWith('桌面版关闭') || t.error?.startsWith('暂时无法查询') || !t.error
+        ? `服务器安装任务${state.status === 'needs-confirmation' ? '需要确认包变更' : t.status === 'interrupted' ? '已退出，结果待核对' : '失败'}（${state.phase}）`
+        : t.error
+    )
     t.step = { text: state.phase, at: t.endedAt }
-    saveTask(t)
+    if (detailLoaded) {
+      reconcilePendingSave.delete(t.hid)
+      saveTask(t)
+    } else {
+      // 详情读取失败时绝不写空 lines 覆盖磁盘日志；登记待补写，用户点「重新读取」成功后自动落盘完整状态。
+      reconcilePendingSave.add(t.hid)
+    }
   } catch {
-    if (t.status === 'running' && !t.kill) {
+    if (tasks.includes(t) && t.status === 'running' && !t.kill) {
       t.status = 'interrupted'
       t.error = '暂时无法查询服务器上的安装状态'
       t.endedAt = Date.now()
-      saveTask(t)
+      if (t.loaded !== false) saveTask(t)
     }
+  } finally {
+    reconcilingInstalls.delete(t.hid)
   }
 }
 
-/** 以前的任务：打开时读输出、结果 */
-export async function loadTaskDetail(t: Task) {
-  if (t.loaded !== false || t.loadingDetail) return
-  t.loadingDetail = true
-  t.detailLoadError = ''
-  try {
-    const r = await call<{ targetStates?: TaskTargetState[]; lines?: FerryLine[]; data?: unknown; detail?: ErrorDetail; error?: string; progress?: Task['progress']; step?: Task['step'] }>(['task-history', 'show', t.hid])
-    t.lines = r.lines ?? []
-    t.targetStates = r.targetStates
-    t.data = r.data
-    t.detail = r.detail
-    if (r.error) t.error = r.error
-    if (!t.step) t.step = r.step
-    t.progress = r.progress
-    t.loaded = true
-  } catch (e) {
-    t.detailLoadError = `读取任务记录失败：${(e as Error).message}`
-  } finally {
-    t.loadingDetail = false
-  }
+/** 并发共享在途的详情读取 Promise，避免并发调用提前返回空 lines。 */
+const detailLoads = new Map<string, Promise<boolean>>()
+
+/** 以前的任务：打开时读输出、结果。返回 true 表示已成功加载完整详情，false 表示加载失败。 */
+export async function loadTaskDetail(t: Task): Promise<boolean> {
+  if (t.loaded !== false) return true
+  const inflight = detailLoads.get(t.hid)
+  if (inflight) return inflight
+  const run = (async (): Promise<boolean> => {
+    t.loadingDetail = true
+    t.detailLoadError = ''
+    try {
+      const r = await call<{ targetStates?: TaskTargetState[]; lines?: FerryLine[]; data?: unknown; detail?: ErrorDetail; error?: string; progress?: Task['progress']; step?: Task['step'] }>(['task-history', 'show', t.hid])
+      t.lines = r.lines ?? []
+      t.targetStates = r.targetStates
+      t.data = r.data
+      t.detail = r.detail
+      // 只有任务仍为 interrupted 或本地尚未写错误时才回填磁盘旧 error，绝不用旧中断错误污染已对账为 ok/running 的任务。
+      if (r.error && (t.status === 'interrupted' || (t.status === 'failed' && !t.error))) t.error = r.error
+      if (!t.step) t.step = r.step
+      if (t.status !== 'ok') t.progress = r.progress
+      t.loaded = true
+      if (reconcilePendingSave.delete(t.hid) && tasks.includes(t)) {
+        saveTask(t)
+      }
+      return true
+    } catch (e) {
+      t.detailLoadError = `读取任务记录失败：${(e as Error).message}`
+      return false
+    } finally {
+      t.loadingDetail = false
+      detailLoads.delete(t.hid)
+    }
+  })()
+  detailLoads.set(t.hid, run)
+  return run
 }
 
 /** 从面板和记录里删掉这些任务（「清除已完成」） */

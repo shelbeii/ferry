@@ -109,6 +109,12 @@ watch(() => props.rows, () => {
   anchor = -1
   endDrag()
 })
+watch(() => props.editable, (ed) => {
+  if (!ed) {
+    editing.value = null
+    if (viewer.value) viewer.value.editable = false
+  }
+})
 /** 键盘移动选中的格子时，让它在纵向与横向都保持在看得见的地方 */
 function reveal(row: number, added: boolean, col?: number) {
   const el = wrap.value
@@ -262,6 +268,7 @@ function commitEdit(setNull = false) {
   const ed = editing.value
   if (!ed) return
   editing.value = null
+  if (!props.editable) return
   // 未做任何输入直接失焦/回车时取消编辑，避免把 NULL 或默认值静默改成空字符串
   if (!setNull && !ed.touched) return
   const v = setNull ? null : ed.value
@@ -290,6 +297,7 @@ function saveViewer(setNull = false) {
   const vw = viewer.value
   if (!vw || !viewerOpen.value) return
   viewerOpen.value = false
+  if (!props.editable || !vw.editable) return
   const v = setNull ? null : vw.text
   if (vw.added) emit('editAdded', vw.row, vw.col, v)
   else emit('edit', vw.row, vw.col, v)

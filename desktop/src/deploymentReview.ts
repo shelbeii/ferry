@@ -76,11 +76,6 @@ export function deploymentTargets(info: Inspect, targets: string[], selected: st
 }
 
 function compareReleaseDesc(a: ReleaseInfo, b: ReleaseInfo): number {
-  const pa = a.id.slice(0, 15)
-  const pb = b.id.slice(0, 15)
-  if (pa.length === 15 && pb.length === 15 && pa !== pb) {
-    return pb.localeCompare(pa)
-  }
   if (a.deployedAt && b.deployedAt) {
     const ta = Date.parse(a.deployedAt)
     const tb = Date.parse(b.deployedAt)
@@ -91,8 +86,11 @@ function compareReleaseDesc(a: ReleaseInfo, b: ReleaseInfo): number {
   return b.id.localeCompare(a.id)
 }
 
-/** 默认回滚只会取当前版本之前、没有失败标记的版本，与 agent.previousGood 一致（兼容同秒部署）。 */
-export function previousRelease(releases: ReleaseInfo[]) {
+/** 以 Agent 的真实切换历史为准。旧版未提供前驱时才按服务端部署时间兼容。 */
+export function previousRelease(releases: ReleaseInfo[], previous?: string) {
+  if (previous !== undefined) {
+    return releases.find(r => r.id === previous && !r.current && !r.failed)
+  }
   const ordered = [...releases].sort(compareReleaseDesc)
   const curIdx = ordered.findIndex((r) => r.current)
   const candidates = curIdx >= 0 ? ordered.slice(curIdx + 1) : ordered

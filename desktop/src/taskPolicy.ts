@@ -91,6 +91,7 @@ export function importKind(t: Pick<Task, 'operation'> & Partial<Pick<Task, 'titl
 }
 
 const sqlReasons = new Map<string, string>([
+  ['uncommitted-tx', 'SQL 文件结束时仍有未提交的事务，已自动回滚，请检查文件是否缺少 COMMIT'],
   ['copy-end', 'COPY 数据缺少结束标记 \\.'], ['canceled', '已取消'], ['timeout', '执行超时'],
   ['gzip', 'gzip 文件头或校验失败'], ['truncated', '文件意外截断'], ['read', '读取或解析 SQL 文件失败'],
 ])

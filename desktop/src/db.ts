@@ -284,6 +284,7 @@ export interface DbResult {
   state?: 'success' | 'failed' | 'skipped'
   transaction?: 'pending' | 'rolled_back' | 'committed' | 'unknown'
   canExport?: boolean
+  sessionRev?: number
   columns?: DbColumn[]
   rows?: DbCell[][]
   more?: boolean
@@ -471,9 +472,12 @@ export interface DbReq {
   filters?: DbFilter[]
   sorts?: DbSort[]
   tables?: string[]
+  literalTables?: boolean
   data?: boolean
   /** tables：多读自增值、修改时间、数据和索引大小（「对象」列表） */
   detail?: boolean
+  sessionRev?: number
+  allowExternalDeps?: boolean
   /** 函数、存储过程（routine、routine-save；新建时为空） */
   routine?: { schema?: string; name: string; type: string; args?: string; oid?: number } | null
   /** 触发器（trigger、trigger-save；新建时为空） */
@@ -494,6 +498,7 @@ export interface DbReq {
   format?: string
   nullMarker?: boolean
   out?: string
+  file?: string
   preview?: boolean
   max?: number
   stop?: boolean
@@ -1173,7 +1178,7 @@ export async function exportTo(conn: DbConn, db: string, what: { schema?: string
   if (!out) return
   const sub = kind === 'struct' || kind === 'dump' ? 'dump' : 'export'
   const req: DbReq = sub === 'dump'
-    ? { schema: what.schema, tables: what.table ? [what.table] : [], data: kind === 'dump', out }
+    ? { schema: what.schema, tables: what.table ? [what.table] : [], literalTables: true, data: kind === 'dump', out }
     : { schema: what.schema, table: what.table, format: ext, nullMarker: kind === 'csv-null', out, ...browse }
   const title = `${kind === 'struct' ? '导出结构' : kind === 'dump' ? '导出结构和数据' : '导出数据'}：${conn.name} / ${db ? db + ' / ' : ''}${what.table ?? what.schema ?? ''}`
   startTask(title, ['db', sub, conn.id, db], (t) => {

@@ -29,7 +29,7 @@ import {
   humanSize, kindLabel, formatDbConnTitle, dbCapabilities, exportTo, exportLabels, routineCallSql, buildTriggerTemplate, nextQueryTitle, type ExportKind, type DbConn, type DbDatabase, type DbTable, type DbResult, type DbFrom,
   type DbRoutine, type DbTrigger, type DbFileItem, type DbObjItem, type DbObjWhat, type DbMigrationTable,
 } from '../../db'
-import { edgeScrollSpeed, moveTab, renameDbTabs, resolveTabDropIndex } from '../../dbTabs'
+import { edgeScrollSpeed, isQueryTabDirty, isQueryTabUnsavedDraft, moveTab, renameDbTabs, resolveTabDropIndex } from '../../dbTabs'
 import { nextOverlayZIndex } from '../../overlayZIndex'
 import { requestKey } from '../../requestQueue'
 import { pickFile, reveal } from '../../platform'
@@ -274,10 +274,11 @@ interface Tab {
   sid?: string
   /** 「对象」：列出什么 */
   what?: DbObjWhat
-  /** 查询：保存过的名称、存在哪个库下面、保存时的内容（看改没改） */
+  /** 查询：保存过的名称、存在哪个库下面、保存时的内容（看改没改），以及未保存新建时的初始模板 */
   saved?: string
   savedDb?: string
   savedSql?: string
+  initialSql?: string
   /** 函数、存储过程（新建时为空，template 是模板） */
   routine?: DbRoutine
   /** 触发器（新建时为空，template 是模板） */
@@ -348,7 +349,7 @@ function openObjItem(o: Tab, it: DbObjItem) {
 function openQuery(conn: DbConn, db = '', sql = '') {
   const sid = `q${Date.now().toString(36)}${++qn}`
   const key = 'q:' + sid
-  tabs.value.push({ key, kind: 'query', title: nextQueryTitle(tabs.value.map((t) => t.title)), conn, db: db || conn.database || (conn.kind === 'sqlite' ? 'main' : ''), sql, sid })
+  tabs.value.push({ key, kind: 'query', title: nextQueryTitle(tabs.value.map((t) => t.title)), conn, db: db || conn.database || (conn.kind === 'sqlite' ? 'main' : ''), sql, initialSql: sql, sid })
   active.value = key
   saveTabs()
 }
@@ -483,7 +484,8 @@ async function openSavedQuery(conn: DbConn, db: string, name: string) {
     void ElMessageBox.alert((e as Error).message, '打不开', { type: 'error' })
   }
 }
-const queryDirty = (t: Tab) => t.kind === 'query' && !!t.saved && (t.sql ?? '') !== (t.savedSql ?? '')
+const queryUnsavedDraft = (t: Tab) => isQueryTabUnsavedDraft(t)
+const queryDirty = (t: Tab) => isQueryTabDirty(t)
 /** 保存查询（Ctrl+S）；as 为 true 是另存为 */
 async function saveQueryTab(t: Tab, as: boolean) {
   const update = !!t.saved && !as
@@ -509,6 +511,7 @@ async function saveQueryTab(t: Tab, as: boolean) {
     t.saved = r.name
     t.savedDb = db
     t.savedSql = sql
+    t.initialSql = undefined
     t.title = r.name
     saveTabs()
     ElMessage.success({ message: '已保存', duration: 1500 })
@@ -542,9 +545,11 @@ async function deleteSavedQuery(d: TreeData) {
   }
   try {
     await dbCall(d.conn, 'query-delete', d.db, { name: d.name })
-    // 打开着的标签留着内容，变成没保存的
+    // 打开着的标签留着内容，变成没保存的（清除 initialSql，确保即使与模板相同也作为未保存草稿受关闭保护）
     for (const t of tabs.value) {
-      if (t.kind === 'query' && t.conn.id === d.conn.id && t.saved === d.name && t.savedDb === d.db) t.saved = t.savedDb = t.savedSql = undefined
+      if (t.kind === 'query' && t.conn.id === d.conn.id && t.saved === d.name && t.savedDb === d.db) {
+        t.saved = t.savedDb = t.savedSql = t.initialSql = undefined
+      }
     }
     saveTabs()
     refreshGroup(d.conn, d.db!, 'queries')
@@ -568,14 +573,109 @@ function backupDb(conn: DbConn, db: string, then?: () => void) {
     then?.()
   })
 }
+interface RestoreDependency {
+  kind: 'view' | 'materialized_view' | 'foreign_key' | 'function' | 'inherited_table' | 'sequence_default'
+  object: string
+  target: string
+  detail?: string
+}
+interface RestoreCheckResult {
+  blocked?: string
+  hasCascade?: boolean
+  targets: number
+  externalDeps?: RestoreDependency[]
+}
+let checkingRestore = false
+function isUserCanceledError(e: unknown): boolean {
+  const msg = (e as Error)?.message ?? ''
+  return msg.includes('没有填密码') || msg.includes('已取消') || msg === 'cancel'
+}
+function restoreDepLabel(dep: RestoreDependency): string {
+  const tag = dep.kind === 'view'
+    ? '外部视图'
+    : dep.kind === 'materialized_view'
+      ? '外部物化视图'
+      : dep.kind === 'function'
+        ? '外部函数'
+        : dep.kind === 'inherited_table'
+          ? '外部继承/分区子表'
+          : dep.kind === 'sequence_default'
+            ? '外部表序列默认值'
+            : '外部外键'
+  return `${tag} ${dep.object} → 依赖 ${dep.target}`
+}
 async function restoreBackup(d: TreeData) {
-  const first = ref(true)
+  if (checkingRestore) return
+  checkingRestore = true
+  let check: RestoreCheckResult | null = null
   try {
-    await ElMessageBox.confirm(() => h('div', [
-      h('p', `把备份「${d.name}」（${humanSize(d.file?.size)}）还原到 ${d.conn.name} 的库 ${d.db}。`),
-      h('p', { style: 'margin-top: 8px' }, '备份里有的表会先删掉、再按备份重建，数据回到备份时的样子；函数、视图也按备份重建。备份之后新建的表不受影响。还原了不能撤销。'),
-      h(ElCheckbox, { modelValue: first.value, 'onUpdate:modelValue': (v: unknown) => (first.value = !!v) }, () => '还原前先把现在的数据备份一次（推荐）'),
-    ]), '还原备份', { confirmButtonText: '还原', cancelButtonText: '取消', type: 'warning' })
+    if (d.file?.path && (d.conn.kind === 'postgres' || d.conn.kind === 'mysql')) {
+      try {
+        check = await dbCall<RestoreCheckResult>(d.conn, 'backup-check', d.db, { file: d.file.path })
+      } catch (e) {
+        if (isUserCanceledError(e)) return
+        ElMessage.error('SQL 预检失败，未执行任何语句。' + (e as Error).message)
+        return
+      }
+    }
+  } finally {
+    checkingRestore = false
+  }
+  if (check?.blocked) {
+    ElMessage.error(check.blocked)
+    return
+  }
+  const deps = check?.externalDeps ?? []
+  const first = ref(true)
+  const ackDeps = ref(false)
+  try {
+    await ElMessageBox.confirm(
+      // 必须在 render thunk 内部读取 ref 并构建 VNode，否则 ElCheckbox 绑定状态会被冻结！
+      () => {
+        const blocks: unknown[] = [
+          h('p', `把备份「${d.name}」（${humanSize(d.file?.size)}）还原到 ${d.conn.name} 的库 ${d.db}。`),
+          h('p', { style: 'margin-top: 8px' }, '备份里有的表会先删掉、再按备份重建，数据回到备份时的样子；函数、视图也按备份重建。备份之外新建且无依赖关系的独立表不受影响；检测到外部依赖会先提示，无法安全执行的外键冲突会阻止还原。还原了不能撤销。'),
+        ]
+        if (deps.length > 0) {
+          const warnTitle = check?.hasCascade
+            ? `警告：此旧版备份包含 DROP ... CASCADE，直接还原将连带删除以下 ${deps.length} 项备份之外的依赖对象：`
+            : d.conn.kind === 'mysql'
+              ? `警告：库中以下 ${deps.length} 项备份之外的对象依赖将被还原的表，继续还原可能破坏引用完整性或产生孤儿行：`
+              : `警告：库中以下 ${deps.length} 项备份之外的对象依赖将被还原的表，请先确认影响（非 CASCADE 备份在数据库层仍会被 PostgreSQL 拦截）：`
+          blocks.push(
+            h('div', { style: 'margin-top: 10px; padding: 8px 10px; border-radius: 6px; background: var(--el-color-warning-light-9); color: var(--el-color-warning-dark-2); font-size: 12px' }, [
+              h('div', { style: 'font-weight: 600; margin-bottom: 4px' }, warnTitle),
+              ...deps.slice(0, 8).map((dep) => h('div', { class: 'mono' }, `• ${restoreDepLabel(dep)}`)),
+              deps.length > 8 ? h('div', `…等共 ${deps.length} 项`) : null,
+            ]),
+          )
+          blocks.push(
+            h('div', { style: 'margin-top: 8px' }, [
+              h(ElCheckbox, { modelValue: ackDeps.value, 'onUpdate:modelValue': (v: unknown) => (ackDeps.value = !!v) }, () => '我已知晓上述外部对象将受影响，仍要继续还原'),
+            ]),
+          )
+        }
+        blocks.push(
+          h('div', { style: 'margin-top: 8px' }, [
+            h(ElCheckbox, { modelValue: first.value, 'onUpdate:modelValue': (v: unknown) => (first.value = !!v) }, () => '还原前先把现在的数据备份一次（推荐）'),
+          ]),
+        )
+        return h('div', blocks as any)
+      },
+      '还原备份',
+      {
+        confirmButtonText: '还原',
+        cancelButtonText: '取消',
+        type: 'warning',
+        beforeClose: (action, _instance, done) => {
+          if (action === 'confirm' && deps.length > 0 && !ackDeps.value) {
+            ElMessage.warning('请先勾选确认知晓外部依赖影响，再执行还原')
+            return
+          }
+          done()
+        },
+      },
+    )
   } catch {
     return
   }
@@ -583,7 +683,7 @@ async function restoreBackup(d: TreeData) {
     if (t.status === 'ok') ElMessage.success({ message: '还原好了', duration: 3000 })
     refreshNode(`d:${d.conn.id}:${d.db}`)
     for (const x of tabs.value) if (x.kind === 'table' && x.conn.id === d.conn.id && x.db === d.db) refs[x.key]?.reload?.()
-  }, { FERRY_DB_REQ: JSON.stringify({ file: d.file!.path }) })
+  }, { FERRY_DB_REQ: JSON.stringify({ file: d.file!.path, allowExternalDeps: ackDeps.value }) })
   if (first.value) backupDb(d.conn, d.db!, restore)
   else restore()
 }
@@ -1055,6 +1155,7 @@ function tabLabel(t: Tab) {
 function tabTip(t: Tab) {
   const where = `${t.conn.name}${t.db ? ' / ' + t.db : ''}${t.schema ? ' / ' + t.schema : ''}${t.table ? ' / ' + t.table : ''}`
   if (t.kind === 'query' && t.saved) return `${where}\n保存的查询「${t.saved}」（${t.savedDb}）${queryDirty(t) ? '，改了还没保存（Ctrl+S）' : ''}`
+  if (t.kind === 'query' && queryUnsavedDraft(t)) return `${where}\n未保存的查询草稿（Ctrl+S 保存）`
   return where
 }
 
@@ -1085,7 +1186,7 @@ function flushSaveTabs() {
     clearTimeout(saveTimer)
     saveTimer = 0
   }
-  const qs = tabs.value.filter((t) => t.kind === 'query' && queryHistory(t.conn.id).drafts).map((t) => ({ conn: t.conn.id, db: t.db, sql: t.sql ?? '', title: t.title, saved: t.saved, savedDb: t.savedDb, savedSql: t.savedSql }))
+  const qs = tabs.value.filter((t) => t.kind === 'query' && queryHistory(t.conn.id).drafts).map((t) => ({ conn: t.conn.id, db: t.db, sql: t.sql ?? '', title: t.title, saved: t.saved, savedDb: t.savedDb, savedSql: t.savedSql, initialSql: t.initialSql }))
   try { localStorage.setItem(queryTabsKey, JSON.stringify(qs)) } catch { ElMessage.warning('查询标签未能保存到本机') }
 }
 function saveTabs() {
@@ -1097,14 +1198,14 @@ function saveTabs() {
 }
 function restoreTabs() {
   try {
-    const qs = JSON.parse(localStorage.getItem(queryTabsKey) || '[]') as { conn: string; db: string; sql: string; title: string; saved?: string; savedDb?: string; savedSql?: string }[]
+    const qs = JSON.parse(localStorage.getItem(queryTabsKey) || '[]') as { conn: string; db: string; sql: string; title: string; saved?: string; savedDb?: string; savedSql?: string; initialSql?: string }[]
     for (const q of qs) {
       const conn = dbConns.value.find((c) => c.id === q.conn)
       if (!conn) continue
       // 沿用已经存在的标签，避免升级时丢失尚未手动保存的草稿。
       if (!queryHistory(q.conn).drafts) setDrafts(queryHistory(q.conn), true)
       const sid = `q${Date.now().toString(36)}${++qn}`
-      tabs.value.push({ key: 'q:' + sid, kind: 'query', title: q.title || nextQueryTitle(tabs.value.map((t) => t.title)), conn, db: q.db, sql: q.sql, sid, saved: q.saved, savedDb: q.savedDb, savedSql: q.savedSql })
+      tabs.value.push({ key: 'q:' + sid, kind: 'query', title: q.title || nextQueryTitle(tabs.value.map((t) => t.title)), conn, db: q.db, sql: q.sql, sid, saved: q.saved, savedDb: q.savedDb, savedSql: q.savedSql, initialSql: q.initialSql })
     }
     if (tabs.value.length && !active.value) active.value = tabs.value[0].key
   } catch { /* 没有存过 */ }
@@ -1295,25 +1396,62 @@ async function askName(title: string, label: string, value = ''): Promise<string
 async function importSql(d: Pick<TreeData, 'conn' | 'db'> & { id?: string }) {
   const file = await pickFile('选择要执行的 SQL 文件', 'SQL 文件', ['sql', 'gz', 'txt'])
   if (!file) return
+  let check: RestoreCheckResult | null = null
+  if (d.conn.kind === 'postgres' || d.conn.kind === 'mysql') {
+    try {
+      check = await dbCall<RestoreCheckResult>(d.conn, 'backup-check', d.db, { file })
+    } catch (e) {
+      if (isUserCanceledError(e)) return
+      ElMessage.error('SQL 预检失败，未执行任何语句。' + (e as Error).message)
+      return
+    }
+  }
+  if (check?.blocked) {
+    ElMessage.error(check.blocked)
+    return
+  }
+  const deps = check?.externalDeps ?? []
   const cont = ref(false)
   const batch = ref(false)
+  const ackDeps = ref(false)
   try {
     await ElMessageBox.confirm(() => h('div', { class: 'import-sql' }, [
       h('p', `在 ${d.conn.name} 的库 ${d.db} 里执行：`),
       h('p', { class: 'mono', style: 'word-break: break-all' }, file),
       h('p', { style: 'margin-top: 8px' }, '已提交的改动会保留。Ferry 导出的结构 SQL 会先删掉同名的表再重建。支持 UTF-8 / GBK 自动识别及 PostgreSQL COPY 格式。'),
+      deps.length > 0
+        ? h('div', { style: 'margin-top: 8px; padding: 8px 10px; border-radius: 6px; background: var(--el-color-warning-light-9); color: var(--el-color-warning-dark-2); font-size: 12px' }, [
+          h('div', { style: 'font-weight: 600; margin-bottom: 4px' }, `警告：该 SQL 文件将删除被以下 ${deps.length} 项库内外部对象依赖的表或视图：`),
+          ...deps.slice(0, 8).map((dep) => h('div', { class: 'mono' }, `• ${restoreDepLabel(dep)}`)),
+          deps.length > 8 ? h('div', `…等共 ${deps.length} 项`) : null,
+        ])
+        : null,
+      deps.length > 0
+        ? h('div', { style: 'margin-top: 6px' }, [h(ElCheckbox, { modelValue: ackDeps.value, 'onUpdate:modelValue': (v: unknown) => (ackDeps.value = !!v) }, () => '我已知晓上述外部对象将受影响，仍要继续执行')])
+        : null,
       h('div', [h(ElCheckbox, { disabled: batch.value, modelValue: cont.value, 'onUpdate:modelValue': (v: unknown) => (cont.value = !!v) }, () => '有语句出错时接着执行后面的（默认停下）')]),
       h('div', [h(ElCheckbox, { disabled: cont.value, modelValue: batch.value, 'onUpdate:modelValue': (v: unknown) => (batch.value = !!v) }, () => '快速导入（合并连续的单行 INSERT）')]),
       h('p', '从文件开头执行。中断后请核对事务提交情况，再选择剩余脚本。'),
       batch.value ? h('p', '合并后的语句按批执行和报错。依赖单条 INSERT 语句边界的脚本请使用默认模式。') : null,
-    ]), '执行 SQL 文件', { confirmButtonText: '执行', cancelButtonText: '取消', type: 'warning' })
+    ]), '执行 SQL 文件', {
+      confirmButtonText: '执行',
+      cancelButtonText: '取消',
+      type: 'warning',
+      beforeClose: (action, _instance, done) => {
+        if (action === 'confirm' && deps.length > 0 && !ackDeps.value) {
+          ElMessage.warning('请先勾选确认知晓外部依赖影响，再继续执行')
+          return
+        }
+        done()
+      },
+    })
   } catch {
     return
   }
   startTask(`执行 SQL 文件：${d.conn.name} / ${d.db}`, ['db', 'import-sql', d.conn.id, d.db ?? ''], (t) => {
     if (t.status === 'ok') ElMessage.success({ message: '执行完了', duration: 3000 })
     if (d.id) refreshNode(d.id)
-  }, { FERRY_DB_REQ: JSON.stringify({ file, continue: cont.value, batchInserts: batch.value }) })
+  }, { FERRY_DB_REQ: JSON.stringify({ file, continue: cont.value, batchInserts: batch.value, allowExternalDeps: ackDeps.value }) })
 }
 
 const csvTarget = ref<{ conn: DbConn; db: string; schema?: string; table: string } | null>(null)
@@ -1821,6 +1959,7 @@ function nodeIcon(d: TreeData) {
                 />
                 <DbQuery
                   v-else-if="t.kind === 'query'"
+                  :ref="(el) => setPaneRef(t.key, tabVNodeKey(t), el)"
                   :conn="t.conn"
                   :db="t.db"
                   :sql="t.sql ?? ''"

@@ -307,7 +307,7 @@ async function verifyFile(f?: BFile) {
   const failed = list.filter((r) => verificationState(r) === 'failed').length
   const missing = list.filter((r) => verificationState(r) === 'readable').length
   const summary = `匹配摘要 ${list.length - failed - missing} 份，仅验证可读性 ${missing} 份，校验失败 ${failed} 份`
-  if (failed) ElMessage.error(summary)
+  if (failed || !result) ElMessage.error(failed ? summary : `${summary}（校验命令执行异常）`)
   else if (missing) ElMessage.warning(summary)
   else ElMessage.success(summary)
 }

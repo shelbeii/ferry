@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { edgeScrollSpeed, moveTab, renameDbTabs, resolveTabDropIndex, type RenameableDbTab, type TabSpan } from './dbTabs'
+import { edgeScrollSpeed, isQueryTabDirty, isQueryTabUnsavedDraft, moveTab, renameDbTabs, resolveTabDropIndex, type RenameableDbTab, type TabSpan } from './dbTabs'
 
 function layout(widths: readonly number[]): TabSpan[] {
   let left = 0
@@ -143,5 +143,26 @@ describe('renameDbTabs', () => {
     expect(resView.changed).toBe(true)
     expect(resView.tabs[0].view).toBe(true)
     expect(resView.tabs[0].rev).toBe(13)
+  })
+})
+
+describe('F18 未保存查询草稿关闭保护', () => {
+  it('未保存的新建查询输入非空 SQL 后必须标记为脏，避免关闭标签无确认丢失草稿', () => {
+    expect(isQueryTabDirty({ kind: 'query', sql: '', initialSql: '' })).toBe(false)
+    expect(isQueryTabDirty({ kind: 'query', sql: '   \n  ', initialSql: '' })).toBe(false)
+    expect(isQueryTabDirty({ kind: 'query', sql: 'SELECT * FROM orders;', initialSql: '' })).toBe(true)
+    expect(isQueryTabUnsavedDraft({ kind: 'query', sql: 'SELECT * FROM orders;', initialSql: '' })).toBe(true)
+  })
+
+  it('带预设模板的查询未修改时不误报脏，修改后标记为脏', () => {
+    const preset = 'SELECT * FROM users LIMIT 100;\n'
+    expect(isQueryTabDirty({ kind: 'query', sql: preset, initialSql: preset })).toBe(false)
+    expect(isQueryTabDirty({ kind: 'query', sql: preset + 'WHERE id = 1;', initialSql: preset })).toBe(true)
+  })
+
+  it('从 localStorage 恢复的未保存非空草稿（无 initialSql）关闭时受保护，已保存查询仅在改动后为脏', () => {
+    expect(isQueryTabDirty({ kind: 'query', sql: 'SELECT 1;' })).toBe(true)
+    expect(isQueryTabDirty({ kind: 'query', saved: '日报', savedSql: 'SELECT 1;', sql: 'SELECT 1;' })).toBe(false)
+    expect(isQueryTabDirty({ kind: 'query', saved: '日报', savedSql: 'SELECT 1;', sql: 'SELECT 2;' })).toBe(true)
   })
 })

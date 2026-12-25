@@ -25,6 +25,9 @@ export interface FerryLine {
 
 /** 结构化的错误信息：需要密码、密码被拒绝、未知主机…… */
 export interface ErrorDetail {
+  /** 非事务表批量保存失败时，前序成功语句数和失败语句的执行状态。 */
+  completed?: number
+  outcome?: 'not-applied' | 'applied' | 'unknown'
   kind: 'password-required' | 'password-rejected' | 'passphrase-required' | 'passphrase-rejected' | 'sudo-required' | 'sudo-rejected' | 'unknown-host' | 'key-missing' | string
   /** ID of the saved database connection that needs a password. */
   id?: string
@@ -1508,6 +1511,7 @@ export interface ReleaseInfo extends ReleaseMeta {
 }
 
 export interface AppReleases {
+  previous?: string
   app: string
   releases: ReleaseInfo[] | null
   legacy: boolean

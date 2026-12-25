@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { reactive } from 'vue'
 import * as ferryMod from './ferry'
-import { drawerOpen, formatConnectionTip, installPollDelay, maxTaskLines, pushLine, selectedTaskId, startTask, tasks, type Task } from './state'
+import { drawerOpen, formatConnectionTip, installPollDelay, loadTaskDetail, maxTaskLines, pushLine, reconcileInstallTask, selectedTaskId, startTask, tasks, type Task } from './state'
 
 vi.mock('./ferry', async (orig) => {
   const mod = await orig<typeof import('./ferry')>()
@@ -124,5 +124,180 @@ describe('静默后台任务不强弹任务抽屉', () => {
       vi.useRealTimers()
       vi.unstubAllGlobals()
     }
+  })
+})
+
+describe('F19 历史任务详情并发加载与防覆写保护', () => {
+  it('并发 loadTaskDetail 与 reconcileInstallTask 共享同一请求，落盘保留完整历史日志且不回填旧中断错误', async () => {
+    let resolveShow!: (v: unknown) => void
+    const showPromise = new Promise((r) => { resolveShow = r })
+    const savedRecords: Array<Record<string, unknown>> = []
+    let showCalls = 0
+    vi.mocked(ferryMod.call).mockImplementation(async (args, env) => {
+      if (args[0] === 'software' && args[1] === 'status') {
+        return { phase: '下载包', status: 'running' } as never
+      }
+      if (args[0] === 'task-history' && args[1] === 'show') {
+        showCalls++
+        return (await showPromise) as never
+      }
+      if (args[0] === 'task-history' && args[1] === 'save') {
+        savedRecords.push(JSON.parse(env!.FERRY_TASK_VALUE))
+        return { removed: [] } as never
+      }
+      return { removed: [] } as never
+    })
+    vi.stubGlobal('window', { setInterval: () => 0, clearInterval: () => {} })
+    vi.useFakeTimers()
+    try {
+      const t = reactive<Task>({
+        id: 8801,
+        hid: 'f19-concurrent-1',
+        title: '安装 Nginx',
+        status: 'interrupted',
+        error: '桌面版关闭，任务已中断',
+        lines: [],
+        startedAt: 1000,
+        endedAt: 2000,
+        lastAt: 2000,
+        installId: 'inst-1',
+        target: 'prod',
+        config: 'ferry.yaml',
+        loaded: false,
+      }) as Task
+      tasks.push(t)
+
+      // 1. TaskDrawer 先发起 loadTaskDetail，随后 reconcileInstallTask 并发介入
+      const pDrawer = loadTaskDetail(t)
+      const pReconcile = reconcileInstallTask(t)
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(showCalls).toBe(1)
+      // 未加载完成前绝不允许保存空 lines 覆盖磁盘
+      expect(savedRecords).toHaveLength(0)
+
+      resolveShow({
+        lines: [{ kind: 'step', msg: '准备安装' }, { kind: 'info', msg: '已下载 50%' }],
+        data: { stage: 'dl' },
+        error: '桌面版关闭，任务已中断',
+      })
+      const [ok] = await Promise.all([pDrawer, pReconcile])
+      expect(ok).toBe(true)
+      expect(t.loaded).toBe(true)
+      expect(t.status).toBe('running')
+      expect(t.error).toBeUndefined()
+      await vi.waitFor(() => expect(savedRecords).toHaveLength(1))
+      expect((savedRecords[0].lines as unknown[]).length).toBe(2)
+      expect(savedRecords[0].error).toBeUndefined()
+
+      const idx = tasks.indexOf(t)
+      if (idx >= 0) tasks.splice(idx, 1)
+    } finally {
+      vi.clearAllTimers()
+      vi.useRealTimers()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('task-history show 失败后对账为 ok 时不写空 lines；随后手动重读详情成功时保留 ok 且补写完整历史', async () => {
+    const savedRecords: Record<string, unknown>[] = []
+    let failShow = true
+    vi.mocked(ferryMod.call).mockImplementation(async (args, env) => {
+      if (args[0] === 'software' && args[1] === 'status') {
+        return { phase: '完成', status: 'ok' } as never
+      }
+      if (args[0] === 'task-history' && args[1] === 'show') {
+        if (failShow) throw new Error('disk io error')
+        return {
+          lines: [{ kind: 'info', msg: '完整安装日志' }],
+          error: '桌面版关闭，任务已中断',
+        } as never
+      }
+      if (args[0] === 'task-history' && args[1] === 'save') {
+        savedRecords.push(JSON.parse(env!.FERRY_TASK_VALUE))
+        return { removed: [] } as never
+      }
+      return { removed: [] } as never
+    })
+    const t = reactive<Task>({
+      id: 8802,
+      hid: 'f19-fail-show-1',
+      title: '安装 Redis',
+      status: 'interrupted',
+      error: '桌面版关闭，任务已中断',
+      lines: [],
+      startedAt: 1000,
+      endedAt: 2000,
+      lastAt: 2000,
+      installId: 'inst-2',
+      target: 'prod',
+      config: 'ferry.yaml',
+      loaded: false,
+    }) as Task
+    tasks.push(t)
+    try {
+      await reconcileInstallTask(t)
+      expect(t.loaded).toBe(false)
+      expect(t.status).toBe('ok')
+      expect(t.error).toBeUndefined()
+      expect(t.detailLoadError).toContain('disk io error')
+      expect(savedRecords).toHaveLength(0)
+
+      // 用户点击「重新读取」：不应把旧的「桌面版关闭」错误回填到已 ok 的任务上，且应自动补写完整日志
+      failShow = false
+      const ok = await loadTaskDetail(t)
+      expect(ok).toBe(true)
+      expect(t.status).toBe('ok')
+      expect(t.error).toBeUndefined()
+      expect(t.lines).toHaveLength(1)
+      await vi.waitFor(() => expect(savedRecords).toHaveLength(1))
+      expect((savedRecords[0].lines as unknown[]).length).toBe(1)
+      expect(savedRecords[0].status).toBe('ok')
+    } finally {
+      const idx = tasks.indexOf(t)
+      if (idx >= 0) tasks.splice(idx, 1)
+    }
+  })
+
+  it('reconcileInstallTask 在加载详情期间若任务已被清除，不再回写复活', async () => {
+    const savedRecords: unknown[] = []
+    let resolveShow!: (v: unknown) => void
+    const showPromise = new Promise((r) => { resolveShow = r })
+    vi.mocked(ferryMod.call).mockImplementation(async (args, env) => {
+      if (args[0] === 'software' && args[1] === 'status') {
+        return { phase: '完成', status: 'ok' } as never
+      }
+      if (args[0] === 'task-history' && args[1] === 'show') {
+        return (await showPromise) as never
+      }
+      if (args[0] === 'task-history' && args[1] === 'save') {
+        savedRecords.push(JSON.parse(env!.FERRY_TASK_VALUE))
+        return { removed: [] } as never
+      }
+      return { removed: [] } as never
+    })
+    const t = reactive<Task>({
+      id: 8803,
+      hid: 'f19-deleted-during-reconcile',
+      title: '安装 MySQL',
+      status: 'interrupted',
+      lines: [],
+      startedAt: 1000,
+      endedAt: 2000,
+      lastAt: 2000,
+      installId: 'inst-3',
+      target: 'prod',
+      config: 'ferry.yaml',
+      loaded: false,
+    }) as Task
+    tasks.push(t)
+    const p = reconcileInstallTask(t)
+    await Promise.resolve()
+    await Promise.resolve()
+    // 模拟用户在对账期间点击「清除已完成」移除了该任务
+    tasks.splice(tasks.indexOf(t), 1)
+    resolveShow({ lines: [{ kind: 'info', msg: 'log' }] })
+    await p
+    expect(savedRecords).toHaveLength(0)
   })
 })

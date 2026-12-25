@@ -36,7 +36,7 @@ const choice = ref<{ to: string; label: string; release?: ReleaseInfo }>()
 const prodInput = ref('')
 const starting = ref(false)
 const current = computed(() => data.value?.releases?.find((r) => r.current))
-const previous = computed(() => previousRelease(data.value?.releases ?? []))
+const previous = computed(() => previousRelease(data.value?.releases ?? [], data.value?.previous))
 const query = ref('')
 const visibleReleases = computed(() => (data.value?.releases ?? []).filter((r) => `${r.id} ${r.commit ?? ''} ${r.branch ?? ''} ${r.deployedBy ?? ''}`.toLowerCase().includes(query.value.trim().toLowerCase())))
 function review(to: string, label: string, release?: ReleaseInfo) {
