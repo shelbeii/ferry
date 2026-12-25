@@ -22,10 +22,21 @@ import (
 
 // FileClient provides the same file operations over login or elevated SFTP.
 type FileClient struct {
-	sftpClient func() (*sftp.Client, error)
-	run        func(context.Context, string, []byte, func(string)) (RunResult, error)
-	alive      func() bool
-	interrupt  func(*sftp.Client)
+	sftpClient    func() (*sftp.Client, error)
+	sftpClientCtx func(context.Context) (*sftp.Client, error)
+	run           func(context.Context, string, []byte, func(string)) (RunResult, error)
+	alive         func() bool
+	interrupt     func(*sftp.Client)
+}
+
+func (c *FileClient) sftp(ctx context.Context) (*sftp.Client, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ErrCanceled
+	}
+	if c.sftpClientCtx != nil {
+		return c.sftpClientCtx(ctx)
+	}
+	return c.sftpClient()
 }
 
 // Alive 底层 SFTP 会话是否仍存活（未设置探测器时默认返回 true）。
@@ -52,7 +63,7 @@ type FileEntry struct {
 // WithCommands 返回共享同一底层 SFTP 会话、但绑定到新命令执行通道的 FileClient 副本。
 // 常驻提权 SFTP 复用时使用，避免多个请求互相覆写或串用各自的 session/context。
 func (c *FileClient) WithCommands(run FileCommand) *FileClient {
-	return &FileClient{interrupt: c.interrupt, sftpClient: c.sftpClient, run: run, alive: c.alive}
+	return &FileClient{interrupt: c.interrupt, sftpClient: c.sftpClient, sftpClientCtx: c.sftpClientCtx, run: run, alive: c.alive}
 }
 
 // linkTargetsBatchMin 目录下符号链接达到此数量时启用单条 find -L 批量探测；
@@ -414,13 +425,14 @@ func (c *FileClient) UploadTree(ctx context.Context, locals []string, dir string
 	if err := scan(0); err != nil {
 		return err
 	}
-	s, err := c.sftpClient()
+	s, err := c.sftp(ctx)
 	if err != nil {
 		return err
 	}
 	type item struct {
 		local, remote string
 		size          int64
+		info          os.FileInfo
 		dir           bool
 	}
 	var items []item
@@ -461,6 +473,7 @@ func (c *FileClient) UploadTree(ctx context.Context, locals []string, dir string
 					return err
 				}
 				it.size = fi.Size()
+				it.info = fi
 				total += it.size
 			}
 			if destinations != nil {
@@ -514,7 +527,7 @@ func (c *FileClient) UploadTree(ctx context.Context, locals []string, dir string
 		}
 		name := strings.TrimPrefix(strings.TrimPrefix(it.remote, dir), "/")
 		var sent int64
-		err := uploadFile(tr.ctx, s, it.local, it.remote, mode, overwrite, false, func(d, _ int64) {
+		err := uploadFile(tr.ctx, s, it.local, it.remote, mode, overwrite, false, it.info, func(d, _ int64) {
 			tr.add(name, d-sent)
 			sent = d
 		})
@@ -525,7 +538,9 @@ func (c *FileClient) UploadTree(ctx context.Context, locals []string, dir string
 			tr.fail(err)
 			return
 		}
-		tr.add(name, it.size-sent)
+		if it.size > sent {
+			tr.add(name, it.size-sent)
+		}
 		tr.complete(name)
 	})
 	return tr.result(ctx)

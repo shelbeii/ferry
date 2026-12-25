@@ -304,7 +304,7 @@ func measureUploadBandwidth(ctx context.Context, primary *Client, dial func(cont
 		openWG.Add(1)
 		go func(c *Client) {
 			defer openWG.Done()
-			s, serr := c.sftpClient()
+			s, serr := c.sftpClientContext(ctx)
 			if serr != nil {
 				openMu.Lock()
 				if openErr == nil {
@@ -437,7 +437,7 @@ func measureDownloadBandwidth(ctx context.Context, primary *Client, dial func(co
 	defer stopWatch()
 
 	c := clients[0]
-	s, err := c.sftpClient()
+	s, err := c.sftpClientContext(ctx)
 	if err == nil {
 		if f, ferr := s.OpenFile(srcPath, os.O_RDONLY); ferr == nil {
 			return measureSFTPRead(ctx, f, abortAll, dur)

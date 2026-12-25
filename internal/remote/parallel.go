@@ -172,6 +172,14 @@ func (st *UploadState) reset(item int) {
 	delete(st.created, item)
 }
 
+// 连接关闭会用 ErrCanceled 唤醒管道。若上传本身仍在运行，需保留断线续传语义。
+func uploadConnectionError(err, ctxErr error, dead bool) error {
+	if dead && ctxErr == nil && errors.Is(err, ErrCanceled) {
+		return fmt.Errorf("%v：%w", err, net.ErrClosed)
+	}
+	return err
+}
+
 // ConnLost 错误是连接断了、卡住了（重新连接后可以接着传），而不是没权限、磁盘满这类换个连接也没用的问题。
 func ConnLost(err error) bool {
 	if err == nil || errors.Is(err, ErrCanceled) {
@@ -434,15 +442,8 @@ func UploadParallelWithOptions(ctx context.Context, primary *Client, opts Upload
 	st.mu.Lock()
 	st.init()
 	st.mu.Unlock()
-	ps, err := primary.sftpClient()
-	if err != nil {
-		if ctx.Err() != nil {
-			return ErrCanceled
-		}
-		return err
-	}
 	// 外层取消时先标记失败并关闭额外连接，再关闭主连接当前 SFTP 会话（保留底层共享 SSH 连接供后续重开 SFTP），
-	// 让主连接上已阻塞的预分配、在途 WriteAt 或收尾改名都能立即解阻塞退出。
+	// 让主连接上已阻塞的建连、预分配、在途 WriteAt 或收尾改名都能立即解阻塞退出。
 	var (
 		cancelMu     sync.Mutex
 		onCancelFail func()
@@ -466,6 +467,13 @@ func UploadParallelWithOptions(ctx context.Context, primary *Client, opts Upload
 			<-cancelDone
 		}
 	}()
+	ps, err := primary.sftpClientContext(ctx)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ErrCanceled
+		}
+		return err
+	}
 
 	// 1. 建好临时文件并预设长度；接着传时确认上次的还在（主连接顺手保留已打开的句柄，省去 Close + 再 Open 的 2 次 RTT）
 	preopened := map[int]*sftp.File{}
@@ -535,6 +543,7 @@ func UploadParallelWithOptions(ctx context.Context, primary *Client, opts Upload
 	// 2. 切片（已经写完的跳过）
 	tasks := sliceTasks(items, st)
 	locals := make([]*os.File, len(items))
+	localInfos := make([]os.FileInfo, len(items))
 	for i, it := range items {
 		f, err := os.Open(it.Local)
 		if err != nil {
@@ -542,7 +551,23 @@ func UploadParallelWithOptions(ctx context.Context, primary *Client, opts Upload
 			return err
 		}
 		defer f.Close()
+		fi, err := f.Stat()
+		if err != nil {
+			cleanup(err)
+			return err
+		}
+		if !fi.Mode().IsRegular() {
+			err := fmt.Errorf("本地路径 %s 不是普通文件，已中止上传", it.Local)
+			cleanup(err)
+			return err
+		}
+		if fi.Size() != it.Size {
+			err := fmt.Errorf("本地文件 %s 在上传前大小发生变化（预期 %d 字节，当前 %d 字节），已中止上传", it.Local, it.Size, fi.Size())
+			cleanup(err)
+			return err
+		}
 		locals[i] = f
+		localInfos[i] = fi
 	}
 
 	maxStreams := max(opts.MaxStreams, 1+len(borrowed))
@@ -559,20 +584,24 @@ func UploadParallelWithOptions(ctx context.Context, primary *Client, opts Upload
 		defer cancelUpload()
 
 		var (
-			done          atomic.Int64
-			progressMu    sync.Mutex
-			maxReported   int64
-			failed        atomic.Bool
-			stopRamp      atomic.Bool
-			activeWorkers atomic.Int32
-			errOnce       sync.Once
-			first         error
-			wg            sync.WaitGroup
-			dialWG        sync.WaitGroup
+			done            atomic.Int64
+			progressMu      sync.Mutex
+			maxReported     int64
+			failed          atomic.Bool
+			uploadCompleted atomic.Bool
+			stopRamp        atomic.Bool
+			activeWorkers   atomic.Int32
+			errOnce         sync.Once
+			first           error
+			wg              sync.WaitGroup
+			dialWG          sync.WaitGroup
 		)
 		done.Store(st.Done())
 		maxReported = st.Done()
 		fail := func(err error) {
+			if uploadCompleted.Load() && ctx.Err() == nil && errors.Is(err, ErrCanceled) {
+				return
+			}
 			errOnce.Do(func() {
 				first = err
 				failed.Store(true)
@@ -650,9 +679,12 @@ func UploadParallelWithOptions(ctx context.Context, primary *Client, opts Upload
 				if isPrimary {
 					s = ps
 				} else {
-					s, err = c.sftpClient()
+					s, err = c.sftpClientContext(uploadCtx)
 				}
 				if err != nil {
+					if uploadCompleted.Load() || (ctx.Err() == nil && uploadCtx.Err() != nil && !failed.Load()) {
+						return
+					}
 					if te != nil {
 						te.unhealthy.Store(true)
 					}
@@ -878,6 +910,10 @@ func UploadParallelWithOptions(ctx context.Context, primary *Client, opts Upload
 					if te != nil {
 						te.unhealthy.Store(true)
 					}
+					if (uploadCompleted.Load() || (ctx.Err() == nil && uploadCtx.Err() != nil && !failed.Load())) && errors.Is(cerr, ErrCanceled) {
+						return
+					}
+					cerr = uploadConnectionError(cerr, uploadCtx.Err(), c.dead.Load())
 					// 仅当额外连接发生网络断线且仍有其他健康连接在跑时，无缝重放切片继续完成；
 					// 主连接断开、主动取消或非网络错误直接失败，保留原有重连与降路策略。
 					if !isPrimary && ConnLost(cerr) && uploadCtx.Err() == nil && !failed.Load() && activeWorkers.Load() > 1 {
@@ -1026,6 +1062,9 @@ func UploadParallelWithOptions(ctx context.Context, primary *Client, opts Upload
 
 		// 等待全部切片完成或中止，先停止后台建连协程（杜绝 wg.Add 与 wg.Wait 竞态），再等所有工作协程安全退出。
 		<-q.finished
+		if !failed.Load() && ctx.Err() == nil {
+			uploadCompleted.Store(true)
+		}
 		cancelUpload()
 		dialWG.Wait()
 		wg.Wait()
@@ -1047,7 +1086,7 @@ func UploadParallelWithOptions(ctx context.Context, primary *Client, opts Upload
 		closePreopened()
 	}
 
-	// 5. 全部写完：设权限、改名
+	// 5. 全部写完：二次校验本地源文件未增长/改写，再设权限、改名
 	for i, it := range items {
 		if ctx.Err() != nil {
 			return ErrCanceled
@@ -1057,6 +1096,15 @@ func UploadParallelWithOptions(ctx context.Context, primary *Client, opts Upload
 		st.mu.Unlock()
 		if renamed {
 			continue
+		}
+		if fi2, err := locals[i].Stat(); err != nil {
+			err = fmt.Errorf("校验本地文件 %s 状态失败：%w", it.Local, err)
+			cleanup(err)
+			return err
+		} else if fi2.Size() != it.Size || !fi2.ModTime().Equal(localInfos[i].ModTime()) {
+			err := fmt.Errorf("本地文件 %s 在上传过程中被修改（预期 %d 字节，完成后 %d 字节），已中止发布", it.Local, it.Size, fi2.Size())
+			cleanup(err)
+			return err
 		}
 		if err := ps.Chmod(it.Remote+".part", it.Mode); err != nil {
 			if ctx.Err() != nil {

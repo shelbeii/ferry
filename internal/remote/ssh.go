@@ -99,6 +99,8 @@ type Client struct {
 	HostFingerprint string // SHA-256 of the verified SSH host key
 
 	sftpMu    sync.Mutex
+	sftpGen   uint64
+	sftpOpen  *sftpOpenAttempt
 	dead      atomic.Bool   // 保活失败或已关闭
 	aborted   atomic.Bool   // 已调用 Abort() 强拆
 	closeOnce sync.Once     // 保证底层传输只关闭一次
@@ -121,10 +123,11 @@ type Client struct {
 }
 
 // activityConn 包装底层 net.Conn，在真实读到服务器字节时记录最近入站时间戳，
-// 供探活区分“慢速链路拥塞排队”与“半开黑洞完全无回包”，防止大文件慢速上传时误杀共享连接。
+// 供探活区分“慢速链路拥塞排队”与“半开黑洞完全无回包”，并在优雅半关闭后屏蔽迟到写包防止 mux 触发 RST。
 type activityConn struct {
 	net.Conn
-	rxAt *atomic.Int64
+	rxAt        *atomic.Int64
+	writeClosed atomic.Bool
 }
 
 func (a *activityConn) Read(p []byte) (int, error) {
@@ -133,6 +136,40 @@ func (a *activityConn) Read(p []byte) (int, error) {
 		a.rxAt.Store(time.Now().UnixNano())
 	}
 	return n, err
+}
+
+func (a *activityConn) Write(p []byte) (int, error) {
+	if a.writeClosed.Load() {
+		return len(p), nil
+	}
+	n, err := a.Conn.Write(p)
+	if err != nil && a.writeClosed.Load() {
+		return len(p), nil
+	}
+	return n, err
+}
+
+func (a *activityConn) CloseWrite() error {
+	cw, ok := a.Conn.(interface{ CloseWrite() error })
+	if !ok {
+		return errors.New("close-write not supported")
+	}
+	if !a.writeClosed.CompareAndSwap(false, true) {
+		return nil
+	}
+	if err := cw.CloseWrite(); err != nil {
+		a.writeClosed.Store(false)
+		return err
+	}
+	return nil
+}
+
+func (a *activityConn) tcpConn() *net.TCPConn {
+	if a == nil {
+		return nil
+	}
+	tc, _ := a.Conn.(*net.TCPConn)
+	return tc
 }
 
 // markOK 刚和服务器一来一回过：连接是通的。
@@ -328,32 +365,45 @@ func effectiveHandshakeTimeout(dialTimeout time.Duration) time.Duration {
 
 // handshakeDeadline 握手期间给 TCP 连接设的期限；等用户输入密码时暂停。
 type handshakeDeadline struct {
-	mu sync.Mutex
-	nc net.Conn
-	d  time.Duration
+	mu       sync.Mutex
+	nc       net.Conn
+	d        time.Duration
+	canceled bool
 }
 
 func (h *handshakeDeadline) start(nc net.Conn) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.canceled {
+		return
+	}
 	h.nc = nc
-	nc.SetDeadline(time.Now().Add(h.d))
+	_ = nc.SetDeadline(time.Now().Add(h.d))
 }
 
 func (h *handshakeDeadline) pause() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.nc != nil {
-		h.nc.SetDeadline(time.Time{})
+	if h.canceled || h.nc == nil {
+		return
 	}
+	_ = h.nc.SetDeadline(time.Time{})
 }
 
 func (h *handshakeDeadline) resume() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.nc != nil {
-		h.nc.SetDeadline(time.Now().Add(h.d))
+	if h.canceled || h.nc == nil {
+		return
 	}
+	_ = h.nc.SetDeadline(time.Now().Add(h.d))
+}
+
+func (h *handshakeDeadline) cancel() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.canceled = true
+	h.nc = nil
 }
 
 // done 握手完成：之后的读写不限时（长时间运行的命令、终端）。
@@ -361,7 +411,7 @@ func (h *handshakeDeadline) done() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.nc != nil {
-		h.nc.SetDeadline(time.Time{})
+		_ = h.nc.SetDeadline(time.Time{})
 	}
 	h.nc = nil
 }
@@ -394,20 +444,71 @@ func dialSSHTransport(ctx context.Context, addr string, cfg *ssh.ClientConfig, h
 	if err != nil {
 		return nil, nil, err
 	}
-	stop := context.AfterFunc(ctx, func() { _ = nc.Close() })
-	defer stop()
-	hd.start(nc)
-	transport := nc
-	if rxAt != nil {
-		transport = &activityConn{Conn: nc, rxAt: rxAt}
+	tc, isTCP := nc.(*net.TCPConn)
+	var (
+		cancelMu       sync.Mutex
+		handshakeEnded bool
+		cancelClosed   bool
+		cancelDone     = make(chan struct{})
+	)
+	stop := context.AfterFunc(ctx, func() {
+		defer close(cancelDone)
+		cancelMu.Lock()
+		if handshakeEnded {
+			cancelMu.Unlock()
+			return
+		}
+		cancelClosed = true
+		if hd != nil {
+			hd.cancel()
+		}
+		cancelMu.Unlock()
+		// 仅对支持可靠 SetDeadline + CloseWrite 的原生 TCP 连接执行半关闭 FIN，
+		// 跳板机 *ssh.chanConn 的 SetDeadline 为 no-op，必须直接 Close 才能立即唤醒阻塞握手。
+		if isTCP {
+			if derr := tc.SetDeadline(time.Now()); derr == nil && tc.CloseWrite() == nil {
+				return
+			}
+		}
+		_ = nc.Close()
+	})
+	if hd != nil {
+		hd.start(nc)
 	}
+	transport := &activityConn{Conn: nc, rxAt: rxAt}
 	sc, chans, reqs, err := ssh.NewClientConn(transport, addr, cfg)
+
+	cancelMu.Lock()
+	handshakeEnded = true
+	wasCanceled := cancelClosed
+	cancelMu.Unlock()
+	if !stop() {
+		<-cancelDone
+	}
+
 	if err != nil {
+		if ctx.Err() != nil && isTCP {
+			_ = tc.CloseWrite()
+			safe.Go("优雅关闭已取消的 SSH 握手连接", func() {
+				_ = tc.SetReadDeadline(time.Now().Add(2 * time.Second))
+				_, _ = io.Copy(io.Discard, tc)
+				_ = tc.Close()
+			})
+			return nil, nil, err
+		}
 		_ = nc.Close()
 		return nil, nil, err
 	}
-	hd.done()
-	return nc, ssh.NewClient(sc, chans, reqs), nil
+	if wasCanceled || ctx.Err() != nil {
+		// AfterFunc 在握手完成边界已关闭或半关闭了连接，绝不能把残损连接交回调用方。
+		_ = sc.Close()
+		_ = nc.Close()
+		return nil, nil, ErrCanceled
+	}
+	if hd != nil {
+		hd.done()
+	}
+	return transport, ssh.NewClient(sc, chans, reqs), nil
 }
 
 // Alive 连接是否还可用（已知断开或上级跳板机断开时为 false）。
@@ -503,12 +604,18 @@ func (c *Client) DialTCP(ctx context.Context, addr string) (net.Conn, error) {
 // ResetSFTP 丢掉缓存的 SFTP 会话（它断了而 SSH 连接还在时），下次用时重新打开。
 func (c *Client) ResetSFTP() {
 	c.sftpMu.Lock()
+	c.sftpGen++
 	abort := c.sftpAbort
 	s := c.sftp
+	open := c.sftpOpen
 	c.sftp = nil
 	c.sftpDead = nil
 	c.sftpAbort = nil
+	c.sftpOpen = nil
 	c.sftpMu.Unlock()
+	if open != nil {
+		open.abortOpen()
+	}
 	if abort != nil {
 		abort()
 	}
@@ -518,20 +625,26 @@ func (c *Client) ResetSFTP() {
 }
 
 // AbortSFTP 立即在本机侧切断当前 SFTP 会话的读写管道（无需等待慢速链路排空 SSH_MSG_CHANNEL_CLOSE 往返），
-// 让阻塞在 WriteAt / Close / OpenFile 上的协程毫秒级退出，同时保留底层共享 SSH 连接供后续重新打开 SFTP。
+// 让阻塞在 WriteAt / Close / OpenFile 或建连握手上的协程毫秒级退出，同时保留底层共享 SSH 连接供后续重新打开 SFTP。
 func (c *Client) AbortSFTP() {
 	if c == nil {
 		return
 	}
 	c.sftpMu.Lock()
+	c.sftpGen++
 	abort := c.sftpAbort
 	s := c.sftp
+	open := c.sftpOpen
+	c.sftpOpen = nil
 	if c.ssh != nil {
 		c.sftp = nil
 		c.sftpDead = nil
 		c.sftpAbort = nil
 	}
 	c.sftpMu.Unlock()
+	if open != nil {
+		open.abortOpen()
+	}
 	if abort != nil {
 		abort()
 	} else if s != nil && c.ssh != nil {
@@ -549,7 +662,11 @@ func (c *Client) Abort() {
 	c.dead.Store(true)
 	c.aborted.Store(true)
 	if c.rawConn != nil {
-		if tc, ok := c.rawConn.(*net.TCPConn); ok {
+		if ac, ok := c.rawConn.(*activityConn); ok {
+			if tc := ac.tcpConn(); tc != nil {
+				_ = tc.SetLinger(0)
+			}
+		} else if tc, ok := c.rawConn.(*net.TCPConn); ok {
 			_ = tc.SetLinger(0)
 		}
 		_ = c.rawConn.Close()
@@ -725,13 +842,27 @@ func (c *Client) Close() error {
 		c.lifeCancel()
 	}
 	c.sftpMu.Lock()
+	c.sftpGen++
 	abort := c.sftpAbort
 	s := c.sftp
+	open := c.sftpOpen
 	c.sftp = nil
 	c.sftpDead = nil
 	c.sftpAbort = nil
+	c.sftpOpen = nil
 	c.sftpMu.Unlock()
-	// 先在本地切断 SFTP 桥接管道，避免半开连接上同步 s.Close() 阻塞等待远端 SSH_MSG_CHANNEL_CLOSE。
+	// 优雅关闭时先调用 CloseWrite() 发送可靠可重传的 TCP FIN / CHANNEL_EOF，并置位 writeClosed 屏蔽后续
+	// SSH_MSG_CHANNEL_CLOSE 写操作，避免 mux.loop() 因 EPIPE 提前 close(fd) 在仍有未读 SFTP ACK 时触发 TCP RST。
+	halfClosed := false
+	if !c.aborted.Load() && c.ssh != nil && c.waitDone != nil {
+		if cw, ok := c.rawConn.(interface{ CloseWrite() error }); ok && cw.CloseWrite() == nil {
+			halfClosed = true
+		}
+	}
+	// 先在本地切断在途 SFTP 建连与桥接管道，避免半开连接上同步 s.Close() 阻塞等待远端 SSH_MSG_CHANNEL_CLOSE。
+	if open != nil {
+		open.abortOpen()
+	}
 	if abort != nil {
 		abort()
 	}
@@ -746,27 +877,22 @@ func (c *Client) Close() error {
 
 	var closeErr error
 	c.closeOnce.Do(func() {
-		// 对未强拆且支持写端半关闭的连接（*net.TCPConn / 跳板 ssh.Channel）：
-		// 先调用 CloseWrite() 发送可靠可重传的 TCP FIN / CHANNEL_EOF，由后台协程等待对端回 FIN（吸收在途 SFTP ACK），
-		// 彻底避免 RFC 1122 接收缓冲仍有未读数据时直接 close(fd) 触发 TCP RST 导致 VPN/Linux 服务器残留僵尸 sshd。
-		if !c.aborted.Load() && c.ssh != nil && c.waitDone != nil {
-			if cw, ok := c.rawConn.(interface{ CloseWrite() error }); ok && cw.CloseWrite() == nil {
-				waitDone := c.waitDone
-				sshClient := c.ssh
-				safe.Go("优雅关闭 SSH 连接", func() {
-					timer := time.NewTimer(gracefulCloseWait)
-					defer timer.Stop()
-					select {
-					case <-waitDone:
-					case <-timer.C:
-					}
-					_ = sshClient.Close()
-				})
-				if c.jump != nil {
-					_ = c.jump.Close()
+		if halfClosed && !c.aborted.Load() && c.ssh != nil && c.waitDone != nil {
+			waitDone := c.waitDone
+			sshClient := c.ssh
+			safe.Go("优雅关闭 SSH 连接", func() {
+				timer := time.NewTimer(gracefulCloseWait)
+				defer timer.Stop()
+				select {
+				case <-waitDone:
+				case <-timer.C:
 				}
-				return
+				_ = sshClient.Close()
+			})
+			if c.jump != nil {
+				_ = c.jump.Close()
 			}
+			return
 		}
 		if c.ssh != nil {
 			closeErr = c.ssh.Close()
@@ -1360,7 +1486,10 @@ func (l *limitedBuffer) Write(p []byte) (int, error) {
 const sftpPacketSize = 32*1024 - 128
 
 func (c *Client) Files() *FileClient {
-	f := &FileClient{sftpClient: c.sftpClient}
+	f := &FileClient{
+		sftpClient:    c.sftpClient,
+		sftpClientCtx: c.sftpClientContext,
+	}
 	f.interrupt = func(s *sftp.Client) {
 		c.sftpMu.Lock()
 		abort := c.sftpAbort
@@ -1463,65 +1592,272 @@ func filesOverPipe(openCtx, lifeCtx context.Context, p *Pipe) (*FileClient, func
 		}, nil
 }
 
+// sftpHandshakeTimeout 打开 SFTP 子系统并完成 SSH_FXP_INIT 握手的最长限时（与 defaultHandshakeTimeout 对齐为 30s，
+// 避免低带宽 VPN 取消多路上传后 Linux 内核发送缓冲排空期间误判超时；测试可缩短）。
+const defaultSFTPHandshakeTimeout = 30 * time.Second
+
+var sftpHandshakeTimeout = defaultSFTPHandshakeTimeout
+
+func (c *Client) effectiveSFTPHandshakeTimeout() time.Duration {
+	if sftpHandshakeTimeout != defaultSFTPHandshakeTimeout {
+		if sftpHandshakeTimeout <= 0 {
+			return defaultSFTPHandshakeTimeout
+		}
+		return sftpHandshakeTimeout
+	}
+	d := defaultSFTPHandshakeTimeout
+	if c != nil && c.opts.Timeout > d {
+		d = c.opts.Timeout
+	}
+	return d
+}
+
+type sftpOpenAttempt struct {
+	gen        uint64
+	done       chan struct{}
+	cancel     chan struct{}
+	cancelOnce sync.Once
+	timedOut   atomic.Bool
+	waiters    int // 由 Client.sftpMu 保护
+	s          *sftp.Client
+	err        error
+}
+
+func (a *sftpOpenAttempt) abortOpen() {
+	a.cancelOnce.Do(func() { close(a.cancel) })
+}
+
+func (a *sftpOpenAttempt) abortTimeout() {
+	a.timedOut.Store(true)
+	a.abortOpen()
+}
+
 func (c *Client) sftpClient() (*sftp.Client, error) {
-	c.sftpMu.Lock() // 连接被多个请求复用时可能同时调用
-	defer c.sftpMu.Unlock()
+	return c.sftpClientContext(context.Background())
+}
+
+// sftpClientContext 获取或建立 SFTP 会话：绝不跨阻塞网络 I/O 持有 sftpMu，
+// 确保对端 SFTP 子系统挂起时 Close() / AbortSFTP() / ctx 取消 / 握手超时均可毫秒级解阻塞且不污染后续调用。
+func (c *Client) sftpClientContext(ctx context.Context) (*sftp.Client, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return nil, ErrCanceled
+	}
+	if c.dead.Load() {
+		return nil, errors.New("连接已断开")
+	}
+
+	var (
+		oldAbort func()
+		oldS     *sftp.Client
+		attempt  *sftpOpenAttempt
+	)
+
+	c.sftpMu.Lock()
+	if ctx.Err() != nil {
+		c.sftpMu.Unlock()
+		return nil, ErrCanceled
+	}
+	if c.dead.Load() {
+		c.sftpMu.Unlock()
+		return nil, errors.New("连接已断开")
+	}
 	if c.sftp != nil {
 		if c.sftpDead == nil || !c.sftpDead.Load() {
-			return c.sftp, nil
+			s := c.sftp
+			c.sftpMu.Unlock()
+			return s, nil
 		}
-		if c.sftpAbort != nil {
-			c.sftpAbort()
-		}
-		_ = c.sftp.Close()
+		oldAbort = c.sftpAbort
+		oldS = c.sftp
 		c.sftp = nil
 		c.sftpDead = nil
 		c.sftpAbort = nil
 	}
-	var (
-		s     *sftp.Client
-		dead  *atomic.Bool
-		abort func()
-	)
-	err := c.onSessionConn(func(conn *ssh.Client) (err error) {
-		s, dead, abort, err = openAbortableSFTP(conn)
-		return err
-	})
-	if err != nil {
-		return nil, fmt.Errorf("打开 SFTP：%w", err)
+	attempt = c.sftpOpen
+	if attempt == nil {
+		c.sftpGen++
+		attempt = &sftpOpenAttempt{
+			gen:    c.sftpGen,
+			done:   make(chan struct{}),
+			cancel: make(chan struct{}),
+		}
+		c.sftpOpen = attempt
+		timeout := c.effectiveSFTPHandshakeTimeout()
+		safe.Go("打开 SFTP 会话", func() {
+			timer := time.AfterFunc(timeout, func() {
+				attempt.abortTimeout()
+				c.sftpMu.Lock()
+				if c.sftpOpen == attempt {
+					c.sftpOpen = nil
+				}
+				c.sftpMu.Unlock()
+			})
+			defer timer.Stop()
+
+			var (
+				s     *sftp.Client
+				dead  *atomic.Bool
+				abort func()
+			)
+			err := c.onSessionConn(func(conn *ssh.Client) (err error) {
+				s, dead, abort, err = openAbortableSFTP(conn, attempt.cancel)
+				return err
+			})
+			var discardAbort func()
+			var discardS *sftp.Client
+
+			c.sftpMu.Lock()
+			if c.sftpOpen == attempt {
+				c.sftpOpen = nil
+			}
+			if err != nil {
+				if attempt.timedOut.Load() {
+					attempt.err = errors.New("打开 SFTP 超时")
+				} else {
+					attempt.err = fmt.Errorf("打开 SFTP：%w", err)
+				}
+			} else if c.dead.Load() || c.sftpGen != attempt.gen || c.sftp != nil {
+				discardAbort, discardS = abort, s
+				if c.dead.Load() {
+					attempt.err = errors.New("连接已断开")
+				} else if attempt.timedOut.Load() {
+					attempt.err = errors.New("打开 SFTP 超时")
+				} else {
+					attempt.err = ErrCanceled
+				}
+			} else {
+				c.sftp = s
+				c.sftpDead = dead
+				c.sftpAbort = abort
+				attempt.s = s
+			}
+			c.sftpMu.Unlock()
+
+			if discardAbort != nil {
+				discardAbort()
+			}
+			if discardS != nil {
+				safe.Go("关闭弃用的 SFTP 会话", func() { _ = discardS.Close() })
+			}
+			close(attempt.done)
+		})
 	}
-	c.sftp = s
-	c.sftpDead = dead
-	c.sftpAbort = abort
-	return s, nil
+	attempt.waiters++
+	c.sftpMu.Unlock()
+
+	if oldAbort != nil {
+		oldAbort()
+	}
+	if oldS != nil {
+		safe.Go("关闭失效的 SFTP 会话", func() { _ = oldS.Close() })
+	}
+
+	releaseWaiter := func(abortIfLast bool) {
+		var shouldAbort bool
+		c.sftpMu.Lock()
+		attempt.waiters--
+		if abortIfLast && attempt.waiters <= 0 && c.sftpOpen == attempt {
+			c.sftpOpen = nil
+			shouldAbort = true
+		}
+		c.sftpMu.Unlock()
+		if shouldAbort {
+			attempt.abortOpen()
+		}
+	}
+
+	var lifeDone <-chan struct{}
+	if c.lifeCtx != nil {
+		lifeDone = c.lifeCtx.Done()
+	}
+	select {
+	case <-attempt.done:
+		releaseWaiter(false)
+		if attempt.err != nil {
+			if ctx.Err() != nil {
+				return nil, ErrCanceled
+			}
+			return nil, attempt.err
+		}
+		return attempt.s, nil
+	case <-attempt.cancel:
+		releaseWaiter(false)
+		if c.dead.Load() {
+			return nil, errors.New("连接已断开")
+		}
+		if attempt.timedOut.Load() {
+			return nil, errors.New("打开 SFTP 超时")
+		}
+		return nil, ErrCanceled
+	case <-ctx.Done():
+		releaseWaiter(true)
+		return nil, ErrCanceled
+	case <-lifeDone:
+		releaseWaiter(true)
+		return nil, errors.New("连接已断开")
+	}
 }
 
 // openAbortableSFTP 通过内存管道桥接 SFTP 子系统通道：正常传输保持完整并发吞吐；
 // 调用 abort 时立即在本地关闭读写管道唤醒所有阻塞中的 SFTP 请求，并将远端通道关闭放到后台，不阻塞调用方等待网络排空。
-func openAbortableSFTP(conn *ssh.Client) (*sftp.Client, *atomic.Bool, func(), error) {
+func openAbortableSFTP(conn *ssh.Client, cancelCh <-chan struct{}) (*sftp.Client, *atomic.Bool, func(), error) {
+	if cancelCh != nil {
+		select {
+		case <-cancelCh:
+			return nil, nil, nil, ErrCanceled
+		default:
+		}
+	}
 	sess, err := conn.NewSession()
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	var (
+		sessionOnce sync.Once
+		abortMu     sync.Mutex
+		abortFn     func()
+		canceled    bool
+	)
+	closeSession := func() { sessionOnce.Do(func() { _ = sess.Close() }) }
+	initDone := make(chan struct{})
+	defer close(initDone)
+	if cancelCh != nil {
+		safe.Go("监视 SFTP 建连取消", func() {
+			select {
+			case <-cancelCh:
+				abortMu.Lock()
+				canceled = true
+				fn := abortFn
+				abortMu.Unlock()
+				if fn != nil {
+					fn()
+				}
+				closeSession()
+			case <-initDone:
+			}
+		})
+	}
 	sshIn, err := sess.StdinPipe()
 	if err != nil {
-		_ = sess.Close()
+		closeSession()
 		return nil, nil, nil, err
 	}
 	sshOut, err := sess.StdoutPipe()
 	if err != nil {
-		_ = sess.Close()
+		closeSession()
 		return nil, nil, nil, err
 	}
 	if err := sess.RequestSubsystem("sftp"); err != nil {
-		_ = sess.Close()
+		closeSession()
 		return nil, nil, nil, err
 	}
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
 	dead := &atomic.Bool{}
-	var abortOnce, sessionOnce sync.Once
-	closeSession := func() { sessionOnce.Do(func() { _ = sess.Close() }) }
+	var abortOnce sync.Once
 	abort := func() {
 		abortOnce.Do(func() {
 			dead.Store(true)
@@ -1532,6 +1868,14 @@ func openAbortableSFTP(conn *ssh.Client) (*sftp.Client, *atomic.Bool, func(), er
 			// 只关会话以唤醒写入；stdin 由唯一的写协程关闭。
 			safe.Go("关闭已中止的 SFTP 通道", closeSession)
 		})
+	}
+	abortMu.Lock()
+	abortFn = abort
+	alreadyCanceled := canceled
+	abortMu.Unlock()
+	if alreadyCanceled {
+		abort()
+		return nil, nil, nil, ErrCanceled
 	}
 	safe.Go("SFTP 读取转发", func() {
 		_, err := io.Copy(inW, sshOut)
@@ -1586,25 +1930,25 @@ func (c *Client) uploadWithCancel(ctx context.Context, local, remotePath string,
 	if ctx.Err() != nil {
 		return ErrCanceled
 	}
-	s, err := c.sftpClient()
+	stopCancel := context.AfterFunc(ctx, func() {
+		c.AbortSFTP()
+	})
+	defer stopCancel()
+	s, err := c.sftpClientContext(ctx)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ErrCanceled
 		}
 		return err
 	}
-	stopCancel := context.AfterFunc(ctx, func() {
-		c.AbortSFTP()
-	})
-	defer stopCancel()
-	err = uploadFile(ctx, s, local, remotePath, mode, true, privateDir, progress)
+	err = uploadFile(ctx, s, local, remotePath, mode, true, privateDir, nil, progress)
 	if ctx.Err() != nil {
 		return ErrCanceled
 	}
 	return err
 }
 
-func uploadFile(ctx context.Context, s *sftp.Client, local, remotePath string, mode os.FileMode, overwrite, privateDir bool, progress Progress) error {
+func uploadFile(ctx context.Context, s *sftp.Client, local, remotePath string, mode os.FileMode, overwrite, privateDir bool, expectedInfo os.FileInfo, progress Progress) error {
 	src, err := os.Open(local)
 	if err != nil {
 		return err
@@ -1613,6 +1957,19 @@ func uploadFile(ctx context.Context, s *sftp.Client, local, remotePath string, m
 	st, err := src.Stat()
 	if err != nil {
 		return err
+	}
+	if !st.Mode().IsRegular() {
+		return fmt.Errorf("本地路径 %s 不是普通文件，已中止上传", filepath.Base(local))
+	}
+	targetSize := st.Size()
+	if expectedInfo != nil {
+		if !os.SameFile(expectedInfo, st) {
+			return fmt.Errorf("本地文件 %s 在上传前已被替换，已中止上传", filepath.Base(local))
+		}
+		if targetSize != expectedInfo.Size() || !st.ModTime().Equal(expectedInfo.ModTime()) {
+			return fmt.Errorf("本地文件 %s 在上传前发生变化（预期 %d 字节，当前 %d 字节），已中止上传", filepath.Base(local), expectedInfo.Size(), targetSize)
+		}
+		targetSize = expectedInfo.Size()
 	}
 	tmp := path.Join(path.Dir(remotePath), ".ferry-upload-"+rand.Text()+".part")
 	dst, err := s.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
@@ -1626,12 +1983,22 @@ func uploadFile(ctx context.Context, s *sftp.Client, local, remotePath string, m
 			return err
 		}
 	}
-	r := &countingReader{ctx: ctx, r: src, size: st.Size(), progress: progress}
-	if _, err := dst.ReadFrom(r); err != nil {
+	// 使用 targetSize+1 的上限读取：一旦源文件在传输过程中增长，立刻在多出 1 字节处截停并报错，避免无界流式上传。
+	r := &countingReader{ctx: ctx, r: io.LimitReader(src, targetSize+1), size: targetSize, progress: progress}
+	written, err := dst.ReadFrom(r)
+	if err != nil {
 		if ctx.Err() != nil {
 			return ErrCanceled
 		}
 		return fmt.Errorf("上传 %s：%w", filepath.Base(local), err)
+	}
+	if written != targetSize {
+		return fmt.Errorf("本地文件 %s 在上传过程中大小发生变化（预期 %d 字节，实际读取 %d 字节），已中止上传", filepath.Base(local), targetSize, written)
+	}
+	if st2, err := src.Stat(); err != nil {
+		return fmt.Errorf("校验本地文件 %s 状态失败：%w", filepath.Base(local), err)
+	} else if st2.Size() != targetSize || !st2.ModTime().Equal(st.ModTime()) {
+		return fmt.Errorf("本地文件 %s 在上传过程中被修改（预期 %d 字节，完成后 %d 字节），已中止上传", filepath.Base(local), targetSize, st2.Size())
 	}
 	if privateDir || mode.Perm() != 0o600 {
 		if err := dst.Chmod(mode); err != nil {
@@ -1729,6 +2096,9 @@ func (c *countingReader) Read(p []byte) (int, error) {
 	}
 	if n > 0 {
 		d := c.done.Add(int64(n))
+		if d > c.size {
+			d = c.size
+		}
 		if c.progress != nil && (time.Since(c.last) > 200*time.Millisecond || d == c.size) {
 			c.last = time.Now()
 			c.progress(d, c.size)

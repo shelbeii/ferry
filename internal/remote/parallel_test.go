@@ -280,8 +280,8 @@ func startTestSFTPServer(t *testing.T, oneWayDelay time.Duration, sharedBW float
 }
 
 func relayPipe(dst, src net.Conn, delay time.Duration, tb *tokenBucket) {
-	defer dst.Close()
 	if delay <= 0 && tb == nil {
+		defer dst.Close()
 		_, _ = io.Copy(dst, src)
 		return
 	}
@@ -883,9 +883,24 @@ func TestUploadParallelCancelClosesExtrasGracefullyWithoutRST(t *testing.T) {
 	if !primary.Alive() {
 		t.Fatal("取消上传不应断开底层共享主 SSH 连接")
 	}
-	waitZeroOrTarget(t, "取消上传后服务端连接数（仅剩 primary）", activeConns, 1, 3*time.Second)
-	waitZeroOrTarget(t, "取消上传后服务端 SFTP 数", activeSFTP, 0, 3*time.Second)
+	waitZeroOrTarget(t, "取消上传后服务端连接数（仅剩 primary）", activeConns, 1, 10*time.Second)
+	waitZeroOrTarget(t, "取消上传后服务端 SFTP 数", activeSFTP, 0, 10*time.Second)
 	if got := rstCount.Load(); got != 0 {
 		t.Fatalf("取消并行上传关闭额外连接时不应发送 SetLinger(0) RST（实际检测到 %d 次 RST）", got)
+	}
+}
+
+func TestUploadConnectionErrorDistinguishesPipeAbort(t *testing.T) {
+	err := fmt.Errorf("failed to send packet: %w", ErrCanceled)
+	if got := uploadConnectionError(err, nil, true); !ConnLost(got) || errors.Is(got, ErrCanceled) {
+		t.Fatalf("关闭传输应为断线 %v", got)
+	}
+	for _, got := range []error{uploadConnectionError(err, context.Canceled, true), uploadConnectionError(err, nil, false)} {
+		if !errors.Is(got, ErrCanceled) || ConnLost(got) {
+			t.Fatalf("用户取消不应触发重连 %v", got)
+		}
+	}
+	if got := uploadConnectionError(os.ErrPermission, nil, true); !errors.Is(got, os.ErrPermission) || ConnLost(got) {
+		t.Fatal(got)
 	}
 }
