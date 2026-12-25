@@ -57,6 +57,7 @@ type dbReq struct {
 	Where           string       `json:"where"`
 	Filters         []dbx.Filter `json:"filters"`
 	Sorts           []dbx.Sort   `json:"sorts"`
+	LiteralTables   bool         `json:"literalTables"`
 	Tables          []string     `json:"tables"` // dump：导出哪些表（空 = 全部）
 	Data            bool         `json:"data"`   // dump：也导出数据
 	Detail          bool         `json:"detail"` // tables：多读自增值、修改时间等（「对象」列表）
@@ -86,12 +87,14 @@ type dbReq struct {
 	Mongo      dbx.MongoFindOptions `json:"mongo"`
 	MongoWrite *dbx.MongoWriteReq   `json:"mongoWrite"`
 	// 导入
-	File         string         `json:"file"`         // import-sql：SQL 文件
-	Continue     bool           `json:"continue"`     // import-sql：出错后接着执行
-	BatchInserts bool           `json:"batchInserts"` // import-sql：合并连续的单行 INSERT
-	StartOffset  int64          `json:"startOffset"`
-	CSV          *dbx.CSVImport `json:"csv"` // csv-preview、import-csv
-	Migration    *struct {
+	File              string         `json:"file"`         // import-sql：SQL 文件
+	Continue          bool           `json:"continue"`     // import-sql：出错后接着执行
+	BatchInserts      bool           `json:"batchInserts"` // import-sql：合并连续的单行 INSERT
+	StartOffset       int64          `json:"startOffset"`
+	AllowExternalDeps bool           `json:"allowExternalDeps"` // import-sql：显式确认忽略外部依赖后继续还原
+	SessionRev        uint64         `json:"sessionRev"`        // export：查询会话状态版本
+	CSV               *dbx.CSVImport `json:"csv"`               // csv-preview、import-csv
+	Migration         *struct {
 		TargetConn string `json:"targetConn"`
 		dbx.MigrationOptions
 	} `json:"migration"`
@@ -833,9 +836,13 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 			for _, s := range stmts {
 				sqls = append(sqls, s.Preview(cn.Kind))
 			}
-			return out(map[string]any{"sql": sqls})
+			return out(map[string]any{
+				"sql":           sqls,
+				"transactional": dbx.IsTransactionalEngine(cn.Kind, ti.Engine),
+				"engine":        ti.Engine,
+			})
 		}
-		r, err := cl.Apply(ctx, db, stmts)
+		r, err := cl.ApplyTable(ctx, db, ti, stmts)
 		sqls := []string{}
 		for _, s := range stmts {
 			sqls = append(sqls, s.Preview(cn.Kind))
@@ -925,8 +932,17 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 		if strings.TrimSpace(req.Out) == "" {
 			return fail(errors.New("没有选保存到哪里"))
 		}
-		r, err := cl.Export(ctx, db, dbx.ExportOptions{Format: req.Format, NullMarker: req.NullMarker, Out: req.Out, Schema: req.Schema, Table: req.Table, Query: req.SQL, Browse: req.browse()},
+		r, err := cl.Export(ctx, db, dbx.ExportOptions{Format: req.Format, NullMarker: req.NullMarker, Session: req.Session, SessionRev: req.SessionRev, Out: req.Out, Schema: req.Schema, Table: req.Table, Query: req.SQL, Browse: req.browse()},
 			func(n int64) { rep.Info("已导出 %d 行", n) })
+		if err != nil {
+			return fail(err)
+		}
+		return out(r)
+	case "backup-check":
+		if strings.TrimSpace(req.File) == "" {
+			return fail(errors.New("没有选 SQL 文件"))
+		}
+		r, err := cl.CheckRestoreSQL(ctx, db, req.File)
 		if err != nil {
 			return fail(err)
 		}
@@ -1056,7 +1072,7 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 			return fail(errors.New("没有选 SQL 文件"))
 		}
 		rep.Step("在 %s 执行 %s", cn.Name, req.File)
-		opts := dbx.ImportSQLOptions{File: req.File, Continue: req.Continue, BatchInserts: req.BatchInserts, StartOffset: req.StartOffset}
+		opts := dbx.ImportSQLOptions{File: req.File, Continue: req.Continue, BatchInserts: req.BatchInserts, StartOffset: req.StartOffset, AllowExternalDeps: req.AllowExternalDeps}
 		r, err := cl.ImportSQL(ctx, db, opts, func(done, total, n int64) {
 			rep.Progress(fmt.Sprintf("已执行 %d 条语句", n), done, total)
 		})
@@ -1153,7 +1169,7 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 		if err := needDB(); err != nil {
 			return fail(err)
 		}
-		r, err := cl.Dump(ctx, db, dbx.DumpOptions{Out: req.Out, Schema: req.Schema, Tables: req.Tables, Data: req.Data}, func(msg string) { rep.Info("%s", msg) })
+		r, err := cl.Dump(ctx, db, dbx.DumpOptions{Out: req.Out, Schema: req.Schema, Tables: req.Tables, LiteralTables: req.LiteralTables, Data: req.Data}, func(msg string) { rep.Info("%s", msg) })
 		if err != nil {
 			return fail(err)
 		}

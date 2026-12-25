@@ -147,7 +147,7 @@ func TestPGTableParallelMetadataAndTablesDetailSum(t *testing.T) {
 				{"public", "orders", "r", int64(12000), nil, "订单", "", nil, int64(40960), int64(16384), "", "", "", "postgres"},
 			}, nil
 		case strings.Contains(q, "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1"):
-			return []string{"k", "c", "vd"}, [][]driver.Value{{"r", "订单表", ""}}, nil
+			return []string{"k", "c", "vd", "ro"}, [][]driver.Value{{"r", "订单表", "", ""}}, nil
 		case strings.Contains(q, "FROM pg_attribute"):
 			return []string{"n", "t", "nul", "def", "cm", "id", "gen", "col"}, [][]driver.Value{
 				{"id", "bigint", false, "nextval('orders_id_seq'::regclass)", "主键", "", "", nil},
@@ -276,7 +276,7 @@ func TestPGTableSingleWaveViewAndMissing(t *testing.T) {
 		}
 		switch {
 		case strings.Contains(q, "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1"):
-			return []string{"k", "c", "vd"}, [][]driver.Value{{"v", "视图说明", "SELECT 1 AS id;"}}, nil
+			return []string{"k", "c", "vd", "ro"}, [][]driver.Value{{"v", "视图说明", "SELECT 1 AS id;", ""}}, nil
 		case strings.Contains(q, "FROM pg_attribute"):
 			return []string{"n", "t", "nul", "def", "cm", "id", "gen", "col"}, [][]driver.Value{
 				{"id", "integer", true, nil, "", "", "", nil},
@@ -300,7 +300,7 @@ func TestPGTableSingleWaveViewAndMissing(t *testing.T) {
 
 	dbMissing := openMetaMockDB(t, func(q string) ([]string, [][]driver.Value, error) {
 		if strings.Contains(q, "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1") {
-			return []string{"k", "c", "vd"}, nil, nil
+			return []string{"k", "c", "vd", "ro"}, nil, nil
 		}
 		return nil, nil, errors.New(`relation "public.missing" does not exist`)
 	})

@@ -176,13 +176,7 @@ func (p *MigrationPlan) describeObjects(ctx context.Context, db migrationQueryer
 		return nil
 	}
 	p.Objects = append(p.Objects, "模式、枚举和序列")
-	p.Warnings = append(p.Warnings, "数据库角色、授权、扩展和大对象需要单独迁移。物化视图会用目标数据重新生成。")
-	for _, view := range p.views {
-		if pgViewWord(view) == "MATERIALIZED VIEW" {
-			p.Warnings = append(p.Warnings, "物化视图的索引需要单独迁移。")
-			break
-		}
-	}
+	p.Warnings = append(p.Warnings, "数据库角色、授权、扩展和大对象需要单独迁移。物化视图会用目标数据重新生成并重建其索引。")
 	return nil
 }
 
@@ -207,7 +201,7 @@ func migrationNotes(d *dumper) error {
 	return nil
 }
 
-// migrationActiveTables 排除被跳过的非空目标表，避免为其同步序列或补充触发器。
+// migrationActiveTables 排除被跳过的非空目标表，避免为其补充触发器。
 func migrationActiveTables(p *MigrationPlan) []*TableInfo {
 	out := make([]*TableInfo, 0, len(p.checks))
 	for _, t := range p.checks {
@@ -217,4 +211,51 @@ func migrationActiveTables(p *MigrationPlan) []*TableInfo {
 		out = append(out, t.source)
 	}
 	return out
+}
+
+func mergeMigrationDeps(a, b []MigrationTable) []MigrationTable {
+	if len(a) == 0 {
+		return b
+	}
+	if len(b) == 0 {
+		return a
+	}
+	seen := make(map[MigrationTable]bool, len(a)+len(b))
+	out := make([]MigrationTable, 0, len(a)+len(b))
+	for _, dep := range append(append([]MigrationTable(nil), a...), b...) {
+		if !seen[dep] {
+			seen[dep] = true
+			out = append(out, dep)
+		}
+	}
+	return out
+}
+
+func migrationCheckExistingTable(ctx context.Context, sdb, ddb *sql.DB, kind, srcDB, targetDB string, src, dst *TableInfo) (missingCount int, conflicts []string, err error) {
+	if kind == MySQL {
+		missing, confs := mySQLCompareExistingTable(src, dst, srcDB, targetDB)
+		return len(missing), confs, nil
+	}
+	key := migrationTableID(src)
+	queryPG := func(db *sql.DB) ([]pgMigrationObj, error) {
+		tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			return nil, err
+		}
+		defer tx.Rollback()
+		if _, err := tx.ExecContext(ctx, "SET LOCAL search_path = public, pg_catalog"); err != nil {
+			return nil, err
+		}
+		return pgMigrationObjects(ctx, tx, key)
+	}
+	srcObjs, err := queryPG(sdb)
+	if err != nil {
+		return 0, nil, err
+	}
+	dstObjs, err := queryPG(ddb)
+	if err != nil {
+		return 0, nil, err
+	}
+	missing, confs := pgDiffMigrationObjects(srcObjs, dstObjs)
+	return len(missing), confs, nil
 }

@@ -13,12 +13,14 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/stdlib"
+	sqlitedriver "github.com/ncruces/go-sqlite3/driver"
 	"github.com/redis/go-redis/v9"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 
@@ -75,6 +77,8 @@ type Client struct {
 	mongoTransactions bool
 	// 远程 SQLite 经 SSH 拉取的本机只读临时快照路径（关闭连接时自动清理）
 	sqliteTemp string
+	// Oracle MySQL 不支持 MariaDB 的 @@in_transaction 变量，首次探测到 Error 1193 后缓存，改走 SET TRANSACTION 探测。
+	noInTxVar atomic.Bool
 }
 
 type cachedTableInfo struct {
@@ -86,9 +90,11 @@ type cachedTableInfo struct {
 var sessionPingInterval = 30 * time.Second
 
 type session struct {
+	mu       sync.Mutex
 	db       string
 	conn     *sql.Conn
 	id       string // 这条连接在数据库里的编号（停止语句时用，见 connID）
+	rev      uint64 // 会话状态版本：每次执行改会话状态/事务的语句递增
 	lastUsed time.Time
 }
 
@@ -118,31 +124,47 @@ func (m *Manager) reap() {
 	t := time.NewTicker(time.Minute)
 	defer t.Stop()
 	for range t.C {
+		var (
+			expiredConns   []*sql.Conn
+			expiredRSess   []*rsession
+			expiredClients []*Client
+		)
 		m.mu.Lock()
 		for id, c := range m.clients {
 			c.mu.Lock()
 			idle := c.users == 0 && time.Since(c.lastUsed) > IdleClose
 			dead := c.users == 0 && c.tn != nil && !c.tn.Alive()
-			// 查询窗口的会话单独按空闲时间关
+			// 查询窗口的会话单独按空闲时间关（正在执行查询或导出的活跃会话不回收），
+			// 且严禁在持锁期间调用 s.conn.Close()，避免与 stopStmt -> cl.pool -> cl.mu 发生锁顺序死锁。
 			for sid, s := range c.sessions {
-				if time.Since(s.lastUsed) > IdleClose {
-					s.conn.Close()
+				if time.Since(s.lastUsed) > IdleClose && s.mu.TryLock() {
 					delete(c.sessions, sid)
+					expiredConns = append(expiredConns, s.conn)
+					s.mu.Unlock()
 				}
 			}
 			for sid, s := range c.rsess {
 				if time.Since(s.lastUsed) > IdleClose {
-					s.close()
 					delete(c.rsess, sid)
+					expiredRSess = append(expiredRSess, s)
 				}
 			}
 			c.mu.Unlock()
 			if idle || dead {
 				delete(m.clients, id)
-				c.close()
+				expiredClients = append(expiredClients, c)
 			}
 		}
 		m.mu.Unlock()
+		for _, conn := range expiredConns {
+			_ = conn.Close()
+		}
+		for _, rs := range expiredRSess {
+			rs.close()
+		}
+		for _, c := range expiredClients {
+			c.close()
+		}
 	}
 }
 
@@ -426,14 +448,20 @@ func (m *Manager) CloseSession(id, sid string) {
 		return
 	}
 	cl.mu.Lock()
-	defer cl.mu.Unlock()
-	if s := cl.sessions[sid]; s != nil {
-		s.conn.Close()
+	s := cl.sessions[sid]
+	if s != nil {
 		delete(cl.sessions, sid)
 	}
-	if s := cl.rsess[sid]; s != nil {
-		s.close()
+	rs := cl.rsess[sid]
+	if rs != nil {
 		delete(cl.rsess, sid)
+	}
+	cl.mu.Unlock()
+	if s != nil {
+		_ = s.conn.Close()
+	}
+	if rs != nil {
+		rs.close()
 	}
 }
 
@@ -450,41 +478,59 @@ func (cl *Client) retire() {
 
 func (cl *Client) close() {
 	cl.mu.Lock()
-	defer cl.mu.Unlock()
 	if cl.closed {
+		cl.mu.Unlock()
 		return
 	}
 	cl.closed = true
-	for _, s := range cl.sessions {
-		s.conn.Close()
+	sessions := cl.sessions
+	cl.sessions = nil
+	dbs := cl.dbs
+	cl.dbs = nil
+	dmRoute := cl.dmRoute
+	cl.dmRoute = ""
+	rsess := cl.rsess
+	cl.rsess = nil
+	rdbs := cl.rdbs
+	cl.rdbs = nil
+	rcluster := cl.rcluster
+	cl.rcluster = nil
+	mongoCl := cl.mongo
+	cl.mongo = nil
+	tn := cl.tn
+	cl.tn = nil
+	sqliteTemp := cl.sqliteTemp
+	cl.sqliteTemp = ""
+	cl.mu.Unlock()
+
+	for _, s := range sessions {
+		_ = s.conn.Close()
 	}
-	for _, db := range cl.dbs {
-		db.Close()
+	for _, db := range dbs {
+		_ = db.Close()
 	}
-	if cl.dmRoute != "" {
-		dmRoutes.Delete(cl.dmRoute)
+	if dmRoute != "" {
+		dmRoutes.Delete(dmRoute)
 	}
-	for _, s := range cl.rsess {
+	for _, s := range rsess {
 		s.close()
 	}
-	for _, r := range cl.rdbs {
-		r.Close()
+	for _, r := range rdbs {
+		_ = r.Close()
 	}
-	if cl.rcluster != nil {
-		_ = cl.rcluster.Close()
-		cl.rcluster = nil
+	if rcluster != nil {
+		_ = rcluster.Close()
 	}
-	if cl.mongo != nil {
+	if mongoCl != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		_ = cl.mongo.Disconnect(ctx)
+		_ = mongoCl.Disconnect(ctx)
 	}
-	if cl.tn != nil {
-		cl.tn.Close()
+	if tn != nil {
+		tn.Close()
 	}
-	if cl.sqliteTemp != "" {
-		removeSQLiteTemp(cl.sqliteTemp)
-		cl.sqliteTemp = ""
+	if sqliteTemp != "" {
+		removeSQLiteTemp(sqliteTemp)
 	}
 }
 
@@ -776,80 +822,216 @@ func (cl *Client) Session(ctx context.Context, sid, dbName string) (*sql.Conn, f
 }
 
 func (cl *Client) acquireSession(ctx context.Context, sid, dbName string) (*sql.Conn, func(), bool, error) {
+	conn, _, release, skippedPing, err := cl.acquireSessionRef(ctx, sid, dbName)
+	return conn, release, skippedPing, err
+}
+
+func (cl *Client) acquireSessionRef(ctx context.Context, sid, dbName string) (*sql.Conn, *session, func(), bool, error) {
 	if sid == "" {
 		db, err := cl.DB(ctx, dbName)
 		if err != nil {
-			return nil, nil, false, err
+			return nil, nil, nil, false, err
 		}
 		c, err := db.Conn(ctx)
 		if err != nil {
-			return nil, nil, false, cl.explain(err)
+			return nil, nil, nil, false, cl.explain(err)
 		}
-		return c, func() { c.Close() }, false, nil
+		return c, nil, func() { _ = c.Close() }, false, nil
 	}
+	dbKey := cl.databaseName(dbName)
 	cl.mu.Lock()
+	if cl.closed {
+		cl.mu.Unlock()
+		return nil, nil, nil, false, errors.New("连接已关闭")
+	}
 	s := cl.sessions[sid]
-	if s != nil && s.db != dbName {
-		s.conn.Close()
+	if s != nil && s.db != dbKey {
 		delete(cl.sessions, sid)
+		cl.mu.Unlock()
+		safe.Go("关闭切库旧查询会话", func() {
+			s.mu.Lock()
+			_ = s.conn.Close()
+			s.mu.Unlock()
+		})
 		s = nil
-	}
-	if s != nil && sessionPingInterval > 0 && time.Since(s.lastUsed) < sessionPingInterval {
-		s.lastUsed = time.Now()
-		conn := s.conn
-		cl.mu.Unlock()
-		return conn, func() {}, true, nil
-	}
-	cl.mu.Unlock()
-	if s != nil {
-		if err := s.conn.PingContext(ctx); err == nil {
-			cl.mu.Lock()
-			s.lastUsed = time.Now()
-			cl.mu.Unlock()
-			return s.conn, func() {}, false, nil
-		}
 		cl.mu.Lock()
-		s.conn.Close()
-		if cl.sessions[sid] == s {
-			delete(cl.sessions, sid)
+		if cl.closed {
+			cl.mu.Unlock()
+			return nil, nil, nil, false, errors.New("连接已关闭")
+		}
+	}
+	if s != nil {
+		cl.mu.Unlock()
+		s.mu.Lock()
+		// 拿到会话互斥锁后复核会话未被并发 Drop/替换或关闭
+		cl.mu.Lock()
+		still := !cl.closed && cl.sessions[sid] == s && s.db == dbKey
+		recent := still && sessionPingInterval > 0 && time.Since(s.lastUsed) < sessionPingInterval
+		if recent {
+			s.lastUsed = time.Now()
 		}
 		cl.mu.Unlock()
+		if recent {
+			return s.conn, s, func() { s.mu.Unlock() }, true, nil
+		}
+		if still {
+			if err := s.conn.PingContext(ctx); err == nil {
+				cl.mu.Lock()
+				s.lastUsed = time.Now()
+				cl.mu.Unlock()
+				return s.conn, s, func() { s.mu.Unlock() }, false, nil
+			}
+			cl.mu.Lock()
+			if cl.sessions[sid] == s {
+				delete(cl.sessions, sid)
+			}
+			cl.mu.Unlock()
+			_ = s.conn.Close()
+		}
+		s.mu.Unlock()
+		cl.mu.Lock()
+		if cl.closed {
+			cl.mu.Unlock()
+			return nil, nil, nil, false, errors.New("连接已关闭")
+		}
 	}
-	cl.mu.Lock()
 	open := 0
-	for _, s := range cl.sessions {
-		if s.db == dbName {
+	for _, cur := range cl.sessions {
+		if cur.db == dbKey {
 			open++
 		}
 	}
 	cl.mu.Unlock()
 	if open >= maxSessionsPerDB {
-		return nil, nil, false, fmt.Errorf("这个库已经有 %d 个查询窗口连着，关掉不用的查询窗口再试", open)
+		return nil, nil, nil, false, fmt.Errorf("这个库已经有 %d 个查询窗口连着，关掉不用的查询窗口再试", open)
 	}
 	db, err := cl.pool(dbName, roleSession)
 	if err != nil {
-		return nil, nil, false, err
+		return nil, nil, nil, false, err
 	}
 	// 等连接时可以取消（连接建好以后就和这次请求无关了，一直留给这个窗口）
 	c, err := db.Conn(ctx)
 	if err != nil {
 		if ctx.Err() != nil {
-			return nil, nil, false, ctx.Err()
+			return nil, nil, nil, false, ctx.Err()
 		}
-		return nil, nil, false, cl.explain(err)
+		return nil, nil, nil, false, cl.explain(err)
 	}
 	id := cl.connID(ctx, c)
+	ns := &session{db: dbKey, conn: c, id: id, rev: nextSessionRev(), lastUsed: time.Now()}
+	ns.mu.Lock()
 	cl.mu.Lock()
-	if old := cl.sessions[sid]; old != nil && old.db == dbName { // 同一个窗口同时来了两个请求：留先建好的
+	if cl.closed {
 		cl.mu.Unlock()
-		c.Close()
-		return old.conn, func() {}, false, nil
-	} else if old != nil {
-		old.conn.Close()
+		ns.mu.Unlock()
+		_ = c.Close()
+		return nil, nil, nil, false, errors.New("连接已关闭")
 	}
-	cl.sessions[sid] = &session{db: dbName, conn: c, id: id, lastUsed: time.Now()}
+	if cl.sessions == nil {
+		cl.sessions = map[string]*session{}
+	}
+	if old := cl.sessions[sid]; old != nil && old.db == dbKey { // 同一个窗口同时来了两个请求：留先建好的
+		cl.mu.Unlock()
+		ns.mu.Unlock()
+		_ = c.Close()
+		old.mu.Lock()
+		cl.mu.Lock()
+		if !cl.closed && cl.sessions[sid] == old {
+			old.lastUsed = time.Now()
+			cl.mu.Unlock()
+			return old.conn, old, func() { old.mu.Unlock() }, false, nil
+		}
+		cl.mu.Unlock()
+		old.mu.Unlock()
+		return cl.acquireSessionRef(ctx, sid, dbName)
+	} else if old != nil {
+		// 严禁在持有 ns.mu 时再去锁 old.mu（会导致跨会话 AB-BA 死锁），交由后台协程释放旧会话。
+		cl.sessions[sid] = ns
+		cl.mu.Unlock()
+		safe.Go("关闭被替换的旧查询会话", func() {
+			old.mu.Lock()
+			_ = old.conn.Close()
+			old.mu.Unlock()
+		})
+		return c, ns, func() { ns.mu.Unlock() }, false, nil
+	}
+	cl.sessions[sid] = ns
 	cl.mu.Unlock()
-	return c, func() {}, false, nil
+	return c, ns, func() { ns.mu.Unlock() }, false, nil
+}
+
+// acquireExistingSession 严格复用查询窗口已有的活跃会话（供导出结果保留 search_path、USE、会话变量与临时表）。
+// 若会话已关闭、重建、切库或会话状态版本发生漂移则报错，绝不静默降级为错误上下文的新连接。
+func (cl *Client) acquireExistingSession(ctx context.Context, sid, dbName string) (*sql.Conn, string, func(), error) {
+	conn, _, id, release, err := cl.acquireExistingSessionRef(ctx, sid, dbName, 0)
+	return conn, id, release, err
+}
+
+func (cl *Client) acquireExistingSessionRef(ctx context.Context, sid, dbName string, expectedRev uint64) (*sql.Conn, *session, string, func(), error) {
+	dbKey := cl.databaseName(dbName)
+	cl.mu.Lock()
+	closed := cl.closed
+	s := cl.sessions[sid]
+	cl.mu.Unlock()
+	if closed || s == nil || s.db != dbKey {
+		return nil, nil, "", nil, errors.New("当前查询会话已关闭或已切换库，请重新执行查询后再导出")
+	}
+	s.mu.Lock()
+	cl.mu.Lock()
+	valid := !cl.closed && cl.sessions[sid] == s && s.db == dbKey
+	curRev := s.rev
+	cl.mu.Unlock()
+	if !valid {
+		s.mu.Unlock()
+		return nil, nil, "", nil, errors.New("当前查询会话已重置，请重新执行查询后再导出")
+	}
+	if expectedRev > 0 && curRev != expectedRev {
+		s.mu.Unlock()
+		return nil, nil, "", nil, errors.New("查询窗口的会话状态已变化，请重新执行查询后再导出")
+	}
+	if err := s.conn.PingContext(ctx); err != nil {
+		cl.mu.Lock()
+		if cl.sessions[sid] == s {
+			delete(cl.sessions, sid)
+		}
+		cl.mu.Unlock()
+		_ = s.conn.Close()
+		s.mu.Unlock()
+		return nil, nil, "", nil, errors.New("当前查询会话已断开，请重新执行查询后再导出")
+	}
+	cl.mu.Lock()
+	s.lastUsed = time.Now()
+	cl.mu.Unlock()
+	return s.conn, s, s.id, func() {
+		cl.mu.Lock()
+		s.lastUsed = time.Now()
+		cl.mu.Unlock()
+		s.mu.Unlock()
+	}, nil
+}
+
+// 以进程级序号标记会话及其变更，同一个 sid 重连后不能复用旧结果的版本号。
+// 使用微秒作为起点，保持在 JavaScript 安全整数范围内。
+var sessionRevision atomic.Uint64
+
+func nextSessionRev() uint64 {
+	if sessionRevision.Load() == 0 {
+		sessionRevision.CompareAndSwap(0, uint64(time.Now().UnixMicro()))
+	}
+	return sessionRevision.Add(1)
+}
+
+func (cl *Client) bumpSessionRev(s *session, delta uint64) uint64 {
+	if s == nil {
+		return 0
+	}
+	cl.mu.Lock()
+	if delta != 0 {
+		s.rev = nextSessionRev()
+	}
+	rev := s.rev
+	cl.mu.Unlock()
+	return rev
 }
 
 func (cl *Client) touchSession(sid string) {
@@ -928,13 +1110,89 @@ func pgTxStatus(conn *sql.Conn) byte {
 	return status
 }
 
+// connInTransaction 检测当前连接上是否仍有未结束的显式或隐式事务（用于 Export 会话安全检查与 ImportSQL EOF 检查）。
+func (cl *Client) connInTransaction(ctx context.Context, conn *sql.Conn) (bool, error) {
+	switch cl.Conn.Kind {
+	case Postgres, Kingbase:
+		st := pgTxStatus(conn)
+		return st == 'T' || st == 'E', nil
+	case MySQL:
+		if !cl.noInTxVar.Load() {
+			var inTx int
+			err := conn.QueryRowContext(ctx, "SELECT @@in_transaction").Scan(&inTx)
+			if err == nil {
+				return inTx != 0, nil
+			}
+			var me *mysql.MySQLError
+			if !errors.As(err, &me) || me.Number != 1193 {
+				return false, err
+			}
+			cl.noInTxVar.Store(true)
+		}
+		// Oracle MySQL 5.7/8.x 无 @@in_transaction：
+		// 用当前 session 只读属性重设 SET TRANSACTION 既不会隐式提交活跃事务，
+		// 事务外是纯空操作，事务内必返回 Error 1568 (ER_CANT_CHANGE_TX_CHARACTERISTICS)。
+		var ro int
+		if err := conn.QueryRowContext(ctx, "SELECT @@session.transaction_read_only").Scan(&ro); err != nil {
+			var me *mysql.MySQLError
+			if !errors.As(err, &me) || me.Number != 1193 {
+				return false, err
+			}
+			// MySQL 5.6 及早期 5.7 只提供旧名称。
+			if err := conn.QueryRowContext(ctx, "SELECT @@session.tx_read_only").Scan(&ro); err != nil {
+				return false, err
+			}
+		}
+		stmt := "SET TRANSACTION READ WRITE"
+		if ro != 0 {
+			stmt = "SET TRANSACTION READ ONLY"
+		}
+		_, err := conn.ExecContext(ctx, stmt)
+		if err == nil {
+			return false, nil
+		}
+		var me *mysql.MySQLError
+		if errors.As(err, &me) && me.Number == 1568 {
+			return true, nil
+		}
+		return false, err
+	case SQLite:
+		inTx := false
+		err := conn.Raw(func(dc any) error {
+			if c, ok := dc.(sqlitedriver.Conn); ok {
+				inTx = !c.Raw().GetAutocommit()
+			}
+			return nil
+		})
+		return inTx, err
+	case SQLServer:
+		var n int
+		if err := conn.QueryRowContext(ctx, "SELECT @@TRANCOUNT").Scan(&n); err != nil {
+			return false, err
+		}
+		return n > 0, nil
+	default:
+		return false, nil
+	}
+}
+
 // DropSession 会话出错断开了：下次重新建。
 func (cl *Client) DropSession(sid string) {
+	cl.dropSessionIf(sid, nil)
+}
+
+// dropSessionIf 当 target 非空时仅移除指向该会话实例的条目，避免误杀并发新建的会话；严禁在持锁期间关闭底层连接。
+func (cl *Client) dropSessionIf(sid string, target *session) {
 	cl.mu.Lock()
-	defer cl.mu.Unlock()
-	if s := cl.sessions[sid]; s != nil {
-		s.conn.Close()
+	s := cl.sessions[sid]
+	if s != nil && (target == nil || s == target) {
 		delete(cl.sessions, sid)
+	} else {
+		s = nil
+	}
+	cl.mu.Unlock()
+	if s != nil {
+		_ = s.conn.Close()
 	}
 }
 

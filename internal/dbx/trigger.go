@@ -192,7 +192,7 @@ func (cl *Client) TriggerDef(ctx context.Context, dbName string, ref TriggerRef)
 		if err != nil {
 			return "", cl.explain(err)
 		}
-		return definer.ReplaceAllString(def, ""), nil
+		return stripMySQLDefiner(def), nil
 	}
 	if cl.Conn.Kind == SQLite {
 		var def sql.NullString
@@ -327,7 +327,7 @@ func (cl *Client) SaveTrigger(ctx context.Context, dbName string, old *TriggerRe
 		if _, err := conn.ExecContext(ctx, s); err != nil {
 			err = cl.explain(err)
 			if _, e2 := conn.ExecContext(ctx, prev); e2 != nil {
-				if _, e3 := conn.ExecContext(ctx, definer.ReplaceAllString(prev, "")); e3 != nil {
+				if _, e3 := conn.ExecContext(ctx, stripMySQLDefiner(prev)); e3 != nil {
 					return fmt.Errorf("%w\n\n原来的触发器 %s 已经删了，也没能建回去（%v）。原来的定义：\n%s", err, old.Name, e3, prev)
 				}
 			}

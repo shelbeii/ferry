@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/go-sql-driver/mysql"
 )
 
 // Change 表格里改的一行。
@@ -20,9 +22,10 @@ type Change struct {
 
 // Stmt 一条带参数的语句。
 type Stmt struct {
-	SQL  string
-	Args []any
-	One  bool // 必须正好影响一行
+	SQL    string
+	Args   []any
+	One    bool   // 必须正好影响一行
+	Engine string // 来源表存储引擎（由 ChangeSQL 填充，确保直接调用 Apply 也能识别非事务引擎）
 }
 
 // Preview 把参数代入后的语句（给用户看；执行时仍用参数），跳过引号与注释内的占位符字符。
@@ -151,7 +154,7 @@ func ChangeSQL(kind, db string, ti *TableInfo, changes []Change) ([]Stmt, error)
 			if err != nil {
 				return nil, err
 			}
-			out = append(out, Stmt{SQL: "UPDATE " + table + " SET " + strings.Join(sets, ", ") + " WHERE " + w, Args: args, One: true})
+			out = append(out, Stmt{SQL: "UPDATE " + table + " SET " + strings.Join(sets, ", ") + " WHERE " + w, Args: args, One: true, Engine: ti.Engine})
 		case "insert":
 			ks, err := sortedKeys(c.Values)
 			if err != nil {
@@ -159,9 +162,9 @@ func ChangeSQL(kind, db string, ti *TableInfo, changes []Change) ([]Stmt, error)
 			}
 			if len(ks) == 0 {
 				if kind == MySQL {
-					out = append(out, Stmt{SQL: "INSERT INTO " + table + " () VALUES ()", One: true})
+					out = append(out, Stmt{SQL: "INSERT INTO " + table + " () VALUES ()", One: true, Engine: ti.Engine})
 				} else {
-					out = append(out, Stmt{SQL: "INSERT INTO " + table + " DEFAULT VALUES", One: true})
+					out = append(out, Stmt{SQL: "INSERT INTO " + table + " DEFAULT VALUES", One: true, Engine: ti.Engine})
 				}
 				continue
 			}
@@ -172,18 +175,31 @@ func ChangeSQL(kind, db string, ti *TableInfo, changes []Change) ([]Stmt, error)
 				names = append(names, Quote(kind, k))
 				vals = append(vals, ph(len(args)))
 			}
-			out = append(out, Stmt{SQL: "INSERT INTO " + table + " (" + strings.Join(names, ", ") + ") VALUES (" + strings.Join(vals, ", ") + ")", Args: args, One: true})
+			out = append(out, Stmt{SQL: "INSERT INTO " + table + " (" + strings.Join(names, ", ") + ") VALUES (" + strings.Join(vals, ", ") + ")", Args: args, One: true, Engine: ti.Engine})
 		case "delete":
 			w, args, err := where(c, nil)
 			if err != nil {
 				return nil, err
 			}
-			out = append(out, Stmt{SQL: "DELETE FROM " + table + " WHERE " + w, Args: args, One: true})
+			out = append(out, Stmt{SQL: "DELETE FROM " + table + " WHERE " + w, Args: args, One: true, Engine: ti.Engine})
 		default:
 			return nil, fmt.Errorf("不认识的改动 %q", c.Op)
 		}
 	}
 	return out, nil
+}
+
+// 非事务引擎失败后，只允许重试明确未执行的改动。completed 是此前成功的语句数。
+type nonTxApplyError struct {
+	cause     error
+	completed int
+	outcome   string
+}
+
+func (e *nonTxApplyError) Error() string { return e.cause.Error() }
+func (e *nonTxApplyError) Unwrap() error { return e.cause }
+func (e *nonTxApplyError) JSONDetail() map[string]any {
+	return map[string]any{"kind": "non-transactional-apply", "completed": e.completed, "outcome": e.outcome}
 }
 
 // ApplyResult 保存改动的结果。
@@ -193,14 +209,70 @@ type ApplyResult struct {
 	Ms       int64    `json:"ms"`
 }
 
+// IsTransactionalEngine 判断目标表存储引擎是否支持事务回滚（MySQL MyISAM/MEMORY/CSV/ARCHIVE 等不支持）。
+func IsTransactionalEngine(kind, engine string) bool {
+	if kind != MySQL {
+		return true
+	}
+	e := strings.TrimSpace(engine)
+	if e == "" {
+		return true
+	}
+	switch strings.ToUpper(e) {
+	case "INNODB", "TOKUDB", "ROCKSDB", "MYROCKS", "NDB", "NDBCLUSTER":
+		return true
+	default:
+		return false
+	}
+}
+
 // Apply 在一个事务里执行改动；有一条没正好改到一行就全部撤销。
 func (cl *Client) Apply(ctx context.Context, dbName string, stmts []Stmt) (*ApplyResult, error) {
+	return cl.ApplyTable(ctx, dbName, nil, stmts)
+}
+
+// ApplyTable 在一个事务里执行表改动；对非事务存储引擎（如 MySQL MyISAM）在失败时如实提示无法回滚已执行语句。
+func (cl *Client) ApplyTable(ctx context.Context, dbName string, ti *TableInfo, stmts []Stmt) (*ApplyResult, error) {
 	if cl.Conn.ReadOnly {
 		return nil, ErrReadOnly
 	}
 	db, err := cl.DB(ctx, dbName)
 	if err != nil {
 		return nil, err
+	}
+	engine := ""
+	if ti != nil {
+		engine = ti.Engine
+	}
+	if engine == "" {
+		for _, s := range stmts {
+			if s.Engine != "" {
+				engine = s.Engine
+				break
+			}
+		}
+	}
+	nonTx := engine != "" && !IsTransactionalEngine(cl.Conn.Kind, engine)
+	rollbackNote := func(i int, curMutated int64) string {
+		if !nonTx {
+			return "已全部撤销"
+		}
+		if curMutated > 0 {
+			if i == 0 {
+				return fmt.Sprintf("%s 引擎不支持事务回滚，本条已永久修改 %d 行，请核对表数据", engine, curMutated)
+			}
+			return fmt.Sprintf("%s 引擎不支持事务回滚，前 %d 条改动及本条涉及的 %d 行可能已生效，请核对表数据", engine, i, curMutated)
+		}
+		if i == 0 {
+			return "尚未生效"
+		}
+		return fmt.Sprintf("%s 引擎不支持事务回滚，前 %d 条改动可能已生效，请核对表数据", engine, i)
+	}
+	failure := func(i int, outcome string, err error) error {
+		if nonTx {
+			return &nonTxApplyError{err, i, outcome}
+		}
+		return err
 	}
 	start := time.Now()
 	tx, err := db.BeginTx(ctx, nil)
@@ -212,17 +284,30 @@ func (cl *Client) Apply(ctx context.Context, dbName string, stmts []Stmt) (*Appl
 	for i, s := range stmts {
 		r, err := tx.ExecContext(ctx, s.SQL, s.Args...)
 		if err != nil {
-			return nil, fmt.Errorf("第 %d 条没执行成功（已全部撤销）：%w\n%s", i+1, cl.explain(err), s.Preview(cl.Conn.Kind))
+			outcome, note := "not-applied", rollbackNote(i, 0)
+			var me *mysql.MySQLError
+			if nonTx && (!errors.As(err, &me) || me.Number != 1062 || !s.One) {
+				outcome = "unknown"
+				note = fmt.Sprintf("%s 不支持事务回滚，本条结果不确定，请核对前 %d 条和当前行", engine, i)
+			}
+			return nil, failure(i, outcome, fmt.Errorf("第 %d 条没执行成功（%s）：%w\n%s", i+1, note, cl.explain(err), s.Preview(cl.Conn.Kind)))
 		}
-		n, _ := r.RowsAffected()
+		n, nerr := r.RowsAffected()
+		if nerr != nil {
+			return nil, failure(i, "unknown", cl.explain(nerr))
+		}
 		if s.One && n != 1 {
-			return nil, fmt.Errorf("第 %d 条改到了 %d 行，应该正好 1 行：这一行可能已经被别人改了或删了（已全部撤销）\n%s", i+1, n, s.Preview(cl.Conn.Kind))
+			outcome := "applied"
+			if n == 0 {
+				outcome = "not-applied"
+			}
+			return nil, failure(i, outcome, fmt.Errorf("第 %d 条改到了 %d 行，应该正好 1 行：这一行可能已经被别人改了或删了（%s）\n%s", i+1, n, rollbackNote(i, n), s.Preview(cl.Conn.Kind)))
 		}
 		res.Affected += n
 		res.SQL = append(res.SQL, s.Preview(cl.Conn.Kind))
 	}
 	if err := tx.Commit(); err != nil {
-		return nil, cl.explain(err)
+		return nil, failure(len(stmts), "unknown", cl.explain(err))
 	}
 	res.Ms = time.Since(start).Milliseconds()
 	return res, nil

@@ -115,11 +115,52 @@ func finishQuery(kind string, stmts []string, rs []Result) ([]Result, error) {
 		for i := range rs {
 			rs[i].CanExport = false
 		}
+	} else {
+		// 批次内若后续语句修改了会话状态（USE / SET / RESET / DISCARD / 建删临时表等），
+		// 在其之前执行的结果已无法在同一会话中安全重放导出，仅允许后续未再被改写的结果导出。
+		lastMut := -1
+		for i, r := range rs {
+			if r.State == "success" && mutatesSessionState(kind, r.SQL) {
+				lastMut = i
+				rs[i].CanExport = false
+			}
+		}
+		for i := 0; i < lastMut && i < len(rs); i++ {
+			rs[i].CanExport = false
+		}
 	}
 	if c.failed+c.skipped != 0 {
 		return rs, fmt.Errorf("SQL 批次未全部成功（%s）", c)
 	}
 	return rs, nil
+}
+
+func mutatesSessionState(kind, stmt string) bool {
+	switch FirstWord(kind, stmt) {
+	case "USE", "SET", "RESET", "DISCARD", "CREATE", "DROP", "ALTER", "TRUNCATE", "RENAME",
+		"INSERT", "UPDATE", "DELETE", "MERGE", "REPLACE", "COPY",
+		"DO", "CALL", "EXECUTE", "EXEC", "ATTACH", "DETACH", "PRAGMA":
+		return true
+	}
+	if postgresProtocol(kind) {
+		// 识别带模式名、引号或隔着注释/空白的 set_config 调用，不匹配字符串。
+		candidate := false
+		for _, tok := range lexSQL(kind, stmt) {
+			switch tok.Kind {
+			case tokSpace, tokBlockComment, tokLineComment:
+				continue
+			}
+			if candidate && tok.Text == "(" {
+				return true
+			}
+			id, ok := unquoteRestoreIdent(kind, tok)
+			candidate = ok && id == "set_config"
+		}
+	}
+	if kind == MySQL && strings.Contains(stmtFlat(kind, stmt), ":=") {
+		return true
+	}
+	return false
 }
 
 func hasExplicitTransaction(rs []Result) bool {

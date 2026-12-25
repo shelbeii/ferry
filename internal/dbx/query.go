@@ -343,13 +343,22 @@ func (cl *Client) Query(ctx context.Context, dbName, src string, o QueryOptions)
 	if o.Max <= 0 {
 		o.Max = 1000
 	}
-	conn, release, skippedPing, err := cl.acquireSession(ctx, o.Session, dbName)
+	conn, sess, release, skippedPing, err := cl.acquireSessionRef(ctx, o.Session, dbName)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { release() }()
-	id := cl.sessionID(o.Session)
-	if o.Session == "" {
+	released := false
+	releaseOnce := func() {
+		if !released {
+			released = true
+			release()
+		}
+	}
+	defer releaseOnce()
+	id := ""
+	if sess != nil {
+		id = sess.id
+	} else {
 		id = cl.connID(ctx, conn)
 	}
 	out := make([]Result, 0, len(stmts))
@@ -361,26 +370,52 @@ func (cl *Client) Query(ctx context.Context, dbName, src string, o QueryOptions)
 		}
 	}
 	stop := o.Stop || (hasWrite && !o.ContinueOnError)
+	var dropSess *session
+	// 多结果查询中，函数或视图也可能间接改变 search_path。仅在有多个可重放
+	// 查询时比较服务端实际解析范围，避免给普通单条查询增加网络往返。
+	replayCount := 0
+	if sess != nil && kind == Postgres && len(stmts) > 1 {
+		for _, stmt := range stmts {
+			if stoppable(kind, stmt) {
+				replayCount++
+			}
+		}
+	}
+	var previousScope string
+	invalidThrough := -1
 	for i, s := range stmts {
 		r, rawErr := cl.runOne(ctx, conn, dbName, id, s, o.Max)
-		// 跳过前置 Ping 后如果首句因长连接已断开而失败：清掉失效会话；
-		// 若驱动保证未发出数据（ErrBadConn）或语句本身只读，自动重建会话重试一次。
+		// 跳过前置 Ping 后如果首句因长连接已断开而失败：先释放旧会话锁再移除并重连，杜绝跨会话锁嵌套死锁。
 		if i == 0 && skippedPing && o.Session != "" && rawErr != nil && ctx.Err() == nil && isConnError(rawErr) {
-			cl.DropSession(o.Session)
+			oldSess := sess
+			releaseOnce()
+			cl.dropSessionIf(o.Session, oldSess)
+			sess = nil
 			if errors.Is(rawErr, driver.ErrBadConn) || !queryWrite(kind, s) {
-				if conn2, release2, _, err2 := cl.acquireSession(ctx, o.Session, dbName); err2 == nil {
-					release()
-					conn, release, skippedPing = conn2, release2, false
-					id = cl.sessionID(o.Session)
+				if conn2, sess2, release2, _, err2 := cl.acquireSessionRef(ctx, o.Session, dbName); err2 == nil {
+					conn, sess, release, released, skippedPing = conn2, sess2, release2, false, false
+					id = sess.id
 					r, rawErr = cl.runOne(ctx, conn, dbName, id, s, o.Max)
 				}
 			}
 		}
+		if replayCount > 1 && rawErr == nil && ctx.Err() == nil {
+			if mutatesSessionState(kind, s) {
+				previousScope = ""
+			} else if len(r.Columns) > 0 && pgTxStatus(conn) == 'I' {
+				var scope string
+				err := conn.QueryRowContext(ctx, `SELECT pg_catalog.json_build_array(current_user,pg_catalog.current_setting('search_path'),pg_catalog.current_schemas(true))::text`).Scan(&scope)
+				if err != nil || previousScope != "" && previousScope != scope {
+					invalidThrough = i
+				}
+				previousScope = scope
+			}
+		}
 		out = append(out, r)
 		if ctx.Err() != nil || isConnError(rawErr) {
-			// 取消时驱动会关掉这条连接：会话作废，下次重建
-			if o.Session != "" {
-				cl.DropSession(o.Session)
+			// 取消时驱动会关掉这条连接：记录待清理会话，在释放 sess.mu 后移除。
+			if o.Session != "" && sess != nil {
+				dropSess = sess
 			}
 			break
 		}
@@ -391,10 +426,37 @@ func (cl *Client) Query(ctx context.Context, dbName, src string, o QueryOptions)
 	if hasWrite {
 		cl.invalidateTableInfo(dbName)
 	}
-	if o.Session != "" && ctx.Err() == nil {
+	rs, err := finishQuery(kind, stmts, out)
+	if sess != nil && dropSess == nil && ctx.Err() == nil {
+		// PostgreSQL 的用户函数可能隐式修改搜索路径，旧批次结果不能再重放。
+		mutated := kind == Postgres || hasExplicitTransaction(rs)
+		if !mutated {
+			for _, r := range rs {
+				if r.State == "success" && mutatesSessionState(kind, r.SQL) {
+					mutated = true
+					break
+				}
+			}
+		}
+		var delta uint64
+		if mutated {
+			delta = 1
+		}
+		rev := cl.bumpSessionRev(sess, delta)
+		for i := range rs {
+			if i <= invalidThrough {
+				rs[i].CanExport = false
+			}
+			if rs[i].CanExport {
+				rs[i].SessionRev = rev
+			}
+		}
 		cl.touchSession(o.Session)
 	}
-	rs, err := finishQuery(kind, stmts, out)
+	releaseOnce()
+	if dropSess != nil {
+		cl.dropSessionIf(o.Session, dropSess)
+	}
 	if o.Session == "" {
 		// 临时调用没有窗口可以继续这笔事务。禁止把状态未明的连接交回普通连接池。
 		discard := false

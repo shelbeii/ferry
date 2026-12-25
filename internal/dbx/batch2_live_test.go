@@ -65,7 +65,7 @@ func liveBatch2(t *testing.T, name, addr string) {
 	}
 
 	// 估算：EXPLAIN，不执行
-	stmts := []string{"INSERT INTO t VALUES (99999, 1)", "UPDATE t SET v = 0 WHERE id <= 100", "/*!80018 ANALYZE */ DELETE FROM t", "UPDATE no_such_table SET a = 1"}
+	stmts := []string{"INSERT INTO t VALUES (99999, 1)", "UPDATE t SET v = 0 WHERE id <= 100", "DELETE FROM t WHERE id > 0", "UPDATE no_such_table SET a = 1"}
 	est, err := cl.EstimateRows(ctx, dbName, stmts)
 	if err != nil {
 		t.Fatal(err)
@@ -74,7 +74,12 @@ func liveBatch2(t *testing.T, name, addr string) {
 	if len(est) != 2 || est[0].Index != 1 || est[0].Rows < 50 || est[0].Rows > 300 || est[1].Index != 2 || est[1].Rows < 2500 || est[1].Rows > 10000 {
 		t.Fatalf("估算不对：%+v", est)
 	}
-	if r, _ := cl.Query(ctx, dbName, "SELECT COUNT(*) FROM t WHERE v = 0", QueryOptions{}); r[0].Rows[0][0] != "0" {
+	// MySQL 可执行注释不应进入 EXPLAIN，PostgreSQL 将相同文本当作普通注释。
+	annotated, err := cl.EstimateRows(ctx, dbName, []string{"/*!80018 ANALYZE */ DELETE FROM t"})
+	if err != nil || (kind == MySQL && len(annotated) != 0) || (kind == Postgres && (len(annotated) != 1 || annotated[0].Rows < 2500 || annotated[0].Rows > 10000)) {
+		t.Fatalf("指令注释处理错误 %+v %v", annotated, err)
+	}
+	if r, err := cl.Query(ctx, dbName, "SELECT COUNT(*), SUM(CASE WHEN v=0 THEN 1 ELSE 0 END) FROM t", QueryOptions{}); err != nil || r[0].Rows[0][0] != "5000" || r[0].Rows[0][1] != "0" {
 		t.Fatal("估算不应该执行语句")
 	}
 

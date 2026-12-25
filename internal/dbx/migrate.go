@@ -66,8 +66,9 @@ func (e *migrationError) JSONDetail() map[string]any {
 
 type migrationTableCheck struct {
 	MigrationTablePlan
-	source, target *TableInfo
-	depends        []MigrationTable
+	source, target  *TableInfo
+	depends         []MigrationTable
+	existingDepends []MigrationTable
 }
 
 type migrationProgress struct {
@@ -238,13 +239,33 @@ func (src *Client) PlanMigration(ctx context.Context, srcDB string, dst *Client,
 				}
 			}
 		}
-		q, db := migrationQueryer(sdb), srcDB
-		if exists {
-			q, db = ddb, o.TargetDB
-		}
-		check.depends, err = migrationDependencies(ctx, q, src.Conn.Kind, db, key)
+		srcDeps, err := migrationDependencies(ctx, sdb, src.Conn.Kind, srcDB, key)
 		if err != nil {
 			return nil, err
+		}
+		if exists {
+			dstDeps, err := migrationDependencies(ctx, ddb, src.Conn.Kind, o.TargetDB, key)
+			if err != nil {
+				return nil, err
+			}
+			check.existingDepends = dstDeps
+			if o.DataOnly {
+				check.depends = dstDeps
+			} else {
+				check.depends = mergeMigrationDeps(srcDeps, dstDeps)
+				missingCount, conflicts, err := migrationCheckExistingTable(ctx, sdb, ddb, src.Conn.Kind, srcDB, o.TargetDB, info, check.target)
+				if err != nil {
+					return nil, err
+				}
+				if len(conflicts) > 0 {
+					return nil, fmt.Errorf("目标表 %s 的约束或索引与源表存在不明确差异，已中止以免改写已有结构：%s", key.String(), strings.Join(conflicts, "；"))
+				}
+				if missingCount > 0 {
+					p.Warnings = append(p.Warnings, fmt.Sprintf("目标表 %s 缺少源表的 %d 项索引或约束（可能来自上次中断的迁移），本次迁移将自动补齐。", key.String(), missingCount))
+				}
+			}
+		} else {
+			check.depends = srcDeps
 		}
 		p.checks = append(p.checks, check)
 	}
@@ -270,9 +291,15 @@ func (src *Client) PlanMigration(ctx context.Context, srcDB string, dst *Client,
 	if err := p.orderTables(targetObjects); err != nil {
 		return nil, err
 	}
-	if src.Conn.Kind == Postgres && replaceCount > 0 && ddb != nil {
-		if err := p.checkPGReplaceForeignKeys(ctx, ddb); err != nil {
-			return nil, err
+	if replaceCount > 0 && ddb != nil {
+		if src.Conn.Kind == Postgres {
+			if err := p.checkPGReplaceForeignKeys(ctx, ddb); err != nil {
+				return nil, err
+			}
+		} else if src.Conn.Kind == MySQL {
+			if err := p.checkMySQLReplaceForeignKeys(ctx, ddb, o.TargetDB); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if src.Conn.Kind == Postgres && !o.Whole && !o.DataOnly && !targetMissing {
@@ -339,15 +366,19 @@ func (p *MigrationPlan) orderTables(existing map[MigrationTable]Table) error {
 		}
 		visiting[t.MigrationTable] = true
 		for _, dep := range t.depends {
-			parent, selected := tables[dep]
-			if !selected && existing[dep].Type != "table" {
+			if _, selected := tables[dep]; !selected && existing[dep].Type != "table" {
 				return fmt.Errorf("表 %s 依赖 %s，请补选依赖表或在目标库准备该表", t.String(), dep.String())
 			}
-			if t.Create || !selected {
-				continue // 新建表的外键会在加载完数据后建立。
-			}
-			if err := visit(parent); err != nil {
-				return err
+		}
+		if !t.Create {
+			for _, dep := range t.existingDepends {
+				parent, selected := tables[dep]
+				if !selected {
+					continue
+				}
+				if err := visit(parent); err != nil {
+					return err
+				}
 			}
 		}
 		delete(visiting, t.MigrationTable)

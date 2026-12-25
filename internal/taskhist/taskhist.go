@@ -155,7 +155,7 @@ func scrubTaskData(r *Record) bool {
 		_ = json.Unmarshal(r.Data, &counts)
 		_ = json.Unmarshal(r.Detail, &counts)
 		switch counts.Reason {
-		case "copy-end", "canceled", "timeout", "gzip", "truncated", "read":
+		case "uncommitted-tx", "copy-end", "canceled", "timeout", "gzip", "truncated", "read":
 		default:
 			counts.Reason = ""
 		}

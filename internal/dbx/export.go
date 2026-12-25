@@ -20,6 +20,8 @@ type ExportOptions struct {
 	Format     string // csv | tsv | sql
 	Out        string // 文件路径
 	NullMarker bool
+	Session    string // 查询窗口的会话 ID（非空时复用该会话以保留 search_path、USE、会话变量与临时表）
+	SessionRev uint64 // 有状态会话的查询结果必须提供有效版本号
 	// Table 导出的表（SQL 格式的 INSERT 写这个表名）；Query 为空时导出这张表（按 Browse 的条件、排序）
 	Schema, Table string
 	Query         string
@@ -106,7 +108,8 @@ func (o *outFile) finish() (int64, error) {
 // Export 把查询结果全部写进文件（不限行数，边读边写）。只读事务里执行。
 func (cl *Client) Export(ctx context.Context, dbName string, o ExportOptions, progress func(rows int64)) (*ExportResult, error) {
 	kind := cl.Conn.Kind
-	if adapterSQL(kind) && kind != Kingbase {
+	// 只读的适配层数据库和只读 TiDB 在 Query 时走临时只读会话（不建 cl.sessions[sid]），导出必须对齐同一路径。
+	if (adapterSQL(kind) && kind != Kingbase) || (cl.Conn.ReadOnly && (adapterSQL(kind) || cl.isTiDB())) {
 		return cl.readOnlySQLExport(ctx, dbName, o, progress)
 	}
 	q := strings.TrimSpace(o.Query)
@@ -140,9 +143,63 @@ func (cl *Client) Export(ctx context.Context, dbName string, o ExportOptions, pr
 		}
 	}
 	start := time.Now()
-	tx, release, err := cl.readSession(ctx, dbName)
-	if err != nil {
-		return nil, cl.explain(err)
+	var (
+		qr          querier
+		release     func()
+		dropSession bool
+		err         error
+	)
+	if o.Session != "" {
+		if o.SessionRev == 0 {
+			return nil, errors.New("查询结果没有有效会话版本，请重新执行查询后再导出")
+		}
+		conn, sess, id, relSess, serr := cl.acquireExistingSessionRef(ctx, o.Session, dbName, o.SessionRev)
+		if serr != nil {
+			return nil, cl.explain(serr)
+		}
+		// 检查会话上是否存在未结束的显式/隐式事务，避免在未提交事务内误导出脏数据或触发驱动错误。
+		if inTx, txErr := cl.connInTransaction(ctx, conn); txErr != nil {
+			relSess()
+			if ctx.Err() != nil || isConnError(txErr) {
+				cl.dropSessionIf(o.Session, sess)
+			}
+			return nil, cl.explain(txErr)
+		} else if inTx {
+			relSess()
+			return nil, errors.New("当前查询会话存在未结束的事务，请先提交或回滚后再导出")
+		}
+		var stopCancel func() bool
+		if id != "" {
+			stopCancel = context.AfterFunc(ctx, func() { cl.stopStmt(dbName, id) })
+		}
+		qRead, rollback, txErr := cl.beginReadQueryErr(ctx, conn)
+		if txErr != nil {
+			if stopCancel != nil {
+				stopCancel()
+			}
+			relSess()
+			if ctx.Err() != nil || isConnError(txErr) {
+				cl.dropSessionIf(o.Session, sess)
+			}
+			return nil, cl.explain(txErr)
+		}
+		qr = qRead
+		release = func() {
+			rbErr := rollback()
+			if stopCancel != nil {
+				stopCancel()
+			}
+			drop := dropSession || rbErr != nil || ctx.Err() != nil
+			relSess()
+			if drop {
+				cl.dropSessionIf(o.Session, sess)
+			}
+		}
+	} else {
+		qr, release, err = cl.readSession(ctx, dbName)
+		if err != nil {
+			return nil, cl.explain(err)
+		}
 	}
 	defer release()
 	of, err := createOut(o.Out)
@@ -155,12 +212,15 @@ func (cl *Client) Export(ctx context.Context, dbName string, o ExportOptions, pr
 		if table == "" {
 			table = "导出"
 		}
-		n, err = cl.writeInserts(ctx, tx, of.w, q, args, TableName(kind, "", o.Schema, table), "", progress)
+		n, err = cl.writeInserts(ctx, qr, of.w, q, args, TableName(kind, "", o.Schema, table), "", progress)
 	} else {
-		n, err = writeCSV(ctx, tx, of.w, q, args, o.Format == "tsv", o.NullMarker, progress)
+		n, err = writeCSV(ctx, qr, of.w, q, args, o.Format == "tsv", o.NullMarker, progress)
 	}
 	if err != nil {
 		of.abort()
+		if o.Session != "" && (ctx.Err() != nil || isConnError(err)) {
+			dropSession = true
+		}
 		return nil, cl.explain(err)
 	}
 	size, err := of.finish()

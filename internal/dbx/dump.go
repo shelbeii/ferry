@@ -13,7 +13,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -21,15 +20,162 @@ import (
 
 // DumpOptions 导出成 SQL 文件：表结构，或表结构和数据（像 Navicat 的「转储 SQL 文件」）。
 type DumpOptions struct {
-	Out    string
-	Schema string   // PostgreSQL：只导出这个模式里的（Tables 为空时）
-	Tables []string // 为空时导出库（模式）里全部的表和视图，还有函数、存储过程、类型
-	Data   bool     // 也导出数据（INSERT）
-	Backup bool     // 自动命名的本地备份要求完整且禁止覆盖
+	Out           string
+	Schema        string   // PostgreSQL：只导出这个模式里的（Tables 为空时）
+	LiteralTables bool     // 对象树已经分开传模式和表名，不解析点号或引号
+	Tables        []string // 为空时导出库（模式）里全部的表和视图，还有函数、存储过程、类型
+	Data          bool     // 也导出数据（INSERT）
+	Backup        bool     // 自动命名的本地备份要求完整且禁止覆盖
 }
 
-// definer MySQL 视图、触发器、存储过程定义里的 DEFINER=`用户`@`主机`：导到别的服务器上时那个用户不一定有
-var definer = regexp.MustCompile("DEFINER=`[^`]*`@`[^`]*` ")
+// stripMySQLDefiner 仅剥离 MySQL CREATE [OR REPLACE] [ALGORITHM=...] DEFINER=... 语句头部的 DEFINER 子句
+// （含版本可执行注释 /*!50013 DEFINER=... */ 以及未加引号的 IP / 连字符 / 点分主机名与用户名），
+// 绝不改写视图、触发器、存储过程或函数正文中的字符串字面量与注释。
+func stripMySQLDefiner(def string) string {
+	toks := lexSQL(MySQL, def)
+	var sig []int
+	for idx, tok := range toks {
+		switch tok.Kind {
+		case tokSpace, tokLineComment:
+			continue
+		case tokBlockComment:
+			if tok.Executable {
+				sig = append(sig, idx)
+			}
+			continue
+		default:
+			sig = append(sig, idx)
+		}
+	}
+	if len(sig) < 2 || toks[sig[0]].Kind != tokWord || !strings.EqualFold(toks[sig[0]].Text, "CREATE") {
+		return def
+	}
+	for k := 1; k < len(sig); k++ {
+		tok := toks[sig[k]]
+		if tok.Kind == tokBlockComment && tok.Executable {
+			if stripped, changed := stripMySQLDefinerInExecComment(tok.Text); changed {
+				if stripped == "" {
+					cutEnd := tok.End
+					for cutEnd < len(def) && (def[cutEnd] == ' ' || def[cutEnd] == '\t') {
+						cutEnd++
+					}
+					return def[:tok.Start] + def[cutEnd:]
+				}
+				return def[:tok.Start] + stripped + def[tok.End:]
+			}
+			continue
+		}
+		if tok.Kind != tokWord {
+			continue
+		}
+		up := strings.ToUpper(tok.Text)
+		// 到达对象类型关键字后即为正文或对象名，停止查找
+		if up == "VIEW" || up == "TRIGGER" || up == "PROCEDURE" || up == "FUNCTION" || up == "EVENT" {
+			return def
+		}
+		if up != "DEFINER" {
+			continue
+		}
+		if start, end, ok := matchMySQLDefinerRange(def, toks, sig, k); ok {
+			for end < len(def) && (def[end] == ' ' || def[end] == '\t') {
+				end++
+			}
+			return def[:start] + def[end:]
+		}
+	}
+	return def
+}
+
+func stripMySQLDefinerInExecComment(comment string) (string, bool) {
+	if !strings.HasPrefix(comment, "/*!") || !strings.HasSuffix(comment, "*/") {
+		return comment, false
+	}
+	// 提取 /*!NNNNN 前缀与主体
+	i := 3
+	for i < len(comment)-2 && comment[i] >= '0' && comment[i] <= '9' {
+		i++
+	}
+	prefix := comment[:i]
+	body := comment[i : len(comment)-2]
+	toks := lexSQL(MySQL, body)
+	var sig []int
+	for idx, tok := range toks {
+		switch tok.Kind {
+		case tokSpace, tokLineComment, tokBlockComment:
+			continue
+		default:
+			sig = append(sig, idx)
+		}
+	}
+	for k := 0; k < len(sig); k++ {
+		tok := toks[sig[k]]
+		if tok.Kind != tokWord {
+			continue
+		}
+		up := strings.ToUpper(tok.Text)
+		if up == "VIEW" || up == "TRIGGER" || up == "PROCEDURE" || up == "FUNCTION" || up == "EVENT" {
+			return comment, false
+		}
+		if up != "DEFINER" {
+			continue
+		}
+		if start, end, ok := matchMySQLDefinerRange(body, toks, sig, k); ok {
+			for end < len(body) && (body[end] == ' ' || body[end] == '\t') {
+				end++
+			}
+			rest := strings.TrimSpace(body[:start] + body[end:])
+			if rest == "" {
+				return "", true
+			}
+			return prefix + " " + rest + " */", true
+		}
+	}
+	return comment, false
+}
+
+// matchMySQLDefinerRange 识别 DEFINER = CURRENT_USER[()] 或 DEFINER = user[@host]，
+// 完整吞并由多 token 组成的未加引号主机/用户名（如 127.0.0.1、my-host.local、app-user、::1、%）。
+func matchMySQLDefinerRange(src string, toks []sqlToken, sig []int, k int) (int, int, bool) {
+	if k+2 >= len(sig) || toks[sig[k+1]].Text != "=" {
+		return 0, 0, false
+	}
+	start := toks[sig[k]].Start
+	endIdx := k + 2
+	userTok := toks[sig[endIdx]]
+	if userTok.Kind == tokWord && strings.EqualFold(userTok.Text, "CURRENT_USER") {
+		if endIdx+2 < len(sig) && toks[sig[endIdx+1]].Text == "(" && toks[sig[endIdx+2]].Text == ")" {
+			endIdx += 2
+		}
+		return start, toks[sig[endIdx]].End, true
+	}
+	// 吞并 user：带引号占 1 个 token；未加引号则吞并连续无空白 token 直到 '@' 或空白/注释
+	if userTok.Kind != tokSingleQuote && userTok.Kind != tokIdentQuote {
+		for endIdx+1 < len(sig) {
+			cur := toks[sig[endIdx]]
+			nxt := toks[sig[endIdx+1]]
+			if nxt.Start != cur.End || nxt.Text == "@" || nxt.Text == ";" {
+				break
+			}
+			endIdx++
+		}
+	}
+	// 若后面紧跟（或隔空白跟）'@'，再吞并 host
+	if endIdx+2 < len(sig) && toks[sig[endIdx+1]].Text == "@" {
+		endIdx += 2
+		hostTok := toks[sig[endIdx]]
+		if hostTok.Kind != tokSingleQuote && hostTok.Kind != tokIdentQuote {
+			for endIdx+1 < len(sig) {
+				cur := toks[sig[endIdx]]
+				nxt := toks[sig[endIdx+1]]
+				if nxt.Start != cur.End || nxt.Text == ";" {
+					break
+				}
+				endIdx++
+			}
+		}
+	}
+	return start, toks[sig[endIdx]].End, true
+}
 
 // 多行一条 INSERT：最多这么多行、这么长
 const (
@@ -65,18 +211,12 @@ func (cl *Client) Dump(ctx context.Context, dbName string, o DumpOptions, progre
 	if err != nil {
 		return nil, err
 	}
-	want := map[string]bool{}
-	for _, t := range o.Tables {
-		want[t] = true
+	selected, err := resolveDumpNames(kind, o.Schema, o.Tables, all, o.LiteralTables, cl.databaseName(dbName))
+	if err != nil {
+		return nil, err
 	}
 	var tables, views []*TableInfo
-	for _, t := range all {
-		if postgresProtocol(kind) && o.Schema != "" && t.Schema != o.Schema {
-			continue
-		}
-		if len(want) > 0 && !want[t.Name] {
-			continue
-		}
+	for _, t := range selected {
 		ti, err := cl.TableInfo(ctx, dbName, t.Schema, t.Name)
 		if err != nil {
 			return nil, err
@@ -116,7 +256,7 @@ func (cl *Client) Dump(ctx context.Context, dbName string, o DumpOptions, progre
 	}
 	of.exclusive = o.Backup
 	dbName = cl.databaseName(dbName)
-	d := &dumper{cl: cl, ctx: ctx, tx: tx, w: of.w, kind: kind, db: dbName, whole: len(want) == 0, progress: progress}
+	d := &dumper{cl: cl, ctx: ctx, tx: tx, w: of.w, kind: kind, db: dbName, whole: len(o.Tables) == 0, progress: progress}
 	what := "结构"
 	if o.Data {
 		what = "结构和数据"
@@ -154,11 +294,27 @@ func (cl *Client) Dump(ctx context.Context, dbName string, o DumpOptions, progre
 
 func (d *dumper) mysql(tables, views []*TableInfo, data bool) error {
 	// 剥离 NO_BACKSLASH_ESCAPES，确保导出文件里的反斜杠转义字面量在还原时不被重复转义。
-	d.printf("SET NAMES utf8mb4;\nSET SESSION time_zone = '+00:00';\nSET SESSION sql_mode = CONCAT_WS(',', NULLIF(TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@session.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ',')), ''), 'NO_AUTO_VALUE_ON_ZERO');\nSET FOREIGN_KEY_CHECKS = 0;\n\n")
+	d.printf("SET NAMES utf8mb4;\nSET SESSION time_zone = '+00:00';\nSET SESSION sql_mode = CONCAT_WS(',', NULLIF(TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@session.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ',')), ''), 'NO_AUTO_VALUE_ON_ZERO');\n")
+	dropOrdered, hasCycle := mysqlTableDropOrder(tables)
+	if !hasCycle && len(dropOrdered) > 0 {
+		// 先在 FOREIGN_KEY_CHECKS 开启状态下按子表→父表逆依赖删表：
+		// 若库中存在备份外新增的子表外键引用被还原父表，MySQL 会在改写前立即报错，避免产生孤儿行。
+		d.printf("SET FOREIGN_KEY_CHECKS = 1;\n")
+		for _, ti := range dropOrdered {
+			d.printf("DROP TABLE IF EXISTS %s;\n", Quote(MySQL, ti.Name))
+		}
+		d.printf("SET FOREIGN_KEY_CHECKS = 0;\n\n")
+	} else {
+		d.printf("SET FOREIGN_KEY_CHECKS = 0;\n\n")
+	}
 	for _, ti := range tables {
 		name := Quote(MySQL, ti.Name)
 		d.section("表", ti.Name)
-		d.printf("DROP TABLE IF EXISTS %s;\n%s;\n\n", name, strings.TrimRight(strings.TrimSpace(ti.DDL), ";"))
+		if hasCycle {
+			d.printf("DROP TABLE IF EXISTS %s;\n%s;\n\n", name, strings.TrimRight(strings.TrimSpace(ti.DDL), ";"))
+		} else {
+			d.printf("%s;\n\n", strings.TrimRight(strings.TrimSpace(ti.DDL), ";"))
+		}
 		if data {
 			if err := d.data(ti, name, ""); err != nil {
 				return err
@@ -167,7 +323,7 @@ func (d *dumper) mysql(tables, views []*TableInfo, data bool) error {
 	}
 	for _, ti := range viewOrder(MySQL, views) {
 		d.section("视图", ti.Name)
-		ddl := definer.ReplaceAllString(strings.TrimRight(strings.TrimSpace(ti.DDL), ";"), "")
+		ddl := stripMySQLDefiner(strings.TrimRight(strings.TrimSpace(ti.DDL), ";"))
 		d.printf("DROP VIEW IF EXISTS %s;\n%s;\n\n", Quote(MySQL, ti.Name), ddl)
 	}
 	if d.whole {
@@ -180,6 +336,88 @@ func (d *dumper) mysql(tables, views []*TableInfo, data bool) error {
 	}
 	d.printf("SET FOREIGN_KEY_CHECKS = 1;\n")
 	return nil
+}
+
+// mysqlTableDropOrder 返回备份表内部的子表优先删除顺序；若备份表之间存在循环外键则返回 hasCycle=true。
+func mysqlTableDropOrder(tables []*TableInfo) ([]*TableInfo, bool) {
+	if len(tables) <= 1 {
+		return append([]*TableInfo(nil), tables...), false
+	}
+	byName := make(map[string]*TableInfo, len(tables))
+	byLower := make(map[string]*TableInfo, len(tables))
+	for _, t := range tables {
+		byName[t.Name] = t
+		byLower[strings.ToLower(t.Name)] = t
+	}
+	// parent -> children（删表时 child 必须先于 parent）
+	children := make(map[*TableInfo][]*TableInfo, len(tables))
+	for _, child := range tables {
+		for _, fk := range child.Foreign {
+			ref := parseMySQLFKRefTable(fk.Def)
+			if ref == "" {
+				continue
+			}
+			parent := byName[ref]
+			if parent == nil {
+				parent = byLower[strings.ToLower(ref)]
+			}
+			if parent != nil && parent != child {
+				children[parent] = append(children[parent], child)
+			}
+		}
+	}
+	var out []*TableInfo
+	state := make(map[*TableInfo]int, len(tables)) // 0=unvisited, 1=visiting, 2=done
+	hasCycle := false
+	var visit func(*TableInfo)
+	visit = func(t *TableInfo) {
+		if state[t] == 2 {
+			return
+		}
+		if state[t] == 1 {
+			hasCycle = true
+			return
+		}
+		state[t] = 1
+		for _, ch := range children[t] {
+			visit(ch)
+		}
+		state[t] = 2
+		out = append(out, t)
+	}
+	for _, t := range tables {
+		visit(t)
+	}
+	if hasCycle {
+		return nil, true
+	}
+	return out, false
+}
+
+func parseMySQLFKRefTable(def string) string {
+	toks := lexSQL(MySQL, def)
+	var sig []sqlToken
+	for _, tok := range toks {
+		if tok.Kind == tokSpace || tok.Kind == tokLineComment || tok.Kind == tokBlockComment {
+			continue
+		}
+		sig = append(sig, tok)
+	}
+	for i := 0; i+1 < len(sig); i++ {
+		if sig[i].Kind == tokWord && strings.EqualFold(sig[i].Text, "REFERENCES") {
+			name, ok := unquoteRestoreIdent(MySQL, sig[i+1])
+			if !ok {
+				return ""
+			}
+			if i+3 < len(sig) && sig[i+2].Text == "." {
+				if tbl, ok2 := unquoteRestoreIdent(MySQL, sig[i+3]); ok2 {
+					return tbl
+				}
+			}
+			return name
+		}
+	}
+	return ""
 }
 
 // mysqlRoutines 存储过程和函数。
@@ -274,13 +512,7 @@ func (d *dumper) mysqlTriggers(tables []*TableInfo) error {
 }
 
 func (d *dumper) mysqlDefinition(def string) string {
-	if !d.createOnly {
-		return definer.ReplaceAllString(def, "")
-	}
-	if span := definer.FindStringIndex(def); span != nil {
-		return def[:span[0]] + def[span[1]:]
-	}
-	return def
+	return stripMySQLDefiner(def)
 }
 
 // showCreate SHOW CREATE … 的结果里叫 col 的那一列。
@@ -319,7 +551,7 @@ type pgSeq struct {
 func (s pgSeq) reg() string { return TableName(Postgres, "", s.schema, s.name) }
 
 func (d *dumper) pg(tables, views []*TableInfo, data bool) error {
-	d.printf("SET client_encoding = 'UTF8';\nSET standard_conforming_strings = on;\nSET check_function_bodies = false;\nSET client_min_messages = warning;\n\n")
+	d.printf("SET client_encoding = 'UTF8';\nSET standard_conforming_strings = on;\nSET check_function_bodies = false;\nSET client_min_messages = warning;\nBEGIN;\n\n")
 	schemas := []string{}
 	seen := map[string]bool{}
 	for _, ti := range append(append([]*TableInfo{}, tables...), views...) {
@@ -334,13 +566,52 @@ func (d *dumper) pg(tables, views []*TableInfo, data bool) error {
 			d.printf("CREATE SCHEMA IF NOT EXISTS %s;\n", Quote(Postgres, s))
 		}
 	}
-	// 先删掉旧的（视图、表；CASCADE 连带依赖它们的）
-	d.printf("\n")
-	for _, ti := range views {
-		d.printf("DROP %s IF EXISTS %s CASCADE;\n", pgViewWord(ti), TableName(Postgres, "", ti.Schema, ti.Name))
+	// 全库备份中依赖被还原表/视图行类型的函数需先删除，避免非 CASCADE DROP TABLE/VIEW 误阻断自包含还原。
+	var preFuncs, postFuncs []pgFuncEntry
+	if d.whole {
+		tableSet := make(map[string]bool, len(tables)+len(views))
+		for _, ti := range append(append([]*TableInfo{}, tables...), views...) {
+			tableSet[ti.Schema+"\x00"+ti.Name] = true
+		}
+		for _, s := range schemas {
+			pre, post, err := d.collectPGFunctions(s, tableSet)
+			if err != nil {
+				return err
+			}
+			preFuncs = append(preFuncs, pre...)
+			postFuncs = append(postFuncs, post...)
+		}
 	}
-	for _, ti := range tables {
-		d.printf("DROP TABLE IF EXISTS %s CASCADE;\n", TableName(Postgres, "", ti.Schema, ti.Name))
+	// 按视图逆依赖顺序删视图、仅清理本次备份表自身的外键后再删表（不使用 CASCADE，防止静默删掉备份外新建的视图或外键）
+	d.printf("\n")
+	// 函数放到其引用的最后一个行类型之后，依赖该函数的视图之前。删除时严格反序。
+	orderedViews := viewOrder(Postgres, views)
+	funcsAt := pgRowFunctionsByView(postFuncs, orderedViews)
+	for i := len(orderedViews); i >= 0; i-- {
+		for _, fn := range funcsAt[i] {
+			kindWord := "FUNCTION"
+			if fn.kind == "p" {
+				kindWord = "PROCEDURE"
+			}
+			d.printf("DROP %s IF EXISTS %s(%s);\n", kindWord, TableName(Postgres, "", fn.schema, fn.name), fn.identityArgs)
+		}
+		if i > 0 {
+			ti := orderedViews[i-1]
+			d.printf("DROP %s IF EXISTS %s;\n", pgViewWord(ti), TableName(Postgres, "", ti.Schema, ti.Name))
+		}
+	}
+	if len(tables) > 0 {
+		var regLiterals []string
+		for _, ti := range tables {
+			regLiterals = append(regLiterals, fmt.Sprintf("(%s, %s)", Literal(Postgres, ti.Schema), Literal(Postgres, ti.Name)))
+		}
+		body := fmt.Sprintf(" DECLARE r record; BEGIN FOR r IN SELECT n.nspname, c.relname, con.conname FROM pg_constraint con JOIN pg_class c ON c.oid = con.conrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE con.contype = 'f' AND (n.nspname, c.relname) IN (%s) LOOP EXECUTE format('ALTER TABLE %%I.%%I DROP CONSTRAINT IF EXISTS %%I', r.nspname, r.relname, r.conname); END LOOP; END ",
+			strings.Join(regLiterals, ", "))
+		tag := pgDollarTag(body, "_ferry_fk_")
+		d.printf("DO %s%s%s;\n", tag, body, tag)
+		for _, ti := range tables {
+			d.printf("DROP TABLE IF EXISTS %s;\n", TableName(Postgres, "", ti.Schema, ti.Name))
+		}
 	}
 	d.printf("\n")
 
@@ -369,12 +640,9 @@ func (d *dumper) pg(tables, views []*TableInfo, data bool) error {
 	if len(seqs) > 0 {
 		d.printf("\n")
 	}
-	if d.whole {
-		for _, s := range schemas {
-			if err := d.pgFunctions(s); err != nil {
-				return err
-			}
-		}
+	for _, fn := range preFuncs {
+		d.section("函数", fn.schema+"."+fn.name)
+		d.printf("%s;\n\n", strings.TrimRight(strings.TrimSpace(fn.def), ";"))
 	}
 
 	for _, ti := range tables {
@@ -427,11 +695,107 @@ func (d *dumper) pg(tables, views []*TableInfo, data bool) error {
 		}
 	}
 	d.printf("\n")
-	for _, ti := range viewOrder(Postgres, views) {
-		d.section("视图", ti.Schema+"."+ti.Name)
-		d.printf("%s;\n\n", strings.TrimRight(strings.TrimSpace(ti.DDL), ";"))
+	for i, batch := range funcsAt {
+		for _, fn := range batch {
+			d.section("函数", fn.schema+"."+fn.name)
+			d.printf("%s;\n\n", strings.TrimRight(strings.TrimSpace(fn.def), ";"))
+		}
+		if i < len(orderedViews) {
+			ti := orderedViews[i]
+			d.section("视图", ti.Schema+"."+ti.Name)
+			d.printf("%s;\n\n", strings.TrimRight(strings.TrimSpace(ti.DDL), ";"))
+		}
 	}
-	return d.pgTriggers(append(append([]*TableInfo{}, tables...), views...))
+	if err := d.pgTriggers(append(append([]*TableInfo{}, tables...), views...)); err != nil {
+		return err
+	}
+	d.printf("COMMIT;\n")
+	return nil
+}
+
+func pgRowFunctionsByView(funcs []pgFuncEntry, views []*TableInfo) [][]pgFuncEntry {
+	after := make(map[string]int, len(views))
+	for i, v := range views {
+		after[v.Schema+"\x00"+v.Name] = i + 1
+	}
+	out := make([][]pgFuncEntry, len(views)+1)
+	for _, fn := range funcs {
+		i := 0
+		for _, dep := range fn.rowTypes {
+			i = max(i, after[dep])
+		}
+		out[i] = append(out[i], fn)
+	}
+	return out
+}
+
+type pgFuncEntry struct {
+	rowTypes     []string
+	schema       string
+	name         string
+	kind         string
+	identityArgs string
+	def          string
+}
+
+func pgDollarTag(body, base string) string {
+	tag := "$" + base + "$"
+	for i := 1; strings.Contains(body, tag); i++ {
+		tag = fmt.Sprintf("$%s%d$", base, i)
+	}
+	return tag
+}
+
+func (d *dumper) collectPGFunctions(schema string, tableSet map[string]bool) (pre, post []pgFuncEntry, err error) {
+	_, err = d.pgOptional("模式 "+schema+" 的函数", func() error {
+		q := `SELECT p.proname, p.prokind::text, pg_get_function_identity_arguments(p.oid), pg_get_functiondef(p.oid),
+			COALESCE((
+				SELECT string_agg(DISTINCT tn.nspname || chr(31) || tc.relname, chr(30))
+				FROM pg_depend dep
+				JOIN pg_type ty ON ty.oid = dep.refobjid AND dep.refclassid = 'pg_type'::regclass
+				LEFT JOIN pg_type elem ON elem.oid=ty.typelem AND elem.typarray=ty.oid
+				JOIN pg_class tc ON tc.oid = COALESCE(elem.typrelid,ty.typrelid)
+				JOIN pg_namespace tn ON tn.oid = tc.relnamespace
+				WHERE dep.objid = p.oid AND dep.classid = 'pg_proc'::regclass
+			), '')
+			FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+			WHERE n.nspname = $1 AND p.prokind IN ('f', 'p')
+			AND NOT EXISTS (SELECT 1 FROM pg_depend e WHERE e.objid = p.oid AND e.deptype = 'e')
+			ORDER BY p.proname, p.oid`
+		rows, qerr := d.tx.QueryContext(d.ctx, q, schema)
+		if qerr != nil {
+			return qerr
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var fn pgFuncEntry
+			var depTables string
+			fn.schema = schema
+			if serr := rows.Scan(&fn.name, &fn.kind, &fn.identityArgs, &fn.def, &depTables); serr != nil {
+				return serr
+			}
+			if d.createOnly && strings.HasPrefix(fn.def, "CREATE OR REPLACE ") {
+				fn.def = "CREATE " + strings.TrimPrefix(fn.def, "CREATE OR REPLACE ")
+			}
+			dependsOnBackedUp := false
+			if depTables != "" {
+				for _, entry := range strings.Split(depTables, "\x1e") {
+					s, t, ok := strings.Cut(entry, "\x1f")
+					if ok && tableSet[s+"\x00"+t] {
+						dependsOnBackedUp = true
+						fn.rowTypes = append(fn.rowTypes, s+"\x00"+t)
+					}
+				}
+			}
+			if dependsOnBackedUp {
+				post = append(post, fn)
+			} else {
+				pre = append(pre, fn)
+			}
+		}
+		return rows.Err()
+	})
+	return pre, post, err
 }
 
 func pgViewWord(ti *TableInfo) string {
@@ -459,7 +823,9 @@ func (d *dumper) pgEnums(schema string) error {
 		if d.createOnly {
 			d.printf("CREATE TYPE %s AS ENUM (%s);\n", reg, labels)
 		} else {
-			d.printf("DO $$ BEGIN CREATE TYPE %s AS ENUM (%s); EXCEPTION WHEN duplicate_object THEN NULL; END $$;\n", reg, labels)
+			body := fmt.Sprintf(" BEGIN CREATE TYPE %s AS ENUM (%s); EXCEPTION WHEN duplicate_object THEN NULL; END ", reg, labels)
+			tag := pgDollarTag(body, "_ferry_enum_")
+			d.printf("DO %s%s%s;\n", tag, body, tag)
 		}
 	}
 	return rows.Err()
@@ -536,60 +902,35 @@ func (d *dumper) pgOptional(label string, read func() error) (bool, error) {
 	return err == nil, nil
 }
 
-// pgFunctions 模式里的函数和存储过程（不含扩展带来的）。
-func (d *dumper) pgFunctions(schema string) error {
-	_, err := d.pgOptional("模式 "+schema+" 的函数", func() error { return d.readPGFunctions(schema) })
-	return err
-}
-
-func (d *dumper) readPGFunctions(schema string) error {
-	q := `SELECT p.proname, pg_get_functiondef(p.oid) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-		WHERE n.nspname = $1 AND p.prokind IN ('f', 'p')
-		AND NOT EXISTS (SELECT 1 FROM pg_depend e WHERE e.objid = p.oid AND e.deptype = 'e') ORDER BY p.proname`
-	rows, err := d.tx.QueryContext(d.ctx, q, schema)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	type fnDef struct {
-		name, def string
-	}
-	var defs []fnDef
-	for rows.Next() {
-		var name, def string
-		if err := rows.Scan(&name, &def); err != nil {
-			return err
-		}
-		if d.createOnly && strings.HasPrefix(def, "CREATE OR REPLACE ") {
-			def = "CREATE " + strings.TrimPrefix(def, "CREATE OR REPLACE ")
-		}
-		defs = append(defs, fnDef{name: name, def: def})
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	for _, fn := range defs {
-		d.section("函数", schema+"."+fn.name)
-		d.printf("%s;\n\n", strings.TrimRight(strings.TrimSpace(fn.def), ";"))
-	}
-	return nil
-}
-
-// pgTriggers 表和视图上的触发器（数据之后：导入时不触发）。
+// pgTriggers 表和视图上的触发器（数据之后：导入时不触发），完整保留 tgenabled 状态（禁用/ALWAYS/REPLICA）。
 func (d *dumper) pgTriggers(objs []*TableInfo) error {
 	for _, ti := range objs {
-		rows, err := d.tx.QueryContext(d.ctx, `SELECT pg_get_triggerdef(oid, true) FROM pg_trigger WHERE tgrelid = $1::regclass AND NOT tgisinternal ORDER BY tgname`,
-			TableName(Postgres, "", ti.Schema, ti.Name))
+		reg := TableName(Postgres, "", ti.Schema, ti.Name)
+		rows, err := d.tx.QueryContext(d.ctx, `SELECT tgname, pg_get_triggerdef(oid, true), tgenabled::text FROM pg_trigger WHERE tgrelid = $1::regclass AND NOT tgisinternal ORDER BY tgname`, reg)
 		if err != nil {
 			return err
 		}
 		for rows.Next() {
-			var def string
-			if err := rows.Scan(&def); err != nil {
+			var name, def, enabled string
+			if err := rows.Scan(&name, &def, &enabled); err != nil {
 				rows.Close()
 				return err
 			}
 			d.printf("%s;\n", def)
+			if ti.Type == "view" {
+				if enabled != "O" && enabled != "" {
+					d.notes = append(d.notes, fmt.Sprintf("视图 %s.%s 的触发器 %s 状态为 %s，无法通过 ALTER TABLE 恢复", ti.Schema, ti.Name, name, enabled))
+				}
+				continue
+			}
+			switch enabled {
+			case "D":
+				d.printf("ALTER TABLE %s DISABLE TRIGGER %s;\n", reg, Quote(Postgres, name))
+			case "A":
+				d.printf("ALTER TABLE %s ENABLE ALWAYS TRIGGER %s;\n", reg, Quote(Postgres, name))
+			case "R":
+				d.printf("ALTER TABLE %s ENABLE REPLICA TRIGGER %s;\n", reg, Quote(Postgres, name))
+			}
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
@@ -610,6 +951,56 @@ func (d *dumper) data(ti *TableInfo, name, extra string) error {
 		}
 	}
 	if len(cols) == 0 {
+		// 纯生成列表（及 PostgreSQL 合法的 0 列表）：仍需保留行数（PG 使用 DEFAULT VALUES，MySQL 使用 () VALUES ()）
+		if len(ti.Columns) == 0 && d.kind == MySQL {
+			return nil
+		}
+		var count int64
+		if err := d.tx.QueryRowContext(d.ctx, "SELECT COUNT(*) FROM "+TableName(d.kind, d.db, ti.Schema, ti.Name)).Scan(&count); err != nil {
+			return fmt.Errorf("导出 %s 的数据：%w", ti.Name, err)
+		}
+		if count <= 0 {
+			return nil
+		}
+		if d.progress != nil {
+			d.progress("正在导出 " + ti.Name + " 的数据")
+		}
+		if d.kind == MySQL {
+			var emitted int64
+			for rem := count; rem > 0; {
+				if err := d.ctx.Err(); err != nil {
+					return err
+				}
+				batch := min(rem, int64(insertRows))
+				d.printf("INSERT INTO %s () VALUES ", name)
+				for i := int64(0); i < batch; i++ {
+					if i > 0 {
+						d.printf(", ")
+					}
+					d.printf("()")
+				}
+				d.printf(";\n")
+				rem -= batch
+				emitted += batch
+				if d.progress != nil && emitted%100000 == 0 {
+					d.progress(fmt.Sprintf("正在导出 %s 的数据：%d 行", ti.Name, emitted))
+				}
+			}
+		} else {
+			for i := int64(0); i < count; i++ {
+				if i&1023 == 0 {
+					if err := d.ctx.Err(); err != nil {
+						return err
+					}
+				}
+				d.printf("INSERT INTO %s DEFAULT VALUES;\n", name)
+				if d.progress != nil && (i+1)%100000 == 0 {
+					d.progress(fmt.Sprintf("正在导出 %s 的数据：%d 行", ti.Name, i+1))
+				}
+			}
+		}
+		d.printf("\n")
+		d.rows += count
 		return nil
 	}
 	if d.progress != nil {
@@ -726,7 +1117,7 @@ func mentions(body, name string) bool {
 	}
 }
 
-// viewOrder 视图按依赖排：用到别的视图的放在后面（看定义里有没有那个视图的名字，宁可多排也不漏）。
+// viewOrder 视图按依赖排：用到别的视图的放在后面（仅扫描视图定义正文，排除物化视图末尾附加的索引语句）。
 func viewOrder(kind string, views []*TableInfo) []*TableInfo {
 	var out []*TableInfo
 	done := map[*TableInfo]bool{}
@@ -738,6 +1129,9 @@ func viewOrder(kind string, views []*TableInfo) []*TableInfo {
 		}
 		visiting[v] = true
 		body := v.DDL
+		if stmts := Split(kind, body); len(stmts) > 0 {
+			body = stmts[0]
+		}
 		if i := strings.Index(strings.ToUpper(body), " AS"); i >= 0 {
 			body = body[i:]
 		}
@@ -754,6 +1148,125 @@ func viewOrder(kind string, views []*TableInfo) []*TableInfo {
 		visit(v)
 	}
 	return out
+}
+
+// resolveDumpTables 按模式与名称精确解析 DumpOptions.Tables：
+// 支持模式限定名（schema.table），缺失项或跨模式同名歧义时在查询元数据前立即报错停止。
+func resolveDumpTables(kind, schemaFilter string, requested []string, all []Table) ([]Table, error) {
+	return resolveDumpNames(kind, schemaFilter, requested, all, false, "")
+}
+
+func resolveDumpNames(kind, schemaFilter string, requested []string, all []Table, literal bool, db string) ([]Table, error) {
+	candidates := make([]Table, 0, len(all))
+	for _, t := range all {
+		if postgresProtocol(kind) && schemaFilter != "" && t.Schema != schemaFilter {
+			continue
+		}
+		candidates = append(candidates, t)
+	}
+	if len(requested) == 0 {
+		return candidates, nil
+	}
+	var (
+		selected    []Table
+		selectedKey = map[string]bool{}
+		missing     []string
+		seenMissing = map[string]bool{}
+		ambiguous   []string
+	)
+	byName := make(map[string][]Table, len(candidates))
+	for _, t := range candidates {
+		byName[t.Name] = append(byName[t.Name], t)
+	}
+	for _, req := range requested {
+		if req == "" {
+			return nil, errors.New("要导出的表名不能为空")
+		}
+		// 对象树只使用完整原名。兼容旧 API 时先找原名，未命中再解析手输限定名。
+		matches := byName[req]
+		if !literal && len(matches) == 0 {
+			schema, name, qualified := splitDumpTableRef(kind, strings.TrimSpace(req))
+			for _, t := range byName[name] {
+				if !qualified || (postgresProtocol(kind) && t.Schema == schema) || (kind == MySQL && db == schema) {
+					matches = append(matches, t)
+				}
+			}
+		}
+		switch len(matches) {
+		case 0:
+			if !seenMissing[req] {
+				seenMissing[req] = true
+				missing = append(missing, req)
+			}
+		case 1:
+			m := matches[0]
+			key := m.Schema + "\x00" + m.Name
+			if !selectedKey[key] {
+				selectedKey[key] = true
+				selected = append(selected, m)
+			}
+		default:
+			var names []string
+			for _, m := range matches {
+				if m.Schema != "" {
+					names = append(names, m.Schema+"."+m.Name)
+				} else {
+					names = append(names, m.Name)
+				}
+			}
+			sort.Strings(names)
+			ambiguous = append(ambiguous, fmt.Sprintf("%s（匹配 %s）", req, strings.Join(names, "、")))
+		}
+	}
+	if len(ambiguous) > 0 {
+		return nil, fmt.Errorf("表名在多个模式中存在歧义，请指定模式或使用 模式.表名：%s", strings.Join(ambiguous, "；"))
+	}
+	if len(missing) > 0 {
+		return nil, fmt.Errorf("找不到要导出的表：%s", strings.Join(missing, "、"))
+	}
+	return selected, nil
+}
+
+func splitDumpTableRef(kind, ref string) (schema, name string, qualified bool) {
+	var toks []sqlToken
+	for _, tok := range lexSQL(kind, ref) {
+		if tok.Kind == tokSpace || tok.Kind == tokLineComment || tok.Kind == tokBlockComment {
+			continue
+		}
+		toks = append(toks, tok)
+	}
+	if len(toks) == 3 && toks[1].Text == "." {
+		s, ok1 := unquoteDumpRefIdent(toks[0])
+		n, ok2 := unquoteDumpRefIdent(toks[2])
+		if ok1 && ok2 && s != "" && n != "" {
+			return s, n, true
+		}
+	}
+	if len(toks) == 1 && toks[0].Kind == tokIdentQuote {
+		if n, ok := unquoteDumpRefIdent(toks[0]); ok && n != "" {
+			return "", n, false
+		}
+	}
+	return "", ref, false
+}
+
+func unquoteDumpRefIdent(tok sqlToken) (string, bool) {
+	switch tok.Kind {
+	case tokWord:
+		return tok.Text, true
+	case tokIdentQuote:
+		t := tok.Text
+		if len(t) < 2 {
+			return "", false
+		}
+		if t[0] == '"' {
+			return strings.ReplaceAll(t[1:len(t)-1], `""`, `"`), true
+		}
+		if t[0] == '`' {
+			return strings.ReplaceAll(t[1:len(t)-1], "``", "`"), true
+		}
+	}
+	return "", false
 }
 
 func checkDumpComplete(ctx context.Context, o DumpOptions, notes []string) error {

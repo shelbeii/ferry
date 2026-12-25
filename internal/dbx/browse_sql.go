@@ -123,8 +123,8 @@ func (cl *Client) readOnlySQLQuery(ctx context.Context, db, src string, o QueryO
 }
 
 func (cl *Client) readOnlySQLExport(ctx context.Context, dbName string, o ExportOptions, progress func(int64)) (*ExportResult, error) {
-	if o.Format != "" && o.Format != "csv" {
-		return nil, errors.New("这个连接支持导出为 CSV")
+	if o.Format != "" && o.Format != "csv" && o.Format != "tsv" {
+		return nil, errors.New("这个连接支持导出为 CSV/TSV")
 	}
 	kind := cl.Conn.Kind
 	if kind == SQLite {
@@ -148,9 +148,64 @@ func (cl *Client) readOnlySQLExport(ctx context.Context, dbName string, o Export
 		}
 		q = stmts[0]
 	}
-	qr, release, err := cl.readSession(ctx, dbName)
-	if err != nil {
-		return nil, err
+	var (
+		qr          querier
+		release     func()
+		dropSession bool
+		err         error
+	)
+	if o.Session != "" && !cl.Conn.ReadOnly {
+		if o.SessionRev == 0 {
+			return nil, fmt.Errorf("查询结果没有有效会话版本，请重新执行查询后再导出")
+		}
+		// 可写的 SQL Server / SQLite / ClickHouse / 达梦查询窗口同样维护了会话上下文（USE/SET SCHEMA/ATTACH/临时表），
+		// 导出必须严格复用原会话连接。
+		conn, sess, id, relSess, serr := cl.acquireExistingSessionRef(ctx, o.Session, dbName, o.SessionRev)
+		if serr != nil {
+			return nil, cl.explain(serr)
+		}
+		if inTx, txErr := cl.connInTransaction(ctx, conn); txErr != nil {
+			relSess()
+			if ctx.Err() != nil || isConnError(txErr) {
+				cl.dropSessionIf(o.Session, sess)
+			}
+			return nil, cl.explain(txErr)
+		} else if inTx {
+			relSess()
+			return nil, errors.New("当前查询会话存在未结束的事务，请先提交或回滚后再导出")
+		}
+		var stopCancel func() bool
+		if id != "" {
+			stopCancel = context.AfterFunc(ctx, func() { cl.stopStmt(dbName, id) })
+		}
+		qRead, rollback, txErr := cl.beginReadQueryErr(ctx, conn)
+		if txErr != nil {
+			if stopCancel != nil {
+				stopCancel()
+			}
+			relSess()
+			if ctx.Err() != nil || isConnError(txErr) {
+				cl.dropSessionIf(o.Session, sess)
+			}
+			return nil, cl.explain(txErr)
+		}
+		qr = qRead
+		release = func() {
+			rbErr := rollback()
+			if stopCancel != nil {
+				stopCancel()
+			}
+			drop := dropSession || rbErr != nil || ctx.Err() != nil
+			relSess()
+			if drop {
+				cl.dropSessionIf(o.Session, sess)
+			}
+		}
+	} else {
+		qr, release, err = cl.readSession(ctx, dbName)
+		if err != nil {
+			return nil, err
+		}
 	}
 	defer release()
 	start := time.Now()
@@ -159,8 +214,11 @@ func (cl *Client) readOnlySQLExport(ctx context.Context, dbName string, o Export
 		return nil, err
 	}
 	defer f.abort()
-	n, err := writeCSV(ctx, qr, f.w, q, nil, false, o.NullMarker, progress)
+	n, err := writeCSV(ctx, qr, f.w, q, nil, o.Format == "tsv", o.NullMarker, progress)
 	if err != nil {
+		if o.Session != "" && !cl.Conn.ReadOnly && (ctx.Err() != nil || isConnError(err)) {
+			dropSession = true
+		}
 		return nil, cl.explain(err)
 	}
 	if err := ctx.Err(); err != nil {
@@ -195,9 +253,17 @@ func (cl *Client) readSession(ctx context.Context, db string) (querier, func(), 
 }
 
 func (cl *Client) beginReadQuery(ctx context.Context, conn *sql.Conn) (querier, func(), error) {
+	q, rb, err := cl.beginReadQueryErr(ctx, conn)
+	if err != nil {
+		return nil, nil, err
+	}
+	return q, func() { _ = rb() }, nil
+}
+
+func (cl *Client) beginReadQueryErr(ctx context.Context, conn *sql.Conn) (querier, func() error, error) {
 	switch cl.Conn.Kind {
 	case SQLServer, SQLite, ClickHouse:
-		return conn, func() {}, nil
+		return conn, func() error { return nil }, nil
 	case Dameng:
 		// dm@v1.8.23 驱动在回滚后未复位本地 ReadOnly 缓存，显式通过存储过程开启会话只读。
 		if _, err := conn.ExecContext(ctx, "SP_SET_SESSION_READONLY(1)"); err != nil {
@@ -208,17 +274,26 @@ func (cl *Client) beginReadQuery(ctx context.Context, conn *sql.Conn) (querier, 
 			_, _ = conn.ExecContext(context.Background(), "SP_SET_SESSION_READONLY(0)")
 			return nil, nil, err
 		}
-		return tx, func() {
-			tx.Rollback()
-			_, _ = conn.ExecContext(context.Background(), "SP_SET_SESSION_READONLY(0)")
+		return tx, func() error {
+			err1 := tx.Rollback()
+			_, err2 := conn.ExecContext(context.Background(), "SP_SET_SESSION_READONLY(0)")
+			if err1 != nil && !errors.Is(err1, sql.ErrTxDone) {
+				return err1
+			}
+			return err2
 		}, nil
 	}
 	if cl.isTiDB() {
-		return conn, func() {}, nil
+		return conn, func() error { return nil }, nil
 	}
 	tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, nil, err
 	}
-	return tx, func() { tx.Rollback() }, nil
+	return tx, func() error {
+		if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+			return err
+		}
+		return nil
+	}, nil
 }

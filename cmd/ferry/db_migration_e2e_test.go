@@ -670,18 +670,19 @@ func testDatabaseMigration(t *testing.T, name, addr string) {
 		checkMigrationValue(t, restoreConn, "SELECT label FROM copy_e2e WHERE id=1", "O'Brien")
 		checkMigrationValue(t, restoreConn, "SELECT label FROM copy_e2e WHERE id=2", "中文")
 		for _, keepGoing := range []bool{false, true} {
-			if err := os.WriteFile(copyFile, []byte("SELECT 1;\nCOPY copy_e2e FROM stdin;\n3\tprivate_copy_marker\n"), 0600); err != nil {
+			if err := os.WriteFile(copyFile, []byte("INSERT INTO copy_e2e VALUES (99, 'must_not_run');\nCOPY copy_e2e FROM stdin;\n3\tprivate_copy_marker\n"), 0600); err != nil {
 				t.Fatal(err)
 			}
 			importEnv["FERRY_DB_REQ"] = migrationJSON(map[string]any{"file": copyFile, "continue": keepGoing})
 			failed := s.do([]string{"db", "import-sql", dest.ID, restoreDB}, importEnv, "")
 			wantError(failed, `COPY 数据缺少结束标记 \.`)
 			var detail struct {
-				StopReason                                 string
+				Kind, Phase, StopReason                    string
 				LastSuccessfulStatement, Attempted, Failed int
 			}
-			if json.Unmarshal(failed.ErrorDetail, &detail) != nil || detail.StopReason != "copy-end" || detail.LastSuccessfulStatement != 1 || detail.Attempted != 2 || detail.Failed != 1 || strings.Contains(strings.Join(failed.Logs, " "), "private_copy_marker") {
-				t.Fatalf("COPY 中止状态错误或泄露数据：%s", failed.ErrorDetail)
+			leaked := strings.Join(failed.Logs, " ") + failed.Error + string(failed.ErrorDetail)
+			if json.Unmarshal(failed.ErrorDetail, &detail) != nil || detail.Kind != "sql-import-stopped" || detail.Phase != "SQL 预检" || detail.StopReason != "copy-end" || detail.LastSuccessfulStatement != 0 || detail.Attempted != 0 || detail.Failed != 0 || strings.Contains(leaked, "private_copy_marker") || strings.Contains(leaked, "must_not_run") {
+				t.Fatalf("COPY 预检中止状态错误或泄露数据：err=%s detail=%s", failed.Error, failed.ErrorDetail)
 			}
 			checkMigrationValue(t, restoreConn, "SELECT count(*) FROM copy_e2e", "2")
 		}

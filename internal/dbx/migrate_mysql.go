@@ -44,7 +44,7 @@ func migrateMySQL(ctx context.Context, sc, dc *sql.Conn, src *Client, srcDB stri
 			return fail(err)
 		}
 	}
-	objects, err := mySQLMigrationObjects(ctx, source, srcDB, o, p)
+	objects, err := mySQLMigrationObjects(ctx, source, dc, srcDB, o, p)
 	if err != nil {
 		return fail(err)
 	}
@@ -57,20 +57,34 @@ func migrateMySQL(ctx context.Context, sc, dc *sql.Conn, src *Client, srcDB stri
 		}
 		toCopy = append(toCopy, t)
 	}
+	if !o.DataOnly {
+		if err := checkMySQLForeignOwners(ctx, dc, srcDB, o.TargetDB, p.checks); err != nil {
+			return fail(err)
+		}
+	}
 	var foreign []string
 	result.Phase = "建表"
 	progress.step("准备目标表")
 	for _, t := range p.checks {
-		if !t.Create {
+		if t.Create {
+			result.Table = &t.MigrationTable
+			ddl, constraints := mySQLMigrationTableDDL(t.source)
+			if _, err := dc.ExecContext(ctx, mysqlMigrationSchemaName(ddl, srcDB, o.TargetDB)); err != nil {
+				return fail(fmt.Errorf("%s：%w", t.String(), err))
+			}
+			result.Created = append(result.Created, t.MigrationTable)
+			foreign = append(foreign, constraints...)
 			continue
 		}
-		result.Table = &t.MigrationTable
-		ddl, constraints := mySQLMigrationTableDDL(t.source)
-		if _, err := dc.ExecContext(ctx, mysqlMigrationSchemaName(ddl, srcDB, o.TargetDB)); err != nil {
-			return fail(fmt.Errorf("%s：%w", t.String(), err))
+		if o.DataOnly {
+			continue
 		}
-		result.Created = append(result.Created, t.MigrationTable)
-		foreign = append(foreign, constraints...)
+		// 目标表已存在（例如上次串行/并行迁移中途失败遗留的无外键表，含跳过表）：先比对结构差异，再补齐缺失外键。
+		missingFKs, conflicts := mySQLCompareExistingTable(t.source, t.target, srcDB, o.TargetDB)
+		if len(conflicts) > 0 {
+			return fail(fmt.Errorf("目标表 %s 的约束或索引与源表存在不明确差异，已中止以免改写已有结构：%s", t.String(), strings.Join(conflicts, "；")))
+		}
+		foreign = append(foreign, missingFKs...)
 	}
 	count := progress.counter()
 	canParallel := o.Concurrency > 1 && len(toCopy) > 1 && !hasExistingTableDeps(toCopy)
@@ -94,7 +108,28 @@ func migrateMySQL(ctx context.Context, sc, dc *sql.Conn, src *Client, srcDB stri
 	result.Phase, result.Table = "恢复外键和其他对象", nil
 	progress.step("恢复外键和其他对象")
 	ignoreExists := o.IfExists == "skip" || o.IfExists == "replace"
-	for _, stmt := range append(foreign, objects...) {
+	for _, stmt := range foreign {
+		if _, err := dc.ExecContext(ctx, mysqlMigrationSchemaName(stmt, srcDB, o.TargetDB)); err != nil {
+			return fail(fmt.Errorf("恢复外键失败：%w", err))
+		}
+	}
+	if !o.DataOnly {
+		for _, t := range p.checks {
+			_, want := mySQLTableKeyLines(t.source)
+			if len(want) == 0 {
+				continue
+			}
+			ddl, err := mysqlShowCreate(ctx, dc, "SHOW CREATE TABLE "+Quote(MySQL, t.Name))
+			if err != nil {
+				return fail(err)
+			}
+			missing, conflicts := mySQLCompareExistingTable(t.source, &TableInfo{Name: t.Name, DDL: ddl}, srcDB, o.TargetDB)
+			if len(missing) > 0 || len(conflicts) > 0 {
+				return fail(fmt.Errorf("目标表 %s 外键复核失败，缺少 %d 项，冲突 %v", t.Name, len(missing), conflicts))
+			}
+		}
+	}
+	for _, stmt := range objects {
 		if _, err := dc.ExecContext(ctx, mysqlMigrationSchemaName(stmt, srcDB, o.TargetDB)); err != nil {
 			if ignoreExists && isMySQLAlreadyExists(err) {
 				continue
@@ -106,6 +141,41 @@ func migrateMySQL(ctx context.Context, sc, dc *sql.Conn, src *Client, srcDB stri
 	return result, nil
 }
 
+// MySQL 外键名在库级唯一，必须在建表和覆盖已有数据之前检查归属。
+func checkMySQLForeignOwners(ctx context.Context, dc *sql.Conn, srcDB, db string, checks []migrationTableCheck) error {
+	wanted := map[string]string{}
+	for _, t := range checks {
+		_, keys := mySQLTableKeyLines(t.source)
+		if !t.Create {
+			keys, _ = mySQLCompareExistingTable(t.source, t.target, srcDB, db)
+		}
+		for _, key := range keys {
+			name, _ := mySQLFKSignature(key)
+			if name != "" {
+				wanted[strings.ToLower(name)] = t.Name
+			}
+		}
+	}
+	if len(wanted) == 0 {
+		return nil
+	}
+	rows, err := dc.QueryContext(ctx, `SELECT CONSTRAINT_NAME,TABLE_NAME FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA=?`, db)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name, owner string
+		if err := rows.Scan(&name, &owner); err != nil {
+			return err
+		}
+		if table, ok := wanted[strings.ToLower(name)]; ok {
+			return fmt.Errorf("目标库外键名 %s 已被表 %s 占用，无法为 %s 恢复外键", name, owner, table)
+		}
+	}
+	return rows.Err()
+}
+
 func hasExistingTableDeps(checks []migrationTableCheck) bool {
 	in := make(map[MigrationTable]bool, len(checks))
 	for _, t := range checks {
@@ -115,7 +185,7 @@ func hasExistingTableDeps(checks []migrationTableCheck) bool {
 		if t.Create {
 			continue
 		}
-		for _, dep := range t.depends {
+		for _, dep := range t.existingDepends {
 			if in[dep] {
 				return true
 			}
@@ -130,10 +200,47 @@ func isMySQLAlreadyExists(err error) bool {
 		return false
 	}
 	switch me.Number {
-	case 1050, 1061, 1304, 1359, 1826: // table/view/key/routine/trigger/fk already exists
+	case 1022, 1050, 1061, 1304, 1359, 1826: // dup_key/table/view/key/routine/trigger/fk already exists
 		return true
 	}
 	return false
+}
+
+func (p *MigrationPlan) checkMySQLReplaceForeignKeys(ctx context.Context, dst *sql.DB, targetDB string) error {
+	replacing := map[string]bool{}
+	covered := map[string]bool{}
+	for _, c := range p.checks {
+		if c.Replace {
+			replacing[c.Name] = true
+		}
+		if !c.Skip {
+			covered[c.Name] = true
+		}
+	}
+	if len(replacing) == 0 || targetDB == "" {
+		return nil
+	}
+	rows, err := dst.QueryContext(ctx, `SELECT DISTINCT TABLE_SCHEMA, TABLE_NAME, REFERENCED_TABLE_NAME
+		FROM information_schema.KEY_COLUMN_USAGE
+		WHERE REFERENCED_TABLE_SCHEMA = ? AND REFERENCED_TABLE_NAME IS NOT NULL`, targetDB)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var childSchema, childTable, parentTable string
+		if err := rows.Scan(&childSchema, &childTable, &parentTable); err != nil {
+			return err
+		}
+		if replacing[parentTable] && !(childSchema == targetDB && covered[childTable]) {
+			ref := childTable
+			if childSchema != targetDB {
+				ref = childSchema + "." + childTable
+			}
+			return fmt.Errorf("目标表 %s 存在未纳入覆盖的外键引用表 %s，覆盖清空会破坏外键一致性并产生孤儿行，请一并覆盖或改用跳过模式", parentTable, ref)
+		}
+	}
+	return rows.Err()
 }
 
 func mySQLMigrationParallel(ctx context.Context, src *Client, srcDB string, dst *Client, o MigrationOptions, method string, toCopy []migrationTableCheck, result *MigrationResult, progress *migrationProgress, count *migrationCounter) error {
@@ -259,7 +366,138 @@ func mySQLMigrationTableDDL(t *TableInfo) (string, []string) {
 	return strings.Join(kept, "\n"), foreign
 }
 
-func mySQLMigrationObjects(ctx context.Context, source *sql.Tx, db string, o MigrationOptions, p *MigrationPlan) ([]string, error) {
+func mySQLFKSignature(alterStmt string) (name, body string) {
+	idx := strings.Index(alterStmt, " ADD CONSTRAINT ")
+	if idx < 0 {
+		return "", strings.TrimSpace(alterStmt)
+	}
+	rest := alterStmt[idx+len(" ADD CONSTRAINT "):]
+	fkIdx := strings.Index(rest, " FOREIGN KEY (")
+	if fkIdx < 0 {
+		return "", strings.TrimSpace(rest)
+	}
+	name = strings.Trim(strings.TrimSpace(rest[:fkIdx]), "`")
+	body = strings.Join(strings.Fields(rest[fkIdx:]), " ")
+	return name, body
+}
+
+func mySQLTableKeyLines(t *TableInfo) (nonFK []string, fks []string) {
+	if t == nil {
+		return nil, nil
+	}
+	for _, line := range strings.Split(t.DDL, "\n") {
+		d := strings.TrimSuffix(strings.TrimSpace(line), ",")
+		switch {
+		case strings.HasPrefix(d, "CONSTRAINT ") && strings.Contains(d, " FOREIGN KEY ("):
+			fks = append(fks, "ALTER TABLE "+Quote(MySQL, t.Name)+" ADD "+d)
+		case strings.HasPrefix(d, "PRIMARY KEY "),
+			strings.HasPrefix(d, "UNIQUE KEY "),
+			strings.HasPrefix(d, "KEY "),
+			strings.HasPrefix(d, "FULLTEXT KEY "),
+			strings.HasPrefix(d, "SPATIAL KEY "),
+			strings.HasPrefix(d, "CONSTRAINT "):
+			nonFK = append(nonFK, strings.Join(strings.Fields(d), " "))
+		}
+	}
+	return nonFK, fks
+}
+
+// mySQLFKCols 提取 FOREIGN KEY (`c1`, `c2`) 中的括号列清单（归一化小写）。
+func mySQLFKCols(alterStmt string) string {
+	idx := strings.Index(alterStmt, " FOREIGN KEY (")
+	if idx < 0 {
+		return ""
+	}
+	rest := alterStmt[idx+len(" FOREIGN KEY "):]
+	end := strings.IndexByte(rest, ')')
+	if end < 0 {
+		return ""
+	}
+	return strings.ToLower(strings.Join(strings.Fields(rest[:end+1]), " "))
+}
+
+// mySQLCompareExistingTable 比较已有目标表与源表的约束与索引：
+// 非外键约束/索引差异、外键同名异义或目标表额外外键视为不明确冲突；仅缺失源表外键（含 InnoDB 随外键自动生成的同名支撑 KEY）允许自动补齐。
+func mySQLCompareExistingTable(src, dst *TableInfo, srcDB, targetDB string) (missingFKs []string, conflicts []string) {
+	if src == nil {
+		return nil, nil
+	}
+	srcNonFK, srcFKs := mySQLTableKeyLines(src)
+	dstNonFK, dstFKs := mySQLTableKeyLines(dst)
+
+	dstByName := make(map[string]string, len(dstFKs))
+	dstByBody := make(map[string]string, len(dstFKs))
+	matchedDstFK := make(map[string]bool, len(dstFKs))
+	for _, fk := range dstFKs {
+		name, body := mySQLFKSignature(fk)
+		lowName, lowBody := strings.ToLower(name), strings.ToLower(body)
+		if lowName != "" {
+			dstByName[lowName] = lowBody
+		}
+		if lowBody != "" {
+			dstByBody[lowBody] = lowName
+		}
+	}
+	// 记录本次将自动补齐的外键对应的隐式支撑索引签名：KEY `<fkName>` (<fkCols>)
+	autoFKKeys := map[string]bool{}
+	for _, fk := range srcFKs {
+		rewritten := mysqlMigrationSchemaName(fk, srcDB, targetDB)
+		name, body := mySQLFKSignature(rewritten)
+		lowName, lowBody := strings.ToLower(name), strings.ToLower(body)
+		if dBody, ok := dstByName[lowName]; ok && lowName != "" {
+			matchedDstFK[lowName] = true
+			if dBody != lowBody {
+				conflicts = append(conflicts, fmt.Sprintf("外键 %s 定义不一致", name))
+			}
+			continue
+		}
+		if dName, ok := dstByBody[lowBody]; ok && lowBody != "" {
+			matchedDstFK[dName] = true
+			continue
+		}
+		missingFKs = append(missingFKs, fk)
+		if lowName != "" {
+			if cols := mySQLFKCols(rewritten); cols != "" {
+				autoFKKeys["key `"+lowName+"` "+cols] = true
+			}
+		}
+	}
+	for _, fk := range dstFKs {
+		name, _ := mySQLFKSignature(fk)
+		lowName := strings.ToLower(name)
+		if !matchedDstFK[lowName] {
+			conflicts = append(conflicts, fmt.Sprintf("目标表存在源表没有的外键 %s", name))
+		}
+	}
+
+	srcNonFKSet := make(map[string]bool, len(srcNonFK))
+	for _, k := range srcNonFK {
+		srcNonFKSet[strings.ToLower(mysqlMigrationSchemaName(k, srcDB, targetDB))] = true
+	}
+	dstNonFKSet := make(map[string]bool, len(dstNonFK))
+	for _, k := range dstNonFK {
+		dstNonFKSet[strings.ToLower(k)] = true
+	}
+	for _, k := range srcNonFK {
+		norm := strings.ToLower(mysqlMigrationSchemaName(k, srcDB, targetDB))
+		if !dstNonFKSet[norm] && !autoFKKeys[norm] {
+			conflicts = append(conflicts, "目标表缺少或不一致的索引/约束："+k)
+		}
+	}
+	for _, k := range dstNonFK {
+		if !srcNonFKSet[strings.ToLower(k)] {
+			conflicts = append(conflicts, "目标表存在源表没有的索引/约束："+k)
+		}
+	}
+	return missingFKs, conflicts
+}
+
+func mySQLMigrationMissingFKs(src, dst *TableInfo, srcDB, targetDB string) []string {
+	missing, _ := mySQLCompareExistingTable(src, dst, srcDB, targetDB)
+	return missing
+}
+
+func mySQLMigrationObjects(ctx context.Context, source *sql.Tx, dst migrationQueryer, db string, o MigrationOptions, p *MigrationPlan) ([]string, error) {
 	if !o.Whole {
 		return nil, nil
 	}
@@ -271,7 +509,19 @@ func mySQLMigrationObjects(ctx context.Context, source *sql.Tx, db string, o Mig
 	for _, view := range viewOrder(MySQL, p.views) {
 		d.printf("%s;\n", d.mysqlDefinition(strings.TrimRight(strings.TrimSpace(view.DDL), ";")))
 	}
-	if err := d.mysqlTriggers(migrationActiveTables(p)); err != nil {
+	triggerTables := migrationActiveTables(p)
+	if !o.DataOnly && dst != nil {
+		for _, t := range p.checks {
+			if !t.Skip {
+				continue
+			}
+			// 重试跳过非空表时，若目标表上没有触发器（上次迁移在后置步骤前中断），仍需补齐源表触发器。
+			if err := migrationExistingTriggers(ctx, dst, MySQL, o.TargetDB, t.MigrationTable); err == nil {
+				triggerTables = append(triggerTables, t.source)
+			}
+		}
+	}
+	if err := d.mysqlTriggers(triggerTables); err != nil {
 		return nil, err
 	}
 	return Split(MySQL, script.String()), migrationNotes(d)
@@ -404,7 +654,71 @@ func mySQLMigrationTable(ctx context.Context, src *sql.Tx, dc *sql.Conn, table *
 	key := migrationTableID(table)
 	cols := mySQLMigrationColumns(table)
 	if len(cols) == 0 {
-		return 0, fmt.Errorf("表 %s 没有可写入的列", key.String())
+		// 纯生成列表（无普通写入列）：按行数用 INSERT INTO ... () VALUES (), ... 迁移以保留行数。
+		var rowCount int64
+		if err := src.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+key.sqlName(MySQL)).Scan(&rowCount); err != nil {
+			return 0, err
+		}
+		var resetFK bool
+		defer func() {
+			if resetFK {
+				resetCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				_, _ = dc.ExecContext(resetCtx, "SET SESSION FOREIGN_KEY_CHECKS = 1")
+			}
+		}()
+		target, err := dc.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
+		if err != nil {
+			return 0, err
+		}
+		defer target.Rollback()
+		if err := migrationExistingTriggers(ctx, target, MySQL, targetDB, key); err != nil {
+			return 0, err
+		}
+		if replace {
+			if _, err := target.ExecContext(ctx, "SET SESSION FOREIGN_KEY_CHECKS = 0"); err != nil {
+				return 0, err
+			}
+			resetFK = true
+			if _, err := target.ExecContext(ctx, "DELETE FROM "+key.sqlName(MySQL)); err != nil {
+				return 0, err
+			}
+		} else {
+			hasRows, err := migrationTableHasRows(ctx, target, key, MySQL, false)
+			if err != nil {
+				return 0, err
+			}
+			if hasRows {
+				return 0, fmt.Errorf("目标表 %s 已有数据，迁移不会覆盖", key.String())
+			}
+		}
+		for rem := rowCount; rem > 0; {
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
+			batch := min(rem, int64(insertRows))
+			var b strings.Builder
+			b.WriteString("INSERT INTO ")
+			b.WriteString(key.sqlName(MySQL))
+			b.WriteString(" () VALUES ")
+			for i := int64(0); i < batch; i++ {
+				if i > 0 {
+					b.WriteString(", ")
+				}
+				b.WriteString("()")
+			}
+			if _, err := target.ExecContext(ctx, b.String()); err != nil {
+				return 0, err
+			}
+			rem -= batch
+			if count != nil {
+				count.add(int(batch))
+			}
+		}
+		if err := target.Commit(); err != nil {
+			return 0, err
+		}
+		return rowCount, nil
 	}
 	read := make([]string, len(cols))
 	for i, c := range cols {

@@ -122,7 +122,7 @@ func (cl *Client) RoutineDef(ctx context.Context, dbName string, r RoutineRef) (
 		if err != nil {
 			return "", err
 		}
-		return definer.ReplaceAllString(def, ""), nil
+		return stripMySQLDefiner(def), nil
 	}
 	if r.OID == 0 {
 		return "", errors.New("没有指定是哪个函数")
@@ -240,7 +240,7 @@ func (cl *Client) SaveRoutine(ctx context.Context, dbName string, old *RoutineRe
 		err = cl.explain(err)
 		// 建回原来的：先按原样（带 DEFINER），没权限时去掉 DEFINER（建成当前用户的）
 		if _, e2 := conn.ExecContext(ctx, prev); e2 != nil {
-			if _, e3 := conn.ExecContext(ctx, definer.ReplaceAllString(prev, "")); e3 != nil {
+			if _, e3 := conn.ExecContext(ctx, stripMySQLDefiner(prev)); e3 != nil {
 				return fmt.Errorf("%w\n\n原来的 %s 已经删了，也没能建回去（%v）。原来的定义：\n%s", err, old.Name, e3, prev)
 			}
 		}

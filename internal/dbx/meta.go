@@ -306,6 +306,8 @@ type TableInfo struct {
 	PKName    string    `json:"pkName,omitempty"` // PostgreSQL 主键约束名
 	DDL       string    `json:"ddl"`
 	Triggers  []Trigger `json:"triggers,omitempty"` // 表（或视图）上的触发器
+	// pkDef PostgreSQL pg_get_constraintdef 完整主键定义（保留 INCLUDE / DEFERRABLE）
+	pkDef string
 	// checks PostgreSQL 的检查约束（导出时不带外键重新拼建表语句用）
 	checks []string
 }
@@ -399,7 +401,7 @@ func baseType(t string) string {
 	return t
 }
 
-func mysqlShowCreate(ctx context.Context, db *sql.DB, q string) (string, error) {
+func mysqlShowCreate(ctx context.Context, db querier, q string) (string, error) {
 	rows, err := db.QueryContext(ctx, q)
 	if err != nil {
 		return "", err
@@ -643,10 +645,12 @@ func pgTable(ctx context.Context, db *sql.DB, schema, table string) (*TableInfo,
 		kind       string
 		comment    sql.NullString
 		viewDef    sql.NullString
+		relOpts    sql.NullString
 		cols       []ColumnInfo
 		indexes    []IndexInfo
 		primaryKey []string
 		pkName     string
+		pkDef      string
 		foreign    []ForeignKey
 		checks     []string
 		errMeta    error
@@ -659,8 +663,9 @@ func pgTable(ctx context.Context, db *sql.DB, schema, table string) (*TableInfo,
 	go func() {
 		defer wg.Done()
 		errMeta = db.QueryRowContext(ctx, `SELECT c.relkind::text, obj_description(c.oid, 'pg_class'),
-				CASE WHEN c.relkind IN ('v', 'm') THEN pg_get_viewdef(c.oid, true) ELSE '' END
-			FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2`, schema, table).Scan(&kind, &comment, &viewDef)
+				CASE WHEN c.relkind IN ('v', 'm') THEN pg_get_viewdef(c.oid, true) ELSE '' END,
+				COALESCE(array_to_string(c.reloptions, chr(31)), '')
+			FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2`, schema, table).Scan(&kind, &comment, &viewDef, &relOpts)
 	}()
 	go func() {
 		defer wg.Done()
@@ -710,11 +715,11 @@ func pgTable(ctx context.Context, db *sql.DB, schema, table string) (*TableInfo,
 	go func() {
 		defer wg.Done()
 		irows, err := db.QueryContext(ctx, `SELECT i.relname, ix.indisunique, ix.indisprimary, am.amname, pg_get_indexdef(ix.indexrelid),
-				array_to_string(ARRAY(SELECT pg_get_indexdef(ix.indexrelid, k + 1, true) FROM generate_subscripts(ix.indkey, 1) k ORDER BY k), chr(31)),
-				ix.indexprs IS NOT NULL OR ix.indpred IS NOT NULL,
+				array_to_string(ARRAY(SELECT pg_get_indexdef(ix.indexrelid, k, true) FROM generate_series(1, ix.indnkeyatts) k ORDER BY k), chr(31)),
+				ix.indexprs IS NOT NULL OR ix.indpred IS NOT NULL OR ix.indnatts > ix.indnkeyatts,
 				(SELECT conname FROM pg_constraint WHERE conindid = ix.indexrelid AND conrelid = ix.indrelid LIMIT 1)
 			FROM pg_index ix JOIN pg_class i ON i.oid = ix.indexrelid JOIN pg_am am ON am.oid = i.relam
-			WHERE ix.indrelid = $1::regclass ORDER BY ix.indisprimary DESC, i.relname`, reg)
+			WHERE ix.indrelid = $1::regclass AND ix.indisvalid ORDER BY ix.indisprimary DESC, i.relname`, reg)
 		if err != nil {
 			errIdx = err
 			return
@@ -765,6 +770,8 @@ func pgTable(ctx context.Context, db *sql.DB, schema, table string) (*TableInfo,
 				return
 			}
 			switch typ {
+			case "p":
+				pkDef = def
 			case "f":
 				foreign = append(foreign, ForeignKey{Name: name, Def: def})
 			case "u", "c", "x":
@@ -799,6 +806,7 @@ func pgTable(ctx context.Context, db *sql.DB, schema, table string) (*TableInfo,
 		ti.PrimaryKey = primaryKey
 		ti.PKName = pkName
 	}
+	ti.pkDef = pkDef
 	if foreign != nil {
 		ti.Foreign = foreign
 	}
@@ -810,16 +818,99 @@ func pgTable(ctx context.Context, db *sql.DB, schema, table string) (*TableInfo,
 		}
 	}
 	if ti.Type == "view" {
-		word := "VIEW"
-		if kind == "m" {
-			word = "MATERIALIZED VIEW"
-		}
-		ti.DDL = "CREATE " + word + " " + reg + " AS\n" + viewDef.String
+		ti.DDL = buildPGViewDDL(kind, reg, viewDef.String, relOpts.String, ti.Indexes)
 		return ti, nil
 	}
 	ti.checks = checks
 	ti.DDL = pgDDL(ti, checks)
 	return ti, nil
+}
+
+// buildPGViewDDL 重构 PostgreSQL 视图/物化视图定义，保留 reloptions（CHECK OPTION、security_invoker、
+// security_barrier 等）及物化视图上的索引定义。
+func buildPGViewDDL(kind, reg, viewDef, relOptsStr string, indexes []IndexInfo) string {
+	word := "VIEW"
+	if kind == "m" {
+		word = "MATERIALIZED VIEW"
+	}
+	var withOpts []string
+	var checkOpt string
+	if relOptsStr != "" {
+		for _, raw := range strings.Split(relOptsStr, "\x1f") {
+			opt := strings.TrimSpace(raw)
+			if opt == "" {
+				continue
+			}
+			low := strings.ToLower(opt)
+			if kind == "v" && strings.HasPrefix(low, "check_option=") {
+				val := strings.TrimSpace(low[len("check_option="):])
+				switch val {
+				case "local":
+					checkOpt = "WITH LOCAL CHECK OPTION"
+					continue
+				case "cascaded":
+					checkOpt = "WITH CASCADED CHECK OPTION"
+					continue
+				}
+			}
+			withOpts = append(withOpts, formatPGRelOption(opt))
+		}
+	}
+	var b strings.Builder
+	b.WriteString("CREATE " + word + " " + reg)
+	if len(withOpts) > 0 {
+		b.WriteString(" WITH (" + strings.Join(withOpts, ", ") + ")")
+	}
+	trimmedDef := strings.TrimSpace(viewDef)
+	if checkOpt != "" || (kind == "m" && len(indexes) > 0) {
+		trimmedDef = strings.TrimRight(trimmedDef, ";")
+	}
+	b.WriteString(" AS\n" + trimmedDef)
+	if checkOpt != "" {
+		b.WriteString("\n" + checkOpt)
+	}
+	if kind == "m" && len(indexes) > 0 {
+		idx := append([]IndexInfo(nil), indexes...)
+		sort.SliceStable(idx, func(i, j int) bool { return idx[i].Name < idx[j].Name })
+		for _, ix := range idx {
+			def := strings.TrimRight(strings.TrimSpace(ix.Def), ";")
+			if def == "" {
+				def = strings.TrimRight(strings.TrimSpace(ix.rawDef), ";")
+			}
+			if def != "" {
+				b.WriteString(";\n" + def)
+			}
+		}
+	}
+	return b.String()
+}
+
+// formatPGRelOption 规范化 pg_class.reloptions 单项，确保含空格/标点/引号的字符串值安全加单引号。
+func formatPGRelOption(opt string) string {
+	k, v, hasEq := strings.Cut(opt, "=")
+	k = strings.TrimSpace(k)
+	if !hasEq {
+		return k
+	}
+	v = strings.TrimSpace(v)
+	if isSimplePGRelOptVal(v) {
+		return k + "=" + v
+	}
+	return k + "=" + Literal(Postgres, v)
+}
+
+func isSimplePGRelOptVal(v string) bool {
+	if v == "" || len(v) > 63 {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-'
+		if !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // pgDDL 按读到的结构拼出建表语句（PostgreSQL 没有 SHOW CREATE TABLE）。
@@ -829,7 +920,13 @@ func pgDDL(ti *TableInfo, checks []string) string {
 	for _, c := range ti.Columns {
 		lines = append(lines, "  "+pgColumnDef(c))
 	}
-	if len(ti.PrimaryKey) > 0 {
+	if ti.pkDef != "" {
+		pk := "  "
+		if ti.PKName != "" {
+			pk += "CONSTRAINT " + Quote(Postgres, ti.PKName) + " "
+		}
+		lines = append(lines, pk+ti.pkDef)
+	} else if len(ti.PrimaryKey) > 0 {
 		pk := "  "
 		if ti.PKName != "" {
 			pk += "CONSTRAINT " + Quote(Postgres, ti.PKName) + " "

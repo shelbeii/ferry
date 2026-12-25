@@ -87,6 +87,9 @@ func migratePostgres(ctx context.Context, sc, dc *sql.Conn, src *Client, srcDB s
 		}
 		result.Created = created
 		if err := pgMigrationParallel(ctx, src, srcDB, dst, o, snapshotID, toCopy, result, progress, count); err != nil {
+			if len(created) > 0 {
+				return fail(fmt.Errorf("%w（目标端已创建 %d 张未加索引/约束的表，重试时选择跳过或覆盖非空表可自动补齐索引与约束）", err, len(created)))
+			}
 			return fail(err)
 		}
 		count.flush()
@@ -100,7 +103,7 @@ func migratePostgres(ctx context.Context, sc, dc *sql.Conn, src *Client, srcDB s
 		}
 		result.Phase, result.Table = "恢复索引、约束和其他对象", nil
 		progress.step("恢复索引、约束和其他对象")
-		if err := pgMigrationExecDDL(ctx, postTx, schema.after, ignoreExists); err != nil {
+		if err := schema.finish(ctx, postTx, ignoreExists); err != nil {
 			return fail(err)
 		}
 		if err := restorePGMigrationSequences(ctx, source, postTx, schema.sequences, schema.existingSeqs, p, o); err != nil {
@@ -172,7 +175,7 @@ func migratePostgres(ctx context.Context, sc, dc *sql.Conn, src *Client, srcDB s
 	count.flush()
 	result.Phase, result.Table = "恢复索引、约束和其他对象", nil
 	progress.step("恢复索引、约束和其他对象")
-	if err := pgMigrationExecDDL(ctx, target, schema.after, ignoreExists); err != nil {
+	if err := schema.finish(ctx, target, ignoreExists); err != nil {
 		return fail(err)
 	}
 	if err := restorePGMigrationSequences(ctx, source, target, schema.sequences, schema.existingSeqs, p, o); err != nil {
@@ -398,7 +401,36 @@ func pgMigrationParallel(ctx context.Context, src *Client, srcDB string, dst *Cl
 	return firstErr
 }
 
+// 必须补齐的索引和约束已逐表比对过，不能再按“同名对象已存在”跳过。
+func (d pgMigrationDefinition) finish(ctx context.Context, tx *sql.Tx, ignoreExists bool) error {
+	for _, stmt := range d.keys {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("恢复索引或约束失败：%w", err)
+		}
+	}
+	if err := pgMigrationExecDDL(ctx, tx, d.after, ignoreExists); err != nil {
+		return err
+	}
+	for _, check := range d.verify {
+		got, err := pgMigrationObjects(ctx, tx, check.table)
+		if err != nil {
+			return err
+		}
+		missing, conflicts := pgDiffMigrationObjects(check.want, got)
+		if len(missing) > 0 || len(conflicts) > 0 {
+			return fmt.Errorf("目标表 %s 约束或索引复核失败，缺少 %d 项，冲突 %v", check.table.String(), len(missing), conflicts)
+		}
+	}
+	return nil
+}
+
+type pgKeyCheck struct {
+	table MigrationTable
+	want  []pgMigrationObj
+}
 type pgMigrationDefinition struct {
+	keys          []string
+	verify        []pgKeyCheck
 	before, after string
 	sequences     []pgSeq
 	existingSeqs  map[string]bool
@@ -511,7 +543,11 @@ func pgMigrationSchema(ctx context.Context, src, dst *sql.Tx, db string, o Migra
 		d.printf("CREATE TYPE %s AS ENUM (%s);\n", TableName(Postgres, "", e.schema, e.name), e.labels)
 	}
 	activeTables := migrationActiveTables(p)
-	seqs, err := d.pgSequences(schemas, activeTables)
+	allTables := make([]*TableInfo, 0, len(p.checks))
+	for _, t := range p.checks {
+		allTables = append(allTables, t.source)
+	}
+	seqs, err := d.pgSequences(schemas, allTables)
 	if err != nil {
 		return pgMigrationDefinition{}, err
 	}
@@ -537,50 +573,120 @@ func pgMigrationSchema(ctx context.Context, src, dst *sql.Tx, db string, o Migra
 		d.printf("CREATE SEQUENCE %s AS %s INCREMENT BY %s MINVALUE %s MAXVALUE %s START WITH %s CACHE %s %s;\n",
 			s.reg(), s.typ, s.inc, s.min, s.max, s.start, s.cache, cycle)
 	}
+	var postFuncs []pgFuncEntry
 	if o.Whole {
+		rowTypes := map[string]bool{}
+		for _, t := range append(allTables, p.views...) {
+			rowTypes[t.Schema+"\x00"+t.Name] = true
+		}
 		// SQL functions may depend on tables created later in this transaction.
 		d.printf("SET LOCAL check_function_bodies = off;\n")
 		for _, s := range schemas {
-			if err := d.pgFunctions(s); err != nil {
+			pre, delayed, err := d.collectPGFunctions(s, rowTypes)
+			if err != nil {
 				return pgMigrationDefinition{}, err
 			}
+			for _, fn := range pre {
+				d.printf("%s;\n", strings.TrimRight(strings.TrimSpace(fn.def), ";"))
+			}
+			postFuncs = append(postFuncs, delayed...)
 		}
 		if err := migrationNotes(d); err != nil {
 			return pgMigrationDefinition{}, err
 		}
 	}
-	var foreign []string
+	var keys, foreign []string
+	var verify []pgKeyCheck
+	var reserved []string
+	var seqOwned []string
 	for _, t := range p.checks {
-		if !t.Create {
+		if t.Create {
+			create := *t.source
+			create.Indexes, create.PrimaryKey, create.Foreign = nil, nil, nil
+			create.pkDef, create.PKName, create.checks = "", "", nil
+			d.printf("%s\n", pgDDL(&create, nil))
+			for _, s := range seqs {
+				if s.dep == "a" && s.ownSchema == t.Schema && s.ownTable == t.Name {
+					seqOwned = append(seqOwned, fmt.Sprintf("ALTER SEQUENCE %s OWNED BY %s.%s;",
+						s.reg(), TableName(Postgres, "", s.ownSchema, s.ownTable), Quote(Postgres, s.col)))
+				}
+			}
+		} else if o.DataOnly {
 			continue
 		}
-		create := *t.source
-		create.Indexes, create.PrimaryKey, create.Foreign = nil, nil, nil
-		d.printf("%s\n", pgDDL(&create, nil))
-		constraints, err := pgMigrationConstraints(ctx, src, t.MigrationTable)
+		srcObjs, err := pgMigrationObjects(ctx, src, t.MigrationTable)
 		if err != nil {
 			return pgMigrationDefinition{}, err
 		}
-		for _, c := range constraints {
-			if strings.Contains(c, " FOREIGN KEY (") {
-				foreign = append(foreign, c)
+		missing := srcObjs
+		if !t.Create {
+			dstObjs, err := pgMigrationObjects(ctx, dst, t.MigrationTable)
+			if err != nil {
+				return pgMigrationDefinition{}, err
+			}
+			var conflicts []string
+			missing, conflicts = pgDiffMigrationObjects(srcObjs, dstObjs)
+			if len(conflicts) > 0 {
+				return pgMigrationDefinition{}, fmt.Errorf("目标表 %s 的约束或索引与源表存在不明确差异，已中止以免改写已有结构：%s", t.String(), strings.Join(conflicts, "；"))
+			}
+		}
+		verify = append(verify, pgKeyCheck{t.MigrationTable, srcObjs})
+		for _, obj := range missing {
+			if obj.contype == "f" {
+				foreign = append(foreign, obj.cmd)
 			} else {
-				post.printf("%s;\n", c)
+				if obj.phase == 1 || obj.contype == "p" || obj.contype == "u" || obj.contype == "x" {
+					reserved = append(reserved, TableName(Postgres, "", t.Schema, obj.name))
+				}
+				keys = append(keys, obj.cmd)
 			}
 		}
 	}
-	for _, stmt := range foreign {
-		post.printf("%s;\n", stmt)
+	for _, stmt := range seqOwned {
+		d.printf("%s\n", stmt)
 	}
-	if o.Whole {
-		for _, view := range viewOrder(Postgres, p.views) {
-			post.printf("%s;\n", strings.TrimRight(strings.TrimSpace(view.DDL), ";"))
+	if len(reserved) > 0 {
+		var inUse string
+		err := dst.QueryRowContext(ctx, `SELECT n FROM unnest($1::text[]) AS t(n) WHERE to_regclass(n) IS NOT NULL LIMIT 1`, reserved).Scan(&inUse)
+		if err == nil {
+			return pgMigrationDefinition{}, fmt.Errorf("目标库的索引或关系名 %s 已被其他对象占用，无法恢复约束", inUse)
 		}
-		if err := post.pgTriggers(append(activeTables, p.views...)); err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
 			return pgMigrationDefinition{}, err
 		}
 	}
-	return pgMigrationDefinition{before.String(), after.String(), seqs, existingSeqs}, nil
+	if o.Whole {
+		views := viewOrder(Postgres, p.views)
+		for i, batch := range pgRowFunctionsByView(postFuncs, views) {
+			for _, fn := range batch {
+				post.printf("%s;\n", strings.TrimRight(strings.TrimSpace(fn.def), ";"))
+			}
+			if i == len(views) {
+				break
+			}
+			view := views[i]
+			post.printf("%s;\n", strings.TrimRight(strings.TrimSpace(view.DDL), ";"))
+			if o.IfExists == "replace" && pgViewWord(view) == "MATERIALIZED VIEW" {
+				post.printf("REFRESH MATERIALIZED VIEW %s;\n", TableName(Postgres, "", view.Schema, view.Name))
+			}
+		}
+		triggerTables := append([]*TableInfo(nil), activeTables...)
+		if !o.DataOnly {
+			for _, t := range p.checks {
+				if !t.Skip {
+					continue
+				}
+				// 重试跳过非空表时，若目标表上没有任何触发器（上次迁移在后置步骤前中断），仍需补齐源表触发器。
+				if err := migrationExistingTriggers(ctx, dst, Postgres, o.TargetDB, t.MigrationTable); err == nil {
+					triggerTables = append(triggerTables, t.source)
+				}
+			}
+		}
+		if err := post.pgTriggers(append(triggerTables, p.views...)); err != nil {
+			return pgMigrationDefinition{}, err
+		}
+	}
+	return pgMigrationDefinition{before: before.String(), after: after.String(), sequences: seqs, existingSeqs: existingSeqs, keys: append(keys, foreign...), verify: verify}, nil
 }
 
 func readMigrationStrings(rows *sql.Rows) ([]string, error) {
@@ -596,19 +702,160 @@ func readMigrationStrings(rows *sql.Rows) ([]string, error) {
 	return out, rows.Err()
 }
 
-func pgMigrationConstraints(ctx context.Context, src *sql.Tx, t MigrationTable) ([]string, error) {
+type pgMigrationObj struct {
+	phase   int
+	contype string
+	name    string
+	def     string
+	cmd     string
+}
+
+func pgMigrationObjects(ctx context.Context, q migrationQueryer, t MigrationTable) ([]pgMigrationObj, error) {
 	reg := t.sqlName(Postgres)
-	rows, err := src.QueryContext(ctx, `SELECT command FROM (
-		SELECT 0 AS phase, conname AS name, 'ALTER TABLE ' || $2 || ' ADD CONSTRAINT ' || quote_ident(conname) || ' ' || pg_get_constraintdef(oid) AS command
+	rows, err := q.QueryContext(ctx, `SELECT phase, contype, name, def, command FROM (
+		SELECT 0 AS phase, contype::text AS contype, conname AS name, pg_get_constraintdef(oid) AS def,
+			'ALTER TABLE ' || $2 || ' ADD CONSTRAINT ' || quote_ident(conname) || ' ' || pg_get_constraintdef(oid) AS command
 		FROM pg_constraint WHERE conrelid = $1::regclass AND contype IN ('p','u','c','x','f')
-		UNION ALL SELECT 1, i.indexrelid::regclass::text, pg_get_indexdef(i.indexrelid)
-		FROM pg_index i WHERE i.indrelid = $1::regclass AND i.indisvalid AND NOT EXISTS (
-			SELECT 1 FROM pg_constraint c WHERE c.conrelid = i.indrelid AND c.conindid = i.indexrelid AND c.contype IN ('p','u','x'))
+		UNION ALL SELECT 1, '', c.relname, pg_get_indexdef(i.indexrelid), pg_get_indexdef(i.indexrelid)
+		FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+		WHERE i.indrelid = $1::regclass AND i.indisvalid AND NOT EXISTS (
+			SELECT 1 FROM pg_constraint con WHERE con.conrelid = i.indrelid AND con.conindid = i.indexrelid AND con.contype IN ('p','u','x'))
 	) d ORDER BY phase, name`, reg, reg)
 	if err != nil {
 		return nil, err
 	}
-	return readMigrationStrings(rows)
+	defer rows.Close()
+	var out []pgMigrationObj
+	for rows.Next() {
+		var obj pgMigrationObj
+		if err := rows.Scan(&obj.phase, &obj.contype, &obj.name, &obj.def, &obj.cmd); err != nil {
+			return nil, err
+		}
+		out = append(out, obj)
+	}
+	return out, rows.Err()
+}
+
+func pgNormalizeIndexDef(def string) string {
+	// 去掉索引名，只比较索引结构（UNIQUE、目标表、方法、列、WHERE/INCLUDE 等）
+	s := strings.TrimSpace(def)
+	up := strings.ToUpper(s)
+	prefix := ""
+	switch {
+	case strings.HasPrefix(up, "CREATE UNIQUE INDEX "):
+		prefix = "CREATE UNIQUE INDEX "
+		s = s[len(prefix):]
+	case strings.HasPrefix(up, "CREATE INDEX "):
+		prefix = "CREATE INDEX "
+		s = s[len(prefix):]
+	default:
+		return strings.Join(strings.Fields(def), " ")
+	}
+	if idx := strings.Index(strings.ToUpper(s), " ON "); idx >= 0 {
+		return prefix + strings.Join(strings.Fields(s[idx+1:]), " ")
+	}
+	return strings.Join(strings.Fields(def), " ")
+}
+
+func pgDiffMigrationObjects(srcObjs, dstObjs []pgMigrationObj) (missing []pgMigrationObj, conflicts []string) {
+	var dstPK *pgMigrationObj
+	dstConByName := make(map[string]pgMigrationObj, len(dstObjs))
+	dstConByDef := make(map[string]pgMigrationObj, len(dstObjs))
+	dstIdxByName := make(map[string]pgMigrationObj, len(dstObjs))
+	dstIdxByDef := make(map[string]pgMigrationObj, len(dstObjs))
+	matchedDst := make(map[int]bool, len(dstObjs))
+	dstIndexOf := make(map[string]int, len(dstObjs))
+
+	for i, d := range dstObjs {
+		if d.phase == 0 {
+			if d.contype == "p" {
+				cp := d
+				dstPK = &cp
+			}
+			dstConByName[d.name] = d
+			dstConByDef[d.contype+"\x00"+d.def] = d
+			dstIndexOf["c\x00"+d.name] = i
+			dstIndexOf["cd\x00"+d.contype+"\x00"+d.def] = i
+		} else {
+			norm := pgNormalizeIndexDef(d.def)
+			dstIdxByName[d.name] = d
+			dstIdxByDef[norm] = d
+			dstIndexOf["i\x00"+d.name] = i
+			dstIndexOf["id\x00"+norm] = i
+		}
+	}
+
+	for _, s := range srcObjs {
+		if s.phase == 0 {
+			if s.contype == "p" && dstPK != nil {
+				if idx, ok := dstIndexOf["c\x00"+dstPK.name]; ok {
+					matchedDst[idx] = true
+				}
+				if dstPK.def != s.def {
+					conflicts = append(conflicts, fmt.Sprintf("主键定义不一致（源：%s；目标：%s）", s.def, dstPK.def))
+				}
+				continue
+			}
+			if d, ok := dstConByName[s.name]; ok {
+				if idx, ok2 := dstIndexOf["c\x00"+d.name]; ok2 {
+					matchedDst[idx] = true
+				}
+				if d.contype != s.contype || d.def != s.def {
+					conflicts = append(conflicts, fmt.Sprintf("约束 %s 定义不一致（源：%s；目标：%s）", s.name, s.def, d.def))
+				}
+				continue
+			}
+			if d, ok := dstConByDef[s.contype+"\x00"+s.def]; ok {
+				if idx, ok2 := dstIndexOf["c\x00"+d.name]; ok2 {
+					matchedDst[idx] = true
+				}
+				continue
+			}
+			missing = append(missing, s)
+			continue
+		}
+		norm := pgNormalizeIndexDef(s.def)
+		if d, ok := dstIdxByName[s.name]; ok {
+			if idx, ok2 := dstIndexOf["i\x00"+d.name]; ok2 {
+				matchedDst[idx] = true
+			}
+			if pgNormalizeIndexDef(d.def) != norm {
+				conflicts = append(conflicts, fmt.Sprintf("索引 %s 定义不一致（源：%s；目标：%s）", s.name, s.def, d.def))
+			}
+			continue
+		}
+		if d, ok := dstIdxByDef[norm]; ok {
+			if idx, ok2 := dstIndexOf["i\x00"+d.name]; ok2 {
+				matchedDst[idx] = true
+			}
+			continue
+		}
+		missing = append(missing, s)
+	}
+
+	for i, d := range dstObjs {
+		if matchedDst[i] {
+			continue
+		}
+		if d.phase == 0 {
+			conflicts = append(conflicts, fmt.Sprintf("目标表存在源表没有的约束 %s（%s）", d.name, d.def))
+		} else {
+			conflicts = append(conflicts, fmt.Sprintf("目标表存在源表没有的索引 %s", d.name))
+		}
+	}
+	return missing, conflicts
+}
+
+func pgMigrationConstraints(ctx context.Context, src *sql.Tx, t MigrationTable) ([]string, error) {
+	objs, err := pgMigrationObjects(ctx, src, t)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(objs))
+	for _, obj := range objs {
+		out = append(out, obj.cmd)
+	}
+	return out, nil
 }
 
 func migrationCreatesPGSequence(p *MigrationPlan, s pgSeq) bool {
@@ -654,19 +901,24 @@ func pgExistingSequences(ctx context.Context, dest *sql.Tx, schemas []string) (m
 
 func restorePGMigrationSequences(ctx context.Context, src, dest *sql.Tx, sequences []pgSeq, existingSeqs map[string]bool, p *MigrationPlan, o MigrationOptions) error {
 	for _, s := range sequences {
-		if migrationSkipsPGSequence(p, s) {
-			continue
-		}
+		skipped := migrationSkipsPGSequence(p, s)
 		created := migrationCreatesPGSequence(p, s)
 		if s.dep == "" {
-			if !o.Whole {
-				continue
-			}
-			// 已有独立/共享序列在跳过非空表模式下不能回退，避免共享序列被倒拨导致主键冲突。
-			if existingSeqs[s.reg()] && o.IfExists == "skip" {
+			if skipped || !o.Whole {
 				continue
 			}
 			created = !existingSeqs[s.reg()]
+			// 已有独立/共享序列在跳过非空表模式下：仅当目标序列从未推进过（例如上次并行 COPY 中断尚未同步）才补齐，
+			// 已有推进记录的用户序列绝不回退。
+			if existingSeqs[s.reg()] && o.IfExists == "skip" {
+				var destCalled bool
+				if err := dest.QueryRowContext(ctx, "SELECT is_called FROM "+s.reg()).Scan(&destCalled); err != nil {
+					return err
+				}
+				if destCalled {
+					continue
+				}
+			}
 		}
 		var last string
 		var called bool
@@ -676,28 +928,45 @@ func restorePGMigrationSequences(ctx context.Context, src, dest *sql.Tx, sequenc
 		reg := s.reg()
 		if s.dep != "" {
 			table := TableName(Postgres, "", s.ownSchema, s.ownTable)
-			if s.dep == "a" && created {
-				if _, err := dest.ExecContext(ctx, "ALTER SEQUENCE "+reg+" OWNED BY "+table+"."+Quote(Postgres, s.col)); err != nil {
-					return err
-				}
-			}
 			var err error
 			reg, err = pgMigrationSequenceName(ctx, dest, table, s.col)
+			if err != nil && s.dep == "a" && existingSeqs[s.reg()] {
+				// 兼容旧版或并行中断后遗留的未绑定 SERIAL 序列：先补齐 OWNED BY 再重查。
+				if _, aerr := dest.ExecContext(ctx, "ALTER SEQUENCE "+s.reg()+" OWNED BY "+table+"."+Quote(Postgres, s.col)); aerr != nil {
+					return aerr
+				}
+				reg, err = pgMigrationSequenceName(ctx, dest, table, s.col)
+			}
 			if err != nil {
+				if skipped {
+					continue
+				}
+				return err
+			}
+			if skipped {
+				// 被跳过的非空表仅在目标序列从未推进过（例如上次并行 COPY 中断尚未同步序列）时才补齐，
+				// 已有推进记录的用户序列绝不回退。
+				var destCalled bool
+				if err := dest.QueryRowContext(ctx, "SELECT is_called FROM "+reg).Scan(&destCalled); err != nil {
+					return err
+				}
+				if destCalled {
+					continue
+				}
+			}
+		}
+		// identity 序列的参数（INCREMENT BY/MINVALUE/MAXVALUE/CYCLE）在重试场景（created=false）同样需同步，避免 RESTART WITH 失配。
+		if s.dep == "i" && (created || !skipped) {
+			cycle := "NO CYCLE"
+			if s.cycle {
+				cycle = "CYCLE"
+			}
+			q := fmt.Sprintf("ALTER SEQUENCE %s INCREMENT BY %s MINVALUE %s MAXVALUE %s START WITH %s CACHE %s %s", reg, s.inc, s.min, s.max, s.start, s.cache, cycle)
+			if _, err := dest.ExecContext(ctx, q); err != nil {
 				return err
 			}
 		}
 		if created {
-			if s.dep == "i" {
-				cycle := "NO CYCLE"
-				if s.cycle {
-					cycle = "CYCLE"
-				}
-				q := fmt.Sprintf("ALTER SEQUENCE %s INCREMENT BY %s MINVALUE %s MAXVALUE %s START WITH %s CACHE %s %s", reg, s.inc, s.min, s.max, s.start, s.cache, cycle)
-				if _, err := dest.ExecContext(ctx, q); err != nil {
-					return err
-				}
-			}
 			if _, err := dest.ExecContext(ctx, "SELECT pg_catalog.setval($1::regclass, $2::bigint, $3)", reg, last, called); err != nil {
 				return err
 			}

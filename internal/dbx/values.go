@@ -39,7 +39,8 @@ type Result struct {
 	SQL         string   `json:"sql"`
 	State       string   `json:"state,omitempty"`       // success / failed / skipped
 	Transaction string   `json:"transaction,omitempty"` // 本批次观察到的显式事务结果
-	CanExport   bool     `json:"canExport,omitempty"`   // 可在新连接上重新查询
+	CanExport   bool     `json:"canExport,omitempty"`   // 可在同一会话中安全重放导出
+	SessionRev  uint64   `json:"sessionRev,omitempty"`  // 会话状态版本，防止跨批次漂移后误导出
 	Columns     []Column `json:"columns,omitempty"`
 	Rows        [][]any  `json:"rows,omitempty"` // 单元格：null、字符串、Binary、Cut
 	More        bool     `json:"more,omitempty"` // 行数超过上限，没全部返回

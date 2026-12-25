@@ -36,6 +36,8 @@ type ImportSQLOptions struct {
 	// BatchInserts 合并连续写入同一张表的单行 INSERT。仅在遇错停止时启用。
 	BatchInserts bool
 	StartOffset  int64 // 兼容旧请求，非零偏移在执行前拒绝
+	// AllowExternalDeps 显式确认忽略备份/脚本外的新增视图、外键或其他外部依赖后继续执行。
+	AllowExternalDeps bool
 }
 
 // ImportError 执行出错的一条。
@@ -67,22 +69,32 @@ type ImportResult struct {
 	Ms       int64         `json:"ms"`
 	// Stopped 出错后停下了（没执行完）
 	Stopped                 bool  `json:"stopped,omitempty"`
+	UncommittedTx           bool  `json:"uncommittedTx,omitempty"`
 	LastSuccessfulStatement int64 `json:"lastSuccessfulStatement,omitempty"`
 	LastSuccessfulOffset    int64 `json:"lastSuccessfulOffset,omitempty"`
 }
 
 type ImportSQLStoppedError struct {
-	Result ImportResult
-	Cause  error
+	Result    ImportResult
+	Cause     error
+	Preflight bool
 }
 
-var errMissingCopyEnd = errors.New(`COPY 数据缺少结束标记 \.`)
+var (
+	errMissingCopyEnd = errors.New(`COPY 数据缺少结束标记 \.`)
+	errTxStatus       = errors.New("无法确认事务最终状态，请先核对已写入的数据，避免重复执行")
+	errUncommittedTx  = errors.New("SQL 文件结束时仍有未提交的事务，已自动回滚，请检查文件是否缺少 COMMIT")
+)
 
 // 只返回固定分类和文案。驱动错误、文件路径及 SQL 数据不能进入任务摘要。
 func (e *ImportSQLStoppedError) reason() (string, string) {
 	switch {
 	case e.Cause == nil:
 		return "", ""
+	case errors.Is(e.Cause, errTxStatus):
+		return "transaction-status", errTxStatus.Error()
+	case errors.Is(e.Cause, errUncommittedTx):
+		return "uncommitted-tx", errUncommittedTx.Error()
 	case errors.Is(e.Cause, errMissingCopyEnd):
 		return "copy-end", errMissingCopyEnd.Error()
 	case errors.Is(e.Cause, context.Canceled):
@@ -99,6 +111,12 @@ func (e *ImportSQLStoppedError) reason() (string, string) {
 }
 
 func (e *ImportSQLStoppedError) Error() string {
+	if e.Preflight {
+		if _, reason := e.reason(); reason != "" {
+			return fmt.Sprintf("SQL 预检失败，尚未执行任何语句（%s）", reason)
+		}
+		return "SQL 预检失败，尚未执行任何语句"
+	}
 	state := "执行中止"
 	if !e.Result.Stopped {
 		state = "已读完，部分失败"
@@ -116,7 +134,11 @@ func (e *ImportSQLStoppedError) JSONDetail() map[string]any {
 	if !e.Result.Stopped {
 		kind = "sql-import-partial"
 	}
-	detail := map[string]any{"kind": kind, "phase": "执行 SQL 文件", "attempted": e.Result.Stmts, "failed": e.Result.Failed, "lastSuccessfulStatement": e.Result.LastSuccessfulStatement}
+	phase := "执行 SQL 文件"
+	if e.Preflight {
+		phase = "SQL 预检"
+	}
+	detail := map[string]any{"kind": kind, "phase": phase, "attempted": e.Result.Stmts, "failed": e.Result.Failed, "lastSuccessfulStatement": e.Result.LastSuccessfulStatement}
 	if code, _ := e.reason(); code != "" {
 		detail["stopReason"] = code
 	}
@@ -129,7 +151,7 @@ var ErrImportReadOnly = errors.New("这个连接设成了只读，不能导入")
 // ImportSQL 执行 SQL 文件：边读边按语句拆开执行（文件可以很大），用同一条连接（文件里的 SET、USE、关外键检查对后面的语句有效）。
 // progress 按解析器使用的字节计数，解压或转码时读完前总量未知（total=0）。
 // 语句级执行失败会记录到 res.Failed/res.Errors（遇错停止时同时置 res.Stopped=true）；
-// 仅在文件读取、解析、取消或 COPY 结束标记缺失等流式中止时返回 *ImportSQLStoppedError。
+// 预检失败时尚未执行 SQL。开始后发生流式中止、未提交或无法确认事务状态时返回 *ImportSQLStoppedError。
 func (cl *Client) ImportSQL(ctx context.Context, dbName string, o ImportSQLOptions, progress func(done, total, stmts int64)) (*ImportResult, error) {
 	if cl.Conn.ReadOnly {
 		return nil, ErrImportReadOnly
@@ -142,11 +164,46 @@ func (cl *Client) ImportSQL(ctx context.Context, dbName string, o ImportSQLOptio
 		return nil, err
 	}
 	defer f.Close()
-	st, _ := f.Stat()
-	total := int64(0)
-	if st != nil {
-		total = st.Size()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
 	}
+	if cl.Conn.Kind == Postgres || cl.Conn.Kind == MySQL {
+		// 确认后也要复核目标库，避免重新按路径打开不同的文件。
+		chk, err := cl.checkRestoreFile(ctx, dbName, f)
+		if err != nil {
+			var scanErr restoreScanError
+			if errors.As(err, &scanErr) {
+				return nil, &ImportSQLStoppedError{Result: ImportResult{Stopped: true}, Cause: scanErr.err, Preflight: true}
+			}
+			return nil, fmt.Errorf("SQL 预检失败，尚未执行任何语句：%w", err)
+		}
+		if chk.Blocked != "" {
+			return nil, errors.New(chk.Blocked)
+		}
+		current, err := f.Stat()
+		if err != nil {
+			return nil, err
+		}
+		if current.Size() != st.Size() || !current.ModTime().Equal(st.ModTime()) {
+			return nil, errors.New("预检期间 SQL 文件已变化，尚未执行任何语句，请重新选择")
+		}
+		if _, err = f.Seek(0, io.SeekStart); err != nil {
+			return nil, err
+		}
+		if !o.AllowExternalDeps && len(chk.ExternalDeps) > 0 {
+			var names []string
+			for i, dep := range chk.ExternalDeps {
+				if i >= 5 {
+					names = append(names, fmt.Sprintf("等共 %d 项", len(chk.ExternalDeps)))
+					break
+				}
+				names = append(names, dep.Object+" -> "+dep.Target)
+			}
+			return nil, fmt.Errorf("目标库存在未包含在本次 SQL 中的外部依赖对象（%s），继续执行可能导致外部视图失效、被删除或产生孤儿行；请先核对影响后再确认继续", strings.Join(names, "、"))
+		}
+	}
+	total := st.Size()
 	// 脚本可以 USE、SET 或打开事务，结束后关掉这条连接。
 	db, err := cl.pool(dbName, roleImport)
 	if err != nil {
@@ -190,6 +247,79 @@ func (cl *Client) ImportSQL(ctx context.Context, dbName string, o ImportSQLOptio
 			batchBytes = int(min(int64(batchBytes), packet-1)) // COM_QUERY 还要占一个字节
 		}
 	}
+	var (
+		lastCommittedStmt   int64
+		lastCommittedOffset int64
+		inUserTx            bool
+	)
+	// MySQL COMMIT 不一定恢复自动提交，AND CHAIN 甚至立即开启下一笔事务。
+	// 会话设置只在初始化和 SET 时读取，批量 INSERT 不增加逐行往返。
+	var manualCommit, chainDefault, endedTx bool
+	readModes := func() error {
+		var auto int
+		var completion string
+		if err := conn.QueryRowContext(ctx, "SELECT @@session.autocommit, @@session.completion_type").Scan(&auto, &completion); err != nil {
+			return err
+		}
+		manualCommit = auto == 0
+		chainDefault = strings.EqualFold(completion, "CHAIN") || completion == "1"
+		return nil
+	}
+	if kind == MySQL {
+		if err := readModes(); err != nil {
+			return nil, fmt.Errorf("无法读取事务模式，尚未执行 SQL：%w", err)
+		}
+	}
+	updateTxBoundary := func(stmt string, succeeded bool) {
+		if kind != MySQL {
+			if active, e := cl.connInTransaction(ctx, conn); e == nil {
+				inUserTx = active
+			}
+			return
+		}
+		endedTx = false
+		if !succeeded {
+			return
+		}
+		word := FirstWord(kind, stmt)
+		switch word {
+		case "BEGIN":
+			inUserTx = true
+		case "START":
+			if strings.HasPrefix(stmtFlat(kind, stmt), "START TRANSACTION") {
+				inUserTx = true
+			}
+		case "SET", "": // 包含 MySQL dump 中的可执行版本注释
+			flat := stmtFlat(kind, stmt)
+			if strings.Contains(flat, "AUTOCOMMIT") || strings.Contains(flat, "COMPLETION_TYPE") {
+				wasManual := manualCommit
+				if err := readModes(); err != nil {
+					inUserTx = true
+					manualCommit = true
+					return
+				}
+				if wasManual && !manualCommit {
+					inUserTx = false
+				}
+			}
+		case "COMMIT", "ROLLBACK":
+			flat := " " + stmtFlat(kind, stmt) + " "
+			if word == "ROLLBACK" && strings.Contains(flat, " TO ") {
+				return
+			}
+			// 这条事务边界本身是已完成的，即使下一笔事务现在已开启。
+			endedTx = true
+			inUserTx = strings.Contains(flat, " AND CHAIN ") || (chainDefault && !strings.Contains(flat, " AND NO CHAIN "))
+		case "CREATE", "ALTER", "DROP", "RENAME", "TRUNCATE":
+			if !strings.Contains(" "+stmtFlat(kind, stmt)+" ", " TEMPORARY ") {
+				inUserTx = false
+			}
+		default:
+			if manualCommit {
+				inUserTx = true
+			}
+		}
+	}
 	run := func(stmts []string, offsets []int64) bool {
 		for i := 0; i < len(stmts); {
 			if ctx.Err() != nil {
@@ -202,6 +332,7 @@ func (cl *Client) ImportSQL(ctx context.Context, dbName string, o ImportSQLOptio
 			res.Stmts += int64(n)
 			r, _ := cl.runOneOpts(ctx, conn, dbName, id, s, 0, false)
 			if r.Error != "" {
+				updateTxBoundary(stmts[i], false)
 				res.Failed += int64(n)
 				if len(res.Errors) < 20 {
 					e := ImportError{N: res.Stmts - int64(n) + 1, SQL: firstLine(stmts[i]), Error: r.Error}
@@ -215,8 +346,13 @@ func (cl *Client) ImportSQL(ctx context.Context, dbName string, o ImportSQLOptio
 					return false
 				}
 			} else {
+				updateTxBoundary(stmts[i+n-1], true)
 				res.LastSuccessfulStatement = res.Stmts
 				res.LastSuccessfulOffset = offsets[i+n-1]
+				if !inUserTx || endedTx {
+					lastCommittedStmt = res.LastSuccessfulStatement
+					lastCommittedOffset = res.LastSuccessfulOffset
+				}
 			}
 			i += n
 			report(false)
@@ -230,6 +366,7 @@ func (cl *Client) ImportSQL(ctx context.Context, dbName string, o ImportSQLOptio
 		res.Stmts++
 		_, err := runPGCopyFrom(ctx, conn, stmt, data)
 		if err != nil {
+			updateTxBoundary(stmt, false)
 			res.Failed++
 			if len(res.Errors) < 20 {
 				res.Errors = append(res.Errors, ImportError{N: res.Stmts, SQL: firstLine(stmt), Error: cl.explain(err).Error()})
@@ -240,8 +377,13 @@ func (cl *Client) ImportSQL(ctx context.Context, dbName string, o ImportSQLOptio
 			}
 			return true
 		}
+		updateTxBoundary(stmt, true)
 		res.LastSuccessfulStatement = res.Stmts
 		res.LastSuccessfulOffset = endOffset()
+		if !inUserTx {
+			lastCommittedStmt = res.LastSuccessfulStatement
+			lastCommittedOffset = res.LastSuccessfulOffset
+		}
 		report(false)
 		return true
 	}
@@ -249,6 +391,29 @@ func (cl *Client) ImportSQL(ctx context.Context, dbName string, o ImportSQLOptio
 	res.Bytes = read
 	if ctx.Err() != nil {
 		err = ctx.Err()
+	}
+	if ctx.Err() == nil {
+		inTx, txErr := cl.connInTransaction(ctx, conn)
+		if txErr != nil {
+			if err == nil && !res.Stopped {
+				err = fmt.Errorf("%w：%w", errTxStatus, txErr)
+			}
+		} else if inTx {
+			if _, rollbackErr := conn.ExecContext(ctx, "ROLLBACK"); rollbackErr != nil && err == nil {
+				err = fmt.Errorf("%w：%w", errTxStatus, rollbackErr)
+			}
+			res.UncommittedTx = true
+			// 存储过程等可能隐式开启事务，无法确认边界时不要把已回滚的文件末尾标为成功。
+			if kind == MySQL && !inUserTx && !endedTx {
+				lastCommittedStmt, lastCommittedOffset = 0, 0
+			}
+			// 回滚未提交事务后，LastSuccessfulStatement/Offset 必须回退到最后一条已安全提交的语句。
+			res.LastSuccessfulStatement = lastCommittedStmt
+			res.LastSuccessfulOffset = lastCommittedOffset
+			if err == nil && !res.Stopped {
+				err = errUncommittedTx
+			}
+		}
 	}
 	res.Stopped = res.Stopped || err != nil
 	report(true)
