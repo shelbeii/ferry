@@ -211,7 +211,7 @@ var valueFlags = map[string]bool{"pid": true, "c": true, "config": true, "to": t
 	"variant": true, "package": true, "user": true, "java-dir": true, "in": true, "set": true, "cols": true, "rows": true, "kill": true, "conv": true, "scope": true, "mode": true, "decide": true, "approval": true, "days": true, "max-mb": true, "keep": true, "target": true, "network": true, "model": true, "effort": true, "rewind": true, "out": true, "create-user": true, "note": true, "timeout": true, "allow": true, "id": true, "notify": true, "interval": true, "disk": true, "cert-days": true, "mem": true, "load": true, "ping": true, "keep-files": true, "query": true,
 	"batch": true, "canary": true, "observe": true, "on-failure": true, "kind": true, "actor": true, "project": true, "action": true, "snapshot": true, "app": true, "restore-id": true, "retry-policy": true, "confirm-local": true,
 	"conf": true, "owner": true, "method": true, "challenge-id": true, "service": true, "spec": true, "var": true, "review-digest": true,
-	"range": true, "reason": true, "inode": true, "local-port": true, "depth": true, "source": true,
+	"range": true, "reason": true, "inode": true, "local-port": true, "local-addr": true, "preset-id": true, "depth": true, "source": true,
 	"streams": true, "duration": true, "image": true, "database": true}
 
 // repeatFlags 可以写几次的选项：值按行连起来
@@ -221,6 +221,8 @@ var boolFlags = map[string]bool{
 	"keep-paths":           true,
 	"skip-existing":        true,
 	"include-failed":       true,
+	"persistent":           true,
+	"auto-start":           true,
 	"with-files":           true,
 	"audit-preview":        true,
 	"share-data":           true,
@@ -470,8 +472,8 @@ func run(argv []string, cio *cliIO) int {
 		return sshConfigCmd(c, cio, js, fail)
 	case cmd == "db":
 		return dbCmd(c, cio, js, con, st, fail)
-	case cmd == "forward" && len(c.pos) > 0 && (c.pos[0] == "list" || c.pos[0] == "drain" || c.pos[0] == "close" || c.pos[0] == "reach"):
-		return forwardCmd(c, cio, nil, js, con, fail)
+	case cmd == "forward" && len(c.pos) > 0 && (c.pos[0] == "list" || c.pos[0] == "drain" || c.pos[0] == "close" || c.pos[0] == "reach" || c.pos[0] == "saved" || c.pos[0] == "up"):
+		return forwardLocalCmd(c, cio, rep, js, con, st, fail)
 	case cmd == "ai-key":
 		return aiKeyCmd(c, cio, js, con, st, fail)
 	case cmd == "notify":

@@ -43,6 +43,10 @@ type ForwardSpec struct {
 	// 跳转地址、Cookie 的域名换回本机的；TLS：服务器那边是 https（本机这边还是 http）
 	VHost string `json:"vhost,omitempty"`
 	TLS   bool   `json:"tls,omitempty"`
+	// PresetID 若从本机已保存的隧道规则启动，记录规则 ID 便于界面准确匹配运行状态
+	PresetID string `json:"presetId,omitempty"`
+	// Persistent 持久隧道（用户主动在隧道管理中建立或从已保存规则开启）：不因 30 分钟空闲自动回收
+	Persistent bool `json:"persistent,omitempty"`
 }
 
 // ForwardInfo 一个开着的转发。
@@ -51,6 +55,13 @@ type ForwardInfo struct {
 	Kind       string    `json:"kind,omitempty"`       // local | reverse | socks
 	Local      int       `json:"local"`                // 本机端口（127.0.0.1；reverse 时为 0）
 	RemotePort int       `json:"remotePort,omitempty"` // 反向转发在服务器上绑定的端口
+	Host       string    `json:"host,omitempty"`       // local：远端目标主机；reverse：服务器绑定地址
+	Port       int       `json:"port,omitempty"`       // local：远端端口；reverse：服务器监听端口
+	LocalAddr  string    `json:"localAddr,omitempty"`  // reverse：本机目标地址
+	Container  string    `json:"container,omitempty"`  // local：目标容器名
+	VHost      string    `json:"vhost,omitempty"`      // 网站域名转发
+	PresetID   string    `json:"presetId,omitempty"`   // 关联的已保存规则 ID
+	Persistent bool      `json:"persistent,omitempty"` // 是否禁用空闲自动回收
 	Target     string    `json:"target"`
 	To         string    `json:"to"` // 服务器那边的地址（容器时是「容器 名字:端口」；reverse 时是本机目标地址）
 	Server     string    `json:"server"`
@@ -169,6 +180,14 @@ func (e *Engine) OpenForward(spec ForwardSpec) (*ForwardInfo, error) {
 		}
 		ok := !f.closed
 		f.last = time.Now()
+		if ok {
+			if spec.Persistent {
+				f.spec.Persistent = true
+			}
+			if spec.PresetID != "" && f.spec.PresetID == "" {
+				f.spec.PresetID = spec.PresetID
+			}
+		}
 		f.mu.Unlock()
 		if ok {
 			c, err := f.dial(e.ctx())
@@ -227,12 +246,37 @@ func (e *Engine) OpenForward(spec ForwardSpec) (*ForwardInfo, error) {
 	} else {
 		safe.Go("端口转发", f.serve)
 	}
-	safe.Go("端口转发空闲关闭", f.reap)
+	if !spec.Persistent {
+		safe.Go("端口转发空闲关闭", f.reap)
+	}
 	return f.info(), nil
+}
+
+// OpenForwardSpec 按 ForwardSpec 统一开启 local / reverse / socks 隧道。
+func (e *Engine) OpenForwardSpec(spec ForwardSpec) (*ForwardInfo, error) {
+	switch spec.kind() {
+	case "reverse":
+		return e.openReverseForwardSpec(spec)
+	case "socks":
+		return e.openSocksForwardSpec(spec)
+	default:
+		return e.OpenForward(spec)
+	}
 }
 
 // OpenReverseForward 开启 SSH 反向端口转发（-R）：在服务器上监听 remoteHost:remotePort，连入的连接转发到本机 localAddr。
 func (e *Engine) OpenReverseForward(target, remoteHost string, remotePort int, localAddr string) (*ForwardInfo, error) {
+	return e.openReverseForwardSpec(ForwardSpec{
+		Target:    target,
+		Kind:      "reverse",
+		Host:      remoteHost,
+		Port:      remotePort,
+		LocalAddr: localAddr,
+	})
+}
+
+func (e *Engine) openReverseForwardSpec(spec ForwardSpec) (*ForwardInfo, error) {
+	target, remoteHost, remotePort, localAddr := spec.Target, spec.Host, spec.Port, spec.LocalAddr
 	if remotePort < 0 || remotePort > 65535 {
 		return nil, errors.New("远端端口不对（0～65535）")
 	}
@@ -245,7 +289,15 @@ func (e *Engine) OpenReverseForward(target, remoteHost string, remotePort int, l
 	if remoteHost == "" {
 		remoteHost = "127.0.0.1"
 	}
-	spec := ForwardSpec{Target: target, Kind: "reverse", Host: remoteHost, Port: remotePort, LocalAddr: localAddr}
+	spec = ForwardSpec{
+		Target:     target,
+		Kind:       "reverse",
+		Host:       remoteHost,
+		Port:       remotePort,
+		LocalAddr:  localAddr,
+		PresetID:   spec.PresetID,
+		Persistent: spec.Persistent,
+	}
 	key := e.File.Path + "\nreverse\n" + target + "\n" + remoteHost + ":" + strconv.Itoa(remotePort) + "->" + localAddr
 	forwards.Lock()
 	existing := forwards.m[key]
@@ -258,6 +310,14 @@ func (e *Engine) OpenReverseForward(target, remoteHost string, remotePort int, l
 		}
 		ok := !existing.closed
 		existing.last = time.Now()
+		if ok {
+			if spec.Persistent {
+				existing.spec.Persistent = true
+			}
+			if spec.PresetID != "" && existing.spec.PresetID == "" {
+				existing.spec.PresetID = spec.PresetID
+			}
+		}
 		existing.mu.Unlock()
 		if ok {
 			return existing.info(), nil
@@ -291,7 +351,9 @@ func (e *Engine) OpenReverseForward(target, remoteHost string, remotePort int, l
 	}
 	f.register()
 	safe.Go("反向端口转发", f.serveReverse)
-	safe.Go("端口转发空闲关闭", f.reap)
+	if !spec.Persistent {
+		safe.Go("端口转发空闲关闭", f.reap)
+	}
 	return f.info(), nil
 }
 
@@ -445,13 +507,24 @@ func (f *forward) serveReverse() {
 
 // OpenSocksForward 开启动态 SOCKS5 代理（-D）：本机监听 127.0.0.1:<localPort>，所有目标连接经 SSH 隧道从服务器发出。
 func (e *Engine) OpenSocksForward(target string, localPort int) (*ForwardInfo, error) {
+	return e.openSocksForwardSpec(ForwardSpec{Target: target, Kind: "socks", LocalPort: localPort})
+}
+
+func (e *Engine) openSocksForwardSpec(spec ForwardSpec) (*ForwardInfo, error) {
+	target, localPort := spec.Target, spec.LocalPort
 	if localPort < 0 || localPort > 65535 {
 		return nil, errors.New("本机端口不对（0～65535）")
 	}
 	if _, err := e.File.Target(target); err != nil {
 		return nil, err
 	}
-	spec := ForwardSpec{Target: target, Kind: "socks", LocalPort: localPort}
+	spec = ForwardSpec{
+		Target:     target,
+		Kind:       "socks",
+		LocalPort:  localPort,
+		PresetID:   spec.PresetID,
+		Persistent: spec.Persistent,
+	}
 	key := e.File.Path + "\nsocks\n" + target
 	if localPort > 0 {
 		key += fmt.Sprintf("\nlocalPort=%d", localPort)
@@ -467,6 +540,14 @@ func (e *Engine) OpenSocksForward(target string, localPort int) (*ForwardInfo, e
 		}
 		ok := !existing.closed
 		existing.last = time.Now()
+		if ok {
+			if spec.Persistent {
+				existing.spec.Persistent = true
+			}
+			if spec.PresetID != "" && existing.spec.PresetID == "" {
+				existing.spec.PresetID = spec.PresetID
+			}
+		}
 		existing.mu.Unlock()
 		if ok {
 			return existing.info(), nil
@@ -507,7 +588,9 @@ func (e *Engine) OpenSocksForward(target string, localPort int) (*ForwardInfo, e
 	f.local = ln.Addr().(*net.TCPAddr).Port
 	f.register()
 	safe.Go("SOCKS5 动态转发", f.serveSocks)
-	safe.Go("端口转发空闲关闭", f.reap)
+	if !spec.Persistent {
+		safe.Go("端口转发空闲关闭", f.reap)
+	}
 	return f.info(), nil
 }
 
@@ -890,6 +973,9 @@ type localHostKey struct{}
 func (f *forward) idle() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.spec.Persistent {
+		return false
+	}
 	return f.active == 0 && time.Since(f.last) > forwardIdle
 }
 
@@ -970,11 +1056,30 @@ func (f *forward) infoLocked() *ForwardInfo {
 	if f.tn != nil {
 		server = f.tn.Label()
 	}
+	kind := f.spec.kind()
+	host := f.spec.Host
+	if kind == "local" && f.spec.Container == "" && host == "" {
+		host = "127.0.0.1"
+	}
+	if kind == "reverse" && host == "" {
+		host = "127.0.0.1"
+	}
+	port := f.spec.Port
+	if kind == "reverse" && f.remotePort > 0 {
+		port = f.remotePort
+	}
 	return &ForwardInfo{
 		ID:         f.id,
-		Kind:       f.spec.kind(),
+		Kind:       kind,
 		Local:      f.local,
 		RemotePort: f.remotePort,
+		Host:       host,
+		Port:       port,
+		LocalAddr:  f.spec.LocalAddr,
+		Container:  f.spec.Container,
+		VHost:      f.spec.VHost,
+		PresetID:   f.spec.PresetID,
+		Persistent: f.spec.Persistent,
 		Target:     f.spec.Target,
 		To:         f.spec.to(),
 		Server:     server,

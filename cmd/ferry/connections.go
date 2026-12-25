@@ -13,6 +13,7 @@ import (
 
 	"github.com/captain/ferry/internal/appdir"
 	"github.com/captain/ferry/internal/config"
+	"github.com/captain/ferry/internal/engine"
 	"github.com/captain/ferry/internal/secret"
 	"github.com/captain/ferry/internal/ui"
 )
@@ -183,6 +184,7 @@ func connectionCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, fail func(e
 		if err := writeConnections(cf); err != nil {
 			return fail(err)
 		}
+		_, _ = engine.RemoveSavedTunnelsForTarget(connectionsPath(), c.pos[1])
 		return ok0(js, map[string]any{"removed": c.pos[1]})
 	}
 	return fail(errors.New("用法：ferry connection list | save | remove <名称>"))

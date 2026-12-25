@@ -24,6 +24,7 @@ type MovedConfig struct {
 	Listed  bool   `json:"listed"`            // 桌面版项目列表里的位置改了
 	Convs   int    `json:"convs"`             // 改了几个 AI 对话
 	Tasks   int    `json:"tasks"`             // 改了几个任务记录
+	Tunnels int    `json:"tunnels,omitempty"` // 改了几条已保存 SSH 隧道规则
 }
 
 // moveConfigCmd ferry move-config <新位置> -c <ferry.yaml> [--force]：移动项目的配置文件。
@@ -104,6 +105,7 @@ func moveConfigCmd(c *cli, js *ui.JSON, con *ui.Console, fail func(error) int) i
 	}
 	res.Convs = ai.RelinkConfig(engine.AIConvDir(), src, dst)
 	res.Tasks = taskhist.RelinkConfig(taskHistoryDir(), src, dst)
+	res.Tunnels = engine.RelinkSavedTunnels(src, dst)
 
 	if js != nil {
 		return ok0(js, res)
