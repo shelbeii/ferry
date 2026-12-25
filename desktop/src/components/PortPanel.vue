@@ -745,12 +745,24 @@ async function test(list: PortInfo[]) {
   probes[k] = { ...probes[k] }
   const pr = probes[k]
   for (const n of ports) pr[n] = 'running'
+  // 按批次端口建键：允许单个端口测试并发进行而不撞车，彻底避免第二个端口永久卡在「测试中…」。
+  const batchKey = `${k}:${ports.join(',')}`
+  const returned = new Set<number>()
   try {
-    const res = await probeReads.run(k, s => readCall<PortProbe[]>(['port', 'check', target, ports.join(','), '-c', config], s))
-    for (const r of res) pr[r.port] = r
+    const res = await probeReads.run(batchKey, s => readCall<PortProbe[]>(['port', 'check', target, ports.join(','), '-c', config], s))
+    for (const r of res) {
+      pr[r.port] = r
+      returned.add(r.port)
+    }
   } catch (e) {
-    for (const n of ports) delete pr[n]
+    for (const n of ports) {
+      if (pr[n] === 'running') delete pr[n]
+    }
     if (current() && !(e instanceof ReadCanceled)) ElMessage.error((e as Error).message)
+  } finally {
+    for (const n of ports) {
+      if (!returned.has(n) && pr[n] === 'running') delete pr[n]
+    }
   }
 }
 

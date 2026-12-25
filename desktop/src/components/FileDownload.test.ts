@@ -3,8 +3,10 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { nextTick, type VNode } from 'vue'
 import { all, node, renderer, text } from './db/testRenderer'
 
-const { ferry, confirm, notify, reveal } = vi.hoisted(() => ({
+const { ferry, confirm, notify, reveal, msgInfo, msgWarn, readCallMock } = vi.hoisted(() => ({
   ferry: vi.fn(), confirm: vi.fn(), notify: vi.fn(), reveal: vi.fn(),
+  msgInfo: vi.fn(), msgWarn: vi.fn(),
+  readCallMock: vi.fn(async () => ({ path: '/src', home: '/', entries: [{ name: 'a.txt', size: 1, mode: 420, mtime: '' }] })),
 }))
 vi.mock('../state', async () => ({ trustedTick: (await import('vue')).ref(0) }))
 vi.mock('../glass/runtime', () => ({ glass: {} }))
@@ -12,10 +14,10 @@ vi.mock('../platform', () => ({ pickDir: async () => '/out', onFileDrop: vi.fn()
 vi.mock('../ferry', async importOriginal => ({ ...await importOriginal<typeof import('../ferry')>(), ferry }))
 vi.mock('../readRequests', async importOriginal => ({
   ...await importOriginal<typeof import('../readRequests')>(),
-  readCall: async () => ({ path: '/src', home: '/', entries: [{ name: 'a.txt', size: 1, mode: 420, mtime: '' }] }),
+  readCall: readCallMock,
 }))
 vi.mock('element-plus', () => ({
-  ElMessage: { error: vi.fn() }, ElMessageBox: { confirm }, ElNotification: notify,
+  ElMessage: { error: vi.fn(), info: msgInfo, warning: msgWarn }, ElMessageBox: { confirm }, ElNotification: notify,
   ElRadio: {}, ElRadioGroup: {},
 }))
 vi.mock('./FilePreviewDialog.vue', () => ({ default: {} }))
@@ -69,5 +71,48 @@ it.each(['skip', 'overwrite', 'cancel', 'unmount'])('下载遇到同名项时选
     expect(reveal).toHaveBeenCalledWith(action === 'overwrite' ? mapping.local : '/out')
   } finally {
     if (!unmounted) app.unmount()
+  }
+})
+
+it.each([
+  { label: '单文件', entries: [{ name: 'server', size: 45_000_000, dir: false, mode: '-rwxr-x---', mtime: '' }], expectInfo: true },
+  { label: '目录', entries: [{ name: 'logs', size: 0, dir: true, mode: 'drwxr-x---', mtime: '' }], expectInfo: false },
+])('下载%s中途取消展示对应的轻量或核对提示', async ({ entries, expectInfo }) => {
+  vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
+  vi.stubGlobal('window', { removeEventListener: vi.fn() })
+  readCallMock.mockResolvedValueOnce({ path: '/src', home: '/', entries: entries as never })
+  let finish!: (res: { ok: boolean; error?: string }) => void
+  const done = new Promise<{ ok: boolean; error?: string }>(resolve => { finish = resolve })
+  ferry.mockReturnValueOnce({
+    done,
+    wasCancelDelivered: () => true,
+    kill: vi.fn(async () => { finish({ ok: false, error: '已取消' }) }),
+  })
+  const root = node('root')
+  const app = renderer.createApp(FilePanel, { config: 'demo', target: 'one' })
+  app.config.globalProperties.HOVER_DELAY = 300
+  app.component('el-dropdown', { methods: { handleClose() {} }, render: () => null })
+  app.config.warnHandler = msg => { if (!msg.includes('Failed to resolve')) throw Error(msg) }
+  app.mount(root)
+  try {
+    await flush()
+    const toggle = all(root).find(n => n.props.class === 'file-check' && n.props.role === 'columnheader')!
+    ;(toggle.props.onClick as (e: object) => void)({ stopPropagation() {} })
+    await nextTick()
+    const dlBtn = all(root).find(n => n.tag === 'el-button' && text(n) === '下载')!
+    ;(dlBtn.props.onClick as () => void)()
+    await flush()
+    const cancelBtn = all(root).find(n => n.tag === 'el-button' && text(n) === '取消')!
+    ;(cancelBtn.props.onClick as () => void)()
+    await flush()
+    if (expectInfo) {
+      expect(msgInfo).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining('未完成的临时文件已清理') }))
+      expect(msgWarn).not.toHaveBeenCalled()
+    } else {
+      expect(msgWarn).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining('核对两端文件清单') }))
+      expect(msgInfo).not.toHaveBeenCalled()
+    }
+  } finally {
+    app.unmount()
   }
 })

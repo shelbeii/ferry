@@ -17,10 +17,13 @@ import { fileEffect } from '../fileTransfer'
 
 export interface PreviewTransfer {
   canceling?: boolean
+  singleFile?: boolean
   what: string
   file: string
   done: number
   total: number
+  speed?: number
+  eta?: string
   kill: () => Promise<void>
 }
 
@@ -71,8 +74,9 @@ const canEdit = computed(() => canRead.value && !data.value!.truncated && !!data
 const comparing = ref(false)
 const compareMode = ref<'diff' | 'side'>('diff')
 const normalize = (text: string) => text.replace(/\r\n?/g, '\n')
-const dirty = computed(() => editing.value && draft.value !== normalize(data.value?.content ?? ''))
-const hunks = computed(() => (comparing.value ? diffHunks(normalize(data.value?.content ?? ''), draft.value) : []))
+const normalizedOriginal = computed(() => normalize(data.value?.content ?? ''))
+const dirty = computed(() => editing.value && draft.value !== normalizedOriginal.value)
+const hunks = computed(() => (comparing.value ? diffHunks(normalizedOriginal.value, draft.value) : []))
 const diffStats = computed(() => {
   let added = 0
   let removed = 0
@@ -116,9 +120,15 @@ function cancel() {
   imageZoom.value = 'fit'
 }
 
-async function load() {
+async function load(keepExisting = false) {
   if (disposed || !visible.value) return
-  cancel()
+  if (keepExisting && data.value) {
+    seq++
+    waitTrust = false
+    reads.cancelAll()
+  } else {
+    cancel()
+  }
   const at = seq
   loading.value = true
   error.value = ''
@@ -128,21 +138,35 @@ async function load() {
     const result = await reads.run('preview', (s) => readCall<FilePreview>(fileArgs(baseArgs), s))
     if (at !== seq) return
     if (!result) throw new Error('文件读取失败')
+    if (keepExisting) {
+      editor?.destroy()
+      editor = undefined
+      editing.value = false
+      comparing.value = false
+      saved.value = false
+      saveError.value = ''
+    }
     data.value = result
     emit('reviewed', result)
     draft.value = normalize(result.content)
   } catch (e) {
     if (at !== seq || e instanceof ReadCanceled) return
-    error.value = (e as Error).message
+    const msg = (e as Error).message
+    if (keepExisting && data.value) {
+      ElMessage.error(msg)
+    } else {
+      error.value = msg
+    }
     const detail = e instanceof FerryError ? e.detail : undefined
     if (detail?.kind === 'unknown-host' || (e instanceof FerryError && e.unknownHost)) {
       waitTrust = true
       trustRequest.value = { target: props.target, config: props.config }
     } else if (detail && isSecretKind(detail.kind)) {
-      secretRequest.value = { detail, config: props.config, retry: () => { if (at === seq) load() } }
+      secretRequest.value = { detail, config: props.config, retry: () => { if (at === seq) load(keepExisting) } }
     } else if (!props.readArgs && !elevated.value && detail?.kind === 'files-permission') {
       canReadAsSudo.value = !!detail.canSudo
     }
+    if (keepExisting && data.value) return
   } finally {
     if (at === seq) {
       loading.value = false
@@ -182,6 +206,9 @@ async function load() {
   if (data.value?.tail && editor.state.doc.length > 0) {
     editor.dispatch({ effects: EditorView.scrollIntoView(editor.state.doc.length) })
   } else if (props.line && props.line > 0 && editor.state.doc.lines > 0) {
+    if (props.line > editor.state.doc.lines && data.value?.truncated) {
+      ElMessage.info(`第 ${props.line} 行超出前 ${bytes(data.value.limit)} 预览范围，可切换「看末尾」或下载完整文件查看`)
+    }
     const targetLine = Math.min(props.line, editor.state.doc.lines)
     const lineInfo = editor.state.doc.line(targetLine)
     editor.dispatch({
@@ -235,7 +262,7 @@ async function toggleEdit() {
 }
 
 async function refresh() {
-  if (!saving.value && await confirmDiscard('重新读取')) load()
+  if (!saving.value && await confirmDiscard('重新读取')) load(true)
 }
 
 async function save() {
@@ -391,9 +418,9 @@ onBeforeUnmount(() => {
         <span>{{ transfer.what }}</span>
         <el-button link size="small" :disabled="transfer.canceling" @click="transfer.kill()">{{ transfer.canceling ? '正在取消…' : '取消下载' }}</el-button>
       </div>
-      <div class="muted small" role="status">{{ fileEffect('download', transfer.canceling ? 'canceling' : 'running') }}</div>
+      <div class="muted small" role="status">{{ fileEffect('download', transfer.canceling ? 'canceling' : 'running', transfer.singleFile) }}</div>
       <el-progress :percentage="transferPercent" :stroke-width="6" />
-      <div class="muted small mono">{{ transfer.file }} {{ transfer.total ? `${bytes(transfer.done)} / ${bytes(transfer.total)}` : '' }}</div>
+      <div class="muted small mono">{{ transfer.file }} {{ transfer.total ? `${bytes(transfer.done)} / ${bytes(transfer.total)}` : '' }}{{ transfer.speed && transfer.speed > 0 && !transfer.canceling ? ` · ${bytes(transfer.speed)}/s` : '' }}{{ transfer.eta && !transfer.canceling ? ` · ${transfer.eta}` : '' }}</div>
     </div>
     <template #footer>
       <div class="preview-footer"><span class="muted"><span :class="{ 'preview-dirty': dirty && !auditing }">{{ saving ? (auditing ? '文件已写入，正在记录审计…' : '正在保存…') : dirty ? '未保存' : saved ? '已保存' : editing ? '编辑中' : isImage ? '图片预览' : '只读' }}</span><span v-if="data"> · {{ bytes(data.size) }}<span v-if="data.encoding"> · {{ data.encoding }}</span><span v-if="data.imageMime"> · {{ data.imageMime }}</span><span v-if="data.truncated"> · {{ data.tail ? '末尾预览' : '开头预览' }}</span><span v-if="saved && data.identity"> · {{ data.identity }}</span><span v-if="canRead && !draft"> · 空文件</span></span></span><el-button :disabled="saving" @click="close">关闭</el-button></div>

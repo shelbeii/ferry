@@ -39,6 +39,7 @@ const MAX = 5000
 // 读取中：从开始到最后几行都到了（持续输出时 ferry 给一个标记），期间显示在读什么、等了多久
 const loading = ref(false)
 const streaming = ref(false) // 还在持续输出（没有内容时显示「还没有新的输出」）
+const disconnected = ref(false) // 持续跟随模式中途断开，提示用户一键重连
 const waited = ref(0)
 let waitTimer: ReturnType<typeof setInterval> | undefined
 let initialTimer: ReturnType<typeof setTimeout> | undefined
@@ -286,6 +287,7 @@ async function start() {
   paused.value = false
   stickBottom.value = true
   error.value = ''
+  disconnected.value = false
   firstLine.value = 0
   highlightIdx.value = 0
   const isAround = around.value > 0 || aroundOffset.value > 0
@@ -329,6 +331,7 @@ async function start() {
   setLoading(false)
   streaming.value = false
   if (!res.ok) error.value = res.error ?? ''
+  if (isCurrent.value && follow.value && !isAround) disconnected.value = true
 }
 
 function stop() {
@@ -410,9 +413,9 @@ function clearSearch() {
 }
 watch([runKey, file, path, composeService, scope, caseSensitive, searchAll], clearSearch)
 
-/** 搜索结果点进去：打开那个文件的这一行/偏移附近 */
+/** 搜索结果点进去：打开那个文件的这一行/偏移附近（仅日志文件模式，Compose 子服务输出不误切为文件模式） */
 function openMatch(m: LogSearch['matches'][number]) {
-  if (!m.file) return
+  if (!file.value || !m.file) return
   file.value = true
   path.value = m.file
   around.value = m.line
@@ -589,7 +592,8 @@ onBeforeUnmount(() => {
       </div>
       <div v-if="!result.matches.length" class="empty">没有找到</div>
       <div v-for="(m, i) in result.matches" :key="i" class="match">
-        <div v-if="m.file" class="where" @click="openMatch(m)">{{ m.file }} · {{ m.line > 0 ? `第 ${m.line} 行` : `偏移 ${bytes(m.offset ?? 0)}` }}（点击看前后）</div>
+        <div v-if="m.file && file" class="where" @click="openMatch(m)">{{ m.file }} · {{ m.line > 0 ? `第 ${m.line} 行` : `偏移 ${bytes(m.offset ?? 0)}` }}（点击看前后）</div>
+        <div v-else-if="m.file" class="where-static">服务 {{ m.file }}<template v-if="m.line > 0"> · 第 {{ m.line }} 行</template></div>
         <div v-for="(l, j) in m.before ?? []" :key="'b' + j" class="ctx">{{ l }}</div>
         <div class="hitline"><template v-for="(seg, si) in markSegments(m.text)" :key="si"><mark v-if="seg.hit">{{ seg.text }}</mark><template v-else>{{ seg.text }}</template></template></div>
         <div v-for="(l, j) in m.after ?? []" :key="'a' + j" class="ctx">{{ l }}</div>
@@ -597,7 +601,12 @@ onBeforeUnmount(() => {
     </div>
 
     <template v-else>
-      <el-alert v-if="error" type="error" :title="error" :closable="false" show-icon class="err" />
+      <el-alert v-if="error" type="error" :title="disconnected ? `实时日志已断开：${error}` : error" :closable="false" show-icon class="err">
+        <el-button size="small" type="primary" plain @click="start">重新连接</el-button>
+      </el-alert>
+      <el-alert v-else-if="disconnected && !loading" type="warning" title="实时日志连接已断开，不再接收新输出" :closable="false" show-icon class="err">
+        <el-button size="small" type="primary" plain @click="start">重新连接</el-button>
+      </el-alert>
       <div v-if="around || aroundOffset" class="hint muted">
         {{ path }} {{ around ? `第 ${around} 行附近` : `偏移 ${bytes(aroundOffset)} 附近` }}
         <el-button link size="small" type="primary" @click="reload">回到末尾</el-button>
@@ -781,6 +790,10 @@ onBeforeUnmount(() => {
 }
 .where:hover {
   text-decoration: underline;
+}
+.where-static {
+  color: #94a3b8;
+  margin-bottom: 2px;
 }
 .ctx {
   color: #64748b;

@@ -549,6 +549,7 @@ async function loadStatus(background = false, t = activeTarget.value, signal?: A
       if (!sample(rows)) return false
       statuses.value[t] = rows
       statusAt.value[t] = Date.now()
+      staleTargets.delete(t)
       now.value = Date.now()
       delete statusError.value[t]
       return true
@@ -811,15 +812,46 @@ watch(
   () => tasks.filter((t) => t.status === 'running').length,
   () => active && loadConns(),
 )
-// 这个项目的任务（部署、启停、回滚……）结束后刷新状态。不靠对话框的回调：部署一开始对话框就关了，回调送不到
+const staleTargets = new Set<string>()
+const seenFinished = new Set<number>(
+  tasks.filter((t) => t.config === props.project.path && t.status !== 'running').map((t) => t.id),
+)
+// 这个项目的任务（部署、启停、回滚……）结束后刷新状态。不靠对话框的回调：部署一开始对话框就关了，回调送不到；
+// 多目标任务结束时把全部受影响目标标记为过期，避免切到其他目标时看到陈旧缓存。
 const finishedHere = computed(() =>
   tasks
     .filter((t) => t.config === props.project.path && t.status !== 'running')
     .map((t) => t.id)
     .join(','),
 )
-// 切到别的项目时结束的不用管：切回来时 onActivated 本来就会刷新
-watch(finishedHere, () => active && loadStatus())
+// 切到别的项目时结束的不用管：切回来时 onActivated 或切换目标会按 staleTargets 补刷
+watch(finishedHere, () => {
+  const newlyFinished = tasks.filter(
+    (t) => t.config === props.project.path && t.status !== 'running' && !seenFinished.has(t.id),
+  )
+  if (!newlyFinished.length) return
+  let refreshActive = false
+  for (const t of newlyFinished) {
+    seenFinished.add(t.id)
+    const affected = new Set<string>()
+    if (t.target) {
+      for (const name of t.target.split(',').map((s) => s.trim()).filter(Boolean)) affected.add(name)
+    }
+    for (const ts of t.targetStates ?? []) {
+      if (ts.target) affected.add(ts.target)
+    }
+    if (affected.size > 0) {
+      for (const name of affected) {
+        staleTargets.add(name)
+        if (name === activeTarget.value) refreshActive = true
+      }
+    } else {
+      for (const name of Object.keys(statuses.value)) staleTargets.add(name)
+      refreshActive = true
+    }
+  }
+  if (active && refreshActive) void loadStatus()
+})
 // 版本 / 历史 / 日志窗口打开后（连接已建立）、关闭后刷新
 watch([releasesApp, logsApp, historyOpen, appInfoRequest, runtimeSwitchRequest], () => setTimeout(loadConns, 1500))
 watch(trustedTick, () => { if (active) loadStatus() })
@@ -845,8 +877,9 @@ watch([pageReady, activeTarget, info], ([ready, t], [wasReady, previous]) => {
   const disconnected = isTargetDisconnected(props.project.path, t)
   const cached = !disconnected && statuses.value[t] && authorizedTargets(props.project.path).includes(t)
   const unread = !cached && (changed || disconnected || !statusError.value[t])
-  const expired = !wasReady && Date.now() - (statusAt.value[t] ?? 0) >= statusFreshMs
-  if (unread || expired) void loadStatus(false, t)
+  const stale = staleTargets.has(t)
+  const expired = changed && Date.now() - (statusAt.value[t] ?? 0) >= statusFreshMs
+  if (unread || stale || expired) void loadStatus(false, t)
 })
 
 const hasStatus = computed(() => statuses.value[activeTarget.value] !== undefined)
@@ -1260,8 +1293,11 @@ function restartsTip(s: AppStatus): string {
   return `这次启动（部署、启动、重启）后，程序意外退出、被自动拉起了 ${s.restarts} 次：可能是崩溃、内存不够被系统杀掉，看看日志找原因`
 }
 
-function afterTask() {
-  loadStatus()
+function afterTask(t?: { config?: string }) {
+  // 属于当前项目的任务已由 finishedHere 统一按目标精准刷新，避免重复发出两次 status 请求相互取消
+  if (t?.config === props.project.path) return
+  if (statusReads.loading.value[activeTarget.value]) return
+  void loadStatus()
 }
 
 // 启动 / 重启 / 停止和部署一样只作用于勾选的应用：没勾选时按钮是灰的

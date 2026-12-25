@@ -432,7 +432,7 @@ export function startTask(
       task.lastAt = t
       if (l.kind === 'progress') {
         if (task.canceling) return
-        if (l.done === undefined || l.total === undefined || (!l.total && !migration && !task.sqlFile) || (l.label === '' && l.done === l.total)) {
+        if (l.done === undefined || l.total === undefined || (!l.total && l.done === 0 && !migration && !task.sqlFile) || (l.label === '' && l.done === l.total)) {
           task.progress = undefined
           sample = undefined
           return
@@ -448,7 +448,7 @@ export function startTask(
         const eta = l.total && l.total > l.done && speed && speed > 0 ? (l.total - l.done) / speed : undefined
         task.progress = { label: l.label ?? '', done: l.done, total: l.total, speed, eta }
         const label = l.label ?? ''
-        if (label.startsWith('已执行 ')) task.step = { text: label, at: task.step?.at ?? t }
+        if (label.startsWith('已执行 ') || label.startsWith('已处理 ')) task.step = { text: label, at: task.step?.at ?? t }
         return
       }
       if (l.kind === 'target-state' && l.target) {

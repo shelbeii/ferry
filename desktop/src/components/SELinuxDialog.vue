@@ -2,7 +2,8 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { CopyDocument, Refresh } from '@element-plus/icons-vue'
-import { call, FerryError, type Inspect, type SELinuxBlock, type SELinuxStatus } from '../ferry'
+import { ferry, FerryError, type Inspect, type Running, type SELinuxBlock, type SELinuxStatus } from '../ferry'
+import { readCall, ReadCanceled, useReadRequests } from '../readRequests'
 import { askPkgChanges, secretRequest, trustRequest, type SELinuxRequest } from '../state'
 import {
   defaultSELinuxAction,
@@ -34,10 +35,14 @@ const capturedRequest = props.request
 
 const visible = ref(true)
 let disposed = false
+const reads = useReadRequests()
+let activeRun: Running<SELinuxStatus> | null = null
 const liveStatus = ref<SELinuxStatus | undefined>(props.status ?? props.block?.status)
 const loading = ref(false)
 const loadError = ref('')
 const submitting = ref(false)
+const canceling = ref(false)
+const submitProgress = ref('')
 const submitError = ref('')
 const isProduction = ref(false)
 const metaReady = ref(false)
@@ -80,7 +85,7 @@ const canSubmit = computed(
   () =>
     metaReady.value &&
     !submitting.value &&
-    !loading.value &&
+    (!loading.value || Boolean(liveStatus.value)) &&
     availableActions.value.includes(action.value) &&
     (!needsProdConfirm.value || confirmName.value.trim() === props.target),
 )
@@ -103,13 +108,15 @@ async function loadStatus() {
   loading.value = true
   loadError.value = ''
   try {
-    const st = await call<SELinuxStatus>(['selinux', 'status', props.target, '--avc', '-c', props.config])
+    const st = await reads.run('status', (signal) =>
+      readCall<SELinuxStatus>(['selinux', 'status', props.target, '--avc', '-c', props.config], signal),
+    )
     if (disposed) return
     liveStatus.value = st
     if (!st.configPath) persist.value = false
     syncDefaultAction()
   } catch (e) {
-    if (disposed) return
+    if (disposed || e instanceof ReadCanceled) return
     const err = e as FerryError
     if (err instanceof FerryError && err.unknownHost) {
       trustRequest.value = { target: props.target, config: props.config, retry: () => { if (!disposed) void loadStatus() } }
@@ -129,11 +136,11 @@ async function loadTargetMeta() {
     return
   }
   try {
-    const info = await call<Inspect>(['inspect', '-c', props.config])
+    const info = await reads.run('meta', (signal) => readCall<Inspect>(['inspect', '-c', props.config], signal))
     if (disposed) return
     isProduction.value = Boolean(info.targets?.find((t) => t.name === props.target)?.production)
-  } catch {
-    if (disposed) return
+  } catch (e) {
+    if (disposed || e instanceof ReadCanceled) return
     // 独立 SSH 连接（connections.yaml）或无法解析 inspect 时按非生产处理
     isProduction.value = false
   } finally {
@@ -148,6 +155,12 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   disposed = true
+  reads.cancelAll()
+  if (activeRun) {
+    const run = activeRun
+    activeRun = null
+    void run.kill()
+  }
 })
 
 async function copyAVCs() {
@@ -177,11 +190,25 @@ function successSummary(act: SELinuxActionKind, st: SELinuxStatus): string {
   }
 }
 
+async function cancelExecute() {
+  if (!activeRun || canceling.value) return
+  canceling.value = true
+  submitProgress.value = '正在取消…'
+  try {
+    await activeRun.kill()
+  } catch {
+    // 进程可能已自然结束
+  }
+}
+
 async function execute(allowChanges = false) {
   if (disposed || !visible.value || !canSubmit.value) return
   submitting.value = true
+  canceling.value = false
+  submitProgress.value = '正在连接服务器执行 SELinux 调整…'
   submitError.value = ''
   const chosen = action.value
+  let run: Running<SELinuxStatus> | null = null
   try {
     const args = selinuxCommandArgs(chosen, props.target, props.config, {
       persist: canPersist.value && persist.value,
@@ -189,8 +216,20 @@ async function execute(allowChanges = false) {
       allowChanges,
       yes: isProduction.value,
     })
-    const st = await call<SELinuxStatus>(args)
+    run = ferry<SELinuxStatus>(args, (line) => {
+      if (disposed || !visible.value || canceling.value) return
+      if ((line.kind === 'step' || line.kind === 'info' || line.kind === 'warn') && line.msg) {
+        submitProgress.value = line.msg
+      }
+    })
+    activeRun = run
+    const r = await run.done
+    if (activeRun === run) activeRun = null
     if (disposed || !visible.value) return
+    if (!r.ok) {
+      throw new FerryError(r.error || '执行 SELinux 操作失败', r.detail)
+    }
+    const st = r.data as SELinuxStatus
     liveStatus.value = st
     confirmName.value = ''
     emit('updated', st, capturedRequest)
@@ -198,7 +237,12 @@ async function execute(allowChanges = false) {
     visible.value = false
     if (props.retry) emit('retry', capturedRequest)
   } catch (e) {
+    if (activeRun === run) activeRun = null
     if (disposed || !visible.value) return
+    if (canceling.value) {
+      submitError.value = '已取消 SELinux 操作（若服务器侧正在安装工具或写规则，建议稍后点击「刷新状态」确认当前状态）'
+      return
+    }
     const err = e as FerryError
     if (err instanceof FerryError && err.detail?.kind === 'pkg-changes' && !allowChanges) {
       submitting.value = false
@@ -216,7 +260,12 @@ async function execute(allowChanges = false) {
     }
     submitError.value = err.message
   } finally {
-    if (!disposed) submitting.value = false
+    if (activeRun === run) activeRun = null
+    if (!disposed) {
+      submitting.value = false
+      canceling.value = false
+      submitProgress.value = ''
+    }
   }
 }
 
@@ -420,6 +469,8 @@ const primaryButtonText = computed(() => {
         <pre v-if="avcOpen" class="mono se-avc-pre">{{ avcs.join('\n') }}</pre>
       </div>
 
+      <el-alert v-if="submitting && submitProgress" type="info" :closable="false" show-icon :title="submitProgress" />
+
       <el-alert v-if="submitError" type="error" :closable="false" show-icon :title="submitError" />
     </div>
 
@@ -428,7 +479,8 @@ const primaryButtonText = computed(() => {
         <el-button :icon="Refresh" :loading="loading" :disabled="submitting" @click="loadStatus">刷新状态</el-button>
         <el-button v-if="editRetry" :disabled="submitting" @click="goEditRetry">修改配置并重装</el-button>
         <span class="se-spacer" />
-        <el-button :disabled="submitting" @click="visible = false">关闭</el-button>
+        <el-button v-if="submitting" type="warning" plain :loading="canceling" @click="cancelExecute">取消</el-button>
+        <el-button v-else @click="visible = false">关闭</el-button>
         <el-button v-if="alreadyClearForRetry && retry" type="primary" @click="retryDirect">直接重试原任务</el-button>
         <el-button v-else-if="availableActions.length" type="primary" :loading="submitting" :disabled="!canSubmit" @click="execute()">
           {{ primaryButtonText }}

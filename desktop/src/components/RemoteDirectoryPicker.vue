@@ -2,7 +2,7 @@
 import { computed, ref } from 'vue'
 import FilePanel from './FilePanel.vue'
 
-const props = defineProps<{ config: string; target: string; path: string; validate?: (path: string) => string }>()
+const props = defineProps<{ config: string; target: string; path: string; asSudo?: boolean; validate?: (path: string) => string }>()
 const emit = defineEmits<{ select: [path: string]; close: [] }>()
 const visible = ref(true)
 const selected = ref('')
@@ -26,7 +26,7 @@ function select() {
 <template>
   <el-dialog v-model="visible" :title="`选择服务器目录 · ${target}`" width="min(960px, 94vw)" top="5vh" append-to-body :close-on-click-modal="false" class="remote-directory-dialog" @closed="emit('close')">
     <div class="directory-browser">
-      <FilePanel :config="config" :target="target" :initial-path="initial.dir" :initial-focus="initial.name" directory-only @directory-change="selected = $event" />
+      <FilePanel :config="config" :target="target" :initial-path="initial.dir" :initial-focus="initial.name" :initial-elevated="asSudo" directory-only @directory-change="selected = $event" />
     </div>
     <div class="directory-selection"><span class="muted">已选目录</span><span class="mono">{{ selected || '请先打开可访问的服务器目录' }}</span></div>
     <el-alert v-if="error" :title="error" type="warning" :closable="false" show-icon />

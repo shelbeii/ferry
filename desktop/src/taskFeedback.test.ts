@@ -85,3 +85,11 @@ it('取消请求失败仍可重试，多个面板独立清理', async () => {
   await Promise.resolve()
   expect(activeFileJobs()).toEqual([])
 })
+
+it('单文件下载取消提示区分于多文件/目录下载，明确说明临时文件已自动清理', () => {
+  expect(fileEffect('download', 'running', true)).toContain('临时文件会自动清理')
+  expect(fileEffect('download', 'canceling', true)).toContain('正在取消下载')
+  expect(fileEffect('download', 'cancelled', true)).toContain('未完成的临时文件已清理')
+  expect(fileEffect('download', 'cancelled', true)).not.toContain('核对两端文件清单')
+  expect(fileEffect('download', 'cancelled', false)).toContain('核对两端文件清单')
+})

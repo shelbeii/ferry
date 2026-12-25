@@ -357,6 +357,25 @@ function speedText(p: NonNullable<Task['progress']>): string {
   return `${bytes(p.speed)}/s${eta ? ' · ' + eta : ''}`
 }
 
+function progressSummary(t: Task, p: NonNullable<Task['progress']>): string {
+  const label = (p.label ?? '').trim()
+  // 表数量进度（例如 dbnative 导出/导入「导出（3/20 表）」）：直接显示表数量而非误格式化为字节
+  if (/（\d+\/\d+\s*表）$/.test(label)) return label
+  // 百分比进度（dbnative / 测速等以 total=100 汇报阶段百分比，而非 100 字节）
+  const isPercentTask =
+    t.operation === 'db-native' ||
+    t.title.includes('数据库原生迁移') ||
+    t.title.includes('物理迁移') ||
+    t.title.includes('逻辑迁移') ||
+    t.title.includes('测速')
+  if (isPercentTask && p.total === 100 && p.done >= 0 && p.done <= 100) {
+    return label ? `${label} · ${p.done}%` : `${p.done}%`
+  }
+  const showLabel = label && label !== (t.step?.text ?? '').trim() ? `${label} · ` : ''
+  const sizePart = p.total ? `${bytes(p.done)} / ${bytes(p.total)}` : bytes(p.done)
+  return `${showLabel}${sizePart} · ${speedText(p)}`
+}
+
 
 
 // 部署结果：每个目标一张表
@@ -519,7 +538,7 @@ async function clearFinished() {
             />
             <div v-else class="pulse"><span /></div>
             <div class="muted mono live-sub">
-              {{ bytes(selected.progress.done) }}<template v-if="selected.progress.total"> / {{ bytes(selected.progress.total) }}</template> · {{ speedText(selected.progress) }}
+              {{ progressSummary(selected, selected.progress) }}
             </div>
           </template>
           <div v-else class="pulse"><span /></div>

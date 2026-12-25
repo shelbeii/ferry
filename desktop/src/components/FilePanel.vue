@@ -22,7 +22,7 @@ import { glass } from '../glass/runtime'
 
 const RemoteDirectoryPicker = defineAsyncComponent(() => import('./RemoteDirectoryPicker.vue'))
 
-const props = withDefaults(defineProps<{ config: string; target: string; initialPath?: string; initialFocus?: string; directoryOnly?: boolean; active?: boolean }>(), { active: true })
+const props = withDefaults(defineProps<{ config: string; target: string; initialPath?: string; initialFocus?: string; directoryOnly?: boolean; active?: boolean; initialElevated?: boolean }>(), { active: true, initialElevated: false })
 const emit = defineEmits<{ directoryChange: [path: string] }>()
 
 const path = ref('')
@@ -92,8 +92,11 @@ const working = ref('')
 /** 正在删除的（完整路径）：删除在后台进行，别的文件夹照常能进、能操作 */
 const deleting = shallowRef(new Set<string>())
 const isDeleting = (row: FileEntry) => deleting.value.has(join(path.value, row.name))
+const navBusy = computed(() => loading.value || sorting.value || !!working.value)
 const busy = computed(() => loading.value || sorting.value || !!working.value || !!xfer.value)
 const xfer = ref<ReturnType<typeof trackTransfer>>()
+let pendingDropSudo = false
+const searchReads = useReadRequests()
 const fileMenu = ref<DropdownInstance>()
 const fileMenuLabel = useId()
 const fileMenuVisible = ref(false)
@@ -230,14 +233,15 @@ watch(() => [props.config, props.target, props.initialPath, props.initialFocus, 
   chmodState.value = undefined
   navHistory.value = []
   navIndex.value = -1
-  elevated.value = false
-  canSudo.value = false
+  elevated.value = !!props.initialElevated
+  canSudo.value = !!props.initialElevated
   identity.value = ''
+  pendingDropSudo = false
   reopenPath = undefined
   path.value = ''; home.value = ''; entries.value = []; clearSelection(); query.value = ''; editingPath.value = false
   resetRemoteSearch(true)
   sizes.clear()
-  load(props.initialPath ?? '', props.initialFocus)
+  load(props.initialPath ?? '', props.initialFocus, false, elevated.value)
 }, { immediate: true })
 watch(() => props.active, (active) => {
   if (active === false) {
@@ -245,13 +249,25 @@ watch(() => props.active, (active) => {
       reopenPath = loading.value || error.value ? requestedPath : path.value
     }
     waitTrust = false
-    if (elevated.value) switchIdentity(false, false)
-    else {
+    if (elevated.value) {
+      if (xfer.value) {
+        // 避免收起抽屉时静默杀掉正在进行的 sudo 上传/下载/压缩/解压：等本次传输结束后自动降权。
+        pendingDropSudo = true
+        loadSeq++
+        listingReads.cancelAll()
+        searchReads.cancelAll()
+        loading.value = false
+      } else {
+        switchIdentity(false, false)
+      }
+    } else {
       loadSeq++
       listingReads.cancelAll()
+      searchReads.cancelAll()
       loading.value = false
     }
   } else if (active) {
+    pendingDropSudo = false
     autoSudo = true
     if (reopenPath !== undefined) {
       const dir = reopenPath
@@ -328,6 +344,7 @@ onBeforeUnmount(() => {
   fileMenuVisibility(false)
   context++; loadSeq++; transferSeq++
   listingReads.cancelAll()
+  searchReads.cancelAll()
   unlisten?.()
   xfer.value?.kill()
   sizes.clear()
@@ -362,6 +379,8 @@ function switchIdentity(useSudo: boolean, reload = true) {
   loadSeq++
   transferSeq++
   listingReads.cancelAll()
+  searchReads.cancelAll()
+  pendingDropSudo = false
   void xfer.value?.kill()
   xfer.value = undefined
   loading.value = false
@@ -480,9 +499,9 @@ function focusList() {
   scroller.value?.focus({ preventScroll: true })
 }
 
-const canSelect = (row: FileEntry) => !busy.value && !isDeleting(row)
+const canSelect = (row: FileEntry) => !navBusy.value && !isDeleting(row)
 const selectableCount = computed(() => {
-  if (busy.value) return 0
+  if (navBusy.value) return 0
   if (!deleting.value.size) return shownEntries.value.length
   return shownEntries.value.reduce((n, row) => n + (isDeleting(row) ? 0 : 1), 0)
 })
@@ -523,23 +542,23 @@ function toggleAll() {
 
 // 行点击只定位，勾选由复选框处理；打开由 dblclick 单独处理。
 function rowClick(row: FileEntry, event: MouseEvent) {
-  if (busy.value || isDeleting(row) || event.detail > 1) return
+  if (navBusy.value || isDeleting(row) || event.detail > 1) return
   focusedName.value = row.name
   focusList()
 }
 
 function clearFocusOnBackground(event: MouseEvent) {
-  if (busy.value || !(event.target instanceof Element) || event.target.closest('.file-row, .file-head, input, button, .el-checkbox')) return
+  if (navBusy.value || !(event.target instanceof Element) || event.target.closest('.file-row, .file-head, input, button, .el-checkbox')) return
   focusedName.value = undefined
   focusList()
 }
 
 function viewFile(row: FileEntry) {
-  if (!props.directoryOnly && !busy.value && !row.dir && !isDeleting(row)) preview.value = { entry: row, dir: path.value }
+  if (!props.directoryOnly && !navBusy.value && !row.dir && !isDeleting(row)) preview.value = { entry: row, dir: path.value }
 }
 
 function openEntry(row: FileEntry) {
-  if (busy.value || isDeleting(row)) return
+  if (navBusy.value || isDeleting(row)) return
   if (row.dir) load(join(path.value, row.name))
   else viewFile(row)
 }
@@ -550,7 +569,7 @@ function rowDblclick(row: FileEntry, event: MouseEvent) {
 }
 
 function openFileMenu(x: number, y: number, row?: FileEntry) {
-  if (props.directoryOnly || busy.value || !path.value || (row && isDeleting(row))) return
+  if (props.directoryOnly || navBusy.value || !path.value || (row && isDeleting(row))) return
   hoverTip.hide()
   if (row) {
     focusedName.value = row.name
@@ -661,10 +680,10 @@ function listKeydown(event: KeyboardEvent) {
   if (target instanceof Element && target.closest('input, textarea, button, a, [contenteditable="true"]')) return
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a') {
     event.preventDefault()
-    if (!props.directoryOnly && !busy.value) toggleAll()
+    if (!props.directoryOnly && !navBusy.value) toggleAll()
     return
   }
-  if (busy.value) return
+  if (navBusy.value) return
   const focusedRow = shownEntries.value.find((row) => row.name === focusedName.value)
   if (event.key === 'Enter' && focusedRow) {
     event.preventDefault(); openEntry(focusedRow)
@@ -992,6 +1011,7 @@ async function download(rows: FileEntry[], remoteDir = path.value, asSudo = fals
   }
   const what = rows.length === 1 ? rows[0].name : `${rows.length} 项`
   const first = rows[0].name
+  const singleFile = rows.length === 1 && !rows[0].dir
   transfer<DownloadResult>('download', ['files', 'download', props.target, '--to', dir, ...(asSudo && !elevated.value ? ['--as-sudo'] : []), ...rows.map((r) => join(remoteDir, r.name))], `下载 ${what}`, (data) => {
     const result = downloadFeedback(data, what, dir, dir.replace(/[\\/]$/, '') + (dir.includes('\\') ? '\\' : '/') + first)
     ElNotification({
@@ -1000,30 +1020,46 @@ async function download(rows: FileEntry[], remoteDir = path.value, asSudo = fals
       message: result.message,
       onClick: () => reveal(result.first),
     })
-  })
+  }, undefined, singleFile)
 }
 
 /** 文件传输和归档任务共用进度与取消，上传和下载可以在确认后覆盖。 */
-function transfer<T = unknown>(kind: FileJob, args: string[], what: string, done: (data?: T) => void, mode: 'skip' | 'overwrite' | undefined = undefined) {
+function transfer<T = unknown>(kind: FileJob, args: string[], what: string, done: (data?: T) => void, mode: 'skip' | 'overwrite' | undefined = undefined, singleFile = false) {
   if (xfer.value) return
   const seq = ++transferSeq
   const at = context
   const flags = mode === 'overwrite' ? ['--overwrite'] : mode === 'skip' ? ['--skip-existing'] : []
   const r = ferry<T>(fileArgs([...args, '-c', props.config, ...flags]), (l) => {
     if (seq === transferSeq && l.kind === 'progress' && xfer.value && !xfer.value.canceling) {
-      xfer.value.file = l.label ?? ''
-      xfer.value.done = l.done ?? 0
-      xfer.value.total = l.total ?? 0
+      xfer.value.update(l.label ?? '', l.done ?? 0, l.total ?? 0)
     }
   })
-  const job = trackTransfer(kind, what, r, msg => { if (seq === transferSeq) ElMessage.error(msg) })
+  const job = trackTransfer(kind, what, r, msg => { if (seq === transferSeq) ElMessage.error(msg) }, singleFile)
   xfer.value = job
+  const settlePendingSudo = () => {
+    if (pendingDropSudo && props.active === false && elevated.value) {
+      pendingDropSudo = false
+      switchIdentity(false, false)
+    }
+  }
   r.done.then(async (res) => {
     if (seq !== transferSeq) return
     xfer.value = undefined
-    if (res.ok) return done(res.data)
+    if (res.ok) {
+      done(res.data)
+      settlePendingSudo()
+      return
+    }
     if (res.detail?.kind !== 'files-exist' && (job.killDelivered || res.error === '已取消')) {
-      return ElMessage.warning({ message: fileEffect(kind, 'cancelled'), duration: 8000 })
+      const partial = res.error && res.error.startsWith('已完成 ') ? res.error : ''
+      if (kind === 'upload' && partial) void load(path.value, undefined, true)
+      if (singleFile && kind === 'download' && !partial) {
+        ElMessage.info({ message: fileEffect(kind, 'cancelled', true), duration: 3000 })
+      } else {
+        ElMessage.warning({ message: partial || fileEffect(kind, 'cancelled'), duration: 8000 })
+      }
+      settlePendingSudo()
+      return
     }
     if (!mode && (kind === 'upload' || kind === 'download') && res.detail?.kind === 'files-exist') {
       const action = ref('skip')
@@ -1048,15 +1084,17 @@ function transfer<T = unknown>(kind: FileJob, args: string[], what: string, done
         return
       }
       if (seq !== transferSeq) return
-      return transfer(kind, args, what, done, kind === 'download' && action.value === 'skip' ? 'skip' : 'overwrite')
+      return transfer(kind, args, what, done, kind === 'download' && action.value === 'skip' ? 'skip' : 'overwrite', singleFile)
     }
     const err = new FerryError(res.error ?? '未知错误', res.detail)
-    ElMessage.error({ message: handle(err, () => { if (at === context && seq === transferSeq) transfer(kind, args, what, done, mode) }), duration: 6000 })
+    ElMessage.error({ message: handle(err, () => { if (at === context && seq === transferSeq) transfer(kind, args, what, done, mode, singleFile) }), duration: 6000 })
+    settlePendingSudo()
   }, (err: Error) => {
     if (seq !== transferSeq) return
     xfer.value = undefined
     if (job.killDelivered) ElMessage.warning(fileEffect(kind, 'cancelled'))
     else ElMessage.error(err.message)
+    settlePendingSudo()
   })
 }
 
@@ -1074,19 +1112,28 @@ async function runRemoteSearch() {
   remoteSearching.value = true
   remoteSearchErr.value = ''
   try {
-    const res = await call<FileSearchResult>(
-      fileArgs(['files', 'search', props.target, path.value, '--q', q, '--mode', remoteSearchMode.value, '-c', props.config]),
+    const res = await searchReads.run('search', (signal) =>
+      readCall<FileSearchResult>(
+        fileArgs(['files', 'search', props.target, path.value, '--q', q, '--mode', remoteSearchMode.value, '-c', props.config]),
+        signal,
+      ),
     )
     if (seq !== remoteSearchSeq || at !== context) return
     remoteSearchResult.value = res
   } catch (e) {
-    if (seq !== remoteSearchSeq || at !== context) return
+    if (seq !== remoteSearchSeq || at !== context || e instanceof ReadCanceled) return
     remoteSearchErr.value = handle(e, () => {
       if (at === context) void runRemoteSearch()
     })
   } finally {
     if (seq === remoteSearchSeq) remoteSearching.value = false
   }
+}
+
+function cancelRemoteSearch() {
+  remoteSearchSeq++
+  searchReads.cancelAll()
+  remoteSearching.value = false
 }
 
 function openSearchMatch(m: FileSearchMatch) {
@@ -1106,8 +1153,7 @@ function openSearchMatch(m: FileSearchMatch) {
 function toggleRemoteSearch() {
   remoteSearchOpen.value = !remoteSearchOpen.value
   if (!remoteSearchOpen.value) {
-    remoteSearchSeq++
-    remoteSearching.value = false
+    cancelRemoteSearch()
     remoteSearchErr.value = ''
   }
 }
@@ -1185,7 +1231,7 @@ function toggleRemoteSearch() {
       </el-dropdown>
       <el-input v-model="query" size="small" :placeholder="directoryOnly ? '搜索子目录' : '过滤当前文件夹'" clearable :aria-label="directoryOnly ? '搜索子目录' : '过滤当前文件夹'" />
       <el-tooltip v-if="!directoryOnly" :show-after="HOVER_DELAY" content="在服务器当前目录及子目录中按文件名或文件内容搜索" placement="bottom">
-        <el-button size="small" :icon="Search" :type="remoteSearchOpen ? 'primary' : undefined" :disabled="busy || !path" @click="toggleRemoteSearch">远端搜索</el-button>
+        <el-button size="small" :icon="Search" :type="remoteSearchOpen ? 'primary' : undefined" :disabled="navBusy || !path" @click="toggleRemoteSearch">远端搜索</el-button>
       </el-tooltip>
       <el-tooltip v-if="hiddenCount > 0 || !showHidden" :show-after="HOVER_DELAY" :content="showHidden ? '点击隐藏以 . 开头的隐藏文件' : `已隐藏 ${hiddenCount} 个点文件，点击显示`" placement="bottom">
         <el-button size="small" text :type="!showHidden ? 'primary' : undefined" :icon="Hide" @click="showHidden = !showHidden">{{ showHidden ? '隐藏项' : `隐藏项(${hiddenCount})` }}</el-button>
@@ -1206,7 +1252,8 @@ function toggleRemoteSearch() {
           :placeholder="remoteSearchMode === 'name' ? `在 ${path || '/'} 下递归按文件名搜索（如 *.conf）` : `在 ${path || '/'} 下按文件内容搜索（固定文本）`"
           @keyup.enter="runRemoteSearch"
         />
-        <el-button size="small" type="primary" :icon="Search" :loading="remoteSearching" :disabled="!remoteSearchQuery.trim() || !path" @click="runRemoteSearch">搜索</el-button>
+        <el-button v-if="remoteSearching" size="small" type="danger" plain @click="cancelRemoteSearch">停止</el-button>
+        <el-button v-else size="small" type="primary" :icon="Search" :disabled="!remoteSearchQuery.trim() || !path" @click="runRemoteSearch">搜索</el-button>
         <el-button size="small" text :icon="Close" aria-label="关闭远端搜索" @click="toggleRemoteSearch" />
       </div>
       <el-alert v-if="remoteSearchErr" type="error" :closable="false" show-icon :title="remoteSearchErr" class="remote-search-err" />
@@ -1292,8 +1339,8 @@ function toggleRemoteSearch() {
               <FileSizeCell
                 :entry="item.row"
                 :state="sizes.get(join(path, item.row.name), item.row)"
-                :disabled="busy || isDeleting(item.row)"
-                @measure="sizes.measure(config, target, join(path, item.row.name), item.row, elevated)"
+                :disabled="navBusy || isDeleting(item.row)"
+                @measure="sizes.measure(config, target, join(path, item.row.name), item.row, elevated, handle)"
                 @cancel="sizes.cancel(join(path, item.row.name))"
               />
             </span>
@@ -1330,15 +1377,15 @@ function toggleRemoteSearch() {
         <el-dropdown-menu>
           <template v-if="fileMenuRows.length">
             <el-dropdown-item v-if="fileMenuRow" command="open" :icon="fileMenuRow.dir ? Folder : View">{{ fileMenuRow.dir ? '打开' : '查看内容' }}</el-dropdown-item>
-            <el-dropdown-item command="download" :icon="Download">下载…</el-dropdown-item>
+            <el-dropdown-item command="download" :icon="Download" :disabled="!!xfer">下载…</el-dropdown-item>
             <el-dropdown-item command="copy-path" :icon="CopyDocument">{{ fileMenuRows.length > 1 ? '复制所选路径' : '复制完整路径' }}</el-dropdown-item>
-            <el-dropdown-item command="move" :icon="Right" divided>移动到…</el-dropdown-item>
-            <el-dropdown-item command="compress" :icon="Box">压缩为 ZIP…</el-dropdown-item>
-            <el-dropdown-item v-if="canExtract" command="extract" :icon="FolderAdd">解压到文件夹…</el-dropdown-item>
-            <el-dropdown-item v-if="fileMenuRow" command="rename" :icon="EditPen" divided>改名…</el-dropdown-item>
-            <el-dropdown-item command="chmod" :icon="Lock" :divided="!fileMenuRow">修改权限…</el-dropdown-item>
+            <el-dropdown-item command="move" :icon="Right" :disabled="!!xfer" divided>移动到…</el-dropdown-item>
+            <el-dropdown-item command="compress" :icon="Box" :disabled="!!xfer">压缩为 ZIP…</el-dropdown-item>
+            <el-dropdown-item v-if="canExtract" command="extract" :icon="FolderAdd" :disabled="!!xfer">解压到文件夹…</el-dropdown-item>
+            <el-dropdown-item v-if="fileMenuRow" command="rename" :icon="EditPen" :disabled="!!xfer" divided>改名…</el-dropdown-item>
+            <el-dropdown-item command="chmod" :icon="Lock" :disabled="!!xfer" :divided="!fileMenuRow">修改权限…</el-dropdown-item>
             <el-dropdown-item v-if="fileMenuRow" command="access">检查实际访问权限…</el-dropdown-item>
-            <el-dropdown-item command="remove" :icon="Delete" class="file-menu-danger" divided>删除…</el-dropdown-item>
+            <el-dropdown-item command="remove" :icon="Delete" class="file-menu-danger" :disabled="!!xfer" divided>删除…</el-dropdown-item>
           </template>
           <template v-else>
             <el-dropdown-item command="upload-files" :icon="Upload">上传文件…</el-dropdown-item>
@@ -1377,14 +1424,14 @@ function toggleRemoteSearch() {
         <span class="xfer-what">{{ xfer.what }}</span>
         <el-button link size="small" :disabled="xfer.canceling" @click="xfer.kill()">{{ xfer.canceling ? '正在取消…' : '取消' }}</el-button>
       </div>
-      <div class="muted small" role="status">{{ fileEffect(xfer.kind, xfer.canceling ? 'canceling' : 'running') }}</div>
-      <el-progress :percentage="percent" :stroke-width="6" :indeterminate="xfer.kind === 'compress' || xfer.kind === 'extract'" :show-text="xfer.kind === 'upload' || xfer.kind === 'download'" />
-      <div class="muted small mono">{{ xfer.file }} {{ xfer.total ? `${bytes(xfer.done)} / ${bytes(xfer.total)}` : '' }}</div>
+      <div class="muted small" role="status">{{ fileEffect(xfer.kind, xfer.canceling ? 'canceling' : 'running', xfer.singleFile) }}</div>
+      <el-progress :percentage="percent" :stroke-width="6" :indeterminate="xfer.total <= 0" :show-text="xfer.total > 0" />
+      <div class="muted small mono">{{ xfer.file }} {{ xfer.total ? `${bytes(xfer.done)} / ${bytes(xfer.total)}` : (xfer.done ? bytes(xfer.done) : '') }}{{ xfer.speed > 0 && !xfer.canceling ? ` · ${bytes(xfer.speed)}/s` : '' }}{{ xfer.eta && !xfer.canceling ? ` · ${xfer.eta}` : '' }}</div>
     </div>
     <div v-else class="muted small tip" role="status">{{ working || (directoryOnly ? '单击选中目录，双击进入；未选中子目录时使用当前目录' : deleting.size ? `正在删除 ${deleting.size} 项，可以继续浏览别的文件夹` : '右键打开操作菜单，支持勾选多项和拖入文件上传。键盘可按 Shift+F10。') }}</div>
     <div v-if="dropOver" class="drop">松开就上传到 {{ path }}</div>
     <FilePreviewDialog v-if="preview" :config="config" :target="target" :path="join(preview.dir, preview.entry.name)" :line="preview.line" :as-sudo="elevated" :transfer="xfer?.kind === 'download' ? xfer : undefined" @close="preview = undefined" @download="download([preview!.entry], preview!.dir, $event)" @saved="load(path, undefined, true)" />
-    <RemoteDirectoryPicker v-if="!directoryOnly && moveState" :config="config" :target="target" :path="moveState.fromDir" :validate="validateMoveTarget" @select="confirmMove" @close="moveState = undefined" />
+    <RemoteDirectoryPicker v-if="!directoryOnly && moveState" :config="config" :target="target" :path="moveState.fromDir" :as-sudo="elevated" :validate="validateMoveTarget" @select="confirmMove" @close="moveState = undefined" />
     <FileChmodDialog v-if="!directoryOnly && chmodState" :paths="chmodState.paths" :initial-mode="chmodState.mode" :dir="chmodState.dir" :saving="!!working" @confirm="confirmChmod" @close="chmodState = undefined" />
   </div>
 </template>

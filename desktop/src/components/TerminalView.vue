@@ -168,7 +168,13 @@ onMounted(() => {
     else if (props.tab.state === 'closed' && d === '\r') connect()
   })
   term.onBinary((d) => proc?.inputBinary(d))
-  term.onResize(({ cols, rows }) => proc?.resize(cols, rows))
+  let resizeTimer: ReturnType<typeof setTimeout> | undefined
+  term.onResize(({ cols, rows }) => {
+    clearTimeout(resizeTimer)
+    resizeTimer = setTimeout(() => {
+      if (!disposed) proc?.resize(cols, rows)
+    }, 80)
+  })
 
   // 复制粘贴与查找：Ctrl+Shift+F 打开终端查找；Ctrl+=/Ctrl+- 调整字号
   term.attachCustomKeyEventHandler((e) => {
@@ -439,6 +445,16 @@ function showFlash(s: string) {
   flashTimer = setTimeout(() => { if (!disposed) flash.value = '' }, 2000)
 }
 
+function cancelConnect() {
+  if (props.tab.state !== 'connecting') return
+  const p = proc
+  proc = undefined
+  p?.close()
+  props.tab.state = 'closed'
+  status.value = '已取消连接'
+  term.write(gray('\r\n已取消连接，按回车或点「重新连接」重试'))
+}
+
 function reconnect() {
   const p = proc
   proc = undefined
@@ -611,7 +627,8 @@ defineExpose({ focus: () => term?.focus(), sendInput })
       <el-tooltip v-if="!noFiles" :show-after="HOVER_DELAY" content="打开服务器上的文件：上传、下载、新建文件夹、改名、删除" placement="top">
         <el-button link size="small" :icon="FolderOpened" :class="{ on: tab.files }" @click="toggleFiles">文件</el-button>
       </el-tooltip>
-      <el-button v-if="tab.state !== 'connecting'" link size="small" :icon="RefreshRight" @click="reconnect">重新连接</el-button>
+      <el-button v-if="tab.state === 'connecting'" link size="small" @click="cancelConnect">取消连接</el-button>
+      <el-button v-else link size="small" :icon="RefreshRight" @click="reconnect">重新连接</el-button>
     </div>
   </div>
 </template>

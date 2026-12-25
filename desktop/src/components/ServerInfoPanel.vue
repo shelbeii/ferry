@@ -67,7 +67,6 @@ async function loadHistoryMetrics(rng: '24h' | '7d') {
   const target = props.target
   const config = props.config
   metricsReads.cancelAll()
-  historyMetrics.value = null
   historyLoading.value = true
   historyError.value = ''
   try {
@@ -176,7 +175,7 @@ onBeforeUnmount(() => {
 // 点刷新按钮：读取期间按钮转圈、内容变淡，读完提示（见 manualRefresh.ts）
 const manual = useManualRefresh(() => key.value)
 const refreshing = manual.refreshing
-const refresh = () => manual.run('服务器信息', () => load(), () => !error.value)
+const refresh = () => manual.run('服务器信息', () => { reads.cancel(key.value); return load() }, () => !error.value)
 defineExpose({ load, refresh, refreshing, loading, error, report, cards, readAt, readTime, autoTip })
 const rootEl = ref<HTMLElement>()
 const cascade = useCascade(

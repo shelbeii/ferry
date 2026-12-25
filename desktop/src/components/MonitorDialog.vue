@@ -67,7 +67,10 @@ async function run<T>(action: string, extra: string[] = []): Promise<T | undefin
   error.value = ''
   try {
     const args = ['monitor', props.target, action, ...extra, '-c', props.config]
-    const result = action === 'status' ? await reads.run('status', s => readCall<T>(args, s)) : await call<T>(args)
+    const result =
+      action === 'status' || action === 'check'
+        ? await reads.run(action, (s) => readCall<T>(args, s))
+        : await call<T>(args)
     return current() ? result : undefined
   } catch (e) {
     if (current() && !(e instanceof ReadCanceled)) error.value = (e as Error).message

@@ -1,9 +1,9 @@
 <script setup lang="ts">
 // 数据备份（ferry backup）：配置里的 backups（MySQL、PostgreSQL、目录、自己写的命令）。
 // 打开后服务器上按时备份、部署前备份，随时可以关；现在备份、恢复、下载到本机关着也能用。
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { ferry, type FerryLine } from '../ferry'
+import { ferry, type FerryLine, type Running } from '../ferry'
 import { createBackupReview, verificationState, type BackupSelection, type RestoreFailure, type VerifyResult } from '../backupReview'
 import { pickDir } from '../platform'
 import { confirmProduction } from '../ui'
@@ -94,8 +94,10 @@ const status = ref<Status>()
 const files = ref<BFile[]>([])
 const error = ref('')
 const busy = ref('')
+const canceling = ref(false)
+let activeRun: Running<unknown> | null = null
 const log = ref<string[]>([])
-const progress = ref<{ label: string; pct: number }>()
+const progress = ref<{ label: string; done: number; total: number; pct: number; speed?: number }>()
 const filter = ref('')
 
 const review = createBackupReview()
@@ -169,23 +171,62 @@ async function load() {
   }
 }
 onMounted(load)
+onBeforeUnmount(() => {
+  reads.cancelAll()
+  if (activeRun) {
+    const run = activeRun
+    activeRun = null
+    void run.kill()
+  }
+})
 
-/** 要等一会儿的操作：服务器上的进展显示在下面。 */
+async function cancelLong() {
+  if (!activeRun || canceling.value) return
+  canceling.value = true
+  try {
+    await activeRun.kill()
+  } catch {
+    // 进程可能已结束
+  }
+}
+
+/** 要等一会儿的操作：服务器上的进展显示在下面（支持实时字节/速度进度与随时取消）。 */
 async function long<T>(key: string, args: string[], onFailure?: (data?: T) => void): Promise<T | undefined> {
   if (busy.value) return
   if (!key.startsWith('restore:') && !key.startsWith('delete:')) review.invalidate()
   const current = captureContext()
   busy.value = key
+  canceling.value = false
   error.value = ''
   log.value = []
   progress.value = undefined
+  let sample: { t: number; done: number } | undefined
   const onLine = (l: FerryLine) => {
-    if (l.kind === 'progress' && l.total) progress.value = { label: l.label ?? '', pct: Math.round(((l.done ?? 0) * 100) / l.total) }
-    else if (l.msg && ['info', 'warn', 'error', 'event', 'step'].includes(l.kind)) log.value.push(l.msg)
+    if (l.kind === 'progress' && l.done !== undefined && l.total !== undefined && (l.total > 0 || l.done > 0)) {
+      const now = Date.now()
+      let speed = progress.value?.speed
+      if (!sample || l.done < sample.done) sample = { t: now, done: l.done }
+      else if (now - sample.t >= 800) {
+        const v = ((l.done - sample.done) * 1000) / (now - sample.t)
+        speed = speed ? speed * 0.6 + v * 0.4 : v
+        sample = { t: now, done: l.done }
+      }
+      const pct = l.total > 0 ? Math.min(100, Math.round((l.done * 100) / l.total)) : 0
+      progress.value = { label: l.label ?? '', done: l.done, total: l.total, pct, speed }
+    } else if (l.msg && ['info', 'warn', 'error', 'event', 'step'].includes(l.kind)) {
+      log.value.push(l.msg)
+    }
   }
+  const run = ferry<T>([...args, '-c', props.config], onLine)
+  activeRun = run
   try {
-    const r = await ferry<T>([...args, '-c', props.config], onLine).done
+    const r = await run.done
+    if (activeRun === run) activeRun = null
     if (!current()) return
+    if (canceling.value) {
+      ElMessage.info('已取消当前备份操作')
+      return
+    }
     if (!r.ok) {
       error.value = r.error ?? '失败了'
       onFailure?.(r.data)
@@ -193,9 +234,12 @@ async function long<T>(key: string, args: string[], onFailure?: (data?: T) => vo
     }
     return r.data ?? ({} as T)
   } catch (e) {
-    if (current()) error.value = (e as Error).message
+    if (activeRun === run) activeRun = null
+    if (current() && !canceling.value) error.value = (e as Error).message
   } finally {
+    if (activeRun === run) activeRun = null
     busy.value = ''
+    canceling.value = false
     progress.value = undefined
   }
 }
@@ -559,11 +603,17 @@ watch(
           </el-table>
         </template>
       </template>
-      <el-progress v-if="progress" :percentage="progress.pct" class="block" />
+      <div v-if="progress" class="block">
+        <el-progress :percentage="progress.total > 0 ? progress.pct : 100" :indeterminate="progress.total <= 0" />
+        <div class="muted small">
+          <template v-if="progress.label">{{ progress.label }} · </template>{{ size(progress.done) }}<template v-if="progress.total > 0"> / {{ size(progress.total) }}</template><template v-if="progress.speed"> · {{ size(Math.round(progress.speed)) }}/s</template>
+        </div>
+      </div>
       <pre v-if="log.length" class="log">{{ log.join('\n') }}</pre>
     </template>
     </div>
     <template #footer>
+      <el-button v-if="busy" type="warning" plain :loading="canceling" @click="cancelLong">{{ canceling ? '正在取消…' : '取消当前操作' }}</el-button>
       <el-button :disabled="!!busy" @click="load">刷新</el-button>
       <el-button v-if="status?.items.length" type="primary" :loading="busy === 'run:'" :disabled="!!busy" @click="runNow()">全部现在备份</el-button>
     </template>

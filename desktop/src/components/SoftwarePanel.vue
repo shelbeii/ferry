@@ -270,19 +270,28 @@ const canBackup = (row: Software) => !!row.instance && dbKinds.includes(row.kind
 const upgrading = ref<{ row: Software; version: string; pkg: string; library: SwPackage[]; latest: string; latestError: string; loading: boolean; major: boolean } | null>(null)
 const upgradingOpen = ref(false)
 watch(upgrading, (v) => { upgradingOpen.value = !!v }, { flush: 'sync' })
+watch(upgradingOpen, (open) => {
+  if (!open) {
+    reads.cancel('upgrade-latest')
+    reads.cancel('upgrade-lib')
+  }
+})
 async function openUpgrade(row: Software) {
   upgrading.value = { row, version: '', pkg: '', library: [], latest: '', latestError: '', loading: true, major: false }
   const u = upgrading.value // 改响应式的那份，界面才会跟着变
   try {
     const [latestRes, libRes] = await Promise.allSettled([
-      row.kind ? call<{ version: string }>(['software', 'latest', row.kind]) : Promise.reject(new Error('自定义安装软件请直接选择本机新安装包')),
-      call<SwPackage[]>(['software', 'lib', 'list']),
+      row.kind
+        ? reads.run('upgrade-latest', (s) => readCall<{ version: string }>(['software', 'latest', row.kind!], s))
+        : Promise.reject(new Error('自定义安装软件请直接选择本机新安装包')),
+      reads.run('upgrade-lib', (s) => readCall<SwPackage[]>(['software', 'lib', 'list'], s)),
     ])
+    if (upgrading.value !== u) return
     if (latestRes.status === 'fulfilled') u.latest = latestRes.value.version
-    else u.latestError = (latestRes.reason as Error)?.message ?? ''
+    else if (!(latestRes.reason instanceof ReadCanceled)) u.latestError = (latestRes.reason as Error)?.message ?? ''
     if (libRes.status === 'fulfilled') u.library = libRes.value ?? []
   } finally {
-    u.loading = false
+    if (upgrading.value === u) u.loading = false
   }
 }
 const upTo = computed(() => upgrading.value?.version.trim() || upgrading.value?.latest || '')

@@ -1,7 +1,7 @@
 // 文件列表里「查看大小」的结果放在面板里（按完整路径），不放在每行的格子里：
 // 列表只画看得见的行，滚出去的行会被卸掉，结果和正在进行的统计不能跟着丢。
 import { reactive } from 'vue'
-import { ferry, type FileEntry, type RemoteFileSize, type Running } from './ferry'
+import { ferry, FerryError, type FileEntry, type RemoteFileSize, type Running } from './ferry'
 
 export interface SizeState {
   /** 统计时这个条目的修改时间和大小；变了就当没统计过 */
@@ -22,7 +22,14 @@ export function useFileSizes() {
     return state && state.stamp === stampOf(entry) ? state : undefined
   }
 
-  async function measure(config: string, target: string, path: string, entry: FileEntry, asSudo = false) {
+  async function measure(
+    config: string,
+    target: string,
+    path: string,
+    entry: FileEntry,
+    asSudo = false,
+    onError?: (e: unknown, retry: () => void) => string,
+  ) {
     const current = get(path, entry)
     if (current?.loading) return
     void running.get(path)?.kill()
@@ -35,10 +42,13 @@ export function useFileSizes() {
     try {
       const response = await proc.done
       if (running.get(path) !== proc) return
-      if (!response.ok || !response.data) throw new Error(response.error || '大小统计失败')
+      if (!response.ok || !response.data) throw new FerryError(response.error || '大小统计失败', response.detail)
       state.result = response.data
     } catch (e) {
-      if (running.get(path) === proc) state.error = (e as Error).message
+      if (running.get(path) === proc) {
+        const retry = () => { void measure(config, target, path, entry, asSudo, onError) }
+        state.error = onError ? onError(e, retry) : (e as Error).message
+      }
     } finally {
       if (running.get(path) === proc) {
         running.delete(path)

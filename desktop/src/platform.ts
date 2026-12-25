@@ -121,14 +121,40 @@ function lost(srv: Server, why: string) {
   }
 }
 
-/** 一个接一个地发：终端的键盘输入不能乱序（Tauri 的异步命令、同时发出的 fetch 都不保证先后） */
-function inOrder(send: (msg: string) => Promise<void>): (msg: unknown) => Promise<void> {
-  let last: Promise<unknown> = Promise.resolve()
-  return (msg) => {
-    const p = last.then(() => send(serveFrame(msg)))
-    last = p.catch(() => undefined)
-    return p
+/**
+ * 串行双优先级发帧：始终同一时刻只写一帧且同请求 id 内严格保序；
+ * 取消、终端按键、流控与 resize 高优先插队，避免多 MB 的任务历史保存等大帧阻塞交互体验。
+ */
+const HIGH_PRIORITY_OPS = new Set(['cancel', 'input', 'flow', 'resize', 'quit'])
+export function inOrder(send: (msg: string) => Promise<void>): (msg: unknown) => Promise<void> {
+  type QueueItem = { msg: unknown; resolve: () => void; reject: (e: unknown) => void }
+  const high: QueueItem[] = []
+  const normal: QueueItem[] = []
+  let draining = false
+  const drain = async () => {
+    if (draining) return
+    draining = true
+    try {
+      while (high.length > 0 || normal.length > 0) {
+        const next = high.shift() ?? normal.shift()!
+        try {
+          await send(serveFrame(next.msg))
+          next.resolve()
+        } catch (e) {
+          next.reject(e)
+        }
+      }
+    } finally {
+      draining = false
+    }
   }
+  return (msg) =>
+    new Promise<void>((resolve, reject) => {
+      const op = msg && typeof msg === 'object' ? (msg as { op?: unknown }).op : undefined
+      const q = typeof op === 'string' && HIGH_PRIORITY_OPS.has(op) ? high : normal
+      q.push({ msg, resolve, reject })
+      void drain()
+    })
 }
 
 let tauri: Server | undefined
