@@ -230,20 +230,20 @@ func TestPlan16MultiEngineDumpCommandsAndSQLiteRoundTrip(t *testing.T) {
 		t.Fatalf("mongodb URI 恢复命令异常：%s", mgRestore)
 	}
 
-	// 4. SQLite 真实文件备份、篡改与原子恢复（含 -wal/-shm 清理）
+	// 4. SQLite 真实文件备份、修改与原子恢复（含 0 字节 -wal / -shm 清理）
 	f, a := backupAgent(t)
 	dbDir := t.TempDir()
 	dbFile := filepath.Join(dbDir, "app.db")
-	origDB := []byte("SQLite format 3\x00initial-database-content-v1")
+	origDB := makeMinimalValidSQLiteDB("initial-database-content-v1")
 	os.WriteFile(dbFile, origDB, 0o640)
 	it := proto.BackupItem{Name: "appdb", Kind: "sqlite", SQLitePath: dbFile, Keep: 5}
 	r := a.runBackup(f.root, it, "手动", "", "")
 	if !r.OK || !strings.HasSuffix(r.File, ".db.gz") || r.SHA256 == "" {
 		t.Fatalf("SQLite 备份失败：%+v", r)
 	}
-	// 篡改数据并创建残留 -wal / -shm
-	os.WriteFile(dbFile, []byte("CORRUPTED"), 0o640)
-	os.WriteFile(dbFile+"-wal", []byte("stale-wal"), 0o640)
+	// 写入 v2 内容并创建已 checkpoint 的空 -wal 与残留 -shm
+	os.WriteFile(dbFile, makeMinimalValidSQLiteDB("modified-database-content-v2"), 0o640)
+	os.WriteFile(dbFile+"-wal", nil, 0o640)
 	os.WriteFile(dbFile+"-shm", []byte("stale-shm"), 0o640)
 
 	a.req.Backup = &proto.BackupSpec{Action: "restore", Project: "p", Target: "t", Items: []proto.BackupItem{it}, Name: "appdb", File: r.File}

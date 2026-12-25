@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -306,7 +307,15 @@ func (a *Agent) backup() int {
 	switch b.Action {
 	case "", "status":
 	case "list":
-		return a.result(proto.CodeOK, "", proto.BackupStatus{On: cfg.On, Dir: backupDir(root), Items: []proto.BackupItemStatus{}, Files: listBackupFiles(root, b.Name)})
+		files, listErrs := listBackupFilesDetailed(root, b.Name, b.Items)
+		if len(listErrs) > 0 {
+			var msgs []string
+			for _, e := range listErrs {
+				msgs = append(msgs, e.Err.Error())
+			}
+			return a.result(proto.CodeFailed, strings.Join(msgs, "；"), proto.BackupStatus{On: cfg.On, Dir: backupDir(root), Items: []proto.BackupItemStatus{}, Files: files})
+		}
+		return a.result(proto.CodeOK, "", proto.BackupStatus{On: cfg.On, Dir: backupDir(root), Items: []proto.BackupItemStatus{}, Files: files})
 	case "on":
 		if len(b.Items) == 0 {
 			return a.result(proto.CodeBadInput, "配置里没有 backups：先写上要备份什么", nil)
@@ -751,25 +760,102 @@ func (a *Agent) backupStatus(root string, cfg backupConfig, st backupState, req 
 	return out
 }
 
-// listBackupFiles 备份文件，新的在前。name 空 = 全部。
-func listBackupFiles(root, name string) []proto.BackupFile {
-	out := []proto.BackupFile{}
-	dirs, _ := os.ReadDir(backupDir(root))
-	for _, d := range dirs {
-		if !d.IsDir() || name != "" && d.Name() != name {
+// backupFileSortKey 优先提取备份文件名中内嵌的 19 位 UTC UnixNano 时间戳（免疫夏令时回拨与本地时钟偏移）；
+// 其次解析旧格式文件名中的 YYYYMMDD-HHMMSS 时间戳（避免拉取/重传旧备份时因 ModTime=now 导致轮换误删新备份）；
+// 均不存在时才回退到 fallback（如文件 ModTime 或远端 Modified）。
+func backupFileSortKey(name string, fallback time.Time) int64 {
+	// 文件名形如：<item>-YYYYMMDD-HHMMSS_<19位UnixNano><8位hex>[-pre-restore].ext[.age]
+	if idx := strings.LastIndexByte(name, '_'); idx >= 0 {
+		rest := name[idx+1:]
+		if len(rest) >= 19 {
+			digits := rest[:19]
+			allDigit := true
+			for i := 0; i < 19; i++ {
+				if digits[i] < '0' || digits[i] > '9' {
+					allDigit = false
+					break
+				}
+			}
+			if allDigit {
+				if ns, err := strconv.ParseInt(digits, 10, 64); err == nil && ns > 0 {
+					return ns
+				}
+			}
+		}
+	}
+	// 兼容旧格式文件名：<item>-YYYYMMDD-HHMMSS[-pre-restore].ext[.age]
+	for i := 0; i+15 <= len(name); i++ {
+		if name[i+8] != '-' {
 			continue
 		}
-		ents, _ := os.ReadDir(backupItemDir(root, d.Name()))
+		cand := name[i : i+15]
+		if t, err := time.ParseInLocation("20060102-150405", cand, time.Local); err == nil {
+			return t.UnixNano()
+		}
+	}
+	if !fallback.IsZero() {
+		return fallback.UnixNano()
+	}
+	return 0
+}
+
+type backupListErr struct {
+	Item string
+	Err  error
+}
+
+// listBackupFiles 备份文件，新的在前。name 空 = 全部。
+func listBackupFiles(root, name string) []proto.BackupFile {
+	out, _ := listBackupFilesChecked(root, name)
+	return out
+}
+
+// listBackupFilesChecked 同 listBackupFiles，但严格暴露目录不可读、非目录或 Stat 失败错误（不吞错返回空列表）。
+func listBackupFilesChecked(root, name string) ([]proto.BackupFile, error) {
+	files, errs := listBackupFilesDetailed(root, name, nil)
+	if len(errs) > 0 {
+		return nil, errs[0].Err
+	}
+	return files, nil
+}
+
+// listBackupFilesDetailed 扫描备份目录，既保留全部健康条目的文件列表，又完整收集受损/非目录/不可读条目的错误。
+func listBackupFilesDetailed(root, name string, knownItems []proto.BackupItem) ([]proto.BackupFile, []backupListErr) {
+	out := []proto.BackupFile{}
+	var errs []backupListErr
+	bdir := backupDir(root)
+	scanItemDir := func(itemName, itemDir string) {
+		st, serr := os.Stat(itemDir)
+		if serr != nil {
+			if os.IsNotExist(serr) {
+				return
+			}
+			errs = append(errs, backupListErr{Item: itemName, Err: fmt.Errorf("读取备份目录 %s 失败：%w", itemDir, serr)})
+			return
+		}
+		if !st.IsDir() {
+			errs = append(errs, backupListErr{Item: itemName, Err: fmt.Errorf("备份路径不是目录：%s", itemDir)})
+			return
+		}
+		ents, err := os.ReadDir(itemDir)
+		if err != nil {
+			errs = append(errs, backupListErr{Item: itemName, Err: fmt.Errorf("读取备份目录 %s 失败：%w", itemDir, err)})
+			return
+		}
 		for _, e := range ents {
-			if !proto.ValidBackupFile(d.Name(), e.Name()) {
+			if !proto.ValidBackupFile(itemName, e.Name()) {
 				continue
 			}
 			info, err := e.Info()
-			if err != nil || !info.Mode().IsRegular() {
+			if err != nil {
+				errs = append(errs, backupListErr{Item: itemName, Err: fmt.Errorf("读取备份文件 %s/%s 状态失败：%w", itemName, e.Name(), err)})
 				continue
 			}
-			p := filepath.Join(backupItemDir(root, d.Name()), e.Name())
-			bf := proto.BackupFile{Item: d.Name(), Name: e.Name(), Path: filepath.ToSlash(p), Size: info.Size(), Time: info.ModTime()}
+			if !info.Mode().IsRegular() {
+				continue
+			}
+			p := filepath.Join(itemDir, e.Name())
+			bf := proto.BackupFile{Item: itemName, Name: e.Name(), Path: filepath.ToSlash(p), Size: info.Size(), Time: info.ModTime()}
 			if m, ok := readBackupMeta(p); ok {
 				bf.SHA256 = m.SHA256
 				bf.EncryptedMode = m.EncryptedMode
@@ -777,8 +863,71 @@ func listBackupFiles(root, name string) []proto.BackupFile {
 			out = append(out, bf)
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name > out[j].Name })
-	return out
+
+	sortFiles := func() {
+		sort.Slice(out, func(i, j int) bool {
+			ki := backupFileSortKey(out[i].Name, out[i].Time)
+			kj := backupFileSortKey(out[j].Name, out[j].Time)
+			if ki != kj {
+				return ki > kj
+			}
+			return out[i].Name > out[j].Name
+		})
+	}
+
+	if name != "" {
+		itemDir := backupItemDir(root, name)
+		if _, serr := os.Stat(itemDir); serr != nil && os.IsNotExist(serr) {
+			if bst, berr := os.Stat(bdir); berr != nil {
+				if !os.IsNotExist(berr) {
+					errs = append(errs, backupListErr{Item: name, Err: fmt.Errorf("读取备份目录 %s 失败：%w", bdir, berr)})
+				}
+			} else if !bst.IsDir() {
+				errs = append(errs, backupListErr{Item: name, Err: fmt.Errorf("备份路径不是目录：%s", bdir)})
+			}
+			return out, errs
+		}
+		scanItemDir(name, itemDir)
+		sortFiles()
+		return out, errs
+	}
+
+	bst, berr := os.Stat(bdir)
+	if berr != nil {
+		if os.IsNotExist(berr) {
+			return out, nil
+		}
+		return out, []backupListErr{{Item: "", Err: fmt.Errorf("读取备份目录 %s 失败：%w", bdir, berr)}}
+	}
+	if !bst.IsDir() {
+		return out, []backupListErr{{Item: "", Err: fmt.Errorf("备份路径不是目录：%s", bdir)}}
+	}
+	dirs, err := os.ReadDir(bdir)
+	if err != nil {
+		return out, []backupListErr{{Item: "", Err: fmt.Errorf("读取备份目录 %s 失败：%w", bdir, err)}}
+	}
+	known := make(map[string]bool, len(knownItems))
+	for _, it := range knownItems {
+		if it.Name != "" {
+			known[it.Name] = true
+		}
+	}
+	seen := make(map[string]bool, len(dirs))
+	for _, d := range dirs {
+		entryName := d.Name()
+		seen[entryName] = true
+		if !d.IsDir() {
+			// backups/ 目录下除隐藏临时文件外只应存放各备份项子目录；任何普通文件/符号链接占用了备份项路径都必须报错。
+			if strings.HasPrefix(entryName, ".") {
+				continue
+			}
+			errs = append(errs, backupListErr{Item: entryName, Err: fmt.Errorf("备份路径不是目录：%s", backupItemDir(root, entryName))})
+			continue
+		}
+		scanItemDir(entryName, backupItemDir(root, entryName))
+	}
+	sortFiles()
+	return out, errs
 }
 
 func backupFilePath(root, name, file string) (string, error) {
@@ -842,6 +991,7 @@ func verifyArchive(p, item, name string) proto.BackupVerifyResult {
 // backupVerify 校验本地备份文件的 SHA-256 与 gzip 完整性（不触碰线上数据）。
 func (a *Agent) backupVerify(root string, cfg backupConfig, st backupState, b *proto.BackupSpec) int {
 	var targets []proto.BackupFile
+	var listErrs []backupListErr
 	if b.File != "" {
 		p, err := backupFilePath(root, b.Name, b.File)
 		if err != nil {
@@ -849,10 +999,22 @@ func (a *Agent) backupVerify(root string, cfg backupConfig, st backupState, b *p
 		}
 		targets = []proto.BackupFile{{Item: b.Name, Name: b.File, Path: filepath.ToSlash(p)}}
 	} else {
-		targets = listBackupFiles(root, b.Name)
+		knownItems := append([]proto.BackupItem(nil), cfg.Items...)
+		knownItems = append(knownItems, b.Items...)
+		targets, listErrs = listBackupFilesDetailed(root, b.Name, knownItems)
 	}
-	results := make([]proto.BackupVerifyResult, 0, len(targets))
+	results := make([]proto.BackupVerifyResult, 0, len(targets)+len(listErrs))
 	failed := 0
+	for _, le := range listErrs {
+		failed++
+		a.fail(proto.EvFail, "", "列出本地备份失败（%s）：%v", le.Item, le.Err)
+		results = append(results, proto.BackupVerifyResult{
+			Item:  le.Item,
+			File:  "(目录读取失败)",
+			State: "failed",
+			Error: le.Err.Error(),
+		})
+	}
 	for _, bf := range targets {
 		p := filepath.FromSlash(bf.Path)
 		res := verifyArchive(p, bf.Item, bf.Name)
@@ -870,7 +1032,7 @@ func (a *Agent) backupVerify(root string, cfg backupConfig, st backupState, b *p
 	out := a.backupStatus(root, cfg, st, b.Items)
 	out.Verified = results
 	if failed > 0 {
-		return a.result(proto.CodeFailed, fmt.Sprintf("校验发现 %d 份备份异常", failed), out)
+		return a.result(proto.CodeFailed, fmt.Sprintf("校验发现 %d 项备份异常", failed), out)
 	}
 	return a.result(proto.CodeOK, "", out)
 }
@@ -966,8 +1128,15 @@ func (a *Agent) runBackup(root string, it proto.BackupItem, reason, suffix, prot
 	if err != nil {
 		return fail(err)
 	}
-	// 下划线的排序在旧文件扩展名和 pre-restore 后缀之后，同秒轮换优先保留新文件。
-	name := fmt.Sprintf("%s-%s_%019d%s%s%s", it.Name, start.Format("20060102-150405"), time.Now().UnixNano(), id, suffix, backupExt(it.Kind))
+	// 下划线的排序在旧文件扩展名和 pre-restore 后缀之后，同秒轮换优先保留新文件；统一取 start.UnixNano() 并保持单调递增。
+	a.mu.Lock()
+	ns := start.UnixNano()
+	if ns <= a.lastBackupNS {
+		ns = a.lastBackupNS + 1
+	}
+	a.lastBackupNS = ns
+	a.mu.Unlock()
+	name := fmt.Sprintf("%s-%s_%019d%s%s%s", it.Name, start.Format("20060102-150405"), ns, id, suffix, backupExt(it.Kind))
 	if name == protect {
 		return fail(errors.New("恢复前快照与源文件同名，请稍后重试"))
 	}
@@ -1051,8 +1220,12 @@ func pruneBackups(root, name string, keep int, keepAlso, protect string) error {
 			pending[q.File] = true
 		}
 	}
+	files, err := listBackupFilesChecked(root, name)
+	if err != nil {
+		return err
+	}
 	n := 0
-	for _, f := range listBackupFiles(root, name) {
+	for _, f := range files {
 		if pending[f.Name] {
 			continue
 		}
@@ -1241,7 +1414,43 @@ func dumpCommand(it proto.BackupItem, env []string, restore bool) string {
 	return "docker exec -i" + es + " " + q(it.Container) + " sh -c " + q(script)
 }
 
-// backupSQLite 优先调用 sqlite3 ".backup" 生成在线一致性快照（兼容 WAL 模式），无 sqlite3 时退回纯 Go 安全拷贝。
+func (a *Agent) sqliteCLIBin(it proto.BackupItem) (string, bool) {
+	bin := "sqlite3"
+	if it.Bin != "" {
+		bin = filepath.Join(it.Bin, "sqlite3")
+	}
+	if _, serr := a.Sys.Shell("command -v "+shellQuote(bin)+" >/dev/null 2>&1", 10*time.Second); serr == nil {
+		if it.Bin != "" {
+			if _, stErr := os.Stat(bin); stErr == nil {
+				return bin, true
+			}
+		} else if out, _ := a.Sys.Shell("command -v sqlite3 2>/dev/null", 10*time.Second); strings.TrimSpace(out) != "" {
+			return bin, true
+		}
+	}
+	return "", false
+}
+
+func (a *Agent) checkSQLiteQuickCheck(bin, dbPath string) error {
+	if bin == "" {
+		return nil
+	}
+	// 使用 -readonly 打开临时库，避免对 WAL 模式库产生残留 -wal / -shm 伴随文件。
+	out, err := a.Sys.Shell(shellQuote(bin)+" -readonly "+shellQuote(dbPath)+" 'PRAGMA quick_check;'", 10*time.Minute)
+	if err != nil && strings.Contains(strings.ToLower(err.Error()+out), "unknown option") {
+		out, err = a.Sys.Shell(shellQuote(bin)+" "+shellQuote(dbPath)+" 'PRAGMA quick_check;'", 10*time.Minute)
+	}
+	if err != nil {
+		return fmt.Errorf("sqlite3 PRAGMA quick_check 失败：%v", err)
+	}
+	if strings.TrimSpace(out) != "ok" {
+		return fmt.Errorf("SQLite 完整性校验未通过（PRAGMA quick_check）：%s", strings.TrimSpace(out))
+	}
+	return nil
+}
+
+// backupSQLite 优先调用 sqlite3 ".backup" 生成在线一致性快照并执行 quick_check（兼容 WAL 模式），
+// 无 sqlite3 时拒绝带非空 WAL / rollback journal 的直拷，并将单次拷贝快照落盘校验后输出，彻底消除校验-拷贝 TOCTOU。
 func (a *Agent) backupSQLite(workDir string, it proto.BackupItem, w io.Writer) error {
 	src := it.SQLitePath
 	if src == "" {
@@ -1254,24 +1463,9 @@ func (a *Agent) backupSQLite(workDir string, it proto.BackupItem, w io.Writer) e
 	if info.IsDir() {
 		return fmt.Errorf("sqlite.path 是目录不是文件：%s", src)
 	}
-	bin := "sqlite3"
-	if it.Bin != "" {
-		bin = filepath.Join(it.Bin, "sqlite3")
-	}
-	hasCLI := false
-	if _, serr := a.Sys.Shell("command -v "+shellQuote(bin)+" >/dev/null 2>&1", 10*time.Second); serr == nil {
-		// 假系统 Shell 返回空 err 时仍需确认本地真的存在或测试未注入
-		if it.Bin != "" {
-			if _, stErr := os.Stat(bin); stErr == nil {
-				hasCLI = true
-			}
-		} else if out, _ := a.Sys.Shell("command -v sqlite3 2>/dev/null", 10*time.Second); strings.TrimSpace(out) != "" {
-			hasCLI = true
-		}
-	}
-	readPath := src
+	bin, hasCLI := a.sqliteCLIBin(it)
+	snap := filepath.Join(workDir, fmt.Sprintf(".sqlite-snap-%d.db", a.Sys.Now().UnixNano()))
 	if hasCLI {
-		snap := filepath.Join(workDir, fmt.Sprintf(".sqlite-snap-%d.db", a.Sys.Now().UnixNano()))
 		if strings.ContainsAny(snap, "\r\n\x00'\"") {
 			return fmt.Errorf("SQLite 快照路径包含非法字符：%q", snap)
 		}
@@ -1282,21 +1476,89 @@ func (a *Agent) backupSQLite(workDir string, it proto.BackupItem, w io.Writer) e
 		if _, err := a.Sys.Shell(cmd, 30*time.Minute); err != nil {
 			return fmt.Errorf("sqlite3 .backup 失败：%v", err)
 		}
-		readPath = snap
-	} else if exists(src + "-wal") {
-		a.warn(proto.EvWarn, "", "服务器未安装 sqlite3，检测到 %s-wal，已使用文件直拷（建议安装 sqlite3 以确保 WAL 模式在线快照一致）", src)
+		if err := a.checkSQLiteQuickCheck(bin, snap); err != nil {
+			return err
+		}
+		if err := validateSQLiteFile(snap); err != nil {
+			return fmt.Errorf("SQLite 快照校验失败：%w", err)
+		}
+		f, err := os.Open(snap)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		_, err = io.Copy(w, f)
+		return err
 	}
-	f, err := os.Open(readPath)
+
+	// 无 sqlite3 CLI：检查非空 -wal 或 -journal，且不吞掉权限类 Stat 错误。
+	for _, sidecar := range []struct {
+		suffix string
+		label  string
+	}{{"-wal", "WAL 日志"}, {"-journal", "回滚日志"}} {
+		fi, serr := os.Stat(src + sidecar.suffix)
+		if serr != nil && !os.IsNotExist(serr) {
+			return fmt.Errorf("检查 SQLite %s %s%s 失败：%w", sidecar.label, src, sidecar.suffix, serr)
+		}
+		if serr == nil && fi.Size() > 0 {
+			return fmt.Errorf("检测到非空%s %s%s（%d 字节），但服务器未安装 sqlite3，无法安全生成一致性快照，请先安装 sqlite3", sidecar.label, src, sidecar.suffix, fi.Size())
+		}
+	}
+	// 单次读取落盘到工作目录临时快照，核验源库读取期间未变更，再对同一份快照做全页结构校验后写入归档。
+	sf, err := os.Open(src)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	_, err = io.Copy(w, f)
+	defer sf.Close()
+	st1, err := sf.Stat()
+	if err != nil {
+		return err
+	}
+	if !st1.Mode().IsRegular() {
+		return fmt.Errorf("SQLite 路径不是普通文件：%s", src)
+	}
+	defer os.Remove(snap)
+	tf, err := os.OpenFile(snap, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	n, cerr := io.Copy(tf, io.LimitReader(sf, st1.Size()+1))
+	closeErr := tf.Close()
+	if cerr != nil {
+		return cerr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	st2, serr := sf.Stat()
+	if serr != nil {
+		return fmt.Errorf("校验 SQLite 源库状态失败：%w", serr)
+	}
+	if n != st1.Size() || st2.Size() != st1.Size() || !st2.ModTime().Equal(st1.ModTime()) {
+		return fmt.Errorf("备份期间 SQLite 源库 %s 发生变化，已中止以防生成损坏快照（建议安装 sqlite3 使用在线 .backup）", src)
+	}
+	// 复制完成后再次确认期间未产生 -wal / -journal
+	for _, suf := range []string{"-wal", "-journal"} {
+		if fi, werr := os.Stat(src + suf); werr == nil && fi.Size() > 0 {
+			return fmt.Errorf("备份期间检测到活跃 SQLite 事务日志 %s%s，已中止以防生成不一致快照", src, suf)
+		}
+	}
+	if err := validateSQLiteFile(snap); err != nil {
+		return fmt.Errorf("SQLite 源库校验失败：%w", err)
+	}
+	vf, err := os.Open(snap)
+	if err != nil {
+		return err
+	}
+	defer vf.Close()
+	_, err = io.Copy(w, vf)
 	return err
 }
 
-// restoreSQLite 原子恢复 SQLite 数据库文件，并清理可能残留的 -wal / -shm 伴随文件。
-func restoreSQLite(r io.Reader, dst string, sys System) error {
+// restoreSQLite 原子恢复 SQLite 数据库文件：先落盘执行全页结构校验（有 sqlite3 时加跑只读 PRAGMA quick_check），
+// 全部通过后暂存旧 -wal/-shm 再原子替换目标文件，若替换失败自动还原旧 -wal/-shm。
+func (a *Agent) restoreSQLite(r io.Reader, it proto.BackupItem) error {
+	dst := it.SQLitePath
 	if dst == "" {
 		return errors.New("未配置 sqlite.path")
 	}
@@ -1308,13 +1570,16 @@ func restoreSQLite(r io.Reader, dst string, sys System) error {
 	hasOwner := false
 	if fi, err := os.Stat(dst); err == nil {
 		mode = fi.Mode().Perm()
-		if ow, oerr := sys.Ownership(dst); oerr == nil {
+		if ow, oerr := a.Sys.Ownership(dst); oerr == nil {
 			oldOwner, hasOwner = ow, true
 		}
 	}
-	tmp := filepath.Join(filepath.Dir(dst), ".ferry-sqlite-restore-"+filepath.Base(dst))
-	_ = os.Remove(tmp)
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	tok, err := randomHex(6)
+	if err != nil {
+		return err
+	}
+	tmp := filepath.Join(filepath.Dir(dst), ".ferry-sqlite-restore-"+tok+"-"+filepath.Base(dst))
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
@@ -1332,15 +1597,58 @@ func restoreSQLite(r io.Reader, dst string, sys System) error {
 		_ = os.Remove(tmp)
 		return err
 	}
+	if err := validateSQLiteFile(tmp); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("待恢复 SQLite 文件校验失败：%w", err)
+	}
+	if bin, ok := a.sqliteCLIBin(it); ok {
+		if err := a.checkSQLiteQuickCheck(bin, tmp); err != nil {
+			_ = os.Remove(tmp)
+			return err
+		}
+	}
 	_ = os.Chmod(tmp, mode)
 	if hasOwner {
-		_ = sys.Lchown(tmp, oldOwner.UID, oldOwner.GID)
+		_ = a.Sys.Lchown(tmp, oldOwner.UID, oldOwner.GID)
 	}
-	_ = os.Remove(dst + "-wal")
-	_ = os.Remove(dst + "-shm")
+
+	// 先将旧 -wal / -shm 移至同目录暂存名，避免在 os.Rename(tmp, dst) 失败时提前删毁线上 WAL。
+	type stagedSidecar struct{ orig, staged string }
+	var staged []stagedSidecar
+	restoreStaged := func() {
+		for _, sc := range staged {
+			_ = os.Rename(sc.staged, sc.orig)
+		}
+	}
+	for _, suf := range []string{"-wal", "-shm"} {
+		orig := dst + suf
+		if _, serr := os.Lstat(orig); serr == nil {
+			stPath := filepath.Join(filepath.Dir(dst), ".ferry-sqlite-old-"+tok+"-"+filepath.Base(orig))
+			if rerr := os.Rename(orig, stPath); rerr != nil {
+				restoreStaged()
+				_ = os.Remove(tmp)
+				return fmt.Errorf("移出旧伴随文件 %s 失败：%w", orig, rerr)
+			}
+			staged = append(staged, stagedSidecar{orig: orig, staged: stPath})
+		} else if !os.IsNotExist(serr) {
+			restoreStaged()
+			_ = os.Remove(tmp)
+			return fmt.Errorf("检查旧伴随文件 %s 失败：%w", orig, serr)
+		}
+	}
 	if err := os.Rename(tmp, dst); err != nil {
+		restoreStaged()
 		_ = os.Remove(tmp)
 		return err
+	}
+	for _, sc := range staged {
+		_ = os.Remove(sc.staged)
+	}
+	// 防止替换瞬间有并发读重建出旧伴随文件
+	for _, suf := range []string{"-wal", "-shm"} {
+		if rerr := os.Remove(dst + suf); rerr != nil && !os.IsNotExist(rerr) {
+			return fmt.Errorf("清理恢复后伴随文件 %s%s 失败：%w", dst, suf, rerr)
+		}
 	}
 	return nil
 }
@@ -1441,7 +1749,9 @@ func writePathsTar(w io.Writer, paths []string) error {
 	if err := tw.WriteHeader(&tar.Header{Name: ".ferry-paths", Mode: 0o600, Size: int64(len(manifest)), Typeflag: tar.TypeReg, ModTime: time.Now()}); err != nil {
 		return err
 	}
-	io.WriteString(tw, manifest)
+	if _, err := io.WriteString(tw, manifest); err != nil {
+		return err
+	}
 	for _, p := range paths {
 		if _, err := os.Lstat(p); err != nil {
 			return fmt.Errorf("没有 %s", p)
@@ -1460,34 +1770,58 @@ func writePathsTar(w io.Writer, paths []string) error {
 					return err
 				}
 			}
-			h, err := tar.FileInfoHeader(info, link)
-			if err != nil {
-				return err
-			}
-			h.Name = strings.TrimPrefix(filepath.ToSlash(path), "/")
-			if mode.IsDir() {
-				h.Name += "/"
-			}
-			if err := tw.WriteHeader(h); err != nil {
-				return err
-			}
 			if !mode.IsRegular() {
-				return nil
+				h, err := tar.FileInfoHeader(info, link)
+				if err != nil {
+					return err
+				}
+				h.Name = strings.TrimPrefix(filepath.ToSlash(path), "/")
+				if mode.IsDir() {
+					h.Name += "/"
+				}
+				return tw.WriteHeader(h)
 			}
 			f, err := os.Open(path)
 			if err != nil {
 				return err
 			}
 			defer f.Close()
+			st, err := f.Stat()
+			if err != nil {
+				return err
+			}
+			if !st.Mode().IsRegular() || !os.SameFile(info, st) {
+				return fmt.Errorf("备份期间路径 %s 被替换为其他文件或非普通文件，已中止备份", path)
+			}
+			h, err := tar.FileInfoHeader(st, "")
+			if err != nil {
+				return err
+			}
+			h.Name = strings.TrimPrefix(filepath.ToSlash(path), "/")
+			if err := tw.WriteHeader(h); err != nil {
+				return err
+			}
 			n, err := io.Copy(tw, io.LimitReader(f, h.Size))
 			if err != nil {
 				return err
 			}
-			// 备份时文件变短了：补齐（tar 里每项的大小是写好的）
-			for ; n < h.Size; n++ {
-				if _, err := tw.Write([]byte{0}); err != nil {
-					return err
-				}
+			if n != h.Size {
+				return fmt.Errorf("备份期间文件 %s 被截断（预期 %d 字节，实际读取 %d 字节），已中止备份", path, h.Size, n)
+			}
+			var extra [1]byte
+			k, rerr := f.Read(extra[:])
+			if k > 0 {
+				return fmt.Errorf("备份期间文件 %s 发生增长（原 %d 字节），已中止备份", path, h.Size)
+			}
+			if rerr != nil && !errors.Is(rerr, io.EOF) {
+				return fmt.Errorf("校验文件 %s 结尾失败：%w", path, rerr)
+			}
+			st2, serr := f.Stat()
+			if serr != nil {
+				return fmt.Errorf("校验文件 %s 状态失败：%w", path, serr)
+			}
+			if st2.Size() != h.Size || !st2.ModTime().Equal(st.ModTime()) {
+				return fmt.Errorf("备份期间文件 %s 被修改（原 %d 字节，现 %d 字节），已中止备份", path, h.Size, st2.Size())
 			}
 			return nil
 		})
@@ -1571,7 +1905,7 @@ func (a *Agent) backupRestore(root string, cfg backupConfig, b *proto.BackupSpec
 	case "paths":
 		err = restorePathsTar(root, gz, a.Sys, it.Paths, os.Rename)
 	case "sqlite":
-		err = restoreSQLite(gz, it.SQLitePath, a.Sys)
+		err = a.restoreSQLite(gz, it)
 	case "redis":
 		if it.Container == "" {
 			if it.DataDir == "" {
@@ -1662,22 +1996,26 @@ func (a *Agent) checkRestoreSource(f *os.File, it proto.BackupItem, digest *stri
 			return fmt.Errorf("文件头与 %s SQL 备份不符", it.Kind)
 		}
 		content = reader
-	case "sqlite", "redis":
-		header := "SQLite format 3\x00"
-		if it.Kind == "redis" {
-			header = "REDIS"
+	case "sqlite":
+		if _, err := validateSQLiteStream(z); err != nil {
+			return err
 		}
+		content = nil
+	case "redis":
+		header := "REDIS"
 		buf := make([]byte, len(header))
 		if _, err := io.ReadFull(z, buf); err != nil || string(buf) != header {
 			return fmt.Errorf("不是 %s 备份", it.Kind)
 		}
 	}
-	n, err := io.Copy(io.Discard, content)
-	if err != nil {
-		return err
-	}
-	if n == 0 && it.Kind != "paths" {
-		return errors.New("备份内容为空")
+	if content != nil {
+		n, err := io.Copy(io.Discard, content)
+		if err != nil {
+			return err
+		}
+		if n == 0 && it.Kind != "paths" {
+			return errors.New("备份内容为空")
+		}
 	}
 	*digest = hex.EncodeToString(h.Sum(nil))
 	if m.SHA256 == "" {

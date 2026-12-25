@@ -139,7 +139,52 @@ func (a *Agent) current(app string) string {
 	return id
 }
 
+func (a *Agent) switchHistoryPath(app string) string {
+	return filepath.Join(a.appMetaDir(app), "switch-history.json")
+}
+
+func (a *Agent) readSwitchHistory(app string) []string {
+	b, err := os.ReadFile(a.switchHistoryPath(app))
+	if err != nil {
+		return nil
+	}
+	var ids []string
+	if json.Unmarshal(b, &ids) != nil {
+		return nil
+	}
+	return ids
+}
+
+func (a *Agent) recordSwitchHistory(app, prev, next string) {
+	if next == "" || !reID.MatchString(next) {
+		return
+	}
+	hist := a.readSwitchHistory(app)
+	out := make([]string, 0, len(hist)+2)
+	seen := map[string]bool{next: true}
+	out = append(out, next)
+	// 若当前切换前已有运行版本且尚未排在最前，将其紧随新版本之后记录，确保回滚链准确反映真实切换前驱。
+	if prev != "" && prev != next && reID.MatchString(prev) {
+		out = append(out, prev)
+		seen[prev] = true
+	}
+	for _, id := range hist {
+		if id != "" && !seen[id] && reID.MatchString(id) {
+			seen[id] = true
+			out = append(out, id)
+		}
+		if len(out) >= 64 {
+			break
+		}
+	}
+	if b, err := json.Marshal(out); err == nil {
+		_ = os.MkdirAll(a.appMetaDir(app), 0o755)
+		_ = writeFileAtomic(a.switchHistoryPath(app), b, 0o644)
+	}
+}
+
 func (a *Agent) writeRunning(app, id string) error {
+	prev := a.current(app)
 	p := filepath.Join(a.appMetaDir(app), "running")
 	os.Remove(filepath.Join(a.oldAppMetaDir(app), "running"))
 	if id == "" {
@@ -149,7 +194,11 @@ func (a *Agent) writeRunning(app, id string) error {
 	if err := os.MkdirAll(a.appMetaDir(app), 0o755); err != nil {
 		return err
 	}
-	return writeFileAtomic(p, []byte(id+"\n"), 0o644)
+	if err := writeFileAtomic(p, []byte(id+"\n"), 0o644); err != nil {
+		return err
+	}
+	a.recordSwitchHistory(app, prev, id)
+	return nil
 }
 
 // releaseDir 版本的目录：运行中的在 running/，其他的在 versions/（以前的结构在 releases/）。
@@ -166,8 +215,8 @@ func (a *Agent) releaseDir(app, id string) string {
 }
 
 // listReleases 版本 ID，新 → 旧。
-// 优先按版本 ID 的秒级时间前缀排序；同一秒内生成多个版本（例如旧客户端 4 位随机后缀）时，
-// 按 release.json 中的 DeployedAt 纳秒时间戳定序，彻底消除同秒随机后缀字典序倒挂导致的回滚失败。
+// 始终优先按服务端写入 release.json 的 DeployedAt 纳秒时间戳排序，彻底消除跨时区部署或交错构建导致的
+// 版本顺序倒挂（回滚选中旧版本或轮换误删最新可用版本）；仅对缺少 release.json 的遗留版本回退解析 ID 时间前缀。
 func (a *Agent) listReleases(app string) []string {
 	seen := map[string]bool{}
 	var ids []string
@@ -186,37 +235,27 @@ func (a *Agent) listReleases(app string) []string {
 		}
 	}
 	add(a.current(app))
-	// 仅在存在同秒前缀版本时读取 DeployedAt，保持常态零额外磁盘 I/O
-	secCount := make(map[string]int, len(ids))
+	sortTimes := make(map[string]time.Time, len(ids))
 	for _, id := range ids {
-		if len(id) >= 15 {
-			secCount[id[:15]]++
+		if t := a.readMeta(app, id).DeployedAt; !t.IsZero() {
+			sortTimes[id] = t
+			continue
 		}
-	}
-	var deployed map[string]time.Time
-	for _, id := range ids {
-		if len(id) >= 15 && secCount[id[:15]] > 1 {
-			if deployed == nil {
-				deployed = make(map[string]time.Time)
-			}
-			if t := a.readMeta(app, id).DeployedAt; !t.IsZero() {
-				deployed[id] = t
+		if len(id) >= 15 {
+			if t, err := time.ParseInLocation("20060102-150405", id[:15], time.Local); err == nil {
+				sortTimes[id] = t
 			}
 		}
 	}
 	sort.Slice(ids, func(i, j int) bool {
 		ai, aj := ids[i], ids[j]
-		if len(ai) >= 15 && len(aj) >= 15 {
-			if ai[:15] != aj[:15] {
-				return ai[:15] > aj[:15]
-			}
-			if deployed != nil {
-				ti, oki := deployed[ai]
-				tj, okj := deployed[aj]
-				if oki && okj && !ti.Equal(tj) {
-					return ti.After(tj)
-				}
-			}
+		ti, oki := sortTimes[ai]
+		tj, okj := sortTimes[aj]
+		if oki && okj && !ti.Equal(tj) {
+			return ti.After(tj)
+		}
+		if oki != okj {
+			return oki
 		}
 		return ai > aj
 	})

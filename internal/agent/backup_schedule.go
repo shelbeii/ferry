@@ -81,22 +81,29 @@ func expectedBackupIn(sys System, base time.Time, calendar string, loc *time.Loc
 		days := strings.TrimSpace(strings.TrimSuffix(strings.Join(fields[:len(fields)-1], " "), "*-*-*"))
 		if err == nil {
 			for d := 0; d < 15; d++ {
-				cand := time.Date(base.Year(), base.Month(), base.Day()+d, clock.Hour(), clock.Minute(), clock.Second(), 0, base.Location())
-				// 夏令时拨快跳空的本地壁钟时间（如 02:30 被规范到 03:30 或 01:30）跳过该日。
-				if cand.Hour() != clock.Hour() || cand.Minute() != clock.Minute() || cand.Second() != clock.Second() {
+				// 取当日正午确定准确的日历年月日，避免午夜边界或夏令时跳变影响
+				noon := time.Date(base.Year(), base.Month(), base.Day()+d, 12, 0, 0, 0, base.Location())
+				y, m, day := noon.Date()
+				if !calendarDay(days, noon.Weekday()) {
 					continue
 				}
-				if cand.After(base) && calendarDay(days, cand.Weekday()) {
-					return cand, nil
-				}
-				// 夏令时拨慢回拨的重复小时（30 分钟或 60 分钟）：检查同日同壁钟时刻的第二次出现。
-				for _, shift := range []time.Duration{30 * time.Minute, time.Hour} {
-					cand2 := cand.Add(shift).In(base.Location())
-					if cand2.Year() == cand.Year() && cand2.Month() == cand.Month() && cand2.Day() == cand.Day() &&
-						cand2.Hour() == clock.Hour() && cand2.Minute() == clock.Minute() && cand2.Second() == clock.Second() &&
-						cand2.After(base) && calendarDay(days, cand2.Weekday()) {
-						return cand2, nil
+				anchor := time.Date(y, m, day, clock.Hour(), clock.Minute(), clock.Second(), 0, base.Location())
+				// 同时检查负向与正向偏移（±30m / ±1h）：覆盖正偏移（如 Europe/Berlin，time.Date 默认落在第 2 次）
+				// 与负偏移（如 America/New_York，time.Date 默认落在第 1 次）及半小时夏令时区的回拨重复时刻；
+				// 春季拨快跳空时刻在所有偏移下都不匹配目标壁钟时间，会自动跳过该日。
+				var earliest time.Time
+				for _, shift := range []time.Duration{-time.Hour, -30 * time.Minute, 0, 30 * time.Minute, time.Hour} {
+					cand := anchor.Add(shift).In(base.Location())
+					if cand.Year() == y && cand.Month() == m && cand.Day() == day &&
+						cand.Hour() == clock.Hour() && cand.Minute() == clock.Minute() && cand.Second() == clock.Second() &&
+						cand.After(base) {
+						if earliest.IsZero() || cand.Before(earliest) {
+							earliest = cand
+						}
 					}
+				}
+				if !earliest.IsZero() {
+					return earliest, nil
 				}
 			}
 		}

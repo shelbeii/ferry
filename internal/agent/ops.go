@@ -1126,7 +1126,9 @@ func (a *Agent) releases() int {
 	for i := range a.req.Apps {
 		s := &a.req.Apps[i]
 		cur := a.current(s.Name)
-		ar := proto.AppReleases{App: s.Name, Legacy: a.hasLegacy(s)}
+		ids := a.listReleases(s.Name)
+		prev := a.previousGoodFrom(s.Name, cur, ids)
+		ar := proto.AppReleases{App: s.Name, Legacy: a.hasLegacy(s), Previous: &prev}
 		if ar.Legacy && s.SiteDir != "" {
 			ar.LegacyLabel = "接管前的网站文件"
 		}
@@ -1135,7 +1137,7 @@ func (a *Agent) releases() int {
 				ar.Unit = string(b)
 			}
 		}
-		for _, id := range a.listReleases(s.Name) {
+		for _, id := range ids {
 			ar.Releases = append(ar.Releases, proto.ReleaseInfo{ReleaseMeta: *a.readMeta(s.Name, id), Current: id == cur,
 				Failed: a.isFailed(s.Name, id), LogRuns: a.countArchivedRuns(s.Name, id)})
 		}

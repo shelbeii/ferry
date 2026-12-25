@@ -437,14 +437,15 @@ func (a *Agent) upload(root string, it proto.BackupItem, file string) (string, s
 	}
 	if it.Upload.AppendOnly {
 		a.info(proto.EvInfo, "", "已启用 appendOnly 仅追加模式，保留异地历史备份不执行删除")
-	} else if err := pruneRemote(ctx, c, it); err != nil {
+	} else if err := pruneRemote(ctx, c, it, key); err != nil {
 		a.warn(proto.EvWarn, "", "删异地多出来的旧备份失败：%v", err)
 	}
 	return c.Where(key), mode, nil
 }
 
-// pruneRemote 异地只留最近 keep 份。
-func pruneRemote(ctx context.Context, c *s3c.Client, it proto.BackupItem) error {
+// pruneRemote 异地只留最近 keep 份：按文件名内嵌的 UTC UnixNano（回退 LastModified）定序，
+// 免疫夏令时回拨或时钟漂移，并始终保护本次刚上传成功的 protectKey。
+func pruneRemote(ctx context.Context, c *s3c.Client, it proto.BackupItem, protectKey string) error {
 	objs, err := c.List(ctx, remoteDir(it))
 	if err != nil {
 		return err
@@ -455,10 +456,23 @@ func pruneRemote(ctx context.Context, c *s3c.Client, it proto.BackupItem) error 
 			mine = append(mine, o)
 		}
 	}
-	sort.Slice(mine, func(i, j int) bool { return path.Base(mine[i].Key) > path.Base(mine[j].Key) })
+	sort.Slice(mine, func(i, j int) bool {
+		bi, bj := path.Base(mine[i].Key), path.Base(mine[j].Key)
+		ki := backupFileSortKey(bi, mine[i].Modified)
+		kj := backupFileSortKey(bj, mine[j].Modified)
+		if ki != kj {
+			return ki > kj
+		}
+		return bi > bj
+	})
 	keep := max(it.Upload.Keep, 1)
-	for i := keep; i < len(mine); i++ {
-		if err := c.Delete(ctx, mine[i].Key); err != nil {
+	kept := 0
+	for _, o := range mine {
+		if o.Key == protectKey || kept < keep {
+			kept++
+			continue
+		}
+		if err := c.Delete(ctx, o.Key); err != nil {
 			return err
 		}
 	}
@@ -557,7 +571,14 @@ func (a *Agent) remoteFiles(root string, it proto.BackupItem) ([]proto.BackupFil
 			EncryptedMode: m,
 			Local:         exists(filepath.Join(backupItemDir(root, it.Name), base))})
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name > out[j].Name })
+	sort.Slice(out, func(i, j int) bool {
+		ki := backupFileSortKey(out[i].Name, out[i].Time)
+		kj := backupFileSortKey(out[j].Name, out[j].Time)
+		if ki != kj {
+			return ki > kj
+		}
+		return out[i].Name > out[j].Name
+	})
 	return out, nil
 }
 

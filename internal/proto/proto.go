@@ -1095,6 +1095,7 @@ type LogMatch struct {
 
 // AppReleases 某个应用的全部版本（新 → 旧）。
 type AppReleases struct {
+	Previous *string       `json:"previous,omitempty"` // 按切换历史解析的前驱，空串表示没有，旧版 agent 不返回此字段
 	App      string        `json:"app"`
 	Releases []ReleaseInfo `json:"releases"`
 	Legacy   bool          `json:"legacy"` // 有接管前的旧单元文件，可回到接管前

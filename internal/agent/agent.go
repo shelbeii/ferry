@@ -45,18 +45,19 @@ type Agent struct {
 	// Plain 输出给人看的文字（定时器里运行时进 journald），不是 JSON 事件
 	Plain bool
 
-	mu          sync.Mutex
-	req         *proto.Request
-	appRoots    map[string]string    // 应用 → 单独设置的部署根目录
-	nginxLocks  map[string]bool      // 当前事务已按实例名排序持有的 Nginx 锁。
-	waitStart   map[string]time.Time // 单元 → 最近一次开始等待就绪的时间（诊断只看这之后的日志）
-	readySec    int                  // 最近一次就绪用了几秒（部署时记下来，和上一次比）
-	errorLines  int                  // 最近一次启动期间服务输出里的错误行数
-	cmd         string               // 正在执行的命令（deploy、rollback……）
-	lastMsg     string               // 最近一次返回结果的说明
-	auditErr    string               // 可选：写入审计与 syslog 的脱敏失败摘要（为空时回退 lastMsg）
-	lastSELinux *proto.SELinuxBlock  // 本次命令最近一次检测到的 SELinux 拦截详情
-	installTask *proto.SoftwareTask
+	mu           sync.Mutex
+	req          *proto.Request
+	appRoots     map[string]string    // 应用 → 单独设置的部署根目录
+	nginxLocks   map[string]bool      // 当前事务已按实例名排序持有的 Nginx 锁。
+	waitStart    map[string]time.Time // 单元 → 最近一次开始等待就绪的时间（诊断只看这之后的日志）
+	readySec     int                  // 最近一次就绪用了几秒（部署时记下来，和上一次比）
+	errorLines   int                  // 最近一次启动期间服务输出里的错误行数
+	lastBackupNS int64                // 单进程内备份文件纳秒戳单调下界，防止同纳秒或冻结时钟下新旧倒挂
+	cmd          string               // 正在执行的命令（deploy、rollback……）
+	lastMsg      string               // 最近一次返回结果的说明
+	auditErr     string               // 可选：写入审计与 syslog 的脱敏失败摘要（为空时回退 lastMsg）
+	lastSELinux  *proto.SELinuxBlock  // 本次命令最近一次检测到的 SELinux 拦截详情
+	installTask  *proto.SoftwareTask
 
 	// props 本次命令里批量读到的单元属性（status 用）；没读到的还是走 Sys.UnitProps。
 	props map[string]UnitProps
@@ -626,10 +627,38 @@ func (a *Agent) markFailed(app, id string) {
 	os.WriteFile(p, []byte(a.Sys.Now().Format(time.RFC3339)+"\n"), 0o644)
 }
 
-// previousGood 比 id 旧、且没有标记失败的最近版本。
-// 遵循 listReleases 的新 → 旧定序（已处理同秒 DeployedAt 倒挂），在 id 之后寻找首个未失败版本。
+// previousGood 返回 id 的最近一个健康前驱版本。
+// 优先按真实部署/回滚切换链 switch-history.json 定位前驱（免疫回滚后再部署与 NTP 时钟回拨）；
+// 无切换历史记录时回退到 listReleases 的新 → 旧定序（已处理同秒 DeployedAt 倒挂）。
 func (a *Agent) previousGood(app, id string) string {
-	ids := a.listReleases(app)
+	return a.previousGoodFrom(app, id, a.listReleases(app))
+}
+
+func (a *Agent) previousGoodFrom(app, id string, ids []string) string {
+	existing := make(map[string]bool, len(ids))
+	for _, r := range ids {
+		existing[r] = true
+	}
+	if hist := a.readSwitchHistory(app); len(hist) > 0 {
+		if id == "" {
+			for _, r := range hist {
+				if existing[r] && !a.isFailed(app, r) {
+					return r
+				}
+			}
+		} else {
+			found := false
+			for _, r := range hist {
+				if r == id {
+					found = true
+					continue
+				}
+				if found && existing[r] && !a.isFailed(app, r) {
+					return r
+				}
+			}
+		}
+	}
 	if id == "" {
 		for _, r := range ids {
 			if !a.isFailed(app, r) {
