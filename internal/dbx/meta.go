@@ -307,7 +307,9 @@ type TableInfo struct {
 	DDL       string    `json:"ddl"`
 	Triggers  []Trigger `json:"triggers,omitempty"` // 表（或视图）上的触发器
 	// pkDef PostgreSQL pg_get_constraintdef 完整主键定义（保留 INCLUDE / DEFERRABLE）
-	pkDef string
+	pkDef       string
+	unlogged    bool
+	unpopulated bool
 	// checks PostgreSQL 的检查约束（导出时不带外键重新拼建表语句用）
 	checks []string
 }
@@ -662,10 +664,10 @@ func pgTable(ctx context.Context, db *sql.DB, schema, table string) (*TableInfo,
 	wg.Add(4)
 	go func() {
 		defer wg.Done()
-		errMeta = db.QueryRowContext(ctx, `SELECT c.relkind::text, obj_description(c.oid, 'pg_class'),
+		errMeta = db.QueryRowContext(ctx, `SELECT c.relkind::text, c.relpersistence='u', NOT c.relispopulated, obj_description(c.oid, 'pg_class'),
 				CASE WHEN c.relkind IN ('v', 'm') THEN pg_get_viewdef(c.oid, true) ELSE '' END,
 				COALESCE(array_to_string(c.reloptions, chr(31)), '')
-			FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2`, schema, table).Scan(&kind, &comment, &viewDef, &relOpts)
+			FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2`, schema, table).Scan(&kind, &ti.unlogged, &ti.unpopulated, &comment, &viewDef, &relOpts)
 	}()
 	go func() {
 		defer wg.Done()
@@ -717,7 +719,7 @@ func pgTable(ctx context.Context, db *sql.DB, schema, table string) (*TableInfo,
 		irows, err := db.QueryContext(ctx, `SELECT i.relname, ix.indisunique, ix.indisprimary, am.amname, pg_get_indexdef(ix.indexrelid),
 				array_to_string(ARRAY(SELECT pg_get_indexdef(ix.indexrelid, k, true) FROM generate_series(1, ix.indnkeyatts) k ORDER BY k), chr(31)),
 				ix.indexprs IS NOT NULL OR ix.indpred IS NOT NULL OR ix.indnatts > ix.indnkeyatts,
-				(SELECT conname FROM pg_constraint WHERE conindid = ix.indexrelid AND conrelid = ix.indrelid LIMIT 1)
+				(SELECT conname FROM pg_constraint WHERE conindid = ix.indexrelid AND conrelid = ix.indrelid AND contype IN ('p','u','x') LIMIT 1)
 			FROM pg_index ix JOIN pg_class i ON i.oid = ix.indexrelid JOIN pg_am am ON am.oid = i.relam
 			WHERE ix.indrelid = $1::regclass AND ix.indisvalid ORDER BY ix.indisprimary DESC, i.relname`, reg)
 		if err != nil {
@@ -818,7 +820,11 @@ func pgTable(ctx context.Context, db *sql.DB, schema, table string) (*TableInfo,
 		}
 	}
 	if ti.Type == "view" {
-		ti.DDL = buildPGViewDDL(kind, reg, viewDef.String, relOpts.String, ti.Indexes)
+		def := viewDef.String
+		if kind == "m" && ti.unpopulated {
+			def = strings.TrimRight(strings.TrimSpace(def), ";") + "\nWITH NO DATA"
+		}
+		ti.DDL = buildPGViewDDL(kind, reg, def, relOpts.String, ti.Indexes)
 		return ti, nil
 	}
 	ti.checks = checks
@@ -915,10 +921,14 @@ func isSimplePGRelOptVal(v string) bool {
 
 // pgDDL 按读到的结构拼出建表语句（PostgreSQL 没有 SHOW CREATE TABLE）。
 func pgDDL(ti *TableInfo, checks []string) string {
+	return pgDDLWithIdentity(ti, checks, nil)
+}
+
+func pgDDLWithIdentity(ti *TableInfo, checks []string, identity map[string]string) string {
 	reg := TableName(Postgres, "", ti.Schema, ti.Name)
 	var lines []string
 	for _, c := range ti.Columns {
-		lines = append(lines, "  "+pgColumnDef(c))
+		lines = append(lines, "  "+pgColumnDefWithIdentity(c, identity[c.Name]))
 	}
 	if ti.pkDef != "" {
 		pk := "  "
@@ -940,7 +950,12 @@ func pgDDL(ti *TableInfo, checks []string) string {
 		lines = append(lines, "  "+c)
 	}
 	var b strings.Builder
-	b.WriteString("CREATE TABLE " + reg + " (\n" + strings.Join(lines, ",\n") + "\n);\n")
+	if ti.unlogged {
+		b.WriteString("CREATE UNLOGGED ")
+	} else {
+		b.WriteString("CREATE ")
+	}
+	b.WriteString("TABLE " + reg + " (\n" + strings.Join(lines, ",\n") + "\n);\n")
 	idx := append([]IndexInfo(nil), ti.Indexes...)
 	sort.SliceStable(idx, func(i, j int) bool { return idx[i].Name < idx[j].Name })
 	for _, ix := range idx {

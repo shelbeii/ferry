@@ -7,6 +7,7 @@ import (
 	"math"
 	"regexp"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -173,7 +174,7 @@ func exportText(v any, typ string, sqlLit bool, kind string) string {
 		}
 		return ""
 	}
-	if b, ok := v.([]byte); ok && (IsBinaryType(typ) || !utf8.Valid(b) || bytes.IndexByte(b, 0) >= 0) {
+	if b, ok := v.([]byte); ok && (IsBinaryType(typ) || !utf8.Valid(b) || sqlLit && bytes.IndexByte(b, 0) >= 0) {
 		if !sqlLit {
 			return fmt.Sprintf("%x", b)
 		}
@@ -184,6 +185,26 @@ func exportText(v any, typ string, sqlLit bool, kind string) string {
 			return fmt.Sprintf("0x%x", b)
 		}
 		return fmt.Sprintf("'\\x%x'::bytea", b)
+	}
+	// PostgreSQL 用 1 BC 表示天文纪年的第 0 年。保留原月日，避免转换年份时改变闰日。
+	if t, ok := v.(time.Time); ok && postgresProtocol(kind) && t.Year() <= 0 {
+		layout := "-01-02"
+		switch strings.ToUpper(typ) {
+		case "DATE":
+		case "TIMESTAMP":
+			layout += " 15:04:05.999999"
+		case "TIMESTAMPTZ":
+			layout += " 15:04:05.999999-07:00"
+		default:
+			layout = ""
+		}
+		if layout != "" {
+			value := fmt.Sprintf("%04d%s BC", 1-t.Year(), t.Format(layout))
+			if sqlLit {
+				return Literal(kind, value)
+			}
+			return value
+		}
 	}
 	var s string
 	switch x := cell(v, typ).(type) {

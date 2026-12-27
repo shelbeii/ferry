@@ -4,7 +4,7 @@ package dbx
 //   - 数据在同一个快照里读（一个可重复读的只读事务）：导出时有人在写，表之间也对得上；
 //   - 多行一条 INSERT（导入快）；计算列不导出（导回去时数据库自己算）；
 //   - MySQL：表、数据、视图（按依赖顺序）、存储过程和函数、触发器（数据之后，导入时不触发）；先关外键检查；
-//   - PostgreSQL：枚举类型、序列、函数、表、数据、序列的当前值、外键（数据之后加，表的先后不要紧）、视图、触发器。
+//   - PostgreSQL：枚举类型、域类型、序列、函数、表、数据、序列的当前值、外键（数据之后加，表的先后不要紧）、视图、触发器。
 
 import (
 	"bytes"
@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -184,17 +185,19 @@ const (
 )
 
 type dumper struct {
-	cl         *Client
-	ctx        context.Context
-	tx         *sql.Tx
-	w          io.Writer
-	kind       string
-	db         string
-	whole      bool // 导出整个库（模式）：也导出函数、存储过程、类型
-	createOnly bool // 库间迁移只新建对象，禁止替换目标对象。
-	rows       int64
-	progress   func(string)
-	notes      []string // 导不了的（权限不够之类），写在文件末尾
+	cl    *Client
+	ctx   context.Context
+	tx    *sql.Tx
+	w     io.Writer
+	kind  string
+	db    string
+	whole bool // 导出整个库（模式）：也导出函数、存储过程、类型
+	// 直迁时在建表和写入之前判断目标对象能否原样复用。
+	reuseMySQLObject func(kind, name, definition string) (bool, error)
+	createOnly       bool // 库间迁移只新建对象，禁止替换目标对象。
+	rows             int64
+	progress         func(string)
+	notes            []string // 导不了的（权限不够之类），写在文件末尾
 }
 
 func (d *dumper) printf(format string, a ...any) { fmt.Fprintf(d.w, format, a...) }
@@ -227,7 +230,7 @@ func (cl *Client) Dump(ctx context.Context, dbName string, o DumpOptions, progre
 			tables = append(tables, ti)
 		}
 	}
-	if len(tables)+len(views) == 0 {
+	if len(tables)+len(views) == 0 && (kind != Postgres || len(o.Tables) > 0) {
 		return nil, errors.New("没有要导出的表")
 	}
 	db, err := cl.pool(dbName, roleImport)
@@ -252,6 +255,13 @@ func (cl *Client) Dump(ctx context.Context, dbName string, o DumpOptions, progre
 		return nil, cl.explain(err)
 	}
 	defer tx.Rollback()
+	if kind == Postgres {
+		for _, ti := range tables {
+			if err := checkPGTable(ctx, tx, ti); err != nil {
+				return nil, fmt.Errorf("无法完整导出 %s，请使用 pg_dump 备份：%w", ti.Name, err)
+			}
+		}
+	}
 	of, err := createOut(o.Out)
 	if err != nil {
 		return nil, err
@@ -268,7 +278,7 @@ func (cl *Client) Dump(ctx context.Context, dbName string, o DumpOptions, progre
 	if kind == MySQL {
 		err = d.mysql(tables, views, o.Data)
 	} else {
-		err = d.pg(tables, views, o.Data)
+		err = d.pg(tables, views, o.Data, o.Schema)
 	}
 	if err != nil {
 		of.abort()
@@ -323,15 +333,15 @@ func (d *dumper) mysql(tables, views []*TableInfo, data bool) error {
 			}
 		}
 	}
-	for _, ti := range viewOrder(MySQL, views) {
-		d.section("视图", ti.Name)
-		ddl := stripMySQLDefiner(strings.TrimRight(strings.TrimSpace(ti.DDL), ";"))
-		d.printf("DROP VIEW IF EXISTS %s;\n%s;\n\n", Quote(MySQL, ti.Name), ddl)
-	}
 	if d.whole {
 		if err := d.mysqlRoutines(); err != nil {
 			return err
 		}
+	}
+	for _, ti := range viewOrder(MySQL, views) {
+		d.section("视图", ti.Name)
+		ddl := stripMySQLDefiner(strings.TrimRight(strings.TrimSpace(ti.DDL), ";"))
+		d.printf("DROP VIEW IF EXISTS %s;\n%s;\n\n", Quote(MySQL, ti.Name), ddl)
 	}
 	if err := d.mysqlTriggers(tables); err != nil {
 		return err
@@ -458,6 +468,15 @@ func (d *dumper) mysqlRoutines() error {
 			d.notes = append(d.notes, fmt.Sprintf("%s %s（看不到定义：要有这个库的权限）", r.typ, r.name))
 			continue
 		}
+		if d.reuseMySQLObject != nil {
+			skip, err := d.reuseMySQLObject(r.typ, r.name, def)
+			if err != nil {
+				return err
+			}
+			if skip {
+				continue
+			}
+		}
 		d.section(map[string]string{"PROCEDURE": "存储过程", "FUNCTION": "函数"}[r.typ], r.name)
 		if !d.createOnly {
 			d.printf("DROP %s IF EXISTS %s;\n", r.typ, Quote(MySQL, r.name))
@@ -504,6 +523,15 @@ func (d *dumper) mysqlTriggers(tables []*TableInfo) error {
 			d.notes = append(d.notes, fmt.Sprintf("触发器 %s（看不到定义）", name))
 			continue
 		}
+		if d.reuseMySQLObject != nil {
+			skip, err := d.reuseMySQLObject("TRIGGER", name, def)
+			if err != nil {
+				return err
+			}
+			if skip {
+				continue
+			}
+		}
 		d.section("触发器", name)
 		if !d.createOnly {
 			d.printf("DROP TRIGGER IF EXISTS %s;\n", Quote(MySQL, name))
@@ -519,7 +547,11 @@ func (d *dumper) mysqlDefinition(def string) string {
 
 // showCreate SHOW CREATE … 的结果里叫 col 的那一列。
 func (d *dumper) showCreate(q, col string) (string, error) {
-	rows, err := d.tx.QueryContext(d.ctx, q)
+	return mysqlObjectDefinition(d.ctx, d.tx, q, col)
+}
+
+func mysqlObjectDefinition(ctx context.Context, db querier, q, col string) (string, error) {
+	rows, err := db.QueryContext(ctx, q)
 	if err != nil {
 		return "", err
 	}
@@ -550,9 +582,17 @@ type pgSeq struct {
 	dep, ownSchema, ownTable, col string // dep：a = serial / OWNED BY，i = 自增列（identity），空 = 单独的序列
 }
 
+func (s pgSeq) options() string {
+	cycle := "NO CYCLE"
+	if s.cycle {
+		cycle = "CYCLE"
+	}
+	return fmt.Sprintf("INCREMENT BY %s MINVALUE %s MAXVALUE %s START WITH %s CACHE %s %s", s.inc, s.min, s.max, s.start, s.cache, cycle)
+}
+
 func (s pgSeq) reg() string { return TableName(Postgres, "", s.schema, s.name) }
 
-func (d *dumper) pg(tables, views []*TableInfo, data bool) error {
+func (d *dumper) pg(tables, views []*TableInfo, data bool, schemaFilter string) error {
 	d.printf("SET client_encoding = 'UTF8';\nSET standard_conforming_strings = on;\nSET check_function_bodies = false;\nSET client_min_messages = warning;\nBEGIN;\n\n")
 	schemas := []string{}
 	seen := map[string]bool{}
@@ -560,6 +600,19 @@ func (d *dumper) pg(tables, views []*TableInfo, data bool) error {
 		if !seen[ti.Schema] {
 			seen[ti.Schema] = true
 			schemas = append(schemas, ti.Schema)
+		}
+	}
+	if d.whole {
+		rows, err := d.tx.QueryContext(d.ctx, `SELECT nspname FROM pg_namespace WHERE nspname NOT LIKE 'pg\_%' AND nspname <> 'information_schema' AND ($1 = '' OR nspname = $1) ORDER BY 1`, schemaFilter)
+		if err != nil {
+			return err
+		}
+		schemas, err = readMigrationStrings(rows)
+		if err != nil {
+			return err
+		}
+		if len(schemas) == 0 {
+			return errors.New("没有要导出的模式")
 		}
 	}
 	sort.Strings(schemas)
@@ -624,20 +677,41 @@ func (d *dumper) pg(tables, views []*TableInfo, data bool) error {
 			}
 		}
 	}
+	if err := d.pgDomains(schemas, tables, views); err != nil {
+		return err
+	}
 	seqs, err := d.pgSequences(schemas, tables)
 	if err != nil {
 		return err
 	}
+	identity := make(map[string]map[string]string)
 	for _, s := range seqs {
 		if s.dep == "i" {
-			continue // 自增列的序列由建表语句建
+			key := s.ownSchema + "\x00" + s.ownTable
+			if identity[key] == nil {
+				identity[key] = make(map[string]string)
+			}
+			identity[key][s.col] = s.options()
+			continue
 		}
-		cycle := "NO CYCLE"
-		if s.cycle {
-			cycle = "CYCLE"
+		if !d.whole && s.dep == "" {
+			// 选表时保留已有共享序列的进度，只初始化新建的序列。
+			var last string
+			var called bool
+			if err := d.tx.QueryRowContext(d.ctx, "SELECT last_value::text, is_called FROM "+s.reg()).Scan(&last, &called); err != nil {
+				return err
+			}
+			if s.schema != "public" && !seen[s.schema] {
+				d.printf("CREATE SCHEMA IF NOT EXISTS %s;\n", Quote(Postgres, s.schema))
+				seen[s.schema] = true
+			}
+			name := Literal(Postgres, s.reg())
+			body := fmt.Sprintf("BEGIN IF pg_catalog.to_regclass(%s) IS NULL THEN CREATE SEQUENCE %s AS %s %s; PERFORM pg_catalog.setval(%s, %s, %v); END IF; END", name, s.reg(), s.typ, s.options(), name, last, called)
+			tag := pgDollarTag(body, "ferry_seq")
+			d.printf("DO %s%s%s;\n", tag, body, tag)
+			continue
 		}
-		d.printf("CREATE SEQUENCE IF NOT EXISTS %s AS %s INCREMENT BY %s MINVALUE %s MAXVALUE %s START WITH %s CACHE %s %s;\n",
-			s.reg(), s.typ, s.inc, s.min, s.max, s.start, s.cache, cycle)
+		d.printf("CREATE SEQUENCE IF NOT EXISTS %s AS %s %s;\n", s.reg(), s.typ, s.options())
 	}
 	if len(seqs) > 0 {
 		d.printf("\n")
@@ -652,7 +726,7 @@ func (d *dumper) pg(tables, views []*TableInfo, data bool) error {
 		d.section("表", ti.Schema+"."+ti.Name)
 		noFK := *ti
 		noFK.Foreign = nil // 外键在全部数据导完后再加
-		d.printf("%s;\n\n", strings.TrimRight(strings.TrimSpace(pgDDL(&noFK, ti.checks)), ";"))
+		d.printf("%s;\n\n", strings.TrimRight(strings.TrimSpace(pgDDLWithIdentity(&noFK, ti.checks, identity[ti.Schema+"\x00"+ti.Name])), ";"))
 		if data {
 			extra := ""
 			for _, c := range ti.Columns {
@@ -667,6 +741,9 @@ func (d *dumper) pg(tables, views []*TableInfo, data bool) error {
 	}
 	// 序列：归属哪一列，现在的值（导入后新插入的行接着编号，不和导入的撞）
 	for _, s := range seqs {
+		if !d.whole && s.dep == "" {
+			continue
+		}
 		if s.dep == "a" {
 			d.printf("ALTER SEQUENCE %s OWNED BY %s.%s;\n", s.reg(), TableName(Postgres, "", s.ownSchema, s.ownTable), Quote(Postgres, s.col))
 		}
@@ -685,6 +762,11 @@ func (d *dumper) pg(tables, views []*TableInfo, data bool) error {
 		if s.dep == "i" {
 			// 自增列的序列由建表语句新建，名字不一定和原来的一样（表改过名）：按表和列找
 			target = fmt.Sprintf("pg_get_serial_sequence(%s, %s)", Literal(Postgres, TableName(Postgres, "", s.ownSchema, s.ownTable)), Literal(Postgres, s.col))
+		}
+		// 独立序列可能是目标库已有的。事务化 RESTART 先切换序列存储，
+		// 使后续 setval 随事务回滚，同时精确保留 is_called 及耗尽状态。
+		if s.dep == "" {
+			d.printf("ALTER SEQUENCE %s RESTART;\n", s.reg())
 		}
 		d.printf("SELECT pg_catalog.setval(%s, %s, %v);\n", target, last, called)
 	}
@@ -836,13 +918,38 @@ func (d *dumper) pgEnums(schema string) error {
 // pgSequences 要导出的序列：单独的（导出整个模式时，或者导出的表的默认值用到的）、导出的表的 serial 列和自增列的。
 func (d *dumper) pgSequences(schemas []string, tables []*TableInfo) ([]pgSeq, error) {
 	in := map[string]bool{}
-	defaults := ""
 	for _, ti := range tables {
-		in[ti.Schema+"."+ti.Name] = true
-		for _, c := range ti.Columns {
-			if c.Default != nil {
-				defaults += *c.Default + "\n"
+		in[ti.Schema+"\x00"+ti.Name] = true
+	}
+	// pg_attrdef 的依赖指向确切的序列 OID。文本常量、注释及相似名称不算引用。
+	referenced := map[string]bool{}
+	if !d.whole {
+		rows, err := d.tx.QueryContext(d.ctx, `SELECT tn.nspname,t.relname,sn.nspname,seq.relname
+			FROM pg_attrdef ad JOIN pg_depend dep ON dep.classid='pg_attrdef'::regclass AND dep.objid=ad.oid
+			AND dep.refclassid='pg_class'::regclass
+			JOIN pg_class seq ON seq.oid=dep.refobjid AND seq.relkind='S'
+			JOIN pg_namespace sn ON sn.oid=seq.relnamespace
+			JOIN pg_class t ON t.oid=ad.adrelid JOIN pg_namespace tn ON tn.oid=t.relnamespace
+			ORDER BY sn.nspname,seq.relname`)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var owner, table, schema, name string
+			if err := rows.Scan(&owner, &table, &schema, &name); err != nil {
+				rows.Close()
+				return nil, err
 			}
+			if in[owner+"\x00"+table] {
+				if !slices.Contains(schemas, schema) {
+					schemas = append(schemas, schema)
+				}
+				referenced[schema+"\x00"+name] = true
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
 		}
 	}
 	var out []pgSeq
@@ -865,10 +972,10 @@ func (d *dumper) pgSequences(schemas []string, tables []*TableInfo) ([]pgSeq, er
 			}
 			switch {
 			case s.dep != "":
-				if !in[s.ownSchema+"."+s.ownTable] {
+				if !in[s.ownSchema+"\x00"+s.ownTable] {
 					continue
 				}
-			case !d.whole && !strings.Contains(defaults, s.name):
+			case !d.whole && !referenced[s.schema+"\x00"+s.name]:
 				continue
 			}
 			out = append(out, s)
@@ -944,8 +1051,79 @@ func (d *dumper) pgTriggers(objs []*TableInfo) error {
 
 // ---------------------------------------------------------------- 共用
 
-// data 一张表的数据：多行一条 INSERT，按主键排序（导回去时顺序稳定）；计算列不导出。
+// SHOW CREATE 随插入改变表选项 AUTO_INCREMENT 的下一值。只忽略这个数字，
+// 保留列上的 AUTO_INCREMENT 属性以及注释和字符串常量。
+func mysqlSnapshotDDL(ddl string) string {
+	for _, tok := range lexSQL(MySQL, ddl) {
+		if tok.Kind != tokWord || tok.Text != "AUTO_INCREMENT" || !strings.HasPrefix(ddl[tok.End:], "=") {
+			continue
+		}
+		i := tok.End + 1
+		for i < len(ddl) && ddl[i] >= '0' && ddl[i] <= '9' {
+			i++
+		}
+		if i > tok.End+1 {
+			return strings.TrimSuffix(ddl[:tok.Start], " ") + ddl[i:]
+		}
+	}
+	return ddl
+}
+
+// SELECT 在事务内取得表的元数据锁，再检查先前并发获取的结构和投影列。
+func (d *dumper) checkMySQLSnapshot(ti *TableInfo) error {
+	table := TableName(MySQL, d.db, "", ti.Name)
+	rows, err := d.tx.QueryContext(d.ctx, "SELECT 1 FROM "+table+" LIMIT 0")
+	if err != nil {
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	ddl, err := mysqlShowCreate(d.ctx, d.tx, "SHOW CREATE TABLE "+table)
+	if err != nil {
+		return err
+	}
+	changed := fmt.Errorf("备份期间 %s 的结构发生变化，请在变更完成后重试", ti.Name)
+	if ddl != ti.DDL && mysqlSnapshotDDL(ddl) != mysqlSnapshotDDL(ti.DDL) {
+		return changed
+	}
+	cols, err := d.tx.QueryContext(d.ctx, "SELECT COLUMN_NAME, EXTRA FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? ORDER BY ORDINAL_POSITION", d.db, ti.Name)
+	if err != nil {
+		return err
+	}
+	defer cols.Close()
+	i := 0
+	for cols.Next() {
+		var name, extra string
+		if err := cols.Scan(&name, &extra); err != nil {
+			return err
+		}
+		extra = strings.ToLower(extra)
+		generated := strings.Contains(extra, "generated") && !strings.Contains(extra, "default_generated")
+		if i >= len(ti.Columns) || ti.Columns[i].Name != name || ti.Columns[i].Generated != generated {
+			return changed
+		}
+		i++
+	}
+	if err := cols.Err(); err != nil {
+		return err
+	}
+	if i != len(ti.Columns) {
+		return changed
+	}
+	return nil
+}
+
+// data 一张表的数据，按主键排序，计算列不导出。
 func (d *dumper) data(ti *TableInfo, name, extra string) error {
+	if d.progress != nil {
+		d.progress("正在导出 " + ti.Name + " 的数据")
+	}
+	if d.kind == MySQL {
+		if err := d.checkMySQLSnapshot(ti); err != nil {
+			return err
+		}
+	}
 	var cols []string
 	for _, c := range ti.Columns {
 		if !c.Generated {
@@ -963,9 +1141,6 @@ func (d *dumper) data(ti *TableInfo, name, extra string) error {
 		}
 		if count <= 0 {
 			return nil
-		}
-		if d.progress != nil {
-			d.progress("正在导出 " + ti.Name + " 的数据")
 		}
 		if d.kind == MySQL {
 			var emitted int64
@@ -1004,9 +1179,6 @@ func (d *dumper) data(ti *TableInfo, name, extra string) error {
 		d.printf("\n")
 		d.rows += count
 		return nil
-	}
-	if d.progress != nil {
-		d.progress("正在导出 " + ti.Name + " 的数据")
 	}
 	q := "SELECT " + strings.Join(cols, ", ") + " FROM " + TableName(d.kind, d.db, ti.Schema, ti.Name)
 	if len(ti.PrimaryKey) > 0 {

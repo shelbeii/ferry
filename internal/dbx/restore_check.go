@@ -164,6 +164,8 @@ func scanRestoreDropTargetsWithProgress(ctx context.Context, kind string, rd io.
 	hasCascade := false
 	fkOff := false
 	var activeDB string
+	// 旧版单表转储会在关闭外键检查后重建子表。重新打开检查不会追溯验证数据。
+	var uncheckedParents []MigrationTable
 	var semanticErr error
 	var ioErr error
 	defaultSchema := "public"
@@ -199,6 +201,9 @@ func scanRestoreDropTargetsWithProgress(ctx context.Context, kind string, rd io.
 				if strings.Contains(flat, "FOREIGN_KEY_CHECKS") {
 					fkOff = flat == "SETFOREIGN_KEY_CHECKS=0" || flat == "SETSESSIONFOREIGN_KEY_CHECKS=0" || flat == "SET@@SESSION.FOREIGN_KEY_CHECKS=0"
 				}
+			}
+			if kind == MySQL && fkOff && fw == "CREATE" {
+				uncheckedParents = append(uncheckedParents, mysqlRestoreParents(stmt, activeDB)...)
 			}
 			if kind == Postgres && fw == "SET" {
 				if s := parsePGSearchPathFirst(stmt); s != "" {
@@ -273,7 +278,45 @@ func scanRestoreDropTargetsWithProgress(ctx context.Context, kind string, rd io.
 	if ctx.Err() != nil {
 		return nil, hasCascade, restoreScanError{err: ctx.Err()}
 	}
+	if len(targets) > 0 {
+		for _, parent := range uncheckedParents {
+			if !seen["r\x00"+parent.Schema+"\x00"+parent.Name] {
+				return nil, hasCascade, fmt.Errorf("脚本关闭了外键检查，但未包含父表 %s，无法安全还原，请同时选择父表", parent.String())
+			}
+		}
+	}
 	return targets, hasCascade, nil
+}
+
+func mysqlRestoreParents(stmt, db string) []MigrationTable {
+	var tokens []sqlToken
+	for _, tok := range lexSQL(MySQL, stmt) {
+		switch tok.Kind {
+		case tokSpace, tokLineComment, tokBlockComment:
+			continue
+		}
+		tokens = append(tokens, tok)
+	}
+	if len(tokens) < 3 || !strings.EqualFold(tokens[1].Text, "TABLE") {
+		return nil
+	}
+	var refs []MigrationTable
+	for i, tok := range tokens {
+		if tok.Kind != tokWord || !strings.EqualFold(tok.Text, "REFERENCES") || i+1 >= len(tokens) {
+			continue
+		}
+		name, ok := unquoteRestoreIdent(MySQL, tokens[i+1])
+		if !ok {
+			continue
+		}
+		ref := MigrationTable{Schema: db, Name: name}
+		if i+3 < len(tokens) && tokens[i+2].Text == "." {
+			ref.Schema = name
+			ref.Name, _ = unquoteRestoreIdent(MySQL, tokens[i+3])
+		}
+		refs = append(refs, ref)
+	}
+	return refs
 }
 
 func parsePGSearchPathFirst(stmt string) string {

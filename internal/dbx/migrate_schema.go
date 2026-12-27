@@ -55,17 +55,39 @@ func checkMigrationTable(ctx context.Context, q migrationQueryer, db, kind strin
 		}
 		return warning, nil
 	}
-	var ordinary bool
-	err = q.QueryRowContext(ctx, `SELECT c.relkind = 'r' AND NOT c.relrowsecurity AND NOT c.relispartition
-		AND NOT EXISTS (SELECT 1 FROM pg_inherits WHERE inhrelid = c.oid OR inhparent = c.oid)
-		FROM pg_class c WHERE c.oid = $1::regclass`, migrationTableID(t).sqlName(kind)).Scan(&ordinary)
-	if err == nil && !ordinary {
-		err = fmt.Errorf("%s.%s 是分区表、继承表、外部表或启用了行级安全，当前无法直迁", t.Schema, t.Name)
+	if err := checkPGTable(ctx, q, t); err != nil {
+		return "", err
 	}
-	return "", err
+	var domain string
+	err = q.QueryRowContext(ctx, `SELECT t.oid::regtype::text FROM pg_attribute a
+ JOIN pg_type col ON col.oid=a.atttypid
+ JOIN pg_type t ON t.oid=col.oid OR t.oid=col.typelem
+ WHERE a.attrelid=$1::regclass AND a.attnum>0 AND NOT a.attisdropped AND t.typtype='d'
+ ORDER BY a.attnum LIMIT 1`, migrationTableID(t).sqlName(kind)).Scan(&domain)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return "", fmt.Errorf("表 %s.%s 依赖域类型 %s，请使用 pg_dump 保留域定义和约束", t.Schema, t.Name, domain)
+}
+
+func checkPGTable(ctx context.Context, q migrationQueryer, t *TableInfo) error {
+	var ordinary bool
+	err := q.QueryRowContext(ctx, `SELECT c.relkind = 'r' AND NOT c.relrowsecurity AND NOT c.relispartition
+		AND NOT EXISTS (SELECT 1 FROM pg_inherits WHERE inhrelid = c.oid OR inhparent = c.oid)
+		FROM pg_class c WHERE c.oid = $1::regclass`, migrationTableID(t).sqlName(Postgres)).Scan(&ordinary)
+	if err == nil && !ordinary {
+		return fmt.Errorf("%s.%s 是分区表、继承表、外部表或启用了行级安全", t.Schema, t.Name)
+	}
+	return err
 }
 
 func migrationColumnsMatch(a, b *TableInfo) error {
+	if a.unlogged != b.unlogged {
+		return fmt.Errorf("目标表 %s 与源表的 UNLOGGED 属性冲突", migrationTableID(a).String())
+	}
 	cols := make(map[string]ColumnInfo, len(b.Columns))
 	for _, c := range b.Columns {
 		cols[c.Name] = c
