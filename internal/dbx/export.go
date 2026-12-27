@@ -225,7 +225,7 @@ func (cl *Client) Export(ctx context.Context, dbName string, o ExportOptions, pr
 		}
 		n, err = cl.writeInserts(ctx, qr, of.w, q, args, TableName(kind, "", o.Schema, table), "", progress)
 	} else {
-		n, err = writeCSV(ctx, qr, of.w, q, args, o.Format == "tsv", o.NullMarker, progress)
+		n, err = writeCSV(ctx, qr, of.w, cl.Conn.Kind, q, args, o.Format == "tsv", o.NullMarker, progress)
 	}
 	if err != nil {
 		of.abort()
@@ -264,7 +264,7 @@ func scanAll(rows *sql.Rows) ([]string, []string, []any, []any, error) {
 	return names, types, vals, ptrs, nil
 }
 
-func writeCSV(ctx context.Context, q querier, w io.Writer, query string, args []any, tsv, marker bool, progress func(int64)) (int64, error) {
+func writeCSV(ctx context.Context, q querier, w io.Writer, kind, query string, args []any, tsv, marker bool, progress func(int64)) (int64, error) {
 	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return 0, err
@@ -292,7 +292,7 @@ func writeCSV(ctx context.Context, q querier, w io.Writer, query string, args []
 			return n, err
 		}
 		for i, v := range vals {
-			rec[i] = exportText(v, types[i], false, "")
+			rec[i] = exportText(v, types[i], false, kind)
 			if marker {
 				if v == nil {
 					rec[i] = "\\N"

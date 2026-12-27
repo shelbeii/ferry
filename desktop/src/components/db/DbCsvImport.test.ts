@@ -25,9 +25,9 @@ const preview = (previewId: string, row: string[], delimiter = ',', encoding = '
   ({ ok: true, data: { previewId, delimiter, encoding, rows: [row] } })
 const flush = async () => { await new Promise(r => setTimeout(r, 0)); await nextTick() }
 let unmount: () => void
-async function mount() {
+async function mount(kind: DbConn['kind'] = 'mysql') {
   const root = node('root')
-  const t = { conn: { id: 'test', name: '测试' } as DbConn, db: 'shop', table: 'people' }
+  const t = { conn: { id: 'test', name: '测试', kind } as DbConn, db: 'shop', table: 'people' }
   const target = shallowRef<typeof t | null>(t)
   const app = renderer.createApp({ render: () => h(DbCsvImport, { target: target.value }) })
   app.component('ElDialog', defineComponent({
@@ -49,7 +49,7 @@ async function mount() {
     update(value)
   }
   return {
-    choose, change, target, t,
+    choose, change, target, t, root,
     check(label: string) {
       const box = all(root).find(n => n.tag === 'el-checkbox' && text(n).includes(label))!
       const update = box.props['onUpdate:modelValue'] as (v: boolean) => void
@@ -66,6 +66,58 @@ beforeEach(() => {
 afterEach(() => { unmount?.(); vi.resetAllMocks() })
 
 describe('CSV 导入预览', () => {
+  it.each([['Code', 'code'], ['code', 'Code']])('精确匹配列名，保留大小写 %s / %s', async (a, b) => {
+    mock.dbRun.mockReturnValueOnce({ done: Promise.resolve({ columns: [{ name: 'id' }, { name: a }, { name: b }] }) })
+    const response = pending()
+    mock.ferry.mockReturnValueOnce(response)
+    const page = await mount()
+    response.resolve(preview('case', ['id', 'Code']))
+    await page.choose('case.csv')
+    page.submit()
+    expect(page.csv().columns).toEqual(['id', 'Code'])
+  })
+
+  it('同名列大小写模糊时禁止自动提交', async () => {
+    mock.dbRun.mockReturnValueOnce({ done: Promise.resolve({ columns: [{ name: 'id' }, { name: 'Code' }, { name: 'code' }] }) })
+    const response = pending()
+    mock.ferry.mockReturnValueOnce(response)
+    const page = await mount()
+    response.resolve(preview('case', ['id', 'CODE']))
+    await page.choose('case.csv')
+    expect(page.disabled()).toBe(true)
+    page.submit()
+    expect(mock.startTask).not.toHaveBeenCalled()
+    page.change(4, 'Code')
+    await flush()
+    page.submit()
+    expect(page.csv().columns).toEqual(['id', 'Code'])
+  })
+
+  it('显式映射 PostgreSQL 自增列时提示序列调整和权限', async () => {
+    mock.dbRun.mockReturnValueOnce({ done: Promise.resolve({ columns: [{ name: 'id', type: 'integer', auto: true }] }) })
+    const response = pending()
+    mock.ferry.mockReturnValueOnce(response)
+    const page = await mount('postgres')
+    response.resolve(preview('serial', ['id']))
+    await page.choose('serial.csv')
+    expect(all(page.root).some(n => String(n.props.title).includes('推进专属序列'))).toBe(true)
+  })
+
+  it.each(['varbinary(8)', 'bit(16)'])('映射 %s 后必须显式选择编码', async type => {
+    mock.dbRun.mockReturnValueOnce({ done: Promise.resolve({ columns: [{ name: 'buf', type }] }) })
+    const response = pending()
+    mock.ferry.mockReturnValueOnce(response)
+    const page = await mount()
+    response.resolve(preview('binary', ['buf']))
+    await page.choose('bytes.csv')
+    page.submit()
+    expect(mock.startTask).not.toHaveBeenCalled()
+    page.change(3, 'hex')
+    await flush()
+    page.submit()
+    expect(page.csv().binaryEncoding).toBe('hex')
+  })
+
   it.each(['mixed', 'unknown'])('导入后区分覆盖和写入数不明 · %s', async field => {
     const result = pending()
     mock.ferry.mockReturnValueOnce(result)

@@ -226,7 +226,7 @@ func (cl *Client) readOnlySQLExport(ctx context.Context, dbName string, o Export
 		return nil, err
 	}
 	defer f.abort()
-	n, err := writeCSV(ctx, qr, f.w, q, nil, o.Format == "tsv", o.NullMarker, progress)
+	n, err := writeCSV(ctx, qr, f.w, cl.Conn.Kind, q, nil, o.Format == "tsv", o.NullMarker, progress)
 	if err != nil {
 		if o.Session != "" && !cl.Conn.ReadOnly && (ctx.Err() != nil || isConnError(err)) {
 			dropSession = true

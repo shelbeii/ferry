@@ -11,11 +11,13 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/csv"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -452,6 +454,8 @@ type CSVImport struct {
 	Table  string `json:"table"`
 	// Columns 文件里第 i 列导进表的哪一列；空串 = 不导这一列
 	Columns []string `json:"columns"`
+	// BinaryEncoding 映射到二进制列时显式指定 hex 或 text。
+	BinaryEncoding string `json:"binaryEncoding,omitempty"`
 	// EmptyNull 空的单元格写 NULL（否则写空字符串）
 	EmptyNull  bool `json:"emptyNull"`
 	NullMarker bool `json:"nullMarker,omitempty"`
@@ -529,7 +533,7 @@ func openCSV(o CSVOptions) (*csv.Reader, *os.File, *countReader, *CSVPreview, er
 		f.Close()
 		return nil, nil, nil, nil, errors.New("CSV 文件或解析设置已变化，请重新预览并核对列映射")
 	}
-	rr := csv.NewReader(r)
+	rr := csv.NewReader(transform.NewReader(r, &csvNewlines{}))
 	rr.Comma, _ = utf8.DecodeRuneInString(delim)
 	rr.FieldsPerRecord = 0 // 首行决定列数，后续行必须一致
 	rr.ReuseRecord = false
@@ -640,14 +644,34 @@ func (cl *Client) ImportCSV(ctx context.Context, dbName string, o CSVImport, pro
 	if err != nil {
 		return nil, err
 	}
+	if !IsTransactionalEngine(kind, ti.Engine) {
+		return nil, fmt.Errorf("表 %s 的 %s 引擎不支持事务回滚，请先导入事务表再核对数据", ti.Name, ti.Engine)
+	}
+	binaryCols := map[string]bool{}
+	bitCols := map[string]bool{}
+	var sequenceColumns []string
+	var overrideIdentity bool
 	known := map[string]bool{}
 	for _, c := range ti.Columns {
 		if !c.Generated {
 			known[c.Name] = true
+			if kind == Postgres && c.Auto && slices.Contains(o.Columns, c.Name) {
+				sequenceColumns = append(sequenceColumns, c.Name)
+				overrideIdentity = overrideIdentity || c.Extra == "GENERATED ALWAYS AS IDENTITY"
+			}
+			if kind == MySQL && mysqlMigrationType(c.Type) == "bit" {
+				binaryCols[c.Name] = true
+				bitCols[c.Name] = true
+			}
+			switch mysqlMigrationType(c.Type) {
+			case "blob", "tinyblob", "mediumblob", "longblob", "binary", "varbinary", "bytea":
+				binaryCols[c.Name] = true
+			}
 		}
 	}
 	var pick []int // 导入的是文件里的第几列
 	var rawNames []string
+	var binaryMapped bool
 	var names []string
 	for i, c := range o.Columns {
 		if c == "" {
@@ -658,7 +682,11 @@ func (cl *Client) ImportCSV(ctx context.Context, dbName string, o CSVImport, pro
 		}
 		pick = append(pick, i)
 		rawNames = append(rawNames, c)
+		binaryMapped = binaryMapped || binaryCols[c]
 		names = append(names, Quote(kind, c))
+	}
+	if binaryMapped && o.BinaryEncoding != "hex" && o.BinaryEncoding != "text" {
+		return nil, errors.New("请指定二进制列的 CSV 编码：Ferry 导出的文件选择十六进制（hex），普通文本选择 text")
 	}
 	if len(pick) == 0 {
 		return nil, errors.New("没有选要导入的列")
@@ -674,9 +702,10 @@ func (cl *Client) ImportCSV(ctx context.Context, dbName string, o CSVImport, pro
 	rr.FieldsPerRecord = len(o.Columns)
 	total := source.Size
 	start := time.Now()
-	if !o.BatchCommit {
+	// 二进制列通过参数绑定写入原始字节，避免文本 COPY 和 LOAD 再次解释转义。
+	if !o.BatchCommit && !binaryMapped {
 		if postgresProtocol(kind) && (o.Conflict == "" || o.Conflict == "fail") {
-			return cl.importCSVPostgresCopy(ctx, dbName, o, rr, cr, total, pick, names, start, progress)
+			return cl.importCSVPostgresCopy(ctx, dbName, o, rr, cr, total, pick, names, sequenceColumns, start, progress)
 		}
 		if kind == MySQL {
 			if ok, res, err := cl.tryImportCSVMySQLLoad(ctx, dbName, o, rr, cr, total, pick, names, start, progress); ok {
@@ -724,14 +753,16 @@ func (cl *Client) ImportCSV(ctx context.Context, dbName string, o CSVImport, pro
 		}
 	}()
 	tableSQL := TableName(kind, dbName, o.Schema, o.Table)
-	if o.Truncate {
-		if _, err := tx.ExecContext(ctx, "DELETE FROM "+tableSQL); err != nil {
-			return nil, csvWriteError(0, 0, 0, fmt.Errorf("清空目标表失败：%w", cl.explain(err)))
-		}
+	if err := prepareCSVTable(ctx, tx, cl.Conn.Kind, cl.databaseName(dbName), o, tableSQL); err != nil {
+		return nil, csvWriteError(0, 0, 0, fmt.Errorf("准备目标表失败：%w", cl.explain(err)))
 	}
 	// 一条最多 500 行，参数个数不超过 6 万（PostgreSQL 限制 65535 个）
 	per := min(500, 60000/len(pick))
-	head := "INSERT INTO " + tableSQL + " (" + strings.Join(names, ", ") + ") VALUES "
+	head := "INSERT INTO " + tableSQL + " (" + strings.Join(names, ", ") + ")"
+	if overrideIdentity {
+		head += " OVERRIDING SYSTEM VALUE"
+	}
+	head += " VALUES "
 	suffix := ""
 	if kind == MySQL {
 		switch o.Conflict {
@@ -774,6 +805,13 @@ func (cl *Client) ImportCSV(ctx context.Context, dbName string, o CSVImport, pro
 		if len(tuples) == 0 {
 			return nil
 		}
+		if o.BatchCommit && uncommitted == 0 && res.ReadRows > 0 && o.Conflict == "replace" {
+			next := o
+			next.Truncate = false
+			if err := prepareCSVTable(ctx, tx, kind, cl.databaseName(dbName), next, tableSQL); err != nil {
+				return csvWriteError(firstLine, line, res.ReadRows, fmt.Errorf("准备下一批次失败（已提交批次含 %d 条输入）：%w", res.ReadRows, cl.explain(err)))
+			}
+		}
 		result, execErr := tx.ExecContext(ctx, head+strings.Join(tuples, ", ")+suffix, args...)
 		if err := execErr; err != nil {
 			if o.BatchCommit {
@@ -799,7 +837,7 @@ func (cl *Client) ImportCSV(ctx context.Context, dbName string, o CSVImport, pro
 		firstLine = line + 1
 		if o.BatchCommit && uncommitted >= 5000 {
 			committed := res.ReadRows - uncommitted
-			if err := tx.Commit(); err != nil {
+			if err := commitCSV(ctx, tx, tableSQL, sequenceColumns); err != nil {
 				return csvWriteError(0, line, committed, fmt.Errorf("提交批次失败（此前已提交批次含 %d 条输入）：%w", committed, cl.explain(err)))
 			}
 			uncommitted = 0
@@ -829,6 +867,27 @@ func (cl *Client) ImportCSV(ctx context.Context, dbName string, o CSVImport, pro
 			var v any
 			if value, null := csvCell(rec[i], o.EmptyNull, o.NullMarker); !null {
 				v = value
+				if binaryCols[rawNames[j]] {
+					if bitCols[rawNames[j]] {
+						base := 10
+						if o.BinaryEncoding == "hex" {
+							base = 16
+						}
+						n, err := strconv.ParseUint(value, base, 64)
+						if err != nil {
+							return nil, csvFormatError(line, res.ReadRows-uncommitted, fmt.Errorf("列 %s 的 BIT 值无效：%w", rawNames[j], err))
+						}
+						v = n
+					} else if o.BinaryEncoding == "hex" {
+						decoded, err := hex.DecodeString(value)
+						if err != nil {
+							return nil, csvFormatError(line, res.ReadRows-uncommitted, fmt.Errorf("列 %s 的十六进制无效：%w", rawNames[j], err))
+						}
+						v = decoded
+					} else {
+						v = []byte(value)
+					}
+				}
 			}
 			ph[j] = p.add(v)
 		}
@@ -853,7 +912,7 @@ func (cl *Client) ImportCSV(ctx context.Context, dbName string, o CSVImport, pro
 	if err := flush(); err != nil {
 		return nil, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := commitCSV(ctx, tx, tableSQL, sequenceColumns); err != nil {
 		committed := int64(0)
 		if o.BatchCommit {
 			committed = res.ReadRows - uncommitted
@@ -869,7 +928,7 @@ func (cl *Client) ImportCSV(ctx context.Context, dbName string, o CSVImport, pro
 	return res, nil
 }
 
-func (cl *Client) importCSVPostgresCopy(ctx context.Context, dbName string, o CSVImport, rr *csv.Reader, cr *countReader, total int64, pick []int, names []string, start time.Time, progress func(done, total, rows int64)) (*ImportResult, error) {
+func (cl *Client) importCSVPostgresCopy(ctx context.Context, dbName string, o CSVImport, rr *csv.Reader, cr *countReader, total int64, pick []int, names, sequenceColumns []string, start time.Time, progress func(done, total, rows int64)) (*ImportResult, error) {
 	conn, err := migrationConn(ctx, cl, dbName)
 	if err != nil {
 		return nil, err
@@ -883,10 +942,8 @@ func (cl *Client) importCSVPostgresCopy(ctx context.Context, dbName string, o CS
 	}
 	defer tx.Rollback()
 	tableSQL := TableName(Postgres, dbName, o.Schema, o.Table)
-	if o.Truncate {
-		if _, err := tx.ExecContext(ctx, "DELETE FROM "+tableSQL); err != nil {
-			return nil, csvWriteError(0, 0, 0, fmt.Errorf("清空目标表失败：%w", cl.explain(err)))
-		}
+	if err := prepareCSVTable(ctx, tx, cl.Conn.Kind, cl.databaseName(dbName), o, tableSQL); err != nil {
+		return nil, csvWriteError(0, 0, 0, fmt.Errorf("准备目标表失败：%w", cl.explain(err)))
 	}
 	reader, writer := io.Pipe()
 	stopPipe := context.AfterFunc(ctx, func() { _ = reader.CloseWithError(ctx.Err()) })
@@ -914,7 +971,7 @@ func (cl *Client) importCSVPostgresCopy(ctx context.Context, dbName string, o CS
 	if wr.err != nil {
 		return nil, wr.err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := commitCSV(ctx, tx, tableSQL, sequenceColumns); err != nil {
 		return nil, csvWriteError(0, 0, 0, cl.explain(err))
 	}
 	if progress != nil {
@@ -950,10 +1007,8 @@ func (cl *Client) tryImportCSVMySQLLoad(ctx context.Context, dbName string, o CS
 	}
 	defer tx.Rollback()
 	tableSQL := TableName(MySQL, dbName, o.Schema, o.Table)
-	if o.Truncate {
-		if _, err := tx.ExecContext(ctx, "DELETE FROM "+tableSQL); err != nil {
-			return true, nil, csvWriteError(0, 0, 0, fmt.Errorf("清空目标表失败：%w", cl.explain(err)))
-		}
+	if err := prepareCSVTable(ctx, tx, cl.Conn.Kind, cl.databaseName(dbName), o, tableSQL); err != nil {
+		return true, nil, csvWriteError(0, 0, 0, fmt.Errorf("准备目标表失败：%w", cl.explain(err)))
 	}
 	var nonce [16]byte
 	if _, err := rand.Read(nonce[:]); err != nil {

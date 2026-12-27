@@ -32,6 +32,10 @@ const nullMarker = ref(false)
 const conflict = ref<'fail' | 'skip' | 'replace'>('fail')
 const truncate = ref(false)
 const batchCommit = ref(false)
+const sequenceColumns = ref<string[]>([])
+const binaryColumns = ref<string[]>([])
+const binaryEncoding = ref<'' | 'hex' | 'text'>('')
+const ambiguous = ref<number[]>([])
 interface CsvPreview { previewId: string; delimiter: string; encoding: string; rows: string[][]; size: number }
 const request = computed(() => file.value && destination.value
   ? { file: file.value, delimiter: val(delimiter.value), encoding: val(encoding.value) }
@@ -49,6 +53,8 @@ watch(destination, async (t, _, onCleanup) => {
   file.value = ''
   error.value = ''
   columns.value = []
+  binaryColumns.value = []
+  sequenceColumns.value = []
   loadingTable.value = !!t
   conflict.value = 'fail'
   truncate.value = false
@@ -65,6 +71,8 @@ watch(destination, async (t, _, onCleanup) => {
     const result = await info.done
     if (destination.value !== t) return
     columns.value = result.columns.filter((c) => !c.generated).map((c) => c.name)
+    if (t.conn.kind === 'postgres') sequenceColumns.value = result.columns.filter(c => c.auto).map(c => c.name)
+    binaryColumns.value = result.columns.filter(c => /^(?:tinyblob|mediumblob|longblob|blob|varbinary|binary|bytea)\b/i.test(c.type) || (t.conn.kind === 'mysql' && /^bit\b/i.test(c.type))).map(c => c.name)
     if (!columns.value.length) error.value = '这张表没有可以导入的列'
   } catch (e) {
     if (destination.value === t) error.value = (e as Error).message
@@ -76,6 +84,9 @@ watch(destination, async (t, _, onCleanup) => {
 const width = computed(() => Math.max(0, ...(preview.value?.rows ?? []).map((r) => r.length)))
 const body = computed(() => (preview.value?.rows ?? []).slice(header.value ? 1 : 0, 11))
 const picked = computed(() => mapping.value.slice(0, width.value).filter(Boolean))
+const hasSequence = computed(() => picked.value.some(c => sequenceColumns.value.includes(c)))
+const hasBinary = computed(() => picked.value.some(c => binaryColumns.value.includes(c)))
+const needsMapping = computed(() => header.value && ambiguous.value.some(i => !mapping.value[i]))
 const dup = computed(() => picked.value.find((c, i) => picked.value.indexOf(c) !== i) ?? '')
 
 async function choose() {
@@ -93,6 +104,8 @@ async function choose() {
 watch(request, async (csv, _, onCleanup) => {
   preview.value = null
   mapping.value = []
+  ambiguous.value = []
+  binaryEncoding.value = ''
   if (!csv) return
   error.value = ''
   onCleanup(() => reads.cancel('csv'))
@@ -111,10 +124,13 @@ watch(request, async (csv, _, onCleanup) => {
 
 function autoMap() {
   const first = preview.value?.rows[0] ?? []
-  const lower = new Map(columns.value.map((c) => [c.toLowerCase(), c]))
-  const byName = first.map((h) => lower.get(h.trim().toLowerCase()) ?? '')
-  // 表头能对上一半以上的列：当作有表头、按名字对；否则按顺序对
-  if (byName.filter(Boolean).length >= Math.max(1, Math.ceil(first.length / 2))) {
+  const byName = first.map((h, i) => {
+    if (columns.value.includes(h)) return h
+    const matches = columns.value.filter(c => c.trim().toLowerCase() === h.trim().toLowerCase())
+    if (matches.length > 1) ambiguous.value.push(i)
+    return matches.length === 1 ? matches[0] : ''
+  })
+  if (ambiguous.value.length || byName.filter(Boolean).length >= Math.max(1, Math.ceil(first.length / 2))) {
     header.value = true
     mapping.value = Array.from({ length: width.value }, (_, i) => byName[i] ?? '')
   } else {
@@ -127,6 +143,7 @@ async function run() {
   const t = destination.value
   const p = preview.value
   if (!t || !request.value || !p || loading.value) return
+  if (needsMapping.value || (hasBinary.value && !binaryEncoding.value)) return
   if (!picked.value.length) return void (error.value = '至少选一列要导入的')
   if (picked.value.some(c => !columns.value.includes(c))) return void (error.value = '请重新核对目标列')
   if (dup.value) return void (error.value = `列 ${dup.value} 选了两次`)
@@ -144,6 +161,7 @@ async function run() {
     conflict: conflict.value,
     truncate: truncate.value,
     batchCommit: batchCommit.value,
+    binaryEncoding: hasBinary.value ? binaryEncoding.value : undefined,
   }
   if (csv.truncate) {
     try {
@@ -200,6 +218,15 @@ async function run() {
         <el-checkbox v-model="truncate">导入前清空表</el-checkbox>
         <el-checkbox v-model="batchCommit">分批提交（每 5000 行）</el-checkbox>
       </div>
+      <div v-if="hasBinary" class="row opts">
+        <span>二进制列编码</span>
+        <el-select v-model="binaryEncoding" size="small" placeholder="请选择编码">
+          <el-option value="hex" label="十六进制（Ferry 导出）" />
+          <el-option value="text" label="原始文本（UTF-8，BIT 使用十进制）" />
+        </el-select>
+      </div>
+      <el-alert v-if="hasSequence" type="info" :closable="false" title="已映射自增列。导入会在提交前按原步长推进专属序列，需要序列修改权限。共享或循环序列会中止本批导入。" />
+      <el-alert v-if="needsMapping" type="warning" :closable="false" title="部分表头对应多个目标列，请手动确认映射。" />
       <div v-if="preview" class="grid">
         <table>
           <thead>
@@ -220,13 +247,13 @@ async function run() {
         </table>
       </div>
       <p v-if="preview" class="muted small">
-        上面是文件的前几行；每一列上面选导进表的哪一列（不选 = 不导入）。默认走高速通道（MySQL LOAD DATA / PG COPY）并在单事务内回滚；开启「分批提交」适合超大 CSV。
+        上面是文件的前几行；每一列上面选导进表的哪一列（不选 = 不导入）。二进制列按指定编码写入，其他列默认使用 MySQL LOAD DATA 或 PG COPY。导入要求目标表支持事务；开启「分批提交」适合超大 CSV。
       </p>
       <el-alert v-if="error" type="error" :closable="false" :title="error" class="msg" />
     </template>
     <template #footer>
       <el-button @click="open = false">取消</el-button>
-      <el-button type="primary" :disabled="!preview || !picked.length" :loading="loading" @click="run">导入</el-button>
+      <el-button type="primary" :disabled="!preview || !picked.length || needsMapping || (hasBinary && !binaryEncoding)" :loading="loading" @click="run">导入</el-button>
     </template>
   </el-dialog>
 </template>
