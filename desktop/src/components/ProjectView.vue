@@ -27,6 +27,7 @@ import GlassPane from './glass/GlassPane.vue'
 import { glass, notifyLayoutChanged, setVar } from '../glass/runtime'
 import { useTextHoverTip } from '../hoverTip'
 import { useCascade } from '../cascade'
+import { measureExpandedHeadWidth, shouldUseCompactHead } from '../headCompact'
 
 // 用到时才加载（编辑器、终端、AI 助手、次级工作台页签和各个对话框不放进启动时加载的代码里）
 const loadSoftwarePanel = () => import('./SoftwarePanel.vue')
@@ -69,22 +70,58 @@ watch([() => props.project.path, activeTarget, () => target.value?.title], ([cfg
 }, { immediate: true })
 onActivated(() => {
   activeSpeedTarget.value = activeTarget.value ? { config: props.project.path, target: activeTarget.value, title: target.value?.title || activeTarget.value } : null
+  void nextTick(() => syncCompact(true))
 })
 
 // 每个目标的状态单独缓存
 const statuses = ref<Record<string, AppStatus[]>>({})
 const statusError = ref<Record<string, { msg: string; unknownHost: boolean; keyMissing?: boolean }>>({})
-// 窗口窄时（页面不到 900px 宽）顶部的「终端」「AI 助手」「编辑配置」只显示图标，名字放到悬停提示里：一行放得下
+// 顶栏单行放不下时（「已连接 / 延迟 / 断开 / 终端 / AI 助手 / 编辑配置」或项目/服务器名较长）自动切为图标模式，
+// 避免中等窄窗口下顶栏折成两行；切回展开态时带滞回缓冲防止临界拖动抖动。
 const pageEl = ref<HTMLElement>()
+const headEl = ref<HTMLElement>()
 const compact = ref(false)
+let expandedHeadWidth = 0
 const rowTip = useTextHoverTip()
 let pageResize: ResizeObserver | undefined
+
+function syncCompact(forceProbe = false) {
+  const page = pageEl.value
+  const head = headEl.value
+  if (!page || !head || !page.isConnected) return
+  const avail = head.clientWidth
+  if (avail <= 0) return
+
+  if (!compact.value) {
+    const needed = measureExpandedHeadWidth(head)
+    if (needed > 0) expandedHeadWidth = needed
+    if (shouldUseCompactHead({ availableWidth: avail, expandedNeededWidth: expandedHeadWidth, isCompact: false })) {
+      compact.value = true
+    }
+    return
+  }
+
+  if (!forceProbe && expandedHeadWidth > 0 && shouldUseCompactHead({ availableWidth: avail, expandedNeededWidth: expandedHeadWidth, isCompact: true })) {
+    return
+  }
+
+  // 在同一同步帧内短暂移除 .compact 测量真实展开宽度，浏览器不会在同步 JS 途中绘制，零闪烁
+  page.classList.remove('compact')
+  const needed = measureExpandedHeadWidth(head)
+  page.classList.add('compact')
+  if (needed > 0) expandedHeadWidth = needed
+  if (!shouldUseCompactHead({ availableWidth: avail, expandedNeededWidth: expandedHeadWidth, isCompact: true })) {
+    compact.value = false
+  }
+}
+
 onMounted(() => {
   pageResize = new ResizeObserver(([e]) => {
     // KeepAlive 切走脱离文档树时 ResizeObserver 会回报 0×0，跳过避免切回时 1 帧紧凑模式闪烁
-    if (e.contentRect.width > 0) compact.value = e.contentRect.width < 900
+    if (e.contentRect.width > 0) syncCompact(false)
   })
   if (pageEl.value) pageResize.observe(pageEl.value)
+  void nextTick(() => syncCompact(true))
 })
 onBeforeUnmount(() => {
   pageResize?.disconnect()
@@ -1440,11 +1477,29 @@ watch(deployReviewRequest, async request => {
   view.value = 'apps'
   deployOpen.value = true
 }, { immediate: true })
+
+// 顶栏内容变化（项目名加载、切换服务器、连接/断开或延迟出现/消失）后重新核对单行是否放得下
+watch(
+  [
+    () => info.value?.project,
+    () => target.value?.name,
+    () => target.value?.title,
+    () => target.value?.host,
+    () => target.value?.production,
+    () => conn.value?.connected,
+    () => loadingStatus.value,
+    () => latency.value?.text,
+  ],
+  () => {
+    void nextTick(() => syncCompact(true))
+  },
+  { flush: 'post' },
+)
 </script>
 
 <template>
   <div ref="pageEl" class="page" :class="{ compact }">
-    <div class="head">
+    <div ref="headEl" class="head">
       <!-- 服务器：下拉选择，放在最前面。灯是各台服务器的连接状态（绿：已连接，橙色闪：正在连接） -->
       <el-dropdown v-if="info?.targets.length" trigger="click" placement="bottom-start" class="target-pick" @command="(name: string) => (activeTarget = name)">
         <GlassButton class="target-trigger" aria-label="选择服务器" aria-haspopup="menu">
@@ -2834,6 +2889,10 @@ button.stat:hover {
   .app-controls :deep(.el-icon + span), .history-btn :deep(.el-icon + span) { margin-left: 0; }
   .toolbar-scroll > .app-search { flex-basis: 160px; }
   .deploy-btn { min-width: 108px; padding-inline: 10px; }
+}
+@container workspace (max-width: 720px) {
+  .compact .target-trigger { max-width: 170px; }
+  .compact .head h2 { max-width: 120px; }
 }
 @container workspace (max-width: 620px) {
   .toolbar-scroll { gap: 6px; }
