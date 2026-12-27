@@ -67,15 +67,24 @@ func moveConfigCmd(c *cli, js *ui.JSON, con *ui.Console, fail func(error) int) i
 		}
 	}
 
-	if err := appdir.MoveFile(src, dst); err != nil {
-		return fail(fmt.Errorf("移动 %s 失败：%v", src, err))
-	}
 	res := MovedConfig{From: src, To: dst}
-	if res.DataDir, err = appdir.MoveProject(f.Project, src, dst); err != nil {
-		if appdir.MoveFile(dst, src) == nil {
-			return fail(fmt.Errorf("搬这台电脑上的项目数据失败，配置文件已经放回原处：%v", err))
+	var moved bool
+	var moveErr error
+	res.Tunnels, moveErr = engine.MoveWithSavedTunnels(src, dst, func() error {
+		if err := appdir.MoveFile(src, dst); err != nil {
+			return fmt.Errorf("移动 %s 失败：%w", src, err)
 		}
-		return fail(fmt.Errorf("搬这台电脑上的项目数据失败：%v（配置文件在 %s，数据还在 %s）", err, dst, appdir.ProjectPath(f.Project, src)))
+		if res.DataDir, err = appdir.MoveProject(f.Project, src, dst); err != nil {
+			if appdir.MoveFile(dst, src) == nil {
+				return fmt.Errorf("搬这台电脑上的项目数据失败，配置文件已经放回原处：%w", err)
+			}
+			return fmt.Errorf("搬这台电脑上的项目数据失败：%w（配置文件在 %s，数据还在 %s）", err, dst, appdir.ProjectPath(f.Project, src))
+		}
+		moved = true
+		return nil
+	})
+	if moveErr != nil && !moved {
+		return fail(fmt.Errorf("移动配置和关联隧道规则失败：%w", moveErr))
 	}
 	warn := func(format string, a ...any) {
 		if con != nil {
@@ -105,7 +114,9 @@ func moveConfigCmd(c *cli, js *ui.JSON, con *ui.Console, fail func(error) int) i
 	}
 	res.Convs = ai.RelinkConfig(engine.AIConvDir(), src, dst)
 	res.Tasks = taskhist.RelinkConfig(taskHistoryDir(), src, dst)
-	res.Tunnels = engine.RelinkSavedTunnels(src, dst)
+	if moveErr != nil {
+		return fail(fmt.Errorf("配置文件已移动到 %s，但未能更新指向 %s 的隧道规则，请在隧道管理中重新关联：%w", dst, src, moveErr))
+	}
 
 	if js != nil {
 		return ok0(js, res)

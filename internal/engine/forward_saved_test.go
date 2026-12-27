@@ -1,6 +1,8 @@
 package engine
 
 import (
+	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -189,6 +191,76 @@ func TestSavedTunnelsCRUDValidationAndDedup(t *testing.T) {
 	}
 }
 
+func TestMoveWithSavedTunnels(t *testing.T) {
+	home := setupSavedTunnelHome(t)
+	a, b := filepath.Join(home, "a.yaml"), filepath.Join(home, "b.yaml")
+	if _, err := SaveTunnelPreset(SavedTunnel{Config: a, Target: "prod", Port: 5432}); err != nil {
+		t.Fatal(err)
+	}
+	failed := errors.New("move failed")
+	if n, err := MoveWithSavedTunnels(a, b, func() error {
+		if savedTunnelsMu.TryLock() {
+			savedTunnelsMu.Unlock()
+			t.Fatal("移动操作未持有规则写锁")
+		}
+		return failed
+	}); n != 0 || !errors.Is(err, failed) {
+		t.Fatal(n, err)
+	}
+	if list, err := ListSavedTunnels(a, ""); err != nil || len(list) != 1 {
+		t.Fatal(list, err)
+	}
+	if n, err := MoveWithSavedTunnels(a, b, func() error { return nil }); err != nil || n != 1 {
+		t.Fatal(n, err)
+	}
+	if list, err := ListSavedTunnels(b, ""); err != nil || len(list) != 1 {
+		t.Fatal(list, err)
+	}
+}
+
+func TestSavedTunnelRelinkAliasConflict(t *testing.T) {
+	home := setupSavedTunnelHome(t)
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(home, alias); err != nil {
+		t.Skip(err)
+	}
+	src := filepath.Join(home, "a.yaml")
+	for _, cfg := range []string{src, filepath.Join(alias, "b.yaml")} {
+		if _, err := SaveTunnelPreset(SavedTunnel{Config: cfg, Target: "prod", Port: 5432}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n, err := MoveWithSavedTunnels(src, filepath.Join(home, "b.yaml"), func() error { t.Fatal("不应执行移动"); return nil }); n != 0 || err == nil {
+		t.Fatal(n, err)
+	}
+}
+
+func TestSavedTunnelRelinkRejectsDuplicateRoutes(t *testing.T) {
+	home := setupSavedTunnelHome(t)
+	a, b := filepath.Join(home, "a.yaml"), filepath.Join(home, "b.yaml")
+	for _, cfg := range []string{a, b} {
+		if _, err := SaveTunnelPreset(SavedTunnel{Config: cfg, Target: "prod", Port: 5432, LocalPort: 15432}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := CheckSavedTunnelRelink(a, b); err == nil {
+		t.Fatal("预检漏掉冲突")
+	}
+	if n, err := RelinkSavedTunnels(a, b); err == nil || n != 0 {
+		t.Fatal(n, err)
+	}
+	for _, cfg := range []string{a, b} {
+		list, err := ListSavedTunnels(cfg, "")
+		if err != nil || len(list) != 1 {
+			t.Fatal(list, err)
+		}
+		list[0].Name = "edited"
+		if _, err := SaveTunnelPreset(list[0]); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestSavedTunnelsRelinkAndRemoveForTarget(t *testing.T) {
 	home := setupSavedTunnelHome(t)
 	oldCfg := filepath.Join(home, "old", "ferry.yaml")
@@ -209,7 +281,10 @@ func TestSavedTunnelsRelinkAndRemoveForTarget(t *testing.T) {
 	}
 
 	// 迁移项目配置路径：只迁移 oldCfg 的两条，不影响 connections.yaml
-	moved := RelinkSavedTunnels(oldCfg, newCfg)
+	moved, err := RelinkSavedTunnels(oldCfg, newCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if moved != 2 {
 		t.Fatalf("期望迁移 2 条，实际 %d", moved)
 	}
@@ -265,7 +340,7 @@ func TestForwardPersistentDisablesIdleTimeoutAndExposesStructuredInfo(t *testing
 		t.Fatal("标记 Persistent 的隧道不得因空闲超时被自动回收")
 	}
 	info := persistFwd.info()
-	if info.Host != "127.0.0.1" || info.Port != 3306 || info.Local != 13306 || info.PresetID != "st-abc123" || !info.Persistent {
+	if info.Host != "127.0.0.1" || info.Port != 3306 || info.Local != 13306 || info.RequestedLocalPort != 13306 || info.PresetID != "st-abc123" || !info.Persistent {
 		t.Fatalf("ForwardInfo 缺少结构化字段：%+v", info)
 	}
 }

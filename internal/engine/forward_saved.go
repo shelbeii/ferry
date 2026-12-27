@@ -264,6 +264,23 @@ func withSavedTunnelsLock(write bool, fn func() error) error {
 	return fn()
 }
 
+// 相对路径从子目录返回时，工作目录可能已经展开了软链或 Windows 短路径。
+// 列表和项目移动时比较父目录的实际身份，不扩大删除范围。
+func matchesSavedConfigFilter(saved, filter string) bool {
+	if sameSavedConfigPath(saved, filter) {
+		return true
+	}
+	if !sameSavedConfigPath(filepath.Base(saved), filepath.Base(filter)) {
+		return false
+	}
+	parent, err := os.Stat(filepath.Dir(saved))
+	if err != nil {
+		return false
+	}
+	other, err := os.Stat(filepath.Dir(filter))
+	return err == nil && os.SameFile(parent, other)
+}
+
 // ListSavedTunnels 读取本机已保存的 SSH 隧道规则；可按 config、target 过滤。
 func ListSavedTunnels(configFilter, targetFilter string) ([]SavedTunnel, error) {
 	var out []SavedTunnel
@@ -272,11 +289,11 @@ func ListSavedTunnels(configFilter, targetFilter string) ([]SavedTunnel, error) 
 		if err != nil {
 			return err
 		}
-		cfg := strings.TrimSpace(configFilter)
+		cfg := normSavedConfigPath(configFilter)
 		tgt := strings.TrimSpace(targetFilter)
 		out = make([]SavedTunnel, 0, len(f.Tunnels))
 		for _, item := range f.Tunnels {
-			if cfg != "" && !sameSavedConfigPath(item.Config, cfg) {
+			if cfg != "" && !matchesSavedConfigFilter(item.Config, cfg) {
 				continue
 			}
 			if tgt != "" && item.Target != tgt {
@@ -435,29 +452,71 @@ func RemoveSavedTunnelsForTarget(configPath, target string) (int, error) {
 	return removed, err
 }
 
+// CheckSavedTunnelRelink 在移动配置文件前检查规则冲突。落盘时在写锁内重新检查。
+func CheckSavedTunnelRelink(fromConfig, toConfig string) error {
+	_, err := relinkSavedTunnels(fromConfig, toConfig, false, nil)
+	return err
+}
+
 // RelinkSavedTunnels 将指向旧项目配置文件路径的已保存隧道规则迁移到新路径（ferry move-config 联动）。
-func RelinkSavedTunnels(fromConfig, toConfig string) int {
+func RelinkSavedTunnels(fromConfig, toConfig string) (int, error) {
+	return relinkSavedTunnels(fromConfig, toConfig, true, nil)
+}
+
+// MoveWithSavedTunnels 在同一把写锁内检查冲突、移动项目并更新规则。
+// move 只负责配置和项目数据，不能在回调内再次访问隧道规则。
+func MoveWithSavedTunnels(fromConfig, toConfig string, move func() error) (int, error) {
+	return relinkSavedTunnels(fromConfig, toConfig, true, move)
+}
+
+func relinkSavedTunnels(fromConfig, toConfig string, write bool, move func() error) (int, error) {
 	from := normSavedConfigPath(fromConfig)
 	to := normSavedConfigPath(toConfig)
 	if from == "" || to == "" || sameSavedConfigPath(from, to) {
-		return 0
+		if move != nil {
+			return 0, errors.New("配置路径为空或相同")
+		}
+		return 0, nil
 	}
 	moved := 0
-	_ = withSavedTunnelsLock(true, func() error {
+	err := withSavedTunnelsLock(write, func() error {
 		f, err := readSavedTunnelsLocked()
 		if err != nil {
 			return err
 		}
-		for i := range f.Tunnels {
-			if sameSavedConfigPath(f.Tunnels[i].Config, from) {
-				f.Tunnels[i].Config = to
-				moved++
+		routes := make(map[string]string)
+		for _, rule := range f.Tunnels {
+			if matchesSavedConfigFilter(rule.Config, to) {
+				// 目的目录可能通过软链或 Windows 短路径被引用，比较前统一路径部分。
+				rule.Config = to
+				routes[rule.routeSignature()] = rule.ID
 			}
 		}
-		if moved == 0 {
+		for i := range f.Tunnels {
+			rule := &f.Tunnels[i]
+			if !matchesSavedConfigFilter(rule.Config, from) {
+				continue
+			}
+			rule.Config = to
+			sig := rule.routeSignature()
+			if other, exists := routes[sig]; exists {
+				return fmt.Errorf("隧道规则 %s 与 %s 在新位置指向相同路由，请先编辑或移除重复规则", rule.ID, other)
+			}
+			routes[sig] = rule.ID
+			moved++
+		}
+		if move != nil {
+			if err := move(); err != nil {
+				return err
+			}
+		}
+		if !write || moved == 0 {
 			return nil
 		}
 		return writeSavedTunnelsLocked(f)
 	})
-	return moved
+	if err != nil {
+		return 0, err
+	}
+	return moved, nil
 }
