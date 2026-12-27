@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // AI 助手要你填的密码、账号（ask_secret）：填的值只交给本机的 Ferry，AI 只拿到代号，看不到值。
-import { computed, nextTick, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { Lock } from '@element-plus/icons-vue'
 
 export interface SecretField {
@@ -16,8 +16,8 @@ export interface SecretValue {
   label?: string
 }
 
-const props = defineProps<{ fields: SecretField[]; disabled?: boolean; submitText?: string; cancelText?: string; noRemember?: boolean }>()
-const emit = defineEmits<{ submit: [values: SecretValue[]]; cancel: [] }>()
+const props = defineProps<{ fields: SecretField[]; disabled?: boolean; submitText?: string; cancelText?: string; noRemember?: boolean; escMinimizes?: boolean }>()
+const emit = defineEmits<{ submit: [values: SecretValue[]]; cancel: []; minimize: [] }>()
 
 const values = reactive<Record<string, string>>({})
 const again = reactive<Record<string, string>>({})
@@ -38,21 +38,30 @@ function problem(f: SecretField): string {
 }
 const ok = computed(() => props.fields.every((f) => !problem(f)))
 
+function clearDrafts() {
+  for (const k of Object.keys(values)) values[k] = ''
+  for (const k of Object.keys(again)) again[k] = ''
+}
+
+onBeforeUnmount(clearDrafts)
+
+function onEsc() {
+  if (props.escMinimizes) emit('minimize')
+  else emit('cancel')
+}
+
 function submit() {
   tried.value = true
   if (!ok.value || props.disabled) return
   const out = props.fields.map((f) => ({ name: f.name, value: values[f.name], remember: remember.value, label: f.label }))
   // 交出去后清掉，界面上不留
-  for (const f of props.fields) {
-    values[f.name] = ''
-    again[f.name] = ''
-  }
+  clearDrafts()
   emit('submit', out)
 }
 </script>
 
 <template>
-  <form ref="formEl" class="secret-form" autocomplete="off" @submit.prevent="submit" @keydown.esc.stop.prevent="emit('cancel')">
+  <form ref="formEl" class="secret-form" autocomplete="off" @submit.prevent="submit" @keydown.esc.stop.prevent="onEsc">
     <div class="muted small tip"><el-icon><Lock /></el-icon>填的内容只交给这台电脑上的 Ferry，执行时才用上；AI 只拿到代号，看不到内容</div>
     <div v-for="f in fields" :key="f.name" class="row">
       <label class="lbl small">{{ f.label }}</label>

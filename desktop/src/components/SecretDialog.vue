@@ -1,13 +1,17 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
+import { Minus } from '@element-plus/icons-vue'
 import { call, clearSessionCredential, setOneShotCredential, setSessionCredential, type ErrorDetail } from '../ferry'
 import { useInteractionScope } from '../interactionScope'
+import { removeDockPrompt, upsertDockPrompt } from '../pendingPrompts'
 
 const props = defineProps<{ detail: ErrorDetail; config: string }>()
 const emit = defineEmits<{ close: []; done: [] }>()
 
+const DOCK_ID = 'ssh-secret-dialog'
 const visible = ref(true)
+const minimized = ref(false)
 const captureContext = useInteractionScope(() => visible.value)
 const value = ref('')
 const remember = ref(false)
@@ -20,6 +24,50 @@ const isSudo = computed(() => props.detail.kind.startsWith('sudo-'))
 const isMFA = computed(() => props.detail.kind.startsWith('mfa-'))
 const rejected = computed(() => props.detail.kind.endsWith('-rejected'))
 const title = computed(() => isMFA.value ? '二次验证（MFA / TOTP）' : isSudo.value ? 'sudo 密码' : isPassphrase.value ? '私钥密码' : '服务器登录密码')
+
+function minimize() {
+  if (saving.value || settled || !visible.value) return
+  minimized.value = true
+}
+
+function restore() {
+  minimized.value = false
+  removeDockPrompt(DOCK_ID)
+}
+
+watch([minimized, visible], ([isMin, isVis]) => {
+  if (isMin && isVis && !settled) {
+    upsertDockPrompt({
+      id: DOCK_ID,
+      kind: 'ssh-secret',
+      badge: '凭据输入',
+      title: `${title.value}${props.detail.target ? ' · ' + props.detail.target : ''}`,
+      subtitle: props.detail.prompt,
+      previewTitle: title.value,
+      previewLines: props.detail.prompt ? [props.detail.prompt] : undefined,
+      onRestore: restore,
+    })
+  } else {
+    removeDockPrompt(DOCK_ID)
+  }
+})
+
+onBeforeUnmount(() => {
+  value.value = ''
+  removeDockPrompt(DOCK_ID)
+})
+
+function onDialogModelUpdate(v: boolean) {
+  if (!v && !minimized.value) visible.value = false
+}
+
+function onDialogClosed() {
+  if (!minimized.value) {
+    value.value = ''
+    removeDockPrompt(DOCK_ID)
+    emit('close')
+  }
+}
 
 async function submit() {
   if (!value.value || saving.value || settled || !visible.value) return
@@ -46,6 +94,9 @@ async function submit() {
       setSessionCredential(detail.env, secret)
     }
     settled = true
+    value.value = ''
+    minimized.value = false
+    removeDockPrompt(DOCK_ID)
     visible.value = false
     emit('done')
   } catch (e) {
@@ -57,7 +108,16 @@ async function submit() {
 </script>
 
 <template>
-  <el-dialog v-model="visible" :title="title" width="520px" append-to-body :before-close="(done: () => void) => { if (!saving) done() }" @closed="emit('close')">
+  <el-dialog
+    :model-value="visible && !minimized"
+    :title="title"
+    width="520px"
+    class="ferry-prompt-modal"
+    append-to-body
+    :before-close="(done: () => void) => { if (!saving) done() }"
+    @update:model-value="onDialogModelUpdate"
+    @closed="onDialogClosed"
+  >
     <el-alert
       v-if="rejected"
       type="error"
@@ -74,6 +134,7 @@ async function submit() {
     </p>
     <el-alert v-if="error" type="error" :title="error" :closable="false" show-icon />
     <template #footer>
+      <el-button :icon="Minus" :disabled="saving" title="暂时收起到顶部悬浮条，去 Ferry 中查看或复制密码后再回来填" @click="minimize">暂时收起</el-button>
       <el-button :disabled="saving" @click="visible = false">取消</el-button>
       <el-button type="primary" :disabled="!value" :loading="saving" @click="submit">确定并重试</el-button>
     </template>

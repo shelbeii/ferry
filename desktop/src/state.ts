@@ -16,6 +16,7 @@ import { syncAppIcon, syncFavicon, waitForAppIcon } from './appIcon'
 import { currentResolvedTheme, isDarkTheme, isThemeSetting, resolveTheme, themeDef, type ResolvedTheme } from './theme'
 import { normalizeAiStreamEffect } from './aiStreamEffect'
 import type { CustomInstallDraft } from './customInstall'
+import { dismissTaskPrompts, enqueueRolloutContinue, isContinueDialogMounted } from './pendingPrompts'
 
 // ---------------------------------------------------------------- 设置
 
@@ -407,6 +408,8 @@ export function startTask(
   const hid = now.toString(36) + '-' + Math.random().toString(36).slice(2, 8)
   const task = reactive<Task>({ id: nextId++, hid, title, operation, sqlFile: args[0] === 'db' && args[1] === 'import-sql', status: 'running', lines: [], startedAt: now, lastAt: now, step: { text: '启动 ferry', at: now } }) as Task
   if (operation === 'deploy') task.targetStates = args[1].split(',').filter(Boolean).map(target => ({ target, phase: 'pending' }))
+  let killDelivered = false
+  let pendingAnswer: boolean | undefined
   let snapshotQueued = false
   let sample: { t: number; done: number } | undefined
   let lineBuf: FerryLine[] = []
@@ -476,12 +479,17 @@ export function startTask(
         return
       }
       if (l.kind === 'ask') {
+        if (task.status !== 'running' || killDelivered) return
         flushBufferedLines()
         // 部署中途问用户（先发的已上线，继续部署剩下的？）：弹窗，回答交回 ferry
         pushLine(task, { ...l, kind: 'warn' })
         task.step = { text: '等你确认：继续部署剩下的？', at: t }
         notifyUser(`${title}：等你确认`, l.msg ?? '', true)
-        askContinue(l.msg ?? '').then((yes) => run.answer?.(yes))
+        askContinue(l.msg ?? '', task.id).then((yes) => {
+          if (task.status !== 'running' || killDelivered) return
+          if (task.canceling) pendingAnswer = yes
+          else run.answer?.(yes)
+        })
         return
       }
       // 普通高频构建/信息输出按 32ms 微批合并入列，减少千行刷屏时的响应式重绘；步骤、告警、错误与服务端事件立即冲刷保序
@@ -513,20 +521,29 @@ export function startTask(
     },
     args[0] === 'software' && args[1] === 'install' ? { FERRY_TASK_ID: hid, ...env } : env,
   )
-  let killDelivered = false
   task.kill = async () => {
     if (task.canceling || task.status !== 'running') return
     task.canceling = true
     const previousStep = task.step
     task.step = { text: '正在取消任务…', at: Date.now() }
     saveTask(task)
+    const markDelivered = () => {
+      if (killDelivered) return
+      killDelivered = true
+      pendingAnswer = undefined
+      dismissTaskPrompts(task.id)
+    }
     try {
-      await run.kill('report-failure')
-      if (!run.wasCancelDelivered || run.wasCancelDelivered()) killDelivered = true
+      await run.kill('report-failure', markDelivered)
+      if (!run.wasCancelDelivered || run.wasCancelDelivered()) markDelivered()
     } catch (e) {
       if (task.status === 'running') {
         task.canceling = false
         task.step = previousStep
+        if (pendingAnswer !== undefined) {
+          run.answer?.(pendingAnswer)
+          pendingAnswer = undefined
+        }
         saveTask(task)
       }
       throw e
@@ -574,6 +591,7 @@ export function startTask(
       r.error = `SQL 文件部分失败，共 ${failures} 条出错，请核对提交状态`
     }
     task.status = r.ok ? 'ok' : 'failed'
+    dismissTaskPrompts(task.id)
     task.error = r.error
     task.detail = r.detail
     task.data = r.data
@@ -628,8 +646,11 @@ export function startTask(
   return task
 }
 
-/** 部署中途问要不要继续（先发的已上线）：继续 / 停下 */
-export async function askContinue(msg: string): Promise<boolean> {
+/** 部署中途问要不要继续（先发的已上线）：继续 / 停下；桌面端挂载 ContinueDialog 时支持暂时收起去查看日志。 */
+export async function askContinue(msg: string, taskId?: number): Promise<boolean> {
+  if (isContinueDialogMounted()) {
+    return enqueueRolloutContinue(msg, taskId)
+  }
   try {
     await ElMessageBox.confirm(msg, '继续部署？', {
       type: 'warning',

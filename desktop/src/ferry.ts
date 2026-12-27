@@ -165,7 +165,7 @@ export interface FerryResult<T> {
 
 export interface Running<T> {
   done: Promise<FerryResult<T>>
-  kill: (mode?: 'report-failure') => Promise<void>
+  kill: (mode?: 'report-failure', onDelivered?: () => void) => Promise<void>
   /** 取消请求是否已经送达后台进程（早于 kill() 的 5s 退出宽限生效） */
   wasCancelDelivered?: () => boolean
   /** 回答中途的提问（输出里 kind=ask 的行，如「先发的已上线，继续部署剩下的？」） */
@@ -358,10 +358,10 @@ export function ferry<T = unknown>(args: string[], onLine?: (l: FerryLine) => vo
   return {
     done,
     wasCancelDelivered: () => killed || !!proc.wasCancelDelivered?.(),
-    kill: async mode => {
+    kill: async (mode, onDelivered) => {
       if (exited || result) return
       let err: unknown
-      const p = proc.kill(mode).then(
+      const p = (onDelivered ? proc.kill(mode, onDelivered) : proc.kill(mode)).then(
         (ok) => {
           const delivered = ok !== false
           if (delivered) killed = true
@@ -398,10 +398,10 @@ export function ferryRaw(args: string[], onLine: (line: string) => void): Runnin
   return {
     done,
     wasCancelDelivered: () => killed || !!proc.wasCancelDelivered?.(),
-    kill: async mode => {
+    kill: async (mode, onDelivered) => {
       if (exited) return
       let err: unknown
-      const p = proc.kill(mode).then(
+      const p = (onDelivered ? proc.kill(mode, onDelivered) : proc.kill(mode)).then(
         (ok) => {
           const delivered = ok !== false
           if (delivered) killed = true

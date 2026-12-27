@@ -15,7 +15,7 @@ export interface Proc {
   /** 命令结束，返回退出码 */
   done: Promise<number | null>
   /** 发送取消信号；若进程在此之前已结束或未能送达则返回 false（兼容旧 mock 的 void 返回值）。 */
-  kill: (mode?: 'report-failure') => Promise<boolean | void>
+  kill: (mode?: 'report-failure', onDelivered?: () => void) => Promise<boolean | void>
   /** 取消帧是否已在进程退出前送达后台（用于避免快速退出导致 done 先于 kill() 5s 宽限返回）。 */
   wasCancelDelivered?: () => boolean
   /** 终端请求的其他操作：input（键盘输入）、resize（窗口大小）、flow（暂停 / 继续输出） */
@@ -50,7 +50,7 @@ export function spawnFerry(
   return {
     done,
     wasCancelDelivered: () => cancelDelivered,
-    kill: async mode => {
+    kill: async (mode, onDelivered) => {
       if (!pending.has(id)) return false
       try {
         await srv.send({ id, op: 'cancel' })
@@ -60,6 +60,7 @@ export function spawnFerry(
         return false
       }
       cancelDelivered = true
+      onDelivered?.()
       // 等它收尾（关闭这次操作的远程命令、上传或构建），最多 5 秒
       await Promise.race([done, new Promise((r) => setTimeout(r, 5000))])
       return true

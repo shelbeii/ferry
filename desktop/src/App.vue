@@ -2,7 +2,7 @@
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { pickConfig, pickSaveFile } from './platform'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Plus, Delete, List, Setting, Monitor, Fold, Expand, FolderOpened, MoreFilled, EditPen, SwitchButton, Search, Compass, Coin, Download, Odometer, Share } from '@element-plus/icons-vue'
+import { Plus, Delete, List, Setting, Monitor, Fold, Expand, FolderOpened, MoreFilled, EditPen, SwitchButton, Search, Compass, Coin, Download, Odometer, Share, Bell } from '@element-plus/icons-vue'
 import { ask } from '@tauri-apps/plugin-dialog'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { isTauri } from './platform'
@@ -22,6 +22,9 @@ import { activeSpeedTarget, speedTestDialog } from './speedtest'
 import { initTunnels, openTunnelDrawer, refreshSavedTunnels, resetAutoStartForServer, runningTunnelCount, tunnelDrawerOpen } from './tunnels'
 import { openUpdateDialog, startAutoCheck, updater } from './update'
 import { notifyLayoutChanged } from './glass/runtime'
+import { dockHasDanger, dockPrimaryPrompt, dockTotalCount, hasDockPrompts, restoreDockPrompt } from './pendingPrompts'
+import PendingPromptDock from './components/PendingPromptDock.vue'
+import ContinueDialog from './components/ContinueDialog.vue'
 
 // 用到时才加载（编辑器、终端、AI 助手和各个对话框不放进启动时加载的代码里；主项目工作台在首帧壳层挂载后与读取设置并行预热）
 const loadProjectView = () => import('./components/ProjectView.vue')
@@ -119,7 +122,18 @@ onBeforeUnmount(() => window.removeEventListener('keydown', focusNavigation))
 const matchingProjects = computed(() => projects.value.filter((p) => `${p.name} ${p.path}`.toLowerCase().includes(navigationQuery.value.trim().toLowerCase())))
 const matchingConnections = computed(() => connections.value.filter((c) => `${c.title} ${c.host} ${c.user}`.toLowerCase().includes(navigationQuery.value.trim().toLowerCase())))
 const paletteItems = computed<PaletteItem[]>(() => {
-  const items: PaletteItem[] = [
+  const items: PaletteItem[] = []
+  if (hasDockPrompts.value && dockPrimaryPrompt.value) {
+    items.push({
+      id: 'act-restore-prompt',
+      kind: 'action',
+      title: `展开待处理弹窗：${dockPrimaryPrompt.value.title}`,
+      subtitle: dockTotalCount.value > 1 ? `当前共有 ${dockTotalCount.value} 个已收起的确认或输入请求` : '恢复刚才暂时收起的确认或输入弹窗',
+      keywords: 'mcp approval prompt secret confirm huifu zhankai daichuli',
+      run: () => { restoreDockPrompt() },
+    })
+  }
+  items.push(
     {
       id: 'act-overview',
       kind: 'action',
@@ -128,7 +142,7 @@ const paletteItems = computed<PaletteItem[]>(() => {
       keywords: 'overview dashboard zonglan fleet',
       run: () => void selectProject(OVERVIEW_PATH),
     },
-  ]
+  )
   const speedTarget = currentConn.value
     ? { config: connPath.value, target: currentConn.value.name, title: currentConn.value.title }
     : current.value && activeSpeedTarget.value?.config === current.value.path
@@ -498,6 +512,24 @@ async function moveConfig(path: string) {
           <el-icon :size="18"><Compass /></el-icon>
         </button>
       </el-tooltip>
+      <el-tooltip
+        v-if="hasDockPrompts && dockPrimaryPrompt"
+        :show-after="HOVER_DELAY"
+        :trigger-keys="[]"
+        :content="`待处理（${dockTotalCount}）：${dockPrimaryPrompt.title}，点击展开`"
+        placement="right"
+      >
+        <button
+          class="rail-btn rail-pending"
+          :class="{ danger: dockHasDanger }"
+          aria-label="展开已收起的待处理弹窗"
+          @click="restoreDockPrompt()"
+        >
+          <el-badge :value="dockTotalCount" :type="dockHasDanger ? 'danger' : 'warning'" class="rail-badge">
+            <el-icon :size="18"><Bell /></el-icon>
+          </el-badge>
+        </button>
+      </el-tooltip>
       <el-tooltip :show-after="HOVER_DELAY" :trigger-keys="[]" :content="running ? `任务：${running} 个进行中` : '任务'" placement="right">
         <button class="rail-btn" aria-label="任务" @click="drawerOpen = true">
           <el-badge :value="running" :hidden="running === 0" type="primary" class="rail-badge">
@@ -685,6 +717,8 @@ async function moveConfig(path: string) {
     <DbDrawer v-if="dbUsed" :side="sideWidth" />
     <TerminalHost v-if="terminalUsed" />
     <McpApprovals />
+    <ContinueDialog />
+    <PendingPromptDock />
     <SettingsDialog v-if="settingsOpen" @close="settingsOpen = false" />
     <WelcomeSetupDialog v-if="onboardingOpen" :revisit="onboardingOpen === 'revisit'" @close="onboardingOpen = false" />
     <UpdateDialog v-if="updater.dialog" />
@@ -793,6 +827,12 @@ async function moveConfig(path: string) {
 }
 .rail-update {
   color: var(--el-color-primary);
+}
+.rail-pending {
+  color: var(--el-color-warning-dark-2, var(--el-color-warning));
+}
+.rail-pending.danger {
+  color: var(--el-color-danger);
 }
 .rail-gap {
   flex: 1;

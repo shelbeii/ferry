@@ -756,6 +756,8 @@ html.cg-on .el-message {
 }
 html.cg-on .el-message .el-message__content { color: var(--el-text-color-primary); font-weight: 500; }
 html.cg-on .el-message .el-message__badge { display: none; }
+/* 顶部悬浮待处理胶囊（PendingPromptDock）展开时，ElMessage 向下错开避免互相重叠 */
+html.ferry-dock-open .el-message { margin-top: 44px; }
 html.cg-on .el-message-fade-enter-from,
 html.cg-on .el-message-fade-leave-to { opacity: 0; transform: translate(-50%, -14px) scale(.86); }
 html.dark.cg-on .el-message {

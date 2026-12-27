@@ -1,16 +1,20 @@
 <script setup lang="ts">
 import LoadingBlock from './LoadingBlock.vue'
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
+import { Minus } from '@element-plus/icons-vue'
 import { call, type HostKey } from '../ferry'
 import { readCall, ReadCanceled, useReadRequests } from '../readRequests'
 import { useInteractionScope } from '../interactionScope'
+import { removeDockPrompt, upsertDockPrompt } from '../pendingPrompts'
 
 // retrying：记录后会自动接着执行刚才的操作
 const props = defineProps<{ config: string; target: string; retrying?: boolean }>()
 const emit = defineEmits<{ close: []; trusted: [] }>()
 
+const DOCK_ID = 'host-trust-dialog'
 const visible = ref(true)
+const minimized = ref(false)
 const captureContext = useInteractionScope(() => visible.value)
 const reads = useReadRequests()
 const loading = ref(true)
@@ -59,13 +63,66 @@ async function trust() {
   }
 }
 
+function minimize() {
+  if (saving.value || !visible.value) return
+  minimized.value = true
+}
+
+function restore() {
+  minimized.value = false
+  removeDockPrompt(DOCK_ID)
+}
+
+watch([minimized, visible, key], ([isMin, isVis, k]) => {
+  if (isMin && isVis) {
+    upsertDockPrompt({
+      id: DOCK_ID,
+      kind: 'host-trust',
+      badge: '主机公钥',
+      title: `核对主机公钥：${props.target}`,
+      subtitle: k ? `${k.host}:${k.port} · ${k.type}` : '正在读取主机公钥指纹…',
+      danger: k?.state === 'mismatch',
+      previewTitle: `主机公钥：${props.target}`,
+      previewLines: k ? [`${k.type}  ${k.fingerprint}`] : undefined,
+      previewCopyText: k?.fingerprint,
+      onRestore: restore,
+    })
+  } else {
+    removeDockPrompt(DOCK_ID)
+  }
+})
+
+onBeforeUnmount(() => removeDockPrompt(DOCK_ID))
+
 function close() {
+  minimized.value = false
+  removeDockPrompt(DOCK_ID)
   visible.value = false
+}
+
+function onDialogModelUpdate(v: boolean) {
+  if (!v && !minimized.value) close()
+}
+
+function onDialogClosed() {
+  if (!minimized.value) {
+    removeDockPrompt(DOCK_ID)
+    emit('close')
+  }
 }
 </script>
 
 <template>
-  <el-dialog v-model="visible" :title="`核对主机公钥：${target}`" width="620px" append-to-body :before-close="(done: () => void) => { if (!saving) done() }" @closed="emit('close')">
+  <el-dialog
+    :model-value="visible && !minimized"
+    :title="`核对主机公钥：${target}`"
+    width="620px"
+    class="ferry-prompt-modal"
+    append-to-body
+    :before-close="(done: () => void) => { if (!saving) done() }"
+    @update:model-value="onDialogModelUpdate"
+    @closed="onDialogClosed"
+  >
     <div class="body">
       <LoadingBlock v-if="loading" :text="`正在连接 ${target}，读取主机公钥…`" :rows="3" min-height="140px" />
       <el-alert v-if="error" type="error" :title="error" :closable="false" show-icon />
@@ -87,6 +144,7 @@ function close() {
       </template>
     </div>
     <template #footer>
+      <el-button :icon="Minus" :disabled="saving" title="暂时收起到顶部悬浮条，去终端或面板核对指纹后再回来" @click="minimize">暂时收起</el-button>
       <el-button :disabled="saving" @click="close">取消</el-button>
       <el-button type="primary" :disabled="!key || key.state !== 'unknown'" :loading="saving" @click="trust">指纹一致，记录</el-button>
     </template>

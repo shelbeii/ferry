@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { Minus } from '@element-plus/icons-vue'
 import { appSecretBlocksDeployment, appSecretStatus, call, type AppSecretStatus, type TeamSecretsStatus } from '../ferry'
 import { startTask } from '../state'
 import { useCascade } from '../cascade'
+import { removeDockPrompt, upsertDockPrompt } from '../pendingPrompts'
 
 const props = defineProps<{
   config: string
@@ -14,7 +16,9 @@ const props = defineProps<{
   canRetry?: boolean
 }>()
 const emit = defineEmits<{ close: []; changed: [rows: AppSecretStatus[]]; pushed: []; retry: [] }>()
+const DOCK_ID = 'app-secrets-dialog'
 const visible = ref(true)
+const minimized = ref(false)
 const loading = ref(false)
 const saving = ref(false)
 const error = ref('')
@@ -152,8 +156,48 @@ async function push() {
   })
 }
 
+function minimize() {
+  if (saving.value || !visible.value) return
+  minimized.value = true
+}
+
+function restore() {
+  minimized.value = false
+  removeDockPrompt(DOCK_ID)
+}
+
+watch([minimized, visible], ([isMin, isVis]) => {
+  if (isMin && isVis) {
+    upsertDockPrompt({
+      id: DOCK_ID,
+      kind: 'app-secrets',
+      badge: '应用密钥',
+      title: `应用密钥（${props.target}）`,
+      subtitle: props.apps.join('、'),
+      onRestore: restore,
+    })
+  } else {
+    removeDockPrompt(DOCK_ID)
+  }
+})
+
+function onDialogModelUpdate(v: boolean) {
+  if (!v && !minimized.value) visible.value = false
+}
+
+function onDialogClosed() {
+  if (!minimized.value) {
+    removeDockPrompt(DOCK_ID)
+    emit('close')
+  }
+}
+
 onMounted(load)
-onBeforeUnmount(() => { disposed = true; value.value = '' })
+onBeforeUnmount(() => {
+  disposed = true
+  value.value = ''
+  removeDockPrompt(DOCK_ID)
+})
 const tableWrap = ref<HTMLElement>()
 const cascade = useCascade(tableWrap, '.el-table__body tbody > tr.el-table__row')
 watch(
@@ -166,8 +210,17 @@ watch(
 </script>
 
 <template>
-  <el-dialog v-model="visible" :title="`应用密钥（${target}）`" width="min(680px, 94vw)" append-to-body
-    :close-on-click-modal="false" :before-close="(done: () => void) => { if (!saving) done() }" @closed="emit('close')">
+  <el-dialog
+    :model-value="visible && !minimized"
+    :title="`应用密钥（${target}）`"
+    width="min(680px, 94vw)"
+    class="ferry-prompt-modal"
+    append-to-body
+    :close-on-click-modal="false"
+    :before-close="(done: () => void) => { if (!saving) done() }"
+    @update:model-value="onDialogModelUpdate"
+    @closed="onDialogClosed"
+  >
     <el-alert v-if="error" :title="error" type="error" show-icon :closable="false" />
     <details v-if="team?.path" class="team-secrets" :open="teamExpanded"
       @toggle="teamExpanded = ($event.currentTarget as HTMLDetailsElement).open">
@@ -238,9 +291,10 @@ watch(
           :disabled="loading || saving || !rows.length || requiredMissing || !!selection" @click="push">
           {{ restart ? '只更新密钥并重启' : '只更新密钥' }}
         </el-button>
+        <el-button :icon="Minus" :disabled="saving" title="暂时收起到顶部悬浮条，去查看或复制密钥后再回来填" @click="minimize">暂时收起</el-button>
         <el-button v-if="canRetry" type="primary" :disabled="loading || saving || !!error || requiredMissing || !!selection"
-          @click="emit('retry'); visible = false">继续</el-button>
-        <el-button :disabled="saving" @click="visible = false">关闭</el-button>
+          @click="minimized = false; removeDockPrompt(DOCK_ID); emit('retry'); visible = false">继续</el-button>
+        <el-button :disabled="saving" @click="minimized = false; removeDockPrompt(DOCK_ID); visible = false">关闭</el-button>
       </div>
     </template>
   </el-dialog>
