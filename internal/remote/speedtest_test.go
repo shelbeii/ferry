@@ -152,6 +152,14 @@ func (c *rstCountingConn) Read(p []byte) (int, error) {
 	return n, err
 }
 
+func (c *rstCountingConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if isTCPResetErr(err) {
+		c.rsts.Add(1)
+	}
+	return n, err
+}
+
 // startTrackingSFTPServer 启动可观测服务端连接/SFTP 生命周期与 TCP RST 的回环测试服务。
 func startTrackingSFTPServer(t *testing.T, oneWayDelay time.Duration, perConnBW float64) (srv *testSFTPServer, activeConns, activeSFTP, rstCount *atomic.Int32) {
 	t.Helper()

@@ -123,11 +123,13 @@ type Client struct {
 }
 
 // activityConn 包装底层 net.Conn，在真实读到服务器字节时记录最近入站时间戳，
-// 供探活区分“慢速链路拥塞排队”与“半开黑洞完全无回包”，并在优雅半关闭后屏蔽迟到写包防止 mux 触发 RST。
+// 供探活区分“慢速链路拥塞排队”与“半开黑洞完全无回包”，并在优雅半关闭后屏蔽迟到写包及提前 Close fd 防止内核触发 RST。
 type activityConn struct {
 	net.Conn
 	rxAt        *atomic.Int64
 	writeClosed atomic.Bool
+	deferClose  atomic.Bool
+	closed      atomic.Bool
 }
 
 func (a *activityConn) Read(p []byte) (int, error) {
@@ -147,6 +149,26 @@ func (a *activityConn) Write(p []byte) (int, error) {
 		return len(p), nil
 	}
 	return n, err
+}
+
+func (a *activityConn) Close() error {
+	if a.deferClose.Load() && !a.closed.Load() {
+		return nil
+	}
+	a.closed.Store(true)
+	return a.Conn.Close()
+}
+
+func (a *activityConn) enableDeferClose() {
+	if !a.closed.Load() {
+		a.deferClose.Store(true)
+	}
+}
+
+func (a *activityConn) forceClose() error {
+	a.closed.Store(true)
+	a.deferClose.Store(false)
+	return a.Conn.Close()
 }
 
 func (a *activityConn) CloseWrite() error {
@@ -170,6 +192,40 @@ func (a *activityConn) tcpConn() *net.TCPConn {
 	}
 	tc, _ := a.Conn.(*net.TCPConn)
 	return tc
+}
+
+// drainAndCloseTCP 在已发送 TCP FIN（CloseWrite）的前提下，异步排空对端尚未读完的入站字节直至 EOF 再真正关闭 fd，
+// 避免内核因接收缓冲残留未读数据或在已关闭套接字上收到延迟回包而向服务端回复 TCP RST。
+func drainAndCloseTCP(transport *activityConn, waitDone <-chan struct{}, maxWait time.Duration) {
+	if transport == nil {
+		return
+	}
+	tc := transport.tcpConn()
+	if tc == nil {
+		_ = transport.forceClose()
+		return
+	}
+	transport.enableDeferClose()
+	_ = transport.CloseWrite()
+	safe.Go("优雅排空关闭 TCP 连接", func() {
+		deadline := time.Now().Add(maxWait)
+		timedOut := false
+		if waitDone != nil {
+			_ = tc.SetReadDeadline(deadline)
+			timer := time.NewTimer(maxWait)
+			select {
+			case <-waitDone:
+				timer.Stop()
+			case <-timer.C:
+				timedOut = true
+			}
+		}
+		if !timedOut {
+			_ = tc.SetReadDeadline(deadline)
+			_, _ = io.Copy(io.Discard, tc)
+		}
+		_ = transport.forceClose()
+	})
 }
 
 // markOK 刚和服务器一来一回过：连接是通的。
@@ -461,6 +517,7 @@ func dialSSHTransport(ctx context.Context, addr string, cfg *ssh.ClientConfig, h
 		return nil, nil, err
 	}
 	tc, isTCP := nc.(*net.TCPConn)
+	transport := &activityConn{Conn: nc, rxAt: rxAt}
 	var (
 		cancelMu       sync.Mutex
 		handshakeEnded bool
@@ -479,19 +536,21 @@ func dialSSHTransport(ctx context.Context, addr string, cfg *ssh.ClientConfig, h
 			hd.cancel()
 		}
 		cancelMu.Unlock()
-		// 仅对支持可靠 SetDeadline + CloseWrite 的原生 TCP 连接执行半关闭 FIN，
+		// 仅对支持可靠 CloseWrite + SetDeadline 的原生 TCP 连接执行半关闭 FIN：
+		// 先 enableDeferClose 屏蔽 ssh.NewClientConn 失败返回前内部触发的 c.Close()，再 CloseWrite 发 FIN 并设截止时间唤醒握手；
 		// 跳板机 *ssh.chanConn 的 SetDeadline 为 no-op，必须直接 Close 才能立即唤醒阻塞握手。
 		if isTCP {
-			if derr := tc.SetDeadline(time.Now()); derr == nil && tc.CloseWrite() == nil {
+			transport.enableDeferClose()
+			if transport.CloseWrite() == nil && tc.SetDeadline(time.Now()) == nil {
 				return
 			}
+			transport.deferClose.Store(false)
 		}
-		_ = nc.Close()
+		_ = transport.forceClose()
 	})
 	if hd != nil {
 		hd.start(nc)
 	}
-	transport := &activityConn{Conn: nc, rxAt: rxAt}
 	sc, chans, reqs, err := ssh.NewClientConn(transport, addr, cfg)
 
 	cancelMu.Lock()
@@ -503,22 +562,35 @@ func dialSSHTransport(ctx context.Context, addr string, cfg *ssh.ClientConfig, h
 	}
 
 	if err != nil {
-		if ctx.Err() != nil && isTCP {
-			_ = tc.CloseWrite()
-			safe.Go("优雅关闭已取消的 SSH 握手连接", func() {
-				_ = tc.SetReadDeadline(time.Now().Add(2 * time.Second))
-				_, _ = io.Copy(io.Discard, tc)
-				_ = tc.Close()
-			})
+		if (wasCanceled || ctx.Err() != nil) && isTCP {
+			if hd != nil {
+				hd.cancel()
+			}
+			drainAndCloseTCP(transport, nil, gracefulCloseWait)
 			return nil, nil, err
 		}
-		_ = nc.Close()
+		_ = transport.forceClose()
 		return nil, nil, err
 	}
 	if wasCanceled || ctx.Err() != nil {
 		// AfterFunc 在握手完成边界已关闭或半关闭了连接，绝不能把残损连接交回调用方。
+		if hd != nil {
+			hd.cancel()
+		}
+		if isTCP {
+			transport.enableDeferClose()
+			_ = transport.CloseWrite()
+			sshClient := ssh.NewClient(sc, chans, reqs)
+			waitDone := make(chan struct{})
+			safe.Go("等待已取消的新建 SSH 连接退出", func() {
+				_ = sshClient.Wait()
+				close(waitDone)
+			})
+			drainAndCloseTCP(transport, waitDone, gracefulCloseWait)
+			return nil, nil, ErrCanceled
+		}
 		_ = sc.Close()
-		_ = nc.Close()
+		_ = transport.forceClose()
 		return nil, nil, ErrCanceled
 	}
 	if hd != nil {
@@ -682,10 +754,13 @@ func (c *Client) Abort() {
 			if tc := ac.tcpConn(); tc != nil {
 				_ = tc.SetLinger(0)
 			}
-		} else if tc, ok := c.rawConn.(*net.TCPConn); ok {
-			_ = tc.SetLinger(0)
+			_ = ac.forceClose()
+		} else {
+			if tc, ok := c.rawConn.(*net.TCPConn); ok {
+				_ = tc.SetLinger(0)
+			}
+			_ = c.rawConn.Close()
 		}
-		_ = c.rawConn.Close()
 	}
 	c.Close()
 }
@@ -875,10 +950,18 @@ func (c *Client) Close() error {
 	c.sftpOpen = nil
 	c.sftpMu.Unlock()
 	// 优雅关闭时先调用 CloseWrite() 发送可靠可重传的 TCP FIN / CHANNEL_EOF，并置位 writeClosed 屏蔽后续
-	// SSH_MSG_CHANNEL_CLOSE 写操作，避免 mux.loop() 因 EPIPE 提前 close(fd) 在仍有未读 SFTP ACK 时触发 TCP RST。
+	// SSH_MSG_CHANNEL_CLOSE 写操作，同时用 deferClose 防止 mux.loop() 在未读到 TCP EOF 前提前 close(fd) 触发 TCP RST。
 	halfClosed := false
+	ac, _ := c.rawConn.(*activityConn)
 	if !c.aborted.Load() && c.ssh != nil && c.waitDone != nil {
-		if cw, ok := c.rawConn.(interface{ CloseWrite() error }); ok && cw.CloseWrite() == nil {
+		if ac != nil && ac.tcpConn() != nil {
+			ac.enableDeferClose()
+			if ac.CloseWrite() == nil {
+				halfClosed = true
+			} else {
+				ac.deferClose.Store(false)
+			}
+		} else if cw, ok := c.rawConn.(interface{ CloseWrite() error }); ok && cw.CloseWrite() == nil {
 			halfClosed = true
 		}
 	}
@@ -903,19 +986,44 @@ func (c *Client) Close() error {
 		if halfClosed && !c.aborted.Load() && c.ssh != nil && c.waitDone != nil {
 			waitDone := c.waitDone
 			sshClient := c.ssh
-			safe.Go("优雅关闭 SSH 连接", func() {
-				timer := time.NewTimer(gracefulCloseWait)
-				defer timer.Stop()
-				select {
-				case <-waitDone:
-				case <-timer.C:
-				}
-				_ = sshClient.Close()
-			})
+			if ac != nil && ac.tcpConn() != nil {
+				safe.Go("优雅关闭 SSH 连接", func() {
+					deadline := time.Now().Add(gracefulCloseWait)
+					timer := time.NewTimer(gracefulCloseWait)
+					timedOut := false
+					select {
+					case <-waitDone:
+						timer.Stop()
+					case <-timer.C:
+						timedOut = true
+					}
+					if !timedOut && !c.aborted.Load() {
+						if tc := ac.tcpConn(); tc != nil {
+							_ = tc.SetReadDeadline(deadline)
+							_, _ = io.Copy(io.Discard, tc)
+						}
+					}
+					_ = ac.forceClose()
+					_ = sshClient.Close()
+				})
+			} else {
+				safe.Go("优雅关闭 SSH 连接", func() {
+					timer := time.NewTimer(gracefulCloseWait)
+					defer timer.Stop()
+					select {
+					case <-waitDone:
+					case <-timer.C:
+					}
+					_ = sshClient.Close()
+				})
+			}
 			if c.jump != nil {
 				_ = c.jump.Close()
 			}
 			return
+		}
+		if ac != nil {
+			_ = ac.forceClose()
 		}
 		if c.ssh != nil {
 			closeErr = c.ssh.Close()

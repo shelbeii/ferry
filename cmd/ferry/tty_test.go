@@ -37,6 +37,23 @@ type collect struct {
 func (c *collect) add(s string) { c.mu.Lock(); c.out = append(c.out, s); c.mu.Unlock() }
 func (c *collect) all() string  { c.mu.Lock(); defer c.mu.Unlock(); return strings.Join(c.out, "") }
 func (c *collect) n() int       { c.mu.Lock(); defer c.mu.Unlock(); return len(c.out) }
+func (c *collect) chunks() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.out...)
+}
+
+func waitTTYCond(t *testing.T, timeout time.Duration, cond func() bool) bool {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return true
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return cond()
+}
 
 func TestTTYOutputBatchesAndKeepsRunesWhole(t *testing.T) {
 	var c collect
@@ -52,7 +69,7 @@ func TestTTYOutputBatchesAndKeepsRunesWhole(t *testing.T) {
 	if got := c.all(); got != "你好，世界" {
 		t.Fatalf("合起来是 %q", got)
 	}
-	for _, s := range c.out {
+	for _, s := range c.chunks() {
 		if strings.ContainsRune(s, '�') {
 			t.Fatalf("有被切坏的字符：%q", s)
 		}
@@ -149,6 +166,9 @@ func TestTTYSetSizeKeepsLatest(t *testing.T) {
 func TestTTYOutputEchoNotDelayed(t *testing.T) {
 	var c collect
 	o := newTTYOutput(c.add)
+	// 用 50ms 攒批窗口（高于 Windows 15.6ms 时钟粒度）并用条件轮询替代固定短 sleep，
+	// 避免高负载 CI 虚拟机调度抖动导致误拆批或异步回调尚未触发。
+	o.wait = 50 * time.Millisecond
 	o.Write([]byte("a"))
 	if c.all() != "a" {
 		t.Fatalf("第一个字应马上发出，实际 %q", c.all())
@@ -158,14 +178,16 @@ func TestTTYOutputEchoNotDelayed(t *testing.T) {
 	if c.n() != 1 {
 		t.Fatalf("紧接着来的应攒着，实际已发 %d 批", c.n())
 	}
-	time.Sleep(5 * ttyWait)
+	if !waitTTYCond(t, 2*time.Second, func() bool { return c.n() >= 2 }) {
+		t.Fatalf("等待攒批发出超时：%q，%d 批", c.all(), c.n())
+	}
 	if c.all() != "abc" || c.n() != 2 {
 		t.Fatalf("攒的应一起发出：%q，%d 批", c.all(), c.n())
 	}
-	time.Sleep(2 * ttyWait)
+	time.Sleep(o.wait + 25*time.Millisecond)
 	o.Write([]byte("d"))
-	if c.all() != "abcd" {
-		t.Fatalf("又安静了一阵，应马上发出：%q", c.all())
+	if c.all() != "abcd" || c.n() != 3 {
+		t.Fatalf("又安静了一阵，应马上发出：%q，%d 批", c.all(), c.n())
 	}
 	o.Close()
 }

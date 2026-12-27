@@ -97,13 +97,21 @@ type ttyOutput struct {
 	paused bool
 	closed bool
 	emit   func(string)
-	last   time.Time // 上一次发出的时间
+	last   time.Time     // 上一次发出的时间
+	wait   time.Duration // 攒批等待窗口，0 时默认使用 ttyWait
 }
 
 const (
 	ttyWait = 10 * time.Millisecond // 打字的回显要快
 	ttyMax  = 64 << 10
 )
+
+func (t *ttyOutput) waitDur() time.Duration {
+	if t.wait > 0 {
+		return t.wait
+	}
+	return ttyWait
+}
 
 func newTTYOutput(emit func(string)) *ttyOutput {
 	t := &ttyOutput{emit: emit}
@@ -120,13 +128,14 @@ func (t *ttyOutput) Write(p []byte) (int, error) {
 	if t.closed {
 		return len(p), nil
 	}
+	w := t.waitDur()
 	t.buf = append(t.buf, p...)
-	if len(t.buf) >= ttyMax || (t.timer == nil && time.Since(t.last) >= ttyWait) {
+	if len(t.buf) >= ttyMax || (t.timer == nil && time.Since(t.last) >= w) {
 		t.flushLocked(false)
 	}
 	// 没发完的（接着来的输出、被切断的半个字符）一会儿再发
 	if len(t.buf) > 0 && t.timer == nil {
-		t.timer = time.AfterFunc(ttyWait, func() {
+		t.timer = time.AfterFunc(w, func() {
 			t.mu.Lock()
 			defer t.mu.Unlock()
 			t.timer = nil

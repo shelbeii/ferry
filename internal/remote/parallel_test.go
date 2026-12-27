@@ -890,6 +890,107 @@ func TestUploadParallelCancelClosesExtrasGracefullyWithoutRST(t *testing.T) {
 	}
 }
 
+// TestDialContextCancelDuringHandshakeGracefullyWithoutRST 验证在 SSH 握手各阶段及完成临界点取消建连时，
+// 均通过 CloseWrite + 排空对端回包后优雅关闭，不会因 ssh.NewClientConn 提前 close(fd) 导致内核向服务端发 TCP RST。
+func TestDialContextCancelDuringHandshakeGracefullyWithoutRST(t *testing.T) {
+	srv, activeConns, _, rstCount := startTrackingSFTPServer(t, 25*time.Millisecond, 256<<10)
+	delays := []time.Duration{
+		5 * time.Millisecond,
+		15 * time.Millisecond,
+		30 * time.Millisecond,
+		45 * time.Millisecond,
+		60 * time.Millisecond,
+		80 * time.Millisecond,
+		100 * time.Millisecond,
+		120 * time.Millisecond,
+		150 * time.Millisecond,
+		180 * time.Millisecond,
+		210 * time.Millisecond,
+		250 * time.Millisecond,
+	}
+	var wg sync.WaitGroup
+	for range 4 {
+		for _, d := range delays {
+			wg.Add(1)
+			go func(d time.Duration) {
+				defer wg.Done()
+				ctx, cancel := context.WithTimeout(context.Background(), d)
+				defer cancel()
+				c, err := srv.dial(ctx)
+				if err == nil && c != nil {
+					_ = c.Close()
+				}
+			}(d)
+		}
+	}
+	wg.Wait()
+	waitZeroOrTarget(t, "握手取消后服务端连接数", activeConns, 0, 10*time.Second)
+	if got := rstCount.Load(); got != 0 {
+		t.Fatalf("SSH 握手期间取消建连应通过可靠 TCP FIN + 排空关闭，不应触发 TCP RST（实际检测到 %d 次 RST）", got)
+	}
+
+	// 确定性复现：客户端在握手等待期间取消（10ms），服务端 40ms 后向客户端写入延迟回包再关闭。
+	// 若 ssh.NewClientConn 失败返回前直接关闭了底层 fd（未经过 CloseWrite + 排空），内核必在收到延迟回包后回发 TCP RST。
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	srvErrCh := make(chan error, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			srvErrCh <- err
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		// 先读客户端发来的 SSH 版本串
+		buf := make([]byte, 256)
+		if _, err := conn.Read(buf); err != nil {
+			srvErrCh <- fmt.Errorf("读取客户端 banner 失败：%w", err)
+			return
+		}
+		// 等客户端因 ctx 取消而中断握手后，模拟高延迟链路上服务端仍在途的响应数据
+		time.Sleep(50 * time.Millisecond)
+		payload := append([]byte("SSH-2.0-DelayedTest\r\n"), make([]byte, 8<<10)...)
+		for range 4 {
+			if _, err := conn.Write(payload); err != nil {
+				srvErrCh <- fmt.Errorf("服务端写入延迟握手回包收到错误（疑似客户端提前关 fd 触发 RST）：%w", err)
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		// 验证对端发来的是干净 TCP FIN（EOF）而非 RST
+		rest, err := io.ReadAll(conn)
+		if err != nil {
+			srvErrCh <- fmt.Errorf("服务端等待客户端 FIN 时收到错误（疑似 RST）：%w（extra=%dB）", err, len(rest))
+			return
+		}
+		srvErrCh <- nil
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+	defer cancel()
+	addr := ln.Addr().(*net.TCPAddr)
+	_, err = DialContext(ctx, Options{
+		Host:     "127.0.0.1",
+		Port:     addr.Port,
+		User:     "root",
+		Auth:     "password",
+		Password: func() (string, error) { return "p", nil },
+		HostKey:  ssh.FingerprintSHA256(srv.key),
+		Timeout:  5 * time.Second,
+	})
+	if err == nil {
+		t.Fatal("延迟握手取消应返回错误")
+	}
+	if serr := <-srvErrCh; serr != nil {
+		t.Fatal(serr)
+	}
+}
+
 func TestUploadConnectionErrorDistinguishesPipeAbort(t *testing.T) {
 	err := fmt.Errorf("failed to send packet: %w", ErrCanceled)
 	if got := uploadConnectionError(err, nil, true); !ConnLost(got) || errors.Is(got, ErrCanceled) {
