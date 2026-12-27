@@ -855,16 +855,19 @@ func (c *FileClient) downloadTree(ctx context.Context, remotes []string, dir str
 		return err
 	}
 	scanning := true
-	stopScan := c.watchScan(ctx, s)
+	watch := c.newSFTPWatch(ctx, s, scanCancelGrace)
 	defer func() {
-		stopScan()
-		if scanning && ctx.Err() != nil {
-			result = ErrCanceled
+		if scanning {
+			watch.stop()
+			if ctx.Err() != nil {
+				result = ErrCanceled
+			}
 		}
 	}()
 	type item struct {
 		remote, local string
 		size          int64
+		source        os.FileInfo
 		dir           bool
 		existed       bool
 		parent        bool // 保留远程路径时的中间目录，可以复用已有的真实目录
@@ -913,9 +916,11 @@ func (c *FileClient) downloadTree(ctx context.Context, remotes []string, dir str
 		}
 		return localParent, renamed, nil
 	}
-	// KeepPaths 模式下严格保持原始选择顺序，同时跳过重复路径与已被同批选中父目录（含目录软链）覆盖的子路径。
+	// KeepPaths 优先扫描已选祖先，只去重实际遍历到的路径。
+	// 未被递归跟随的目录软链及其子项仍可作为显式选择单独下载。
 	ordered := make([]string, len(remotes))
 	selected := make(map[string]bool, len(remotes))
+	parents := map[string]bool{}
 	for i, r := range remotes {
 		clean := path.Clean(r)
 		if r == "" || clean == "." || clean == "/" {
@@ -927,51 +932,30 @@ func (c *FileClient) downloadTree(ctx context.Context, remotes []string, dir str
 		ordered[i] = clean
 		selected[clean] = true
 	}
-	coveredDirs := map[string]bool{}
+	if opts.KeepPaths {
+		roots := make([]string, 0, len(ordered))
+		added := map[string]bool{}
+		for _, p := range ordered {
+			var ancestors []string
+			for anc := path.Dir(p); anc != "/"; anc = path.Dir(anc) {
+				parents[anc] = true
+				if selected[anc] && !added[anc] {
+					ancestors = append(ancestors, anc)
+				}
+			}
+			for i := len(ancestors) - 1; i >= 0; i-- {
+				roots = append(roots, ancestors[i])
+				added[ancestors[i]] = true
+			}
+			if !added[p] {
+				roots = append(roots, p)
+				added[p] = true
+			}
+		}
+		ordered = roots
+	}
 	seenKeep := map[string]bool{}
-	dirCache := map[string]bool{}
-	isSelectedDir := func(p string) (bool, error) {
-		if v, ok := dirCache[p]; ok {
-			return v, nil
-		}
-		lst, err := s.Lstat(p)
-		if err != nil {
-			return false, fileErr("读取", p, err)
-		}
-		st := lst
-		if lst.Mode()&fs.ModeSymlink != 0 {
-			st, err = s.Stat(p)
-			if err != nil {
-				return false, fileErr("读取", p, err)
-			}
-		}
-		v := st.IsDir()
-		dirCache[p] = v
-		return v, nil
-	}
-	isCoveredByDir := func(p string) (bool, error) {
-		if !opts.KeepPaths {
-			return false, nil
-		}
-		for d := range coveredDirs {
-			if p == d || strings.HasPrefix(p, d+"/") {
-				return true, nil
-			}
-		}
-		for anc := path.Dir(p); anc != p && anc != "." && anc != "/"; anc = path.Dir(anc) {
-			if !selected[anc] {
-				continue
-			}
-			ok, err := isSelectedDir(anc)
-			if err != nil {
-				return false, err
-			}
-			if ok {
-				return true, nil
-			}
-		}
-		return false, nil
-	}
+	skippedDirs := map[string]bool{}
 	for _, r := range ordered {
 		if ctx.Err() != nil {
 			return ErrCanceled
@@ -980,11 +964,13 @@ func (c *FileClient) downloadTree(ctx context.Context, remotes []string, dir str
 			if seenKeep[r] {
 				continue
 			}
-			covered, cerr := isCoveredByDir(r)
-			if cerr != nil {
-				return cerr
+			for anc := path.Dir(r); anc != "/"; anc = path.Dir(anc) {
+				if skippedDirs[anc] {
+					seenKeep[r] = true
+					break
+				}
 			}
-			if covered {
+			if seenKeep[r] {
 				continue
 			}
 			seenKeep[r] = true
@@ -992,13 +978,20 @@ func (c *FileClient) downloadTree(ctx context.Context, remotes []string, dir str
 		if err := scan(len(items) + 1); err != nil {
 			return err
 		}
+		watch.begin()
 		lst, err := s.Lstat(r)
+		watch.end()
 		if err != nil {
 			return fileErr("读取", r, err)
 		}
 		st := lst
 		if lst.Mode()&fs.ModeSymlink != 0 {
+			if ctx.Err() != nil {
+				return ErrCanceled
+			}
+			watch.begin()
 			st, err = s.Stat(r)
+			watch.end()
 			if err != nil {
 				return fileErr("读取", r, err)
 			}
@@ -1016,13 +1009,15 @@ func (c *FileClient) downloadTree(ctx context.Context, remotes []string, dir str
 		}
 		mapping := DownloadMapping{Remote: r, Local: root, Renamed: parentRenamed || filepath.Base(root) != path.Base(r)}
 		if st.IsDir() && opts.KeepPaths {
-			coveredDirs[r] = true
 			parentsByPath[r] = root
 			parentRenamedByPath[r] = mapping.Renamed
 		}
 		if !opts.Overwrite {
 			if _, err := os.Lstat(root); err == nil {
 				if opts.SkipExisting {
+					if opts.KeepPaths && st.IsDir() {
+						skippedDirs[r] = true
+					}
 					mapping.Skipped = true
 					*mappings = append(*mappings, mapping)
 				} else {
@@ -1036,7 +1031,7 @@ func (c *FileClient) downloadTree(ctx context.Context, remotes []string, dir str
 		}
 		*mappings = append(*mappings, mapping)
 		if !st.IsDir() {
-			items = append(items, item{remote: r, local: root, size: st.Size()})
+			items = append(items, item{remote: r, local: root, size: st.Size(), source: st})
 			total += st.Size()
 			continue
 		}
@@ -1056,7 +1051,9 @@ func (c *FileClient) downloadTree(ctx context.Context, remotes []string, dir str
 			if err := scan(len(items)); err != nil {
 				return err
 			}
+			watch.begin()
 			entries, rerr := s.ReadDirContext(ctx, cur.remote)
+			watch.end()
 			if rerr != nil {
 				return fileErr("读取", cur.remote, rerr)
 			}
@@ -1081,7 +1078,9 @@ func (c *FileClient) downloadTree(ctx context.Context, remotes []string, dir str
 				switch {
 				case fi.Mode()&fs.ModeSymlink != 0:
 					// 目录里的链接：指向文件的照常下载，指向目录或失效链接跳过（避免绕圈与无效占位）
+					watch.begin()
 					t, serr := s.Stat(wp)
+					watch.end()
 					if serr != nil {
 						if ctx.Err() != nil {
 							return ErrCanceled
@@ -1091,6 +1090,7 @@ func (c *FileClient) downloadTree(ctx context.Context, remotes []string, dir str
 					if !t.Mode().IsRegular() {
 						continue
 					}
+					fi = t
 					size = t.Size()
 				case fi.IsDir():
 					if cur.depth+1 > maxRemoteWalkDepth {
@@ -1107,7 +1107,16 @@ func (c *FileClient) downloadTree(ctx context.Context, remotes []string, dir str
 					return err
 				}
 				renamed := filepath.Base(local) != name
-				it := item{remote: wp, local: local, dir: isDir, size: size, renamed: renamed}
+				if opts.KeepPaths {
+					if selected[wp] {
+						seenKeep[wp] = true
+					}
+					if isDir && parents[wp] {
+						parentsByPath[wp] = local
+						parentRenamedByPath[wp] = renamed || parentRenamedByPath[cur.remote]
+					}
+				}
+				it := item{remote: wp, local: local, dir: isDir, size: size, source: fi, renamed: renamed}
 				if renamed {
 					*mappings = append(*mappings, DownloadMapping{Remote: wp, Local: local, Renamed: true})
 				}
@@ -1123,7 +1132,7 @@ func (c *FileClient) downloadTree(ctx context.Context, remotes []string, dir str
 		}
 	}
 	// 先建好本机的目录，再同时下载几个文件
-	stopScan()
+	watch.stop()
 	scanning = false
 	if ctx.Err() != nil {
 		return ErrCanceled
@@ -1177,7 +1186,7 @@ func (c *FileClient) downloadTree(ctx context.Context, remotes []string, dir str
 		}
 		name, _ := filepath.Rel(dir, it.local)
 		var got int64
-		n, err := c.downloadFile(tr.ctx, it.remote, it.local, it.existed, func(d int64) {
+		n, err := c.downloadCheckedFile(tr.ctx, it.remote, it.local, it.existed, it.source, func(d int64) {
 			tr.add(name, d-got)
 			got = d
 		})
@@ -1192,6 +1201,10 @@ func (c *FileClient) downloadTree(ctx context.Context, remotes []string, dir str
 }
 
 func (c *FileClient) downloadFile(ctx context.Context, remotePath, local string, overwrite bool, progress func(done int64)) (int64, error) {
+	return c.downloadCheckedFile(ctx, remotePath, local, overwrite, nil, progress)
+}
+
+func (c *FileClient) downloadCheckedFile(ctx context.Context, remotePath, local string, overwrite bool, expected os.FileInfo, progress func(done int64)) (int64, error) {
 	if ctx.Err() != nil {
 		return 0, ErrCanceled
 	}
@@ -1199,8 +1212,9 @@ func (c *FileClient) downloadFile(ctx context.Context, remotePath, local string,
 	if err != nil {
 		return 0, err
 	}
-	stopXfer := c.watchTransfer(ctx, s)
-	defer stopXfer()
+	watch := c.newSFTPWatch(ctx, s, transferCancelGrace)
+	defer watch.stop()
+	watch.begin()
 	src, err := s.Open(remotePath)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -1208,15 +1222,46 @@ func (c *FileClient) downloadFile(ctx context.Context, remotePath, local string,
 		}
 		return 0, fileErr("下载", remotePath, err)
 	}
-	defer src.Close()
+	closeSource := sync.OnceFunc(func() {
+		watch.begin()
+		_ = src.Close()
+		watch.end()
+	})
+	defer closeSource()
+	if ctx.Err() != nil {
+		return 0, ErrCanceled
+	}
+	before, err := src.Stat()
+	watch.end()
+	if ctx.Err() != nil {
+		return 0, ErrCanceled
+	}
+	if err != nil {
+		return 0, fileErr("检查下载源", remotePath, err)
+	}
+	if expected != nil && (before.Size() != expected.Size() || !before.ModTime().Equal(expected.ModTime())) {
+		return 0, fmt.Errorf("扫描后远程文件 %s 已变化，请重新下载", remotePath)
+	}
 	tmp := filepath.Join(filepath.Dir(local), ".ferry-download-"+rand.Text()+".part")
 	dst, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
 	if err != nil {
 		return 0, err
 	}
 	defer os.Remove(tmp)
-	w := &progressWriter{ctx: ctx, w: dst, progress: progress}
+	if ctx.Err() != nil {
+		_ = dst.Close()
+		return 0, ErrCanceled
+	}
+	w := &progressWriter{ctx: ctx, w: dst, progress: progress, watch: watch}
+	watch.begin()
 	n, err := src.WriteTo(w)
+	// 复核并关闭远端句柄后立即结束取消监视，避免本地刷盘或清理误伤可复用的 SFTP 会话。
+	var after os.FileInfo
+	var statErr error
+	if err == nil && ctx.Err() == nil {
+		after, statErr = src.Stat()
+	}
+	closeSource()
 	if cerr := dst.Close(); err == nil {
 		err = cerr
 	}
@@ -1228,6 +1273,12 @@ func (c *FileClient) downloadFile(ctx context.Context, remotePath, local string,
 	}
 	if ctx.Err() != nil {
 		return n, ErrCanceled
+	}
+	if statErr != nil {
+		return n, fileErr("复核下载源", remotePath, statErr)
+	}
+	if n != before.Size() || after.Size() != n || !after.ModTime().Equal(before.ModTime()) {
+		return n, fmt.Errorf("下载中远程文件 %s 已变化（预期 %d 字节，收到 %d 字节）", remotePath, before.Size(), n)
 	}
 	if overwrite {
 		err = os.Rename(tmp, local)
@@ -1313,6 +1364,7 @@ func (c ctxWriter) Write(p []byte) (int, error) {
 }
 
 type progressWriter struct {
+	watch    *sftpWatch
 	ctx      context.Context
 	w        io.Writer
 	done     int64
@@ -1324,6 +1376,10 @@ func (p *progressWriter) Write(b []byte) (int, error) {
 	if p.ctx != nil && p.ctx.Err() != nil {
 		return 0, ErrCanceled
 	}
+	// WriteTo 同步调用 Write。此时调用方正写本地文件或等待进度回调，
+	// 返回后才会继续接收或排空 SFTP 请求。
+	p.watch.end()
+	defer p.watch.begin()
 	n, err := p.w.Write(b)
 	p.done += int64(n)
 	if p.ctx != nil && p.ctx.Err() != nil {
@@ -1332,6 +1388,9 @@ func (p *progressWriter) Write(b []byte) (int, error) {
 	if p.progress != nil && time.Since(p.last) > 200*time.Millisecond {
 		p.last = time.Now()
 		p.progress(p.done)
+		if p.ctx != nil && p.ctx.Err() != nil {
+			return n, ErrCanceled
+		}
 	}
 	return n, err
 }
@@ -1431,14 +1490,15 @@ func scanProgress(ctx context.Context, progress TransferProgress) func(int) erro
 	}
 }
 
-// transferCancelGrace 传输在 ctx 取消后允许排空在途 SFTP 包的宽限期（测试可缩短）：
-// 正常网络下几十毫秒即可优雅退出并复用当前 SFTP 会话；若弱网/卡顿超过宽限期仍未结束，
-// 则主动中断该 SFTP 子会话（不断开主 SSH 连接），确保取消耗时有严格上界。
+// transferCancelGrace 取消后等待在途 SFTP 请求排空的宽限期。下载只在等待远端时
+// 计时。超时后中断当前 SFTP 子会话，保留主 SSH 连接。
 var transferCancelGrace = 800 * time.Millisecond
+
+const scanCancelGrace = 150 * time.Millisecond
 
 // 正常枚举可直接退出。远端阻塞超过宽限期时只中断当前 SFTP 子会话。
 func (c *FileClient) watchScan(ctx context.Context, s *sftp.Client) func() {
-	return c.watchCancelGrace(ctx, s, 150*time.Millisecond)
+	return c.watchCancelGrace(ctx, s, scanCancelGrace)
 }
 
 func (c *FileClient) watchTransfer(ctx context.Context, s *sftp.Client) func() {
@@ -1446,26 +1506,77 @@ func (c *FileClient) watchTransfer(ctx context.Context, s *sftp.Client) func() {
 }
 
 func (c *FileClient) watchCancelGrace(ctx context.Context, s *sftp.Client, grace time.Duration) func() {
-	done, exited := make(chan struct{}), make(chan struct{})
-	stop := context.AfterFunc(ctx, func() {
-		defer close(exited)
-		timer := time.NewTimer(grace)
-		defer timer.Stop()
-		select {
-		case <-done:
-			return
-		case <-timer.C:
-		}
+	w := c.newSFTPWatch(ctx, s, grace)
+	w.begin()
+	return w.stop
+}
+
+// sftpWatch 只在取消后仍等待 SFTP 时计时。一个操作只注册一次取消回调，
+// 正常传输在本地写入和远端读取之间切换时不分配定时器。
+type sftpWatch struct {
+	mu         sync.Mutex
+	waiting    bool
+	canceled   bool
+	timer      *time.Timer
+	grace      time.Duration
+	interrupt  func()
+	stopCancel func() bool
+}
+
+func (c *FileClient) newSFTPWatch(ctx context.Context, s *sftp.Client, grace time.Duration) *sftpWatch {
+	w := &sftpWatch{grace: grace}
+	w.interrupt = func() {
 		if c.interrupt != nil {
 			c.interrupt(s)
 		} else {
 			go s.Close()
 		}
-	})
-	return sync.OnceFunc(func() {
-		close(done)
-		if !stop() {
-			<-exited
+	}
+	w.stopCancel = context.AfterFunc(ctx, func() {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		w.canceled = true
+		if w.waiting {
+			w.armLocked()
 		}
 	})
+	return w
+}
+
+func (w *sftpWatch) begin() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.waiting && w.canceled && w.interrupt != nil {
+		w.armLocked()
+	}
+	w.waiting = true
+}
+
+func (w *sftpWatch) armLocked() {
+	var timer *time.Timer
+	timer = time.AfterFunc(w.grace, func() {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		// Stop 时过期回调可能已经在等锁。只允许当前等待阶段的定时器中断会话。
+		if w.timer == timer {
+			w.interrupt()
+			w.interrupt = nil
+		}
+	})
+	w.timer = timer
+}
+
+func (w *sftpWatch) end() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.waiting = false
+	if w.timer != nil {
+		w.timer.Stop()
+		w.timer = nil
+	}
+}
+
+func (w *sftpWatch) stop() {
+	w.stopCancel()
+	w.end()
 }
