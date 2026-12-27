@@ -31,11 +31,13 @@ const ref0 = (r: DbRoutine) => ({ schema: r.schema, name: r.name, type: r.type, 
 
 async function load() {
   if (!current.value) return
+  const initial = text.value
   loading.value = true
   error.value = ''
   try {
     const r = await dbCall<{ sql: string }>(props.conn, 'routine', props.db, { routine: ref0(current.value) })
     loaded.value = r.sql
+    if (text.value !== initial) return
     text.value = r.sql
     editor?.setDoc(r.sql)
   } catch (e) {
@@ -78,13 +80,14 @@ async function save() {
   saving.value = true
   try {
     await dbCall(props.conn, 'routine-save', props.db, { routine: old ? ref0(old) : null, sql })
+    loaded.value = sql
     ElMessage.success('已保存')
     // 找到保存后的那个（新建、改名后要知道它是谁，下次保存才对）
     const r = await dbCall<{ routines: DbRoutine[] }>(props.conn, 'routines', props.db)
     const same = r.routines.filter((x) => x.name === head.name && x.type === head.type && (!head.schema || x.schema === head.schema) && (mysql || head.schema || !old || x.schema === old.schema || x.schema === 'public'))
     const found = same.sort((a, b) => (b.oid ?? 0) - (a.oid ?? 0))[0]
     if (found) current.value = found
-    await load()
+    if (text.value.trim() === sql) await load()
     emit('saved', current.value ?? null)
   } catch (e) {
     void ElMessageBox.alert((e as Error).message, '没有保存', { type: 'error' })
@@ -118,7 +121,7 @@ onBeforeUnmount(() => {
   editor?.view.destroy()
 })
 
-defineExpose({ hasChanges: () => !!current.value && dirty.value })
+defineExpose({ hasChanges: () => text.value !== loaded.value })
 </script>
 
 <template>

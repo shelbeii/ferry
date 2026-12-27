@@ -58,7 +58,24 @@ function newCol(): Col {
 
 let loadSeq = 0
 
+const snapshot = () => JSON.stringify([name.value, schemaName.value, comment.value, engine.value,
+  charset.value, collation.value, cols.value, pkOrder.value, idxs.value])
+let baseline = snapshot()
+const hasChanges = () => baseline !== snapshot()
+
+async function reload() {
+  if (hasChanges()) {
+    try {
+      await ElMessageBox.confirm('重新读取会丢弃未保存的表设计。', '重新读取', { type: 'warning' })
+    } catch {
+      return
+    }
+  }
+  await load()
+}
+
 async function load() {
+  const initial = snapshot()
   const reqSeq = ++loadSeq
   error.value = ''
   if (!props.table) {
@@ -76,12 +93,13 @@ async function load() {
     selectedTrigger.value = ''
     triggerDef.value = ''
     orig.value = null
+    baseline = snapshot()
     return
   }
   loading.value = true
   try {
     const ti = await dbCall<DbTableInfo>(props.conn, 'table', props.db, { schema: props.schema, table: props.table })
-    if (reqSeq !== loadSeq) return
+    if (reqSeq !== loadSeq || initial !== snapshot()) return
     orig.value = ti
     name.value = ti.name
     comment.value = ti.comment ?? ''
@@ -99,6 +117,7 @@ async function load() {
       key: ++seq, name: i.name, orig: i.name, columns: [...i.columns], unique: i.unique, method: i.method, def: i.def,
       kind: i.unique ? 'unique' : (i.method ?? '').toUpperCase() === 'FULLTEXT' ? 'fulltext' : 'index',
     }))
+    baseline = snapshot()
     triggers.value = ti.triggers ?? []
     syncTriggerSelection()
   } catch (e) {
@@ -298,6 +317,7 @@ async function save() {
   saving.value = true
   error.value = ''
   try {
+    const submitted = snapshot()
     const savedName = name.value.trim()
     const savedSchema = mysql.value ? undefined : (schemaName.value.trim() || 'public')
     const stmts = await buildSQL()
@@ -316,8 +336,9 @@ async function save() {
       return
     }
     ElMessage.success(props.table ? '已修改' : '已新建')
+    baseline = submitted
     emit('saved', savedName, savedSchema)
-    if (props.table && props.table === savedName) {
+    if (!hasChanges() && props.table && props.table === savedName) {
       await load()
     }
   } catch (e) {
@@ -333,7 +354,7 @@ function openSelectedTrigger() {
 }
 
 onMounted(load)
-defineExpose({ reload: load, reloadTriggers })
+defineExpose({ hasChanges, reload, reloadTriggers })
 </script>
 
 <template>
@@ -353,7 +374,7 @@ defineExpose({ reload: load, reloadTriggers })
         <el-radio-button value="sql" @click="showSQL">SQL 预览</el-radio-button>
       </el-radio-group>
       <span class="grow" />
-      <el-button v-if="table" size="small" :icon="Refresh" @click="load">重新读取</el-button>
+      <el-button v-if="table" size="small" :icon="Refresh" @click="reload">重新读取</el-button>
       <el-button size="small" :icon="View" @click="showSQL">看 SQL</el-button>
       <el-button size="small" type="primary" :icon="Check" :disabled="ro" :loading="saving" @click="save">{{ table ? '保存修改' : '新建表' }}</el-button>
     </div>

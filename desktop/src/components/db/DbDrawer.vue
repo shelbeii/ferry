@@ -1648,7 +1648,6 @@ async function doAction(d: TreeData, k: string) {
         const key = triggerKey(d.conn, d.db!, tr)
         const open = tabs.value.find((t) => t.key === key)
         if (open?.trigger) open.trigger = { ...open.trigger, enabled: enable }
-        refs[key]?.reload?.()
         refreshDesignTriggers(d.conn, d.db!, tr.schema || d.schema, tr.table)
       }
       return

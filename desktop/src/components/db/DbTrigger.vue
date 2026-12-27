@@ -62,11 +62,13 @@ const ref0 = (tr: DbTrigger): DbTriggerRef => ({ schema: tr.schema, table: tr.ta
 
 async function load() {
   if (!current.value) return
+  const initial = text.value
   loading.value = true
   error.value = ''
   try {
     const r = await dbCall<{ sql: string }>(props.conn, 'trigger', props.db, { trigger: ref0(current.value) })
     loaded.value = r.sql
+    if (text.value !== initial) return
     text.value = r.sql
     editor?.setDoc(r.sql)
   } catch (e) {
@@ -111,7 +113,6 @@ async function applyTemplate() {
     event: tplEvent.value,
     orientation: isPg.value ? tplOrientation.value : 'ROW',
   })
-  loaded.value = sql
   text.value = sql
   editor?.setDoc(sql)
 }
@@ -145,6 +146,7 @@ async function save() {
   saving.value = true
   try {
     await dbCall(props.conn, 'trigger-save', props.db, { trigger: old ? ref0(old) : null, sql })
+    loaded.value = sql
     ElMessage.success('已保存')
     const targetSchema = head.schema ?? old?.schema ?? props.schema
     const targetTable = head.table ?? old?.table ?? (tplTable.value.trim() || props.table || '')
@@ -159,7 +161,7 @@ async function save() {
         (!isPg.value || !targetSchema || x.schema === targetSchema),
     )
     if (found) current.value = found
-    await load()
+    if (text.value.trim() === sql) await load()
     emit('saved', current.value ?? null)
   } catch (e) {
     void ElMessageBox.alert((e as Error).message, '没有保存', { type: 'error' })
@@ -223,7 +225,7 @@ onBeforeUnmount(() => {
   editor?.view.destroy()
 })
 
-defineExpose({ hasChanges: () => !!current.value && dirty.value, reload: load })
+defineExpose({ hasChanges: () => text.value !== loaded.value, reload })
 </script>
 
 <template>
