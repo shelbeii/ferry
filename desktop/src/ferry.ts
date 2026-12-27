@@ -573,6 +573,7 @@ export interface ForwardInfo {
   id?: string
   kind?: TunnelKind
   local: number
+  requestedLocalPort?: number
   remotePort?: number
   host?: string
   port?: number

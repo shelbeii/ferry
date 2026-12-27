@@ -46,15 +46,25 @@ export const tunnelRuleErrors = reactive<Record<string, string>>({})
 export const runningTunnelCount = computed(() => activeTunnels.value.filter((t) => !t.failure).length)
 
 const autoStartedServers = new Set<string>()
-const autoStartInFlight = new Set<string>()
+const autoStartInFlight = new Map<string, symbol>()
+// 断开后服务端仍可能在处理最后一条开启命令。重连先等命令返回，再按实际列表补开。
+const autoStartCommands = new Map<string, Promise<TunnelBatchResult>>()
 
+let savedSeq = 0
+let activeSeq = 0
 let refreshSeq = 0
 let initPromise: Promise<boolean> | null = null
+let savedLoadFailures = 0
+let retrySavedAfter = 0
 
 /** 桌面端启动时调用一次：拉取本机已保存规则与当前活跃隧道（纯本地/内存读取，不触发 SSH 连接）。 */
 export function initTunnels(): Promise<boolean> {
   if (!initPromise) {
-    initPromise = refreshTunnelState(true).catch(() => false)
+    const pending = refreshTunnelState(true)
+    initPromise = pending
+    void pending.then(ok => {
+      if (!ok && initPromise === pending) initPromise = null
+    })
   }
   return initPromise
 }
@@ -95,6 +105,13 @@ export function isTunnelLive(t: ForwardInfo | undefined): t is ForwardInfo {
 }
 
 function matchesRoute(rule: SavedTunnel, info: ForwardInfo): boolean {
+  // 旧规则改路由后，原监听器可另存。仅在已保存且能核对原始端口时复用。
+  if (info.presetId && info.presetId !== rule.id) {
+    if (info.failure || (rule.kind !== 'reverse' && info.requestedLocalPort == null)) return false
+    if (!savedTunnels.value.some(r => r.id === rule.id)) return false
+    const owner = savedTunnels.value.find(r => r.id === info.presetId)
+    if (owner && matchesRoute(owner, info)) return false
+  }
   if (!sameConfigPath(rule.config, info.config)) return false
   if (rule.target !== info.target) return false
   const rk: TunnelKind = rule.kind || 'local'
@@ -106,13 +123,11 @@ function matchesRoute(rule: SavedTunnel, info: ForwardInfo): boolean {
     const iPort = info.remotePort || info.port || 0
     return normHost(rule.host) === normHost(info.host) && rPort === iPort && (rule.localAddr || '').trim() === (info.localAddr || '').trim()
   }
-  if (rk === 'socks') {
-    if ((rule.localPort || 0) > 0) return info.local === rule.localPort
-    return !info.presetId || info.presetId === rule.id
-  }
-  // local
-  if (info.vhost) return false
+  // 修改固定/自动绑定方式时，已分配的实际端口无法反映原始请求。
+  if (info.requestedLocalPort != null && (rule.localPort || 0) !== info.requestedLocalPort) return false
   if ((rule.localPort || 0) > 0 && info.local !== rule.localPort) return false
+  if (rk === 'socks') return true
+  if (info.vhost) return false
   if ((rule.container || '').trim()) {
     return (info.container || '').trim() === (rule.container || '').trim() && (rule.port || 0) === (info.port || 0)
   }
@@ -122,11 +137,11 @@ function matchesRoute(rule: SavedTunnel, info: ForwardInfo): boolean {
 
 /** 找到与已保存规则对应的运行中（或近期异常）隧道；优先精确匹配 presetId，其次按规范化路由匹配。 */
 export function matchActiveTunnel(rule: SavedTunnel, list: ForwardInfo[] = activeTunnels.value): ForwardInfo | undefined {
-  const byPresetLive = list.find((t) => !t.failure && t.presetId && t.presetId === rule.id)
+  const byPresetLive = list.find((t) => !t.failure && t.presetId === rule.id && matchesRoute(rule, t))
   if (byPresetLive) return byPresetLive
   const byRouteLive = list.find((t) => !t.failure && matchesRoute(rule, t))
   if (byRouteLive) return byRouteLive
-  const byPresetFailed = list.find((t) => !!t.failure && t.presetId && t.presetId === rule.id)
+  const byPresetFailed = list.find((t) => !!t.failure && t.presetId === rule.id && matchesRoute(rule, t))
   if (byPresetFailed) return byPresetFailed
   return list.find((t) => !!t.failure && matchesRoute(rule, t))
 }
@@ -169,6 +184,7 @@ export function formatSavedRuleTitle(rule: SavedTunnel): string {
 }
 
 export function formatSavedRuleRoute(rule: SavedTunnel, active?: ForwardInfo): string {
+  if (active && !matchesRoute(rule, active)) active = undefined
   if (rule.kind === 'reverse') {
     const h = (rule.host || '').trim() || '127.0.0.1'
     const rp = (active && !active.failure ? active.remotePort || active.port : rule.port) || 0
@@ -235,49 +251,60 @@ export function openTunnelDrawer(scope?: TunnelServerScope | null) {
 }
 
 export async function refreshSavedTunnels(silent = true): Promise<SavedTunnel[]> {
+  const seq = ++savedSeq
   try {
     const next = (await ferryApi.call<SavedTunnel[]>(['forward', 'saved', 'list'])) ?? []
+    if (seq !== savedSeq) return savedTunnels.value
+    savedLoadFailures = 0
+    retrySavedAfter = 0
     savedTunnels.value = next
     savedTunnelsLoaded.value = true
     return next
   } catch (e) {
+    if (seq !== savedSeq) return savedTunnels.value
+    if (!savedTunnelsLoaded.value && ++savedLoadFailures >= 2) {
+      retrySavedAfter = Date.now() + Math.min(30000, 1000 * 2 ** (savedLoadFailures - 2))
+      if (silent && savedLoadFailures === 2) ElMessage.warning('暂时无法读取已保存的 SSH 隧道，自动开启已暂停。可在「SSH 隧道」中刷新重试。')
+    }
     if (!silent) ElMessage.error(`读取已保存 SSH 隧道失败：${(e as Error).message}`)
     throw e
   }
 }
 
 export async function refreshActiveTunnels(silent = true): Promise<ForwardInfo[]> {
+  const seq = ++activeSeq
   try {
     const next = (await ferryApi.call<ForwardInfo[]>(['forward', 'list', '--include-failed'])) ?? []
+    if (seq !== activeSeq) return activeTunnels.value
     activeTunnels.value = next
     activeTunnelsLoaded.value = true
     return next
   } catch (e) {
+    if (seq !== activeSeq) return activeTunnels.value
     if (!silent) ElMessage.error(`读取活跃 SSH 隧道失败：${(e as Error).message}`)
     throw e
   }
 }
 
 export async function refreshTunnelState(silent = false): Promise<boolean> {
-  const seq = ++refreshSeq
+  const seq = silent ? refreshSeq : ++refreshSeq
   if (!silent) loadingTunnels.value = true
   try {
-    const [saved, active] = await Promise.all([
-      ferryApi.call<SavedTunnel[]>(['forward', 'saved', 'list']),
-      ferryApi.call<ForwardInfo[]>(['forward', 'list', '--include-failed']),
-    ])
-    if (seq === refreshSeq) {
-      savedTunnels.value = saved ?? []
-      activeTunnels.value = active ?? []
-      savedTunnelsLoaded.value = true
-      activeTunnelsLoaded.value = true
-    }
-    return true
-  } catch (e) {
-    if (!silent && seq === refreshSeq) ElMessage.error((e as Error).message)
-    return false
+    // 与保存、删除和启停后的单项刷新共享序号，分别丢弃过期响应。
+    const results = await Promise.allSettled([refreshSavedTunnels(silent), refreshActiveTunnels(silent)])
+    return results.every(r => r.status === 'fulfilled')
   } finally {
-    if (seq === refreshSeq && !silent) loadingTunnels.value = false
+    if (!silent && seq === refreshSeq) loadingTunnels.value = false
+  }
+}
+
+// 命令已经成功。刷新只同步列表，不能把读失败当成命令失败或触发认证重试。
+async function refreshAfterChange(list: 'active' | 'saved') {
+  try {
+    if (list === 'active') await refreshActiveTunnels(true)
+    else await refreshSavedTunnels(true)
+  } catch (e) {
+    ElMessage.warning(`隧道操作已完成，列表刷新失败，请手动刷新。` + (e as Error).message)
   }
 }
 
@@ -286,14 +313,16 @@ export async function saveTunnelPreset(input: SaveTunnelInput): Promise<SavedTun
     FERRY_TUNNEL_REQ: JSON.stringify(input),
   })
   delete tunnelRuleErrors[saved.id]
-  await refreshSavedTunnels(true)
+  savedTunnels.value = [...savedTunnels.value.filter(r => r.id !== saved.id), saved]
+  await refreshAfterChange('saved')
   return saved
 }
 
 export async function deleteTunnelPreset(id: string): Promise<void> {
   await ferryApi.call(['forward', 'saved', 'remove', id])
   delete tunnelRuleErrors[id]
-  await refreshSavedTunnels(true)
+  savedTunnels.value = savedTunnels.value.filter(r => r.id !== id)
+  await refreshAfterChange('saved')
 }
 
 export async function saveActiveAsPreset(info: ForwardInfo, name?: string, autoStart = false): Promise<SavedTunnel> {
@@ -310,10 +339,10 @@ export async function saveActiveAsPreset(info: ForwardInfo, name?: string, autoS
     input.port = info.remotePort || info.port || 0
     input.localAddr = info.localAddr || ''
   } else if (kind === 'socks') {
-    input.localPort = info.local || 0
+    input.localPort = info.requestedLocalPort ?? info.local ?? 0
   } else {
     input.port = info.port || 0
-    input.localPort = info.local || 0
+    input.localPort = info.requestedLocalPort ?? info.local ?? 0
     if (info.container) {
       input.container = info.container
     } else {
@@ -336,19 +365,41 @@ function isRuleScopedFailure(err: unknown): boolean {
   )
 }
 
+function recordTunnelStart(info: ForwardInfo) {
+  // 已确认的命令比发出命令前读取的列表新。批量开启会延后刷新，需立即废弃旧响应。
+  activeSeq++
+  if (info?.id) activeTunnels.value = [...activeTunnels.value.filter(t => t.id !== info.id), info]
+}
+
+export async function openAdhocTunnel(args: string[]): Promise<ForwardInfo> {
+  const info = await ferryApi.call<ForwardInfo>(args)
+  recordTunnelStart(info)
+  await refreshAfterChange('active')
+  return info
+}
+
+export async function closeAllTunnels() {
+  await ferryApi.call(['forward', 'close'])
+  activeTunnels.value = activeTunnels.value.filter(t => t.failure)
+  await refreshAfterChange('active')
+}
+
 export async function startSavedTunnel(
   rule: SavedTunnel,
-  opts: { silentAuth?: boolean; silentToast?: boolean; onAuthRetry?: () => void; skipRefresh?: boolean } = {},
+  opts: { silentAuth?: boolean; silentToast?: boolean; onAuthRetry?: () => void; onAuthCancel?: () => void; skipRefresh?: boolean; isCurrent?: () => boolean } = {},
 ): Promise<{ ok: boolean; info?: ForwardInfo; authPaused?: boolean; error?: string }> {
   if (tunnelBusyIds[rule.id]) return { ok: false }
   tunnelBusyIds[rule.id] = true
   delete tunnelRuleErrors[rule.id]
   try {
     const info = await ferryApi.call<ForwardInfo>(buildForwardArgs(rule))
-    if (!opts.skipRefresh) await refreshActiveTunnels(true)
+    if (opts.isCurrent && !opts.isCurrent()) return { ok: false }
+    recordTunnelStart(info)
+    if (!opts.skipRefresh) await refreshAfterChange('active')
     if (!opts.silentToast) ElMessage.success(`隧道已建立：${tunnelEndpointText(info)}`)
     return { ok: true, info }
   } catch (e) {
+    if (opts.isCurrent && !opts.isCurrent()) return { ok: false }
     const err = e as Error
     const isFerryErr = typeof ferryApi.FerryError === 'function' && e instanceof ferryApi.FerryError
     const detail = isFerryErr ? e.detail : undefined
@@ -356,12 +407,12 @@ export async function startSavedTunnel(
     const isSecret = !!detail && typeof ferryApi.isSecretKind === 'function' && ferryApi.isSecretKind(detail.kind)
     if (!opts.silentAuth && isUnknownHost && stateApi.trustRequest) {
       const retry = opts.onAuthRetry ?? (() => void startSavedTunnel(rule, opts))
-      stateApi.trustRequest.value = { target: rule.target, config: rule.config, retry }
+      stateApi.trustRequest.value = { target: rule.target, config: rule.config, retry, cancel: opts.onAuthCancel }
       return { ok: false, authPaused: true, error: err.message }
     }
     if (!opts.silentAuth && isSecret && detail && stateApi.secretRequest) {
       const retry = opts.onAuthRetry ?? (() => void startSavedTunnel(rule, opts))
-      stateApi.secretRequest.value = { detail, config: rule.config, retry }
+      stateApi.secretRequest.value = { detail, config: rule.config, retry, cancel: opts.onAuthCancel }
       return { ok: false, authPaused: true, error: err.message }
     }
     tunnelRuleErrors[rule.id] = err.message
@@ -378,7 +429,8 @@ export async function stopTunnel(info: ForwardInfo, silent = false): Promise<boo
   tunnelBusyIds[busyKey] = true
   try {
     await ferryApi.call(['forward', 'close', key])
-    await refreshActiveTunnels(true)
+    activeTunnels.value = activeTunnels.value.filter(t => (t.id || String(t.local)) !== key)
+    await refreshAfterChange('active')
     if (!silent) ElMessage.success('已关闭隧道并断开现有连接')
     return true
   } catch (e) {
@@ -395,7 +447,9 @@ export async function drainTunnel(info: ForwardInfo): Promise<boolean> {
   tunnelBusyIds[busyKey] = true
   try {
     await ferryApi.call(['forward', 'drain', info.id])
-    await refreshActiveTunnels(true)
+    // 后端停止接入，现有连接退出后监听器自动消失。最终以最新列表为准。
+    activeTunnels.value = activeTunnels.value.map(t => t.id === info.id ? { ...t, draining: true } : t)
+    await refreshAfterChange('active')
     ElMessage.success('已停止接入，现有连接结束后自动关闭')
     return true
   } catch (e) {
@@ -413,7 +467,7 @@ export async function drainTunnel(info: ForwardInfo): Promise<boolean> {
  */
 export async function startServerTunnels(
   rules: SavedTunnel[],
-  opts: { silentAuth?: boolean; silentToast?: boolean; concurrency?: number } = {},
+  opts: { silentAuth?: boolean; silentToast?: boolean; concurrency?: number; isCurrent?: () => boolean; onAuthRetry?: () => void; onAuthCancel?: () => void } = {},
 ): Promise<TunnelBatchResult> {
   const pending: SavedTunnel[] = []
   let skipped = 0
@@ -436,12 +490,15 @@ export async function startServerTunnels(
   const [first, ...rest] = pending
   const firstRes = await startSavedTunnel(first, {
     silentAuth: opts.silentAuth,
+    isCurrent: opts.isCurrent,
     silentToast: true,
     skipRefresh: true,
-    onAuthRetry: () => {
-      void startServerTunnels(rules, opts)
-    },
+    onAuthRetry: opts.onAuthRetry ?? (() => void startServerTunnels(rules, opts)),
+    onAuthCancel: opts.onAuthCancel ?? (() => {
+      if (!opts.silentToast) ElMessage.warning(`认证已取消，${pending.length} 条隧道尚未开启`)
+    }),
   })
+  if (opts.isCurrent && !opts.isCurrent()) return { started, skipped, failed, authPaused: false }
   if (firstRes.authPaused) {
     return { started: 0, skipped, failed: 0, authPaused: true, firstError: firstRes.error }
   }
@@ -452,7 +509,7 @@ export async function startServerTunnels(
     firstError = firstRes.error
     // 首条若因服务器不可达/SSH 鉴权失败，后续同服务器规则必然同样失败，立即中止避免刷屏
     if (!isRuleScopedFailure({ message: firstRes.error })) {
-      await refreshActiveTunnels(true)
+      await refreshAfterChange('active')
       if (!opts.silentToast && firstError) ElMessage.error(firstError)
       return { started, skipped, failed, authPaused: false, firstError }
     }
@@ -463,10 +520,11 @@ export async function startServerTunnels(
     let cursor = 0
     await Promise.all(
       Array.from({ length: conc }, async () => {
-        while (cursor < rest.length) {
+        while (cursor < rest.length && (!opts.isCurrent || opts.isCurrent())) {
           const item = rest[cursor++]
           const res = await startSavedTunnel(item, {
             silentAuth: true,
+            isCurrent: opts.isCurrent,
             silentToast: true,
             skipRefresh: true,
           })
@@ -481,7 +539,7 @@ export async function startServerTunnels(
     )
   }
 
-  await refreshActiveTunnels(true)
+  if (!opts.isCurrent || opts.isCurrent()) await refreshAfterChange('active')
   if (!opts.silentToast) {
     if (started > 0 && failed === 0) {
       ElMessage.success(`已开启 ${started} 条 SSH 隧道`)
@@ -508,32 +566,53 @@ export async function startGroupedTunnels(
   if (byServer.size <= 1) {
     return startServerTunnels(rules, opts)
   }
+  const groups = [...byServer.values()]
+  let cursor = 0
   let started = 0
   let skipped = 0
   let failed = 0
-  let authPaused = false
   let firstError: string | undefined
-  for (const group of byServer.values()) {
-    const res = await startServerTunnels(group, { ...opts, silentToast: true })
-    started += res.started
-    skipped += res.skipped
-    failed += res.failed
-    if (!firstError && res.firstError) firstError = res.firstError
-    if (res.authPaused) {
-      authPaused = true
-      break
+
+  async function resume(): Promise<TunnelBatchResult> {
+    while (cursor < groups.length) {
+      let answered = false
+      const res = await startServerTunnels(groups[cursor], {
+        ...opts,
+        silentToast: true,
+        onAuthRetry: () => {
+          if (answered) return
+          answered = true
+          void resume()
+        },
+        onAuthCancel: () => {
+          if (answered) return
+          answered = true
+          if (opts.silentToast) return
+          const remaining = groups.slice(cursor).flat().filter(r => !isTunnelLive(matchActiveTunnel(r)))
+          ElMessage.warning(`认证已取消，已开启 ${started} 条隧道，${remaining.length} 条尚未处理`)
+        },
+      })
+      if (res.authPaused) {
+        return { started, skipped: skipped + res.skipped, failed, authPaused: true, firstError: firstError ?? res.firstError }
+      }
+      cursor++
+      started += res.started
+      skipped += res.skipped
+      failed += res.failed
+      firstError ??= res.firstError
     }
-  }
-  if (!opts.silentToast && !authPaused) {
-    if (started > 0 && failed === 0) {
-      ElMessage.success(`已开启 ${started} 条 SSH 隧道`)
-    } else if (started > 0 && failed > 0) {
-      ElMessage.warning(`已开启 ${started} 条隧道，${failed} 条失败：${firstError || '请展开查看详情'}`)
-    } else if (failed > 0) {
-      ElMessage.error(`隧道开启失败：${firstError || '请检查连接或端口占用'}`)
+    if (!opts.silentToast) {
+      if (started > 0 && failed === 0) {
+        ElMessage.success(`已开启 ${started} 条 SSH 隧道`)
+      } else if (started > 0 && failed > 0) {
+        ElMessage.warning(`已开启 ${started} 条隧道，${failed} 条失败：${firstError || '请展开查看详情'}`)
+      } else if (failed > 0) {
+        ElMessage.error(`隧道开启失败：${firstError || '请检查连接或端口占用'}`)
+      }
     }
+    return { started, skipped, failed, authPaused: false, firstError }
   }
-  return { started, skipped, failed, authPaused, firstError }
+  return resume()
 }
 
 export async function stopServerTunnels(config: string, target: string, silent = false): Promise<number> {
@@ -551,6 +630,7 @@ export async function stopServerTunnels(config: string, target: string, silent =
 export function resetAutoStartForServer(config: string, target: string) {
   const k = tunnelServerKey(config, target)
   autoStartedServers.delete(k)
+  autoStartInFlight.delete(k)
 }
 
 /** 仅供测试清理内存状态。 */
@@ -563,10 +643,16 @@ export function __resetTunnelStateForTest() {
   activeTunnelsLoaded.value = false
   loadingTunnels.value = false
   initPromise = null
+  savedLoadFailures = 0
+  retrySavedAfter = 0
+  savedSeq++
+  activeSeq++
+  refreshSeq++
   for (const k of Object.keys(tunnelBusyIds)) delete tunnelBusyIds[k]
   for (const k of Object.keys(tunnelRuleErrors)) delete tunnelRuleErrors[k]
   autoStartedServers.clear()
   autoStartInFlight.clear()
+  autoStartCommands.clear()
 }
 
 /**
@@ -577,31 +663,47 @@ export async function triggerAutoStartTunnels(config: string, target: string, se
   if (!config || !target) return null
   const key = tunnelServerKey(config, target)
   if (autoStartedServers.has(key) || autoStartInFlight.has(key)) return null
-  autoStartInFlight.add(key)
+  const attempt = Symbol()
+  autoStartInFlight.set(key, attempt)
+  const isCurrent = () => autoStartInFlight.get(key) === attempt
   try {
-    if (!savedTunnelsLoaded.value && initPromise) {
-      await initPromise
-    }
+    const previous = autoStartCommands.get(key)
+    if (previous) await previous
+    if (!isCurrent()) return null
+    if (!savedTunnelsLoaded.value && Date.now() >= retrySavedAfter) await initTunnels()
+    if (!isCurrent()) return null
     if (!savedTunnelsLoaded.value && savedTunnels.value.length === 0) {
       return null
     }
-    const candidates = savedTunnels.value.filter(
-      (r) => r.autoStart && sameConfigPath(r.config, config) && r.target === target,
-    )
-    if (!candidates.length) return null
+    const eligible = (r: SavedTunnel) => r.autoStart && sameConfigPath(r.config, config) && r.target === target
+    if (!savedTunnels.value.some(eligible)) return null
 
     try {
       await refreshActiveTunnels(true)
     } catch {
       // 忽略刷新异常，继续尝试幂等开启（后端会复用已开隧道）
     }
-    const pending = candidates.filter((r) => !isTunnelLive(matchActiveTunnel(r)))
+    if (!isCurrent()) return null
+    const candidates = savedTunnels.value.filter(eligible)
+    if (!candidates.length) return null
+    const pending = candidates.filter(r => {
+      const active = matchActiveTunnel(r)
+      return !isTunnelLive(active) || active.draining
+    })
     autoStartedServers.add(key)
     if (!pending.length) {
       return { started: 0, skipped: candidates.length, failed: 0, authPaused: false }
     }
 
-    const res = await startServerTunnels(pending, { silentAuth: true, silentToast: true })
+    const commands = startServerTunnels(pending, { silentAuth: true, silentToast: true, isCurrent })
+    autoStartCommands.set(key, commands)
+    let res: TunnelBatchResult
+    try {
+      res = await commands
+    } finally {
+      if (autoStartCommands.get(key) === commands) autoStartCommands.delete(key)
+    }
+    if (!isCurrent()) return null
     const label = serverTitle?.trim() || target
     if (res.started > 0 && res.failed === 0) {
       ElMessage.success({ message: `已为「${label}」自动开启 ${res.started} 条 SSH 隧道`, duration: 3000 })
@@ -618,6 +720,6 @@ export async function triggerAutoStartTunnels(config: string, target: string, se
     }
     return res
   } finally {
-    autoStartInFlight.delete(key)
+    if (isCurrent()) autoStartInFlight.delete(key)
   }
 }

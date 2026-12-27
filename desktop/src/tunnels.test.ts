@@ -28,7 +28,15 @@ const {
   activeTunnels,
   buildForwardArgs,
   canSaveActiveAsPreset,
+  closeAllTunnels,
+  openAdhocTunnel,
   isAdhocTunnel,
+  initTunnels,
+  startGroupedTunnels,
+  refreshTunnelState,
+  refreshActiveTunnels,
+  saveTunnelPreset,
+  deleteTunnelPreset,
   matchActiveTunnel,
   resetAutoStartForServer,
   sameConfigPath,
@@ -36,6 +44,9 @@ const {
   savedTunnels,
   savedTunnelsLoaded,
   startServerTunnels,
+  startSavedTunnel,
+  stopTunnel,
+  drainTunnel,
   triggerAutoStartTunnels,
   tunnelRuleErrors,
 } = await import('./tunnels')
@@ -83,6 +94,119 @@ const mkInfo = (over: Partial<ForwardInfo> = {}): ForwardInfo => ({
   ...over,
 })
 
+describe('隧道命令与异步刷新', () => {
+  it('临时监听的原始端口模式也必须匹配，不能同时归到自动和固定规则', () => {
+    for (const kind of ['local', 'socks'] as const) {
+      const auto = mkRule({ kind, localPort: 0 })
+      const fixed = mkRule({ kind })
+      const assigned = mkInfo({ kind, requestedLocalPort: 0 })
+      const bound = mkInfo({ kind, requestedLocalPort: fixed.localPort })
+      expect(matchActiveTunnel(auto, [bound, assigned])).toBe(assigned)
+      expect(matchActiveTunnel(fixed, [assigned, bound])).toBe(bound)
+    }
+  })
+
+  it('批量开启期间旧列表迟到且最后刷新失败时，保留已经确认的结果', async () => {
+    const first = mkRule()
+    const second = mkRule({ id: 'st-2', localPort: 15555 })
+    let release!: (value: ForwardInfo[]) => void
+    let finish!: (info: ForwardInfo) => void
+    mocks.call.mockReturnValueOnce(new Promise(resolve => { release = resolve }))
+      .mockResolvedValueOnce(mkInfo())
+      .mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+      .mockRejectedValueOnce(Error('列表不可用'))
+    const stale = refreshActiveTunnels()
+    const batch = startServerTunnels([first, second])
+    await vi.waitFor(() => expect(mocks.call).toHaveBeenCalledTimes(3))
+    release([])
+    await stale
+    finish(mkInfo({ id: 'second', local: second.localPort }))
+    expect(await batch).toMatchObject({ started: 2 })
+    expect(activeTunnels.value.map(t => t.id)).toEqual(['tun-1', 'second'])
+  })
+
+  it('自动开启命令还在执行时断开并重连，等待旧命令结束后重新核对', async () => {
+    const rule = mkRule({ autoStart: true })
+    savedTunnelsLoaded.value = true
+    savedTunnels.value = [rule]
+    let finish!: (info: ForwardInfo) => void
+    let starts = 0
+    mocks.call.mockImplementation(async (args: string[]) => {
+      if (args[1] === 'list') return starts === 2 ? [mkInfo({ id: 'new' })] : []
+      if (++starts === 1) return new Promise(resolve => { finish = resolve })
+      return mkInfo({ id: 'new' })
+    })
+    const first = triggerAutoStartTunnels(rule.config, rule.target)
+    await vi.waitFor(() => expect(starts).toBe(1))
+    resetAutoStartForServer(rule.config, rule.target)
+    const second = triggerAutoStartTunnels(rule.config, rule.target)
+    await Promise.resolve()
+    await Promise.resolve()
+    finish(mkInfo({ id: 'stale' }))
+    expect(await first).toBeNull()
+    expect(await second).toMatchObject({ started: 1, failed: 0 })
+    expect(activeTunnels.value.map(t => t.id)).toEqual(['new'])
+  })
+
+  it('改路由后可将旧监听另存，同一条连接只匹配新规则', async () => {
+    const old = mkRule({ id: 'old', localPort: 19000 })
+    const rule = mkRule({ id: 'new' })
+    const info = mkInfo({ presetId: old.id, requestedLocalPort: rule.localPort })
+    mocks.call.mockResolvedValueOnce(rule).mockResolvedValueOnce([old, rule])
+      .mockResolvedValueOnce(info).mockResolvedValueOnce([info])
+    const saved = await saveActiveAsPreset(info)
+    expect((await startSavedTunnel(saved)).ok).toBe(true)
+    expect(matchActiveTunnel(saved)?.id).toBe(info.id)
+    expect(matchActiveTunnel(old)).toBeUndefined()
+    expect(isAdhocTunnel(info)).toBe(false)
+  })
+
+  it('临时开启和全部关闭成功后保留实际结果，读取失败单独警告', async () => {
+    mocks.call.mockResolvedValueOnce(mkInfo()).mockRejectedValueOnce(Error('无法刷新'))
+      .mockResolvedValueOnce(undefined).mockRejectedValueOnce(Error('无法刷新'))
+    await openAdhocTunnel(['forward', 'staging', '3306'])
+    expect(activeTunnels.value.map(t => t.id)).toEqual(['tun-1'])
+    await closeAllTunnels()
+    expect(activeTunnels.value).toEqual([])
+    expect(mocks.warning).toHaveBeenCalledTimes(2)
+    expect(mocks.error).not.toHaveBeenCalled()
+  })
+
+  it('仅刷新失败时，保存、启停、排空及批量操作仍按命令结果结算', async () => {
+    const rule = mkRule()
+    const info = mkInfo()
+    mocks.call.mockImplementation(async (args: string[]) => {
+      if (args.includes('list')) throw Error('无法刷新')
+      return args.includes('save') ? rule : info
+    })
+    expect((await saveTunnelPreset(rule)).id).toBe(rule.id)
+    expect((await startSavedTunnel(rule)).ok).toBe(true)
+    expect(tunnelRuleErrors[rule.id]).toBeUndefined()
+    expect(await drainTunnel(info)).toBe(true)
+    expect(activeTunnels.value.some(t => !t.draining)).toBe(false)
+    expect(await stopTunnel(info)).toBe(true)
+    expect(await startServerTunnels([rule])).toMatchObject({ started: 1, failed: 0 })
+    expect(mocks.error).not.toHaveBeenCalled()
+    expect(mocks.warning).toHaveBeenCalled()
+  })
+
+  it('连接已断开时丢弃旧列表，允许下一次连接重新自动开启', async () => {
+    const rule = mkRule({ autoStart: true })
+    savedTunnelsLoaded.value = true
+    savedTunnels.value = [rule]
+    let release!: (value: ForwardInfo[]) => void
+    mocks.call.mockReturnValueOnce(new Promise(resolve => { release = resolve }))
+      .mockImplementation(async (args: string[]) => args[1] === 'list' ? [] : mkInfo())
+    const first = triggerAutoStartTunnels(rule.config, rule.target)
+    resetAutoStartForServer(rule.config, rule.target)
+    const second = triggerAutoStartTunnels(rule.config, rule.target)
+    release([])
+    expect(await first).toBeNull()
+    expect(await second).toMatchObject({ started: 1 })
+    expect(mocks.call.mock.calls.filter(([args]) => args[1] !== 'list')).toHaveLength(1)
+  })
+})
+
 describe('SSH 隧道规则匹配与命令构造', () => {
   it('Windows 路径大小写与斜杠差异能正确匹配同一配置文件，Unix 路径保持大小写敏感', () => {
     expect(sameConfigPath('D:\\Work\\App\\ferry.yaml', 'd:/work/app/ferry.yaml')).toBe(true)
@@ -100,6 +224,27 @@ describe('SSH 隧道规则匹配与命令构造', () => {
     expect(isAdhocTunnel(adhocWeb, [rule])).toBe(true)
     expect(canSaveActiveAsPreset(adhocWeb)).toBe(false)
     expect(canSaveActiveAsPreset(liveByPreset)).toBe(true)
+  })
+
+  it('保存新路由后旧连接可单独停止，且不妨碍开启新规则', async () => {
+    const rule = mkRule({ id: 'st-1', target: 'new', localPort: 15432, port: 5432 })
+    const old = mkInfo({ presetId: rule.id, target: 'old' })
+    activeTunnels.value = [old]
+    expect(matchActiveTunnel(rule)).toBeUndefined()
+    expect(isAdhocTunnel(old, [rule])).toBe(true)
+    mocks.call.mockImplementation(async (args: string[]) => args[1] === 'list' ? [] : mkInfo({ target: 'new' }))
+    expect(await startServerTunnels([rule])).toMatchObject({ started: 1, skipped: 0 })
+  })
+
+  it('自动端口不能认领另一条固定端口规则的连接', () => {
+    const fixed = mkInfo({ presetId: 'fixed' })
+    expect(matchActiveTunnel(mkRule({ id: 'auto', localPort: 0 }), [fixed])).toBeUndefined()
+    expect(matchActiveTunnel(mkRule({ id: 'fixed', port: 5432 }), [fixed])).toBeUndefined()
+    for (const kind of ['socks', 'local'] as const) {
+      const old = { ...fixed, kind, requestedLocalPort: fixed.local }
+      expect(matchActiveTunnel(mkRule({ id: 'fixed', kind, localPort: 0 }), [old])).toBeUndefined()
+      expect(matchActiveTunnel(mkRule({ id: 'fixed', kind }), [old])).toBe(old)
+    }
   })
 
   it('buildForwardArgs 始终附加 --persistent 和 --preset-id', () => {
@@ -192,6 +337,90 @@ describe('批量开启防认证风暴与失败策略', () => {
     expect(res.failed).toBe(1)
     expect(tunnelRuleErrors['st-1']).toContain('监听失败')
     expect(tunnelRuleErrors['st-2']).toBeUndefined()
+  })
+})
+
+describe('分组启动和异步刷新', () => {
+  it('第二台服务器认证后继续到第三台，只汇总一次', async () => {
+    const rules = ['A', 'B', 'C'].map(target => mkRule({ id: 'st-' + target, target }))
+    const calls: string[] = []
+    let ready = false
+    mocks.call.mockImplementation(async (args: string[]) => {
+      if (args[1] === 'list') return []
+      calls.push(args[1])
+      if (args[1] === 'B' && !ready) {
+        throw new FerryError('请提供密码', { kind: 'password-required', target: 'B', account: 'dev@host' } as never)
+      }
+      return mkInfo({ target: args[1] })
+    })
+    expect((await startGroupedTunnels(rules)).authPaused).toBe(true)
+    expect(calls).toEqual(['A', 'B'])
+    ready = true
+    secretRequest.value!.retry()
+    await vi.waitFor(() => expect(mocks.success).toHaveBeenCalledWith('已开启 3 条 SSH 隧道'))
+    expect(mocks.success).toHaveBeenCalledOnce()
+    expect(calls).toEqual(['A', 'B', 'B', 'C'])
+  })
+
+  it('关闭认证弹窗后只提示未处理数量，不再开启后续服务器', async () => {
+    const rules = ['A', 'B', 'C'].map(target => mkRule({ id: 'st-' + target, target }))
+    mocks.call.mockImplementation(async (args: string[]) => {
+      if (args[1] === 'list') return []
+      if (args[1] === 'B') throw new FerryError('需要密码', { kind: 'password-required', target: 'B' } as never)
+      return mkInfo({ target: args[1] })
+    })
+    expect((await startGroupedTunnels(rules)).authPaused).toBe(true)
+    const pending = secretRequest.value!
+    secretRequest.value = null
+    expect(mocks.warning).toHaveBeenCalledWith('认证已取消，已开启 1 条隧道，2 条尚未处理')
+    pending.retry()
+    expect(mocks.call.mock.calls.map(([args]) => args[1])).not.toContain('C')
+    expect(mocks.success).not.toHaveBeenCalled()
+  })
+
+  it.each([true, false])('过期的联合刷新不会覆盖单项写入，保存=%s', async saving => {
+    const rule = mkRule()
+    let finish!: (items: SavedTunnel[]) => void
+    const slow = new Promise<SavedTunnel[]>(resolve => { finish = resolve })
+    mocks.call.mockReturnValueOnce(slow).mockResolvedValueOnce([])
+    const early = refreshTunnelState(true)
+    const after = saving ? [rule] : []
+    mocks.call.mockResolvedValueOnce(rule).mockResolvedValueOnce(after)
+    if (saving) await saveTunnelPreset(rule)
+    else await deleteTunnelPreset(rule.id)
+    mocks.call.mockResolvedValueOnce([mkInfo()])
+    await refreshActiveTunnels()
+    finish(saving ? [] : [rule])
+    await early
+    expect(savedTunnels.value).toEqual(after)
+    expect(activeTunnels.value).toHaveLength(1)
+  })
+
+  it('持续失败时合并重试并退避，手动刷新仍可立即恢复', async () => {
+    const rule = mkRule({ autoStart: true })
+    mocks.call.mockRejectedValue(new Error('读取失败'))
+    expect(await initTunnels()).toBe(false)
+    await Promise.all(['A', 'B'].map(target => triggerAutoStartTunnels(rule.config, target)))
+    await triggerAutoStartTunnels(rule.config, 'C')
+    expect(mocks.call).toHaveBeenCalledTimes(4)
+    expect(mocks.warning).toHaveBeenCalledOnce()
+    mocks.call.mockResolvedValueOnce([rule]).mockResolvedValueOnce([])
+    expect(await refreshTunnelState()).toBe(true)
+    expect(savedTunnels.value).toEqual([rule])
+  })
+
+  it('初始化瞬时失败后下次自动启动重新读取', async () => {
+    const rule = mkRule({ autoStart: true })
+    mocks.call.mockRejectedValueOnce(new Error('transient')).mockResolvedValueOnce([])
+    expect(await initTunnels()).toBe(false)
+    mocks.call.mockImplementation(async (args: string[]) => {
+      if (args[1] === 'saved') return [rule]
+      if (args[1] === 'list') return []
+      return mkInfo()
+    })
+    const r = await triggerAutoStartTunnels(rule.config, rule.target)
+    expect(r?.started).toBe(1)
+    expect(savedTunnelsLoaded.value).toBe(true)
   })
 })
 

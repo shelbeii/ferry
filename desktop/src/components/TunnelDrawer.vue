@@ -20,6 +20,8 @@ import { connections, connectionsPath, projects, secretRequest, trustRequest } f
 import {
   activeTunnels,
   canSaveActiveAsPreset,
+  closeAllTunnels,
+  openAdhocTunnel,
   deleteTunnelPreset,
   drainTunnel,
   formatSavedRuleRoute,
@@ -493,20 +495,23 @@ async function submitSave(mode: 'save-only' | 'save-and-start' | 'restart-after-
   if (submitting.value) return
   const built = buildInputFromForm()
   if (!built) return
+  const submitted = form.value
   submitting.value = true
   try {
     const oldActive = editingRuleActive.value
     const saved = await saveTunnelPreset(built.input)
     if (mode === 'save-only') {
-      ElMessage.success(editingId.value ? '隧道规则已更新' : '隧道规则已保存')
-      closeForm()
+      ElMessage.success(built.input.id ? '隧道规则已更新' : '隧道规则已保存')
+      if (form.value === submitted) closeForm()
       return
     }
+    // 保存已经落盘。即使开启失败，原表单重试也应更新同一条规则。
+    if (form.value === submitted && showForm.value) editingId.value = saved.id
     if (mode === 'restart-after-save' && oldActive) {
-      await stopTunnel(oldActive, true)
+      if (!(await stopTunnel(oldActive))) return
     }
     const res = await startSavedTunnel(saved, { silentToast: false })
-    if (res.ok || res.authPaused) {
+    if (form.value === submitted && (res.ok || res.authPaused)) {
       closeForm()
     }
   } catch (e) {
@@ -516,21 +521,20 @@ async function submitSave(mode: 'save-only' | 'save-and-start' | 'restart-after-
   }
 }
 
-async function submitAdhocTunnel(srv: ServerChoice, args: string[]) {
+async function submitAdhocTunnel(srv: ServerChoice, args: string[], submitted = form.value) {
   if (submitting.value) return
   submitting.value = true
   try {
-    const info = await call<ForwardInfo>(args)
+    const info = await openAdhocTunnel(args)
     ElMessage.success(`隧道已建立：${tunnelEndpointText(info)}`)
-    closeForm()
-    await refresh(true)
+    if (form.value === submitted) closeForm()
   } catch (e) {
     const err = e as Error
     const detail = e instanceof FerryError ? e.detail : undefined
     if (detail?.kind === 'unknown-host' || (e instanceof FerryError && e.unknownHost)) {
-      trustRequest.value = { target: srv.target, config: srv.config, retry: () => void submitAdhocTunnel(srv, args) }
+      trustRequest.value = { target: srv.target, config: srv.config, retry: () => void submitAdhocTunnel(srv, args, submitted) }
     } else if (detail && isSecretKind(detail.kind)) {
-      secretRequest.value = { detail, config: srv.config, retry: () => void submitAdhocTunnel(srv, args) }
+      secretRequest.value = { detail, config: srv.config, retry: () => void submitAdhocTunnel(srv, args, submitted) }
     } else {
       ElMessage.error(err.message)
     }
@@ -585,7 +589,7 @@ async function handleDeleteRule(row: RuleRow) {
   }
   try {
     if (row.live && row.active) {
-      await stopTunnel(row.active, true)
+      if (!(await stopTunnel(row.active))) return
     }
     await deleteTunnelPreset(row.rule.id)
     if (editingId.value === row.rule.id) {
@@ -633,9 +637,8 @@ async function closeAllVisible() {
     if (scope) {
       await stopServerTunnels(scope.config, scope.target)
     } else {
-      await call(['forward', 'close'])
+      await closeAllTunnels()
       ElMessage.success('已关闭全部活跃隧道')
-      await refresh(true)
     }
   } catch (e) {
     ElMessage.error((e as Error).message)
@@ -1094,8 +1097,8 @@ function clearScope() {
         <!-- 未保存的临时运行中隧道（如软件页打开网页、命令行启动、或仅临时开启） -->
         <section v-if="visibleAdhocTunnels.length" class="tunnel-adhoc-section">
           <div class="tunnel-section-label">
-            <span>临时隧道</span>
-            <span class="section-sub">{{ visibleAdhocTunnels.length }} 条未保存为常用规则</span>
+            <span>独立运行的隧道</span>
+            <span class="section-sub">{{ visibleAdhocTunnels.length }} 条与当前保存的规则不一致或尚未保存</span>
           </div>
           <div class="group-cards">
             <article
