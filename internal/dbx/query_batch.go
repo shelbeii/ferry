@@ -157,8 +157,21 @@ func mutatesSessionState(kind, stmt string) bool {
 			candidate = ok && id == "set_config"
 		}
 	}
-	if kind == MySQL && strings.Contains(stmtFlat(kind, stmt), ":=") {
-		return true
+	if kind == MySQL {
+		if strings.Contains(stmtFlat(kind, stmt), ":=") {
+			return true
+		}
+		into := false
+		for _, tok := range lexSQL(kind, stmt) {
+			switch tok.Kind {
+			case tokSpace, tokLineComment, tokBlockComment:
+				continue
+			}
+			if into && strings.HasPrefix(tok.Text, "@") {
+				return true
+			}
+			into = tok.Kind == tokWord && strings.EqualFold(tok.Text, "INTO")
+		}
 	}
 	return false
 }

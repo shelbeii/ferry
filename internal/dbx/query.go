@@ -472,46 +472,54 @@ func (cl *Client) Query(ctx context.Context, dbName, src string, o QueryOptions)
 	}
 	stop := o.Stop || (hasWrite && !o.ContinueOnError)
 	var dropSess *session
-	// 多结果查询中，函数或视图也可能间接改变 search_path。仅在有多个可重放
-	// 查询时比较服务端实际解析范围，避免给普通单条查询增加网络往返。
-	replayCount := 0
-	if sess != nil && kind == Postgres && len(stmts) > 1 {
-		for _, stmt := range stmts {
-			if stoppable(kind, stmt) {
-				replayCount++
-			}
-		}
-	}
-	var previousScope string
+	// 单条查询中的函数或视图也可能改写 search_path。比较解析前后的服务端状态。
 	invalidThrough := -1
 	for i, s := range stmts {
+		checkScope := sess != nil && kind == Postgres && stoppable(kind, s) && pgTxStatus(conn) == 'I'
+		var before string
+		if checkScope {
+			before = pgReplayScope(ctx, conn)
+		}
 		r, rawErr := cl.runOne(ctx, conn, dbName, id, s, o.Max)
 		// 跳过前置 Ping 后如果首句因长连接已断开而失败：先在持锁期间摘除旧会话，再解锁并关闭底层连接，杜绝竞态与死锁。
 		if i == 0 && skippedPing && o.Session != "" && rawErr != nil && ctx.Err() == nil && isConnError(rawErr) {
+			retry := !hasWrite && !sess.stateful
+			if sess.stateful {
+				r.Error = errSessionExpired.Error() + "：" + r.Error
+			}
 			oldConn := cl.detachSessionIf(o.Session, sess)
 			releaseOnce()
 			if oldConn != nil {
 				_ = oldConn.Close()
 			}
 			sess = nil
-			if errors.Is(rawErr, driver.ErrBadConn) || !queryWrite(kind, s) {
+			if retry {
 				if conn2, sess2, release2, _, err2 := cl.acquireSessionRef(ctx, o.Session, dbName); err2 == nil {
 					conn, sess, release, released, skippedPing = conn2, sess2, release2, false, false
 					id = sess.id
+					if checkScope {
+						before = pgReplayScope(ctx, conn)
+					}
 					r, rawErr = cl.runOne(ctx, conn, dbName, id, s, o.Max)
 				}
 			}
 		}
-		if replayCount > 1 && rawErr == nil && ctx.Err() == nil {
-			if mutatesSessionState(kind, s) {
-				previousScope = ""
-			} else if len(r.Columns) > 0 && pgTxStatus(conn) == 'I' {
-				var scope string
-				err := conn.QueryRowContext(ctx, `SELECT pg_catalog.json_build_array(current_user,pg_catalog.current_setting('search_path'),pg_catalog.current_schemas(true))::text`).Scan(&scope)
-				if err != nil || previousScope != "" && previousScope != scope {
-					invalidThrough = i
+		if sess != nil && rawErr == nil {
+			switch FirstWord(kind, s) {
+			case "BEGIN", "START", "SAVEPOINT":
+				sess.stateful = true
+			default:
+				if mutatesSessionState(kind, s) {
+					sess.stateful = true
 				}
-				previousScope = scope
+			}
+		}
+		if checkScope && rawErr == nil && len(r.Columns) > 0 {
+			if before == "" || pgTxStatus(conn) != 'I' || before != pgReplayScope(ctx, conn) {
+				invalidThrough = i
+				if sess != nil {
+					sess.stateful = true
+				}
 			}
 		}
 		out = append(out, r)
@@ -561,13 +569,11 @@ func (cl *Client) Query(ctx context.Context, dbName, src string, o QueryOptions)
 		// 仍在持有会话锁时从 cl.sessions 摘除，再解锁关闭底层连接，彻底杜绝取消后立刻重跑复用待关连接的竞态。
 		closeDetached = cl.detachSessionIf(o.Session, dropSess)
 	}
-	releaseOnce()
-	if closeDetached != nil {
-		_ = closeDetached.Close()
-	}
 	if o.Session == "" {
 		// 临时调用没有窗口可以继续这笔事务。禁止把状态未明的连接交回普通连接池。
-		discard := false
+		// MySQL 的 USE、自动提交、用户变量即使不在显式事务中也会污染下一次请求。
+		// PostgreSQL 的 SET、临时表和用户函数也会改变物理连接状态。
+		discard := kind == MySQL || postgresProtocol(kind)
 		for i := range rs {
 			if rs[i].Transaction == "pending" || rs[i].Transaction == "unknown" {
 				rs[i].Transaction = "unknown"
@@ -578,14 +584,26 @@ func (cl *Client) Query(ctx context.Context, dbName, src string, o QueryOptions)
 			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 		}
 	}
+	releaseOnce()
+	if closeDetached != nil {
+		_ = closeDetached.Close()
+	}
 	return rs, err
+}
+
+func pgReplayScope(ctx context.Context, conn *sql.Conn) string {
+	var scope string
+	if err := conn.QueryRowContext(ctx, `SELECT pg_catalog.json_build_array(current_user,pg_catalog.current_setting('search_path'),pg_catalog.current_schemas(true))::text`).Scan(&scope); err != nil {
+		return ""
+	}
+	return scope
 }
 
 func isConnError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, driver.ErrBadConn) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+	if errors.Is(err, sql.ErrConnDone) || errors.Is(err, driver.ErrBadConn) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
 		errors.Is(err, io.ErrClosedPipe) || errors.Is(err, net.ErrClosed) || errors.Is(err, mysql.ErrInvalidConn) {
 		return true
 	}

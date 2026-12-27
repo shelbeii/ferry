@@ -54,13 +54,14 @@ type Client struct {
 	addr     string // 实际连的地址（容器时是查到的容器 IP）
 	dmRoute  string // 达梦驱动拨号时使用的地址键
 
-	mu       sync.Mutex
-	dbs      map[string]*sql.DB
-	sessions map[string]*session
-	tiCache  map[string]cachedTableInfo
-	users    int
-	lastUsed time.Time
-	closed   bool
+	mu              sync.Mutex
+	dbs             map[string]*sql.DB
+	sessions        map[string]*session
+	expiredSessions map[string]bool // 意外断开后保留失效标记，直到窗口显式关闭
+	tiCache         map[string]cachedTableInfo
+	users           int
+	lastUsed        time.Time
+	closed          bool
 	// stale 已经换成新的了（改了连接、通道断了）：没人用了就关掉
 	stale   bool
 	Version string
@@ -118,6 +119,8 @@ func (cl *Client) EnsureTunnelAlive(ctx context.Context) bool {
 var sessionPingInterval = 30 * time.Second
 
 type session struct {
+	// 会话内已建立事务或变更选库、变量等上下文，断线后不能透明重放。
+	stateful bool
 	sem      chan struct{} // 容量 1 的可取消会话互斥信号量，防止慢查询阻塞后续请求无法取消
 	db       string
 	conn     *sql.Conn
@@ -161,10 +164,11 @@ type Manager struct {
 	mu      sync.Mutex
 	clients map[string]*Client // 连接 ID → 状态
 	// opening 正在打开的连接：同一个连接同时来的请求等它打开完再复用（不然后一个会把前一个正在用的关掉）
-	opening map[string]chan struct{}
-	gen     uint64 // 全量失效代次：防止 InvalidateAll/Close("") 期间并发 connect 完的连接再被回填缓存
-	keep    bool
-	once    sync.Once
+	opening         map[string]chan struct{}
+	expiredSessions map[string]map[string]bool // 客户端整体回收后按连接 ID 转交新实例
+	gen             uint64                     // 全量失效代次：防止 InvalidateAll/Close("") 期间并发 connect 完的连接再被回填缓存
+	keep            bool
+	once            sync.Once
 }
 
 // Default ferry serve 和命令行共用；serve 启动时调 Default.Keep()。
@@ -182,47 +186,57 @@ func (m *Manager) reap() {
 	t := time.NewTicker(time.Minute)
 	defer t.Stop()
 	for range t.C {
-		var (
-			expiredConns   []*sql.Conn
-			expiredRSess   []*rsession
-			expiredClients []*Client
-		)
-		m.mu.Lock()
-		for id, c := range m.clients {
-			c.mu.Lock()
-			idle := c.users == 0 && time.Since(c.lastUsed) > IdleClose
-			dead := c.users == 0 && c.tn != nil && !c.tn.Alive()
-			// 查询窗口的会话单独按空闲时间关（正在执行查询或导出的活跃会话不回收），
-			// 且严禁在持锁期间调用 s.conn.Close()，避免与 stopStmt -> cl.pool -> cl.mu 发生锁顺序死锁。
-			for sid, s := range c.sessions {
-				if time.Since(s.lastUsed) > IdleClose && s.tryLock() {
-					delete(c.sessions, sid)
-					expiredConns = append(expiredConns, s.conn)
-					s.unlock()
+		m.reapIdle()
+	}
+}
+
+func (m *Manager) reapIdle() {
+	var (
+		expiredConns   []*sql.Conn
+		expiredRSess   []*rsession
+		expiredClients []*Client
+	)
+	m.mu.Lock()
+	for id, c := range m.clients {
+		c.mu.Lock()
+		idle := c.users == 0 && time.Since(c.lastUsed) > IdleClose
+		dead := c.users == 0 && c.tn != nil && !c.tn.Alive()
+		// 查询窗口的会话单独按空闲时间关（正在执行查询或导出的活跃会话不回收），
+		// 且严禁在持锁期间调用 s.conn.Close()，避免与 stopStmt -> cl.pool -> cl.mu 发生锁顺序死锁。
+		for sid, s := range c.sessions {
+			if (idle || dead || time.Since(s.lastUsed) > IdleClose) && s.tryLock() {
+				if s.stateful {
+					c.expireSessionLocked(sid)
 				}
-			}
-			for sid, s := range c.rsess {
-				if time.Since(s.lastUsed) > IdleClose {
-					delete(c.rsess, sid)
-					expiredRSess = append(expiredRSess, s)
-				}
-			}
-			c.mu.Unlock()
-			if idle || dead {
-				delete(m.clients, id)
-				expiredClients = append(expiredClients, c)
+				delete(c.sessions, sid)
+				expiredConns = append(expiredConns, s.conn)
+				s.unlock()
 			}
 		}
-		m.mu.Unlock()
-		for _, conn := range expiredConns {
-			_ = conn.Close()
+		for sid, s := range c.rsess {
+			if time.Since(s.lastUsed) > IdleClose {
+				delete(c.rsess, sid)
+				expiredRSess = append(expiredRSess, s)
+			}
 		}
-		for _, rs := range expiredRSess {
-			rs.close()
+		if idle || dead {
+			m.preserveSessionsLocked(id, c)
 		}
-		for _, c := range expiredClients {
-			c.close()
+		c.mu.Unlock()
+		if idle || dead {
+			delete(m.clients, id)
+			expiredClients = append(expiredClients, c)
 		}
+	}
+	m.mu.Unlock()
+	for _, conn := range expiredConns {
+		_ = conn.Close()
+	}
+	for _, rs := range expiredRSess {
+		rs.close()
+	}
+	for _, c := range expiredClients {
+		c.close()
 	}
 }
 
@@ -235,6 +249,44 @@ func clientKey(c *Conn, password string) string {
 // ApprovalKey 绑定确认框所展示的连接配置和实际执行，避免确认期间连接被改到另一台库。
 func (c *Conn) ApprovalKey() string { return clientKey(c, "") }
 
+func (cl *Client) expireSessionLocked(sid string) {
+	if cl.expiredSessions == nil {
+		cl.expiredSessions = make(map[string]bool)
+	}
+	cl.expiredSessions[sid] = true
+}
+
+// 调用方依次持有 m.mu、cl.mu。不能在这里等待会话锁。正在运行的语句
+// 可能已经开始事务，连接更换后必须让窗口重新确认，不能透明地切到自动提交。
+func (m *Manager) preserveSessionsLocked(id string, cl *Client) {
+	cl.stale = true
+	for sid, s := range cl.sessions {
+		if !s.tryLock() {
+			cl.expireSessionLocked(sid)
+			continue
+		}
+		if s.stateful {
+			cl.expireSessionLocked(sid)
+		}
+		s.unlock()
+	}
+	if len(cl.expiredSessions) == 0 {
+		return
+	}
+	if m.expiredSessions == nil {
+		m.expiredSessions = make(map[string]map[string]bool)
+	}
+	m.expiredSessions[id] = cl.expiredSessions
+	cl.expiredSessions = nil
+}
+
+func (m *Manager) removeClientLocked(id string, c *Client) {
+	c.mu.Lock()
+	m.preserveSessionsLocked(id, c)
+	delete(m.clients, id)
+	c.mu.Unlock()
+}
+
 // Retire 将仍挂载在缓存中的指定连接实例淘汰（避免误删并发新建的新连接），待无引用时关闭。
 func (m *Manager) Retire(id string, target *Client) {
 	if id == "" || target == nil {
@@ -243,7 +295,7 @@ func (m *Manager) Retire(id string, target *Client) {
 	m.mu.Lock()
 	matched := m.clients[id] == target
 	if matched {
-		delete(m.clients, id)
+		m.removeClientLocked(id, target)
 	}
 	m.mu.Unlock()
 	if matched {
@@ -315,7 +367,7 @@ func (m *Manager) Open(ctx context.Context, c *Conn, password string, open OpenT
 		}
 		cl := m.clients[c.ID]
 		if cl != nil && (cl.key != key || (cl.tn != nil && !cl.tn.Alive())) {
-			delete(m.clients, c.ID)
+			m.removeClientLocked(c.ID, cl)
 			cl.retire()
 			cl = nil
 		}
@@ -360,8 +412,11 @@ func (m *Manager) Open(ctx context.Context, c *Conn, password string, open OpenT
 				invalidated = true
 			} else {
 				if old := m.clients[c.ID]; old != nil {
+					m.removeClientLocked(c.ID, old)
 					old.retire()
 				}
+				cl.expiredSessions = m.expiredSessions[c.ID]
+				delete(m.expiredSessions, c.ID)
 				m.clients[c.ID] = cl
 			}
 		}
@@ -475,6 +530,11 @@ func (m *Manager) Close(id string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.gen++
+	for k := range m.expiredSessions {
+		if id == "" || k == id || strings.HasPrefix(k, id+"#") {
+			delete(m.expiredSessions, k)
+		}
+	}
 	for k, c := range m.clients {
 		if id == "" || k == id || strings.HasPrefix(k, id+"#") {
 			delete(m.clients, k)
@@ -490,7 +550,7 @@ func (m *Manager) InvalidateAll() {
 	m.gen++
 	toRetire := make([]*Client, 0, len(m.clients))
 	for k, c := range m.clients {
-		delete(m.clients, k)
+		m.removeClientLocked(k, c)
 		toRetire = append(toRetire, c)
 	}
 	m.mu.Unlock()
@@ -536,12 +596,20 @@ func (m *Manager) Opened() []string {
 // CloseSession 关闭查询窗口的会话。
 func (m *Manager) CloseSession(id, sid string) {
 	m.mu.Lock()
+	if expired := m.expiredSessions[id]; expired != nil {
+		delete(expired, sid)
+		if len(expired) == 0 {
+			delete(m.expiredSessions, id)
+		}
+	}
 	cl := m.clients[id]
-	m.mu.Unlock()
 	if cl == nil {
+		m.mu.Unlock()
 		return
 	}
 	cl.mu.Lock()
+	m.mu.Unlock()
+	delete(cl.expiredSessions, sid)
 	s := cl.sessions[sid]
 	if s != nil {
 		delete(cl.sessions, sid)
@@ -920,6 +988,8 @@ func (cl *Client) acquireSession(ctx context.Context, sid, dbName string) (*sql.
 	return conn, release, skippedPing, err
 }
 
+var errSessionExpired = errors.New("查询会话已断开，未提交的事务和会话状态可能已丢失。请核实数据后关闭此查询窗口并新建窗口")
+
 func (cl *Client) acquireSessionRef(ctx context.Context, sid, dbName string) (*sql.Conn, *session, func(), bool, error) {
 	if sid == "" {
 		db, err := cl.DB(ctx, dbName)
@@ -938,14 +1008,19 @@ func (cl *Client) acquireSessionRef(ctx context.Context, sid, dbName string) (*s
 		cl.mu.Unlock()
 		return nil, nil, nil, false, errors.New("连接已关闭")
 	}
+	if cl.stale || cl.expiredSessions[sid] {
+		cl.mu.Unlock()
+		return nil, nil, nil, false, errSessionExpired
+	}
 	s := cl.sessions[sid]
 	if s != nil && s.db != dbKey {
 		delete(cl.sessions, sid)
 		cl.mu.Unlock()
+		old := s
 		safe.Go("关闭切库旧查询会话", func() {
-			_ = s.lock(context.Background())
-			_ = s.conn.Close()
-			s.unlock()
+			_ = old.lock(context.Background())
+			_ = old.conn.Close()
+			old.unlock()
 		})
 		s = nil
 		cl.mu.Lock()
@@ -961,7 +1036,7 @@ func (cl *Client) acquireSessionRef(ctx context.Context, sid, dbName string) (*s
 		}
 		// 拿到会话互斥锁后复核会话未被并发 Drop/替换或关闭
 		cl.mu.Lock()
-		still := !cl.closed && cl.sessions[sid] == s && s.db == dbKey
+		still := !cl.closed && !cl.stale && cl.sessions[sid] == s && s.db == dbKey
 		recent := still && sessionPingInterval > 0 && time.Since(s.lastUsed) < sessionPingInterval
 		if recent {
 			s.lastUsed = time.Now()
@@ -977,12 +1052,13 @@ func (cl *Client) acquireSessionRef(ctx context.Context, sid, dbName string) (*s
 				cl.mu.Unlock()
 				return s.conn, s, func() { s.unlock() }, false, nil
 			}
-			cl.mu.Lock()
-			if cl.sessions[sid] == s {
-				delete(cl.sessions, sid)
+			if detached := cl.detachSessionIf(sid, s); detached != nil {
+				_ = detached.Close()
 			}
-			cl.mu.Unlock()
-			_ = s.conn.Close()
+			if s.stateful {
+				s.unlock()
+				return nil, nil, nil, false, errSessionExpired
+			}
 		}
 		s.unlock()
 		if ctx.Err() != nil {
@@ -993,6 +1069,11 @@ func (cl *Client) acquireSessionRef(ctx context.Context, sid, dbName string) (*s
 			cl.mu.Unlock()
 			return nil, nil, nil, false, errors.New("连接已关闭")
 		}
+	}
+	// 等待会话锁的时候，回收器可能已摘除旧会话并标记失效。
+	if cl.stale || cl.expiredSessions[sid] {
+		cl.mu.Unlock()
+		return nil, nil, nil, false, errSessionExpired
 	}
 	open := 0
 	for _, cur := range cl.sessions {
@@ -1020,11 +1101,15 @@ func (cl *Client) acquireSessionRef(ctx context.Context, sid, dbName string) (*s
 	ns := newSession(dbKey, c, id)
 	_ = ns.lock(context.Background())
 	cl.mu.Lock()
-	if cl.closed {
+	if cl.closed || cl.stale || cl.expiredSessions[sid] {
+		err := errors.New("连接已关闭")
+		if cl.stale || cl.expiredSessions[sid] {
+			err = errSessionExpired
+		}
 		cl.mu.Unlock()
 		ns.unlock()
 		_ = c.Close()
-		return nil, nil, nil, false, errors.New("连接已关闭")
+		return nil, nil, nil, false, err
 	}
 	if cl.sessions == nil {
 		cl.sessions = map[string]*session{}
@@ -1037,7 +1122,7 @@ func (cl *Client) acquireSessionRef(ctx context.Context, sid, dbName string) (*s
 			return nil, nil, nil, false, err
 		}
 		cl.mu.Lock()
-		if !cl.closed && cl.sessions[sid] == old {
+		if !cl.closed && !cl.stale && cl.sessions[sid] == old {
 			old.lastUsed = time.Now()
 			cl.mu.Unlock()
 			return old.conn, old, func() { old.unlock() }, false, nil
@@ -1093,12 +1178,9 @@ func (cl *Client) acquireExistingSessionRef(ctx context.Context, sid, dbName str
 		return nil, nil, "", nil, errors.New("查询窗口的会话状态已变化，请重新执行查询后再导出")
 	}
 	if err := s.conn.PingContext(ctx); err != nil {
-		cl.mu.Lock()
-		if cl.sessions[sid] == s {
-			delete(cl.sessions, sid)
+		if detached := cl.detachSessionIf(sid, s); detached != nil {
+			_ = detached.Close()
 		}
-		cl.mu.Unlock()
-		_ = s.conn.Close()
 		s.unlock()
 		return nil, nil, "", nil, errors.New("当前查询会话已断开，请重新执行查询后再导出")
 	}
@@ -1300,6 +1382,10 @@ func (cl *Client) detachSessionIf(sid string, target *session) *sql.Conn {
 	cl.mu.Lock()
 	s := cl.sessions[sid]
 	if s != nil && (target == nil || s == target) {
+		// 非空 target 表示调用者持有该会话锁，且连接因查询、导出或探活失败而失效。
+		if target != nil && s.stateful {
+			cl.expireSessionLocked(sid)
+		}
 		delete(cl.sessions, sid)
 	} else {
 		s = nil
