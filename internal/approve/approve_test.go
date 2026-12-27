@@ -236,14 +236,20 @@ func TestTwoPhasePrepareCommitAndSecurity(t *testing.T) {
 	if err != nil || prep.Eligible || prep.ForceDesktopReason == "" {
 		t.Fatalf("secret 应标记不可在客户端确认：%v %+v", err, prep)
 	}
+	fallbackDone := make(chan result, 1)
 	go func() {
-		_, _, _ = Commit(ctx, file, prep.Token, "s1", ConfirmEvidence{FallbackToDesktop: true, FallbackReason: "强制回退桌面端"}, nil, nil)
+		var out result
+		out.d, out.o, out.err = Commit(ctx, file, prep.Token, "s1", ConfirmEvidence{FallbackToDesktop: true, FallbackReason: "强制回退桌面端"}, nil, nil)
+		fallbackDone <- out
 	}()
 	r = <-got
 	if r.ClientConfirmed || len(r.Detail) == 0 || r.Detail[0] != "强制回退桌面端" {
 		t.Fatalf("回退桌面端应为非 ClientConfirmed 且带原因：%+v", r)
 	}
 	h.Decide(r.ID, Decision{Note: "拒绝"})
+	if out := <-fallbackDone; out.err != nil || out.d.Approve {
+		t.Fatalf("回退桌面端拒绝结果不对：%+v", out)
+	}
 
 	// 4. Prepare → Cancel 销毁令牌
 	prep, err = Prepare(ctx, file, Request{ID: "p5", Session: "s1", Action: "restart", Target: "test"})
@@ -379,12 +385,10 @@ func TestHubSessionsUnblockCancelAndBye(t *testing.T) {
 }
 
 func TestExtendPendingAndLegacyCompatibility(t *testing.T) {
-	oldTimeout, oldMax := waitTimeout, maxWaitTimeout
-	waitTimeout = 220 * time.Millisecond
-	maxWaitTimeout = 560 * time.Millisecond
+	oldTimeout, oldMax := waitTimeoutNs.Swap(int64(220*time.Millisecond)), maxWaitTimeoutNs.Swap(int64(560*time.Millisecond))
 	t.Cleanup(func() {
-		waitTimeout = oldTimeout
-		maxWaitTimeout = oldMax
+		waitTimeoutNs.Store(oldTimeout)
+		maxWaitTimeoutNs.Store(oldMax)
 	})
 
 	file := filepath.Join(t.TempDir(), "mcp", "approver.json")

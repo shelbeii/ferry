@@ -28,6 +28,7 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/captain/ferry/internal/ai"
@@ -165,9 +166,28 @@ const MaxTimeout = 15 * time.Minute
 const DefaultExtend = 5 * time.Minute
 
 var (
-	waitTimeout    = Timeout
-	maxWaitTimeout = MaxTimeout
+	waitTimeoutNs    atomic.Int64
+	maxWaitTimeoutNs atomic.Int64
 )
+
+func init() {
+	waitTimeoutNs.Store(int64(Timeout))
+	maxWaitTimeoutNs.Store(int64(MaxTimeout))
+}
+
+func currentWaitTimeout() time.Duration {
+	if v := time.Duration(waitTimeoutNs.Load()); v > 0 {
+		return v
+	}
+	return Timeout
+}
+
+func currentMaxWaitTimeout() time.Duration {
+	if v := time.Duration(maxWaitTimeoutNs.Load()); v > 0 {
+		return v
+	}
+	return MaxTimeout
+}
 
 // maxWireLine 单条本地审批请求最大字节数（与 ferry serve 一致），防止异常大报文耗尽内存。
 const maxWireLine = 32 << 20
@@ -787,8 +807,9 @@ func (h *Hub) handleAsk(c net.Conn, r *bufio.Reader, req Request, supportsExtend
 
 func (h *Hub) runPending(c net.Conn, r *bufio.Reader, req Request, supportsExtend bool, send func(message) error, reject func(string)) {
 	now := time.Now()
-	deadline := now.Add(waitTimeout)
-	maxDeadline := now.Add(maxWaitTimeout)
+	wt := currentWaitTimeout()
+	deadline := now.Add(wt)
+	maxDeadline := now.Add(currentMaxWaitTimeout())
 	if maxDeadline.Before(deadline) {
 		maxDeadline = deadline
 	}
@@ -848,7 +869,7 @@ waitLoop:
 			if extended {
 				d = Decision{Note: "等待确认已超时（已到最长等待时间）"}
 			} else {
-				mins := int(waitTimeout / time.Minute)
+				mins := int(wt / time.Minute)
 				if mins < 1 {
 					d = Decision{Note: "等待确认已超时"}
 				} else {
@@ -1180,7 +1201,7 @@ func sendAndWait(ctx context.Context, file string, w wireRequest, onDecision fun
 		}
 		return fmt.Errorf("和 Ferry 桌面版的连接断开了：%v", err)
 	}
-	c.SetReadDeadline(time.Now().Add(waitTimeout + 30*time.Second))
+	c.SetReadDeadline(time.Now().Add(currentWaitTimeout() + 30*time.Second))
 	var d Decision
 	for {
 		var m message
