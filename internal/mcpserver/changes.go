@@ -1001,10 +1001,15 @@ func (o *op) view() (any, error) {
 	case "waiting":
 		if o.waitState != "" {
 			v["state"] = o.waitState
-			v["next"] = "用户还没点同意或拒绝（最多等 5 分钟）。请不要提前结束回复，继续调用 task_status(id=\"" + o.req.ID + "\", wait=40) 等待结果"
+			v["next"] = "用户还没点同意或拒绝（最多等 5 分钟，用户可在核查期间延长）。请不要提前结束回复，继续调用 task_status(id=\"" + o.req.ID + "\", wait=40) 等待结果"
 		} else {
 			v["state"] = "等用户在 Ferry 里确认"
-			v["next"] = "还没确认（最多等 5 分钟）。过一会儿用 task_status 查这个 id"
+			if len(o.progress) > 0 {
+				v["progress"] = slices.Clone(o.progress)
+				v["next"] = "用户正在 Ferry 中核查（已延长等待）。请继续用 task_status(id=\"" + o.req.ID + "\", wait=40) 等待结果"
+			} else {
+				v["next"] = "还没确认（最多等 5 分钟，用户可在核查期间延长）。过一会儿用 task_status 查这个 id"
+			}
 		}
 		return v, nil
 	case "running":

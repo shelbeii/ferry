@@ -112,11 +112,13 @@ type Request struct {
 	Database      string     `json:"database,omitempty"`
 	Stmts         []string   `json:"stmts,omitempty"`
 	// ClientConfirmed 用户已经在编程软件里确认了（只由桌面端 Hub 验完 prepareToken 后置位）：桌面版不再弹窗，直接静默执行
-	ClientConfirmed bool     `json:"clientConfirmed,omitempty"`
-	ConfirmChannel  string   `json:"confirmChannel,omitempty"` // desktop | mcp-app | elicitation | two-step
-	ConfirmNote     string   `json:"confirmNote,omitempty"`    // 确认渠道说明（给桌面通知与审计记录用）
-	Detail          []string `json:"detail,omitempty"`         // 补充说明（代码提交、构建命令、线上版本……）
-	Reason          string   `json:"reason,omitempty"`         // 编程软件说的理由
+	ClientConfirmed bool      `json:"clientConfirmed,omitempty"`
+	ConfirmChannel  string    `json:"confirmChannel,omitempty"` // desktop | mcp-app | elicitation | two-step
+	ConfirmNote     string    `json:"confirmNote,omitempty"`    // 确认渠道说明（给桌面通知与审计记录用）
+	Detail          []string  `json:"detail,omitempty"`         // 补充说明（代码提交、构建命令、线上版本……）
+	Reason          string    `json:"reason,omitempty"`         // 编程软件说的理由
+	ExpiresAt       time.Time `json:"expiresAt,omitempty"`      // 桌面端等待确认的截止时间（续期时会同步刷新）
+	CanExtend       bool      `json:"canExtend,omitempty"`      // 本次连接支持在等待期间有限续期
 }
 
 // Prepared 桌面端预检后冻结的请求与一次性令牌。
@@ -153,8 +155,19 @@ type Outcome struct {
 	Log   []string        `json:"log,omitempty"`  // 过程的最后几十行（失败时含构建输出）
 }
 
-// Timeout 等用户决定最多多久。
+// Timeout 等用户决定默认最多多久。
 const Timeout = 5 * time.Minute
+
+// MaxTimeout 用户主动延长等待后的总等待上限（防止请求无限期挂起）。
+const MaxTimeout = 15 * time.Minute
+
+// DefaultExtend 每次续期默认延长的时长。
+const DefaultExtend = 5 * time.Minute
+
+var (
+	waitTimeout    = Timeout
+	maxWaitTimeout = MaxTimeout
+)
 
 // maxWireLine 单条本地审批请求最大字节数（与 ferry serve 一致），防止异常大报文耗尽内存。
 const maxWireLine = 32 << 20
@@ -182,11 +195,12 @@ type info struct {
 }
 
 type message struct {
-	Prepared *Prepared `json:"prepared,omitempty"`
-	Error    string    `json:"error,omitempty"`
-	Decision *Decision `json:"decision,omitempty"`
-	Progress string    `json:"progress,omitempty"`
-	Outcome  *Outcome  `json:"outcome,omitempty"`
+	Prepared      *Prepared  `json:"prepared,omitempty"`
+	Error         string     `json:"error,omitempty"`
+	ExtendedUntil *time.Time `json:"extendedUntil,omitempty"`
+	Decision      *Decision  `json:"decision,omitempty"`
+	Progress      string     `json:"progress,omitempty"`
+	Outcome       *Outcome   `json:"outcome,omitempty"`
 }
 
 // ---------------------------------------------------------------- 桌面版这边
@@ -198,6 +212,15 @@ type preparedEntry struct {
 	session            string
 	createdAt          time.Time
 	expiresAt          time.Time
+}
+
+type pendingEntry struct {
+	ch             chan Decision
+	extendCh       chan time.Time
+	session        string
+	deadline       time.Time
+	maxDeadline    time.Time
+	supportsExtend bool
 }
 
 // Hub 桌面版（ferry serve）里收请求、等用户决定、把执行过程交回去。
@@ -217,8 +240,7 @@ type Hub struct {
 	token           string
 	subs            map[int]func(kind string, v any) // 桌面版订阅（通常只有一个）
 	nextSub         int
-	pending         map[string]chan Decision // 等决定的
-	pendingSessions map[string]string        // pending ID → session（支持 --block 拉黑）
+	pending         map[string]*pendingEntry // 等决定的
 	running         map[string]chan message  // 已同意、桌面版正在执行的
 	runningSessions map[string]string        // running ID → session（支持跨进程取消任务校验）
 	outbox          map[string]chan message  // 每个等决定的请求收进展和结果的通道（同意时放进 running）
@@ -232,8 +254,7 @@ func NewHub(file string) *Hub {
 	return &Hub{
 		file:            file,
 		subs:            map[int]func(string, any){},
-		pending:         map[string]chan Decision{},
-		pendingSessions: map[string]string{},
+		pending:         map[string]*pendingEntry{},
 		running:         map[string]chan message{},
 		runningSessions: map[string]string{},
 		outbox:          map[string]chan message{},
@@ -432,11 +453,10 @@ func (h *Hub) Subscribe(emit func(kind string, v any)) (func(), error) {
 			h.ln.Close()
 			h.ln = nil
 			h.removeFileLocked()
-			for rid, ch := range h.pending { // 桌面版关了：还在等的都算拒绝
-				ch <- Decision{Note: "Ferry 桌面版已关闭"}
+			for rid, entry := range h.pending { // 桌面版关了：还在等的都算拒绝
+				entry.ch <- Decision{Note: "Ferry 桌面版已关闭"}
 				delete(h.pending, rid)
 			}
-			clear(h.pendingSessions)
 			clear(h.prepared)
 			for rid, ch := range h.running { // 避免已同意执行中的 ferry mcp 连接永久卡死
 				select {
@@ -523,6 +543,7 @@ type wireRequest struct {
 	ProtocolVersion string           `json:"protocolVersion,omitempty"`
 	Channel         string           `json:"channel,omitempty"`
 	Capabilities    []string         `json:"capabilities,omitempty"`
+	SupportsExtend  bool             `json:"supportsExtend,omitempty"`
 	Evidence        *ConfirmEvidence `json:"evidence,omitempty"`
 }
 
@@ -579,7 +600,7 @@ func (h *Hub) handle(c net.Conn) {
 	case "commit":
 		h.handleCommit(c, r, w, send, reject)
 	case "":
-		h.handleAsk(c, r, w.Request, send, reject)
+		h.handleAsk(c, r, w.Request, w.SupportsExtend, send, reject)
 	default:
 		reject("不支持的审批操作：" + w.Op)
 	}
@@ -721,7 +742,7 @@ func (h *Hub) handleCommit(c net.Conn, r *bufio.Reader, w wireRequest, send func
 		if ev.FallbackReason != "" {
 			req.Detail = append([]string{ev.FallbackReason}, req.Detail...)
 		}
-		h.runPending(c, r, req, send, reject)
+		h.runPending(c, r, req, w.SupportsExtend, send, reject)
 		return
 	}
 	if !entry.eligible {
@@ -737,10 +758,10 @@ func (h *Hub) handleCommit(c net.Conn, r *bufio.Reader, w wireRequest, send func
 	req.ClientConfirmed = true
 	req.ConfirmChannel = ev.Channel
 	req.ConfirmNote = ev.Note
-	h.runPending(c, r, req, send, reject)
+	h.runPending(c, r, req, w.SupportsExtend, send, reject)
 }
 
-func (h *Hub) handleAsk(c net.Conn, r *bufio.Reader, req Request, send func(message) error, reject func(string)) {
+func (h *Hub) handleAsk(c net.Conn, r *bufio.Reader, req Request, supportsExtend bool, send func(message) error, reject func(string)) {
 	// 直接 Ask 通道绝不允许绕过桌面端弹窗
 	req.ClientConfirmed = false
 	req.ConfirmChannel = ""
@@ -761,11 +782,27 @@ func (h *Hub) handleAsk(c net.Conn, r *bufio.Reader, req Request, send func(mess
 			return
 		}
 	}
-	h.runPending(c, r, req, send, reject)
+	h.runPending(c, r, req, supportsExtend, send, reject)
 }
 
-func (h *Hub) runPending(c net.Conn, r *bufio.Reader, req Request, send func(message) error, reject func(string)) {
-	ch := make(chan Decision, 1)
+func (h *Hub) runPending(c net.Conn, r *bufio.Reader, req Request, supportsExtend bool, send func(message) error, reject func(string)) {
+	now := time.Now()
+	deadline := now.Add(waitTimeout)
+	maxDeadline := now.Add(maxWaitTimeout)
+	if maxDeadline.Before(deadline) {
+		maxDeadline = deadline
+	}
+	req.ExpiresAt = deadline
+	req.CanExtend = supportsExtend && deadline.Before(maxDeadline)
+
+	entry := &pendingEntry{
+		ch:             make(chan Decision, 1),
+		extendCh:       make(chan time.Time, 1),
+		session:        req.Session,
+		deadline:       deadline,
+		maxDeadline:    maxDeadline,
+		supportsExtend: supportsExtend,
+	}
 	h.mu.Lock()
 	if len(h.subs) == 0 {
 		h.mu.Unlock()
@@ -778,9 +815,8 @@ func (h *Hub) runPending(c net.Conn, r *bufio.Reader, req Request, send func(mes
 		return
 	}
 	msgs := make(chan message, 64)
-	h.pending[req.ID] = ch
+	h.pending[req.ID] = entry
 	if req.Session != "" {
-		h.pendingSessions[req.ID] = req.Session
 		h.recordSessionLocked(req.Session, 0, "", req.Client, "", req.ConfirmChannel, nil)
 	}
 	h.outbox[req.ID] = msgs
@@ -795,17 +831,55 @@ func (h *Hub) runPending(c net.Conn, r *bufio.Reader, req Request, send func(mes
 		_, _ = c.Read(one[:])
 		close(gone)
 	})
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+
 	var d Decision
-	select {
-	case d = <-ch:
-	case <-gone:
-		d = Decision{Note: "编程软件取消了"}
-	case <-time.After(Timeout):
-		d = Decision{Note: fmt.Sprintf("%d 分钟内没有确认", int(Timeout/time.Minute))}
+	extended := false
+waitLoop:
+	for {
+		select {
+		case d = <-entry.ch:
+			break waitLoop
+		case <-gone:
+			d = Decision{Note: "编程软件取消了"}
+			break waitLoop
+		case <-timer.C:
+			if extended {
+				d = Decision{Note: "等待确认已超时（已到最长等待时间）"}
+			} else {
+				mins := int(waitTimeout / time.Minute)
+				if mins < 1 {
+					d = Decision{Note: "等待确认已超时"}
+				} else {
+					d = Decision{Note: fmt.Sprintf("%d 分钟内没有确认", mins)}
+				}
+			}
+			break waitLoop
+		case nextDeadline := <-entry.extendCh:
+			extended = true
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			rem := time.Until(nextDeadline)
+			if rem <= 0 {
+				rem = time.Millisecond
+			}
+			timer.Reset(rem)
+			if supportsExtend {
+				t := nextDeadline
+				if send(message{ExtendedUntil: &t}) != nil {
+					d = Decision{Note: "编程软件已断开"}
+					break waitLoop
+				}
+			}
+		}
 	}
 	h.mu.Lock()
 	delete(h.pending, req.ID)
-	delete(h.pendingSessions, req.ID)
 	delete(h.outbox, req.ID)
 	if !d.Approve {
 		delete(h.running, req.ID)
@@ -840,17 +914,57 @@ func (h *Hub) Decide(id string, d Decision) error {
 	return h.DecideWithBlock(id, d, false)
 }
 
+// Extend 延长某个待确认请求的等待时间（受 MaxTimeout 硬上限约束）；返回新的截止时间及是否还能继续延长。
+func (h *Hub) Extend(id string, extra time.Duration) (time.Time, bool, error) {
+	if extra <= 0 {
+		extra = DefaultExtend
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	entry, ok := h.pending[id]
+	if !ok {
+		return time.Time{}, false, errors.New("这个请求已经结束了（超时或编程软件取消了）")
+	}
+	if !entry.supportsExtend {
+		return time.Time{}, false, errors.New("当前连接的编程软件不支持延长等待时间")
+	}
+	if !entry.deadline.Before(entry.maxDeadline) {
+		return entry.deadline, false, errors.New("已达到最长等待上限，请尽快在 Ferry 中确认或拒绝")
+	}
+	now := time.Now()
+	base := entry.deadline
+	if base.Before(now) {
+		base = now
+	}
+	next := base.Add(extra)
+	if next.After(entry.maxDeadline) {
+		next = entry.maxDeadline
+	}
+	entry.deadline = next
+	canMore := next.Before(entry.maxDeadline)
+	select {
+	case <-entry.extendCh:
+	default:
+	}
+	entry.extendCh <- next
+	h.emitLocked("extended", map[string]any{
+		"id":        id,
+		"expiresAt": next,
+		"canExtend": canMore,
+	})
+	return next, canMore, nil
+}
+
 // DecideWithBlock 用户在桌面版里做了决定；blockSession 为 true 且拒绝时，拉黑该请求的 MCP 会话。
 func (h *Hub) DecideWithBlock(id string, d Decision, blockSession bool) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	ch, ok := h.pending[id]
+	entry, ok := h.pending[id]
 	if !ok {
 		return errors.New("这个请求已经结束了（超时或编程软件取消了）")
 	}
-	session := h.pendingSessions[id]
+	session := entry.session
 	delete(h.pending, id)
-	delete(h.pendingSessions, id)
 	if d.Approve {
 		// 同意时马上开始收进展和结果：桌面版紧接着报结果（如填写密码）也不会丢
 		h.running[id] = h.outbox[id]
@@ -868,7 +982,7 @@ func (h *Hub) DecideWithBlock(id string, d Decision, blockSession bool) error {
 			}
 		}
 	}
-	ch <- d
+	entry.ch <- d
 	return nil
 }
 
@@ -1055,6 +1169,7 @@ func sendAndWait(ctx context.Context, file string, w wireRequest, onDecision fun
 	stop := context.AfterFunc(ctx, func() { c.Close() })
 	defer stop()
 	w.Token = in.Token
+	w.SupportsExtend = true
 	if err := json.NewEncoder(c).Encode(w); err != nil {
 		return Decision{}, nil, ErrNoDesktop
 	}
@@ -1065,12 +1180,26 @@ func sendAndWait(ctx context.Context, file string, w wireRequest, onDecision fun
 		}
 		return fmt.Errorf("和 Ferry 桌面版的连接断开了：%v", err)
 	}
-	c.SetReadDeadline(time.Now().Add(Timeout + 30*time.Second))
-	var m message
-	if err := dec.Decode(&m); err != nil || m.Decision == nil {
-		return Decision{}, nil, broken(err)
+	c.SetReadDeadline(time.Now().Add(waitTimeout + 30*time.Second))
+	var d Decision
+	for {
+		var m message
+		if err := dec.Decode(&m); err != nil {
+			return Decision{}, nil, broken(err)
+		}
+		if m.ExtendedUntil != nil {
+			c.SetReadDeadline(m.ExtendedUntil.Add(30 * time.Second))
+			if onProgress != nil {
+				onProgress("用户正在 Ferry 中核查，等待时间已延长")
+			}
+			continue
+		}
+		if m.Decision == nil {
+			return Decision{}, nil, broken(errors.New("审批响应缺少决定"))
+		}
+		d = *m.Decision
+		break
 	}
-	d := *m.Decision
 	if onDecision != nil {
 		onDecision(d)
 	}

@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/captain/ferry/internal/ai"
 	"github.com/captain/ferry/internal/approve"
@@ -68,8 +70,9 @@ func rebindApprovals() {
 
 // mcpApprovalsCmd ferry serve 里：
 //
-//	mcp-approvals                       一直运行，有请求时输出 {"kind":"mcp-request",...}，请求不用再处理时 {"kind":"mcp-gone","id":…}
+//	mcp-approvals                       一直运行，有请求时输出 {"kind":"mcp-request",...}，请求不用再处理时 {"kind":"mcp-gone","id":…}，续期时 {"kind":"mcp-extended",...}
 //	mcp-decide <ID> approve|reject [--note 说明] [--block]  用户的决定（同意后由桌面版执行；--block 拉黑该 MCP 连接）
+//	mcp-decide <ID> extend [--seconds 300]         延长该待确认请求的等待时间（受最长上限约束）
 //	mcp-decide <ID> progress --note <一行>        执行中的进展
 //	mcp-decide <ID> done                          执行完了：结果从环境变量 FERRY_MCP_OUTCOME（JSON）读
 //	mcp-sessions                                  查看当前活跃或已拉黑的 MCP 连接及能力诊断
@@ -90,7 +93,7 @@ func mcpApprovalsCmd(cmd string, c *cli, cio *cliIO, js *ui.JSON, fail func(erro
 	}
 	if cmd == "mcp-decide" {
 		if len(c.pos) < 2 {
-			return fail(errors.New("用法：ferry mcp-decide <ID> approve|reject|progress|done"))
+			return fail(errors.New("用法：ferry mcp-decide <ID> approve|reject|extend|progress|done"))
 		}
 		id, note := c.pos[0], c.flags["note"]
 		switch c.pos[1] {
@@ -101,6 +104,20 @@ func mcpApprovalsCmd(cmd string, c *cli, cio *cliIO, js *ui.JSON, fail func(erro
 			if err := approvals().DecideWithBlock(id, approve.Decision{Approve: c.pos[1] == "approve", Note: note}, c.pos[1] == "reject" && c.has("block")); err != nil {
 				return fail(err)
 			}
+		case "extend":
+			extra := approve.DefaultExtend
+			if raw := strings.TrimSpace(c.flags["seconds"]); raw != "" {
+				sec, err := strconv.Atoi(raw)
+				if err != nil || sec <= 0 {
+					return fail(errors.New("--seconds 必须是正整数"))
+				}
+				extra = time.Duration(sec) * time.Second
+			}
+			expiresAt, canExtend, err := approvals().Extend(id, extra)
+			if err != nil {
+				return fail(err)
+			}
+			return ok0(js, map[string]any{"expiresAt": expiresAt, "canExtend": canExtend})
 		case "progress":
 			approvals().Progress(id, note)
 		case "done":
@@ -110,7 +127,7 @@ func mcpApprovalsCmd(cmd string, c *cli, cio *cliIO, js *ui.JSON, fail func(erro
 			}
 			approvals().Done(id, o)
 		default:
-			return fail(errors.New("用法：ferry mcp-decide <ID> approve|reject|progress|done"))
+			return fail(errors.New("用法：ferry mcp-decide <ID> approve|reject|extend|progress|done"))
 		}
 		return ok0(js, nil)
 	}

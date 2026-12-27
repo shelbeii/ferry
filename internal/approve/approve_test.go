@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -374,4 +376,116 @@ func TestHubSessionsUnblockCancelAndBye(t *testing.T) {
 	if d, _, err := Commit(ctx, file, prep.Token, "s-diag", ConfirmEvidence{Channel: "mcp-app"}, nil, nil); err != nil || d.Approve {
 		t.Fatalf("Bye 后该会话的预检令牌应已失效：%v %+v", err, d)
 	}
+}
+
+func TestExtendPendingAndLegacyCompatibility(t *testing.T) {
+	oldTimeout, oldMax := waitTimeout, maxWaitTimeout
+	waitTimeout = 220 * time.Millisecond
+	maxWaitTimeout = 560 * time.Millisecond
+	t.Cleanup(func() {
+		waitTimeout = oldTimeout
+		maxWaitTimeout = oldMax
+	})
+
+	file := filepath.Join(t.TempDir(), "mcp", "approver.json")
+	h := NewHub(file)
+	reqs := make(chan Request, 4)
+	extended := make(chan map[string]any, 4)
+	gone := make(chan map[string]any, 4)
+	unsub, err := h.Subscribe(func(kind string, v any) {
+		switch kind {
+		case "request":
+			reqs <- v.(Request)
+		case "extended":
+			extended <- v.(map[string]any)
+		case "gone":
+			gone <- v.(map[string]any)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unsub()
+
+	// 1. 新客户端支持续期：延长后越过原始超时仍可正常同意，并且客户端收到核查进展通知
+	ctx := context.Background()
+	res := ask(ctx, file, Request{ID: "ext-1", Session: "s1", Action: "db-exec", Target: "test"})
+	r := <-reqs
+	if !r.CanExtend || r.ExpiresAt.IsZero() {
+		t.Fatalf("新客户端应标记 CanExtend 且返回 ExpiresAt：%+v", r)
+	}
+	time.Sleep(110 * time.Millisecond)
+	next1, canMore1, err := h.Extend("ext-1", 200*time.Millisecond)
+	if err != nil || !canMore1 || !next1.After(r.ExpiresAt) {
+		t.Fatalf("第一次续期失败：next=%v canMore=%v err=%v", next1, canMore1, err)
+	}
+	select {
+	case ev := <-extended:
+		if ev["id"] != "ext-1" || ev["canExtend"] != true {
+			t.Fatalf("extended 事件不对：%+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("未收到 extended 事件")
+	}
+
+	// 超过原始 220ms 后依然未被超时拒绝
+	time.Sleep(160 * time.Millisecond)
+
+	// 第二次续期会被 maxWaitTimeout 夹紧，canMore 变为 false
+	next2, canMore2, err := h.Extend("ext-1", 500*time.Millisecond)
+	if err != nil || canMore2 || next2.Before(next1) {
+		t.Fatalf("第二次续期应触顶：next=%v canMore=%v err=%v", next2, canMore2, err)
+	}
+	// 触顶后再续期应返回明确错误
+	if _, _, err := h.Extend("ext-1", 100*time.Millisecond); err == nil {
+		t.Fatal("触顶后再次续期应报错")
+	}
+
+	if err := h.Decide("ext-1", Decision{Approve: true}); err != nil {
+		t.Fatalf("续期后同意失败：%v", err)
+	}
+	h.Done("ext-1", Outcome{OK: true, Data: json.RawMessage(`{"ok":true}`)})
+	out := <-res
+	if out.err != nil || !out.d.Approve || out.o == nil || !out.o.OK {
+		t.Fatalf("续期后执行结果不对：%+v %+v", out, out.o)
+	}
+	if len(out.log) == 0 {
+		t.Fatalf("续期应向编程软件上报核查进展，实际 log 为空")
+	}
+
+	// 2. 兼容旧客户端（未声明 SupportsExtend）：CanExtend=false，调用 Extend 拒绝且绝不向旧连接写入 ExtendedUntil 帧
+	b, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta info
+	if err := json.Unmarshal(b, &meta); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", meta.Port), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := json.NewEncoder(conn).Encode(wireRequest{
+		Token:   meta.Token,
+		Request: Request{ID: "legacy-1", Session: "s-old", Action: "restart", Target: "test"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	lr := <-reqs
+	if lr.CanExtend {
+		t.Fatalf("旧客户端不应标记 CanExtend=true：%+v", lr)
+	}
+	if _, _, err := h.Extend("legacy-1", 100*time.Millisecond); err == nil {
+		t.Fatal("旧客户端不应允许 Extend")
+	}
+	if err := h.Decide("legacy-1", Decision{Approve: false, Note: "拒绝"}); err != nil {
+		t.Fatal(err)
+	}
+	var lm message
+	if err := json.NewDecoder(conn).Decode(&lm); err != nil || lm.Decision == nil || lm.ExtendedUntil != nil {
+		t.Fatalf("旧客户端应直接收到 Decision 而不应收到 ExtendedUntil：err=%v msg=%+v", err, lm)
+	}
+	<-gone
 }

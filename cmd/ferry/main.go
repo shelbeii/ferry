@@ -212,7 +212,7 @@ var valueFlags = map[string]bool{"pid": true, "c": true, "config": true, "to": t
 	"batch": true, "canary": true, "observe": true, "on-failure": true, "kind": true, "actor": true, "project": true, "action": true, "snapshot": true, "app": true, "restore-id": true, "retry-policy": true, "confirm-local": true,
 	"conf": true, "owner": true, "method": true, "challenge-id": true, "service": true, "spec": true, "var": true, "review-digest": true,
 	"range": true, "reason": true, "inode": true, "local-port": true, "local-addr": true, "preset-id": true, "depth": true, "source": true,
-	"streams": true, "duration": true, "image": true, "database": true}
+	"streams": true, "duration": true, "seconds": true, "image": true, "database": true}
 
 // repeatFlags 可以写几次的选项：值按行连起来
 var repeatFlags = map[string]bool{"conf": true, "var": true}
