@@ -811,6 +811,62 @@ func (a *Agent) placeRelease(s *proto.AppSpec, rel proto.ReleaseSpec, stage stri
 	return nil
 }
 
+type conflictBefore struct {
+	unit    string
+	running bool
+	enabled string
+}
+
+// 服务和定时任务共用同一项成功条件。复查实际状态，避免切换期间被其他单元重新拉起。
+func (a *Agent) disableConflicts(app string, conflicts []conflictBefore) error {
+	for _, c := range conflicts {
+		props := a.Sys.UnitProps(c.unit)
+		if props.Load == "not-found" {
+			continue
+		}
+		if props.Enabled == "" {
+			return fmt.Errorf("无法确认冲突服务 %s 的自启状态", c.unit)
+		}
+		if isRunning(props) {
+			return fmt.Errorf("冲突服务再次启动：%s", c.unit)
+		}
+		if props.Enabled != "enabled" && props.Enabled != "enabled-runtime" {
+			continue
+		}
+		if err := a.disableUnit(c.unit, false); err != nil {
+			return fmt.Errorf("取消 %s 的开机自启失败：%w", c.unit, err)
+		}
+		a.info(proto.EvInfo, app, "已取消 %s 的开机自启", c.unit)
+	}
+	return nil
+}
+
+func (a *Agent) restoreConflicts(app string, conflicts []conflictBefore) error {
+	var errs []error
+	for i := len(conflicts) - 1; i >= 0; i-- {
+		c := conflicts[i]
+		if c.enabled != "" {
+			if err := a.restoreEnabled(c.unit, c.enabled); err != nil {
+				errs = append(errs, fmt.Errorf("恢复 %s 自启失败：%w", c.unit, err))
+			}
+		}
+		if !c.running || isRunning(a.Sys.UnitProps(c.unit)) {
+			continue
+		}
+		a.info(proto.EvStart, app, "恢复 %s", c.unit)
+		if err := a.Sys.Systemctl("start", c.unit); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		legacy := proto.AppSpec{Name: app, Unit: c.unit}
+		if err := a.waitReady(&legacy, c.unit); err != nil {
+			a.diag(&legacy, c.unit)
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // switchService 停止 → 切换 → 写单元 → 启动 → 等待就绪；失败回滚。返回结果与说明。
 func (a *Agent) switchService(s *proto.AppSpec, id, prev string) (string, string) {
 	// 站点端口被别的程序占着：新版本起不来，先不停旧版本
@@ -837,23 +893,40 @@ func (a *Agent) switchService(s *proto.AppSpec, id, prev string) (string, string
 			return "FAILED", err.Error()
 		}
 	}
-	if err := a.pauseSchedule(before); err != nil {
-		a.fail(proto.EvFail, s.Name, "暂停旧定时器失败：%v", err)
+	var conflicts []conflictBefore
+	abort := func(cause error) (string, string) {
 		a.markFailed(s.Name, id)
-		return "FAILED", err.Error()
+		a.fail(proto.EvFail, s.Name, "%v", cause)
+		if err := a.restoreConflicts(s.Name, conflicts); err != nil {
+			a.fail(proto.EvRollback, s.Name, "恢复冲突服务失败：%v", err)
+			return "ROLLBACK_FAILED", errors.Join(cause, err).Error()
+		}
+		return "FAILED", cause.Error()
 	}
-	wasActive := isRunning(before.props)
-
-	var stopped []string
-	for _, c := range s.Conflict {
-		if isRunning(a.Sys.UnitProps(c)) {
-			a.info(proto.EvStop, s.Name, "停止冲突的服务 %s", c)
-			if err := a.Sys.Systemctl("stop", c); err != nil {
-				a.warn(proto.EvWarn, s.Name, "%v", err)
+	for _, unit := range s.Conflict {
+		props := a.Sys.UnitProps(unit)
+		if props.Load == "not-found" {
+			continue
+		}
+		if props.Enabled == "" {
+			return abort(fmt.Errorf("无法确认冲突服务 %s 的自启状态", unit))
+		}
+		running := isRunning(props)
+		conflicts = append(conflicts, conflictBefore{unit, running, props.Enabled})
+		if running {
+			a.info(proto.EvStop, s.Name, "停止冲突的服务 %s", unit)
+			if err := a.Sys.Systemctl("stop", unit); err != nil {
+				return abort(fmt.Errorf("停止冲突服务 %s 失败：%w", unit, err))
 			}
-			stopped = append(stopped, c)
+			if isRunning(a.Sys.UnitProps(unit)) {
+				return abort(fmt.Errorf("冲突服务 %s 仍在运行", unit))
+			}
 		}
 	}
+	if err := a.pauseSchedule(before); err != nil {
+		return abort(fmt.Errorf("暂停旧定时器失败：%w", err))
+	}
+	wasActive := isRunning(before.props)
 	if wasActive {
 		if before.job {
 			a.warn(proto.EvWarn, s.Name, "定时任务正在运行：这次运行会被停掉")
@@ -871,7 +944,7 @@ func (a *Agent) switchService(s *proto.AppSpec, id, prev string) (string, string
 			a.warn(proto.EvWarn, s.Name, "按 --no-rollback 保留失败版本")
 			return "FAILED", msg
 		}
-		if err := a.restoreService(s, id, prev, before, stopped); err != nil {
+		if err := a.restoreService(s, id, prev, before, conflicts); err != nil {
 			a.fail(proto.EvRollback, s.Name, "回滚失败：%v；请人工处理", err)
 			return "ROLLBACK_FAILED", msg + "；回滚失败：" + err.Error()
 		}
@@ -911,6 +984,9 @@ func (a *Agent) switchService(s *proto.AppSpec, id, prev string) (string, string
 		if err := a.startJob(s); err != nil {
 			return fail(err.Error())
 		}
+		if err := a.disableConflicts(s.Name, conflicts); err != nil {
+			return fail(err.Error())
+		}
 		if err := a.clearAppHealth(s.Name); err != nil {
 			return fail(err.Error())
 		}
@@ -944,11 +1020,8 @@ func (a *Agent) switchService(s *proto.AppSpec, id, prev string) (string, string
 			return fail(err.Error())
 		}
 	}
-	// 新版本稳定后，冲突的旧服务不再开机自启（回滚时还原）
-	for _, c := range stopped {
-		if err := a.Sys.Systemctl("disable", c); err == nil {
-			a.info(proto.EvInfo, s.Name, "已取消 %s 的开机自启", c)
-		}
+	if err := a.disableConflicts(s.Name, conflicts); err != nil {
+		return fail(err.Error())
 	}
 	if err := a.saveAppHealth(s.Name, s.Unit, s.Health); err != nil {
 		return fail(err.Error())
@@ -996,19 +1069,36 @@ func (a *Agent) saveLegacy(unit string, text []byte, app string) error {
 
 // restoreService 回到部署前：切回上一版本（或删掉 current）、还原单元文件、按部署前的状态拉起。
 // 失败版本 failed 这次的日志归档到它名下，便于排查。
-func (a *Agent) restoreService(s *proto.AppSpec, failed, prev string, old serviceBeforeSwitch, stopped []string) error {
+func (a *Agent) restoreService(s *proto.AppSpec, failed, prev string, old serviceBeforeSwitch, conflicts []conflictBefore) (retErr error) {
 	before := old.unit
 	wasActive := !old.job && !old.stopped && isRunning(old.props) // 不重放原来正在执行的 oneshot
-	if isJob(s) && isRunning(a.Sys.UnitProps(s.Job.Timer)) {
-		if err := a.Sys.Systemctl("stop", s.Job.Timer); err != nil {
+	stopFailed := func(unit string) error {
+		if !isRunning(a.Sys.UnitProps(unit)) {
+			return nil
+		}
+		if err := a.Sys.Systemctl("stop", unit); err != nil {
+			return fmt.Errorf("停止失败版本 %s 失败：%w", unit, err)
+		}
+		if isRunning(a.Sys.UnitProps(unit)) {
+			return fmt.Errorf("失败版本 %s 仍在运行，已中止回滚以免冲突", unit)
+		}
+		return nil
+	}
+	if isJob(s) {
+		if err := stopFailed(s.Job.Timer); err != nil {
 			return err
 		}
 	}
-	if isRunning(a.Sys.UnitProps(s.Unit)) {
-		if err := a.Sys.Systemctl("stop", s.Unit); err != nil {
-			return fmt.Errorf("停止失败版本 %s 失败：%w", s.Unit, err)
-		}
+	if err := stopFailed(s.Unit); err != nil {
+		return err
 	}
+	// 失败版本已停止。切回链接、重载或恢复定时器失败也不能跳过旧服务的恢复。
+	// 若停止本身失败，前面直接返回，避免两个冲突服务同时运行。
+	defer func() {
+		if len(conflicts) > 0 {
+			retErr = errors.Join(retErr, a.restoreConflicts(s.Name, conflicts))
+		}
+	}()
 	a.rotateLogs(s, failed)
 	if prev != "" {
 		if err := a.activate(s, prev); err != nil {
@@ -1079,23 +1169,18 @@ func (a *Agent) restoreService(s *proto.AppSpec, failed, prev string, old servic
 			return err
 		}
 	}
+	// 即使健康记录写回失败，也要先恢复冲突单元的自启和运行状态。
+	conflictErr := a.restoreConflicts(s.Name, conflicts)
+	conflicts = nil // 已尝试恢复，后续错误不能再次执行 start
 	if prev != "" && !old.job {
 		if err := a.saveCurrentProbe(s.Name, old.probe); err != nil {
-			return err
+			return errors.Join(err, conflictErr)
 		}
 	} else if err := a.clearAppHealth(s.Name); err != nil {
-		return err
+		return errors.Join(err, conflictErr)
 	}
-	for _, c := range stopped {
-		a.info(proto.EvStart, s.Name, "恢复 %s", c)
-		if err := a.Sys.Systemctl("start", c); err != nil {
-			return err
-		}
-		legacy := proto.AppSpec{Name: s.Name, Unit: c}
-		if err := a.waitReady(&legacy, c); err != nil {
-			a.diag(&legacy, c)
-			return err
-		}
+	if conflictErr != nil {
+		return conflictErr
 	}
 	switch {
 	case prev != "" && old.job:
@@ -1104,7 +1189,7 @@ func (a *Agent) restoreService(s *proto.AppSpec, failed, prev string, old servic
 		a.info(proto.EvRollback, s.Name, "已回滚到 %s 并恢复运行", prev)
 	case prev != "":
 		a.info(proto.EvRollback, s.Name, "已切回 %s；部署前未运行，保持停止", prev)
-	case len(stopped) > 0 || (wasActive && before != nil):
+	case len(conflicts) > 0 || (wasActive && before != nil):
 		a.info(proto.EvRollback, s.Name, "已恢复到接管前的服务")
 	default:
 		a.info(proto.EvRollback, s.Name, "首次部署失败，保持停止")

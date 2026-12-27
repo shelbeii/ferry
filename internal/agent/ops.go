@@ -126,7 +126,10 @@ func (a *Agent) rollback() int {
 		if !probe.Unknown || !nginxRuntime {
 			s.Health = probe.Health
 		}
-		if res, msg := a.switchStatic(s, to, cur); res != "OK" {
+		// switchStatic 复用发布的健康检查与切换流程。回滚钩子由本函数单独执行。
+		target := *s
+		target.Hooks = nil
+		if res, msg := a.switchStatic(&target, to, cur); res != "OK" {
 			rerr = errors.New(msg)
 		}
 	default:
@@ -377,11 +380,6 @@ func (a *Agent) startLegacy(s *proto.AppSpec) error {
 	}
 	if err := a.deactivate(s.Name); err != nil {
 		return err
-	}
-	type conflictBefore struct {
-		unit    string
-		running bool
-		enabled string
 	}
 	var startedConflicts []conflictBefore
 	cleanupConflicts := func(cause error) error {
