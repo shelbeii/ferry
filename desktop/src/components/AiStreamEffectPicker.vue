@@ -20,7 +20,7 @@ let fx: AiStreamFx | undefined
 let runSeq = 0
 let timers: ReturnType<typeof setTimeout>[] = []
 
-const SAMPLE_THINK = '正在核对 41.68.17.218 上各服务状态、健康探针与内存水位…'
+const SAMPLE_THINK = '正在核对 10.0.0.10 上各服务状态、健康探针与内存水位…'
 const SAMPLE_ANSWER = '所有核心服务运行正常（System / Gateway / Auth 均健康），内存占用 42%，无异常重启。'
 
 const activePacer = createStreamPacer((delta, staggerMs) => {

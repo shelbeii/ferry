@@ -60,27 +60,12 @@
   0% { clip-path: inset(0 100% 0 0); }
   100% { clip-path: inset(0 0 0 0); }
 }
-@keyframes ai-laser-dot {
-  0%, 100% { transform: scale(0.9); box-shadow: 0 0 6px 1px #ff9d2e, 0 0 14px 2px rgba(255, 77, 0, 0.72); }
-  50% { transform: scale(1.22); box-shadow: 0 0 10px 2px #fff2b2, 0 0 18px 4px rgba(255, 115, 0, 0.88); }
-}
 .ai-stream-laser .ai-ch {
   display: inline-block;
   animation: ai-laser-ch 360ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 .ai-stream-laser .ai-reveal-block {
   animation: ai-laser-block 260ms ease-out both;
-}
-.ai-stream-laser .ai-stream-active::after {
-  content: '';
-  display: inline-block;
-  vertical-align: middle;
-  width: 6px;
-  height: 6px;
-  margin-left: 4px;
-  border-radius: 999px;
-  background: #fff7d6;
-  animation: ai-laser-dot 0.45s ease-in-out infinite;
 }
 /* 浅色 / 暖纸基座（html:not(.dark)）：避免奶白字 #fff6d6 落白底（对比度 1.05:1），改用高对比深炽琥珀红核 */
 @keyframes ai-laser-ch-light {
@@ -100,16 +85,8 @@
     transform: scale(1);
   }
 }
-@keyframes ai-laser-dot-light {
-  0%, 100% { transform: scale(0.9); box-shadow: 0 0 5px 1px rgba(234, 88, 12, 0.65), 0 0 11px 2px rgba(220, 38, 38, 0.42); }
-  50% { transform: scale(1.22); box-shadow: 0 0 8px 2px rgba(249, 115, 22, 0.8), 0 0 15px 3px rgba(234, 88, 12, 0.62); }
-}
 html:not(.dark) .ai-stream-laser .ai-ch {
   animation-name: ai-laser-ch-light;
-}
-html:not(.dark) .ai-stream-laser .ai-stream-active::after {
-  background: #ea580c;
-  animation-name: ai-laser-dot-light;
 }
 
 /* ----------------------------------------------------------------
@@ -136,27 +113,12 @@ html:not(.dark) .ai-stream-laser .ai-stream-active::after {
   0% { opacity: 0.2; translate: 0 4px; }
   100% { opacity: 1; translate: 0 0; }
 }
-@keyframes ai-arc-node {
-  0%, 100% { transform: scale(0.9); box-shadow: 0 0 6px var(--el-color-primary), 0 0 12px #38bdf8; }
-  50% { transform: scale(1.25); box-shadow: 0 0 10px #fff, 0 0 16px var(--el-color-primary); }
-}
 .ai-stream-arc .ai-ch {
   display: inline-block;
   animation: ai-arc-ch 320ms ease-out both;
 }
 .ai-stream-arc .ai-reveal-block {
   animation: ai-arc-block 300ms ease-out both;
-}
-.ai-stream-arc .ai-stream-active::after {
-  content: '';
-  display: inline-block;
-  vertical-align: middle;
-  width: 6px;
-  height: 6px;
-  margin-left: 4px;
-  border-radius: 999px;
-  background: #38bdf8;
-  animation: ai-arc-node 0.5s ease-in-out infinite;
 }
 
 /* ----------------------------------------------------------------
@@ -193,40 +155,12 @@ html:not(.dark) .ai-stream-laser .ai-stream-active::after {
   70% { opacity: 1; filter: blur(0); transform: translateY(-1px) scale(1.002); }
   100% { opacity: 1; filter: blur(0); transform: translateY(0) scale(1); }
 }
-@keyframes ai-ink-float-orb {
-  0% {
-    opacity: 0.45;
-    transform: scale(0.88);
-    box-shadow: 0 0 0 0 color-mix(in srgb, var(--el-color-primary) 55%, transparent);
-  }
-  55% {
-    opacity: 0.98;
-    transform: scale(1.08);
-    box-shadow: 0 0 8px 2px color-mix(in srgb, var(--el-color-primary) 28%, transparent);
-  }
-  100% {
-    opacity: 0.45;
-    transform: scale(0.88);
-    box-shadow: 0 0 0 7px transparent;
-  }
-}
 .ai-stream-ink-float .ai-ch {
   display: inline-block;
   animation: ai-ink-float-ch 400ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 .ai-stream-ink-float .ai-reveal-block {
   animation: ai-ink-float-block 340ms cubic-bezier(0.22, 1, 0.36, 1) both;
-}
-.ai-stream-ink-float .ai-stream-active::after {
-  content: '';
-  display: inline-block;
-  vertical-align: middle;
-  width: 6.5px;
-  height: 6.5px;
-  margin-left: 4px;
-  border-radius: 999px;
-  background: var(--el-color-primary);
-  animation: ai-ink-float-orb 1.25s ease-out infinite;
 }
 
 /* ----------------------------------------------------------------
