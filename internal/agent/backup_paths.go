@@ -111,6 +111,10 @@ func checkRestorePaths(root string, paths []string, tr *tar.Reader) error {
 			return err
 		}
 		switch h.Typeflag {
+		case tar.TypeLink:
+			if _, _, err := restoreMember(paths, h.Linkname); err != nil {
+				return err
+			}
 		case tar.TypeReg, tar.TypeDir, tar.TypeSymlink:
 		default:
 			return fmt.Errorf("不支持的归档条目 %s", h.Name)
@@ -179,6 +183,23 @@ func stageRestorePaths(tr *tar.Reader, sys System, paths []string, entries []res
 				return err
 			}
 			dirs = append(dirs, member{dest, *h})
+		case tar.TypeLink:
+			// 只链接已经写入暂存区的普通文件。此时符号链接尚未创建。
+			j, source, err := restoreMember(paths, h.Linkname)
+			if err != nil {
+				return err
+			}
+			src := filepath.Join(entries[j].stage(), source)
+			st, err := os.Lstat(src)
+			if err != nil {
+				return err
+			}
+			if !st.Mode().IsRegular() {
+				return fmt.Errorf("硬链接目标不是普通文件：%s", h.Linkname)
+			}
+			if err := os.Link(src, dest); err != nil {
+				return err
+			}
 		case tar.TypeReg:
 			f, err := os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 			if err != nil {
@@ -222,7 +243,11 @@ func stageRestorePaths(tr *tar.Reader, sys System, paths []string, entries []res
 		if err := sys.Lchown(m.dest, m.h.Uid, m.h.Gid); err != nil {
 			return err
 		}
-		if err := os.Chmod(m.dest, os.FileMode(m.h.Mode).Perm()); err != nil {
+		mode := m.h.FileInfo().Mode() & (os.ModePerm | os.ModeSetgid | os.ModeSticky)
+		if err := os.Chtimes(m.dest, m.h.ModTime, m.h.ModTime); err != nil {
+			return err
+		}
+		if err := os.Chmod(m.dest, mode); err != nil {
 			return err
 		}
 		if err := syncBackupDir(m.dest); err != nil {

@@ -1578,7 +1578,7 @@ func (a *Agent) backupSQLite(workDir string, it proto.BackupItem, w io.Writer) e
 }
 
 // restoreSQLite 原子恢复 SQLite 数据库文件：先落盘执行全页结构校验（有 sqlite3 时加跑只读 PRAGMA quick_check），
-// 全部通过后暂存旧 -wal/-shm 再原子替换目标文件，若替换失败自动还原旧 -wal/-shm。
+// 全部通过后暂存原库的 WAL、共享内存和回滚日志，若替换失败则还原。
 func (a *Agent) restoreSQLite(r io.Reader, it proto.BackupItem) error {
 	dst := it.SQLitePath
 	if dst == "" {
@@ -1634,40 +1634,42 @@ func (a *Agent) restoreSQLite(r io.Reader, it proto.BackupItem) error {
 		_ = a.Sys.Lchown(tmp, oldOwner.UID, oldOwner.GID)
 	}
 
-	// 先将旧 -wal / -shm 移至同目录暂存名，避免在 os.Rename(tmp, dst) 失败时提前删毁线上 WAL。
+	// 热回滚日志也会在下一次打开时回放，必须与旧主库一起隔离。
+	sidecars := []string{"-wal", "-shm", "-journal"}
 	type stagedSidecar struct{ orig, staged string }
 	var staged []stagedSidecar
-	restoreStaged := func() {
+	restoreStaged := func(cause error) error {
 		for _, sc := range staged {
-			_ = os.Rename(sc.staged, sc.orig)
+			if err := os.Rename(sc.staged, sc.orig); err != nil {
+				cause = errors.Join(cause, fmt.Errorf("旧伴随文件仍在 %s，恢复到 %s 失败：%w", sc.staged, sc.orig, err))
+			}
 		}
+		_ = os.Remove(tmp)
+		return cause
 	}
-	for _, suf := range []string{"-wal", "-shm"} {
+	for _, suf := range sidecars {
 		orig := dst + suf
-		if _, serr := os.Lstat(orig); serr == nil {
+		if fi, serr := os.Lstat(orig); serr == nil {
+			if !fi.Mode().IsRegular() {
+				return restoreStaged(fmt.Errorf("旧伴随文件 %s 不是普通文件，已取消恢复", orig))
+			}
 			stPath := filepath.Join(filepath.Dir(dst), ".ferry-sqlite-old-"+tok+"-"+filepath.Base(orig))
 			if rerr := os.Rename(orig, stPath); rerr != nil {
-				restoreStaged()
-				_ = os.Remove(tmp)
-				return fmt.Errorf("移出旧伴随文件 %s 失败：%w", orig, rerr)
+				return restoreStaged(fmt.Errorf("移出旧伴随文件 %s 失败：%w", orig, rerr))
 			}
 			staged = append(staged, stagedSidecar{orig: orig, staged: stPath})
 		} else if !os.IsNotExist(serr) {
-			restoreStaged()
-			_ = os.Remove(tmp)
-			return fmt.Errorf("检查旧伴随文件 %s 失败：%w", orig, serr)
+			return restoreStaged(fmt.Errorf("检查旧伴随文件 %s 失败：%w", orig, serr))
 		}
 	}
 	if err := os.Rename(tmp, dst); err != nil {
-		restoreStaged()
-		_ = os.Remove(tmp)
-		return err
+		return restoreStaged(err)
 	}
 	for _, sc := range staged {
 		_ = os.Remove(sc.staged)
 	}
 	// 防止替换瞬间有并发读重建出旧伴随文件
-	for _, suf := range []string{"-wal", "-shm"} {
+	for _, suf := range sidecars {
 		if rerr := os.Remove(dst + suf); rerr != nil && !os.IsNotExist(rerr) {
 			return fmt.Errorf("清理恢复后伴随文件 %s%s 失败：%w", dst, suf, rerr)
 		}
@@ -1767,6 +1769,7 @@ func orInt(n, def int) int {
 // writePathsTar 把这些目录、文件打成 tar（第一项 .ferry-paths 记着有哪些路径，恢复时用）。保留属主、权限、链接。
 func writePathsTar(w io.Writer, paths []string) error {
 	tw := tar.NewWriter(w)
+	hardLinks := make(map[string]string)
 	manifest := strings.Join(paths, "\n") + "\n"
 	if err := tw.WriteHeader(&tar.Header{Name: ".ferry-paths", Mode: 0o600, Size: int64(len(manifest)), Typeflag: tar.TypeReg, ModTime: time.Now()}); err != nil {
 		return err
@@ -1799,6 +1802,7 @@ func writePathsTar(w io.Writer, paths []string) error {
 				}
 				h.Name = strings.TrimPrefix(filepath.ToSlash(path), "/")
 				if mode.IsDir() {
+					h.Format = tar.FormatPAX
 					h.Name += "/"
 				}
 				return tw.WriteHeader(h)
@@ -1820,6 +1824,13 @@ func writePathsTar(w io.Writer, paths []string) error {
 				return err
 			}
 			h.Name = strings.TrimPrefix(filepath.ToSlash(path), "/")
+			if id, multiple := configMetadata(st); multiple {
+				if original, ok := hardLinks[id]; ok {
+					h.Typeflag, h.Linkname, h.Size = tar.TypeLink, original, 0
+					return tw.WriteHeader(h)
+				}
+				hardLinks[id] = h.Name
+			}
 			if err := tw.WriteHeader(h); err != nil {
 				return err
 			}
