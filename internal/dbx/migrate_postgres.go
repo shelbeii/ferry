@@ -82,17 +82,36 @@ func migratePostgres(ctx context.Context, sc, dc *sql.Conn, src *Client, srcDB s
 	var rows int64
 	count := progress.counter()
 	canParallel := o.Concurrency > 1 && len(toCopy) > 1 && !hasExistingTableDeps(toCopy)
+	// 现有独立序列的覆盖必须与数据一同提交。否则取消后无法区分用户保留的
+	// 序列进度和上次失败遗留的进度，跳过重试也不能安全地重置它。
+	if canParallel && o.Whole && o.IfExists != "skip" && slices.ContainsFunc(schema.sequences, func(s pgSeq) bool { return s.dep == "" && schema.existingSeqs[s.reg()] }) {
+		canParallel = false
+	}
 	if canParallel {
 		var snapshotID string
 		if err := source.QueryRowContext(ctx, "SELECT pg_export_snapshot()").Scan(&snapshotID); err != nil {
 			return fail(err)
 		}
-		// 并行 COPY 需先提交目标建表事务，让各并行写入连接能看到新表。
+		// 新建共享序列必须随建表事务一起初始化，否则并行复制完成后中断，
+		// 跳过重试会保留尚未初始化的序列。
+		owned := make(map[MigrationTable][]pgSeq)
+		var shared []pgSeq
+		for _, seq := range schema.sequences {
+			if seq.dep == "" {
+				shared = append(shared, seq)
+				continue
+			}
+			table := MigrationTable{Schema: seq.ownSchema, Name: seq.ownTable}
+			owned[table] = append(owned[table], seq)
+		}
+		if err := restorePGMigrationSequences(ctx, source, target, shared, schema.existingSeqs, p, o); err != nil {
+			return fail(err)
+		}
 		if err := target.Commit(); err != nil {
 			return fail(err)
 		}
 		result.Created = created
-		if err := pgMigrationParallel(ctx, src, srcDB, dst, o, snapshotID, toCopy, result, progress, count); err != nil {
+		if err := pgMigrationParallel(ctx, src, srcDB, dst, o, snapshotID, toCopy, result, progress, count, owned, schema.existingSeqs, p); err != nil {
 			if len(created) > 0 {
 				return fail(fmt.Errorf("%w（目标端已创建 %d 张未加索引/约束的表，重试时选择跳过或覆盖非空表可自动补齐索引与约束）", err, len(created)))
 			}
@@ -112,9 +131,6 @@ func migratePostgres(ctx context.Context, sc, dc *sql.Conn, src *Client, srcDB s
 		if err := schema.finish(ctx, postTx, ignoreExists); err != nil {
 			return fail(err)
 		}
-		if err := restorePGMigrationSequences(ctx, source, postTx, schema.sequences, schema.existingSeqs, p, o); err != nil {
-			return fail(err)
-		}
 		result.Phase = "提交"
 		if err := postTx.Commit(); err != nil {
 			return fail(fmt.Errorf("确认目标库状态后再重试：%w", err))
@@ -123,31 +139,13 @@ func migratePostgres(ctx context.Context, sc, dc *sql.Conn, src *Client, srcDB s
 		return result, nil
 	}
 
+	covered := make(map[MigrationTable]bool, len(toCopy))
 	hasReplace := false
 	for _, t := range toCopy {
-		if !t.Create && t.Replace {
-			hasReplace = true
-			break
-		}
+		covered[t.MigrationTable] = true
+		hasReplace = hasReplace || (!t.Create && t.Replace)
 	}
-	prepTarget := func(t migrationTableCheck) error {
-		if _, err := target.ExecContext(ctx, "LOCK TABLE "+t.sqlName(Postgres)+" IN ACCESS EXCLUSIVE MODE"); err != nil {
-			return err
-		}
-		if err := migrationExistingTriggers(ctx, target, Postgres, o.TargetDB, t.MigrationTable); err != nil {
-			return err
-		}
-		if t.Replace {
-			if _, err := target.ExecContext(ctx, "DELETE FROM "+t.sqlName(Postgres)); err != nil {
-				return err
-			}
-		} else {
-			if err := migrationTableEmpty(ctx, target, t.MigrationTable, Postgres, false); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
+	prepTarget := func(t migrationTableCheck) error { return preparePGCopy(ctx, target, o.TargetDB, t, covered) }
 	preCleared := hasReplace && len(toCopy) > 1
 	if preCleared {
 		// 多表且包含覆盖模式时，先按逆拓扑顺序（子表先于父表）加锁并校验/清空已有目标表，避免 DELETE 违反外键约束或级联删除失败。
@@ -193,6 +191,41 @@ func migratePostgres(ctx context.Context, sc, dc *sql.Conn, src *Client, srcDB s
 	}
 	result.Phase, result.Created, result.Completed, result.Rows = "完成", created, completed, rows
 	return result, nil
+}
+
+// 覆盖前在同一事务锁内核对实际依赖。只有本事务一起复制的子表可以被覆盖。
+func preparePGCopy(ctx context.Context, tx *sql.Tx, db string, t migrationTableCheck, covered map[MigrationTable]bool) error {
+	name := t.sqlName(Postgres)
+	if _, err := tx.ExecContext(ctx, "LOCK TABLE "+name+" IN ACCESS EXCLUSIVE MODE"); err != nil {
+		return err
+	}
+	if err := migrationExistingTriggers(ctx, tx, Postgres, db, t.MigrationTable); err != nil {
+		return err
+	}
+	if !t.Replace {
+		return migrationTableEmpty(ctx, tx, t.MigrationTable, Postgres, false)
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT n.nspname,c.relname FROM pg_constraint fk
+ JOIN pg_class c ON c.oid=fk.conrelid JOIN pg_namespace n ON n.oid=c.relnamespace
+ WHERE fk.contype='f' AND fk.conrelid<>fk.confrelid AND fk.confrelid=$1::regclass`, name)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var child MigrationTable
+		if err := rows.Scan(&child.Schema, &child.Name); err != nil {
+			return err
+		}
+		if !covered[child] {
+			return fmt.Errorf("目标表 %s 存在未纳入本次覆盖事务的外键引用表 %s，请重新检查迁移计划", t.String(), child.String())
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, "DELETE FROM "+name)
+	return err
 }
 
 func (p *MigrationPlan) checkPGReplaceForeignKeys(ctx context.Context, dst *sql.DB) error {
@@ -271,7 +304,7 @@ func isPGAlreadyExists(err error) bool {
 	return false
 }
 
-func pgMigrationParallel(ctx context.Context, src *Client, srcDB string, dst *Client, o MigrationOptions, snapshotID string, toCopy []migrationTableCheck, result *MigrationResult, progress *migrationProgress, count *migrationCounter) error {
+func pgMigrationParallel(ctx context.Context, src *Client, srcDB string, dst *Client, o MigrationOptions, snapshotID string, toCopy []migrationTableCheck, result *MigrationResult, progress *migrationProgress, count *migrationCounter, owned map[MigrationTable][]pgSeq, existingSeqs map[string]bool, p *MigrationPlan) error {
 	workers := min(o.Concurrency, len(toCopy))
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -367,22 +400,15 @@ func pgMigrationParallel(ctx context.Context, src *Client, srcDB string, dst *Cl
 						return err
 					}
 					if !t.Create {
-						if _, err := dstTx.ExecContext(runCtx, "LOCK TABLE "+t.sqlName(Postgres)+" IN ACCESS EXCLUSIVE MODE"); err != nil {
-							return err
-						}
-						if err := migrationExistingTriggers(runCtx, dstTx, Postgres, o.TargetDB, t.MigrationTable); err != nil {
-							return err
-						}
-						if t.Replace {
-							if _, err := dstTx.ExecContext(runCtx, "DELETE FROM "+t.sqlName(Postgres)); err != nil {
-								return err
-							}
-						} else if err := migrationTableEmpty(runCtx, dstTx, t.MigrationTable, Postgres, false); err != nil {
+						if err := preparePGCopy(runCtx, dstTx, o.TargetDB, t, nil); err != nil {
 							return err
 						}
 					}
 					n, err := pgMigrationCopy(runCtx, wSrc, wDst, t.source, count)
 					if err != nil {
+						return err
+					}
+					if err := restorePGMigrationSequences(runCtx, srcTx, dstTx, owned[t.MigrationTable], existingSeqs, p, o); err != nil {
 						return err
 					}
 					if err := dstTx.Commit(); err != nil {
@@ -510,6 +536,47 @@ func (p *MigrationPlan) planPostgresEnumsWithTarget(ctx context.Context, src, ds
 	return nil
 }
 
+// 仅对类型和定义相同的目标对象允许幂等重试，避免在复制后静默沿用旧逻辑。
+func checkPGProgramConflicts(ctx context.Context, src, dst *sql.Tx, schema string) error {
+	const objects = `SELECT 'routine', p.proname, oidvectortypes(p.proargtypes), pg_get_functiondef(p.oid)
+ FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+ WHERE n.nspname=$1 AND p.prokind IN ('f','p')
+ AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid='pg_proc'::regclass AND d.objid=p.oid AND d.deptype='e')
+ UNION ALL
+ SELECT 'relation', c.relname, '', CASE WHEN c.relkind IN ('v','m') THEN
+ c.relkind::text || c.relispopulated::text || COALESCE(c.reloptions::text,'') || pg_get_viewdef(c.oid,false) ELSE '' END
+ FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1`
+	type objectKey struct{ kind, name, args string }
+	existing := map[objectKey]string{}
+	for _, tx := range []*sql.Tx{dst, src} {
+		rows, err := tx.QueryContext(ctx, objects, schema)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var k objectKey
+			var def string
+			if err := rows.Scan(&k.kind, &k.name, &k.args, &def); err != nil {
+				rows.Close()
+				return err
+			}
+			if tx == dst {
+				existing[k] = def
+				continue
+			}
+			if prev, ok := existing[k]; ok && def != "" && def != prev {
+				rows.Close()
+				return fmt.Errorf("目标库同名视图或函数 %s.%s (%s) 定义冲突，请核对后再迁移", schema, k.name, k.args)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		rows.Close()
+	}
+	return nil
+}
+
 func pgMigrationSchema(ctx context.Context, src, dst *sql.Tx, db string, o MigrationOptions, p *MigrationPlan) (pgMigrationDefinition, error) {
 	d, before := migrationDump(ctx, src, db, Postgres, o.Whole)
 	d.createOnly = true
@@ -544,6 +611,11 @@ func pgMigrationSchema(ctx context.Context, src, dst *sql.Tx, db string, o Migra
 			d.printf("CREATE SCHEMA IF NOT EXISTS %s;\n", Quote(Postgres, s))
 		}
 		if o.Whole {
+			if exists && (o.IfExists == "replace" || o.IfExists == "skip") {
+				if err := checkPGProgramConflicts(ctx, src, dst, s); err != nil {
+					return pgMigrationDefinition{}, err
+				}
+			}
 			if err := d.pgEnums(s); err != nil {
 				return pgMigrationDefinition{}, err
 			}
@@ -576,12 +648,7 @@ func pgMigrationSchema(ctx context.Context, src, dst *sql.Tx, db string, o Migra
 		} else if !migrationCreatesPGSequence(p, s) {
 			continue
 		}
-		cycle := "NO CYCLE"
-		if s.cycle {
-			cycle = "CYCLE"
-		}
-		d.printf("CREATE SEQUENCE %s AS %s INCREMENT BY %s MINVALUE %s MAXVALUE %s START WITH %s CACHE %s %s;\n",
-			s.reg(), s.typ, s.inc, s.min, s.max, s.start, s.cache, cycle)
+		d.printf("CREATE SEQUENCE %s AS %s %s;\n", s.reg(), s.typ, s.options())
 	}
 	var postFuncs []pgFuncEntry
 	if o.Whole {
@@ -676,7 +743,7 @@ func pgMigrationSchema(ctx context.Context, src, dst *sql.Tx, db string, o Migra
 			}
 			view := views[i]
 			post.printf("%s;\n", strings.TrimRight(strings.TrimSpace(view.DDL), ";"))
-			if o.IfExists == "replace" && pgViewWord(view) == "MATERIALIZED VIEW" {
+			if o.IfExists == "replace" && !view.unpopulated && pgViewWord(view) == "MATERIALIZED VIEW" {
 				post.printf("REFRESH MATERIALIZED VIEW %s;\n", TableName(Postgres, "", view.Schema, view.Name))
 			}
 		}
@@ -746,25 +813,22 @@ func pgMigrationObjects(ctx context.Context, q migrationQueryer, t MigrationTabl
 	return out, rows.Err()
 }
 
+// 只忽略索引名和词法单元之间的空白。引号里的空格参与判等。
 func pgNormalizeIndexDef(def string) string {
-	// 去掉索引名，只比较索引结构（UNIQUE、目标表、方法、列、WHERE/INCLUDE 等）
-	s := strings.TrimSpace(def)
-	up := strings.ToUpper(s)
-	prefix := ""
-	switch {
-	case strings.HasPrefix(up, "CREATE UNIQUE INDEX "):
-		prefix = "CREATE UNIQUE INDEX "
-		s = s[len(prefix):]
-	case strings.HasPrefix(up, "CREATE INDEX "):
-		prefix = "CREATE INDEX "
-		s = s[len(prefix):]
-	default:
-		return strings.Join(strings.Fields(def), " ")
+	var parts []string
+	for _, tok := range lexSQL(Postgres, def) {
+		if tok.Kind != tokSpace {
+			parts = append(parts, tok.Text)
+		}
 	}
-	if idx := strings.Index(strings.ToUpper(s), " ON "); idx >= 0 {
-		return prefix + strings.Join(strings.Fields(s[idx+1:]), " ")
+	idx := 1
+	if len(parts) > 1 && parts[1] == "UNIQUE" {
+		idx++
 	}
-	return strings.Join(strings.Fields(def), " ")
+	if len(parts) > idx+2 && parts[0] == "CREATE" && parts[idx] == "INDEX" && parts[idx+2] == "ON" {
+		parts = append(parts[:idx+1], parts[idx+2:]...)
+	}
+	return strings.Join(parts, " ")
 }
 
 func pgDiffMigrationObjects(srcObjs, dstObjs []pgMigrationObj) (missing []pgMigrationObj, conflicts []string) {
@@ -912,22 +976,18 @@ func pgExistingSequences(ctx context.Context, dest *sql.Tx, schemas []string) (m
 func restorePGMigrationSequences(ctx context.Context, src, dest *sql.Tx, sequences []pgSeq, existingSeqs map[string]bool, p *MigrationPlan, o MigrationOptions) error {
 	for _, s := range sequences {
 		skipped := migrationSkipsPGSequence(p, s)
+		// RESTART WITH 同样会令 is_called=false，不能用它推断迁移中断。
+		if skipped {
+			continue
+		}
 		created := migrationCreatesPGSequence(p, s)
 		if s.dep == "" {
-			if skipped || !o.Whole {
+			if !o.Whole {
 				continue
 			}
 			created = !existingSeqs[s.reg()]
-			// 已有独立/共享序列在跳过非空表模式下：仅当目标序列从未推进过（例如上次并行 COPY 中断尚未同步）才补齐，
-			// 已有推进记录的用户序列绝不回退。
-			if existingSeqs[s.reg()] && o.IfExists == "skip" {
-				var destCalled bool
-				if err := dest.QueryRowContext(ctx, "SELECT is_called FROM "+s.reg()).Scan(&destCalled); err != nil {
-					return err
-				}
-				if destCalled {
-					continue
-				}
+			if !created && o.IfExists == "skip" {
+				continue
 			}
 		}
 		var last string
@@ -948,35 +1008,21 @@ func restorePGMigrationSequences(ctx context.Context, src, dest *sql.Tx, sequenc
 				reg, err = pgMigrationSequenceName(ctx, dest, table, s.col)
 			}
 			if err != nil {
-				if skipped {
-					continue
-				}
 				return err
-			}
-			if skipped {
-				// 被跳过的非空表仅在目标序列从未推进过（例如上次并行 COPY 中断尚未同步序列）时才补齐，
-				// 已有推进记录的用户序列绝不回退。
-				var destCalled bool
-				if err := dest.QueryRowContext(ctx, "SELECT is_called FROM "+reg).Scan(&destCalled); err != nil {
-					return err
-				}
-				if destCalled {
-					continue
-				}
 			}
 		}
 		// identity 序列的参数（INCREMENT BY/MINVALUE/MAXVALUE/CYCLE）在重试场景（created=false）同样需同步，避免 RESTART WITH 失配。
-		if s.dep == "i" && (created || !skipped) {
-			cycle := "NO CYCLE"
-			if s.cycle {
-				cycle = "CYCLE"
-			}
-			q := fmt.Sprintf("ALTER SEQUENCE %s INCREMENT BY %s MINVALUE %s MAXVALUE %s START WITH %s CACHE %s %s", reg, s.inc, s.min, s.max, s.start, s.cache, cycle)
+		if s.dep == "i" {
+			q := "ALTER SEQUENCE " + reg + " " + s.options()
 			if _, err := dest.ExecContext(ctx, q); err != nil {
 				return err
 			}
 		}
 		if created {
+			// 并行迁移的建表阶段已提交，序列可能在事务之前就存在。
+			if _, err := dest.ExecContext(ctx, "ALTER SEQUENCE "+reg+" RESTART"); err != nil {
+				return err
+			}
 			if _, err := dest.ExecContext(ctx, "SELECT pg_catalog.setval($1::regclass, $2::bigint, $3)", reg, last, called); err != nil {
 				return err
 			}

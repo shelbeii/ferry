@@ -8,10 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/go-sql-driver/mysql"
 )
@@ -87,8 +87,12 @@ func migrateMySQL(ctx context.Context, sc, dc *sql.Conn, src *Client, srcDB stri
 		foreign = append(foreign, missingFKs...)
 	}
 	count := progress.counter()
-	canParallel := o.Concurrency > 1 && len(toCopy) > 1 && !hasExistingTableDeps(toCopy)
-	if canParallel {
+	dependent := hasExistingTableDeps(toCopy)
+	if dependent && slices.ContainsFunc(toCopy, func(t migrationTableCheck) bool { return t.Replace }) {
+		if err := mySQLReplaceGroup(ctx, source, dc, toCopy, o.TargetDB, p.Method, progress, count, result); err != nil {
+			return fail(err)
+		}
+	} else if o.Concurrency > 1 && len(toCopy) > 1 && !dependent {
 		if err := mySQLMigrationParallel(ctx, src, srcDB, dst, o, p.Method, toCopy, result, progress, count); err != nil {
 			return fail(err)
 		}
@@ -107,7 +111,6 @@ func migrateMySQL(ctx context.Context, sc, dc *sql.Conn, src *Client, srcDB stri
 	count.flush()
 	result.Phase, result.Table = "恢复外键和其他对象", nil
 	progress.step("恢复外键和其他对象")
-	ignoreExists := o.IfExists == "skip" || o.IfExists == "replace"
 	for _, stmt := range foreign {
 		if _, err := dc.ExecContext(ctx, mysqlMigrationSchemaName(stmt, srcDB, o.TargetDB)); err != nil {
 			return fail(fmt.Errorf("恢复外键失败：%w", err))
@@ -131,9 +134,6 @@ func migrateMySQL(ctx context.Context, sc, dc *sql.Conn, src *Client, srcDB stri
 	}
 	for _, stmt := range objects {
 		if _, err := dc.ExecContext(ctx, mysqlMigrationSchemaName(stmt, srcDB, o.TargetDB)); err != nil {
-			if ignoreExists && isMySQLAlreadyExists(err) {
-				continue
-			}
 			return fail(err)
 		}
 	}
@@ -194,16 +194,22 @@ func hasExistingTableDeps(checks []migrationTableCheck) bool {
 	return false
 }
 
-func isMySQLAlreadyExists(err error) bool {
-	var me *mysql.MySQLError
-	if !errors.As(err, &me) {
-		return false
+// 仅复用同类且定义相同的对象。触发器的 SHOW CREATE 同时包含所属表。
+func reuseMySQLObject(ctx context.Context, dst migrationQueryer, srcDB, dstDB, kind, name, definition string) (bool, error) {
+	col := map[string]string{"VIEW": "Create View", "TRIGGER": "SQL Original Statement", "FUNCTION": "Create Function", "PROCEDURE": "Create Procedure"}[kind]
+	actual, err := mysqlObjectDefinition(ctx, dst, "SHOW CREATE "+kind+" "+TableName(MySQL, dstDB, "", name), col)
+	if err != nil {
+		var me *mysql.MySQLError
+		if errors.As(err, &me) && (me.Number == 1146 || me.Number == 1360 || me.Number == 1305) {
+			return false, nil
+		}
+		return false, err
 	}
-	switch me.Number {
-	case 1022, 1050, 1061, 1304, 1359, 1826: // dup_key/table/view/key/routine/trigger/fk already exists
-		return true
+	want := mysqlMigrationSchemaName(stripMySQLDefiner(definition), srcDB, dstDB)
+	if actual == "" || strings.TrimSpace(stripMySQLDefiner(actual)) != strings.TrimSpace(want) {
+		return false, fmt.Errorf("目标库已有同名 %s %s，定义或所属表与源库不同", kind, name)
 	}
-	return false
+	return true, nil
 }
 
 func (p *MigrationPlan) checkMySQLReplaceForeignKeys(ctx context.Context, dst *sql.DB, targetDB string) error {
@@ -215,6 +221,17 @@ func (p *MigrationPlan) checkMySQLReplaceForeignKeys(ctx context.Context, dst *s
 		}
 		if !c.Skip {
 			covered[c.Name] = true
+		}
+	}
+	// 迁移要补建的外键在复制期间尚不存在。未复制的父表无法由目标引擎代为核验。
+	for _, child := range p.checks {
+		if child.Skip {
+			continue
+		}
+		for _, parent := range child.depends {
+			if !covered[parent.Name] && !slices.Contains(child.existingDepends, parent) {
+				return fmt.Errorf("目标表 %s 尚无指向 %s 的外键，请同时迁移父表或先补齐约束", child.Name, parent.Name)
+			}
 		}
 	}
 	if len(replacing) == 0 || targetDB == "" {
@@ -503,20 +520,30 @@ func mySQLMigrationObjects(ctx context.Context, source *sql.Tx, dst migrationQue
 	}
 	d, script := migrationDump(ctx, source, db, MySQL, true)
 	d.createOnly = true
+	if dst != nil {
+		d.reuseMySQLObject = func(kind, name, definition string) (bool, error) {
+			return reuseMySQLObject(ctx, dst, db, o.TargetDB, kind, name, definition)
+		}
+	}
 	if err := d.mysqlRoutines(); err != nil {
 		return nil, err
 	}
 	for _, view := range viewOrder(MySQL, p.views) {
+		if d.reuseMySQLObject != nil {
+			skip, err := d.reuseMySQLObject("VIEW", view.Name, view.DDL)
+			if err != nil {
+				return nil, err
+			}
+			if skip {
+				continue
+			}
+		}
 		d.printf("%s;\n", d.mysqlDefinition(strings.TrimRight(strings.TrimSpace(view.DDL), ";")))
 	}
 	triggerTables := migrationActiveTables(p)
-	if !o.DataOnly && dst != nil {
+	if !o.DataOnly {
 		for _, t := range p.checks {
-			if !t.Skip {
-				continue
-			}
-			// 重试跳过非空表时，若目标表上没有触发器（上次迁移在后置步骤前中断），仍需补齐源表触发器。
-			if err := migrationExistingTriggers(ctx, dst, MySQL, o.TargetDB, t.MigrationTable); err == nil {
+			if t.Skip {
 				triggerTables = append(triggerTables, t.source)
 			}
 		}
@@ -650,7 +677,125 @@ func mySQLMigrationColumns(t *TableInfo) []mysqlMigrationColumn {
 	return cols
 }
 
+// 计划已按已有外键的父表优先排序。先逆序清空，再顺序写入，
+// 全程保留数据库的外键检查，提交后才更新完成列表。
+func mySQLReplaceGroup(ctx context.Context, src *sql.Tx, dc *sql.Conn, tables []migrationTableCheck, db, method string, progress *migrationProgress, count *migrationCounter, result *MigrationResult) error {
+	tx, err := dc.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result.Phase = "复制数据"
+	covered := make(map[string]bool, len(tables))
+	for _, t := range tables {
+		covered[t.Name] = true
+	}
+	for i := len(tables) - 1; i >= 0; i-- {
+		t := tables[i]
+		result.Table = &t.MigrationTable
+		if err := prepareMySQLCopy(ctx, tx, db, t.MigrationTable, t.Replace, covered); err != nil {
+			return err
+		}
+	}
+	var rows int64
+	for _, t := range tables {
+		result.Table = &t.MigrationTable
+		progress.step("复制 " + t.String())
+		n, err := copyMySQLRows(ctx, src, tx, t.source, method, count)
+		if err != nil {
+			return fmt.Errorf("%s：%w", t.String(), err)
+		}
+		rows += n
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("提交失败，请确认目标库状态：%w", err)
+	}
+	result.Rows += rows
+	for _, t := range tables {
+		result.Completed = append(result.Completed, t.MigrationTable)
+	}
+	return nil
+}
+
+// 调用方先锁定父表，防止检查与实际 DELETE / REPLACE 使用不同的元数据。
+// 迁移还要拒绝 RESTRICT 引用，CSV 只需保护会被隐式改写的关联表。
+func checkMySQLDeleteReferences(ctx context.Context, tx *sql.Tx, db, table string, covered map[string]bool, cascadeOnly bool) error {
+	rows, err := tx.QueryContext(ctx, `SELECT CONSTRAINT_SCHEMA,TABLE_NAME,DELETE_RULE
+ FROM information_schema.REFERENTIAL_CONSTRAINTS
+ WHERE UNIQUE_CONSTRAINT_SCHEMA=? AND REFERENCED_TABLE_NAME=?
+ AND (@@lower_case_table_names<>0 OR (CAST(UNIQUE_CONSTRAINT_SCHEMA AS BINARY)=? AND CAST(REFERENCED_TABLE_NAME AS BINARY)=?))
+ AND (CAST(CONSTRAINT_SCHEMA AS BINARY)<>CAST(UNIQUE_CONSTRAINT_SCHEMA AS BINARY) OR CAST(TABLE_NAME AS BINARY)<>CAST(REFERENCED_TABLE_NAME AS BINARY))`, db, table, db, table)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var schema, child, rule string
+		if err := rows.Scan(&schema, &child, &rule); err != nil {
+			return err
+		}
+		if schema == db && covered[child] {
+			continue
+		}
+		if cascadeOnly {
+			if rule == "CASCADE" || rule == "SET NULL" || rule == "SET DEFAULT" {
+				return fmt.Errorf("清空或覆盖 %s 会级联删除或改写关联表 %s.%s，请先导入中间表再合并", table, schema, child)
+			}
+			continue
+		}
+		return fmt.Errorf("目标表 %s 存在未纳入本次覆盖事务的外键引用表 %s.%s，请重新检查迁移计划", table, schema, child)
+	}
+	return rows.Err()
+}
+
+func prepareMySQLCopy(ctx context.Context, tx *sql.Tx, db string, key MigrationTable, replace bool, covered map[string]bool) error {
+	// 在检查引擎和触发器前持有目标表的元数据锁，直至整个复制事务结束。
+	if _, err := tx.ExecContext(ctx, "SELECT 1 FROM "+key.sqlName(MySQL)+" LIMIT 0"); err != nil {
+		return err
+	}
+	if err := migrationExistingTriggers(ctx, tx, MySQL, db, key); err != nil {
+		return err
+	}
+	if replace || covered != nil {
+		var engine string
+		if err := tx.QueryRowContext(ctx, "SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_NAME=?", db, key.Name).Scan(&engine); err != nil {
+			return err
+		}
+		if !IsTransactionalEngine(MySQL, engine) {
+			return fmt.Errorf("目标表 %s 使用 %s 引擎，无法事务覆盖", key.String(), engine)
+		}
+	}
+	if !replace {
+		return migrationTableEmpty(ctx, tx, key, MySQL, true)
+	}
+	// 计划检查后可能出现新外键。只有同一事务内的子表才能安全地一起覆盖。
+	if err := checkMySQLDeleteReferences(ctx, tx, db, key.Name, covered, false); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, "DELETE FROM "+key.sqlName(MySQL))
+	return err
+}
+
 func mySQLMigrationTable(ctx context.Context, src *sql.Tx, dc *sql.Conn, table *TableInfo, targetDB, method string, replace bool, count *migrationCounter) (int64, error) {
+	target, err := dc.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
+	if err != nil {
+		return 0, err
+	}
+	defer target.Rollback()
+	if err := prepareMySQLCopy(ctx, target, targetDB, migrationTableID(table), replace, nil); err != nil {
+		return 0, err
+	}
+	n, err := copyMySQLRows(ctx, src, target, table, method, count)
+	if err != nil {
+		return 0, err
+	}
+	if err := target.Commit(); err != nil {
+		return 0, fmt.Errorf("提交失败，请确认目标表状态后再重试：%w", err)
+	}
+	return n, nil
+}
+
+func copyMySQLRows(ctx context.Context, src, target *sql.Tx, table *TableInfo, method string, count *migrationCounter) (int64, error) {
 	key := migrationTableID(table)
 	cols := mySQLMigrationColumns(table)
 	if len(cols) == 0 {
@@ -658,39 +803,6 @@ func mySQLMigrationTable(ctx context.Context, src *sql.Tx, dc *sql.Conn, table *
 		var rowCount int64
 		if err := src.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+key.sqlName(MySQL)).Scan(&rowCount); err != nil {
 			return 0, err
-		}
-		var resetFK bool
-		defer func() {
-			if resetFK {
-				resetCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-				defer cancel()
-				_, _ = dc.ExecContext(resetCtx, "SET SESSION FOREIGN_KEY_CHECKS = 1")
-			}
-		}()
-		target, err := dc.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
-		if err != nil {
-			return 0, err
-		}
-		defer target.Rollback()
-		if err := migrationExistingTriggers(ctx, target, MySQL, targetDB, key); err != nil {
-			return 0, err
-		}
-		if replace {
-			if _, err := target.ExecContext(ctx, "SET SESSION FOREIGN_KEY_CHECKS = 0"); err != nil {
-				return 0, err
-			}
-			resetFK = true
-			if _, err := target.ExecContext(ctx, "DELETE FROM "+key.sqlName(MySQL)); err != nil {
-				return 0, err
-			}
-		} else {
-			hasRows, err := migrationTableHasRows(ctx, target, key, MySQL, false)
-			if err != nil {
-				return 0, err
-			}
-			if hasRows {
-				return 0, fmt.Errorf("目标表 %s 已有数据，迁移不会覆盖", key.String())
-			}
 		}
 		for rem := rowCount; rem > 0; {
 			if err := ctx.Err(); err != nil {
@@ -715,9 +827,6 @@ func mySQLMigrationTable(ctx context.Context, src *sql.Tx, dc *sql.Conn, table *
 				count.add(int(batch))
 			}
 		}
-		if err := target.Commit(); err != nil {
-			return 0, err
-		}
 		return rowCount, nil
 	}
 	read := make([]string, len(cols))
@@ -727,35 +836,6 @@ func mySQLMigrationTable(ctx context.Context, src *sql.Tx, dc *sql.Conn, table *
 	query := "SELECT " + strings.Join(read, ", ") + " FROM " + key.sqlName(MySQL)
 	if len(table.PrimaryKey) > 0 {
 		query += " ORDER BY " + quoteList(MySQL, table.PrimaryKey)
-	}
-	var resetFK bool
-	defer func() {
-		if resetFK {
-			resetCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-			_, _ = dc.ExecContext(resetCtx, "SET SESSION FOREIGN_KEY_CHECKS = 1")
-		}
-	}()
-	target, err := dc.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
-	if err != nil {
-		return 0, err
-	}
-	defer target.Rollback()
-	if err := migrationExistingTriggers(ctx, target, MySQL, targetDB, key); err != nil {
-		return 0, err
-	}
-	if replace {
-		if _, err := target.ExecContext(ctx, "SET SESSION FOREIGN_KEY_CHECKS = 0"); err != nil {
-			return 0, err
-		}
-		resetFK = true
-		if _, err := target.ExecContext(ctx, "DELETE FROM "+key.sqlName(MySQL)); err != nil {
-			return 0, err
-		}
-	} else {
-		if err := migrationTableEmpty(ctx, target, key, MySQL, true); err != nil {
-			return 0, err
-		}
 	}
 	readCtx, stopRead := context.WithCancel(ctx)
 	defer stopRead()
@@ -772,9 +852,6 @@ func mySQLMigrationTable(ctx context.Context, src *sql.Tx, dc *sql.Conn, table *
 	}
 	if err != nil {
 		return 0, err
-	}
-	if err := target.Commit(); err != nil {
-		return 0, fmt.Errorf("提交失败，请确认目标表状态后再重试：%w", err)
 	}
 	return n, nil
 }

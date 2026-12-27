@@ -188,6 +188,9 @@ func (src *Client) PlanMigration(ctx context.Context, srcDB string, dst *Client,
 			return nil, err
 		}
 		if info.Type == "view" {
+			if existing, ok := targetObjects[key]; ok && existing.Type != "view" {
+				return nil, fmt.Errorf("源视图 %s 与目标同名表冲突", key.String())
+			}
 			p.views = append(p.views, info)
 			continue
 		}
@@ -215,6 +218,9 @@ func (src *Client) PlanMigration(ctx context.Context, srcDB string, dst *Client,
 				return nil, err
 			}
 			if err := migrationColumnsMatch(info, check.target); err != nil {
+				return nil, err
+			}
+			if err := compareGeneratedColumns(ctx, sdb, ddb, src.Conn.Kind, srcDB, o.TargetDB, info, check.target); err != nil {
 				return nil, err
 			}
 			hasRows, err := migrationTableHasRows(ctx, ddb, key, src.Conn.Kind, false)
@@ -291,7 +297,7 @@ func (src *Client) PlanMigration(ctx context.Context, srcDB string, dst *Client,
 	if err := p.orderTables(targetObjects); err != nil {
 		return nil, err
 	}
-	if replaceCount > 0 && ddb != nil {
+	if (replaceCount > 0 || src.Conn.Kind == MySQL) && ddb != nil {
 		if src.Conn.Kind == Postgres {
 			if err := p.checkPGReplaceForeignKeys(ctx, ddb); err != nil {
 				return nil, err

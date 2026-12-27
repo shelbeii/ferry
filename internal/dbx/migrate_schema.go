@@ -103,6 +103,40 @@ func migrationColumnsMatch(a, b *TableInfo) error {
 	return nil
 }
 
+// 两端都使用服务器给出的表达式，避免自行规范化时改变标识符或字面量。
+func compareGeneratedColumns(ctx context.Context, src, dst migrationQueryer, kind, srcDB, dstDB string, a, b *TableInfo) error {
+	for _, c := range a.Columns {
+		if !c.Generated {
+			continue
+		}
+		read := func(q migrationQueryer, db string, t *TableInfo) (string, error) {
+			if kind == MySQL {
+				var expr string
+				err := q.QueryRowContext(ctx, `SELECT GENERATION_EXPRESSION FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND COLUMN_NAME=?`, db, t.Name, c.Name).Scan(&expr)
+				return expr, err
+			}
+			for _, col := range t.Columns {
+				if col.Name == c.Name {
+					return col.Extra, nil
+				}
+			}
+			return "", fmt.Errorf("缺少生成列 %s", c.Name)
+		}
+		left, err := read(src, srcDB, a)
+		if err != nil {
+			return err
+		}
+		right, err := read(dst, dstDB, b)
+		if err != nil {
+			return err
+		}
+		if left == "" || left != right {
+			return fmt.Errorf("表 %s 的生成列 %s 表达式不一致，源为 %s，目标为 %s", a.Name, c.Name, left, right)
+		}
+	}
+	return nil
+}
+
 func migrationTableHasRows(ctx context.Context, q migrationQueryer, table MigrationTable, kind string, lock bool) (bool, error) {
 	query := "SELECT 1 FROM " + table.sqlName(kind) + " LIMIT 1"
 	if lock && kind == MySQL {
