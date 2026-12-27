@@ -49,7 +49,7 @@ EOF
   ln -s "$PWD/one/a.txt" alias_file
   ln -s "$PWD/one" one/loop
   ln -s "$PWD/missing" broken
-  ./engine.test -test.v -test.timeout=60s -test.run "^TestReviewForwardOpenSSH$"
+  ./engine.test -test.v -test.timeout=60s -test.run "^Test(Review|Concurrent)ForwardOpenSSH$"
   ./mcp.test -test.v -test.timeout=60s -test.run "^TestOpenSSHDownloadMappings$"
   export FERRY_HOME="$PWD/home"
   ./ferry --json files download box --to "$PWD/out" "$PWD/one/a.txt" "$PWD/two/a.txt" > result.jsonl

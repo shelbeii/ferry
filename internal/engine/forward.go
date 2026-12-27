@@ -51,27 +51,28 @@ type ForwardSpec struct {
 
 // ForwardInfo 一个开着的转发。
 type ForwardInfo struct {
-	ID         string    `json:"id,omitempty"`         // 唯一标识（用于按 ID 关闭本地/反向/SOCKS 任意隧道）
-	Kind       string    `json:"kind,omitempty"`       // local | reverse | socks
-	Local      int       `json:"local"`                // 本机端口（127.0.0.1；reverse 时为 0）
-	RemotePort int       `json:"remotePort,omitempty"` // 反向转发在服务器上绑定的端口
-	Host       string    `json:"host,omitempty"`       // local：远端目标主机；reverse：服务器绑定地址
-	Port       int       `json:"port,omitempty"`       // local：远端端口；reverse：服务器监听端口
-	LocalAddr  string    `json:"localAddr,omitempty"`  // reverse：本机目标地址
-	Container  string    `json:"container,omitempty"`  // local：目标容器名
-	VHost      string    `json:"vhost,omitempty"`      // 网站域名转发
-	PresetID   string    `json:"presetId,omitempty"`   // 关联的已保存规则 ID
-	Persistent bool      `json:"persistent,omitempty"` // 是否禁用空闲自动回收
-	Target     string    `json:"target"`
-	To         string    `json:"to"` // 服务器那边的地址（容器时是「容器 名字:端口」；reverse 时是本机目标地址）
-	Server     string    `json:"server"`
-	Config     string    `json:"config"`
-	Since      time.Time `json:"since"`
-	Active     int       `json:"active"` // 正在转发的连接
-	Draining   bool      `json:"draining,omitempty"`
-	Failure    string    `json:"failure,omitempty"`
-	failedAt   time.Time
-	owner      *forward
+	ID                 string    `json:"id,omitempty"`         // 唯一标识（用于按 ID 关闭本地/反向/SOCKS 任意隧道）
+	Kind               string    `json:"kind,omitempty"`       // local | reverse | socks
+	Local              int       `json:"local"`                // 本机端口（127.0.0.1；reverse 时为 0）
+	RequestedLocalPort int       `json:"requestedLocalPort"`   // 原始绑定方式，0 表示自动分配
+	RemotePort         int       `json:"remotePort,omitempty"` // 反向转发在服务器上绑定的端口
+	Host               string    `json:"host,omitempty"`       // local：远端目标主机；reverse：服务器绑定地址
+	Port               int       `json:"port,omitempty"`       // local：远端端口；reverse：服务器监听端口
+	LocalAddr          string    `json:"localAddr,omitempty"`  // reverse：本机目标地址
+	Container          string    `json:"container,omitempty"`  // local：目标容器名
+	VHost              string    `json:"vhost,omitempty"`      // 网站域名转发
+	PresetID           string    `json:"presetId,omitempty"`   // 关联的已保存规则 ID
+	Persistent         bool      `json:"persistent,omitempty"` // 是否禁用空闲自动回收
+	Target             string    `json:"target"`
+	To                 string    `json:"to"` // 服务器那边的地址（容器时是「容器 名字:端口」；reverse 时是本机目标地址）
+	Server             string    `json:"server"`
+	Config             string    `json:"config"`
+	Since              time.Time `json:"since"`
+	Active             int       `json:"active"` // 正在转发的连接
+	Draining           bool      `json:"draining,omitempty"`
+	Failure            string    `json:"failure,omitempty"`
+	failedAt           time.Time
+	owner              *forward
 }
 
 const forwardIdle = 30 * time.Minute
@@ -153,6 +154,37 @@ func forwardID(key string) string {
 	return fmt.Sprintf("tun-%016x", h.Sum64())
 }
 
+// 同一路由的检查、建连和登记串行执行，避免并发调用发布即将被替换的端口。
+// 不同路由不互相等待。负责建连的请求失败或取消后，下一位可以重新尝试。
+var openingForwards = map[string]chan struct{}{}
+
+func lockForwardRoute(ctx context.Context, key string) (func(), error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		forwards.Lock()
+		done := openingForwards[key]
+		if done == nil {
+			done = make(chan struct{})
+			openingForwards[key] = done
+			forwards.Unlock()
+			return func() {
+				forwards.Lock()
+				delete(openingForwards, key)
+				close(done)
+				forwards.Unlock()
+			}, nil
+		}
+		forwards.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-done:
+		}
+	}
+}
+
 // OpenForward 开转发（已经开着的直接返回）：先试着从服务器那边连一次，连不上时报错，不开本机端口。
 func (e *Engine) OpenForward(spec ForwardSpec) (*ForwardInfo, error) {
 	if spec.Port <= 0 || spec.Port > 65535 {
@@ -169,6 +201,11 @@ func (e *Engine) OpenForward(spec ForwardSpec) (*ForwardInfo, error) {
 	if spec.LocalPort > 0 {
 		key += fmt.Sprintf("\nlocalPort=%d", spec.LocalPort)
 	}
+	unlock, err := lockForwardRoute(e.ctx(), key)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	forwards.Lock()
 	f := forwards.m[key]
 	forwards.Unlock()
@@ -184,7 +221,7 @@ func (e *Engine) OpenForward(spec ForwardSpec) (*ForwardInfo, error) {
 			if spec.Persistent {
 				f.spec.Persistent = true
 			}
-			if spec.PresetID != "" && f.spec.PresetID == "" {
+			if spec.PresetID != "" {
 				f.spec.PresetID = spec.PresetID
 			}
 		}
@@ -299,6 +336,11 @@ func (e *Engine) openReverseForwardSpec(spec ForwardSpec) (*ForwardInfo, error) 
 		Persistent: spec.Persistent,
 	}
 	key := e.File.Path + "\nreverse\n" + target + "\n" + remoteHost + ":" + strconv.Itoa(remotePort) + "->" + localAddr
+	unlock, err := lockForwardRoute(e.ctx(), key)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	forwards.Lock()
 	existing := forwards.m[key]
 	forwards.Unlock()
@@ -314,7 +356,7 @@ func (e *Engine) openReverseForwardSpec(spec ForwardSpec) (*ForwardInfo, error) 
 			if spec.Persistent {
 				existing.spec.Persistent = true
 			}
-			if spec.PresetID != "" && existing.spec.PresetID == "" {
+			if spec.PresetID != "" {
 				existing.spec.PresetID = spec.PresetID
 			}
 		}
@@ -481,7 +523,9 @@ func (f *forward) accept(handle func(context.Context, net.Conn)) {
 		ctx, cancel := context.WithCancel(context.Background())
 		c, err := f.track(conn, cancel)
 		if err != nil {
-			return
+			// 关闭或排空时仍须接收并丢弃在途连接，直到监听器本身退出。
+			// SSH 反向转发持锁投递，提前退出会使 Listener.Close 永远拿不到锁。
+			continue
 		}
 		safe.Go("隧道连接", func() { defer c.Close(); handle(ctx, c) })
 	}
@@ -529,6 +573,11 @@ func (e *Engine) openSocksForwardSpec(spec ForwardSpec) (*ForwardInfo, error) {
 	if localPort > 0 {
 		key += fmt.Sprintf("\nlocalPort=%d", localPort)
 	}
+	unlock, err := lockForwardRoute(e.ctx(), key)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	forwards.Lock()
 	existing := forwards.m[key]
 	forwards.Unlock()
@@ -544,7 +593,7 @@ func (e *Engine) openSocksForwardSpec(spec ForwardSpec) (*ForwardInfo, error) {
 			if spec.Persistent {
 				existing.spec.Persistent = true
 			}
-			if spec.PresetID != "" && existing.spec.PresetID == "" {
+			if spec.PresetID != "" {
 				existing.spec.PresetID = spec.PresetID
 			}
 		}
@@ -1069,26 +1118,27 @@ func (f *forward) infoLocked() *ForwardInfo {
 		port = f.remotePort
 	}
 	return &ForwardInfo{
-		ID:         f.id,
-		Kind:       kind,
-		Local:      f.local,
-		RemotePort: f.remotePort,
-		Host:       host,
-		Port:       port,
-		LocalAddr:  f.spec.LocalAddr,
-		Container:  f.spec.Container,
-		VHost:      f.spec.VHost,
-		PresetID:   f.spec.PresetID,
-		Persistent: f.spec.Persistent,
-		Target:     f.spec.Target,
-		To:         f.spec.to(),
-		Server:     server,
-		Config:     f.config,
-		Since:      f.since,
-		Active:     f.active,
-		Draining:   f.draining,
-		Failure:    f.failure,
-		owner:      f,
+		ID:                 f.id,
+		Kind:               kind,
+		Local:              f.local,
+		RequestedLocalPort: f.spec.LocalPort,
+		RemotePort:         f.remotePort,
+		Host:               host,
+		Port:               port,
+		LocalAddr:          f.spec.LocalAddr,
+		Container:          f.spec.Container,
+		VHost:              f.spec.VHost,
+		PresetID:           f.spec.PresetID,
+		Persistent:         f.spec.Persistent,
+		Target:             f.spec.Target,
+		To:                 f.spec.to(),
+		Server:             server,
+		Config:             f.config,
+		Since:              f.since,
+		Active:             f.active,
+		Draining:           f.draining,
+		Failure:            f.failure,
+		owner:              f,
 	}
 }
 
