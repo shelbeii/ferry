@@ -62,5 +62,11 @@ export FERRY_MIGRATION_TARGET_MYSQL="$(docker port "$mysql_target" 3306/tcp)"
 export FERRY_MIGRATION_MYSQL_FALLBACK="$(docker port "$fallback" 3306/tcp)"
 export FERRY_MIGRATION_PASSWORD="$password"
 export FERRY_REVIEW_POSTGRES="$(docker port "$pg" 5432/tcp)"
-go test -count=1 -timeout 15m -v ./internal/dbx -run '^TestPostgresReviewE2E$'
+# 同时在这些临时实例上执行整组实库回归。宿主机的数据库设置不能影响测试目标。
+mysql_addr=$(docker port "$mysql" 3306/tcp)
+FERRY_TEST_PG_HOST=127.0.0.1 FERRY_TEST_PG_PORT="${FERRY_REVIEW_POSTGRES##*:}" \
+  FERRY_TEST_PG_USER=postgres FERRY_TEST_PG_PASS="$password" \
+  FERRY_TEST_MYSQL_HOST=127.0.0.1 FERRY_TEST_MYSQL_PORT="${mysql_addr##*:}" \
+  FERRY_TEST_MYSQL_USER=root FERRY_TEST_MYSQL_PASS="$password" FERRY_DBX_LIVE= \
+  go test -count=1 -timeout 15m -v ./internal/dbx -run '^Test(PostgresReviewE2E$|Live)'
 go test -count=1 -timeout 15m -v ./cmd/ferry -run '^TestDatabaseMigrationE2E$'
