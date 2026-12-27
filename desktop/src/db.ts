@@ -685,8 +685,8 @@ export interface DbFrom {
   host: string
   endpoint: Endpoint
 }
-/** 从「软件」页点「连接数据库」：打开抽屉并新建（或选中已有的）连接 */
-export const dbRequest = ref<(Partial<DbConn> & { from?: DbFrom }) | null>(null)
+/** 从「软件」页点「连接数据库」或从 MCP 审批快捷查看：打开抽屉并新建（或选中已有的）连接 */
+export const dbRequest = ref<(Partial<DbConn> & { from?: DbFrom; connId?: string }) | null>(null)
 
 /** 「软件」页的一行 → 新建连接的请求：默认用服务器地址直接连（直接连不上的经服务器连），对话框里可以改 */
 export function dbRequestFromSoftware(sw: Software, via: DbVia, host: string): (Partial<DbConn> & { from: DbFrom }) | null {

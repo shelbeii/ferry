@@ -1735,12 +1735,17 @@ function openConn(c: DbConn) {
   else if (c.database) openObjects({ id: '', label: c.database, type: 'db', conn: c, db: c.database }, 'all')
 }
 
-// 「软件」页点了「连接数据库」
+// 「软件」页点了「连接数据库」或 MCP 审批点击「收起并打开数据库」
 watch(dbRequest, async (r) => {
   if (!r) return
   dbRequest.value = null
   dbOpen.value = true
   if (!dbConns.value.length) await loadDbConns().catch(() => {})
+  if (r.connId) {
+    const byId = dbConns.value.find((c) => c.id === r.connId)
+    if (byId) void nextTick(() => openConn(byId))
+    return
+  }
   // 已经保存过这个数据库的连接（直接连的或经这台服务器连的）：直接打开它
   const f = r.from
   const same = dbConns.value.find((c) => {

@@ -3,17 +3,36 @@
 // 进展和结果交回编程软件。执行的命令按请求里的操作、目标、应用在这里拼，不用请求方给的命令。
 // 一直挂着 ferry mcp-approvals 收请求；ferry serve 重启后重新挂上。
 //
+// 支持「暂时收起」：弹窗收拢为顶部液态玻璃悬浮胶囊，解除遮罩让用户自由在 Ferry 中查看项目/日志/终端/数据库/凭据，
+// 期间保留 SecretForm 已填草稿与多库勾选状态、静默承接新请求不抢焦点，并支持有限延长等待时间（+5 分钟）。
+//
 // 这里还记着（只在这次打开 Ferry 期间）：
 //   - 拒绝过的：同一个请求 2 分钟内再来直接拒绝；选了「这次连接不再接受」的，这次连接的请求都直接拒绝
 //   - 改数据库（非高危）：用户可选「5 分钟内本次连接相同 SQL 自动放行」，仅记在本次打开 Ferry 的内存里
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElDescriptions, ElDescriptionsItem, ElMessage, ElNotification } from 'element-plus'
 import 'element-plus/es/components/descriptions/style/css'
 import 'element-plus/es/components/descriptions-item/style/css'
+import { ArrowLeft, ArrowRight, Clock, Minus, TopRight } from '@element-plus/icons-vue'
 import { getCurrentWindow, UserAttentionType } from '@tauri-apps/api/window'
 import { call, ferry, type FerryLine, type Running } from '../ferry'
 import { isTauri } from '../platform'
-import { addProject, currentPath, noteConfigWritten, notifyUser, startTask, type Task } from '../state'
+import {
+  addProject,
+  CONN_PREFIX,
+  connections,
+  connectionsPath,
+  currentPath,
+  noteConfigWritten,
+  notifyUser,
+  projects,
+  selectProject,
+  settingsRequest,
+  startTask,
+  type Task,
+} from '../state'
+import { dbOpen, dbRequest } from '../db'
+import { sameConfigPath } from '../tunnels'
 import {
   canAutoApproveSameSql,
   dbTargetKey,
@@ -25,11 +44,14 @@ import {
   targetDisplayOf,
   type McpDBTarget,
 } from '../mcpApprovals'
+import { formatDockCountdown, removeDockPrompt, upsertDockPrompt } from '../pendingPrompts'
 import SecretForm, { type SecretField, type SecretValue } from './SecretForm.vue'
 
 interface McpRequest {
   id: string
   time: string
+  expiresAt?: string
+  canExtend?: boolean
   session?: string
   client?: string
   action:
@@ -94,6 +116,7 @@ interface McpRequest {
   dbTargets?: McpDBTarget[]
 }
 
+const DOCK_ID = 'mcp-approvals'
 const TIMEOUT_MS = 5 * 60 * 1000
 const REJECT_REPEAT_MS = 2 * 60 * 1000
 const VERBS: Record<string, string> = {
@@ -137,7 +160,19 @@ const cfgLocal = (r: McpRequest) => isCfg(r) && r.input?.scope === 'local'
 const isBlock = (r: McpRequest) => isAI(r) || isDB(r) || isCfg(r)
 
 const queue = ref<McpRequest[]>([])
-const current = computed(() => queue.value[0])
+const activeId = ref<string | null>(null)
+const current = computed(() => (activeId.value ? queue.value.find((r) => r.id === activeId.value) : undefined) ?? queue.value[0])
+const currentIndex = computed(() => (current.value ? queue.value.findIndex((r) => r.id === current.value!.id) : -1))
+// 暂时收起状态：隐藏全屏遮罩，收拢到顶部液态玻璃悬浮胶囊，允许自由操作 Ferry 工作台
+const minimized = ref(false)
+let minimizedHeadId: string | undefined
+const dockPulseTick = ref(0)
+const extending = ref(false)
+// 每个请求的实时截止时间与是否还能继续延长（随 mcp-extended 实时同步）
+const deadlines = reactive<Record<string, { expiresAt: number; canExtend: boolean }>>({})
+// 按请求 ID 缓存多库勾选状态，收起或切条不丢失
+const batchSelectionById = new Map<string, string[]>()
+
 // 关闭动画期间还显示刚才那个请求（不然框里先空了）
 const shown = ref<McpRequest>()
 // 多库批量确认时用户勾选的子集（默认全选）
@@ -145,7 +180,7 @@ const selectedDbKeys = ref<string[]>([])
 const selectedDbSet = computed(() => new Set(selectedDbKeys.value))
 const isBatchDB = (r: McpRequest | undefined) => !!r && isMultiTargetDbReq(r)
 const batchApproveDisabled = computed(() => isBatchDB(shown.value) && selectedDbKeys.value.length === 0)
-// 方案 2a：队列里同会话、相同 SQL/命令且风险等级一致的单库排队请求
+// 方案 2a：队列里同会话、相同 SQL/命令且风险等级一致的单库请求
 const sameSqlBatch = computed(() => sameSqlPeers(current.value, queue.value))
 watch(
   () => sameSqlBatch.value.map((p) => p.id).join(','),
@@ -158,16 +193,33 @@ watch(
 // 方案 2b：非高危 db-exec 才允许 5 分钟同 SQL 自动放行
 const canAllowSameSql = computed(() => !!shown.value && canAutoApproveSameSql(shown.value))
 
+watch(selectedDbKeys, (keys) => {
+  if (shown.value && isMultiTargetDbReq(shown.value)) {
+    batchSelectionById.set(shown.value.id, [...keys])
+  }
+})
+
 watch(current, (r) => {
   if (r) {
-    if (shown.value && shown.value.id !== r.id) armSwitchGuard()
+    const changed = !shown.value || shown.value.id !== r.id
+    if (shown.value && shown.value.id !== r.id && !minimized.value) armSwitchGuard()
     shown.value = r
-    if (isMultiTargetDbReq(r)) {
-      selectedDbKeys.value = r.dbTargets!.map((t) => dbTargetKey(t))
-      estimate.value = null
-    } else {
-      selectedDbKeys.value = []
-      if (isDB(r)) void estimateRows(r)
+    if (changed) {
+      if (isMultiTargetDbReq(r)) {
+        const cached = batchSelectionById.get(r.id)
+        const allKeys = r.dbTargets!.map((t) => dbTargetKey(t))
+        selectedDbKeys.value = cached ? cached.filter((k) => allKeys.includes(k)) : allKeys
+        estimate.value = null
+      } else {
+        selectedDbKeys.value = []
+        if (isDB(r) && estimate.value?.id !== r.id) void estimateRows(r)
+      }
+    }
+  } else {
+    activeId.value = null
+    if (minimized.value) {
+      minimized.value = false
+      shown.value = undefined
     }
   }
 })
@@ -203,12 +255,26 @@ function armSwitchGuard() {
   }, SWITCH_GUARD_MS)
 }
 const now = ref(Date.now())
+
+function expiresAtOf(r: McpRequest | undefined): number | undefined {
+  if (!r) return undefined
+  const tracked = deadlines[r.id]
+  if (tracked) return tracked.expiresAt
+  const parsed = r.expiresAt ? new Date(r.expiresAt).getTime() : new Date(r.time).getTime() + TIMEOUT_MS
+  return Number.isFinite(parsed) ? parsed : undefined
+}
+
+const currentDeadline = computed(() => expiresAtOf(current.value))
+const currentCanExtend = computed(() => {
+  const r = current.value
+  if (!r) return false
+  return deadlines[r.id]?.canExtend ?? !!r.canExtend
+})
+const currentCountdown = computed(() => formatDockCountdown(currentDeadline.value, now.value))
 const left = computed(() => {
-  if (!current.value) return ''
-  const ms = new Date(current.value.time).getTime() + TIMEOUT_MS - now.value
-  if (ms <= 0) return '已超时'
-  const s = Math.ceil(ms / 1000)
-  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')} 后自动拒绝`
+  const cd = currentCountdown.value
+  if (!cd) return ''
+  return cd.expired ? '已超时' : `${cd.text} 后自动拒绝`
 })
 
 const rejected = new Map<string, number>() // 拒绝的时间
@@ -266,6 +332,163 @@ const titleOf = (r: McpRequest) => {
   return `${VERBS[r.action] ?? r.action} ${(r.apps ?? []).join('、')}`
 }
 
+function previewLinesOf(r: McpRequest): { lines: string[]; copyText?: string } {
+  if (r.action === 'secret') {
+    const fields = (r.fields ?? []).map((f) => `- ${f.label}（代号 {{secret:${f.name}}}）`)
+    const lines = [
+      ...(r.reason ? [`理由：${r.reason}`] : []),
+      ...(fields.length ? ['需要填写：', ...fields] : []),
+    ]
+    return { lines }
+  }
+  if (isBlock(r) && r.detail?.length) {
+    const code = detailLines(r.detail).join('\n').trim()
+    return { lines: r.detail, copyText: code || r.detail.join('\n') }
+  }
+  if (r.action === 'create' && r.content) {
+    return { lines: r.content.split('\n').slice(0, 60), copyText: r.content }
+  }
+  const lines: string[] = []
+  if (r.detail?.length) lines.push(...r.detail)
+  if (r.reason) lines.push(`理由：${r.reason}`)
+  return { lines, copyText: lines.join('\n') }
+}
+
+/** 根据当前请求类型提供「收起并直接跳去核查」的上下文快捷按钮。 */
+const contextJump = computed<{ label: string; run: () => void } | null>(() => {
+  const r = shown.value
+  if (!r) return null
+  if (isDB(r)) {
+    const connId = r.db || r.dbTargets?.[0]?.db
+    return {
+      label: '收起并打开数据库',
+      run: () => {
+        minimize()
+        if (connId) dbRequest.value = { connId }
+        else dbOpen.value = true
+      },
+    }
+  }
+  if (r.action === 'secret') {
+    return {
+      label: '收起并查看凭据',
+      run: () => {
+        minimize()
+        settingsRequest.value = 'secrets'
+      },
+    }
+  }
+  if (r.config) {
+    const matchedProj = projects.value.find((p) => sameConfigPath(p.path, r.config))
+    if (matchedProj) {
+      return {
+        label: '收起并查看项目',
+        run: () => {
+          minimize()
+          void selectProject(matchedProj.path)
+        },
+      }
+    }
+    if (connectionsPath.value && sameConfigPath(connectionsPath.value, r.config) && r.target) {
+      const matchedConn = connections.value.find((c) => c.name === r.target)
+      if (matchedConn) {
+        return {
+          label: '收起并查看服务器',
+          run: () => {
+            minimize()
+            void selectProject(CONN_PREFIX + matchedConn.name)
+          },
+        }
+      }
+    }
+  }
+  return null
+})
+
+function cleanupRequestState(id: string) {
+  delete deadlines[id]
+  batchSelectionById.delete(id)
+}
+
+function minimize() {
+  if (!current.value || deciding.value) return
+  minimizedHeadId = current.value.id
+  minimized.value = true
+}
+
+function restore() {
+  if (!current.value) return
+  if (minimizedHeadId && minimizedHeadId !== current.value.id) {
+    armSwitchGuard()
+  }
+  minimizedHeadId = undefined
+  minimized.value = false
+}
+
+function stepQueue(delta: number) {
+  if (queue.value.length <= 1 || deciding.value) return
+  const len = queue.value.length
+  const idx = currentIndex.value < 0 ? 0 : currentIndex.value
+  const next = queue.value[(idx + delta + len) % len]
+  if (next && next.id !== current.value?.id) {
+    activeId.value = next.id
+    armSwitchGuard()
+  }
+}
+
+async function extendCurrent() {
+  const r = current.value
+  if (!r || extending.value || !currentCanExtend.value) return
+  extending.value = true
+  try {
+    const res = await call<{ expiresAt: string; canExtend: boolean }>(['mcp-decide', r.id, 'extend', '--seconds', '300'])
+    const exp = new Date(res.expiresAt).getTime()
+    if (Number.isFinite(exp)) {
+      deadlines[r.id] = { expiresAt: exp, canExtend: !!res.canExtend }
+    }
+    ElMessage.success(res.canExtend ? '等待时间已延长 5 分钟' : '等待时间已延长至上限，请核查后及时确认')
+  } catch (e) {
+    ElMessage.warning((e as Error).message)
+  } finally {
+    extending.value = false
+  }
+}
+
+function syncDock() {
+  const r = current.value
+  if (!r || !minimized.value) {
+    removeDockPrompt(DOCK_ID)
+    return
+  }
+  const where = targetDisplayOf(r) || r.dbName || r.project
+  const subParts = [`来自 ${clientOf(r)}`, where].filter(Boolean)
+  const preview = previewLinesOf(r)
+  upsertDockPrompt({
+    id: DOCK_ID,
+    kind: r.action === 'secret' ? 'mcp-secret' : 'mcp-approval',
+    badge: r.action === 'secret' ? 'MCP 填密' : 'MCP 确认',
+    title: titleOf(r),
+    subtitle: subParts.join(' · '),
+    danger: !!r.danger,
+    count: queue.value.length,
+    expiresAt: expiresAtOf(r),
+    canExtend: currentCanExtend.value,
+    extending: extending.value,
+    previewTitle: titleOf(r),
+    previewLines: preview.lines,
+    previewCopyText: preview.copyText,
+    pulseTick: dockPulseTick.value,
+    onRestore: restore,
+    onExtend: currentCanExtend.value ? () => void extendCurrent() : undefined,
+  })
+}
+
+watch(
+  [minimized, current, () => queue.value.length, currentDeadline, currentCanExtend, extending, dockPulseTick],
+  syncDock,
+  { immediate: true },
+)
+
 let running: Running<unknown> | undefined
 let stopped = false
 let retry: number | undefined
@@ -275,13 +498,30 @@ function subscribe() {
   running = ferry(['mcp-approvals'], (l) => {
     const line = l as unknown as Record<string, unknown>
     if (l.kind === 'mcp-request') arrive(line as unknown as McpRequest)
-    else if (l.kind === 'mcp-gone') {
-      const prevHeadId = queue.value[0]?.id
-      queue.value = queue.value.filter((r) => r.id !== line.id)
-      const nextHeadId = queue.value[0]?.id
-      if (prevHeadId && prevHeadId !== nextHeadId) armSwitchGuard()
-    }
-    else if (l.kind === 'mcp-cancel') {
+    else if (l.kind === 'mcp-extended') {
+      const id = String(line.id ?? '')
+      const exp = new Date(String(line.expiresAt ?? '')).getTime()
+      if (id && Number.isFinite(exp)) {
+        deadlines[id] = { expiresAt: exp, canExtend: !!line.canExtend }
+      }
+    } else if (l.kind === 'mcp-gone') {
+      const id = String(line.id ?? '')
+      const goneReq = queue.value.find((r) => r.id === id)
+      const prevHeadId = current.value?.id
+      queue.value = queue.value.filter((r) => r.id !== id)
+      cleanupRequestState(id)
+      const nextHeadId = current.value?.id
+      if (prevHeadId && prevHeadId !== nextHeadId && !minimized.value) armSwitchGuard()
+      if (goneReq && minimized.value) {
+        const note = String(line.note || '已超时或编程软件已取消')
+        ElNotification({
+          type: 'info',
+          title: '已收起的 MCP 请求已结束',
+          message: `${titleOf(goneReq)}：${note}`,
+          duration: 5000,
+        })
+      }
+    } else if (l.kind === 'mcp-cancel') {
       const id = String(line.id ?? '')
       runningTasks.get(id)?.kill?.()
     } else if (l.kind === 'mcp-unblock') {
@@ -293,7 +533,11 @@ function subscribe() {
     }
   })
   running.done.then(() => {
+    for (const r of queue.value) cleanupRequestState(r.id)
     queue.value = []
+    minimized.value = false
+    shown.value = undefined
+    removeDockPrompt(DOCK_ID)
     if (!stopped) retry = window.setTimeout(subscribe, 3000)
   })
 }
@@ -342,9 +586,19 @@ async function arrive(r: McpRequest) {
     }
     return
   }
+  const exp = r.expiresAt ? new Date(r.expiresAt).getTime() : new Date(r.time).getTime() + TIMEOUT_MS
+  deadlines[r.id] = { expiresAt: Number.isFinite(exp) ? exp : nowMs + TIMEOUT_MS, canExtend: !!r.canExtend }
+
+  const wasMinimized = minimized.value && queue.value.length > 0
   queue.value.push(r)
-  attention()
   const where = targetDisplayOf(r)
+  if (wasMinimized) {
+    // 用户正在 Ferry 中核查已有请求：静默入队，更新顶部悬浮胶囊徽标，不强行弹框抢焦点打断操作
+    dockPulseTick.value++
+    notifyUser(`${clientOf(r)} 新增待确认请求`, `${titleOf(r)}${where ? '（' + where + '）' : ''}：已加入顶部待处理列表`, false)
+    return
+  }
+  attention()
   notifyUser(`${clientOf(r)} 请求改动服务器`, `${titleOf(r)}${where ? '（' + where + '）' : ''}：到 Ferry 里同意或拒绝，5 分钟内有效`, true)
 }
 
@@ -392,6 +646,7 @@ async function drainGrantedQueuedPeers(excludeId: string) {
     }
   }
   if (doneIds.size > 0) {
+    for (const id of doneIds) cleanupRequestState(id)
     queue.value = queue.value.filter((x) => !doneIds.has(x.id))
   }
 }
@@ -433,6 +688,7 @@ async function decide(approve: boolean, blockSession = false, allowSameSql = fal
       await reply(r, false, blockSession ? `你在 Ferry 里拒绝了，并且不再接受 ${clientOf(r)} 这次连接的改动请求` : '', blockSession)
     }
   } finally {
+    cleanupRequestState(r.id)
     queue.value = queue.value.filter((x) => x.id !== r.id)
     deciding.value = false
   }
@@ -469,11 +725,13 @@ async function decideBatch(allowSameSql = false, expectedId?: string, expectedPe
         }
       }
     }
+    for (const id of processedIds) cleanupRequestState(id)
     queue.value = queue.value.filter((x) => !processedIds.has(x.id))
     if (grantedAny) {
       await drainGrantedQueuedPeers(head.id)
     }
   } finally {
+    for (const id of processedIds) cleanupRequestState(id)
     queue.value = queue.value.filter((x) => !processedIds.has(x.id))
     deciding.value = false
   }
@@ -509,6 +767,7 @@ async function fill(values: SecretValue[], expectedId?: string) {
   } finally {
     deciding.value = false
   }
+  cleanupRequestState(r.id)
   queue.value = queue.value.filter((x) => x.id !== r.id)
 }
 
@@ -520,7 +779,7 @@ function mcpExecArgs(r: McpRequest): string[] {
 
 function mcpExecEnv(r: McpRequest): Record<string, string> {
   // 去掉仅用于界面展示的大字段和流事件标记字段，只传执行所需请求体
-  const { detail: _d, content: _c, kind: _k, ...payload } = r as McpRequest & { kind?: string }
+  const { detail: _d, content: _c, kind: _k, expiresAt: _e, canExtend: _ce, ...payload } = r as McpRequest & { kind?: string }
   return {
     FERRY_VIA: viaOf(r),
     FERRY_MCP_REQ: JSON.stringify(payload),
@@ -636,6 +895,12 @@ function finish(r: McpRequest, t: Task) {
   call(['mcp-decide', r.id, 'done'], { FERRY_MCP_OUTCOME: JSON.stringify(outcome) }).catch(() => {})
 }
 
+function onDialogClosed() {
+  if (!current.value) {
+    shown.value = undefined
+  }
+}
+
 onMounted(() => {
   subscribe()
 })
@@ -648,6 +913,7 @@ watch(() => !!current.value, (active, _, onCleanup) => {
 onBeforeUnmount(() => {
   stopped = true
   sameSqlGrants.clear()
+  removeDockPrompt(DOCK_ID)
   window.clearTimeout(retry)
   window.clearTimeout(switchGuardTimer)
   running?.kill()
@@ -662,24 +928,71 @@ const actionType = (a: string) =>
     : a === 'create' || a === 'backup-run' || a === 'backup-fetch' || a === 'secret'
       ? 'primary'
       : 'warning'
+
+const dialogTitle = computed(() => {
+  const r = shown.value
+  if (!r) return '编程软件请求改动服务器'
+  if (r.action === 'create') return '编程软件请求新建项目'
+  if (r.action === 'secret') return '编程软件请你填写'
+  if (isDB(r)) return '编程软件请求改数据库'
+  if (isCfg(r)) return '编程软件请求改配置'
+  return '编程软件请求改动服务器'
+})
 </script>
 
 <template>
   <el-dialog
-    :model-value="!!current"
-    :title="shown?.action === 'create' ? '编程软件请求新建项目' : shown?.action === 'secret' ? '编程软件请你填写' : shown && isDB(shown) ? '编程软件请求改数据库' : shown && isCfg(shown) ? '编程软件请求改配置' : '编程软件请求改动服务器'"
-    width="560px"
+    :model-value="!!current && !minimized"
+    width="580px"
+    class="ferry-prompt-modal mcp-approval-dialog"
     :close-on-click-modal="false"
     :close-on-press-escape="false"
     :show-close="false"
     align-center
     append-to-body
+    @closed="onDialogClosed"
+    @keydown.esc.stop.prevent="minimize"
   >
+    <template #header>
+      <div class="mcp-dialog-head">
+        <div v-if="queue.length > 1" class="queue-pager">
+          <button type="button" class="pager-btn" :disabled="deciding" title="上一条请求" aria-label="上一条请求" @click="stepQueue(-1)">
+            <el-icon><ArrowLeft /></el-icon>
+          </button>
+          <span class="pager-count mono">{{ currentIndex + 1 }}/{{ queue.length }}</span>
+          <button type="button" class="pager-btn" :disabled="deciding" title="下一条请求" aria-label="下一条请求" @click="stepQueue(1)">
+            <el-icon><ArrowRight /></el-icon>
+          </button>
+        </div>
+        <span class="el-dialog__title">{{ dialogTitle }}</span>
+        <button
+          type="button"
+          class="minimize-btn"
+          :disabled="deciding"
+          title="暂时收起到顶部悬浮条，先去 Ferry 中查看或操作（不会拒绝请求，按 Esc 也可收起）"
+          @click="minimize"
+        >
+          <el-icon><Minus /></el-icon>
+          <span>暂时收起</span>
+        </button>
+      </div>
+    </template>
+
     <template v-if="shown">
       <div class="headline">
         <el-tag :type="actionType(shown.action)" disable-transitions>{{ titleOf(shown) }}</el-tag>
         <el-tag v-if="shown.danger" type="danger" effect="dark" disable-transitions>危险：{{ shown.danger }}</el-tag>
         <span class="muted small from">来自 {{ clientOf(shown) }}</span>
+        <button
+          v-if="contextJump"
+          type="button"
+          class="jump-btn"
+          :disabled="deciding"
+          @click="contextJump.run()"
+        >
+          <span>{{ contextJump.label }}</span>
+          <el-icon><TopRight /></el-icon>
+        </button>
       </div>
       <el-descriptions :column="1" border size="small" label-width="80px">
         <template v-if="isBatchDB(shown)">
@@ -751,7 +1064,18 @@ const actionType = (a: string) =>
         <pre class="mono"><span v-for="(ln, k) in detailLines(shown.detail)" :key="k" :class="{ add: ln.startsWith('+ '), del: ln.startsWith('- ') }">{{ ln }}
 </span></pre>
       </div>
-      <SecretForm v-if="shown.action === 'secret' && shown.fields?.length" :key="shown.id" class="secret" :fields="shown.fields" :disabled="deciding || switchGuardActive" no-remember @submit="(v) => fill(v, shown?.id)" @cancel="decide(false, false, false, shown?.id)" />
+      <SecretForm
+        v-if="shown.action === 'secret' && shown.fields?.length"
+        :key="shown.id"
+        class="secret"
+        :fields="shown.fields"
+        :disabled="deciding || switchGuardActive"
+        no-remember
+        esc-minimizes
+        @minimize="minimize"
+        @submit="(v) => fill(v, shown?.id)"
+        @cancel="decide(false, false, false, shown?.id)"
+      />
       <div v-if="shown.action === 'create' && shown.content" class="yaml">
         <div class="muted small">将写入的 ferry.yaml（已有文件不会覆盖）：</div>
         <pre class="mono">{{ shown.content }}</pre>
@@ -763,81 +1087,167 @@ const actionType = (a: string) =>
         <template v-else-if="isDB(shown)">同意后由 Ferry 执行，任务面板里能看到过程；结果交回编程软件。</template>
         <template v-else-if="isCfg(shown)">同意后由 Ferry 按上面的差异改{{ cfgLocal(shown) ? '这台电脑的本机设置' : '这个文件' }}，别的地方不动；改了的配置下次部署才生效。不连服务器。</template>
         <template v-else>同意后由 Ferry 执行，任务面板里能看到过程、可以停止；结果交回编程软件，部署记录里会标明经它请求。</template>
-        看不明白要做什么时请拒绝。
-        <template v-if="queue.length > 1">后面还有 {{ queue.length - 1 }} 个请求。</template>
+        需要核对时可按 Esc 或点右上角「暂时收起」，不会拒绝请求。
+        <template v-if="queue.length > 1">当前队列共 {{ queue.length }} 个请求。</template>
       </p>
     </template>
     <template #footer>
-      <span class="muted small left">{{ left }}</span>
-      <el-dropdown split-button :disabled="deciding || switchGuardActive" trigger="click" @click="decide(false, false, false, shown?.id)" @command="decide(false, true, false, shown?.id)">
-        拒绝
-        <template #dropdown>
-          <el-dropdown-menu>
-            <el-dropdown-item command="block">拒绝，并且这次连接不再接受改动请求</el-dropdown-item>
-          </el-dropdown-menu>
-        </template>
-      </el-dropdown>
-      <template v-if="shown?.action !== 'secret'">
-        <template v-if="sameSqlBatch.length > 1 && current?.id === shown?.id">
-          <el-button class="ml" :disabled="deciding || switchGuardActive" @click="decide(true, false, false, shown?.id)">仅同意当前</el-button>
-          <el-dropdown
-            v-if="canAllowSameSql"
-            split-button
-            type="primary"
-            class="ml"
-            :disabled="deciding || switchGuardActive"
-            trigger="click"
-            @click="decideBatch(false, shown?.id, sameSqlBatch.map((p) => p.id))"
-            @command="decideBatch(true, shown?.id, sameSqlBatch.map((p) => p.id))"
+      <div class="mcp-footer">
+        <div class="mcp-footer-left">
+          <span class="muted small countdown-text" :class="{ urgent: currentCountdown?.urgent }">{{ left }}</span>
+          <button
+            v-if="currentCanExtend && current"
+            type="button"
+            class="extend-link"
+            :disabled="extending || deciding"
+            title="延长等待时间 +5 分钟（最长 15 分钟）"
+            @click="extendCurrent"
           >
-            合并同意这 {{ sameSqlBatch.length }} 个
+            <el-icon><Clock /></el-icon>
+            <span>{{ extending ? '延长中…' : '+5 分钟' }}</span>
+          </button>
+        </div>
+        <div class="mcp-footer-right">
+          <el-dropdown split-button :disabled="deciding || switchGuardActive" trigger="click" @click="decide(false, false, false, shown?.id)" @command="decide(false, true, false, shown?.id)">
+            拒绝
             <template #dropdown>
               <el-dropdown-menu>
-                <el-dropdown-item command="allow-same-sql">
-                  合并同意，且 5 分钟内本次连接目标库相同{{ shown?.dbKind === 'redis' ? '命令' : ' SQL ' }}自动放行
-                </el-dropdown-item>
+                <el-dropdown-item command="block">拒绝，并且这次连接不再接受改动请求</el-dropdown-item>
               </el-dropdown-menu>
             </template>
           </el-dropdown>
-          <el-button v-else :type="shown?.danger ? 'danger' : 'primary'" class="ml" :loading="deciding" :disabled="switchGuardActive" @click="decideBatch(false, shown?.id, sameSqlBatch.map((p) => p.id))">
-            合并同意这 {{ sameSqlBatch.length }} 个
-          </el-button>
-        </template>
-        <el-dropdown
-          v-else-if="canAllowSameSql"
-          split-button
-          type="primary"
-          class="ml"
-          :disabled="deciding || switchGuardActive || batchApproveDisabled"
-          trigger="click"
-          @click="decide(true, false, false, shown?.id)"
-          @command="decide(true, false, true, shown?.id)"
-        >
-          {{ isBatchDB(shown) ? `同意执行（${selectedDbKeys.length} 个库）` : '同意执行' }}
-          <template #dropdown>
-            <el-dropdown-menu>
-              <el-dropdown-item command="allow-same-sql">
-                同意，5 分钟内本次连接目标库相同{{ shown?.dbKind === 'redis' ? '命令' : ' SQL ' }}自动放行
-              </el-dropdown-item>
-            </el-dropdown-menu>
+          <template v-if="shown?.action !== 'secret'">
+            <template v-if="sameSqlBatch.length > 1 && current?.id === shown?.id">
+              <el-button :disabled="deciding || switchGuardActive" @click="decide(true, false, false, shown?.id)">仅同意当前</el-button>
+              <el-dropdown
+                v-if="canAllowSameSql"
+                split-button
+                type="primary"
+                :disabled="deciding || switchGuardActive"
+                trigger="click"
+                @click="decideBatch(false, shown?.id, sameSqlBatch.map((p) => p.id))"
+                @command="decideBatch(true, shown?.id, sameSqlBatch.map((p) => p.id))"
+              >
+                合并同意这 {{ sameSqlBatch.length }} 个
+                <template #dropdown>
+                  <el-dropdown-menu>
+                    <el-dropdown-item command="allow-same-sql">
+                      合并同意，且 5 分钟内本次连接目标库相同{{ shown?.dbKind === 'redis' ? '命令' : ' SQL ' }}自动放行
+                    </el-dropdown-item>
+                  </el-dropdown-menu>
+                </template>
+              </el-dropdown>
+              <el-button v-else :type="shown?.danger ? 'danger' : 'primary'" :loading="deciding" :disabled="switchGuardActive" @click="decideBatch(false, shown?.id, sameSqlBatch.map((p) => p.id))">
+                合并同意这 {{ sameSqlBatch.length }} 个
+              </el-button>
+            </template>
+            <el-dropdown
+              v-else-if="canAllowSameSql"
+              split-button
+              type="primary"
+              :disabled="deciding || switchGuardActive || batchApproveDisabled"
+              trigger="click"
+              @click="decide(true, false, false, shown?.id)"
+              @command="decide(true, false, true, shown?.id)"
+            >
+              {{ isBatchDB(shown) ? `同意执行（${selectedDbKeys.length} 个库）` : '同意执行' }}
+              <template #dropdown>
+                <el-dropdown-menu>
+                  <el-dropdown-item command="allow-same-sql">
+                    同意，5 分钟内本次连接目标库相同{{ shown?.dbKind === 'redis' ? '命令' : ' SQL ' }}自动放行
+                  </el-dropdown-item>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
+            <el-button
+              v-else
+              :type="shown?.danger ? 'danger' : 'primary'"
+              :loading="deciding"
+              :disabled="switchGuardActive || batchApproveDisabled"
+              @click="decide(true, false, false, shown?.id)"
+            >
+              {{ isBatchDB(shown) ? `同意执行（${selectedDbKeys.length} 个库）` : '同意执行' }}
+            </el-button>
           </template>
-        </el-dropdown>
-        <el-button
-          v-else
-          :type="shown?.danger ? 'danger' : 'primary'"
-          class="ml"
-          :loading="deciding"
-          :disabled="switchGuardActive || batchApproveDisabled"
-          @click="decide(true, false, false, shown?.id)"
-        >
-          {{ isBatchDB(shown) ? `同意执行（${selectedDbKeys.length} 个库）` : '同意执行' }}
-        </el-button>
-      </template>
+        </div>
+      </div>
     </template>
   </el-dialog>
 </template>
 
 <style scoped>
+.mcp-dialog-head {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: 28px;
+}
+.queue-pager {
+  position: absolute;
+  left: -46px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 4px;
+  border-radius: 999px;
+  background: var(--ferry-overlay-section-fill);
+  border: 1px solid var(--ferry-overlay-line, var(--el-border-color-lighter));
+}
+.pager-btn {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--el-text-color-regular);
+  cursor: pointer;
+}
+.pager-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--el-color-primary) 12%, transparent);
+  color: var(--el-color-primary);
+}
+.pager-count {
+  font-size: 11.5px;
+  padding: 0 4px;
+  color: var(--el-text-color-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.minimize-btn {
+  position: absolute;
+  right: -46px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--ferry-overlay-line, var(--el-border-color-light));
+  border-radius: 999px;
+  background: var(--ferry-overlay-section-fill);
+  color: var(--el-text-color-regular);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.minimize-btn:hover:not(:disabled) {
+  border-color: var(--el-color-primary-light-5);
+  color: var(--el-color-primary);
+  background: color-mix(in srgb, var(--el-color-primary) 9%, transparent);
+}
+.minimize-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
 .headline {
   display: flex;
   flex-wrap: wrap;
@@ -861,6 +1271,30 @@ const actionType = (a: string) =>
   flex-shrink: 0;
   max-width: 100%;
 }
+.jump-btn {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid color-mix(in srgb, var(--el-color-primary) 26%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--el-color-primary) 9%, transparent);
+  color: var(--el-color-primary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.jump-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--el-color-primary) 16%, transparent);
+}
+.jump-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
 :deep(.el-descriptions__table) {
   table-layout: fixed;
 }
@@ -882,9 +1316,6 @@ const actionType = (a: string) =>
   white-space: pre-wrap;
   word-break: break-all;
 }
-.grant {
-  margin-top: 10px;
-}
 .yaml {
   margin-top: 10px;
 }
@@ -899,7 +1330,8 @@ const actionType = (a: string) =>
   background: var(--el-fill-color-light);
 }
 .note {
-  margin: 6px 0 0;
+  margin: 8px 0 0;
+  line-height: 1.55;
 }
 .yaml pre .add {
   color: var(--el-color-success);
@@ -910,10 +1342,60 @@ const actionType = (a: string) =>
 .secret {
   margin-top: 12px;
 }
-.left {
-  float: left;
-  line-height: 32px;
+
+.mcp-footer {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
 }
+.mcp-footer-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.mcp-footer-right {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-left: auto;
+}
+.mcp-footer-right :deep(.el-button + .el-button) {
+  margin-left: 0;
+}
+.countdown-text {
+  font-variant-numeric: tabular-nums;
+}
+.countdown-text.urgent {
+  color: var(--el-color-warning-dark-2, var(--el-color-warning));
+  font-weight: 600;
+}
+.extend-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--ferry-overlay-line, var(--el-border-color));
+  border-radius: 999px;
+  background: var(--ferry-overlay-section-fill);
+  color: var(--el-text-color-regular);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.extend-link:hover:not(:disabled) {
+  border-color: var(--el-color-primary-light-5);
+  color: var(--el-color-primary);
+}
+.extend-link:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 .batch-head {
   display: flex;
   align-items: center;
