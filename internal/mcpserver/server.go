@@ -75,10 +75,11 @@ func trackOp(ctx context.Context, id string) {
 }
 
 type server struct {
-	o         Options
-	pool      *engine.Pool
-	remoteSem chan struct{} // 远端 SSH/文件/数据库并发限流信号量
-	session   string        // 这个 ferry mcp 进程的随机标识（桌面版「这次连接不再接受」按它算）
+	approvalPath string // 构造时固定，异步会话通知不再读取全局路径提供器
+	o            Options
+	pool         *engine.Pool
+	remoteSem    chan struct{} // 远端 SSH/文件/数据库并发限流信号量
+	session      string        // 这个 ferry mcp 进程的随机标识（桌面版「这次连接不再接受」按它算）
 
 	mu                sync.Mutex
 	ops               map[string]*op             // 交给桌面版或本地直接执行的改动
@@ -112,7 +113,7 @@ func New(o Options) (*mcp.Server, func()) {
 				}
 			}
 			s.mu.Unlock()
-			approve.Bye(approverFile(), s.session)
+			approve.Bye(s.approvalPath, s.session)
 			s.pool.Close()
 		})
 	}
@@ -124,16 +125,17 @@ func newServer(o Options) (*server, *mcp.Server) {
 	}
 	st, _ := loadSettingsCached()
 	s := &server{
-		o:          o,
-		pool:       engine.NewPool(time.Duration(max(st.Connect.IdleMinutes, 1)) * time.Minute),
-		remoteSem:  make(chan struct{}, maxConcurrentRemote),
-		session:    newID() + newID(),
-		ops:        map[string]*op{},
-		confirms:   map[string]pendingConfirm{},
-		plans:      map[string]pendingPlan{},
-		appCards:   map[string]*pendingAppCard{},
-		watchStop:  make(chan struct{}),
-		toolChange: map[string]bool{},
+		approvalPath: approverFile(),
+		o:            o,
+		pool:         engine.NewPool(time.Duration(max(st.Connect.IdleMinutes, 1)) * time.Minute),
+		remoteSem:    make(chan struct{}, maxConcurrentRemote),
+		session:      newID() + newID(),
+		ops:          map[string]*op{},
+		confirms:     map[string]pendingConfirm{},
+		plans:        map[string]pendingPlan{},
+		appCards:     map[string]*pendingAppCard{},
+		watchStop:    make(chan struct{}),
+		toolChange:   map[string]bool{},
 	}
 	m := mcp.NewServer(&mcp.Implementation{Name: "ferry", Title: "Ferry", Version: o.Version},
 		&mcp.ServerOptions{

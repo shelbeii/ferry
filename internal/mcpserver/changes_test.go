@@ -28,6 +28,9 @@ func TestChanges(t *testing.T) {
 	st.Desktop.Projects = []settings.Project{{Path: shop, Name: "商城"}}
 	settings.Save(st)
 	cs := connect(t, t.TempDir())
+	// 初始化后的所有确认、提交、取消都必须使用同一服务实例的路径。
+	other := filepath.Join(t.TempDir(), "other.json")
+	approverFile = func() string { return other }
 	restart := map[string]any{"target": "test", "action": "restart", "apps": []string{"api"}, "reason": "改了配置"}
 	expectErr := func(tool string, args map[string]any, want string) {
 		t.Helper()

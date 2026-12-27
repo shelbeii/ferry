@@ -429,7 +429,7 @@ func (s *server) requestChange(ctx context.Context, req *mcp.CallToolRequest, r 
 		eligible      bool
 		forceReason   string
 	)
-	prep, err := approve.Prepare(ctx, approverFile(), r)
+	prep, err := approve.Prepare(ctx, s.approvalPath, r)
 	switch {
 	case err == nil:
 		desktopOnline = true
@@ -594,7 +594,7 @@ func (s *server) finishElicitationAnswer(ctx context.Context, req *mcp.CallToolR
 		return s.dispatchConfirmed(ctx, req, r, prepareToken, desktopOnline, ev)
 	case answerNo:
 		if desktopOnline {
-			approve.Cancel(context.Background(), approverFile(), prepareToken, r.Session)
+			approve.Cancel(context.Background(), s.approvalPath, prepareToken, r.Session)
 		}
 		return nil, fmt.Errorf("没有执行%s：用户在 %s 里拒绝或取消了。不要换个办法做同样的事，先问用户怎么办", opTitle(r), orDash(r.Client))
 	default:
@@ -622,7 +622,7 @@ func (s *server) handleClientFallback(ctx context.Context, req *mcp.CallToolRequ
 func (s *server) dispatchConfirmed(ctx context.Context, req *mcp.CallToolRequest, r approve.Request, prepareToken string, desktopOnline bool, ev approve.ConfirmEvidence) (any, error) {
 	if err := VerifyClientCommit(&r, ev); err != nil {
 		if desktopOnline {
-			approve.Cancel(context.Background(), approverFile(), prepareToken, r.Session)
+			approve.Cancel(context.Background(), s.approvalPath, prepareToken, r.Session)
 		}
 		return nil, err
 	}
@@ -734,7 +734,7 @@ func (s *server) confirmChange(ctx context.Context, req *mcp.CallToolRequest, in
 	trackOp(ctx, plan.req.ID)
 	if !now.Before(plan.expiresAt) {
 		if plan.desktopOnline {
-			approve.Cancel(context.Background(), approverFile(), plan.prepareToken, plan.req.Session)
+			approve.Cancel(context.Background(), s.approvalPath, plan.prepareToken, plan.req.Session)
 		}
 		return nil, errors.New("这个确认已超过 5 分钟有效期，请重新发起改动")
 	}
@@ -746,7 +746,7 @@ func (s *server) confirmChange(ctx context.Context, req *mcp.CallToolRequest, in
 		strings.TrimSpace(in.Action) != plan.expectedAction ||
 		strings.TrimSpace(in.Danger) != plan.expectedDanger {
 		if plan.desktopOnline {
-			approve.Cancel(context.Background(), approverFile(), plan.prepareToken, plan.req.Session)
+			approve.Cancel(context.Background(), s.approvalPath, plan.prepareToken, plan.req.Session)
 		}
 		return nil, fmt.Errorf("核对参数与预检计划不一致（期望 target=%q, action=%q, danger=%q），已中止执行，请重新发起",
 			plan.expectedTarget, plan.expectedAction, plan.expectedDanger)
@@ -755,7 +755,7 @@ func (s *server) confirmChange(ctx context.Context, req *mcp.CallToolRequest, in
 	st, _ := settings.Load()
 	if reason := actionDisabledReason(st, plan.req.Action); reason != "" {
 		if plan.desktopOnline {
-			approve.Cancel(context.Background(), approverFile(), plan.prepareToken, plan.req.Session)
+			approve.Cancel(context.Background(), s.approvalPath, plan.prepareToken, plan.req.Session)
 		}
 		return nil, errors.New(reason)
 	}
@@ -770,7 +770,7 @@ func (s *server) confirmChange(ctx context.Context, req *mcp.CallToolRequest, in
 	}
 	if err := VerifyClientCommit(&plan.req, ev); err != nil {
 		if plan.desktopOnline {
-			approve.Cancel(context.Background(), approverFile(), plan.prepareToken, plan.req.Session)
+			approve.Cancel(context.Background(), s.approvalPath, plan.prepareToken, plan.req.Session)
 		}
 		return nil, err
 	}
@@ -842,7 +842,7 @@ func (s *server) runCommitOnOp(o *op, prepareToken string, r approve.Request, ev
 	o.mu.Lock()
 	o.req = r
 	o.cancelFn = func() {
-		_ = approve.CancelRun(context.Background(), approverFile(), r.ID, r.Session)
+		_ = approve.CancelRun(context.Background(), s.approvalPath, r.ID, r.Session)
 	}
 	o.mu.Unlock()
 	go func() {
@@ -861,7 +861,7 @@ func (s *server) runCommitOnOp(o *op, prepareToken string, r approve.Request, ev
 				}
 			}
 		}()
-		d, out, err := approve.Commit(context.Background(), approverFile(), prepareToken, r.Session, ev,
+		d, out, err := approve.Commit(context.Background(), s.approvalPath, prepareToken, r.Session, ev,
 			func(d approve.Decision) {
 				o.mu.Lock()
 				o.decision = &d

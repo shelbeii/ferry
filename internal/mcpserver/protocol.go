@@ -324,7 +324,7 @@ func (s *server) reportHello(ss *mcp.ServerSession) {
 	safe.Go("上报 MCP 会话能力", func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		approve.Hello(ctx, approverFile(), s.session, pid, dir, client, protoVer, channel, caps)
+		approve.Hello(ctx, s.approvalPath, s.session, pid, dir, client, protoVer, channel, caps)
 	})
 }
 

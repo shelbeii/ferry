@@ -286,7 +286,7 @@ func (s *server) cancelOp(ctx context.Context, id string) (any, error) {
 	}
 	if pendingCard != nil {
 		if pendingCard.desktopOnline {
-			approve.Cancel(context.Background(), approverFile(), pendingCard.prepareToken, pendingCard.req.Session)
+			approve.Cancel(context.Background(), s.approvalPath, pendingCard.prepareToken, pendingCard.req.Session)
 		}
 		s.finishOp(o, pendingCard.req, approve.Decision{Approve: false, Note: "任务已取消，未执行任何改动"}, nil, nil)
 		return map[string]any{"id": id, "state": "已取消", "title": opTitle(pendingCard.req)}, nil
@@ -829,7 +829,7 @@ func (s *server) submit(r approve.Request) *op {
 	now := time.Now()
 	o := &op{req: r, started: now, state: "waiting", done: make(chan struct{})}
 	o.cancelFn = func() {
-		_ = approve.CancelRun(context.Background(), approverFile(), r.ID, r.Session)
+		_ = approve.CancelRun(context.Background(), s.approvalPath, r.ID, r.Session)
 	}
 	s.mu.Lock()
 	s.sweepOpsLocked(now)
@@ -837,7 +837,7 @@ func (s *server) submit(r approve.Request) *op {
 	s.mu.Unlock()
 	safe.Go("等待桌面版确认", func() {
 		// 不跟着这次工具调用的 ctx：调用先返回了，请求还在桌面版那边等着
-		d, out, err := approve.Ask(context.Background(), approverFile(), r,
+		d, out, err := approve.Ask(context.Background(), s.approvalPath, r,
 			func(d approve.Decision) {
 				o.mu.Lock()
 				o.decision = &d

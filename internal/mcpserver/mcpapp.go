@@ -225,7 +225,7 @@ func (s *server) startMCPAppConfirm(r approve.Request, prepareToken string, desk
 			UpdatedAt: time.Now(),
 		})
 		if desktopOnline {
-			approve.Cancel(context.Background(), approverFile(), prepareToken, r.Session)
+			approve.Cancel(context.Background(), s.approvalPath, prepareToken, r.Session)
 		}
 		s.finishOp(o, r, approve.Decision{Approve: false, Note: "5 分钟内没有在确认卡片里操作，已自动取消"}, nil, nil)
 	})
@@ -386,7 +386,7 @@ func (s *server) mcpAppDecide(ctx context.Context, req *mcp.CallToolRequest, in 
 		}
 		writeClientConfirmLog(r, "mcp-app", logAnswer, answerNo, took)
 		if desktopOnline {
-			approve.Cancel(context.Background(), approverFile(), prepToken, r.Session)
+			approve.Cancel(context.Background(), s.approvalPath, prepToken, r.Session)
 		}
 		s.finishOp(o, r, approve.Decision{Approve: false, Note: rejectNote}, nil, nil)
 		snap := opSnapshot(o)
@@ -405,7 +405,7 @@ func (s *server) mcpAppDecide(ctx context.Context, req *mcp.CallToolRequest, in 
 	}
 	if err := VerifyClientCommit(&r, ev); err != nil {
 		if desktopOnline {
-			approve.Cancel(context.Background(), approverFile(), prepToken, r.Session)
+			approve.Cancel(context.Background(), s.approvalPath, prepToken, r.Session)
 		}
 		s.finishOp(o, r, approve.Decision{Approve: false, Note: err.Error()}, nil, nil)
 		return nil, err
