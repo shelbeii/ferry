@@ -198,7 +198,7 @@ drop_dir=
 trap '[ -n "$drop_dir" ] && rm -rf -- "$drop_dir" || :' EXIT
 [ -f "$src" ] || { echo "文件不存在：$src" >&2; exit 1; }
 mkdir -m 700 -p "$dir"
-chmod 700 -- "$dir"
+chmod -- 700 "$dir"
 as_root=0
 if [ "$(id -u 2>/dev/null || echo 1)" -eq 0 ]; then
   as_root=1
@@ -241,8 +241,8 @@ else
     fi
     if [ -n "$drop_tool" ]; then
       drop_dir=$(mktemp -d /tmp/ferry-sqlite-drop.XXXXXXXX)
-      chown "$src_uid:$src_gid" -- "$drop_dir"
-      chmod 700 -- "$drop_dir"
+      chown -- "$src_uid:$src_gid" "$drop_dir"
+      chmod -- 700 "$drop_dir"
       drop_dst="$drop_dir/snapshot.db"
       rm -f -- "$dst"
       case "$drop_tool" in
@@ -266,11 +266,11 @@ else
   if [ "$ok" = 0 ]; then
     rm -f -- "$stage_src" "$stage_src-wal" "$stage_src-shm" "$stage_src-journal"
     cp -f -- "$src" "$stage_src"
-    chmod 600 -- "$stage_src"
+    chmod -- 600 "$stage_src"
     for suf in -wal -shm -journal; do
       if [ -f "$src$suf" ] && [ ! -L "$src$suf" ]; then
         cp -f -- "$src$suf" "$stage_src$suf"
-        chmod 600 -- "$stage_src$suf"
+        chmod -- 600 "$stage_src$suf"
       fi
     done
     if sh -c "$backup_sh" _ "$stage_src" "$stage_uri" "$dst"; then
@@ -299,19 +299,19 @@ if [ "$ok" = 0 ]; then
     fi
   done
 fi
-chmod 700 -- "$dir"
+chmod -- 700 "$dir"
 if [ -n "$sudo_owner" ]; then
-  chown "$sudo_owner" -- "$dir"
+  chown -- "$sudo_owner" "$dir"
 elif [ "$as_root" = 1 ]; then
-  chown 0:0 -- "$dir"
+  chown -- 0:0 "$dir"
 fi
 for f in "$dst" "$dst-wal" "$dst-shm" "$dst-journal"; do
   if [ -f "$f" ] && [ ! -L "$f" ]; then
-    chmod 600 -- "$f"
+    chmod -- 600 "$f"
     if [ -n "$sudo_owner" ]; then
-      chown "$sudo_owner" -- "$f"
+      chown -- "$sudo_owner" "$f"
     elif [ "$as_root" = 1 ]; then
-      chown 0:0 -- "$f"
+      chown -- 0:0 "$f"
     fi
   fi
 done`,

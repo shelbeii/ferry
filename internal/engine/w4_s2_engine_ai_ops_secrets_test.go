@@ -744,13 +744,13 @@ func TestB166SoftwareBackupEnvWriteSafety(t *testing.T) {
 		`[ -d "$fdir" ] && [ ! -L "$fdir" ]`,
 		`[ -L "$envdir" ]`,
 		"mkdir -p -- \"$envdir\"",
-		"chmod 700 -- \"$envdir\"",
-		"chown 0:0 -- \"$envdir\"",
+		"chmod -- 700 \"$envdir\"",
+		"chown -- 0:0 \"$envdir\"",
 		`[ -L "$envfile" ]`,
 		`[ -e "$envfile" ] && [ ! -f "$envfile" ]`,
 		`mktemp "$envdir/.tmp.XXXXXX"`,
-		"chmod 0600 -- \"$tmp\"",
-		"chown 0:0 -- \"$tmp\"",
+		"chmod -- 0600 \"$tmp\"",
+		"chown -- 0:0 \"$tmp\"",
 		`mv -f -- "$tmp" "$envfile"`,
 	} {
 		if !strings.Contains(cmd, must) {
@@ -777,7 +777,7 @@ func TestB166SoftwareBackupEnvWriteSafety(t *testing.T) {
 				t.Fatal(err)
 			}
 			// 非 root 单测进程无法执行 chown 0:0，替换为 true 仅验证其余安全原子逻辑
-			testCmd := strings.ReplaceAll(rawCmd, "chown 0:0 --", "true")
+			testCmd := strings.ReplaceAll(rawCmd, "chown -- 0:0", "true")
 			envDir := filepath.Join(fdir, "backup-env")
 			if err := os.MkdirAll(envDir, 0o755); err != nil {
 				t.Fatal(err)

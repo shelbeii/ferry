@@ -1532,9 +1532,9 @@ if [ "$expected" != missing ]; then
 fi
 cat > "$tmp"
 if [ -n "$mode" ]; then
-    chmod "$mode" -- "$tmp"
+    chmod -- "$mode" "$tmp"
 elif [ "$expected" = missing ]; then
-    chmod 644 -- "$tmp"
+    chmod -- 644 "$tmp"
 else
     chmod --reference="$f" -- "$tmp"
 fi

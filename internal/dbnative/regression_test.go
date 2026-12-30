@@ -837,9 +837,12 @@ for a in "$@"; do
     --defaults-file=*) cnf=${a#--defaults-file=} ;;
   esac
 done
-printf '%s\n%s\n' "$$" "$cnf" > ` + shellQuote(backupInfoFile) + `
-# 模拟等待备份锁（不写任何 stdout）
-sleep 60
+# 模拟等待备份锁（先派生子睡眠进程再写 info，既消除无 setsid 时的派生竞态，也实测会连同子进程一并终止）
+sleep 60 &
+sp=$!
+printf '%s\n%s\n' "$$" "$cnf" > ` + shellQuote(backupInfoFile+".tmp") + `
+mv -f ` + shellQuote(backupInfoFile+".tmp") + ` ` + shellQuote(backupInfoFile) + `
+wait "$sp"
 `
 	if err := os.WriteFile(filepath.Join(fakeBin, "mariadb"), []byte(fakeMaria), 0o755); err != nil {
 		t.Fatal(err)

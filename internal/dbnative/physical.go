@@ -291,12 +291,19 @@ if command -v setsid >/dev/null 2>&1; then
   use_setsid=1
 fi
 kill_child() {
-  sig="$1"
-  pid="$2"
+  kc_sig="$1"
+  kc_pid="$2"
   if [ "$use_setsid" -eq 1 ]; then
-    kill -"$sig" -"$pid" 2>/dev/null || kill -"$sig" "$pid" 2>/dev/null || true
+    kill -"$kc_sig" -"$kc_pid" 2>/dev/null || kill -"$kc_sig" "$kc_pid" 2>/dev/null || true
   else
-    kill -"$sig" "$pid" 2>/dev/null || true
+    if ! (command -v pkill >/dev/null 2>&1 && pkill -"$kc_sig" -P "$kc_pid" 2>/dev/null); then
+      if command -v ps >/dev/null 2>&1 && command -v awk >/dev/null 2>&1; then
+        for kc_child in $(ps -e -o pid= -o ppid= 2>/dev/null | awk -v p="$kc_pid" '$2 == p { print $1 }' || true); do
+          kill -"$kc_sig" "$kc_child" 2>/dev/null || true
+        done
+      fi
+    fi
+    kill -"$kc_sig" "$kc_pid" 2>/dev/null || true
   fi
 }
 child_alive() {

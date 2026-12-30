@@ -55,10 +55,10 @@ func TestR09SQLiteSnapshotPrivilegeDropAndSafeWALFallback(t *testing.T) {
 		`runuser -u "$src_user"`,
 		`su -s /bin/sh "$src_user" -c`,
 		`drop_dir=$(mktemp -d /tmp/ferry-sqlite-drop.XXXXXXXX)`,
-		`chown "$src_uid:$src_gid" -- "$drop_dir"`,
+		`chown -- "$src_uid:$src_gid" "$drop_dir"`,
 		`exec cat -- "$b_dst"`,
-		`chown "$sudo_owner" -- "$dir"`,
-		`chown "$sudo_owner" -- "$f"`,
+		`chown -- "$sudo_owner" "$dir"`,
+		`chown -- "$sudo_owner" "$f"`,
 		`cp -f -- "$src" "$stage_src"`,
 		`sh -c "$backup_sh" _ "$stage_src" "$stage_uri" "$dst"`,
 	} {
@@ -70,8 +70,11 @@ func TestR09SQLiteSnapshotPrivilegeDropAndSafeWALFallback(t *testing.T) {
 		"umask 077",
 		`|| sqlite3 "$src"`,
 		`id -nu`,
+		`chown -- "$src_uid:$src_gid" "$dir"`,
 		`chown "$src_uid:$src_gid" -- "$dir"`,
+		`chmod -- 600 "$dir"/*`,
 		`chmod 600 -- "$dir"/*`,
+		`chown -R -- 0:0 "$dir"`,
 		`chown -R 0:0 -- "$dir"`,
 	} {
 		if strings.Contains(script, forbid) {
@@ -154,16 +157,16 @@ exit 1`, shQuote(logFile)))
 			t.Fatal(err)
 		}
 		trace := string(traceB)
-		if strings.Contains(trace, "chown 1000:1000 -- "+outDir) {
+		if strings.Contains(trace, "chown -- 1000:1000 "+outDir) {
 			t.Fatalf("不得将最终快照目录 $dir 属主交予非 root 用户：\n%s", trace)
 		}
-		if !strings.Contains(trace, "chown 1000:1000 -- /tmp/ferry-sqlite-drop.") {
+		if !strings.Contains(trace, "chown -- 1000:1000 /tmp/ferry-sqlite-drop.") {
 			t.Fatalf("降权前未将隔离 $drop_dir 授权给原库属主：\n%s", trace)
 		}
 		if !strings.Contains(trace, "setpriv --reuid=1000 --regid=1000 --clear-groups -- sh -c") {
 			t.Fatalf("未使用 setpriv 降权执行备份：\n%s", trace)
 		}
-		if !strings.Contains(trace, "chown deploy -- "+outDir) || !strings.Contains(trace, "chown deploy -- "+snap) {
+		if !strings.Contains(trace, "chown -- deploy "+outDir) || !strings.Contains(trace, "chown -- deploy "+snap) {
 			t.Fatalf("最终未显式设置 $dir 与 $dst 属主：\n%s", trace)
 		}
 		gotSnap, err := os.ReadFile(snap)
@@ -752,7 +755,14 @@ func TestR25SSHAgentKeysAndUnlockedKeysPriority(t *testing.T) {
 
 	// 2. Unix 上真实 ssh-agent 套接字：0 把密钥返回 false，加入 1 把密钥返回 true
 	if runtime.GOOS != "windows" {
-		sockPath := filepath.Join(t.TempDir(), "agent.sock")
+		// macOS sockaddr_un.sun_path 仅限 104 字节，t.TempDir() 在 /var/folders/... 下叠加长测试名会触发 EINVAL，改用 /tmp 短目录
+		sockDir, err := os.MkdirTemp("/tmp", "fag-*")
+		if err != nil {
+			sockDir = t.TempDir()
+		} else {
+			t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		}
+		sockPath := filepath.Join(sockDir, "a.sock")
 		ln, err := net.Listen("unix", sockPath)
 		if err != nil {
 			t.Fatal(err)

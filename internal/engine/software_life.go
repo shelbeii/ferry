@@ -364,8 +364,8 @@ if [ -e "$envdir" ] && [ ! -d "$envdir" ]; then
     exit 1
 fi
 mkdir -p -- "$envdir"
-chmod 700 -- "$envdir"
-chown 0:0 -- "$envdir"
+chmod -- 700 "$envdir"
+chown -- 0:0 "$envdir"
 if [ -L "$envfile" ]; then
     echo "备份密码文件是符号链接，已拒绝覆盖" >&2
     exit 1
@@ -377,11 +377,11 @@ fi
 tmp=$(mktemp "$envdir/.tmp.XXXXXX")
 trap 'rm -f -- "$tmp"' EXIT
 [ -f "$tmp" ] && [ ! -L "$tmp" ]
-chmod 0600 -- "$tmp"
-chown 0:0 -- "$tmp"
+chmod -- 0600 "$tmp"
+chown -- 0:0 "$tmp"
 cat > "$tmp"
-chmod 0600 -- "$tmp"
-chown 0:0 -- "$tmp"
+chmod -- 0600 "$tmp"
+chown -- 0:0 "$tmp"
 [ ! -L "$envdir" ] && [ ! -L "$envfile" ] && [ -f "$tmp" ] && [ ! -L "$tmp" ]
 mv -f -- "$tmp" "$envfile"
 `
