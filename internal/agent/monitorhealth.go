@@ -242,9 +242,10 @@ func (a *Agent) resourceFindings(entries []monitorEntry, lastRun time.Time) []fi
 		loadX = min(loadX, clamp(e.LoadX, 2, 1, 100))
 	}
 	proc := procDir
-	if total, avail := memInfo(filepath.Join(proc, "meminfo")); total > 0 && avail > 0 {
-		if pct := int((total - avail) * 100 / total); pct >= memPct {
-			text := fmt.Sprintf("内存用了 %d%%，只剩 %s 可用", pct, sizeText(avail<<20))
+	if totalKB, availKB, hasAvail := memInfoKB(filepath.Join(proc, "meminfo")); totalKB > 0 && hasAvail {
+		availKB = min(max(availKB, 0), totalKB)
+		if pct := int((totalKB - availKB) * 100 / totalKB); pct >= memPct {
+			text := fmt.Sprintf("内存用了 %d%%，只剩 %s 可用", pct, sizeText(availKB*1024))
 			if top := topMemory(proc, 3); top != "" {
 				text += "（占得最多的：" + top + "）"
 			}

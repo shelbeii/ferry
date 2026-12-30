@@ -3,8 +3,8 @@ package agent
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"net"
-	"os"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -352,7 +352,7 @@ func btWeb(s webSrc) []proto.WebPanel {
 	data := "/www/server/panel/data/"
 	port := atoiOr(s.readFile(data+"port.pl"), 8888)
 	scheme := "http"
-	if _, err := os.Stat(s.at(data + "ssl.pl")); err == nil {
+	if s.hasRegularFile(data + "ssl.pl") {
 		scheme = "https"
 	}
 	return []proto.WebPanel{{Label: "面板", Scheme: scheme, Port: port, Path: webPath(s.readFile(data + "admin_path.pl")),
@@ -482,37 +482,71 @@ func relaxedEnv(k string) string {
 	return strings.ToUpper(strings.NewReplacer(".", "_", "-", "").Replace(k))
 }
 
-// at 进程看到的路径在主机上的位置。
+const (
+	maxWebReadBytes    = 64 << 10
+	maxWebPropsBytes   = 256 << 10
+	maxWebPropsFiles   = 16
+	maxWebPropsEntries = 4096
+	maxEnvironBytes    = 1 << 20
+)
+
+// at 进程看到的路径在主机上的位置（先归约再拼接，杜绝 ../ 折叠逃逸出 /proc/<pid>/root）。
 func (s webSrc) at(p string) string {
 	if s.root == "" {
 		return ""
 	}
-	return filepath.Join(s.root, filepath.FromSlash(p))
+	rel := cleanProcRootRel(p)
+	if rel == "" {
+		return ""
+	}
+	return filepath.Join(s.root, filepath.FromSlash(rel))
+}
+
+func (s webSrc) hasRegularFile(p string) bool {
+	if s.root == "" {
+		return false
+	}
+	fh, _, err := openProcRootRegular(s.root, p)
+	if err != nil {
+		return false
+	}
+	fh.Close()
+	return true
 }
 
 func (s webSrc) readFile(p string) string {
 	if s.root == "" {
 		return ""
 	}
-	b, err := os.ReadFile(s.at(p))
-	if err != nil || len(b) > 64<<10 {
+	fh, _, err := openProcRootRegular(s.root, p)
+	if err != nil {
+		return ""
+	}
+	defer fh.Close()
+	b, err := io.ReadAll(io.LimitReader(fh, maxWebReadBytes+1))
+	if err != nil || len(b) > maxWebReadBytes {
 		return ""
 	}
 	return strings.TrimSpace(string(b))
 }
 
 // readProps 读 .properties（后面的文件覆盖前面的），${名字:默认值} 换成环境变量、其他配置项或默认值。
+// 通过 os.OpenRoot(s.root) + O_NONBLOCK + 有界读取防止容器路径穿越、FIFO 挂死与大文件 OOM。
 func (s webSrc) readProps(files []string) map[string]string {
 	props := map[string]string{}
-	for _, f := range files {
-		if s.root == "" {
-			break
-		}
-		fh, err := os.Open(s.at(f))
+	if s.root == "" {
+		return props
+	}
+	limitFiles := files
+	if len(limitFiles) > maxWebPropsFiles {
+		limitFiles = limitFiles[:maxWebPropsFiles]
+	}
+	for _, f := range limitFiles {
+		fh, _, err := openProcRootRegular(s.root, f)
 		if err != nil {
 			continue
 		}
-		sc := bufio.NewScanner(fh)
+		sc := bufio.NewScanner(io.LimitReader(fh, maxWebPropsBytes))
 		for sc.Scan() {
 			line := strings.TrimSpace(sc.Text())
 			if line == "" || line[0] == '#' || line[0] == '!' {
@@ -522,7 +556,14 @@ func (s webSrc) readProps(files []string) map[string]string {
 			if i <= 0 {
 				continue
 			}
-			props[strings.TrimSpace(line[:i])] = strings.TrimSpace(line[i+1:])
+			key := strings.TrimSpace(line[:i])
+			if key == "" {
+				continue
+			}
+			if _, exists := props[key]; !exists && len(props) >= maxWebPropsEntries {
+				break
+			}
+			props[key] = strings.TrimSpace(line[i+1:])
 		}
 		fh.Close()
 	}
@@ -556,7 +597,12 @@ func (s webSrc) resolve(v string, props map[string]string, depth int) string {
 
 func readEnviron(file string) map[string]string {
 	out := map[string]string{}
-	b, err := os.ReadFile(file)
+	fh, _, err := openRegularFileNonBlocking(file)
+	if err != nil {
+		return out
+	}
+	defer fh.Close()
+	b, err := io.ReadAll(io.LimitReader(fh, maxEnvironBytes))
 	if err != nil {
 		return out
 	}

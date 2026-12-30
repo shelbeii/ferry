@@ -12,7 +12,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -279,6 +281,11 @@ func (a *Agent) backup() int {
 	for _, it := range b.Items {
 		if !proto.ValidBackupFile(it.Name, it.Name+"-00000000-000000.gz") {
 			return a.result(proto.CodeBadInput, "备份的名字不对："+it.Name, nil)
+		}
+		if it.Upload != nil {
+			if err := validateS3Prefix(it.Upload.Prefix); err != nil {
+				return a.result(proto.CodeBadInput, it.Name+"："+err.Error(), nil)
+			}
 		}
 	}
 	cfg, err := loadBackupConfigWithSys(a.Sys, root)
@@ -784,8 +791,15 @@ func backupFileSortKey(name string, fallback time.Time) int64 {
 		}
 	}
 	// 兼容旧格式文件名：<item>-YYYYMMDD-HHMMSS[-pre-restore].ext[.age]
-	for i := 0; i+15 <= len(name); i++ {
+	// 从右向左扫描并校验前后分隔符边界，避免备份项名称中包含日期片段（如 db-20240101-000000）干扰轮换排序。
+	for i := len(name) - 15; i >= 0; i-- {
 		if name[i+8] != '-' {
+			continue
+		}
+		if i > 0 && name[i-1] != '-' {
+			continue
+		}
+		if i+15 < len(name) && name[i+15] != '.' && name[i+15] != '-' {
 			continue
 		}
 		cand := name[i : i+15]
@@ -1210,8 +1224,16 @@ func (a *Agent) runBackup(root string, it proto.BackupItem, reason, suffix, prot
 		}
 	}
 	// 临时文件和目标同目录，硬链接原子发布，已有同名文件时绝不替换。
-	if err := os.Link(part, final); err != nil {
-		return fail(fmt.Errorf("提交备份失败：%w", err))
+	if err := linkBackupFile(part, final); err != nil {
+		linkErr := fmt.Errorf("提交备份失败：%w", err)
+		if upload {
+			if _, stErr := os.Lstat(final); os.IsNotExist(stErr) {
+				if rbErr := unregisterPendingUpload(root, it.Name, name); rbErr != nil {
+					linkErr = errors.Join(linkErr, fmt.Errorf("回滚待补传登记失败：%w", rbErr))
+				}
+			}
+		}
+		return fail(linkErr)
 	}
 	if err := syncBackupDir(dir); err != nil {
 		return fail(err)
@@ -1285,11 +1307,62 @@ func backupEnv(it proto.BackupItem) ([]string, error) {
 	return out, nil
 }
 
+// linkBackupFile 本地备份原子发布硬链接钩子（测试可替换以模拟不支持硬链接的文件系统或配额错误）。
+var linkBackupFile = os.Link
+
+// mongoConfigWrappedCmd 将 MongoDB 敏感凭据（MONGO_URI 或 MONGO_PASSWORD）通过 0600 私有临时 YAML 文件
+// 与 --config 传入 mongodump/mongorestore，避免明文密码或连接串出现在进程命令行 argv（ps / /proc/<pid>/cmdline）中。
+func mongoConfigWrappedCmd(cmdPrefix, cmdSuffix, envVar, yamlKey string) string {
+	return fmt.Sprintf(
+		`umask 077; _cfg=""; trap 'rm -f "$_cfg"' EXIT HUP INT TERM; set --; `+
+			`if [ -n "$%s" ]; then `+
+			`_cfg=$(mktemp "${TMPDIR:-/tmp}/.ferry-mongo.XXXXXX" 2>/dev/null) || { _cfg="${TMPDIR:-/tmp}/.ferry-mongo.$$"; (set -C; : >"$_cfg") || exit 1; }; `+
+			`_sq="'"; _s=$%s; { printf "%s: '"; while :; do case "$_s" in *"$_sq"*) printf "%%s''" "${_s%%%%"$_sq"*}"; _s=${_s#*"$_sq"} ;; *) printf "%%s" "$_s"; break ;; esac; done; printf "'\n"; } >"$_cfg"; `+
+			`set -- --config "$_cfg"; `+
+			`fi; `+
+			`%s "$@"%s; _rc=$?; rm -f "$_cfg"; exit $_rc`,
+		envVar, envVar, yamlKey, cmdPrefix, cmdSuffix,
+	)
+}
+
+// redisContainerRestoreScript 在容器内通过同目录随机临时文件流式写入、保留权限属主、sync 落盘并 mv -f 原子替换 dump.rdb，
+// 避免 cat > dump.rdb 原地截断导致中途失败毁损线上 RDB。
+func redisContainerRestoreScript(dataDir string) string {
+	dir := path.Clean(strings.ReplaceAll(or(dataDir, "/data"), "\\", "/"))
+	if !strings.HasPrefix(dir, "/") {
+		dir = "/" + dir
+	}
+	dst := path.Join(dir, "dump.rdb")
+	q := shellQuote
+	return fmt.Sprintf(
+		`set -e; _dir=%s; _dst=%s; `+
+			`if [ -L "$_dst" ]; then echo "拒绝覆盖符号链接 $_dst" >&2; exit 1; fi; `+
+			`mkdir -p "$_dir"; `+
+			`_tmp=$(mktemp "$_dir/.ferry-dump.rdb.XXXXXX" 2>/dev/null) || { _tmp="$_dir/.ferry-dump.rdb.$$"; (umask 077; set -C; : >"$_tmp"); }; `+
+			`trap 'rm -f "$_tmp"' EXIT HUP INT TERM; `+
+			`chmod 600 "$_tmp" 2>/dev/null || true; `+
+			`cat > "$_tmp"; `+
+			`if [ -f "$_dst" ]; then `+
+			`chmod --reference="$_dst" "$_tmp" 2>/dev/null || { _m=$(stat -c '%%a' "$_dst" 2>/dev/null) && [ -n "$_m" ] && chmod "$_m" "$_tmp" 2>/dev/null; } || true; `+
+			`chown --reference="$_dst" "$_tmp" 2>/dev/null || { _o=$(stat -c '%%u:%%g' "$_dst" 2>/dev/null) && [ -n "$_o" ] && chown "$_o" "$_tmp" 2>/dev/null; } || true; `+
+			`else `+
+			`chmod 640 "$_tmp" 2>/dev/null || true; `+
+			`chown --reference="$_dir" "$_tmp" 2>/dev/null || { _o=$(stat -c '%%u:%%g' "$_dir" 2>/dev/null) && [ -n "$_o" ] && chown "$_o" "$_tmp" 2>/dev/null; } || true; `+
+			`fi; `+
+			`sync "$_tmp" 2>/dev/null || sync 2>/dev/null || true; `+
+			`mv -f "$_tmp" "$_dst"; `+
+			`sync "$_dir" 2>/dev/null || true; `+
+			`trap - EXIT HUP INT TERM`,
+		q(dir), q(dst),
+	)
+}
+
 // dumpCommand 备份（restore 为 false）或恢复的命令。数据库在容器里时在容器里执行，
 // 密码没写在 envFile 里就用容器自己的 MYSQL_ROOT_PASSWORD / POSTGRES_PASSWORD（1Panel、官方镜像都有）。
 func dumpCommand(it proto.BackupItem, env []string, restore bool) string {
 	q := shellQuote
 	var inner, pwVar, pwFallback string
+	useExec := true
 	switch it.Kind {
 	case "command":
 		if restore {
@@ -1368,12 +1441,12 @@ func dumpCommand(it proto.BackupItem, env []string, restore bool) string {
 			flags += " --user " + q(it.User)
 		}
 		if restore {
-			dataDir := or(it.DataDir, "/data")
-			inner = "cat > " + q(filepath.ToSlash(filepath.Join(dataDir, "dump.rdb")))
+			inner = redisContainerRestoreScript(it.DataDir)
+			useExec = false
 		} else {
 			inner = cli + flags + " --rdb -"
+			pwVar, pwFallback = "REDISCLI_AUTH", "$REDIS_PASSWORD"
 		}
-		pwVar, pwFallback = "REDISCLI_AUTH", "$REDIS_PASSWORD"
 	case "mongodb":
 		prog := func(n string) string {
 			if it.Bin == "" {
@@ -1393,8 +1466,9 @@ func dumpCommand(it proto.BackupItem, env []string, restore bool) string {
 			}
 		}
 		flags := ""
+		secretEnv, secretKey := "", ""
 		if hasURI {
-			flags += ` --uri="$MONGO_URI"`
+			secretEnv, secretKey = "MONGO_URI", "uri"
 		} else {
 			if it.Container == "" || it.Host != "" {
 				flags += " --host " + q(or(it.Host, "127.0.0.1")) + fmt.Sprintf(" --port %d", orInt(it.Port, 27017))
@@ -1404,7 +1478,7 @@ func dumpCommand(it proto.BackupItem, env []string, restore bool) string {
 			if it.User != "" {
 				flags += " --username " + q(it.User)
 				if hasPass || it.Container != "" {
-					flags += ` --password "$MONGO_PASSWORD"`
+					secretEnv, secretKey = "MONGO_PASSWORD", "password"
 				}
 				flags += " --authenticationDatabase " + q(or(it.AuthSource, "admin"))
 			}
@@ -1416,10 +1490,15 @@ func dumpCommand(it proto.BackupItem, env []string, restore bool) string {
 				flags += " --db " + q(it.Database)
 			}
 		}
+		cmdPrefix := prog("mongodump") + " --archive"
 		if restore {
-			inner = prog("mongorestore") + " --archive --drop" + flags
+			cmdPrefix = prog("mongorestore") + " --archive --drop"
+		}
+		if secretEnv != "" {
+			inner = mongoConfigWrappedCmd(cmdPrefix, flags, secretEnv, secretKey)
+			useExec = false
 		} else {
-			inner = prog("mongodump") + " --archive" + flags
+			inner = cmdPrefix + flags
 		}
 		pwVar, pwFallback = "MONGO_PASSWORD", "$MONGO_INITDB_ROOT_PASSWORD"
 	}
@@ -1432,7 +1511,15 @@ func dumpCommand(it proto.BackupItem, env []string, restore bool) string {
 		k, _, _ := strings.Cut(kv, "=")
 		es += " -e " + q(k)
 	}
-	script := fmt.Sprintf(`p="${%s:-%s}"; [ -n "$p" ] && export %s="$p"; exec %s`, pwVar, pwFallback, pwVar, inner)
+	var script string
+	switch {
+	case pwVar == "":
+		script = inner
+	case useExec:
+		script = fmt.Sprintf(`p="${%s:-%s}"; [ -n "$p" ] && export %s="$p"; exec %s`, pwVar, pwFallback, pwVar, inner)
+	default:
+		script = fmt.Sprintf(`p="${%s:-%s}"; [ -n "$p" ] && export %s="$p"; %s`, pwVar, pwFallback, pwVar, inner)
+	}
 	return "docker exec -i" + es + " " + q(it.Container) + " sh -c " + q(script)
 }
 
@@ -1457,10 +1544,22 @@ func (a *Agent) checkSQLiteQuickCheck(bin, dbPath string) error {
 	if bin == "" {
 		return nil
 	}
-	// 使用 -readonly 打开临时库，避免对 WAL 模式库产生残留 -wal / -shm 伴随文件。
-	out, err := a.Sys.Shell(shellQuote(bin)+" -readonly "+shellQuote(dbPath)+" 'PRAGMA quick_check;'", 10*time.Minute)
+	abs, err := filepath.Abs(dbPath)
+	if err != nil {
+		return err
+	}
+	u := url.URL{Path: filepath.ToSlash(abs)}
+	uri := "file:" + u.EscapedPath() + "?mode=ro&immutable=1"
+	defer func() {
+		for _, suf := range []string{"-wal", "-shm", "-journal"} {
+			_ = os.Remove(dbPath + suf)
+		}
+	}()
+	const sqlCmd = "PRAGMA trusted_schema=OFF; PRAGMA quick_check;"
+	// 使用 SQLite 只读 immutable URI 与 trusted_schema=OFF，杜绝 WAL 库产生残留 -wal/-shm 伴随文件及不受信任 schema 执行面。
+	out, err := a.Sys.Shell(shellQuote(bin)+" -readonly "+shellQuote(uri)+" "+shellQuote(sqlCmd), 10*time.Minute)
 	if err != nil && strings.Contains(strings.ToLower(err.Error()+out), "unknown option") {
-		out, err = a.Sys.Shell(shellQuote(bin)+" "+shellQuote(dbPath)+" 'PRAGMA quick_check;'", 10*time.Minute)
+		out, err = a.Sys.Shell(shellQuote(bin)+" "+shellQuote(uri)+" "+shellQuote(sqlCmd), 10*time.Minute)
 	}
 	if err != nil {
 		return fmt.Errorf("sqlite3 PRAGMA quick_check 失败：%v", err)
@@ -1577,104 +1676,146 @@ func (a *Agent) backupSQLite(workDir string, it proto.BackupItem, w io.Writer) e
 	return err
 }
 
-// restoreSQLite 原子恢复 SQLite 数据库文件：先落盘执行全页结构校验（有 sqlite3 时加跑只读 PRAGMA quick_check），
-// 全部通过后暂存原库的 WAL、共享内存和回滚日志，若替换失败则还原。
+// restoreSQLite 原子恢复 SQLite 数据库文件：拒绝符号链接/非普通文件，在 os.OpenRoot 内以 fd 级设置权限与属主
+// （目标缺失时继承父目录属主且不吞错），完成全页结构校验与 immutable 只读 quick_check 后隔离旧伴随文件并原子替换。
 func (a *Agent) restoreSQLite(r io.Reader, it proto.BackupItem) error {
 	dst := it.SQLitePath
 	if dst == "" {
 		return errors.New("未配置 sqlite.path")
 	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+	parentDir := filepath.Dir(dst)
+	baseName := filepath.Base(dst)
+	if err := os.MkdirAll(parentDir, 0o755); err != nil {
 		return err
 	}
 	mode := os.FileMode(0o640)
-	var oldOwner Ownership
+	var owner Ownership
 	hasOwner := false
-	if fi, err := os.Stat(dst); err == nil {
-		mode = fi.Mode().Perm()
-		if ow, oerr := a.Sys.Ownership(dst); oerr == nil {
-			oldOwner, hasOwner = ow, true
+	if fi, err := os.Lstat(dst); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			return fmt.Errorf("拒绝覆盖符号链接或非普通文件 %s", dst)
 		}
+		mode = fi.Mode().Perm() &^ 0o002
+		if ow, oerr := a.Sys.Ownership(dst); oerr == nil {
+			owner, hasOwner = ow, true
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	} else if ow, oerr := a.Sys.Ownership(parentDir); oerr == nil {
+		// 原库文件缺失重建时继承父目录属主，避免落盘为 root:root 导致非 root 应用无权读写。
+		owner, hasOwner = ow, true
 	}
+	parentRoot, err := os.OpenRoot(parentDir)
+	if err != nil {
+		return err
+	}
+	defer parentRoot.Close()
+
 	tok, err := randomHex(6)
 	if err != nil {
 		return err
 	}
-	tmp := filepath.Join(filepath.Dir(dst), ".ferry-sqlite-restore-"+tok+"-"+filepath.Base(dst))
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	tmpName := ".ferry-sqlite-restore-" + tok + "-" + baseName
+	tmpPath := filepath.Join(parentDir, tmpName)
+	f, err := parentRoot.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
+	sidecars := []string{"-wal", "-shm", "-journal"}
+	cleanupTmp := func() {
+		_ = parentRoot.Remove(tmpName)
+		for _, suf := range sidecars {
+			_ = parentRoot.Remove(tmpName + suf)
+		}
+	}
 	if _, err = io.Copy(f, r); err != nil {
-		f.Close()
-		_ = os.Remove(tmp)
+		_ = f.Close()
+		cleanupTmp()
 		return err
 	}
+	if err = f.Chmod(mode); err != nil {
+		_ = f.Close()
+		cleanupTmp()
+		return fmt.Errorf("设置 %s 权限失败：%w", dst, err)
+	}
+	if hasOwner {
+		if isRealSystem(a.Sys) {
+			if err := f.Chown(owner.UID, owner.GID); err != nil {
+				_ = f.Close()
+				cleanupTmp()
+				return fmt.Errorf("设置 %s 属主失败：%w", dst, err)
+			}
+		} else if err := a.Sys.Lchown(tmpPath, owner.UID, owner.GID); err != nil {
+			_ = f.Close()
+			cleanupTmp()
+			return fmt.Errorf("设置 %s 属主失败：%w", dst, err)
+		}
+	}
 	if err = f.Sync(); err != nil {
-		f.Close()
-		_ = os.Remove(tmp)
+		_ = f.Close()
+		cleanupTmp()
 		return err
 	}
 	if err = f.Close(); err != nil {
-		_ = os.Remove(tmp)
+		cleanupTmp()
 		return err
 	}
-	if err := validateSQLiteFile(tmp); err != nil {
-		_ = os.Remove(tmp)
+	if err := validateSQLiteFile(tmpPath); err != nil {
+		cleanupTmp()
 		return fmt.Errorf("待恢复 SQLite 文件校验失败：%w", err)
 	}
 	if bin, ok := a.sqliteCLIBin(it); ok {
-		if err := a.checkSQLiteQuickCheck(bin, tmp); err != nil {
-			_ = os.Remove(tmp)
+		if err := a.checkSQLiteQuickCheck(bin, tmpPath); err != nil {
+			cleanupTmp()
 			return err
 		}
 	}
-	_ = os.Chmod(tmp, mode)
-	if hasOwner {
-		_ = a.Sys.Lchown(tmp, oldOwner.UID, oldOwner.GID)
+	for _, suf := range sidecars {
+		_ = parentRoot.Remove(tmpName + suf)
 	}
 
 	// 热回滚日志也会在下一次打开时回放，必须与旧主库一起隔离。
-	sidecars := []string{"-wal", "-shm", "-journal"}
-	type stagedSidecar struct{ orig, staged string }
+	type stagedSidecar struct{ origName, stagedName, origPath, stagedPath string }
 	var staged []stagedSidecar
 	restoreStaged := func(cause error) error {
 		for _, sc := range staged {
-			if err := os.Rename(sc.staged, sc.orig); err != nil {
-				cause = errors.Join(cause, fmt.Errorf("旧伴随文件仍在 %s，恢复到 %s 失败：%w", sc.staged, sc.orig, err))
+			if err := parentRoot.Rename(sc.stagedName, sc.origName); err != nil {
+				cause = errors.Join(cause, fmt.Errorf("旧伴随文件仍在 %s，恢复到 %s 失败：%w", sc.stagedPath, sc.origPath, err))
 			}
 		}
-		_ = os.Remove(tmp)
+		cleanupTmp()
 		return cause
 	}
 	for _, suf := range sidecars {
-		orig := dst + suf
-		if fi, serr := os.Lstat(orig); serr == nil {
-			if !fi.Mode().IsRegular() {
-				return restoreStaged(fmt.Errorf("旧伴随文件 %s 不是普通文件，已取消恢复", orig))
+		origName := baseName + suf
+		origPath := dst + suf
+		if fi, serr := parentRoot.Lstat(origName); serr == nil {
+			if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+				return restoreStaged(fmt.Errorf("旧伴随文件 %s 不是普通文件，已取消恢复", origPath))
 			}
-			stPath := filepath.Join(filepath.Dir(dst), ".ferry-sqlite-old-"+tok+"-"+filepath.Base(orig))
-			if rerr := os.Rename(orig, stPath); rerr != nil {
-				return restoreStaged(fmt.Errorf("移出旧伴随文件 %s 失败：%w", orig, rerr))
+			stagedName := ".ferry-sqlite-old-" + tok + "-" + origName
+			stagedPath := filepath.Join(parentDir, stagedName)
+			if rerr := parentRoot.Rename(origName, stagedName); rerr != nil {
+				return restoreStaged(fmt.Errorf("移出旧伴随文件 %s 失败：%w", origPath, rerr))
 			}
-			staged = append(staged, stagedSidecar{orig: orig, staged: stPath})
+			staged = append(staged, stagedSidecar{origName: origName, stagedName: stagedName, origPath: origPath, stagedPath: stagedPath})
 		} else if !os.IsNotExist(serr) {
-			return restoreStaged(fmt.Errorf("检查旧伴随文件 %s 失败：%w", orig, serr))
+			return restoreStaged(fmt.Errorf("检查旧伴随文件 %s 失败：%w", origPath, serr))
 		}
 	}
-	if err := os.Rename(tmp, dst); err != nil {
+	if err := parentRoot.Rename(tmpName, baseName); err != nil {
 		return restoreStaged(err)
 	}
 	for _, sc := range staged {
-		_ = os.Remove(sc.staged)
+		_ = parentRoot.Remove(sc.stagedName)
 	}
 	// 防止替换瞬间有并发读重建出旧伴随文件
 	for _, suf := range sidecars {
-		if rerr := os.Remove(dst + suf); rerr != nil && !os.IsNotExist(rerr) {
+		if rerr := parentRoot.Remove(baseName + suf); rerr != nil && !os.IsNotExist(rerr) {
 			return fmt.Errorf("清理恢复后伴随文件 %s%s 失败：%w", dst, suf, rerr)
 		}
 	}
-	return nil
+	return syncBackupDir(parentDir)
 }
 
 // restoreRedisHost 将解压后的 RDB 原子写入 dataDir/dump.rdb，并保留原文件或数据目录的属主与权限（全程 fd 级 Chmod/Chown 防软链竞态）。

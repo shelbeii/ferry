@@ -173,7 +173,7 @@ func (a *Agent) lockUnitRuntimes(text []byte) (func(), error) {
 	if !realDir(dir) {
 		return nop, nil
 	}
-	needs, _ := unitAccessNeeds(string(text))
+	needs, _ := unitAccessNeedsAll(string(text))
 	var programs []string
 	for _, need := range needs {
 		if need.soft {

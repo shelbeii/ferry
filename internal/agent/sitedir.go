@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/captain/ferry/internal/proto"
 )
@@ -165,22 +166,40 @@ func (a *Agent) restoreSiteDir(s *proto.AppSpec) error {
 	return nil
 }
 
-// syncSiteFiles 让 dst 的内容和 src 一样（keep 里的、最上层的 .well-known 等不动）。返回放了几个文件。
+// syncSiteFiles 让 dst 的内容和 src 一样（最上层 .well-known 等始终不动；用户 keep 路径目标已存在时保留、不存在时写入包内默认文件）。
+// 全程在 os.OpenRoot(dst) 约束下执行，配合 O_NOFOLLOW 与 fd 级 fchmod/fchown，杜绝非 root Web 用户在同步窗口内以符号链接逃逸写删宿主机文件。
 func syncSiteFiles(src, dst string, keep []proto.KeepItem) (int, error) {
-	if err := os.MkdirAll(dst, 0o755); err != nil {
+	if fi, err := os.Lstat(dst); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return 0, fmt.Errorf("网站目录 %s 是符号链接，拒绝同步", dst)
+		}
+		if !fi.IsDir() {
+			return 0, fmt.Errorf("%s 不是目录", dst)
+		}
+	} else if os.IsNotExist(err) {
+		if err := os.MkdirAll(dst, 0o755); err != nil {
+			return 0, err
+		}
+	} else {
 		return 0, err
 	}
+	dstRoot, err := safeOpenRoot(dst)
+	if err != nil {
+		return 0, err
+	}
+	defer dstRoot.Close()
+
 	uid, gid := -1, -1
-	if fi, err := os.Stat(dst); err == nil {
+	if fi, err := os.Lstat(dst); err == nil {
 		if u, g, ok := fileOwner(fi); ok && os.Geteuid() == 0 {
 			uid, gid = u, g
 		}
 	}
-	kept := func(rel string) bool {
+	isSiteReserved := func(rel string) bool {
 		first := strings.SplitN(rel, "/", 2)[0]
-		if siteKeepNames[first] {
-			return true
-		}
+		return siteKeepNames[first]
+	}
+	isUserKept := func(rel string) bool {
 		return proto.KeepMatch(keep, rel)
 	}
 	type entry struct {
@@ -189,7 +208,7 @@ func syncSiteFiles(src, dst string, keep []proto.KeepItem) (int, error) {
 	}
 	var dirs, files, pages []entry
 	want := map[string]bool{}
-	err := filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
+	err = filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -198,11 +217,23 @@ func syncSiteFiles(src, dst string, keep []proto.KeepItem) (int, error) {
 		if rel == "." {
 			return nil
 		}
-		if kept(rel) {
+		if isSiteReserved(rel) {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
 			return nil
+		}
+		if isUserKept(rel) {
+			if _, lerr := dstRoot.Lstat(rel); lerr == nil {
+				// 目标已存在：保留服务器上的文件或目录，不覆盖
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			} else if !os.IsNotExist(lerr) {
+				return lerr
+			}
+			// 目标尚不存在（如首次部署到空目录或新增 keep 项）：正常同步发布包内默认文件/目录
 		}
 		info, err := d.Info()
 		if err != nil {
@@ -222,98 +253,42 @@ func syncSiteFiles(src, dst string, keep []proto.KeepItem) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	chown := func(p string) {
-		if uid >= 0 {
-			os.Lchown(p, uid, gid)
-		}
-	}
 	for _, d := range dirs {
-		p := filepath.Join(dst, filepath.FromSlash(d.rel))
-		if fi, err := os.Lstat(p); err == nil && !fi.IsDir() {
-			if err := os.Remove(p); err != nil {
-				return 0, err
-			}
-		}
-		if err := os.MkdirAll(p, 0o755); err != nil {
+		if err := safeRootEnsureDir(dstRoot, d.rel, 0o755, uid, gid, true); err != nil {
 			return 0, err
 		}
-		os.Chmod(p, 0o755)
-		chown(p)
 	}
 	placed := 0
 	put := func(e entry) error {
 		from := filepath.Join(src, filepath.FromSlash(e.rel))
-		to := filepath.Join(dst, filepath.FromSlash(e.rel))
-		if fi, err := os.Lstat(to); err == nil && fi.IsDir() {
-			if err := os.RemoveAll(to); err != nil {
+		if st, err := dstRoot.Lstat(e.rel); err == nil && st.IsDir() {
+			if err := dstRoot.RemoveAll(e.rel); err != nil {
 				return err
 			}
+		} else if err != nil && !os.IsNotExist(err) {
+			return err
 		}
-		dir := filepath.Dir(to)
-		var tmp string
 		if e.mode&os.ModeSymlink != 0 {
 			target, err := os.Readlink(from)
 			if err != nil {
 				return err
 			}
-			if cur, err := os.Readlink(to); err == nil && cur == target {
+			if cur, err := dstRoot.Readlink(e.rel); err == nil && cur == target {
 				return nil
 			}
-			f, err := os.CreateTemp(dir, ".ferry-tmp-*")
-			if err != nil {
-				return err
-			}
-			tmp = f.Name()
-			f.Close()
-			os.Remove(tmp)
-			if err := os.Symlink(target, tmp); err != nil {
+			if err := safeRootReplaceSymlink(dstRoot, target, e.rel, uid, gid); err != nil {
 				return err
 			}
 		} else {
 			if !e.mode.IsRegular() {
 				return nil
 			}
-			if same, _ := sameSiteFile(from, to); same {
+			if same, _ := sameSiteFileRoot(from, dstRoot, e.rel); same {
 				return nil
 			}
-			in, err := os.Open(from)
-			if err != nil {
+			if err := safeRootCopyRegularFile(dstRoot, from, e.rel, e.mode.Perm()|0o444, uid, gid); err != nil {
 				return err
 			}
-			out, err := os.CreateTemp(dir, ".ferry-tmp-*")
-			if err != nil {
-				in.Close()
-				return err
-			}
-			tmp = out.Name()
-			_, copyErr := io.Copy(out, in)
-			in.Close()
-			var chmodErr error
-			if copyErr == nil {
-				// 在关闭文件描述符之前通过 fchmod 设置权限，杜绝非 root 属主目录内的符号链接 chmod 竞态
-				chmodErr = out.Chmod(e.mode.Perm() | 0o444)
-			}
-			if copyErr == nil && chmodErr == nil && uid >= 0 {
-				_ = out.Chown(uid, gid)
-			}
-			closeErr := out.Close()
-			if copyErr != nil || chmodErr != nil || closeErr != nil {
-				os.Remove(tmp)
-				if copyErr != nil {
-					return copyErr
-				}
-				if chmodErr != nil {
-					return chmodErr
-				}
-				return closeErr
-			}
-		}
-		if e.mode&os.ModeSymlink != 0 {
-			chown(tmp)
-		}
-		if err := os.Rename(tmp, to); err != nil {
-			os.Remove(tmp)
-			return err
 		}
 		placed++
 		return nil
@@ -325,45 +300,40 @@ func syncSiteFiles(src, dst string, keep []proto.KeepItem) (int, error) {
 			}
 		}
 	}
-	// 删掉这一版没有的（深的先删）；若目录自身不在本版但下层可能匹配 keep 通配符，下钻清理未保留项后再尝试删除空目录
+	// 删掉这一版没有的（深的先删）；全程在 dstRoot 内遍历和删除，防止中间子目录被替换为符号链接越界删除。
 	var stale []string
 	var maybeEmptyDirs []string
-	filepath.WalkDir(dst, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
+	_ = fs.WalkDir(dstRoot.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
+		if err != nil || rel == "." {
 			return nil
 		}
-		rel, _ := filepath.Rel(dst, p)
-		rel = filepath.ToSlash(rel)
-		if rel == "." {
-			return nil
-		}
-		if kept(rel) {
+		if isSiteReserved(rel) || isUserKept(rel) {
 			if d.IsDir() {
-				return filepath.SkipDir
+				return fs.SkipDir
 			}
 			return nil
 		}
 		if !want[rel] {
 			if d.IsDir() && keepMayContain(keep, rel) {
-				maybeEmptyDirs = append(maybeEmptyDirs, p)
+				maybeEmptyDirs = append(maybeEmptyDirs, rel)
 				return nil
 			}
-			stale = append(stale, p)
+			stale = append(stale, rel)
 			if d.IsDir() {
-				return filepath.SkipDir
+				return fs.SkipDir
 			}
 		}
 		return nil
 	})
 	sort.Sort(sort.Reverse(sort.StringSlice(stale)))
-	for _, p := range stale {
-		if err := os.RemoveAll(p); err != nil {
-			return placed, fmt.Errorf("删除 %s 失败：%v", p, err)
+	for _, rel := range stale {
+		if err := dstRoot.RemoveAll(rel); err != nil {
+			return placed, fmt.Errorf("删除 %s 失败：%v", filepath.Join(dst, filepath.FromSlash(rel)), err)
 		}
 	}
 	sort.Sort(sort.Reverse(sort.StringSlice(maybeEmptyDirs)))
-	for _, d := range maybeEmptyDirs {
-		_ = os.Remove(d)
+	for _, rel := range maybeEmptyDirs {
+		_ = dstRoot.Remove(rel)
 	}
 	return placed, nil
 }
@@ -390,26 +360,25 @@ func keepMayContain(keep []proto.KeepItem, dirRel string) bool {
 	return false
 }
 
-// sameSiteFile 两个普通文件内容一样（大文件分块比）。
-func sameSiteFile(a, b string) (bool, error) {
-	fa, err := os.Lstat(a)
-	if err != nil {
-		return false, err
-	}
-	fb, err := os.Lstat(b)
-	if err != nil || !fb.Mode().IsRegular() || fa.Size() != fb.Size() {
-		return false, err
-	}
-	x, err := os.Open(a)
+// sameSiteFileRoot 比较 srcPath 与 dstRoot/dstRel 两个普通文件内容是否一致（不跟随符号链接、不阻塞 FIFO）。
+func sameSiteFileRoot(srcPath string, dstRoot *os.Root, dstRel string) (bool, error) {
+	x, err := safeOpenRegular(srcPath)
 	if err != nil {
 		return false, err
 	}
 	defer x.Close()
-	y, err := os.Open(b)
+	fa, err := x.Stat()
+	if err != nil {
+		return false, err
+	}
+	y, fb, err := openNoFollowInRoot(dstRoot, dstRel)
 	if err != nil {
 		return false, err
 	}
 	defer y.Close()
+	if !fb.Mode().IsRegular() || fa.Size() != fb.Size() {
+		return false, nil
+	}
 	bx, by := make([]byte, 64<<10), make([]byte, 64<<10)
 	for {
 		nx, ex := io.ReadFull(x, bx)
@@ -426,9 +395,18 @@ func sameSiteFile(a, b string) (bool, error) {
 	}
 }
 
-// copyTreeOwned 整个目录复制（权限、属主、符号链接照原样）。
+// copyTreeOwned 整个目录复制（权限、属主、修改时间、符号链接照原样），不跟随符号链接执行 chmod；
+// 遍历期间保持新建目录为 mode.Perm()|0o700，待遍历结束后按最深优先（后序）统一恢复目录 mtime、属主与最终权限。
 func copyTreeOwned(src, dst string) error {
-	return filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
+	type copiedDir struct {
+		path     string
+		perm     os.FileMode
+		uid, gid int
+		hasOwner bool
+		mtime    time.Time
+	}
+	var dirs []copiedDir
+	err := filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -443,6 +421,16 @@ func copyTreeOwned(src, dst string) error {
 			if err := os.MkdirAll(to, info.Mode().Perm()|0o700); err != nil {
 				return err
 			}
+			u, g, ok := fileOwner(info)
+			dirs = append(dirs, copiedDir{
+				path:     to,
+				perm:     info.Mode().Perm(),
+				uid:      u,
+				gid:      g,
+				hasOwner: ok && os.Geteuid() == 0,
+				mtime:    info.ModTime(),
+			})
+			return nil
 		case info.Mode()&os.ModeSymlink != 0:
 			target, err := os.Readlink(p)
 			if err != nil {
@@ -452,16 +440,51 @@ func copyTreeOwned(src, dst string) error {
 				return err
 			}
 		case info.Mode().IsRegular():
-			if err := copyFile(p, to, info.Mode().Perm()); err != nil {
+			in, err := safeOpenRegular(p)
+			if err != nil {
 				return err
 			}
-			os.Chmod(to, info.Mode().Perm())
+			out, err := os.OpenFile(to, os.O_CREATE|os.O_EXCL|os.O_WRONLY, info.Mode().Perm())
+			if err != nil {
+				in.Close()
+				return err
+			}
+			_, copyErr := io.Copy(out, in)
+			in.Close()
+			if copyErr == nil {
+				copyErr = out.Chmod(info.Mode().Perm())
+			}
+			if copyErr == nil {
+				if u, g, ok := fileOwner(info); ok && os.Geteuid() == 0 {
+					_ = out.Chown(u, g)
+				}
+			}
+			if cerr := out.Close(); copyErr == nil {
+				copyErr = cerr
+			}
+			if copyErr != nil {
+				return copyErr
+			}
+			_ = safeChtimesNoFollow(to, info.ModTime(), info.ModTime())
+			return nil
 		default:
 			return nil
 		}
 		if u, g, ok := fileOwner(info); ok && os.Geteuid() == 0 {
-			os.Lchown(to, u, g)
+			_ = os.Lchown(to, u, g)
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	for i := len(dirs) - 1; i >= 0; i-- {
+		d := dirs[i]
+		_ = safeChtimesNoFollow(d.path, d.mtime, d.mtime)
+		if d.hasOwner {
+			_ = safeChownNoFollow(d.path, d.uid, d.gid)
+		}
+		_ = safeChmodNoFollow(d.path, d.perm)
+	}
+	return nil
 }

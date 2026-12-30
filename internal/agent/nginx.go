@@ -303,12 +303,7 @@ func nginxDumpContext(parent context.Context) (string, error) {
 		return "", errCanceled
 	}
 	bin, conf := "", ""
-	if pid, args := nginxMaster("/proc"); pid > 0 {
-		if self, _ := os.Readlink("/proc/self/ns/mnt"); self != "" {
-			if ns, _ := os.Readlink("/proc/" + strconv.Itoa(pid) + "/ns/mnt"); ns != "" && ns != self {
-				return "", errors.New("nginx 运行在容器里，看不到它的配置")
-			}
-		}
+	if pid, args, ctrOnly := nginxMasterInfo("/proc"); pid > 0 {
 		if exe, err := os.Readlink("/proc/" + strconv.Itoa(pid) + "/exe"); err == nil {
 			bin = strings.TrimSuffix(exe, " (deleted)")
 		}
@@ -317,6 +312,8 @@ func nginxDumpContext(parent context.Context) (string, error) {
 				conf = args[i+1]
 			}
 		}
+	} else if ctrOnly {
+		return "", errors.New("nginx 运行在容器里，看不到它的配置")
 	}
 	if bin == "" {
 		for _, p := range []string{"nginx", "/usr/sbin/nginx", "/usr/local/sbin/nginx", "/usr/local/nginx/sbin/nginx", "/usr/local/openresty/nginx/sbin/nginx"} {
@@ -363,11 +360,23 @@ func nginxDumpContext(parent context.Context) (string, error) {
 	return stdout.String(), nil
 }
 
-// nginxMaster 找 root 运行的 nginx master 进程：cmdline 为「nginx: master process 原命令行」。
+// nginxMaster 找与宿主机同挂载命名空间、以 root 运行的 nginx master 进程：cmdline 为「nginx: master process 原命令行」。
 func nginxMaster(proc string) (int, []string) {
+	pid, args, _ := nginxMasterInfo(proc)
+	return pid, args
+}
+
+// nginxMasterInfo 扫描 proc 优先返回宿主机同挂载命名空间的 root nginx master；
+// 若跳过异挂载命名空间（容器）进程后未找到宿主机实例，则 containerOnly 返回 true。
+func nginxMasterInfo(proc string) (pid int, args []string, containerOnly bool) {
+	hostNS, _ := os.Readlink(filepath.Join(proc, "self", "ns", "mnt"))
+	if hostNS == "" {
+		hostNS, _ = os.Readlink(filepath.Join(proc, "1", "ns", "mnt"))
+	}
 	ents, _ := os.ReadDir(proc)
+	sawContainer := false
 	for _, e := range ents {
-		pid, err := strconv.Atoi(e.Name())
+		p, err := strconv.Atoi(e.Name())
 		if err != nil {
 			continue
 		}
@@ -378,6 +387,12 @@ func nginxMaster(proc string) (int, []string) {
 		}
 		cl := strings.TrimRight(strings.ReplaceAll(string(b), "\x00", " "), " ")
 		if rest, ok := strings.CutPrefix(cl, "nginx: master process "); ok {
+			if hostNS != "" {
+				if ns, _ := os.Readlink(filepath.Join(dir, "ns", "mnt")); ns != "" && ns != hostNS {
+					sawContainer = true
+					continue
+				}
+			}
 			st, stErr := os.ReadFile(filepath.Join(dir, "status"))
 			if stErr == nil {
 				if uid, ok := procStatusUID(string(st)); !ok || uid != 0 {
@@ -391,10 +406,10 @@ func nginxMaster(proc string) (int, []string) {
 					continue
 				}
 			}
-			return pid, strings.Fields(rest)
+			return p, strings.Fields(rest), false
 		}
 	}
-	return 0, nil
+	return 0, nil, sawContainer
 }
 
 func procStatusUID(status string) (int, bool) {

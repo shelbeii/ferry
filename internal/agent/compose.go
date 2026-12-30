@@ -21,13 +21,28 @@ import (
 // verifyComposeStage 校验所有 type: compose 应用的 compose 配置包 SHA256。
 // （本地构建服务的镜像计划与层已在 verifyDockerStage 中统一校验并转正缓存。）
 func (a *Agent) verifyComposeStage(stage string, apps []proto.AppSpec, rels map[string]proto.ReleaseSpec) error {
+	var stageRoot *os.Root
+	defer func() {
+		if stageRoot != nil {
+			_ = stageRoot.Close()
+		}
+	}()
 	for _, s := range apps {
 		r := rels[s.Name]
 		if r.Compose == nil {
 			continue
 		}
-		p := filepath.Join(stage, r.Compose.Bundle)
-		got, _, err := zipx.FileSHA256(p)
+		if !reSafe.MatchString(r.Compose.Bundle) || !zipx.IsSHA256(r.Compose.BundleSHA256) {
+			return fmt.Errorf("%s：Compose 配置包信息无效", s.Name)
+		}
+		if stageRoot == nil {
+			var err error
+			stageRoot, err = safeOpenRoot(stage)
+			if err != nil {
+				return fmt.Errorf("%s：打开上传目录失败：%w", s.Name, err)
+			}
+		}
+		got, _, err := hashStageRegularNoFollow(stageRoot, r.Compose.Bundle)
 		if err != nil || got != r.Compose.BundleSHA256 {
 			return fmt.Errorf("%s：Compose 配置包 %s 校验失败", s.Name, r.Compose.Bundle)
 		}
@@ -35,7 +50,34 @@ func (a *Agent) verifyComposeStage(stage string, apps []proto.AppSpec, rels map[
 	return nil
 }
 
-var composeEnvFileEscapes = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "$", `\$`)
+var (
+	composeEnvFileEscapes = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "$", `\$`)
+	reComposeEnvKey       = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+)
+
+func isReservedComposeBuiltinEnv(k string) bool {
+	switch k {
+	case "data", "shared", "running", "FERRY_DATA_DIR", "FERRY_RUNNING_DIR", "FERRY_APP_DIR":
+		return true
+	}
+	return strings.HasPrefix(k, "FERRY_")
+}
+
+// validateComposeEnv 校验 Compose 插值环境变量的键名与值，防止换行注入、控制字符及覆盖 Ferry 内置路径变量。
+func validateComposeEnv(env map[string]string) error {
+	for k, v := range env {
+		if !reComposeEnvKey.MatchString(k) {
+			return fmt.Errorf("Compose 环境变量名无效：%q", k)
+		}
+		if isReservedComposeBuiltinEnv(k) {
+			return fmt.Errorf("Compose 环境变量 %q 为 Ferry 内置保留变量，不允许覆盖", k)
+		}
+		if strings.ContainsAny(v, "\r\n\x00") {
+			return fmt.Errorf("Compose 环境变量 %q 的值不能包含换行符或空字符", k)
+		}
+	}
+	return nil
+}
 
 // composeRuntimeEnvContent 生成供 Compose env_file 使用的双引号转义 KEY="VALUE" 行。
 // Docker Compose 的 env_file 默认按 dotenv 解析并展开未转义的 $VAR、去除无引号首尾空格；
@@ -53,13 +95,24 @@ func composeRuntimeEnvContent(values proto.AppSecretValues) ([]byte, []string) {
 	return []byte(b.String()), names
 }
 
-// composeInterpolationEnvContent 生成供 docker compose --env-file 使用的环境变量文件（将 $ 转义为 $$，避免误插值）。
-func composeInterpolationEnvContent(builtins, env map[string]string) []byte {
+// composeInterpolationEnvContent 生成供 docker compose --env-file 使用的环境变量文件：
+// 先校验键名/保留键/换行字符，再统一采用双引号 dotenv 安全序列化（转义 \、"、$），
+// 防止行内 # 注释截断、首尾空格丢失、未闭合引号报错、换行注入与覆盖内置路径变量。
+func composeInterpolationEnvContent(builtins, env map[string]string) ([]byte, error) {
+	if err := validateComposeEnv(env); err != nil {
+		return nil, err
+	}
 	merged := map[string]string{}
-	for k, v := range builtins {
+	for k, v := range env {
 		merged[k] = v
 	}
-	for k, v := range env {
+	for k, v := range builtins {
+		if !reComposeEnvKey.MatchString(k) {
+			return nil, fmt.Errorf("内置 Compose 环境变量名无效：%q", k)
+		}
+		if strings.ContainsAny(v, "\r\n\x00") {
+			return nil, fmt.Errorf("内置 Compose 环境变量 %q 包含非法字符", k)
+		}
 		merged[k] = v
 	}
 	keys := make([]string, 0, len(merged))
@@ -69,10 +122,9 @@ func composeInterpolationEnvContent(builtins, env map[string]string) []byte {
 	sort.Strings(keys)
 	var b strings.Builder
 	for _, k := range keys {
-		escaped := strings.ReplaceAll(merged[k], "$", "$$")
-		fmt.Fprintf(&b, "%s=%s\n", k, escaped)
+		fmt.Fprintf(&b, "%s=\"%s\"\n", k, composeEnvFileEscapes.Replace(merged[k]))
 	}
-	return []byte(b.String())
+	return []byte(b.String()), nil
 }
 
 // composeOverrideYAML 渲染 .ferry-compose.yaml 覆盖文件：
@@ -255,7 +307,10 @@ func (a *Agent) placeComposeRelease(s *proto.AppSpec, rel proto.ReleaseSpec, sta
 		"FERRY_RUNNING_DIR": runningSlash,
 		"FERRY_APP_DIR":     appSlash,
 	}
-	envBytes := composeInterpolationEnvContent(builtins, s.Compose.Env)
+	envBytes, err := composeInterpolationEnvContent(builtins, s.Compose.Env)
+	if err != nil {
+		return nil, fmt.Errorf("生成 %s 失败：%w", proto.ComposeEnvFile, err)
+	}
 	if err := os.WriteFile(filepath.Join(tmp, proto.ComposeEnvFile), envBytes, 0o600); err != nil {
 		return nil, fmt.Errorf("写入 %s 失败：%w", proto.ComposeEnvFile, err)
 	}
@@ -321,9 +376,13 @@ func (a *Agent) placeComposeRelease(s *proto.AppSpec, rel proto.ReleaseSpec, sta
 				}
 			}
 		case proto.DockerPullNever:
-			cmd := buildComposeCommand(s.Compose, tmp) + " config --images 2>&1"
-			out, err := a.Sys.Shell(cmd, 30*time.Second)
+			baseCmd := buildComposeCommand(s.Compose, tmp)
+			// 隔离 stderr，避免 Compose v2.25+ 的 WARN（如废弃 version 字段提示）混入 stdout 被误当作镜像名。
+			out, err := a.Sys.Shell(baseCmd+" config --images 2>/dev/null", 30*time.Second)
 			if err != nil {
+				if diagOut, _ := a.Sys.Shell(baseCmd+" config --images 2>&1", 15*time.Second); strings.TrimSpace(diagOut) != "" {
+					out = diagOut
+				}
 				return nil, fmt.Errorf("读取 Compose 镜像列表失败：%s", shortDockerErr(out, err))
 			}
 			for _, imgRef := range splitLines(out) {

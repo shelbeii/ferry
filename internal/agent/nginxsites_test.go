@@ -87,7 +87,11 @@ func TestHostedNginxValidationFailureKeepsSite(t *testing.T) {
 	before, _ := os.ReadFile(file)
 	os.MkdirAll(a.verMetaDir(s.Name, id2), 0o755)
 	os.WriteFile(a.verFile(s.Name, id2, "nginx.conf"), []byte(ManagedMarker+"\nbroken;"), 0o644)
-	f.shellFail[nginxCheckCommand(in.Hosting)+" 2>&1"] = true
+	wantCheck, err := nginxDropPrivCommand(in.User, nginxCheckCommand(in.Hosting))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.shellFail[wantCheck+" 2>&1"] = true
 	if err := a.publishNginxSite(&s, id2); err == nil {
 		t.Fatal("校验失败不能发布")
 	}
@@ -97,7 +101,7 @@ func TestHostedNginxValidationFailureKeepsSite(t *testing.T) {
 }
 
 func TestHostedNginxUnitAllowsFutureWebPorts(t *testing.T) {
-	u := swUnitText(&proto.SoftwarePlan{Name: "edge", User: "nginx", Ports: []int{8081}, Hosting: &proto.NginxHosting{}})
+	u := (&Agent{req: &proto.Request{FerryDir: "/usr/local/lib/ferry"}}).swUnitText(&proto.SoftwarePlan{Name: "edge", User: "nginx", Ports: []int{8081}, Hosting: &proto.NginxHosting{}})
 	if !strings.Contains(u, "ExecReload=/bin/kill -HUP $MAINPID") || !strings.Contains(u, "AmbientCapabilities=CAP_NET_BIND_SERVICE") {
 		t.Fatal("共享实例应允许后续站点监听 80、443，并支持重新加载")
 	}

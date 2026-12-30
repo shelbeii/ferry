@@ -36,12 +36,12 @@ func sortLogFiles(files []proto.LogFile) {
 // hasGlob 路径里有通配符。
 func hasGlob(p string) bool { return strings.ContainsAny(p, "*?[") }
 
-// newestGlob 绝对路径通配符匹配到的、最近修改的普通文件；没有返回空。
+// newestGlob 绝对路径通配符匹配到的、最近修改的普通文件（跳过符号链接，与 listFiles/openRegular 保持一致）；没有返回空。
 func newestGlob(pattern string) string {
 	ms, _ := filepath.Glob(pattern)
 	best, bestT := "", int64(0)
 	for _, m := range ms {
-		fi, err := os.Stat(m)
+		fi, err := os.Lstat(m)
 		if err != nil || !fi.Mode().IsRegular() || isAppSecretsFile(m) {
 			continue
 		}
@@ -116,17 +116,36 @@ func (src *logSource) match(pattern string) []proto.LogFile {
 	}
 	var out []proto.LogFile
 	if src.Base != "" {
+		var root *os.Root
+		if realBase, err := filepath.EvalSymlinks(src.Base); err == nil {
+			if r, oerr := os.OpenRoot(realBase); oerr == nil {
+				root = r
+				defer root.Close()
+			}
+		}
 		ms, _ := filepath.Glob(filepath.Join(src.Base, filepath.FromSlash(pattern)))
 		for _, m := range ms {
-			fi, err := os.Stat(m)
-			if err != nil || !fi.Mode().IsRegular() || isAppSecretsFile(m) {
+			if isAppSecretsFile(m) {
 				continue
 			}
 			rel, err := filepath.Rel(src.Base, m)
 			if err != nil {
 				continue
 			}
-			out = append(out, proto.LogFile{Path: filepath.ToSlash(rel), Size: fi.Size(), MTime: fi.ModTime()})
+			relSlash := filepath.ToSlash(rel)
+			if relSlash == "" || relSlash == "." || relSlash == ".." || strings.HasPrefix(relSlash, "../") {
+				continue
+			}
+			var fi os.FileInfo
+			if root != nil {
+				fi, err = root.Lstat(relSlash)
+			} else {
+				fi, err = os.Lstat(m)
+			}
+			if err != nil || !fi.Mode().IsRegular() {
+				continue
+			}
+			out = append(out, proto.LogFile{Path: relSlash, Size: fi.Size(), MTime: fi.ModTime()})
 		}
 	} else {
 		for _, f := range src.Files {
@@ -343,6 +362,34 @@ func (src *logSource) tail(file string, n, around int) (proto.LogText, error) {
 	return src.tailAt(file, n, around, 0, nil)
 }
 
+// unwrapOSFile 解包 ctxReader 等外层包装，取回底层 *os.File 以便常驻 agent 模式下保留 O(1) Seek/ReadAt。
+func unwrapOSFile(r io.Reader) (*os.File, bool) {
+	for r != nil {
+		if f, ok := r.(*os.File); ok {
+			return f, true
+		}
+		if u, ok := r.(interface{ Unwrap() io.Reader }); ok {
+			r = u.Unwrap()
+			continue
+		}
+		return nil, false
+	}
+	return nil, false
+}
+
+// cancelCheckReader 在每次 Read 前检查取消信号，确保基于 io.SectionReader 的局部读取也可及时中止。
+type cancelCheckReader struct {
+	r        io.Reader
+	canceled func() bool
+}
+
+func (c cancelCheckReader) Read(p []byte) (int, error) {
+	if c.canceled != nil && c.canceled() {
+		return 0, errCanceled
+	}
+	return c.r.Read(p)
+}
+
 // tailAt 支持按字节偏移（aroundOff > 0）O(1) Seek 定位上下文，压缩文件或未提供偏移时回退按行号或尾部读取。
 func (src *logSource) tailAt(file string, n, around int, aroundOff int64, canceled func() bool) (proto.LogText, error) {
 	files := src.match(file)
@@ -360,18 +407,30 @@ func (src *logSource) tailAt(file string, n, around int, aroundOff int64, cancel
 			return errCanceled
 		}
 		found = true
-		switch f, ok := r.(*os.File); {
+		f, ok := unwrapOSFile(r)
+		switch {
 		case ok && aroundOff > 0:
-			text = aroundOffsetFile(f, aroundOff, n, around)
+			var err error
+			text, err = aroundOffsetFileCancel(f, aroundOff, n, around, canceled)
+			if err != nil {
+				return err
+			}
 		case around > 0:
 			text = aroundLinesCancel(r, around, n/2, canceled)
 			if canceled != nil && canceled() {
 				return errCanceled
 			}
 		case ok: // 没压缩的文件：从末尾往前读，大文件不用从头读
-			text = tailOpenFile(f, n)
+			var err error
+			text, err = tailOpenFileCancel(f, n, canceled)
+			if err != nil {
+				return err
+			}
 		default:
 			text = tailLines(r, n)
+			if canceled != nil && canceled() {
+				return errCanceled
+			}
 		}
 		return nil
 	})
@@ -387,20 +446,47 @@ func (src *logSource) tailAt(file string, n, around int, aroundOff int64, cancel
 
 // tailOpenFile 普通文件的最后 n 行：从末尾一块一块往前读，数够 n 个换行就停（单行特别长时最多往前读 64MB）。
 func tailOpenFile(f *os.File, n int) proto.LogText {
+	text, _ := tailOpenFileCancel(f, n, nil)
+	return text
+}
+
+func tailOpenFileCancel(f *os.File, n int, canceled func() bool) (proto.LogText, error) {
 	st, err := f.Stat()
 	if err != nil {
-		return tailLines(f, n)
+		var r io.Reader = f
+		if canceled != nil {
+			r = cancelCheckReader{r: f, canceled: canceled}
+		}
+		text := tailLines(r, n)
+		if canceled != nil && canceled() {
+			return proto.LogText{}, errCanceled
+		}
+		return text, nil
 	}
-	size := st.Size()
-	return tailEnd(f, size, n)
+	return tailEndCancel(f, st.Size(), n, canceled)
 }
 
 func tailEnd(f io.ReaderAt, size int64, n int) proto.LogText {
+	text, _ := tailEndCancel(f, size, n, nil)
+	return text
+}
+
+func tailEndCancel(f io.ReaderAt, size int64, n int, canceled func() bool) (proto.LogText, error) {
 	const chunk = 64 << 10
 	const maxBack = 64 << 20
 	off, nl := size, 0
 	buf := make([]byte, chunk)
+	wrapSection := func(start, length int64) io.Reader {
+		var sr io.Reader = io.NewSectionReader(f, start, length)
+		if canceled != nil {
+			sr = cancelCheckReader{r: sr, canceled: canceled}
+		}
+		return sr
+	}
 	for off > 0 && size-off < maxBack {
+		if canceled != nil && canceled() {
+			return proto.LogText{}, errCanceled
+		}
 		step := min(int64(chunk), off)
 		off -= step
 		b := buf[:step]
@@ -413,42 +499,76 @@ func tailEnd(f io.ReaderAt, size int64, n int) proto.LogText {
 			}
 			if nl++; nl == n {
 				start := off + int64(i) + 1
-				text := tailLines(io.NewSectionReader(f, start, size-start), n)
+				text := tailLines(wrapSection(start, size-start), n)
+				if canceled != nil && canceled() {
+					return proto.LogText{}, errCanceled
+				}
 				text.Truncated = true
-				return text
+				return text, nil
 			}
 		}
 	}
-	text := tailLines(io.NewSectionReader(f, off, size-off), n)
+	if canceled != nil && canceled() {
+		return proto.LogText{}, errCanceled
+	}
+	text := tailLines(wrapSection(off, size-off), n)
+	if canceled != nil && canceled() {
+		return proto.LogText{}, errCanceled
+	}
 	if off > 0 { // 往前读到上限还没数够：第一行不完整
 		if !text.Truncated && len(text.Lines) > 0 {
 			text.Lines = text.Lines[1:]
 		}
 		text.Truncated = true
 	}
-	return text
+	return text, nil
 }
 
 // aroundOffsetFile 按字节偏移 O(1) 读取普通日志文件的前后上下文；如同时已知行号 around，会推算精确 First 行号。
 func aroundOffsetFile(f *os.File, offset int64, n, around int) proto.LogText {
+	text, _ := aroundOffsetFileCancel(f, offset, n, around, nil)
+	return text
+}
+
+func aroundOffsetFileCancel(f *os.File, offset int64, n, around int, canceled func() bool) (proto.LogText, error) {
 	st, err := f.Stat()
 	if err != nil {
 		if around > 0 {
-			return aroundLines(f, around, n/2)
+			text := aroundLinesCancel(f, around, n/2, canceled)
+			if canceled != nil && canceled() {
+				return proto.LogText{}, errCanceled
+			}
+			return text, nil
 		}
-		return tailLines(f, n)
+		var r io.Reader = f
+		if canceled != nil {
+			r = cancelCheckReader{r: f, canceled: canceled}
+		}
+		text := tailLines(r, n)
+		if canceled != nil && canceled() {
+			return proto.LogText{}, errCanceled
+		}
+		return text, nil
 	}
-	text := aroundOffset(f, st.Size(), offset, n)
+	text, err := aroundOffsetCancel(f, st.Size(), offset, n, canceled)
+	if err != nil {
+		return proto.LogText{}, err
+	}
 	if around > 0 && text.Highlight > 0 && text.First == 0 {
 		text.First = max(1, around-(text.Highlight-1))
 	}
-	return text
+	return text, nil
 }
 
 // aroundOffset 从 offset 向前块读凑出 half 行，再向后读取目标行及后续 half 行，全过程仅访问 offset 附近局部字节。
 func aroundOffset(f io.ReaderAt, size, offset int64, n int) proto.LogText {
+	text, _ := aroundOffsetCancel(f, size, offset, n, nil)
+	return text
+}
+
+func aroundOffsetCancel(f io.ReaderAt, size, offset int64, n int, canceled func() bool) (proto.LogText, error) {
 	if size <= 0 {
-		return proto.LogText{Lines: []string{}}
+		return proto.LogText{Lines: []string{}}, nil
 	}
 	half := max(n/2, 20)
 	if offset < 0 {
@@ -466,6 +586,9 @@ func aroundOffset(f io.ReaderAt, size, offset int64, n int) proto.LogText {
 	nl := 0
 	buf := make([]byte, chunk)
 	for off > 0 && offset-off < maxBack {
+		if canceled != nil && canceled() {
+			return proto.LogText{}, errCanceled
+		}
 		step := min(int64(chunk), off)
 		off -= step
 		b := buf[:step]
@@ -491,7 +614,14 @@ func aroundOffset(f io.ReaderAt, size, offset int64, n int) proto.LogText {
 	}
 
 foundStart:
-	lr := newLineReader(io.NewSectionReader(f, start, size-start))
+	if canceled != nil && canceled() {
+		return proto.LogText{}, errCanceled
+	}
+	var sr io.Reader = io.NewSectionReader(f, start, size-start)
+	if canceled != nil {
+		sr = cancelCheckReader{r: sr, canceled: canceled}
+	}
+	lr := newLineReader(sr)
 	if skipFirstPartial {
 		lr.next()
 	}
@@ -500,6 +630,9 @@ foundStart:
 	after := 0
 	maxTotal := half*2 + 2
 	for len(out) < maxTotal {
+		if canceled != nil && canceled() {
+			return proto.LogText{}, errCanceled
+		}
 		line, lineRelOff, ok := lr.next()
 		if !ok {
 			break
@@ -516,6 +649,9 @@ foundStart:
 			}
 		}
 	}
+	if canceled != nil && canceled() {
+		return proto.LogText{}, errCanceled
+	}
 	if out == nil {
 		out = []string{}
 	}
@@ -523,7 +659,7 @@ foundStart:
 	if start == 0 && !skipFirstPartial && len(out) > 0 {
 		first = 1
 	}
-	return proto.LogText{Lines: out, Truncated: start > 0, First: first, Highlight: highlight}
+	return proto.LogText{Lines: out, Truncated: start > 0, First: first, Highlight: highlight}, nil
 }
 
 // aroundLines 第 line 行前后各 half 行（单行过长时截断）。

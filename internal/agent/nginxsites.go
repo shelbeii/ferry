@@ -1,9 +1,7 @@
 package agent
 
 import (
-	"crypto/rand"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -40,24 +38,131 @@ func (a *Agent) hostingInstance(s *proto.AppSpec) (*proto.SoftwareInstance, erro
 	if in.Kind != "nginx" || in.Hosting == nil {
 		return nil, fmt.Errorf("%s 不是支持托管站点的独立 nginx 实例", s.NginxInstance)
 	}
-	h := in.Hosting
-	if !h.System && (!hostingPathWithin(in.Dir, h.Config) || !hostingPathWithin(in.Dir, h.Sites) || strings.TrimSuffix(h.Prefix, "/") != in.Dir || !filepath.IsAbs(h.Binary)) {
-		return nil, errors.New("nginx 实例的托管路径记录无效")
+	if err := validateHostingPaths(in); err != nil {
+		return nil, err
 	}
-	if !h.System {
-		if _, err := os.Lstat(h.Sites); err == nil {
-			if _, _, _, err := resolveConfigWithinRoots(h.Sites, []string{in.Dir}); err != nil {
-				return nil, errors.New("nginx 站点配置目录存在越界符号链接")
-			}
-		}
-	}
-	if h.System && s.NginxInstance != proto.SystemNginxInstance {
+	if in.Hosting.System && s.NginxInstance != proto.SystemNginxInstance {
 		return nil, errors.New("软件安装记录不能冒充系统 nginx 实例")
 	}
 	if !isRunning(a.Sys.UnitProps(in.Unit)) {
 		return nil, fmt.Errorf("nginx 实例 %s 未运行，请先在软件中启动它", in.Name)
 	}
 	return in, nil
+}
+
+// validateHostingPaths 校验非系统托管 Nginx 实例的路径记录均在 in.Dir 之内且 sites 目录不存在越界符号链接。
+func validateHostingPaths(in *proto.SoftwareInstance) error {
+	if in == nil || in.Hosting == nil {
+		return errors.New("nginx 实例托管信息为空")
+	}
+	h := in.Hosting
+	if !h.System {
+		if !hostingPathWithin(in.Dir, h.Config) || !hostingPathWithin(in.Dir, h.Sites) || strings.TrimSuffix(h.Prefix, "/") != in.Dir || !filepath.IsAbs(h.Binary) {
+			return errors.New("nginx 实例的托管路径记录无效")
+		}
+		if _, err := os.Lstat(h.Sites); err == nil {
+			if _, _, _, err := resolveConfigWithinRoots(h.Sites, []string{in.Dir}); err != nil {
+				return errors.New("nginx 站点配置目录存在越界符号链接")
+			}
+		}
+	}
+	return nil
+}
+
+// openHostingSitesRoot 必须在持有 nginx 实例锁之后调用：
+// 校验托管路径边界（非系统实例逐级无软链创建 sites 目录），返回锁定在 sites 目录内的 *os.Root。
+func openHostingSitesRoot(in *proto.SoftwareInstance, create bool) (*os.Root, error) {
+	if err := validateHostingPaths(in); err != nil {
+		return nil, err
+	}
+	if in.Hosting.System {
+		if create {
+			if err := os.MkdirAll(in.Hosting.Sites, 0o755); err != nil {
+				return nil, err
+			}
+		}
+		return os.OpenRoot(in.Hosting.Sites)
+	}
+	rel, err := filepath.Rel(in.Dir, in.Hosting.Sites)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return nil, errors.New("nginx 站点配置目录不在实例目录内")
+	}
+	relSlash := filepath.ToSlash(rel)
+	if create {
+		if err := os.MkdirAll(in.Dir, 0o755); err != nil {
+			return nil, err
+		}
+	}
+	dirRoot, err := safeOpenRoot(in.Dir)
+	if err != nil {
+		if !create && os.IsNotExist(err) {
+			return nil, err
+		}
+		return nil, errors.New("nginx 实例目录存在不可信符号链接")
+	}
+	defer dirRoot.Close()
+	if create {
+		if err := safeRootEnsureDir(dirRoot, relSlash, 0o755, -1, -1, false); err != nil {
+			return nil, fmt.Errorf("准备 nginx 站点配置目录失败：%w", err)
+		}
+	} else {
+		st, err := safeRootNoSymlinkChain(dirRoot, relSlash, false)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil, err
+			}
+			return nil, fmt.Errorf("nginx 站点配置目录存在越界符号链接：%w", err)
+		}
+		if !st.IsDir() {
+			return nil, errors.New("nginx 站点配置目录不是真实目录")
+		}
+	}
+	return safeOpenSubRoot(dirRoot, relSlash)
+}
+
+func readHostingSiteFile(sitesRoot *os.Root, base string) ([]byte, error) {
+	st, err := sitesRoot.Lstat(base)
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, errors.New("站点配置路径不是普通文件，拒绝操作")
+	}
+	f, _, err := openNoFollowInRoot(sitesRoot, base)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(io.LimitReader(f, 4<<20))
+}
+
+func writeHostingSiteFile(sitesRoot *os.Root, base string, data []byte) error {
+	if st, err := sitesRoot.Lstat(base); err == nil {
+		if !st.Mode().IsRegular() {
+			return errors.New("站点配置路径不是普通文件，拒绝覆盖")
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	return safeRootWriteFile(sitesRoot, base, data, 0o644, -1, -1)
+}
+
+func removeHostingSiteFile(sitesRoot *os.Root, base string) error {
+	st, err := sitesRoot.Lstat(base)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if !st.Mode().IsRegular() {
+		return errors.New("站点配置路径不是普通文件，拒绝删除")
+	}
+	err = sitesRoot.Remove(base)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	return err
 }
 func hostingPathWithin(dir, p string) bool {
 	if inDir(dir, p) {
@@ -73,10 +178,14 @@ func (a *Agent) nginxSitePath(s *proto.AppSpec, in *proto.SoftwareInstance) stri
 }
 
 func (a *Agent) publishNginxSite(s *proto.AppSpec, id string) error {
-	return a.publishNginxSiteMode(s, id, true)
+	return a.publishNginxSiteOpts(s, id, true, true)
 }
 
 func (a *Agent) publishNginxSiteMode(s *proto.AppSpec, id string, saveRuntime bool) error {
+	return a.publishNginxSiteOpts(s, id, saveRuntime, true)
+}
+
+func (a *Agent) publishNginxSiteOpts(s *proto.AppSpec, id string, saveRuntime, runTLSAfterStart bool) error {
 	in, err := a.hostingInstance(s)
 	if err != nil {
 		return err
@@ -92,70 +201,12 @@ func (a *Agent) publishNginxSiteMode(s *proto.AppSpec, id string, saveRuntime bo
 	if binding.Instance != "" && binding.Instance != in.Name && exists(binding.File) {
 		return errors.New("此站点还在另一个 nginx 实例中启用，请先在原配置下停止站点，再切换实例")
 	}
-	if err := os.MkdirAll(in.Hosting.Sites, 0o755); err != nil {
-		return err
-	}
-	if !in.Hosting.System {
-		if _, _, _, err := resolveConfigWithinRoots(in.Hosting.Sites, []string{in.Dir}); err != nil {
-			return errors.New("nginx 站点配置目录存在越界符号链接")
-		}
-	}
-	sitesRoot, err := os.OpenRoot(in.Hosting.Sites)
+	sitesRoot, err := openHostingSitesRoot(in, true)
 	if err != nil {
 		return err
 	}
 	defer sitesRoot.Close()
-	writeSiteFile := func(data []byte) error {
-		var tok [8]byte
-		if _, err := rand.Read(tok[:]); err != nil {
-			return err
-		}
-		tmpName := ".ferry-site-" + hex.EncodeToString(tok[:])
-		f, err := sitesRoot.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
-		if err != nil {
-			return err
-		}
-		if _, err := f.Write(data); err != nil {
-			f.Close()
-			_ = sitesRoot.Remove(tmpName)
-			return err
-		}
-		if err := f.Chmod(0o644); err != nil {
-			f.Close()
-			_ = sitesRoot.Remove(tmpName)
-			return err
-		}
-		if err := f.Sync(); err != nil {
-			f.Close()
-			_ = sitesRoot.Remove(tmpName)
-			return err
-		}
-		if err := f.Close(); err != nil {
-			_ = sitesRoot.Remove(tmpName)
-			return err
-		}
-		if err := sitesRoot.Rename(tmpName, base); err != nil {
-			_ = sitesRoot.Remove(tmpName)
-			return err
-		}
-		return nil
-	}
-	var before []byte
-	var readErr error
-	if st, lerr := sitesRoot.Lstat(base); lerr == nil {
-		if !st.Mode().IsRegular() {
-			return errors.New("站点配置路径不是普通文件，拒绝覆盖")
-		}
-		bf, oerr := sitesRoot.Open(base)
-		if oerr != nil {
-			readErr = oerr
-		} else {
-			before, readErr = io.ReadAll(io.LimitReader(bf, 4<<20))
-			bf.Close()
-		}
-	} else {
-		readErr = lerr
-	}
+	before, readErr := readHostingSiteFile(sitesRoot, base)
 	if readErr != nil && !os.IsNotExist(readErr) {
 		return readErr
 	}
@@ -166,7 +217,7 @@ func (a *Agent) publishNginxSiteMode(s *proto.AppSpec, id string, saveRuntime bo
 		if os.IsNotExist(readErr) {
 			return nil
 		}
-		if err := sitesRoot.Remove(base); err != nil && !os.IsNotExist(err) {
+		if err := removeHostingSiteFile(sitesRoot, base); err != nil {
 			return err
 		}
 	} else {
@@ -197,20 +248,20 @@ func (a *Agent) publishNginxSiteMode(s *proto.AppSpec, id string, saveRuntime bo
 		if s.TLS != nil {
 			copy := *s
 			copy.Unit = in.Unit
-			copy.User = in.User
+			copy.User = a.hostingCertUser(in)
 			if err := a.tlsPrepare(&copy); err != nil {
 				return err
 			}
 		}
-		if err := writeSiteFile(conf); err != nil {
+		if err := writeHostingSiteFile(sitesRoot, base, conf); err != nil {
 			return err
 		}
 	}
 	revert := func() {
 		if readErr == nil {
-			_ = writeSiteFile(before)
+			_ = writeHostingSiteFile(sitesRoot, base, before)
 		} else {
-			_ = sitesRoot.Remove(base)
+			_ = removeHostingSiteFile(sitesRoot, base)
 		}
 	}
 	if err := a.checkHostingNginx(in); err != nil {
@@ -242,10 +293,10 @@ func (a *Agent) publishNginxSiteMode(s *proto.AppSpec, id string, saveRuntime bo
 			return rollbackLive(err)
 		}
 		os.Remove(filepath.Join(a.appMetaDir(s.Name), "site-disabled"))
-		if s.TLS != nil {
+		if s.TLS != nil && runTLSAfterStart {
 			copy := *s
 			copy.Unit = in.Unit
-			copy.User = in.User
+			copy.User = a.hostingCertUser(in)
 			a.tlsAfterStart(&copy)
 		}
 	}
@@ -253,13 +304,114 @@ func (a *Agent) publishNginxSiteMode(s *proto.AppSpec, id string, saveRuntime bo
 	return nil
 }
 
-// nginx -t 会打开日志并测试监听端口。普通 runuser 不继承 systemd 给实例的
-// CAP_NET_BIND_SERVICE，因而会把正常监听 80/443（或 81）的实例误判为配置错误。
-// 和软件配置编辑中的检查一致，由 root agent 校验所选实例，实际重载仍由原服务执行。
-func (a *Agent) checkHostingNginx(in *proto.SoftwareInstance) error {
-	out, err := a.Sys.Shell(nginxCheckCommand(in.Hosting)+" 2>&1", 15*time.Second)
+// systemNginxMasterUser 读取系统 nginx systemd 单元的 User= 属性，区分 root master 与非 root master。
+func (a *Agent) systemNginxMasterUser(unit string) (string, bool) {
+	if unit == "" {
+		unit = "nginx.service"
+	}
+	cmd := "systemctl show " + unit + " -p LoadState -p ExecStart -p User --no-pager"
+	if unit != "nginx.service" {
+		cmd = "systemctl show " + shellQuote(unit) + " -p LoadState -p ExecStart -p User --no-pager"
+	}
+	out, err := a.Sys.Shell(cmd, 5*time.Second)
 	if err != nil {
-		return fmt.Errorf("%w %s", err, strings.TrimSpace(out))
+		return "", false
+	}
+	_, user, known := parseSystemctlNginxShow(out)
+	return user, known
+}
+
+// hostingCertUser 返回托管/系统 Nginx 读取 TLS 证书私钥所需的属组对应用户：
+//   - 非系统托管实例：master 以 in.User 运行，证书属组归 in.User；
+//   - 系统 nginx.service：仅当 systemd User= 为空/root/0（root master）时保持 root:root 最小权限，
+//     若系统 nginx.service 配置了非 root User=，则返回该非 root 用户以便 master 能读取证书私钥。
+func (a *Agent) hostingCertUser(in *proto.SoftwareInstance) string {
+	if in == nil {
+		return "root"
+	}
+	if in.Hosting == nil || !in.Hosting.System {
+		return in.User
+	}
+	masterUser, known := a.systemNginxMasterUser(in.Unit)
+	if known {
+		if masterUser == "" || masterUser == "root" || masterUser == "0" {
+			return "root"
+		}
+		if in.User != "" && in.User != "root" && in.User != "0" {
+			return in.User
+		}
+		return masterUser
+	}
+	if in.User != "" && in.User != "root" && in.User != "0" {
+		return in.User
+	}
+	return "root"
+}
+
+// hostingCheckCommand 校验托管/系统 Nginx 二进制属主链并按其实际运行身份构造降权后的 nginx -t 命令：
+// 托管非 root 实例与配置了非 root User= 的系统 nginx.service 统一经 setpriv(+CAP_NET_BIND_SERVICE)/runuser/su 降权校验，
+// 绝不以 UID 0 解析用户可写配置，杜绝 load_module 本地提权。
+func (a *Agent) hostingCheckCommand(in *proto.SoftwareInstance) (string, error) {
+	cmd, _, _, err := a.hostingCheckTarget(in)
+	return cmd, err
+}
+
+func (a *Agent) hostingCheckTarget(in *proto.SoftwareInstance) (cmd, runUser, bin string, err error) {
+	if in == nil || in.Hosting == nil {
+		return "", "", "", errors.New("nginx 实例托管信息为空")
+	}
+	h := *in.Hosting
+	if isRealSystem(a.Sys) {
+		realBin, checkErr := resolveRootOwnedExec(h.Binary)
+		if checkErr != nil {
+			return "", "", "", fmt.Errorf("拒绝以 root 执行不可信的 nginx 程序 %s：%w", h.Binary, checkErr)
+		}
+		h.Binary = realBin
+	}
+	if h.System {
+		masterUser, known := a.systemNginxMasterUser(in.Unit)
+		if known {
+			runUser = masterUser
+		} else if isRealSystem(a.Sys) {
+			pid := a.Sys.UnitProps(in.Unit).PID
+			if pid <= 0 {
+				return "", "", "", fmt.Errorf("无法确认系统 nginx 服务（%s）运行用户，已拒绝以 root 校验配置", in.Unit)
+			}
+			st, stErr := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "status"))
+			if stErr != nil {
+				return "", "", "", fmt.Errorf("无法确认系统 nginx 进程（PID %d）属主，已拒绝以 root 校验配置", pid)
+			}
+			uid, ok := procStatusUID(string(st))
+			if !ok {
+				return "", "", "", fmt.Errorf("无法解析系统 nginx 进程（PID %d）UID，已拒绝以 root 校验配置", pid)
+			}
+			if uid != 0 {
+				runUser = strconv.Itoa(uid)
+			}
+		}
+	} else {
+		runUser = strings.TrimSpace(in.User)
+		if isRealSystem(a.Sys) && runUser == "" {
+			return "", "", "", fmt.Errorf("托管 nginx 实例 %s 缺少运行用户，已拒绝以 root 校验配置", in.Name)
+		}
+	}
+	cmd, err = nginxDropPrivCommand(runUser, nginxCheckCommand(&h))
+	return cmd, runUser, h.Binary, err
+}
+
+// checkHostingNginx 以与所选 Nginx 实例一致的最小权限校验配置（非 root 实例降权并仅保留 CAP_NET_BIND_SERVICE）。
+func (a *Agent) checkHostingNginx(in *proto.SoftwareInstance) error {
+	cmd, runUser, bin, err := a.hostingCheckTarget(in)
+	if err != nil {
+		return err
+	}
+	out, err := a.Sys.Shell(cmd+" 2>&1", 15*time.Second)
+	if err != nil {
+		msg := strings.TrimSpace(out)
+		if hint := nginxBindPermissionHint(runUser, bin, out); hint != "" {
+			msg += " " + hint
+		}
+		return fmt.Errorf("%w %s", err, msg)
 	}
 	if strings.Contains(out, "conflicting server name") {
 		return errors.New(strings.TrimSpace(out))

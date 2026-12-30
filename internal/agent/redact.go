@@ -3,6 +3,7 @@ package agent
 import (
 	"bytes"
 	"encoding/base64"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -22,6 +23,18 @@ type secretRedactor struct {
 
 // newSecretRedactor 根据密钥键值对构造最长优先匹配替换器。
 func newSecretRedactor(values map[string]string) *secretRedactor {
+	if len(values) == 0 {
+		return nil
+	}
+	list := make([]string, 0, len(values))
+	for _, v := range values {
+		list = append(list, v)
+	}
+	return newSecretRedactorValues(list)
+}
+
+// newSecretRedactorValues 根据一组密钥值（允许同名键在轮换前后的多版本值共存）构造最长优先匹配替换器。
+func newSecretRedactorValues(values []string) *secretRedactor {
 	if len(values) == 0 {
 		return nil
 	}
@@ -102,50 +115,85 @@ func parseAppSecretsData(data []byte, unescapeBacktick bool) map[string]string {
 }
 
 func readSecretsFileForAgent(file string, unescapeBacktick bool) (map[string]string, bool) {
-	fi, err := os.Lstat(file)
+	f, err := safeOpenRegular(file)
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	fi, err := f.Stat()
 	if err != nil || !fi.Mode().IsRegular() {
 		return nil, false
 	}
 	if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
 		return nil, false
 	}
-	b, err := os.ReadFile(file)
+	b, err := io.ReadAll(io.LimitReader(f, 4<<20))
 	if err != nil {
 		return nil, false
 	}
 	return parseAppSecretsData(b, unescapeBacktick), true
 }
 
-// loadAppSecrets 读取应用在指定版本（或当前运行版本）的 Ferry 应用密钥。
-func (a *Agent) loadAppSecrets(s *proto.AppSpec, release string) map[string]string {
+func appSecretsFileMeta(s *proto.AppSpec) (fileName string, unescapeBacktick bool) {
+	if s.Type == proto.TypeCompose {
+		return proto.ComposeRuntimeEnvFile, false
+	}
+	return proto.AppSecretsFile, true
+}
+
+// loadReleaseSecrets 仅读取指定 release 版本自身的 Ferry 应用密钥（供部署/回滚钩子环境变量注入），
+// 绝不跨版本回退读取 running/、其他槽位或请求中的 s.Secrets，防止向无密钥的历史版本误注入新版本密钥。
+func (a *Agent) loadReleaseSecrets(s *proto.AppSpec, release string) map[string]string {
+	if s == nil || release == "" || release == LegacyID {
+		return nil
+	}
+	fileName, unescapeBacktick := appSecretsFileMeta(s)
+	p := filepath.Join(a.releaseDir(s.Name, release), fileName)
+	if m, ok := readSecretsFileForAgent(p, unescapeBacktick); ok {
+		return m
+	}
+	return nil
+}
+
+// loadSecretsForRedaction 收集应用跨版本、双槽位、已安装单元与当前请求中的全部密钥值集合（不按 key 覆盖、不提前 break），
+// 确保密钥轮换后发生部署失败回滚或双槽切换诊断时，新旧密钥值都能被完整脱敏而不泄露明文。
+func (a *Agent) loadSecretsForRedaction(s *proto.AppSpec, releases ...string) []string {
 	if s == nil {
 		return nil
 	}
-	out := map[string]string{}
-	merge := func(m map[string]string) {
-		for k, v := range m {
-			out[k] = v
+	fileName, unescapeBacktick := appSecretsFileMeta(s)
+	var candidates []string
+	for _, release := range releases {
+		if release != "" && release != LegacyID {
+			candidates = append(candidates, filepath.Join(a.releaseDir(s.Name, release), fileName))
 		}
 	}
-	fileName := proto.AppSecretsFile
-	unescapeBacktick := true
-	if s.Type == proto.TypeCompose {
-		fileName = proto.ComposeRuntimeEnvFile
-		unescapeBacktick = false
-	}
-	var candidates []string
-	if release != "" && release != LegacyID {
-		candidates = append(candidates, filepath.Join(a.releaseDir(s.Name, release), fileName))
+	if cur := a.current(s.Name); cur != "" {
+		candidates = append(candidates, filepath.Join(a.releaseDir(s.Name, cur), fileName))
 	}
 	candidates = append(candidates, filepath.Join(a.runningDir(s.Name), fileName))
+	var units []string
+	if s.Unit != "" {
+		units = append(units, s.Unit)
+	}
 	if s.ZD != nil {
 		candidates = append(candidates,
 			filepath.Join(a.slotDir(s.Name, "a"), fileName),
 			filepath.Join(a.slotDir(s.Name, "b"), fileName),
 		)
+		for _, sl := range s.ZD.Slots {
+			if sl.Unit != "" {
+				units = append(units, sl.Unit)
+			}
+		}
 	}
-	if s.Unit != "" {
-		if text, err := os.ReadFile(a.unitPath(s.Unit)); err == nil {
+	seenUnit := map[string]bool{}
+	for _, u := range units {
+		if seenUnit[u] {
+			continue
+		}
+		seenUnit[u] = true
+		if text, err := os.ReadFile(a.unitPath(u)); err == nil {
 			for _, f := range unitValues(string(text), "EnvironmentFile") {
 				f = strings.TrimPrefix(f, "-")
 				if proto.IsAppSecretsPath(f) {
@@ -154,6 +202,7 @@ func (a *Agent) loadAppSecrets(s *proto.AppSpec, release string) map[string]stri
 			}
 		}
 	}
+	var values []string
 	seen := map[string]bool{}
 	for _, p := range candidates {
 		clean := filepath.Clean(p)
@@ -162,19 +211,20 @@ func (a *Agent) loadAppSecrets(s *proto.AppSpec, release string) map[string]stri
 		}
 		seen[clean] = true
 		if m, ok := readSecretsFileForAgent(clean, unescapeBacktick); ok {
-			merge(m)
-			break
+			for _, v := range m {
+				values = append(values, v)
+			}
 		}
 	}
 	if s.Secrets != nil {
-		for k, v := range *s.Secrets {
-			out[k] = v
+		for _, v := range *s.Secrets {
+			values = append(values, v)
 		}
 	}
-	return out
+	return values
 }
 
 // appSecretRedactor 为指定应用构造日志脱敏器。
-func (a *Agent) appSecretRedactor(s *proto.AppSpec, release string) *secretRedactor {
-	return newSecretRedactor(a.loadAppSecrets(s, release))
+func (a *Agent) appSecretRedactor(s *proto.AppSpec, releases ...string) *secretRedactor {
+	return newSecretRedactorValues(a.loadSecretsForRedaction(s, releases...))
 }

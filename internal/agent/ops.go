@@ -41,6 +41,7 @@ func (a *Agent) rollback() int {
 	if err := a.reconcileZD(s); err != nil {
 		return a.result(proto.CodeFailed, err.Error(), nil)
 	}
+	a.applySlot(s)
 	cur := a.current(s.Name)
 	if a.req.ExpectCurrent != nil && cur != *a.req.ExpectCurrent {
 		return a.result(proto.CodeBadInput, "当前版本在确认期间发生变化，请重新确认回滚", nil)
@@ -92,7 +93,8 @@ func (a *Agent) rollback() int {
 		}
 	}
 	nginxRuntime := s.Type == proto.TypeStatic && to != LegacyID && a.loadNginxRuntime(s, to)
-	if s.Type == proto.TypeStatic && to != LegacyID && !nginxRuntime && s.NginxInstance != "" {
+	standaloneTarget := s.Type == proto.TypeStatic && to != LegacyID && !nginxRuntime && a.isStandaloneStaticRelease(s.Name, to)
+	if s.Type == proto.TypeStatic && to != LegacyID && !nginxRuntime && !standaloneTarget && s.NginxInstance != "" {
 		if conf, err := os.ReadFile(a.verFile(s.Name, to, "nginx.conf")); err == nil {
 			for _, server := range parseNginx(string(conf)) {
 				if len(server.listen) > 0 {
@@ -117,6 +119,9 @@ func (a *Agent) rollback() int {
 		if rerr = a.leaveZD(s); rerr == nil {
 			rerr = a.toLegacy(s)
 		}
+	case standaloneTarget && (!servedStatic(s) || a.readSiteBinding(s.Name).Instance != ""):
+		rerr = a.rollbackStaticToStandalone(s, to, cur)
+		a.finishLogArchives(s)
 	case s.Type == proto.TypeStatic && !servedStatic(s):
 		probe, err := a.releaseProbe(s, to)
 		if err != nil {
@@ -171,6 +176,275 @@ func (a *Agent) rollback() int {
 	a.addHistory(e)
 	a.info(proto.EvRollback, s.Name, "已回滚到 %s", to)
 	return a.result(proto.CodeOK, "", proto.AppOutcome{App: s.Name, Release: to, Result: "OK"})
+}
+
+// standaloneUnitUser 从独立 systemd 单元文本中提取合法的运行用户（User=0 归一化为 root）。
+func standaloneUnitUser(unitBytes []byte) string {
+	if users := unitValues(string(unitBytes), "User"); len(users) > 0 {
+		u := strings.TrimSpace(users[0])
+		if u == "0" {
+			return "root"
+		}
+		if reUserName.MatchString(u) || reNumericUID.MatchString(u) {
+			return u
+		}
+	}
+	return ""
+}
+
+// rollbackStaticToStandalone 将当前运行在共享 Nginx 实例的静态站点安全回滚到历史独立 Ferry Nginx 版本。
+func (a *Agent) rollbackStaticToStandalone(s *proto.AppSpec, to, cur string) error {
+	unitText, err := os.ReadFile(a.verFile(s.Name, to, "unit.service"))
+	if err != nil {
+		return err
+	}
+	if !strings.HasPrefix(string(unitText), ManagedMarker) {
+		return fmt.Errorf("版本 %s 的独立 nginx 服务单元缺少 ferry 标记", to)
+	}
+	unitName := s.Unit
+	if unitName == "" {
+		if p, found, perr := readProbe(a.verFile(s.Name, to, "probe.json")); perr == nil && found && p.Unit != "" {
+			unitName = p.Unit
+		}
+	}
+	if unitName == "" {
+		if units := a.standaloneUnits(s); len(units) == 1 {
+			unitName = units[0]
+		}
+	}
+	if unitName == "" && a.req.Project != "" {
+		cand := strings.ToLower(a.req.Project+"-"+s.Name) + ".service"
+		if reSafe.MatchString(cand) {
+			unitName = cand
+		}
+	}
+	if unitName == "" || !strings.HasSuffix(unitName, ".service") || !reSafe.MatchString(unitName) {
+		return fmt.Errorf("无法确认版本 %s 原有的独立 nginx 服务单元名，请改回 static.port 配置后重试", to)
+	}
+
+	target := *s
+	target.Unit = unitName
+	target.UnitText = string(unitText)
+	target.NginxInstance = ""
+	if u := standaloneUnitUser(unitText); u != "" {
+		target.User = u
+	}
+	if conf, err := os.ReadFile(a.verFile(s.Name, to, "nginx.conf")); err == nil {
+		for _, server := range parseNginx(string(conf)) {
+			if len(server.listen) > 0 {
+				target.SitePort = strings.TrimPrefix(server.listen[0], "*:")
+			}
+			target.SiteNames = server.names
+			break
+		}
+	}
+	probe, err := a.releaseProbe(&target, to)
+	if err != nil {
+		return err
+	}
+	target.Health = probe.Health
+
+	// 快照并临时撤下共享 Nginx 实例站点绑定，释放监听端口供独立 Nginx 启动；失败时完整还原。
+	binding := a.readSiteBinding(s.Name)
+	instName := binding.Instance
+	if instName == "" {
+		instName = s.NginxInstance
+	}
+	var (
+		sharedInst     *proto.SoftwareInstance
+		sharedRoot     *os.Root
+		siteBase       string
+		siteBefore     []byte
+		siteReadErr    error
+		bindingBefore  []byte
+		bindingReadErr error
+		acmeBefore     []byte
+		acmeReadErr    error
+		disabled       bool
+		healthBefore   []byte
+		healthReadErr  error
+	)
+	healthBefore, healthReadErr = os.ReadFile(healthFile(a.meta(), s.Name))
+	acmeBefore, acmeReadErr = os.ReadFile(a.acmeRecordPath(s.Name))
+	if acmeReadErr != nil && !os.IsNotExist(acmeReadErr) {
+		return acmeReadErr
+	}
+	if instName != "" {
+		in, herr := a.loadHostingInstance(instName)
+		if herr != nil || in == nil || in.Hosting == nil {
+			return fmt.Errorf("无法读取原共享 Nginx 实例 %s：%v", instName, herr)
+		}
+		if in.Kind != "nginx" || (in.Hosting.System && instName != proto.SystemNginxInstance) {
+			return fmt.Errorf("原共享 Nginx 实例 %s 的托管信息无效", instName)
+		}
+		if err := validateHostingPaths(in); err != nil {
+			return err
+		}
+		expectedSiteFile := a.nginxSitePath(s, in)
+		if binding.File != "" && binding.File != expectedSiteFile {
+			return errors.New("原共享 Nginx 站点绑定的位置不匹配，拒绝回滚切换")
+		}
+		unlock, lerr := a.lockNginxInstances(in.Name)
+		if lerr != nil {
+			return lerr
+		}
+		defer unlock()
+		sharedInst = in
+		siteBase = filepath.Base(expectedSiteFile)
+		var rootErr error
+		sharedRoot, rootErr = openHostingSitesRoot(in, false)
+		if rootErr != nil && !os.IsNotExist(rootErr) {
+			return rootErr
+		}
+		if sharedRoot != nil {
+			defer sharedRoot.Close()
+			siteBefore, siteReadErr = readHostingSiteFile(sharedRoot, siteBase)
+		} else {
+			siteReadErr = rootErr
+		}
+		if siteReadErr != nil && !os.IsNotExist(siteReadErr) {
+			return siteReadErr
+		}
+		if siteReadErr == nil && !strings.HasPrefix(string(siteBefore), ManagedMarker) {
+			return errors.New("共享 Nginx 站点配置不是 Ferry 生成，拒绝回滚切换")
+		}
+		bindingBefore, bindingReadErr = os.ReadFile(a.siteBindingFile(s.Name))
+		if bindingReadErr != nil && !os.IsNotExist(bindingReadErr) {
+			return bindingReadErr
+		}
+		disabled = exists(filepath.Join(a.appMetaDir(s.Name), "site-disabled"))
+	}
+
+	restoreShared := func() error {
+		var errs []error
+		if acmeReadErr == nil {
+			if err := os.MkdirAll(filepath.Dir(a.acmeRecordPath(s.Name)), 0o700); err != nil {
+				errs = append(errs, err)
+			} else if err := writeFileAtomic(a.acmeRecordPath(s.Name), acmeBefore, 0o600); err != nil {
+				errs = append(errs, err)
+			}
+		} else if os.IsNotExist(acmeReadErr) {
+			if err := os.Remove(a.acmeRecordPath(s.Name)); err != nil && !os.IsNotExist(err) {
+				errs = append(errs, err)
+			}
+		}
+		if sharedInst != nil {
+			if siteReadErr == nil {
+				if sharedRoot == nil {
+					if r, rerr := openHostingSitesRoot(sharedInst, true); rerr != nil {
+						errs = append(errs, rerr)
+					} else {
+						defer r.Close()
+						if err := writeHostingSiteFile(r, siteBase, siteBefore); err != nil {
+							errs = append(errs, err)
+						}
+					}
+				} else if err := writeHostingSiteFile(sharedRoot, siteBase, siteBefore); err != nil {
+					errs = append(errs, err)
+				}
+			}
+			if bindingReadErr == nil {
+				if err := writeFileAtomic(a.siteBindingFile(s.Name), bindingBefore, 0o644); err != nil {
+					errs = append(errs, err)
+				}
+			}
+			if disabled {
+				if err := writeFileAtomic(filepath.Join(a.appMetaDir(s.Name), "site-disabled"), []byte("disabled\n"), 0o644); err != nil {
+					errs = append(errs, err)
+				}
+			}
+			if exists(a.tlsDir(s.Name)) {
+				if err := a.chownTLSDir(s.Name, a.hostingCertUser(sharedInst)); err != nil {
+					errs = append(errs, err)
+				}
+			}
+			if err := a.reloadHosting(sharedInst); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		if healthReadErr == nil {
+			if err := writeFileAtomic(healthFile(a.meta(), s.Name), healthBefore, 0o600); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		return errors.Join(errs...)
+	}
+
+	unitBefore, unitBeforeErr := os.ReadFile(a.unitPath(unitName))
+	if unitBeforeErr != nil && !os.IsNotExist(unitBeforeErr) {
+		return unitBeforeErr
+	}
+	if sharedInst != nil && siteReadErr == nil {
+		if err := removeHostingSiteFile(sharedRoot, siteBase); err != nil {
+			return err
+		}
+		if err := a.reloadHosting(sharedInst); err != nil {
+			_ = writeHostingSiteFile(sharedRoot, siteBase, siteBefore)
+			return fmt.Errorf("撤下共享 Nginx 站点配置失败：%w", err)
+		}
+	}
+
+	err = nil
+	if exists(a.tlsDir(target.Name)) && target.User != "" {
+		err = a.chownTLSDir(target.Name, target.User)
+	}
+	if err == nil {
+		err = a.startRollbackTarget(&target, to, unitText)
+	}
+	if err == nil {
+		err = a.saveCurrentProbe(target.Name, probe)
+	}
+	if err == nil {
+		err = a.markStopped(target.Name, false)
+	}
+	if err == nil {
+		_ = os.Remove(a.siteBindingFile(s.Name))
+		_ = os.Remove(filepath.Join(a.appMetaDir(s.Name), "site-disabled"))
+		if target.TLS != nil {
+			a.tlsAfterStart(&target)
+		} else {
+			a.syncACMERecordTarget(s.Name, target.Unit, target.User)
+		}
+		return nil
+	}
+
+	// 启动独立 Nginx 失败：停掉并清理本次安装的独立单元，切回原版本并还原共享 Nginx 站点。
+	a.warn(proto.EvRollback, s.Name, "%s 回滚到独立 Nginx 失败，恢复共享 Nginx 状态", to)
+	var restoreErrs []error
+	if isRunning(a.Sys.UnitProps(unitName)) {
+		if serr := a.Sys.Systemctl("stop", unitName); serr != nil {
+			restoreErrs = append(restoreErrs, serr)
+		}
+	}
+	if unitBeforeErr != nil {
+		if exists(a.unitPath(unitName)) {
+			if derr := a.disableUnit(unitName, false); derr != nil {
+				restoreErrs = append(restoreErrs, derr)
+			}
+			if rerr := os.Remove(a.unitPath(unitName)); rerr != nil && !os.IsNotExist(rerr) {
+				restoreErrs = append(restoreErrs, rerr)
+			}
+			if rerr := a.Sys.Systemctl("daemon-reload"); rerr != nil {
+				restoreErrs = append(restoreErrs, rerr)
+			}
+		}
+	} else {
+		if ierr := a.installUnit(s.Name, unitName, unitBefore); ierr != nil {
+			restoreErrs = append(restoreErrs, ierr)
+		}
+	}
+	if cur != "" {
+		if aerr := a.activate(s, cur); aerr != nil {
+			restoreErrs = append(restoreErrs, aerr)
+		}
+	}
+	if serr := restoreShared(); serr != nil {
+		restoreErrs = append(restoreErrs, serr)
+	}
+	if rerr := errors.Join(restoreErrs...); rerr != nil {
+		return fmt.Errorf("%v；恢复回滚前共享 Nginx 状态也失败：%w", err, rerr)
+	}
+	return fmt.Errorf("%w（已恢复回滚前的共享 Nginx 状态，版本 %s）", err, orNone(cur))
 }
 
 // rollbackService 只在主动切换到目标版本时执行 runOnDeploy。失败时按现场快照恢复，
@@ -456,6 +730,7 @@ func (a *Agent) control() int {
 		if err := a.reconcileZD(&apps[i]); err != nil {
 			return a.result(proto.CodeFailed, err.Error(), nil)
 		}
+		a.applySlot(&apps[i])
 		if err := a.useInstalledJob(&apps[i]); err != nil {
 			return a.result(proto.CodeFailed, err.Error(), nil)
 		}
@@ -794,12 +1069,21 @@ func (a *Agent) status() int {
 	if riskyHint.Load() {
 		fw.start()
 	}
-	// 若有多个运行中的 Docker 应用，先合并一次批量 docker inspect，减少重复子进程启动
+	// 若有多个运行中的 Docker 应用，先按实装运行态解析真实容器名再合并一次批量 docker inspect，减少重复子进程启动
 	var dockerNames []string
 	for i := range a.req.Apps {
 		s := &a.req.Apps[i]
-		if s.Type == proto.TypeDocker && a.unitProps(s.Unit).Active == "active" {
-			if ctr := dockerContainerName(s); ctr != "" {
+		if a.unitProps(s.Unit).Active != "active" {
+			continue
+		}
+		spec := *s
+		if cur := a.current(s.Name); cur != "" && s.Type != proto.TypeStatic {
+			if resolved, err := a.installedRuntimeSpec(s, cur, nil); err == nil {
+				spec = resolved
+			}
+		}
+		if spec.Type == proto.TypeDocker {
+			if ctr := dockerContainerName(&spec); ctr != "" {
 				dockerNames = append(dockerNames, ctr)
 			}
 		}
@@ -1369,8 +1653,19 @@ func (a *Agent) checkRootDir(root string, p *proto.Preflight) (freeMB int64, own
 			if d == existing {
 				owner = strconv.Itoa(uid)
 			}
-			if mode&os.ModeSymlink != 0 && d == root {
-				p.Problems = append(p.Problems, d+" 是符号链接")
+			if mode&os.ModeSymlink != 0 {
+				if d == root {
+					p.Problems = append(p.Problems, d+" 是符号链接")
+					break
+				}
+				if uid != 0 {
+					p.Problems = append(p.Problems, fmt.Sprintf("%s 是非 root 所有的符号链接（属主 uid %d），不能作为部署根目录的上级", d, uid))
+					break
+				}
+				if filepath.Dir(d) == d {
+					break
+				}
+				continue
 			}
 			if uid != 0 || mode.Perm()&0o022 != 0 && mode&os.ModeSticky == 0 {
 				if a.req.FixPerms != "" {
@@ -1434,7 +1729,21 @@ func (a *Agent) useInstalledJob(s *proto.AppSpec) error {
 		s.Job = nil
 		return nil
 	}
-	job := &proto.JobSpec{Timer: jobTimer(s.Unit)}
+	prevTimeout := 0
+	prevRunOnDeploy := false
+	if s.Job != nil {
+		prevTimeout = s.Job.TimeoutSec
+		prevRunOnDeploy = s.Job.RunOnDeploy
+	}
+	job := &proto.JobSpec{Timer: jobTimer(s.Unit), TimeoutSec: prevTimeout, RunOnDeploy: prevRunOnDeploy}
+	if job.TimeoutSec == 0 {
+		for _, v := range unitValues(string(text), "TimeoutStartSec") {
+			if n, perr := strconv.Atoi(strings.TrimSuffix(strings.TrimSpace(v), "s")); perr == nil && n > 0 {
+				job.TimeoutSec = n
+				break
+			}
+		}
+	}
 	if timer, err := os.ReadFile(a.unitPath(job.Timer)); err == nil {
 		for _, line := range strings.Split(string(timer), "\n") {
 			if schedule, ok := strings.CutPrefix(strings.TrimSpace(line), "OnCalendar="); ok {
@@ -1454,6 +1763,7 @@ func (a *Agent) jobFor(s *proto.AppSpec, id string) *proto.JobSpec {
 	}
 	if s.Job != nil {
 		j := *s.Job
+		j.Timer = jobTimer(s.Unit)
 		j.TimerText = string(text)
 		return &j
 	}

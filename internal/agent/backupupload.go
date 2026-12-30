@@ -115,6 +115,27 @@ func registerUploadWithMtime(root string, it proto.BackupItem, r proto.BackupRun
 	return savePendingUploads(root, list)
 }
 
+// unregisterPendingUpload 在 os.Link 同步发布失败且目标文件未落地时回滚刚登记的待补传条目，防止产生永久幽灵缺失告警。
+func unregisterPendingUpload(root, item, file string) error {
+	list, err := loadPendingUploads(root)
+	if err != nil {
+		return err
+	}
+	out := make([]pendingUpload, 0, len(list))
+	removed := false
+	for _, q := range list {
+		if !removed && q.Item == item && q.File == file {
+			removed = true
+			continue
+		}
+		out = append(out, q)
+	}
+	if !removed {
+		return nil
+	}
+	return savePendingUploads(root, out)
+}
+
 func (a *Agent) recordDelivery(root string, it proto.BackupItem, file, mode string) error {
 	st, err := loadBackupState(root)
 	if err != nil {
@@ -164,7 +185,43 @@ func s3For(it proto.BackupItem, env map[string]string) (*s3c.Client, error) {
 	return s3c.New(u.Endpoint, u.Bucket, u.Region, ak, sk, u.PathStyle)
 }
 
-func remoteDir(it proto.BackupItem) string { return it.Upload.Prefix + it.Name + "/" }
+// validateS3Prefix 校验异地对象存储前缀，拒绝路径穿越段（..）与控制字符。
+func validateS3Prefix(prefix string) error {
+	if strings.ContainsAny(prefix, "\r\n\x00") {
+		return fmt.Errorf("upload.s3.prefix 包含非法控制字符：%q", prefix)
+	}
+	cleaned := strings.ReplaceAll(strings.TrimSpace(prefix), "\\", "/")
+	for _, seg := range strings.Split(cleaned, "/") {
+		if seg == ".." {
+			return fmt.Errorf("upload.s3.prefix 不能包含路径穿越段 ..：%q", prefix)
+		}
+	}
+	return nil
+}
+
+// normalizeS3Prefix 统一规范化 S3 前缀：去除首尾空白与前导斜杠、折叠重复斜杠与 "." 段，
+// 非空时确保以单个 "/" 结尾，保证上传、列举、拉取与远端轮换使用完全一致的对象路径。
+func normalizeS3Prefix(prefix string) string {
+	cleaned := strings.ReplaceAll(strings.TrimSpace(prefix), "\\", "/")
+	if cleaned == "" {
+		return ""
+	}
+	var parts []string
+	for _, seg := range strings.Split(cleaned, "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		parts = append(parts, seg)
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return strings.Join(parts, "/") + "/"
+}
+
+func remoteDir(it proto.BackupItem) string {
+	return normalizeS3Prefix(it.Upload.Prefix) + it.Name + "/"
+}
 
 // remoteBase 异地的文件名去掉 .age 后是不是这一项的备份文件。
 func remoteBase(it proto.BackupItem, name string) (string, bool) {
@@ -446,13 +503,18 @@ func (a *Agent) upload(root string, it proto.BackupItem, file string) (string, s
 // pruneRemote 异地只留最近 keep 份：按文件名内嵌的 UTC UnixNano（回退 LastModified）定序，
 // 免疫夏令时回拨或时钟漂移，并始终保护本次刚上传成功的 protectKey。
 func pruneRemote(ctx context.Context, c *s3c.Client, it proto.BackupItem, protectKey string) error {
-	objs, err := c.List(ctx, remoteDir(it))
+	dir := remoteDir(it)
+	objs, err := c.List(ctx, dir)
 	if err != nil {
 		return err
 	}
 	var mine []s3c.Object
 	for _, o := range objs {
-		if _, ok := remoteBase(it, path.Base(o.Key)); ok && path.Dir(o.Key)+"/" == remoteDir(it) {
+		name, ok := strings.CutPrefix(o.Key, dir)
+		if !ok || name == "" || strings.Contains(name, "/") {
+			continue
+		}
+		if _, valid := remoteBase(it, name); valid {
 			mine = append(mine, o)
 		}
 	}
@@ -546,7 +608,8 @@ func (a *Agent) remoteFiles(root string, it proto.BackupItem) ([]proto.BackupFil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	objs, err := c.List(ctx, remoteDir(it))
+	dir := remoteDir(it)
+	objs, err := c.List(ctx, dir)
 	if err != nil {
 		return nil, err
 	}
@@ -558,9 +621,12 @@ func (a *Agent) remoteFiles(root string, it proto.BackupItem) ([]proto.BackupFil
 		encMode = "scrypt"
 	}
 	for _, o := range objs {
-		name := path.Base(o.Key)
-		base, ok := remoteBase(it, name)
-		if !ok || path.Dir(o.Key)+"/" != remoteDir(it) {
+		name, ok := strings.CutPrefix(o.Key, dir)
+		if !ok || name == "" || strings.Contains(name, "/") {
+			continue
+		}
+		base, valid := remoteBase(it, name)
+		if !valid {
 			continue
 		}
 		m := ""
@@ -757,7 +823,8 @@ func deliveryPolicy(u *proto.BackupUpload) string {
 	}
 	recipients := append([]string(nil), u.Recipients...)
 	sort.Strings(recipients)
-	b, _ := json.Marshal([]any{u.Endpoint, u.Bucket, u.Region, u.Prefix, u.PathStyle, u.Encrypt, recipients, u.AppendOnly})
+	prefix := normalizeS3Prefix(u.Prefix)
+	b, _ := json.Marshal([]any{u.Endpoint, u.Bucket, u.Region, prefix, u.PathStyle, u.Encrypt, recipients, u.AppendOnly})
 	return fmt.Sprintf("%x", sha256.Sum256(b))
 }
 func deliveryLabel(u *proto.BackupUpload) string {
@@ -775,7 +842,7 @@ func deliveryLabel(u *proto.BackupUpload) string {
 	if len(u.Recipients) > 0 {
 		mode = fmt.Sprintf("公钥加密，%d 个接收人", len(u.Recipients))
 	}
-	return fmt.Sprintf("%s/%s/%s（%s，策略 %.12s）", host, u.Bucket, u.Prefix, mode, deliveryPolicy(u))
+	return fmt.Sprintf("%s/%s/%s（%s，策略 %.12s）", host, u.Bucket, normalizeS3Prefix(u.Prefix), mode, deliveryPolicy(u))
 }
 
 // 绑定每一份待转移的文件及新旧策略，配置或积压变化后原确认失效。

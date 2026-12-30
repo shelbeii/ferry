@@ -122,7 +122,7 @@ func (a *Agent) zdSwitch(s *proto.AppSpec, id, prev string, hooks bool) (string,
 	for _, d := range s.DiagLogs {
 		spec.DiagLogs = append(spec.DiagLogs, strings.Replace(d, a.runningDir(s.Name)+string(filepath.Separator), a.slotDir(s.Name, sl.Name)+string(filepath.Separator), 1))
 	}
-	pending := zdPending{ID: id, Prev: prev, Slot: free, Unit: sl.Unit, Port: sl.Port, OldUnit: oldUnit, OldPort: zd.Slots[1-free].Port, Proxy: zd.ProxyUnit, OldActiveZD: act >= 0}
+	pending := zdPending{ID: id, Prev: prev, Slot: free, Unit: sl.Unit, Port: sl.Port, OldUnit: oldUnit, OldPort: zd.Slots[1-free].Port, Proxy: zd.ProxyUnit, OldActiveZD: act >= 0, Rollback: a.cmd == "rollback"}
 	uncertain := func(msg string) (string, string) {
 		a.fail(proto.EvFail, s.Name, "%s", msg)
 		return "ROLLBACK_FAILED", msg
@@ -132,7 +132,9 @@ func (a *Agent) zdSwitch(s *proto.AppSpec, id, prev string, hooks bool) (string,
 		if isRunning(a.Sys.UnitProps(sl.Unit)) {
 			return uncertain(msg + "；新槽位未能停止：" + sl.Unit)
 		}
-		a.markFailed(s.Name, id)
+		if a.cmd == "deploy" {
+			a.markFailed(s.Name, id)
+		}
 		if err := os.Remove(a.zdPendingFile(s.Name)); err != nil && !os.IsNotExist(err) {
 			return uncertain(msg + "；清理切换记录失败：" + err.Error())
 		}
@@ -164,7 +166,9 @@ func (a *Agent) zdSwitch(s *proto.AppSpec, id, prev string, hooks bool) (string,
 	if a.Sys.Probe(proto.Health{TCP: "127.0.0.1:" + strconv.Itoa(sl.Port)}) == nil {
 		msg := fmt.Sprintf("端口 %d 已经被别的程序占用：不停机发布要用它启动新版本（zeroDowntime.ports）", sl.Port)
 		a.fail(proto.EvFail, s.Name, "%s", msg)
-		a.markFailed(s.Name, id)
+		if a.cmd == "deploy" {
+			a.markFailed(s.Name, id)
+		}
 		return "FAILED", msg
 	}
 	// 第一次轮到槽位 a、它的单元文件不是 Ferry 生成的：接管，原文件留着（回到接管前）

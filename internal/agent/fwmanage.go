@@ -474,21 +474,15 @@ func (a *Agent) fwinstall() int {
 		}
 	}
 
-	// 4. 若未选择立即启用，确保不会因为发行版默认 postinst 意外开启防火墙而阻断现有服务或 SSH
-	if !a.req.FirewallEnable {
-		a.ensureFirewallStopped(kind)
-	}
+	// 4. 装包前已确认该防火墙原本未安装：无论是否立即启用，都先确保不会因 postinst 自启导致未放行 SSH/业务端口前就拦截流量
+	a.ensureFirewallStopped(kind)
 	writeManagedFirewall(a.ferryDir(), kind, true)
 	a.Sys.Shell(fmt.Sprintf("logger -t ferry -- %s 2>/dev/null", shellQuote(fmt.Sprintf("%s 安装了防火墙 %s", a.req.Actor, kind))), 10*time.Second)
 	a.info(proto.EvFirewall, "", "已安装防火墙 %s", kind)
 
-	// 5. 若选择安装后立即启用（仅 firewalld / ufw），按与 fwenable 相同的安全防锁死流程启动
+	// 5. 若选择安装后立即启用（仅 firewalld / ufw），统一执行与 fwenable 相同的防锁死与放行流程（绝不因 postinst 自启而早退跳过）
 	if a.req.FirewallEnable {
 		_, st2 := sc.report()
-		if st2.Active && st2.Kind == kind {
-			a.info(proto.EvFirewall, "", "防火墙（%s）已经在运行", kind)
-			return a.portDone(sc)
-		}
 		if st2.Kind != kind {
 			st2.Kind = kind
 			st2.Enable = true
@@ -795,8 +789,27 @@ func (a *Agent) fwuninstall() int {
 	// 3. 所有前置检查通过后立即消费令牌（单次有效，防止重放）
 	a.consumeUninstallToken()
 
-	// 4. 先停止并禁用防火墙服务，同时清理残留的自动恢复定时器
+	// 4. 先停止并禁用防火墙服务，同时清理残留的自动恢复定时器。
+	// 一旦开始改动防火墙状态或清空内核规则，无论后续包管理卸载是否失败，都必须恢复 Docker 容器网络与 DOCKER-USER 防护规则。
+	firewallAltered := false
+	dockerRestored := false
+	restoreDockerAndGuard := func() {
+		if !firewallAltered || dockerRestored {
+			return
+		}
+		dockerRestored = true
+		if docker {
+			a.info(proto.EvFirewall, "", "重启 Docker，让容器的端口映射重新生效")
+			if out, err := a.Sys.Shell("systemctl restart docker 2>&1", 2*time.Minute); err != nil {
+				a.warn(proto.EvWarn, "", "重启 Docker 失败：%s", clipLine(strings.TrimSpace(out)))
+			}
+		}
+		a.reapplyDockerGuard()
+	}
+	defer restoreDockerAndGuard()
+
 	a.info(proto.EvFirewall, "", "停止并禁用防火墙服务（%s）", kind)
+	firewallAltered = true
 	if kind == "firewalld" || kind == "ufw" {
 		a.Sys.Shell("systemctl stop "+revertUnit+".timer "+revertUnit+".service 2>/dev/null; systemctl reset-failed "+revertUnit+".service 2>/dev/null", 15*time.Second)
 	}
@@ -839,6 +852,7 @@ func (a *Agent) fwuninstall() int {
 		}
 		msg := fmt.Sprintf("卸载 %s 失败：%v %s", kind, err, safePackageOutput(strings.Join(lines, " / ")))
 		a.fail(proto.EvFail, "", "%s", msg)
+		restoreDockerAndGuard()
 		return a.result(proto.CodeFailed, msg, nil)
 	}
 
@@ -853,13 +867,7 @@ func (a *Agent) fwuninstall() int {
 	}
 
 	// 7. 如有需要重启 Docker 恢复容器网络规则
-	if docker {
-		a.info(proto.EvFirewall, "", "重启 Docker，让容器的端口映射重新生效")
-		if out, err := a.Sys.Shell("systemctl restart docker 2>&1", 2*time.Minute); err != nil {
-			a.warn(proto.EvWarn, "", "重启 Docker 失败：%s", clipLine(strings.TrimSpace(out)))
-		}
-	}
-	a.reapplyDockerGuard()
+	restoreDockerAndGuard()
 
 	writeManagedFirewall(a.ferryDir(), kind, false)
 	a.Sys.Shell("systemctl daemon-reload >/dev/null 2>&1 || true", 15*time.Second)

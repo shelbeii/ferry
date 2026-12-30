@@ -619,13 +619,13 @@ func TestSwSELinuxEnvExecAndPkgChanges(t *testing.T) {
 		t.Fatalf("允许变更后应实际安装 policycoreutils-python-utils：%v", fAllow.calls)
 	}
 
-	// 2. 自动为 user_home_t 的启动程序和 ferry.env 打标，且 undoSELinux 会一并清理 EnvPath
+	// 2. 自动为 user_home_t 的启动程序和受管 env 文件打标，且 undoSELinux 会一并清理 EnvPath
 	installDir := "/home/ferry-software/minio"
 	binFile := installDir + "/minio"
-	envFile := swEnvFile(installDir)
 
 	f2 := newFake(t)
-	a2 := &Agent{Sys: f2, Out: io.Discard, req: &proto.Request{}}
+	a2 := &Agent{Sys: f2, Out: io.Discard, req: &proto.Request{FerryDir: "/home/ferry"}}
+	envFile := filepath.ToSlash(a2.swEnvPath("minio"))
 	f2.shellOut = map[string]string{
 		"ls -Zd -- " + shellQuote(binFile) + " 2>/dev/null": "unconfined_u:object_r:user_home_t:s0 " + binFile + "\n",
 		"ls -Zd -- " + shellQuote(envFile) + " 2>/dev/null": "unconfined_u:object_r:user_home_t:s0 " + envFile + "\n",

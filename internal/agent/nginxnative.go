@@ -81,10 +81,17 @@ func DiscoverSystemNginx(run func(string, time.Duration) (string, error)) (*prot
 	}
 	dump, err := run(dumpCmd, 15*time.Second)
 	if err != nil {
+		hint := nginxBindPermissionHint(masterUser, bin, dump)
 		for _, line := range strings.Split(dump, "\n") {
 			if strings.HasPrefix(line, "nginx:") && (strings.Contains(line, "[emerg]") || strings.Contains(line, "[alert]")) {
+				if hint != "" {
+					return nil, fmt.Errorf("现有 nginx 配置检查未通过：%s %s", line, hint)
+				}
 				return nil, fmt.Errorf("现有 nginx 配置检查未通过：%s", line)
 			}
+		}
+		if hint != "" {
+			return nil, fmt.Errorf("现有 nginx 配置检查未通过：%w %s", err, hint)
 		}
 		return nil, fmt.Errorf("现有 nginx 配置检查未通过：%w", err)
 	}
@@ -101,8 +108,12 @@ func DiscoverSystemNginx(run func(string, time.Duration) (string, error)) (*prot
 		user = "root"
 	} else if masterUser != "" && masterUser != "root" {
 		if reNumericUID.MatchString(masterUser) {
-			resolved, rerr := run("id -nu "+shellQuote(masterUser)+" 2>/dev/null", 5*time.Second)
-			resolved = strings.TrimSpace(resolved)
+			resolveCmd := fmt.Sprintf(
+				`{ getent passwd %[1]s 2>/dev/null || awk -F: -v k=%[1]s '$3 == k { print; exit }' /etc/passwd 2>/dev/null; }`,
+				shellQuote(masterUser),
+			)
+			raw, rerr := run(resolveCmd, 5*time.Second)
+			resolved := parsePasswdNameForUID(raw, masterUser)
 			if rerr != nil || !reUserName.MatchString(resolved) {
 				return nil, fmt.Errorf("无法解析 nginx.service 的数字运行用户 %q", masterUser)
 			}

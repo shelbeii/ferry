@@ -496,8 +496,18 @@ func unitSandboxPaths(unit string) []sandboxPath {
 	return out
 }
 
-// unitAccessNeeds 从单元文件里找出要检查的路径，以及 ProtectHome 的设置（no / 空表示不限制）。
+// unitAccessNeeds 从单元文件里找出非 root 运行用户要检查的路径，以及 ProtectHome 的设置（no / 空表示不限制）。
 func unitAccessNeeds(unit string) (needs []accessNeed, protectHome string) {
+	return unitAccessNeedsOpts(unit, false)
+}
+
+// unitAccessNeedsAll 从单元文件里找出全部 Exec*= 引用的路径（包含带 + / ! / !! 特权前缀的命令），
+// 用于 lockUnitRuntimes 确保特权前缀命令引用的 Ferry 运行环境同样受锁保护。
+func unitAccessNeedsAll(unit string) (needs []accessNeed, protectHome string) {
+	return unitAccessNeedsOpts(unit, true)
+}
+
+func unitAccessNeedsOpts(unit string, includePrivileged bool) (needs []accessNeed, protectHome string) {
 	section := ""
 	for _, raw := range strings.Split(unit, "\n") {
 		line := strings.TrimSpace(raw)
@@ -531,7 +541,7 @@ func unitAccessNeeds(unit string) (needs []accessNeed, protectHome string) {
 			}
 			needs = append(needs, accessNeed{path: path.Clean(v), mode: "x", where: k, soft: soft, reason: "dir"})
 		case "ExecStartPre", "ExecStart", "ExecStartPost":
-			needs = append(needs, execNeeds(k, v)...)
+			needs = append(needs, execNeedsWithPrivileged(k, v, includePrivileged)...)
 		case "Environment":
 			// 环境变量里的日志、临时目录（如 LOG_PATH=/data/logs）
 			for _, kv := range sdSplit(v) {
@@ -590,8 +600,13 @@ func fileKey(key string) bool {
 	return strings.Contains(k, "file") && !strings.Contains(k, "path") && !strings.Contains(k, "dir")
 }
 
-// execNeeds 一行 Exec*= 里的程序与参数中的路径。
+// execNeeds 一行 Exec*= 里的程序与参数中的路径（供非 root 权限预检使用）。
 func execNeeds(where, v string) []accessNeed {
+	return execNeedsWithPrivileged(where, v, false)
+}
+
+// execNeedsWithPrivileged 解析一行 Exec*= 里的程序与参数路径；includePrivileged 为 true 时不跳过 +/! 前缀命令。
+func execNeedsWithPrivileged(where, v string, includePrivileged bool) []accessNeed {
 	var out []accessNeed
 	for _, cmd := range splitCommands(sdSplit(v)) {
 		if len(cmd) == 0 {
@@ -603,14 +618,14 @@ func execNeeds(where, v string) []accessNeed {
 			switch prog[0] {
 			case '-':
 				soft = true
-			case '+':
-				root = true // 以完整权限（root）执行：不受运行用户限制
+			case '+', '!':
+				root = true // 以完整/提升权限（root）执行：不受运行用户限制
 			case '@':
 				at = true
 			}
 			prog = prog[1:]
 		}
-		if root {
+		if root && !includePrivileged {
 			continue
 		}
 		args := cmd[1:]
@@ -795,7 +810,7 @@ func (a *Agent) unwritable(dir, user string, uid int, gids []int, cache map[stri
 			return fs.SkipDir
 		}
 		o, err := a.Sys.Ownership(p)
-		if err != nil {
+		if err != nil || o.Perm&os.ModeSymlink != 0 {
 			return nil
 		}
 		need := uint32(2) // 文件：写
@@ -863,7 +878,17 @@ func (a *Agent) checkTree(s *proto.AppSpec, n accessNeed, p *proto.Preflight, re
 		eg := strings.TrimPrefix(bad[0].path, n.path+"/")
 		return fmt.Sprintf("%s（如 %s）", strings.Join(parts, "、"), eg)
 	}
-	fixable := a.req.FixPerms != "" && !protectedPath(n.path) && !otherHome(n.path, s.User) && !a.isRootOrAncestor(n.path)
+	realDirPath := n.path
+	targetSafe := true
+	if rp, rerr := verifySafeAccessTarget(n.path); rerr == nil {
+		realDirPath = rp
+	} else if isRealSystem(a.Sys) || !os.IsNotExist(rerr) {
+		targetSafe = false
+	}
+	fixable := targetSafe && a.req.FixPerms != "" &&
+		!protectedPath(n.path) && !protectedPath(realDirPath) &&
+		!otherHome(n.path, s.User) && !otherHome(realDirPath, s.User) &&
+		!a.isRootOrAncestor(n.path) && !a.isRootOrAncestor(realDirPath)
 	for _, b := range bad {
 		if b.uid != 0 && b.uid != uid {
 			fixable = false // 属于别的用户：可能是别的服务在用，不动
@@ -888,17 +913,60 @@ func (a *Agent) checkTree(s *proto.AppSpec, n accessNeed, p *proto.Preflight, re
 		report(msg, fix)
 		return
 	}
-	for _, b := range bad {
-		if err := a.Sys.Lchown(b.path, uid, gid); err != nil {
+	if isRealSystem(a.Sys) {
+		treeRoot, err := safeOpenRoot(filepath.FromSlash(n.path))
+		if err != nil {
 			report(msg+"（自动修正失败："+err.Error()+"）", fix)
 			return
 		}
-		add := os.FileMode(0o200)
-		if b.dir {
-			add = 0o300
+		defer treeRoot.Close()
+		for _, b := range bad {
+			rel, rerr := filepath.Rel(filepath.FromSlash(n.path), filepath.FromSlash(b.path))
+			if rerr != nil {
+				report(msg+"（自动修正失败："+rerr.Error()+"）", fix)
+				return
+			}
+			relSlash := filepath.ToSlash(rel)
+			err := safeRootChownChmodOwnedNoFollow(treeRoot, relSlash, []int{0, uid}, uid, gid, func(cur os.FileMode) (os.FileMode, bool) {
+				add := os.FileMode(0o200)
+				if cur.IsDir() {
+					add = 0o300
+				}
+				want := (cur.Perm() &^ 0o022) | add
+				need := cur.Perm() != want || cur&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0
+				return want, need
+			})
+			if err != nil {
+				report(msg+"（自动修正失败："+err.Error()+"）", fix)
+				return
+			}
 		}
-		if b.perm.Perm()&add != add {
-			a.Sys.Chmod(b.path, modeBits(b.perm)|add)
+	} else {
+		for _, b := range bad {
+			rel, rerr := filepath.Rel(filepath.FromSlash(n.path), filepath.FromSlash(b.path))
+			if rerr != nil || !noLinkUnder(n.path, filepath.ToSlash(rel)) {
+				report(msg+"（自动修正失败：拒绝符号链接路径）", fix)
+				return
+			}
+			if st, lerr := os.Lstat(filepath.FromSlash(b.path)); lerr == nil && st.Mode()&os.ModeSymlink != 0 {
+				report(msg+"（自动修正失败：拒绝符号链接路径）", fix)
+				return
+			}
+			if err := a.Sys.Lchown(b.path, uid, gid); err != nil {
+				report(msg+"（自动修正失败："+err.Error()+"）", fix)
+				return
+			}
+			add := os.FileMode(0o200)
+			if b.dir {
+				add = 0o300
+			}
+			want := (b.perm.Perm() &^ 0o022) | add
+			if b.perm.Perm()&add != add || b.perm.Perm()&0o022 != 0 || b.perm&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
+				if err := a.Sys.Chmod(b.path, want); err != nil {
+					report(msg+"（自动修正失败："+err.Error()+"）", fix)
+					return
+				}
+			}
 		}
 	}
 	p.Fixed = append(p.Fixed, line)

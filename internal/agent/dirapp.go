@@ -94,7 +94,7 @@ func (a *Agent) installDeps(s *proto.AppSpec, release string, gid int) error {
 		if py == "" {
 			py = "python3"
 		}
-		ver, err := a.Sys.Shell("PATH="+servicePath+" "+shellQuote(py)+" -c 'import sys; print(sys.version)'", 30*time.Second)
+		ver, err := a.probeRuntimeShell(s, servicePath, shellQuote(py)+" -c 'import sys; print(sys.version)'", []string{py}, 30*time.Second)
 		if err != nil {
 			return fmt.Errorf("服务器上没有 %s（建 venv 用）：装上 Python 3，或在 deps.python 里写用哪个", py)
 		}
@@ -136,7 +136,8 @@ func (a *Agent) installDeps(s *proto.AppSpec, release string, gid int) error {
 			}
 		}
 		tool := strings.Fields(mgr)[0]
-		ver, err := a.Sys.Shell("PATH="+shellQuote(nodePath)+" node -v && PATH="+shellQuote(nodePath)+" "+tool+" -v", 30*time.Second)
+		nodeBin := or(d.Node, "node")
+		ver, err := a.probeRuntimeShell(s, nodePath, shellQuote(nodeBin)+" -v && "+shellQuote(tool)+" -v", []string{nodeBin, tool}, 30*time.Second)
 		if err != nil {
 			return fmt.Errorf("服务器上没有 node 或 %s（装依赖用）：装上 Node.js（%s）", tool, strings.TrimSpace(ver))
 		}
@@ -378,6 +379,107 @@ func execCommand(unitText string) string {
 	return ""
 }
 
+var (
+	probeRuntimeBinsRootOwned = func(sys System, pathEnv string, checkBins []string) bool {
+		return isRealSystem(sys) && allRuntimeBinsRootOwned(pathEnv, checkBins)
+	}
+	safeRuntimePathDirCheck = isSafeRootOwnedPathDir
+)
+
+// probeRuntimeShell 安全探测 python/node/npm 等运行环境版本或 venv 能力：
+// 绝不以 root 身份执行非 root 所有或位于用户可写目录中的二进制（如 ~/.pyenv、~/.nvm、~/.local/share/fnm），
+// 优先降权为应用运行用户 s.User 执行；若运行用户尚不存在，仅在所有待执行程序均通过 root 属主路径链校验时直接执行，否则降权为 nobody。
+func (a *Agent) probeRuntimeShell(s *proto.AppSpec, pathEnv, subCmd string, checkBins []string, timeout time.Duration) (string, error) {
+	inner := "env -i PATH=" + shellQuote(pathEnv) + " HOME=/nonexistent LANG=C.UTF-8 /bin/sh -c " + shellQuote(subCmd)
+	if s != nil && s.User != "" && s.User != "root" && reUserName.MatchString(s.User) {
+		if _, _, err := a.Sys.LookupUser(s.User); err == nil {
+			return a.Sys.Shell("runuser -u "+shellQuote(s.User)+" -- "+inner, timeout)
+		}
+	}
+	if probeRuntimeBinsRootOwned(a.Sys, pathEnv, checkBins) {
+		safePath := safeRootOwnedPath(pathEnv)
+		safeInner := "env -i PATH=" + shellQuote(safePath) + " HOME=/nonexistent LANG=C.UTF-8 /bin/sh -c " + shellQuote(subCmd)
+		return a.Sys.Shell(safeInner, timeout)
+	}
+	return a.Sys.Shell("runuser -u nobody -- "+inner, timeout)
+}
+
+// safeRootOwnedPath 仅保留 pathEnv 中通过 root 属主路径链校验的绝对目录（保留原有顺序与自定义目录优先级，如 /opt/node-v20/bin），
+// 过滤掉任何用户可写、非 root 所有或相对路径条目；若过滤后为空则回退到 servicePath。
+func safeRootOwnedPath(pathEnv string) string {
+	seen := map[string]bool{}
+	var kept []string
+	for _, raw := range strings.Split(pathEnv, ":") {
+		if raw == "" {
+			continue
+		}
+		dir := path.Clean(raw)
+		if !path.IsAbs(dir) || seen[dir] {
+			continue
+		}
+		if !safeRuntimePathDirCheck(dir) {
+			continue
+		}
+		seen[dir] = true
+		kept = append(kept, dir)
+	}
+	if len(kept) == 0 {
+		return servicePath
+	}
+	return strings.Join(kept, ":")
+}
+
+func isSafeRootOwnedPathDir(dir string) bool {
+	if !filepath.IsAbs(dir) {
+		return false
+	}
+	if err := checkRootOwnedChain(dir); err != nil {
+		return false
+	}
+	realDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return false
+	}
+	if err := checkRootOwnedRealChain(realDir); err != nil {
+		return false
+	}
+	fi, err := os.Lstat(realDir)
+	return err == nil && fi.IsDir()
+}
+
+func allRuntimeBinsRootOwned(pathEnv string, bins []string) bool {
+	if len(bins) == 0 {
+		return false
+	}
+	for _, bin := range bins {
+		if bin == "" {
+			return false
+		}
+		target := bin
+		if !filepath.IsAbs(target) {
+			found := ""
+			for _, dir := range strings.Split(pathEnv, ":") {
+				if dir == "" {
+					continue
+				}
+				cand := filepath.Join(dir, target)
+				if fi, err := os.Stat(cand); err == nil && !fi.IsDir() && fi.Mode().Perm()&0o111 != 0 {
+					found = cand
+					break
+				}
+			}
+			if found == "" {
+				return false
+			}
+			target = found
+		}
+		if _, err := resolveRootOwnedExec(target); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
 // checkDirRuntimes 预检：python、node、dotnet 启动、装依赖要用的命令服务器上有没有。
 func (a *Agent) checkDirRuntimes(p *proto.Preflight) {
 	has := func(c string) bool {
@@ -385,7 +487,8 @@ func (a *Agent) checkDirRuntimes(p *proto.Preflight) {
 		return err == nil
 	}
 	hint := map[string]string{"node": "Node.js", "npm": "Node.js（带 npm）", "python3": "Python 3", "dotnet": ".NET 运行时（或用自带运行时的方式发布：dotnet publish --self-contained）"}
-	for _, s := range a.req.Apps {
+	for i := range a.req.Apps {
+		s := &a.req.Apps[i]
 		if !proto.DirService(s.Type) {
 			continue
 		}
@@ -398,7 +501,7 @@ func (a *Agent) checkDirRuntimes(p *proto.Preflight) {
 		switch s.Deps.Kind {
 		case proto.TypePython:
 			py := or(s.Deps.Python, "python3")
-			if _, err := a.Sys.Shell("PATH="+servicePath+" "+shellQuote(py)+" -c 'import venv, ensurepip'", 20*time.Second); err != nil {
+			if _, err := a.probeRuntimeShell(s, servicePath, shellQuote(py)+" -c 'import venv, ensurepip'", []string{py}, 20*time.Second); err != nil {
 				p.Problems = append(p.Problems, fmt.Sprintf("%s 要在服务器上建 venv 装依赖，但 %s 不能用（没装 Python 3，或 Debian / Ubuntu 上缺 python3-venv）", s.Name, py))
 			}
 		case proto.TypeNode:

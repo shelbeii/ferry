@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"sort"
 	"strconv"
@@ -157,34 +158,10 @@ func (realSystem) AccessAsContext(ctx context.Context, name, path string, flag b
 
 func (realSystem) Ownership(path string) (Ownership, error) { return ownershipOf(path) }
 
-func (realSystem) Chmod(path string, mode os.FileMode) error { return os.Chmod(path, mode) }
+func (realSystem) Chmod(path string, mode os.FileMode) error { return safeChmodNoFollow(path, mode) }
 
 func (realSystem) SetFACL(user, path string, flag byte) (bool, error) {
-	if _, err := exec.LookPath("setfacl"); err != nil {
-		return false, nil
-	}
-	// -m 会整条替换这个用户的 ACL 项：先读出已有的权限再合并（先加 r 再加 x，不能变成只有 x）
-	perms := string(flag)
-	if cur, err := exec.Command("getfacl", "-p", "--omit-header", path).Output(); err == nil {
-		for _, l := range strings.Split(string(cur), "\n") {
-			if v, ok := strings.CutPrefix(strings.TrimSpace(l), "user:"+user+":"); ok {
-				v, _, _ = strings.Cut(v, "\t") // 去掉 #effective 注释
-				for _, c := range strings.TrimSpace(v) {
-					if c != '-' && !strings.ContainsRune(perms, c) {
-						perms += string(c)
-					}
-				}
-			}
-		}
-	}
-	out, err := exec.Command("setfacl", "-m", fmt.Sprintf("u:%s:%s", user, perms), path).CombinedOutput()
-	if err != nil {
-		if strings.Contains(strings.ToLower(string(out)), "not supported") {
-			return false, nil
-		}
-		return true, fmt.Errorf("%s", strings.TrimSpace(string(out)))
-	}
-	return true, nil
+	return safeSetFACLNoFollow(user, path, flag)
 }
 
 func (realSystem) JavaVersion(java string) (string, error) {
@@ -408,7 +385,13 @@ func keepLast(lines []string, n int) []string {
 }
 
 func (realSystem) LookupUser(name string) (int, int, error) {
-	if u, err := user.Lookup(name); err == nil {
+	if reNumericUID.MatchString(name) {
+		if u, err := user.LookupId(name); err == nil {
+			uid, _ := strconv.Atoi(u.Uid)
+			gid, _ := strconv.Atoi(u.Gid)
+			return uid, gid, nil
+		}
+	} else if u, err := user.Lookup(name); err == nil {
 		uid, _ := strconv.Atoi(u.Uid)
 		gid, _ := strconv.Atoi(u.Gid)
 		return uid, gid, nil
@@ -781,45 +764,143 @@ func sameFile(path string, data []byte) bool {
 	return err == nil && bytes.Equal(old, data)
 }
 
-// writeFileAtomic 写临时文件再改名。
-func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
-	tmp := fmt.Sprintf("%s.tmp-%d", path, time.Now().UnixNano())
-	if err := os.WriteFile(tmp, data, mode); err != nil {
+// writeFileAtomic 使用加密随机名 + O_CREATE|O_EXCL 创建临时文件、通过 fd 设置权限再原子改名，
+// 消除可预测临时文件名与符号链接跟随风险。
+func writeFileAtomic(p string, data []byte, mode os.FileMode) error {
+	dir := filepath.Dir(p)
+	base := filepath.Base(p)
+	var (
+		f   *os.File
+		tmp string
+		err error
+	)
+	for range 32 {
+		tok, rerr := safeRandToken()
+		if rerr != nil {
+			return rerr
+		}
+		cand := filepath.Join(dir, "."+base+".tmp-"+tok)
+		f, err = os.OpenFile(cand, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+		if err == nil {
+			tmp = cand
+			break
+		}
+		if !os.IsExist(err) {
+			return err
+		}
+	}
+	if f == nil {
+		return errors.New("创建临时文件失败：重试次数耗尽")
+	}
+	cleanup := func(cause error) error {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return cause
+	}
+	if _, err := f.Write(data); err != nil {
+		return cleanup(err)
+	}
+	if err := f.Chmod(mode); err != nil {
+		return cleanup(err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
-	if err := os.Chmod(tmp, mode); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp)
+	if err := os.Rename(tmp, p); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
 	return nil
 }
 
-// moveFile 改名，跨分区时复制。
-func moveFile(src, dst string) error {
-	if err := os.Rename(src, dst); err == nil {
-		return nil
+// writeFileAtomicSync 使用唯一临时文件写入、fchmod、fsync、原子改名并同步父目录，
+// 避免断电截断与并发固定临时名冲突。
+func writeFileAtomicSync(path string, data []byte, mode os.FileMode) error {
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
 	}
-	in, err := os.Open(src)
+	tmp := f.Name()
+	cleanup := func(cause error) error {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return cause
+	}
+	if _, err := f.Write(data); err != nil {
+		return cleanup(err)
+	}
+	if err := f.Chmod(mode); err != nil {
+		return cleanup(err)
+	}
+	if err := f.Sync(); err != nil {
+		return cleanup(err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return syncBackupDir(dir)
+}
+
+// moveFile 安全移动普通文件（拒绝符号链接与特殊文件；若存在外部硬链接或非 root 属主，或跨分区，
+// 则使用新 inode 流式复制、fsync 并原子替换目标后删除源文件）。
+func moveFile(src, dst string) error {
+	fi, err := os.Lstat(src)
+	if err != nil {
+		return err
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("拒绝移动非普通文件：%s", src)
+	}
+	_, multiLink := configMetadata(fi)
+	foreignOwner := false
+	if uid, _, ok := fileOwner(fi); ok && os.Geteuid() == 0 && uid != 0 {
+		foreignOwner = true
+	}
+	if !multiLink && !foreignOwner {
+		if err := os.Rename(src, dst); err == nil {
+			return nil
+		}
+	}
+	in, err := safeOpenRegular(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	out, err := os.Create(dst)
+	out, err := os.CreateTemp(filepath.Dir(dst), "."+filepath.Base(dst)+".tmp-*")
 	if err != nil {
 		return err
 	}
+	tmp := out.Name()
+	cleanup := func(cause error) error {
+		_ = out.Close()
+		_ = os.Remove(tmp)
+		return cause
+	}
 	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
-		os.Remove(dst)
-		return err
+		return cleanup(err)
+	}
+	if err := out.Sync(); err != nil {
+		return cleanup(err)
 	}
 	if err := out.Close(); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
+	if runtime.GOOS == "windows" {
+		_ = os.Remove(dst)
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	_ = in.Close()
 	return os.Remove(src)
 }
 
@@ -837,7 +918,15 @@ func moveTree(src, dst string) error {
 }
 
 func copyTree(src, dst string) error {
-	return filepath.Walk(src, func(p string, fi os.FileInfo, err error) error {
+	type copiedDir struct {
+		path     string
+		perm     os.FileMode
+		uid, gid int
+		hasOwner bool
+		mtime    time.Time
+	}
+	var dirs []copiedDir
+	err := filepath.Walk(src, func(p string, fi os.FileInfo, err error) error {
 		if err != nil {
 			return err
 		}
@@ -845,9 +934,18 @@ func copyTree(src, dst string) error {
 		to := filepath.Join(dst, rel)
 		switch {
 		case fi.IsDir():
-			if err := os.Mkdir(to, fi.Mode().Perm()); err != nil && !os.IsExist(err) {
+			if err := os.Mkdir(to, fi.Mode().Perm()|0o700); err != nil {
 				return err
 			}
+			uid, gid, ok := fileOwner(fi)
+			dirs = append(dirs, copiedDir{
+				path:     to,
+				perm:     fi.Mode().Perm(),
+				uid:      uid,
+				gid:      gid,
+				hasOwner: ok,
+				mtime:    fi.ModTime(),
+			})
 		case fi.Mode()&os.ModeSymlink != 0:
 			t, err := os.Readlink(p)
 			if err != nil {
@@ -856,8 +954,11 @@ func copyTree(src, dst string) error {
 			if err := os.Symlink(t, to); err != nil {
 				return err
 			}
+			if uid, gid, ok := fileOwner(fi); ok {
+				_ = os.Lchown(to, uid, gid)
+			}
 		case fi.Mode().IsRegular():
-			in, err := os.Open(p)
+			in, err := safeOpenRegular(p)
 			if err != nil {
 				return err
 			}
@@ -868,24 +969,40 @@ func copyTree(src, dst string) error {
 			}
 			_, err = io.Copy(out, in)
 			in.Close()
+			if err == nil {
+				err = out.Chmod(fi.Mode().Perm())
+			}
+			if err == nil {
+				if uid, gid, ok := fileOwner(fi); ok {
+					_ = out.Chown(uid, gid)
+				}
+			}
 			if cerr := out.Close(); err == nil {
 				err = cerr
 			}
 			if err != nil {
 				return err
 			}
+			if st, lerr := os.Lstat(to); lerr == nil && st.Mode().IsRegular() {
+				_ = os.Chtimes(to, fi.ModTime(), fi.ModTime())
+			}
 		default:
 			return nil // 设备文件等：不复制
 		}
-		if uid, gid, ok := fileOwner(fi); ok {
-			os.Lchown(to, uid, gid)
-		}
-		if fi.Mode()&os.ModeSymlink == 0 {
-			os.Chmod(to, fi.Mode().Perm())
-			os.Chtimes(to, fi.ModTime(), fi.ModTime())
-		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	for i := len(dirs) - 1; i >= 0; i-- {
+		d := dirs[i]
+		_ = safeChtimesNoFollow(d.path, d.mtime, d.mtime)
+		if d.hasOwner {
+			_ = safeChownNoFollow(d.path, d.uid, d.gid)
+		}
+		_ = safeChmodNoFollow(d.path, d.perm)
+	}
+	return nil
 }
 
 // mergeTree 把 src 里的东西并进 dst：dst 里没有的移过去，两边都是目录的往下合并，重名的文件留在 src。返回留下的个数。
@@ -1298,6 +1415,9 @@ func (c ctxReader) Read(p []byte) (int, error) {
 	}
 	return c.r.Read(p)
 }
+
+// Unwrap 返回被 ctxReader 包装的底层 io.Reader（供 logread 解包 *os.File 实现 O(1) Seek 定位）。
+func (c ctxReader) Unwrap() io.Reader { return c.r }
 
 // cancelable r 包一层：常驻 agent 里本机取消时停止读。
 func (a *Agent) cancelable(r io.Reader) io.Reader {

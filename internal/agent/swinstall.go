@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"compress/bzip2"
 	"compress/gzip"
-	"debug/elf"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,9 +32,9 @@ import (
 // 引擎按模板渲染好安装计划（proto.SoftwarePlan），agent 照着做，不需要认识具体软件：
 //
 //	<ferryDir>/software/<名称>.json      记录：模板、版本、安装目录、单元、端口、日志
+//	<ferryDir>/software/env/<名称>.env   只有 root 能读写的环境变量（目录 0700、文件 0600，脱离运行用户可写目录）
 //	<ferryDir>/software/.lock            安装 / 卸载互斥
 //	<安装目录>/                           程序、配置、数据、日志（归运行用户）
-//	<安装目录>/ferry.env                 只有 root 能读的环境变量（密码）
 //	/etc/systemd/system/ferry-<名称>.service
 //
 // 安装顺序：软件源装包 → 运行用户、安装目录 → 解开安装包 → 写文件、改配置 → prepare 步骤
@@ -51,9 +50,11 @@ var (
 	reAccount   = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]{2,31}$`)
 )
 
-func (a *Agent) swDir() string               { return filepath.Join(a.ferryDir(), "software") }
-func (a *Agent) swLock() string              { return filepath.Join(a.swDir(), ".lock") }
-func (a *Agent) instFile(name string) string { return filepath.Join(a.swDir(), name+".json") }
+func (a *Agent) swDir() string                { return filepath.Join(a.ferryDir(), "software") }
+func (a *Agent) swEnvDir() string             { return filepath.Join(a.swDir(), "env") }
+func (a *Agent) swEnvPath(name string) string { return filepath.Join(a.swEnvDir(), name+".env") }
+func (a *Agent) swLock() string               { return filepath.Join(a.swDir(), ".lock") }
+func (a *Agent) instFile(name string) string  { return filepath.Join(a.swDir(), name+".json") }
 
 // ferryUnitFile 单元文件是 Ferry 生成的（卸载时只删这种）。
 func (a *Agent) ferryUnitFile(unit string) bool {
@@ -62,7 +63,7 @@ func (a *Agent) ferryUnitFile(unit string) bool {
 }
 
 func swUnit(name string) string   { return "ferry-" + name + ".service" }
-func swEnvFile(dir string) string { return filepath.Join(dir, "ferry.env") }
+func swEnvFile(dir string) string { return filepath.Join(dir, "ferry.env") } // 旧版安装目录内环境变量路径（用于只读兼容与自动迁移）
 
 // instances Ferry 在这台服务器上装的软件。
 func (a *Agent) instances() []proto.SoftwareInstance {
@@ -135,6 +136,41 @@ func validInstallDir(dir string) error {
 	return nil
 }
 
+// maxPackageStrip 安装包解压允许的最大剥离目录层数。
+const maxPackageStrip = 16
+
+// hasPrivilegedExecPrefix 检查 systemd ExecStart 首个可执行项前是否带有提权前缀（+、!、!!），
+// 包括与其它 systemd 前缀（-、@、:）组合或外层加引号的写法。
+func hasPrivilegedExecPrefix(exec string) bool {
+	s := strings.TrimSpace(exec)
+	if s == "" {
+		return false
+	}
+	scan := func(str string) bool {
+		for i := 0; i < len(str); i++ {
+			switch str[i] {
+			case '+', '!':
+				return true
+			case '-', '@', ':':
+				continue
+			default:
+				return false
+			}
+		}
+		return false
+	}
+	if scan(s) {
+		return true
+	}
+	if toks := strings.Fields(s); len(toks) > 0 && scan(strings.Trim(toks[0], "'\"")) {
+		return true
+	}
+	if toks := sdSplit(s); len(toks) > 0 && scan(strings.Trim(toks[0], "'\"")) {
+		return true
+	}
+	return false
+}
+
 // inDir 路径在安装目录下（写文件、改配置只能在这里）。
 func inDir(dir, p string) bool {
 	return strings.HasPrefix(p, "/") && path.Clean(p) == p && strings.HasPrefix(p, dir+"/")
@@ -177,6 +213,9 @@ func validatePlan(pl *proto.SoftwarePlan) error {
 	if err := validInstallDir(pl.Dir); err != nil {
 		return err
 	}
+	if !pl.AllowRoot && hasPrivilegedExecPrefix(pl.Exec) {
+		return errors.New("启动命令不能使用 systemd 特权前缀（+、!、!!），除非显式允许 root 运行")
+	}
 	if execPath := commandExecutable(sdSplit(pl.Exec)); execPath == "" || strings.HasSuffix(execPath, "/") {
 		return errors.New("启动命令必须指向程序文件")
 	}
@@ -205,6 +244,9 @@ func validatePlan(pl *proto.SoftwarePlan) error {
 		case "tar.gz", "tar.xz", "tar.bz2", "tar.zst", "tar", "zip", "jar", "binary", "rpm", "deb":
 		default:
 			return fmt.Errorf("安装包格式 %q 不认识", pk.Format)
+		}
+		if pk.Strip < 0 || pk.Strip > maxPackageStrip {
+			return fmt.Errorf("安装包剥离层数必须是 0～%d 的整数：%d", maxPackageStrip, pk.Strip)
 		}
 		if pk.Into != "" && !inDir(pl.Dir, pl.Dir+"/"+pk.Into) {
 			return fmt.Errorf("安装包要放的位置无效：%q", pk.Into)
@@ -525,6 +567,7 @@ func (a *Agent) swinstallRun() int {
 		return fail("%v", err)
 	}
 	ok := false
+	wroteEnv := false
 	var se *proto.SwSELinux
 	rotate := ""
 	defer func() {
@@ -538,6 +581,9 @@ func (a *Agent) swinstallRun() int {
 		if a.ferryUnitFile(unit) {
 			os.Remove(a.unitPath(unit))
 			a.Sys.Systemctl("daemon-reload")
+		}
+		if wroteEnv {
+			_ = a.removeManagedSwEnv(name)
 		}
 		keptFailed := ""
 		if pl.KeepOnFail {
@@ -595,19 +641,10 @@ func (a *Agent) swinstallRun() int {
 		return fail("%v", err)
 	}
 	if len(pl.Env) > 0 {
-		keys := make([]string, 0, len(pl.Env))
-		for k := range pl.Env {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		var b strings.Builder
-		for _, k := range keys {
-			fmt.Fprintf(&b, "%s=%s\n", k, pl.Env[k])
-		}
-		if err := writeFileAtomic(swEnvFile(pl.Dir), []byte(b.String()), 0o600); err != nil {
+		if err := a.writeManagedSwEnv(name, formatPlanSwEnv(pl)); err != nil {
 			return fail("%v", err)
 		}
-		a.Sys.Lchown(swEnvFile(pl.Dir), 0, 0)
+		wroteEnv = true
 	}
 	se, seErr := a.swSELinux(pl)
 	if seErr != nil {
@@ -627,7 +664,7 @@ func (a *Agent) swinstallRun() int {
 		return fail("%v", err)
 	}
 	a.installPhase(name, "启动并验证服务")
-	unitText := swUnitText(pl)
+	unitText := a.swUnitText(pl)
 	if err := a.verifySoftwareUnit(unit, unitText); err != nil {
 		return fail("系统服务配置校验失败：%v", err)
 	}
@@ -722,36 +759,100 @@ func mkdirInstallParents(dir string) error {
 func (a *Agent) checkSoftwareExec(pl *proto.SoftwarePlan) error {
 	tokens := sdSplit(pl.Exec)
 	executable := commandExecutable(tokens)
-	// 检查并自动修复脚本参数（如 `sh /opt/.../start.sh`）的 CRLF 与存在性
+	// 检查并自动修复脚本参数（如 `sh /opt/.../start.sh`）的 CRLF 与存在性（严格在 os.Root 内防软链逃逸）
 	if scriptArg := findDirScriptArg(tokens, pl.Dir); scriptArg != "" {
-		if _, err := os.Stat(scriptArg); err != nil {
-			return fmt.Errorf("启动脚本 %s 不存在：%w", scriptArg, err)
+		dirRoot, rerr := safeOpenRoot(pl.Dir)
+		if rerr != nil {
+			return fmt.Errorf("安装目录 %s 无效：%w", pl.Dir, rerr)
 		}
-		a.fixScriptCRLF(pl.Name, scriptArg)
+		rel := strings.TrimPrefix(scriptArg, pl.Dir+"/")
+		sf, sst, serr := openNoFollowInRoot(dirRoot, rel)
+		if serr == nil {
+			sf.Close()
+			dirRoot.Close()
+			if !sst.Mode().IsRegular() {
+				return fmt.Errorf("启动脚本 %s 必须是普通文件", scriptArg)
+			}
+			a.fixScriptCRLFInDir(pl.Name, pl.Dir, scriptArg)
+		} else {
+			dirRoot.Close()
+			// 若脚本或其上级为安装目录内的合法符号链接（如 ${dir}/current/start.sh），
+			// 解析后确认位于 realDir 内且为普通文件时跳过 CRLF 改写直接放行（绝不通过符号链接改写文件）。
+			realDir, derr := filepath.EvalSymlinks(pl.Dir)
+			realScript, eerr := filepath.EvalSymlinks(scriptArg)
+			if derr != nil || eerr != nil {
+				return fmt.Errorf("启动脚本 %s 不可用或包含符号链接：%w", scriptArg, serr)
+			}
+			if !inDir(filepath.ToSlash(filepath.Clean(realDir)), filepath.ToSlash(filepath.Clean(realScript))) {
+				return fmt.Errorf("启动脚本 %s 指向安装目录外，已拒绝", scriptArg)
+			}
+			st, stErr := os.Stat(realScript)
+			if stErr != nil || !st.Mode().IsRegular() {
+				return fmt.Errorf("启动脚本 %s 必须是普通文件", scriptArg)
+			}
+		}
 	}
 	if !filepath.IsAbs(executable) {
 		return nil // systemd 按其默认搜索路径解析简单命令名
 	}
-	st, err := os.Stat(executable)
-	if err != nil {
-		return fmt.Errorf("启动程序 %s 不可用：%w", executable, err)
-	}
-	if !st.Mode().IsRegular() {
-		return fmt.Errorf("启动程序 %s 必须是可执行文件", executable)
-	}
-	// Windows 下打包的 ZIP/tar 常丢失可执行权限位：若位于安装目录内则自动补齐 +x
-	if st.Mode().Perm()&0o111 == 0 {
-		if inDir(pl.Dir, executable) {
-			if err := os.Chmod(executable, st.Mode().Perm()|0o755); err != nil {
-				return fmt.Errorf("启动程序 %s 缺少可执行权限且自动添加失败：%w", executable, err)
+	if inDir(pl.Dir, executable) {
+		dirRoot, rerr := safeOpenRoot(pl.Dir)
+		if rerr != nil {
+			return fmt.Errorf("安装目录 %s 无效：%w", pl.Dir, rerr)
+		}
+		defer dirRoot.Close()
+		rel := strings.TrimPrefix(executable, pl.Dir+"/")
+		f, st, openErr := openNoFollowInRoot(dirRoot, rel)
+		if openErr == nil {
+			if !st.Mode().IsRegular() {
+				f.Close()
+				return fmt.Errorf("启动程序 %s 必须是可执行文件", executable)
 			}
-			a.info(proto.EvSoftware, pl.Name, "已自动为 %s 添加可执行权限 (+x)", executable)
+			// Windows 下打包的 ZIP/tar 常丢失可执行权限位：仅在确认无符号链接的 fd 上补齐 +x
+			if st.Mode().Perm()&0o111 == 0 {
+				wantMode := st.Mode().Perm() | 0o755
+				var chmodErr error
+				if runtime.GOOS == "linux" {
+					chmodErr = f.Chmod(wantMode)
+				} else {
+					chmodErr = dirRoot.Chmod(rel, wantMode)
+				}
+				if chmodErr != nil {
+					f.Close()
+					return fmt.Errorf("启动程序 %s 缺少可执行权限且自动添加失败：%w", executable, chmodErr)
+				}
+				a.info(proto.EvSoftware, pl.Name, "已自动为 %s 添加可执行权限 (+x)", executable)
+			}
+			f.Close()
+			a.fixScriptCRLFInDir(pl.Name, pl.Dir, executable)
 		} else {
+			// 目标或其父级包含符号链接或不存在：绝不自动 chmod 或改写。
+			// 仅当目标解析后为 (a) 目录内有效且已有 +x 的普通文件，或 (b) 受信任的 root 所有且不可组/他人写的系统可执行文件
+			// （兼容 MariaDB ${dir}/mariadbd -> /usr/sbin/mariadbd、PostgreSQL ${dir}/bin -> /usr/lib/postgresql/*/bin）且已有 +x 时放行。
+			realDir, derr := filepath.EvalSymlinks(pl.Dir)
+			realExec, eerr := filepath.EvalSymlinks(executable)
+			if derr != nil || eerr != nil {
+				return fmt.Errorf("启动程序 %s 不可用：%w", executable, openErr)
+			}
+			inRealDir := inDir(filepath.ToSlash(filepath.Clean(realDir)), filepath.ToSlash(filepath.Clean(realExec)))
+			if !inRealDir {
+				if _, rerr := resolveRootOwnedExec(realExec); rerr != nil {
+					return fmt.Errorf("启动程序 %s 指向安装目录外且不受信任，已拒绝：%w", executable, rerr)
+				}
+			}
+			st, serr := os.Stat(realExec)
+			if serr != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0o111 == 0 {
+				return fmt.Errorf("启动程序 %s 包含符号链接或缺少可执行权限，已拒绝自动修改权限", executable)
+			}
+		}
+	} else {
+		st, err := os.Stat(executable)
+		if err != nil {
+			return fmt.Errorf("启动程序 %s 不可用：%w", executable, err)
+		}
+		if !st.Mode().IsRegular() || st.Mode().Perm()&0o111 == 0 {
 			return fmt.Errorf("启动程序 %s 必须是可执行文件", executable)
 		}
-	}
-	if inDir(pl.Dir, executable) {
-		a.fixScriptCRLF(pl.Name, executable)
 	}
 	if noExecMount(executable) {
 		return fmt.Errorf("启动程序 %s 所在挂载点设置了 noexec", executable)
@@ -777,7 +878,7 @@ func (a *Agent) checkSoftwareExec(pl *proto.SoftwarePlan) error {
 		if err := checkELFExecutable(executable, runtime.GOARCH); err != nil {
 			return err
 		}
-		if err := a.checkELFSharedLibs(executable); err != nil {
+		if err := a.checkELFSharedLibs(executable, pl.Env); err != nil {
 			return err
 		}
 	}
@@ -812,8 +913,23 @@ func findDirScriptArg(tokens []string, dir string) string {
 
 // fixScriptCRLF 若启动脚本以 `#!` 开头且首行含 Windows 换行符 `\r\n`，原地转为 `\n` 避免 systemd 报 203/EXEC。
 func (a *Agent) fixScriptCRLF(name, file string) {
-	b, err := os.ReadFile(file)
-	if err != nil || len(b) == 0 || len(b) > 2<<20 || !bytes.HasPrefix(b, []byte("#!")) {
+	a.fixScriptCRLFInDir(name, filepath.Dir(file), file)
+}
+
+// fixScriptCRLFInDir 在 os.OpenRoot(dir) 与 O_NOFOLLOW 约束下安全转换启动脚本 CRLF，拒绝跟随符号链接。
+func (a *Agent) fixScriptCRLFInDir(name, dir, file string) {
+	root, err := safeOpenRoot(dir)
+	if err != nil {
+		return
+	}
+	defer root.Close()
+	rel, err := filepath.Rel(dir, file)
+	if err != nil {
+		return
+	}
+	relSlash := filepath.ToSlash(rel)
+	b, st, err := safeRootReadFileNoFollow(root, relSlash, 2<<20)
+	if err != nil || len(b) == 0 || !bytes.HasPrefix(b, []byte("#!")) {
 		return
 	}
 	firstLine, _, _ := bytes.Cut(b, []byte("\n"))
@@ -821,92 +937,15 @@ func (a *Agent) fixScriptCRLF(name, file string) {
 		return
 	}
 	fixed := bytes.ReplaceAll(b, []byte("\r\n"), []byte("\n"))
-	fi, err := os.Stat(file)
-	if err != nil {
-		return
+	uid, gid := -1, -1
+	if isRealSystem(a.Sys) && os.Geteuid() == 0 {
+		if u, g, ok := fileOwner(st); ok {
+			uid, gid = u, g
+		}
 	}
-	if writeFileAtomic(file, fixed, fi.Mode().Perm()) == nil {
+	if safeRootWriteFile(root, relSlash, fixed, st.Mode().Perm(), uid, gid) == nil {
 		a.info(proto.EvSoftware, name, "检测到启动脚本 %s 含 Windows 换行符 (CRLF)，已自动转换为 Linux 换行符 (LF)", file)
 	}
-}
-
-// checkELFSharedLibs 检查动态链接 ELF 是否缺少系统 .so 库或 glibc 版本过低。
-func (a *Agent) checkELFSharedLibs(executable string) error {
-	f, err := elf.Open(executable)
-	if err != nil {
-		return nil // 非 ELF（如脚本）直接跳过
-	}
-	interp := f.Section(".interp")
-	f.Close()
-	if interp == nil {
-		return nil // 静态编译程序不需要动态库
-	}
-	out, _ := a.Sys.Shell("command -v ldd >/dev/null 2>&1 && LC_ALL=C ldd "+shellQuote(executable)+" 2>&1 || true", 8*time.Second)
-	if strings.TrimSpace(out) == "" {
-		return nil
-	}
-	return parseLddProblems(executable, out)
-}
-
-func parseLddProblems(executable, out string) error {
-	var missingLibs []string
-	var missingGlibc []string
-	seenLib := map[string]bool{}
-	seenGlibc := map[string]bool{}
-	for _, line := range splitLines(out) {
-		t := strings.TrimSpace(line)
-		if strings.Contains(t, "=> not found") {
-			name := strings.TrimSpace(strings.SplitN(t, "=>", 2)[0])
-			if name != "" && !seenLib[name] {
-				seenLib[name] = true
-				missingLibs = append(missingLibs, name)
-			}
-		} else if strings.Contains(t, "GLIBC_") && strings.Contains(t, "not found") {
-			if i := strings.Index(t, "GLIBC_"); i >= 0 {
-				rest := t[i:]
-				ver := strings.FieldsFunc(rest, func(r rune) bool { return r == '\'' || r == '`' || r == ' ' || r == ')' || r == ':' })[0]
-				if ver != "" && !seenGlibc[ver] {
-					seenGlibc[ver] = true
-					missingGlibc = append(missingGlibc, ver)
-				}
-			}
-		}
-	}
-	if len(missingGlibc) > 0 {
-		return fmt.Errorf("启动程序 %s 需要更高版本的系统基础库（%s），当前服务器系统版本不兼容；请更换低版本 glibc 编译包或静态编译包", executable, strings.Join(missingGlibc, "、"))
-	}
-	if len(missingLibs) > 0 {
-		return fmt.Errorf("启动程序 %s 缺少系统动态库：%s（请先在服务器上安装对应依赖库，或检查 LD_LIBRARY_PATH 环境变量）", executable, strings.Join(missingLibs, "、"))
-	}
-	return nil
-}
-
-func checkELFExecutable(executable, arch string) error {
-	f, err := elf.Open(executable)
-	if err != nil {
-		return nil // 有些服务用脚本作为启动入口
-	}
-	defer f.Close()
-	switch arch {
-	case "amd64":
-		if f.Machine != elf.EM_X86_64 && f.Machine != elf.EM_386 {
-			return fmt.Errorf("启动程序 %s 的架构 %s 与服务器 %s 不匹配", executable, f.Machine, arch)
-		}
-	case "arm64":
-		if f.Machine != elf.EM_AARCH64 && f.Machine != elf.EM_ARM {
-			return fmt.Errorf("启动程序 %s 的架构 %s 与服务器 %s 不匹配", executable, f.Machine, arch)
-		}
-	}
-	if interp := f.Section(".interp"); interp != nil && interp.Size < 4096 {
-		data, err := interp.Data()
-		if err == nil {
-			loader := strings.TrimRight(string(data), "\x00")
-			if _, err := os.Stat(loader); err != nil {
-				return fmt.Errorf("启动程序 %s 需要的动态加载器 %s 不可用：%w", executable, loader, err)
-			}
-		}
-	}
-	return nil
 }
 
 func (a *Agent) verifySoftwareUnit(unit, text string) error {
@@ -1453,34 +1492,54 @@ func (a *Agent) createRunUser(name string) error {
 	return nil
 }
 
-// unpack 把安装包放进安装目录。
+// unpack 把安装包放进安装目录（通过 os.OpenRoot 防非 root 属主目录内的符号链接逃逸）。
 func (a *Agent) unpack(name, src, dir string, pk *proto.PlanPackage) error {
+	dirRoot, err := safeOpenRoot(dir)
+	if err != nil {
+		return fmt.Errorf("安装目录 %s 无效：%w", dir, err)
+	}
+	defer dirRoot.Close()
+
 	dst := dir
+	intoRel := ""
 	if pk.Into != "" {
-		dst = filepath.Join(dir, filepath.FromSlash(pk.Into))
+		var cerr error
+		intoRel, cerr = safeCleanRel(pk.Into)
+		if cerr != nil {
+			return fmt.Errorf("安装包目标位置无效：%w", cerr)
+		}
+		dst = filepath.Join(dir, filepath.FromSlash(intoRel))
 	}
 	switch pk.Format {
 	case "jar", "binary":
-		if pk.Into == "" {
-			dst = filepath.Join(dir, pk.File)
+		targetRel := intoRel
+		if targetRel == "" {
+			var cerr error
+			targetRel, cerr = safeCleanRel(pk.File)
+			if cerr != nil {
+				return fmt.Errorf("安装包文件名无效：%w", cerr)
+			}
 		}
-		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-			return err
+		if parent, _ := splitRootParent(targetRel); parent != "." {
+			if err := safeRootEnsureDir(dirRoot, parent, 0o755, -1, -1, false); err != nil {
+				return err
+			}
 		}
-		if err := moveFile(src, dst); err != nil {
-			return err
+		if st, lerr := dirRoot.Lstat(targetRel); lerr == nil && st.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("拒绝覆盖符号链接：%s", targetRel)
 		}
 		mode := os.FileMode(0o644)
 		if pk.Format == "binary" {
 			mode = 0o755
 		}
-		return os.Chmod(dst, mode)
+		return safeRootCopyRegularFile(dirRoot, src, targetRel, mode, -1, -1)
 	}
 	a.info(proto.EvSoftware, name, "解压安装包")
-	if err := os.MkdirAll(dst, 0o755); err != nil {
-		return err
+	if intoRel != "" {
+		if err := safeRootEnsureDir(dirRoot, intoRel, 0o755, -1, -1, false); err != nil {
+			return err
+		}
 	}
-	var err error
 	switch pk.Format {
 	case "tar.gz":
 		err = extractTarGzStrip(src, dst, pk.Strip)
@@ -1502,15 +1561,25 @@ func (a *Agent) unpack(name, src, dir string, pk *proto.PlanPackage) error {
 		return fmt.Errorf("解压失败：%v", err)
 	}
 	if pk.Check != "" {
-		if _, err := os.Stat(filepath.Join(dst, filepath.FromSlash(pk.Check))); err != nil {
+		checkRel, cerr := safeCleanRel(pk.Check)
+		if cerr != nil {
+			return fmt.Errorf("安装包校验路径无效：%w", cerr)
+		}
+		if intoRel != "" {
+			checkRel = joinRootRel(intoRel, checkRel)
+		}
+		if _, err := dirRoot.Stat(checkRel); err != nil {
 			return fmt.Errorf("安装包里没有 %s：不是这个软件的安装包？", pk.Check)
 		}
 	}
 	return nil
 }
 
-// archivePath 去掉前 strip 层目录后的相对路径；越界的返回错误，去完为空的返回空。
+// archivePath 去掉前 strip 层目录后的相对路径；越界或 strip 非法的返回错误，去完为空的返回空。
 func archivePath(name string, strip int) (string, error) {
+	if strip < 0 || strip > maxPackageStrip {
+		return "", fmt.Errorf("压缩包剥离层数无效：%d", strip)
+	}
 	n := path.Clean(strings.TrimPrefix(name, "./"))
 	if path.IsAbs(n) || n == ".." || strings.HasPrefix(n, "../") {
 		return "", fmt.Errorf("压缩包里有越界路径：%s", name)
@@ -1626,30 +1695,65 @@ func validSoftwareLogPath(dir, p string) bool {
 	return inDir(dir, p) || hostingPathWithin(dir, p)
 }
 
-// writeFiles 写 at 阶段的文件（就绪后写的要保留运行用户为属主）。
+// writeFiles 在 os.OpenRoot(pl.Dir) 约束下写 at 阶段的文件，拒绝任何中间或目标符号链接逃逸，
+// 就绪后（ready）写入的文件在关闭前通过 fd 设置运行用户属主。
 func (a *Agent) writeFiles(pl *proto.SoftwarePlan, at string) error {
+	var todo []proto.PlanFile
 	for _, f := range pl.Files {
 		fa := f.At
 		if fa == "" {
 			fa = "install"
 		}
-		if fa != at {
-			continue
+		if fa == at {
+			todo = append(todo, f)
+		}
+	}
+	if len(todo) == 0 {
+		return nil
+	}
+	root, err := safeOpenRoot(pl.Dir)
+	if err != nil {
+		return fmt.Errorf("安装目录 %s 无效：%w", pl.Dir, err)
+	}
+	defer root.Close()
+
+	realSys := isRealSystem(a.Sys)
+	rootUID, rootGID := -1, -1
+	fakeUID, fakeGID := -1, -1
+	if at == "ready" {
+		if uid, gid, uerr := a.Sys.LookupUser(pl.User); uerr == nil {
+			fakeUID, fakeGID = uid, gid
+			if realSys && os.Geteuid() == 0 {
+				rootUID, rootGID = uid, gid
+			}
+		}
+	}
+	for _, f := range todo {
+		if !inDir(pl.Dir, f.Path) {
+			return fmt.Errorf("文件只能写在安装目录下：%s", f.Path)
+		}
+		rel, err := safeCleanRel(strings.TrimPrefix(f.Path, pl.Dir+"/"))
+		if err != nil {
+			return fmt.Errorf("写 %s 失败：%v", f.Path, err)
 		}
 		mode := os.FileMode(f.Mode)
 		if mode == 0 {
 			mode = 0o640
 		}
-		if err := os.MkdirAll(filepath.Dir(f.Path), 0o755); err != nil {
-			return err
+		parent, _ := splitRootParent(rel)
+		if parent != "." {
+			if err := safeRootEnsureDir(root, parent, 0o755, rootUID, rootGID, false); err != nil {
+				return fmt.Errorf("准备目录 %s 失败：%v", f.Path, err)
+			}
 		}
-		if err := writeFileAtomic(f.Path, []byte(f.Content), mode&0o777); err != nil {
+		if st, lerr := root.Lstat(rel); lerr == nil && st.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("拒绝写入符号链接文件：%s", f.Path)
+		}
+		if err := safeRootWriteFile(root, rel, []byte(f.Content), mode&0o777, rootUID, rootGID); err != nil {
 			return fmt.Errorf("写 %s 失败：%v", f.Path, err)
 		}
-		if at == "ready" {
-			if uid, gid, err := a.Sys.LookupUser(pl.User); err == nil {
-				a.Sys.Lchown(f.Path, uid, gid)
-			}
+		if at == "ready" && !realSys && fakeUID >= 0 {
+			a.Sys.Lchown(f.Path, fakeUID, fakeGID)
 		}
 	}
 	return nil
@@ -1795,8 +1899,8 @@ func readResponseField(body io.Reader, field string) (string, error) {
 	return value, nil
 }
 
-// swUnitText 软件的 systemd 单元。
-func swUnitText(pl *proto.SoftwarePlan) string {
+// swUnitText 软件的 systemd 单元（环境变量统一指向 root 独占目录 <ferryDir>/software/env/<name>.env）。
+func (a *Agent) swUnitText(pl *proto.SoftwarePlan) string {
 	var b strings.Builder
 	svcType := pl.ServiceType
 	if svcType == "" {
@@ -1809,7 +1913,7 @@ func swUnitText(pl *proto.SoftwarePlan) string {
 		fmt.Fprintf(&b, "WorkingDirectory=%s\n", pl.Workdir)
 	}
 	if len(pl.Env) > 0 {
-		fmt.Fprintf(&b, "EnvironmentFile=%s\n", swEnvFile(pl.Dir))
+		fmt.Fprintf(&b, "EnvironmentFile=%s\n", filepath.ToSlash(a.swEnvPath(pl.Name)))
 	}
 	// systemd 会把 % 当说明符：写成 %%
 	fmt.Fprintf(&b, "ExecStart=%s\n", strings.ReplaceAll(pl.Exec, "%", "%%"))
@@ -1887,6 +1991,12 @@ func (a *Agent) swcontrol() int {
 	action := a.req.Action
 	if action != "start" && action != "stop" && action != "restart" {
 		return a.result(proto.CodeBadInput, "未知操作："+action, nil)
+	}
+	if action != "stop" {
+		unitText, _ := os.ReadFile(a.unitPath(in.Unit))
+		if err := a.verifyInstanceEnvSafe(in.Name, in.Dir, string(unitText)); err != nil {
+			return a.result(proto.CodeFailed, err.Error(), nil)
+		}
 	}
 	label := map[string]string{"start": "启动", "stop": "停止", "restart": "重启"}[action]
 	a.info(proto.EvSoftware, in.Name, "%s %s", label, in.Unit)
@@ -1980,6 +2090,7 @@ func (a *Agent) swremove() int {
 			a.fail(proto.EvFail, in.Name, "%s", msg)
 			return a.result(proto.CodeFailed, msg, nil)
 		}
+		_ = a.removeManagedSwEnv(in.Name)
 	} else {
 		// 记下原来的记录、系统服务：以后可以在「软件」里恢复
 		k := proto.KeptSoftware{SoftwareInstance: *in, RemovedAt: a.Sys.Now(), UnitText: string(unitText), LogrotateText: rotateText}
@@ -2019,6 +2130,7 @@ func (a *Agent) removeKept(k *proto.KeptSoftware) int {
 		a.fail(proto.EvFail, k.Name, "%s", msg)
 		return a.result(proto.CodeFailed, msg, nil)
 	}
+	_ = a.removeManagedSwEnv(k.Name)
 	os.Remove(a.keptFile(k.Name))
 	a.info(proto.EvSoftware, k.Name, "已删除")
 	return a.result(proto.CodeOK, "", nil)
@@ -2045,17 +2157,143 @@ func (a *Agent) swlogs() int {
 		if err != nil {
 			return a.result(proto.CodeBadInput, "日志路径无效："+f, nil)
 		}
+		displayPath := f
+		if hasGlob(f) {
+			matchedRel, gerr := newestGlobInDir(in.Dir, rel)
+			if gerr != nil {
+				return a.result(proto.CodeFailed, "读 "+f+" 失败："+gerr.Error(), nil)
+			}
+			rel = matchedRel
+			displayPath = filepath.ToSlash(filepath.Join(in.Dir, filepath.FromSlash(matchedRel)))
+		}
 		fh, err := openRegular(in.Dir, rel)
 		if err != nil {
-			return a.result(proto.CodeFailed, "读 "+f+" 失败："+err.Error(), nil)
+			return a.result(proto.CodeFailed, "读 "+displayPath+" 失败："+err.Error(), nil)
 		}
 		defer fh.Close()
 		text := tailOpenFile(fh, n)
 		if text.Lines == nil {
 			text.Lines = []string{}
 		}
-		return a.result(proto.CodeOK, f, text)
+		return a.result(proto.CodeOK, displayPath, text)
 	}
 	lines := a.Sys.Journal(in.Unit, n, time.Time{})
 	return a.result(proto.CodeOK, "journalctl -u "+in.Unit, proto.LogText{Lines: lines, Truncated: len(lines) >= n})
+}
+
+// newestGlobInDir 在 os.OpenRoot(base) 约束下安全展开相对通配符路径，
+// 跳过所有符号链接目录/文件及应用密钥文件，返回最近修改的普通文件相对路径。
+func newestGlobInDir(base, relPattern string) (string, error) {
+	cleanPat, err := safeCleanRel(filepath.ToSlash(relPattern))
+	if err != nil {
+		return "", errors.New("日志路径不在安装目录内")
+	}
+	realBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", fmt.Errorf("没有这个日志文件：%w", os.ErrNotExist)
+		}
+		return "", err
+	}
+	root, err := os.OpenRoot(realBase)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+
+	segs := strings.Split(cleanPat, "/")
+	for _, seg := range segs {
+		if _, merr := path.Match(seg, ""); merr != nil {
+			return "", fmt.Errorf("日志通配符无效：%w", merr)
+		}
+	}
+
+	const maxEntries = 10000
+	visited := 0
+	bestRel := ""
+	bestMTime := int64(0)
+
+	var walk func(curDir string, idx int) error
+	walk = func(curDir string, idx int) error {
+		if idx >= len(segs) || visited >= maxEntries {
+			return nil
+		}
+		seg := segs[idx]
+		last := idx == len(segs)-1
+		if !hasGlob(seg) {
+			next := joinRootRel(curDir, seg)
+			st, lerr := root.Lstat(next)
+			if lerr != nil {
+				return nil
+			}
+			if st.Mode()&os.ModeSymlink != 0 {
+				return nil
+			}
+			if last {
+				if !st.Mode().IsRegular() || isAppSecretsFile(filepath.Join(realBase, filepath.FromSlash(next))) {
+					return nil
+				}
+				if t := st.ModTime().UnixNano(); bestRel == "" || t > bestMTime || (t == bestMTime && next > bestRel) {
+					bestRel, bestMTime = next, t
+				}
+				return nil
+			}
+			if !st.IsDir() {
+				return nil
+			}
+			return walk(next, idx+1)
+		}
+		openDir := curDir
+		if openDir == "" {
+			openDir = "."
+		}
+		df, oerr := root.Open(openDir)
+		if oerr != nil {
+			return nil
+		}
+		ents, rerr := df.ReadDir(-1)
+		df.Close()
+		if rerr != nil {
+			return nil
+		}
+		for _, e := range ents {
+			visited++
+			if visited > maxEntries {
+				break
+			}
+			name := e.Name()
+			ok, merr := path.Match(seg, name)
+			if merr != nil || !ok {
+				continue
+			}
+			next := joinRootRel(curDir, name)
+			st, lerr := root.Lstat(next)
+			if lerr != nil || st.Mode()&os.ModeSymlink != 0 {
+				continue
+			}
+			if last {
+				if !st.Mode().IsRegular() || isAppSecretsFile(filepath.Join(realBase, filepath.FromSlash(next))) {
+					continue
+				}
+				if t := st.ModTime().UnixNano(); bestRel == "" || t > bestMTime || (t == bestMTime && next > bestRel) {
+					bestRel, bestMTime = next, t
+				}
+				continue
+			}
+			if st.IsDir() {
+				if err := walk(next, idx+1); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+
+	if err := walk("", 0); err != nil {
+		return "", err
+	}
+	if bestRel == "" {
+		return "", fmt.Errorf("没有匹配到日志文件：%w", os.ErrNotExist)
+	}
+	return bestRel, nil
 }

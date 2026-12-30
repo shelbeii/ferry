@@ -115,10 +115,14 @@ func (a *Agent) logtail() int {
 		if err != nil {
 			return a.result(proto.CodeFailed, err.Error(), nil)
 		}
-		out.Text = tailEnd(f, st.Size(), n)
+		text, err := tailEndCancel(f, st.Size(), n, a.canceled)
+		if err != nil {
+			return a.result(proto.CodeFailed, err.Error(), nil)
+		}
+		out.Text = text
 		out.Text.File = rel
-		// 从读到的地方接着看；换了新文件（按大小切分）时 -F 从新文件开头看
-		out.Path, out.Follow = p, fmt.Sprintf("tail -c +%d -F -- %s", st.Size()+1, shellQuote(p))
+		// 交由引擎经安全追踪循环（safe_log + O_NOFOLLOW/inode 复核）从断点继续读取，严禁下发裸 tail -F 命令。
+		out.Stream, out.Path, out.FollowOffset = true, p, st.Size()+1
 		return a.result(proto.CodeOK, "", out)
 	}
 	src, err := a.logSourceForRun(s, run)
@@ -137,16 +141,16 @@ func (a *Agent) logSourceForRun(s *proto.AppSpec, run proto.LogRun) (*logSource,
 		if run.Dir == "" {
 			return nil, errors.New("还没有部署过")
 		}
-		return &logSource{Base: run.Dir, Files: run.Files}, nil
+		return &logSource{Base: run.Dir, Files: run.Files, canceled: a.canceled, wrap: a.cancelable}, nil
 	}
 	if run.Dir != "" {
-		return &logSource{Base: run.Dir, Files: run.Files}, nil
+		return &logSource{Base: run.Dir, Files: run.Files, canceled: a.canceled, wrap: a.cancelable}, nil
 	}
 	dir := a.logsDir(s.Name, run.Release)
 	if p := filepath.Join(dir, ".pending-"+run.ID); isDir(p) {
-		return &logSource{Base: p, Files: run.Files}, nil
+		return &logSource{Base: p, Files: run.Files, canceled: a.canceled, wrap: a.cancelable}, nil
 	}
-	return &logSource{TarGz: filepath.Join(dir, run.ID+".tar.gz"), Files: run.Files}, nil
+	return &logSource{TarGz: filepath.Join(dir, run.ID+".tar.gz"), Files: run.Files, canceled: a.canceled, wrap: a.cancelable}, nil
 }
 
 // pickRun 定向定位要看的那次运行：
@@ -238,8 +242,16 @@ func journalTail(sh func(cmd string) (string, error), unit string, run proto.Log
 		if last.Cursor == "" || err != nil {
 			return []string{}, "", nil // 这个服务还没有输出
 		}
+		// 历史最新日志早于本次运行起点：当前运行尚无新输出，返回空列表与空 cursor（使 journalFollow 自动按 --since 实时等待），
+		// 绝不向 journalctl 传入 --since > --until 导致 exit 1。
+		if !run.Start.IsZero() && time.UnixMicro(usec).Before(run.Start.Truncate(time.Microsecond)) {
+			return []string{}, "", nil
+		}
 		cursor = last.Cursor
 		until = time.UnixMicro(usec + 1) // 多给 1 微秒：不管到点算不算在内，最新一条都取到
+	}
+	if !run.Start.IsZero() && until.Before(run.Start.Truncate(time.Microsecond)) {
+		return []string{}, "", nil
 	}
 	bounds += " --until " + journalTime(until)
 	out, err := sh(fmt.Sprintf("%s -o short-iso -q -r -n %d%s", journal, n, bounds))
@@ -331,7 +343,7 @@ func validateLogPendingPath(base, rel string) error {
 }
 
 // validateLogGlobTargets 校验通配符日志路径的静态前缀与全部中间通配目录均无符号链接，
-// 且当前已匹配的全部文件均为位于 base 内的普通非密钥文件。
+// 且当前已匹配的普通文件均为位于 base 内的非密钥文件；与 logread.go:match / engine/ops.go 一致，安全跳过最终叶子轮转软链。
 func validateLogGlobTargets(base, rel string) error {
 	parts := strings.Split(rel, "/")
 	var staticParts []string
@@ -370,10 +382,31 @@ func validateLogGlobTargets(base, rel string) error {
 	if err != nil {
 		return fmt.Errorf("日志通配符无效：%w", err)
 	}
+	root, rerr := os.OpenRoot(base)
+	if rerr != nil {
+		if os.IsNotExist(rerr) {
+			return nil
+		}
+		return rerr
+	}
+	defer root.Close()
 	for _, m := range matches {
+		if isAppSecretsFile(m) {
+			return errors.New("应用密钥文件不能作为日志读取")
+		}
 		mr, err := filepath.Rel(base, m)
 		if err != nil {
 			return errors.New("日志文件不在日志目录里")
+		}
+		mrSlash := filepath.ToSlash(mr)
+		if mrSlash == "" || mrSlash == "." || mrSlash == ".." || strings.HasPrefix(mrSlash, "../") {
+			return errors.New("日志文件不在日志目录里")
+		}
+		if st, lerr := root.Lstat(mrSlash); lerr == nil && st.Mode()&os.ModeSymlink != 0 {
+			// 安全跳过轮转软链（如 logs/current.log -> server-2026.log），避免阻断实时日志跟随。
+			continue
+		} else if errors.Is(lerr, os.ErrNotExist) {
+			continue
 		}
 		f, err := openRegular(base, mr)
 		if err != nil {
@@ -388,52 +421,88 @@ func validateLogGlobTargets(base, rel string) error {
 }
 
 // validateExternalDiagLog 校验应用目录之外的绝对路径 diagLogs（支持通配符）：
-// 逐段检查全部祖先目录及目标文件不含符号链接，并拒绝应用密钥文件（.ferry-secrets.env），阻断非应用目录日志跟随越权读取。
+// 对静态祖先链使用 checkAncestorsNoUntrustedSymlink（允许 root 所有且不可写的系统/数据盘软链，如 /var/log -> /mnt/data/log 与 macOS /var -> /private/var），
+// 拒绝任何非 root 或可写父目录内的符号链接、中间通配符软链目录及应用密钥文件；通配符展开时跳过叶子轮转软链。
 func validateExternalDiagLog(p string) error {
 	if isAppSecretsFile(p) {
 		return errors.New("应用密钥文件不能作为日志读取")
 	}
-	clean := path.Clean(p)
-	parts := strings.Split(strings.TrimPrefix(clean, "/"), "/")
-	// 逐段校验从根到父目录的每一级（含静态前缀与通配中间目录），即便目标文件尚不存在也阻断祖先软链
-	for i := 0; i < len(parts)-1; i++ {
-		prefix := "/" + strings.Join(parts[:i+1], "/")
-		if hasGlob(prefix) {
-			dirs, err := filepath.Glob(prefix)
-			if err != nil {
-				return fmt.Errorf("日志通配符无效：%w", err)
-			}
-			for _, d := range dirs {
-				if st, lerr := os.Lstat(d); lerr == nil && st.Mode()&os.ModeSymlink != 0 {
-					return errors.New("日志路径包含符号链接，拒绝跟随")
-				}
-			}
-			continue
+	native := filepath.Clean(filepath.FromSlash(p))
+	parentDir := filepath.Dir(native)
+	staticParent := parentDir
+	for hasGlob(staticParent) {
+		up := filepath.Dir(staticParent)
+		if up == staticParent {
+			break
 		}
-		st, err := os.Lstat(prefix)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
+		staticParent = up
+	}
+	if !hasGlob(staticParent) {
+		anc := staticParent
+		for anc != filepath.Dir(anc) {
+			if _, serr := os.Lstat(anc); serr == nil {
 				break
+			} else if !errors.Is(serr, os.ErrNotExist) {
+				return serr
 			}
-			return err
+			anc = filepath.Dir(anc)
 		}
-		if st.Mode()&os.ModeSymlink != 0 {
-			return errors.New("日志路径包含符号链接，拒绝跟随")
+		if err := checkAncestorsNoUntrustedSymlink(anc); err != nil {
+			return fmt.Errorf("日志路径包含不可信符号链接，拒绝跟随：%w", err)
+		}
+		if realAnc, rerr := filepath.EvalSymlinks(anc); rerr == nil {
+			if err := checkAncestorsNoUntrustedSymlink(realAnc); err != nil {
+				return fmt.Errorf("日志路径包含不可信符号链接，拒绝跟随：%w", err)
+			}
 		}
 	}
-	if hasGlob(p) {
-		matches, err := filepath.Glob(p)
+	if hasGlob(parentDir) {
+		relMid, rerr := filepath.Rel(staticParent, parentDir)
+		if rerr == nil && relMid != "." && relMid != ".." {
+			cur := staticParent
+			for _, seg := range strings.Split(filepath.ToSlash(relMid), "/") {
+				cur = filepath.Join(cur, seg)
+				if !hasGlob(cur) {
+					continue
+				}
+				dirs, err := filepath.Glob(cur)
+				if err != nil {
+					return fmt.Errorf("日志通配符无效：%w", err)
+				}
+				for _, d := range dirs {
+					if st, lerr := os.Lstat(d); lerr == nil && st.Mode()&os.ModeSymlink != 0 {
+						return errors.New("日志路径包含符号链接，拒绝跟随")
+					}
+				}
+			}
+		}
+	}
+	if hasGlob(native) {
+		matches, err := filepath.Glob(native)
 		if err != nil {
 			return fmt.Errorf("日志通配符无效：%w", err)
 		}
 		for _, m := range matches {
+			if isAppSecretsFile(m) {
+				return errors.New("应用密钥文件不能作为日志读取")
+			}
+			st, lerr := os.Lstat(m)
+			if lerr != nil {
+				if errors.Is(lerr, os.ErrNotExist) {
+					continue
+				}
+				return lerr
+			}
+			if st.Mode()&os.ModeSymlink != 0 {
+				continue
+			}
 			if err := validateExternalLogFile(m); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
-	return validateExternalLogFile(p)
+	return validateExternalLogFile(native)
 }
 
 func validateExternalLogFile(p string) error {

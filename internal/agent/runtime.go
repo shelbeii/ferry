@@ -167,31 +167,9 @@ func (a *Agent) runtime() int {
 	}
 	defer unlock()
 
-	// 装软件时指定了放 JDK 的目录：装到它下面以版本命名的文件夹（如 jdk-17.0.13_11-x64），不动 java-N 链接
+	// 指定了放 JDK 的自定义目录：统一走 installCustomJDK，强制校验 root 所有目录链并登记到 .custom-jdks
 	if r.Dir != "" {
-		if r.KeepDefault {
-			return a.installCustomJDK(r, stage)
-		}
-		if err := validInstallDir(r.Dir); err != nil {
-			return a.result(proto.CodeBadInput, "JDK "+err.Error(), nil)
-		}
-		final := filepath.Join(r.Dir, r.ID)
-		if a.ferryJDKAt(final, r.Java) {
-			a.info(proto.EvRuntime, "", "JDK %d 已在 %s", r.Java, filepath.ToSlash(final))
-			return a.result(proto.CodeOK, "", proto.Runtime{ID: r.ID, Java: r.Java})
-		}
-		if ents, err := os.ReadDir(final); err == nil && len(ents) > 0 {
-			return a.result(proto.CodeFailed, "JDK 安装目录 "+filepath.ToSlash(final)+" 已存在且不是 Ferry 装的 JDK：删掉它，或换一个目录", nil)
-		}
-		if err := mkdirInstallParents(r.Dir); err != nil {
-			return a.result(proto.CodeFailed, "创建 JDK 安装目录失败："+err.Error(), nil)
-		}
-		os.Remove(final) // 空目录：解好后整个换上
-		if code, msg := a.unpackJDK(r, stage, final); code != proto.CodeOK {
-			return a.result(code, msg, nil)
-		}
-		a.info(proto.EvRuntime, "", "JDK %d 已安装：%s", r.Java, filepath.ToSlash(final))
-		return a.result(proto.CodeOK, "", proto.Runtime{ID: r.ID, Java: r.Java})
+		return a.installCustomJDK(r, stage)
 	}
 	final := filepath.Join(dir, r.ID)
 	if stage == "" && !a.ferryJDKAt(final, r.Java) {
@@ -207,10 +185,17 @@ func (a *Agent) runtime() int {
 	}
 	link := filepath.Join(dir, fmt.Sprintf("java-%d", r.Java))
 	if r.KeepDefault {
-		if _, err := os.Lstat(link); err == nil {
+		if target, err := a.Sys.ReadLink(link); err == nil {
+			if reRuntimeID.MatchString(target) {
+				if st, serr := os.Stat(filepath.Join(dir, target, "bin", "java")); serr == nil && st.Mode().IsRegular() {
+					return a.result(proto.CodeOK, "", proto.Runtime{ID: r.ID, Java: r.Java, Version: r.Version})
+				}
+			}
+			// 悬空或指向无效目标的共享链接：不提前返回，继续执行 SwitchLink 自动修复
+		} else if _, lerr := os.Lstat(link); lerr == nil {
 			return a.result(proto.CodeOK, "", proto.Runtime{ID: r.ID, Java: r.Java, Version: r.Version})
-		} else if !os.IsNotExist(err) {
-			return a.result(proto.CodeFailed, "读取共享 JDK 链接失败："+err.Error(), nil)
+		} else if !os.IsNotExist(lerr) {
+			return a.result(proto.CodeFailed, "读取共享 JDK 链接失败："+lerr.Error(), nil)
 		}
 	}
 	if err := a.Sys.SwitchLink(link, r.ID); err != nil {
@@ -278,7 +263,7 @@ func (a *Agent) unpackJDK(r *proto.RuntimeSpec, stage, final string) (int, strin
 		return proto.CodeFailed, err.Error()
 	}
 	defer os.RemoveAll(tmp)
-	if err := os.Chmod(tmp, 0o755); err != nil {
+	if err := safeChmodNoFollow(tmp, 0o755); err != nil {
 		return proto.CodeFailed, err.Error()
 	}
 	if err := extractJDK(src, tmp); err != nil {
@@ -296,7 +281,7 @@ func (a *Agent) unpackJDK(r *proto.RuntimeSpec, stage, final string) (int, strin
 	if err := os.WriteFile(filepath.Join(tmp, ".ferry-runtime.json"), meta, 0o644); err != nil {
 		return proto.CodeFailed, "记录 JDK 版本失败：" + err.Error()
 	}
-	if r.Dir == "" || !r.KeepDefault {
+	if r.Dir == "" {
 		os.RemoveAll(final)
 	}
 	if err := os.Rename(tmp, final); err != nil {

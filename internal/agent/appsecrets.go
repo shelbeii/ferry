@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -67,14 +69,19 @@ func (a *Agent) appSecretsPath(app, id string) string {
 }
 
 func readAppSecrets(file string) ([]byte, error) {
-	fi, err := os.Lstat(file)
+	f, err := safeOpenRegular(file)
 	if err != nil {
 		return nil, err
 	}
-	if !fi.Mode().IsRegular() || fi.Mode().Perm() != 0o600 {
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() || (runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600) {
 		return nil, errors.New("应用密钥文件必须是权限为 0600 的普通文件")
 	}
-	return os.ReadFile(file)
+	return io.ReadAll(io.LimitReader(f, 4<<20))
 }
 
 func appSecretNames(data []byte) []string {
@@ -128,10 +135,17 @@ func (a *Agent) secretset() int {
 	if len(a.req.Apps) == 0 {
 		return a.result(proto.CodeBadInput, "请选择配置了应用密钥的应用", nil)
 	}
+	apps := append([]proto.AppSpec(nil), a.req.Apps...)
+	for i := range apps {
+		if err := a.reconcileZD(&apps[i]); err != nil {
+			return a.result(proto.CodeFailed, err.Error(), nil)
+		}
+		a.applySlot(&apps[i])
+	}
 	var out proto.DeployOutcome
 	failed := false
-	for i := range a.req.Apps {
-		s := &a.req.Apps[i]
+	for i := range apps {
+		s := &apps[i]
 		o := proto.AppOutcome{App: s.Name, Release: a.current(s.Name), Result: "SKIPPED"}
 		if !failed {
 			o.Result, o.Msg = "OK", ""

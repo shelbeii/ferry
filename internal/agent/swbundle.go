@@ -13,7 +13,11 @@ import (
 	"strings"
 )
 
-var systemBundleFilename = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+~:%-]{0,239}$`)
+var (
+	systemBundleFilename = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+~:%-]{0,239}$`)
+	// maxSystemBundleBytes 离线系统软件包 ZIP 解压总字节上限（默认 2 GiB，按实际解压字节强制截断，防 ZIP 炸弹）。
+	maxSystemBundleBytes int64 = 2 << 30
+)
 
 func checkSystemBundle(manager, bundle string) error {
 	switch bundle {
@@ -38,7 +42,7 @@ func unpackSystemBundle(src, dst, bundle string) ([]string, error) {
 	}
 	defer z.Close()
 	var files []string
-	var size uint64
+	var written int64
 	seen := map[string]bool{}
 	for _, entry := range z.File {
 		if !strings.EqualFold(path.Ext(entry.Name), "."+bundle) {
@@ -48,15 +52,17 @@ func unpackSystemBundle(src, dst, bundle string) ([]string, error) {
 		if !entry.Mode().IsRegular() || !systemBundleFilename.MatchString(name) || seen[name] {
 			return nil, fmt.Errorf("离线软件包文件名无效或重复：%q", name)
 		}
-		if len(files) >= 512 || entry.UncompressedSize64 > (2<<30)-size {
+		remain := maxSystemBundleBytes - written
+		if len(files) >= 512 || remain <= 0 || entry.UncompressedSize64 > uint64(remain) {
 			return nil, errors.New("离线包集合超过 512 个包或 2 GiB 解压大小")
 		}
-		size += entry.UncompressedSize64
 		seen[name] = true
 		local := filepath.Join(dst, name)
-		if err := extractSystemPackage(entry, local, bundle); err != nil {
+		n, err := extractSystemPackage(entry, local, bundle, remain)
+		if err != nil {
 			return nil, fmt.Errorf("%s：%w", name, err)
 		}
+		written += n
 		files = append(files, local)
 	}
 	if len(files) == 0 {
@@ -65,39 +71,59 @@ func unpackSystemBundle(src, dst, bundle string) ([]string, error) {
 	return files, nil
 }
 
-func extractSystemPackage(entry *zip.File, dst, bundle string) error {
+func extractSystemPackage(entry *zip.File, dst, bundle string, limit int64) (int64, error) {
 	r, err := entry.Open()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer r.Close()
 	magic := []byte("!<arch>\n")
 	if bundle == "rpm" {
 		magic = []byte{0xed, 0xab, 0xee, 0xdb}
 	}
+	if int64(len(magic)) > limit {
+		return 0, errors.New("离线包集合超过 512 个包或 2 GiB 解压大小")
+	}
 	head := make([]byte, len(magic))
 	if _, err := io.ReadFull(r, head); err != nil || !bytes.Equal(head, magic) {
-		return fmt.Errorf("文件不是有效的 %s 软件包", strings.ToUpper(bundle))
+		return 0, fmt.Errorf("文件不是有效的 %s 软件包", strings.ToUpper(bundle))
 	}
-	return writeEntry(dst, io.MultiReader(bytes.NewReader(head), r), 0o600)
+	return writeEntryLimit(dst, io.MultiReader(bytes.NewReader(head), r), 0o600, limit)
 }
 
 func writeEntry(p string, r io.Reader, mode os.FileMode) error {
+	_, err := writeEntryLimit(p, r, mode, maxSystemBundleBytes)
+	return err
+}
+
+func writeEntryLimit(p string, r io.Reader, mode os.FileMode, limit int64) (int64, error) {
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		return err
+		return 0, err
 	}
 	out, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	if _, err := io.Copy(out, r); err != nil {
-		out.Close()
-		return err
+	cleanup := func(cause error) (int64, error) {
+		_ = out.Close()
+		_ = os.Remove(p)
+		return 0, cause
+	}
+	n, err := io.Copy(out, io.LimitReader(r, limit+1))
+	if err != nil {
+		return cleanup(err)
+	}
+	if n > limit {
+		return cleanup(errors.New("离线包集合超过 512 个包或 2 GiB 解压大小"))
+	}
+	if err := out.Chmod(mode); err != nil {
+		return cleanup(err)
 	}
 	if err := out.Close(); err != nil {
-		return err
+		_ = os.Remove(p)
+		return 0, err
 	}
-	return os.Chmod(p, mode)
+	return n, nil
 }
 
 // checkSingleSystemPackage 校验单个 .rpm / .deb 离线包文件头并复制到临时目录供包管理器使用。

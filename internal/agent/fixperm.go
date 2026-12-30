@@ -56,9 +56,18 @@ func (a *Agent) fixAccess(user, p string, flag byte, isDir, apply bool) (string,
 	if protectedPath(p) || otherHome(p, user) {
 		return "", false
 	}
+	realP := p
+	if rp, err := verifySafeAccessTarget(p); err == nil {
+		realP = rp
+	} else if isRealSystem(a.Sys) || !os.IsNotExist(err) {
+		return "", false
+	}
+	if protectedPath(realP) || otherHome(realP, user) {
+		return "", false
+	}
 	o, err := a.Sys.Ownership(p)
 	uid, gids, uerr := a.Sys.UserGroups(user)
-	if err != nil || uerr != nil {
+	if err != nil || uerr != nil || o.Perm&os.ModeSymlink != 0 {
 		return "", false
 	}
 	perm := uint32(o.Perm.Perm())
@@ -83,7 +92,7 @@ func (a *Agent) fixAccess(user, p string, flag byte, isDir, apply bool) (string,
 	}
 	if flag == 'w' {
 		// 要写入（如临时目录）：交给运行用户
-		if a.isRootOrAncestor(p) {
+		if a.isRootOrAncestor(p) || a.isRootOrAncestor(realP) {
 			return "", false
 		}
 		_, gid, err := a.Sys.LookupUser(user)
@@ -141,9 +150,12 @@ func (a *Agent) fixAccess(user, p string, flag byte, isDir, apply bool) (string,
 	return desc, true
 }
 
-// modeBits 权限位连同 setuid / setgid / sticky（chmod 时不能丢掉）。
+// modeBits 仅保留安全权限位：普通文件剥离 setuid/setgid/sticky，目录仅保留基础权限位与 sticky（绝不保留 setuid/setgid）。
 func modeBits(m os.FileMode) os.FileMode {
-	return m & (os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky)
+	if m.IsDir() {
+		return m & (os.ModePerm | os.ModeSticky)
+	}
+	return m.Perm()
 }
 
 // fixRootDir 部署根目录（及其下 ferry 管理的目录）属主不是 root 或他人可写：改回 root 所有、去掉组与其他用户的写权限。
@@ -152,8 +164,23 @@ func (a *Agent) fixRootDir(root, d string, apply bool) (string, bool) {
 	if d != root && !strings.HasPrefix(d, root+"/") || protectedPath(d) {
 		return "", false
 	}
+	realD := d
+	if rp, err := verifySafeAccessTarget(d); err == nil {
+		realD = rp
+	} else if isRealSystem(a.Sys) || !os.IsNotExist(err) {
+		return "", false
+	}
+	if protectedPath(realD) {
+		return "", false
+	}
+	if d != root {
+		rel := strings.TrimPrefix(d, root+"/")
+		if !noLinkUnder(root, rel) {
+			return "", false
+		}
+	}
 	o, err := a.Sys.Ownership(d)
-	if err != nil {
+	if err != nil || o.Perm&os.ModeSymlink != 0 {
 		return "", false
 	}
 	var steps []string
@@ -173,7 +200,7 @@ func (a *Agent) fixRootDir(root, d string, apply bool) (string, bool) {
 				return desc + "失败：" + err.Error(), false
 			}
 		}
-		if err := a.Sys.Chmod(d, modeBits(o.Perm)&^0o022); err != nil {
+		if err := a.Sys.Chmod(d, o.Perm.Perm()&^0o022); err != nil {
 			return desc + "失败：" + err.Error(), false
 		}
 	}

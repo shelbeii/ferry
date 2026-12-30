@@ -237,7 +237,7 @@ func TestComposeDeployHealthSecretsMonitorAndRollback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(envRaw), "DOLLAR=a$$b") || !strings.Contains(string(envRaw), "FERRY_DATA_DIR=") {
+	if !strings.Contains(string(envRaw), `DOLLAR="a\$b"`) || !strings.Contains(string(envRaw), `FERRY_DATA_DIR="`) {
 		t.Errorf(".ferry-compose.env 转义或内置变量异常：\n%s", string(envRaw))
 	}
 	rtRaw, err := os.ReadFile(filepath.Join(relDir, proto.ComposeRuntimeEnvFile))

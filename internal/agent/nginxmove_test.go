@@ -125,7 +125,11 @@ func TestNginxMoveFailuresRestoreOldInstance(t *testing.T) {
 			s.NginxConf = ManagedMarker + "\nserver { listen 45124; root /site; }\n"
 			switch phase {
 			case "config":
-				broken.cmd = nginxCheckCommand(next.Hosting) + " 2>&1"
+				wantCheck, err := nginxDropPrivCommand(next.User, nginxCheckCommand(next.Hosting))
+				if err != nil {
+					t.Fatal(err)
+				}
+				broken.cmd = wantCheck + " 2>&1"
 			case "reload":
 				broken.unit = next.Unit
 			case "health":

@@ -20,6 +20,7 @@ type zdPending struct {
 	Started                        time.Time
 	Finishing                      bool
 	OldActiveZD                    bool
+	Rollback                       bool `json:"Rollback,omitempty"`
 }
 
 func (a *Agent) zdPendingFile(app string) string {
@@ -50,6 +51,19 @@ func (a *Agent) checkZDProxy(s *proto.AppSpec, port int) error {
 		st := a.readBackendHTTPS(s.Name)
 		if st.Instance != s.HTTPS.Instance || st.Unit == "" || a.Sys.UnitProps(st.Unit).Active != "active" {
 			return errors.New("托管 HTTPS 入口未确认运行")
+		}
+		in, err := a.loadHostingInstance(s.HTTPS.Instance)
+		if err != nil || in == nil || in.Hosting == nil {
+			return fmt.Errorf("托管 HTTPS 实例 %s 配置不可用", s.HTTPS.Instance)
+		}
+		if in.Unit != st.Unit {
+			return errors.New("托管 HTTPS 入口单元不匹配")
+		}
+		siteConf := a.nginxSitePath(s, in)
+		upstream := strings.ReplaceAll(s.HTTPS.Upstream, proto.ProxyPort, strconv.Itoa(port))
+		wantConf := strings.ReplaceAll(s.HTTPS.Config, proto.BackendHTTPSUpstream, upstream)
+		if !sameFile(siteConf, []byte(wantConf)) {
+			return fmt.Errorf("托管 HTTPS 站点配置未指向预期槽位端口 %d", port)
 		}
 	}
 	return nil
@@ -132,6 +146,7 @@ func (a *Agent) reconcileZD(s *proto.AppSpec) error {
 	path := a.zdPendingFile(s.Name)
 	b, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
+		a.applySlot(s)
 		return nil
 	}
 	if err != nil {
@@ -187,7 +202,9 @@ func (a *Agent) reconcileZD(s *proto.AppSpec) error {
 		if err := a.Sys.Systemctl("stop", p.Unit); err != nil || isRunning(a.Sys.UnitProps(p.Unit)) {
 			return manual
 		}
-		a.markFailed(s.Name, p.ID)
+		if !p.Rollback {
+			a.markFailed(s.Name, p.ID)
+		}
 		if err := os.Remove(path); err != nil {
 			return err
 		}

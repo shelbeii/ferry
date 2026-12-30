@@ -54,6 +54,9 @@ func (o safeExtractOptions) isReserved(name string) bool {
 // extractTarSafe 使用 Go os.OpenRoot 与两阶段链接建立安全解压 tar 流，
 // 彻底杜绝链式相对符号链接逃逸、硬链接指向非普通文件、以及 setuid/setgid 权限残留。
 func extractTarSafe(tr *tar.Reader, dst string, opts safeExtractOptions) error {
+	if opts.strip < 0 || opts.strip > maxPackageStrip {
+		return fmt.Errorf("压缩包剥离层数无效：%d", opts.strip)
+	}
 	if err := os.MkdirAll(dst, 0o755); err != nil {
 		return err
 	}
@@ -307,6 +310,9 @@ func validateSymlinkWithinRoot(root *os.Root, linkName string) error {
 
 // extractZipSafe 使用 Go os.OpenRoot 与两阶段符号链接校验安全解压 zip。
 func extractZipSafe(src, dst string, opts safeExtractOptions) error {
+	if opts.strip < 0 || opts.strip > maxPackageStrip {
+		return fmt.Errorf("压缩包剥离层数无效：%d", opts.strip)
+	}
 	z, err := zip.OpenReader(src)
 	if err != nil {
 		return err

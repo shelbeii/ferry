@@ -32,8 +32,76 @@ func (a *Agent) jobTimerText(s *proto.AppSpec, id string) []byte {
 
 func jobTimer(unit string) string { return strings.TrimSuffix(unit, ".service") + "-schedule.timer" }
 
+// validateJob 校验定时任务配置，防止 Timer 名称路径穿越、覆盖非受管单元或与静态/ZD 冲突。
+func validateJob(s *proto.AppSpec) error {
+	j := s.Job
+	if s.Type == proto.TypeStatic {
+		return fmt.Errorf("%s：静态站点不能配置定时任务（job）", s.Name)
+	}
+	if s.ZD != nil {
+		return fmt.Errorf("%s：不停机发布（zeroDowntime）不能与定时任务（job）同时使用", s.Name)
+	}
+	wantTimer := jobTimer(s.Unit)
+	if j.Timer == "" || j.Timer != wantTimer || !strings.HasSuffix(j.Timer, ".timer") ||
+		strings.HasPrefix(j.Timer, "-") || strings.ContainsAny(j.Timer, `/\`) || strings.Contains(j.Timer, "..") ||
+		!reSafe.MatchString(strings.ReplaceAll(j.Timer, "@", "_")) {
+		return fmt.Errorf("%s：定时任务定时器名无效 %q", s.Name, j.Timer)
+	}
+	if !strings.HasPrefix(j.TimerText, ManagedMarker) || strings.ContainsRune(j.TimerText, 0) {
+		return fmt.Errorf("%s：定时任务定时器文件缺少 ferry 标记", s.Name)
+	}
+	if j.TimeoutSec < 0 {
+		return fmt.Errorf("%s：定时任务超时配置无效", s.Name)
+	}
+	for _, sc := range j.Schedule {
+		if strings.TrimSpace(sc) == "" || hasControlChar(sc) {
+			return fmt.Errorf("%s：定时任务计划无效 %q", s.Name, sc)
+		}
+	}
+	section := ""
+	hasCalendar := false
+	hasUnit := false
+	for _, raw := range strings.Split(j.TimerText, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			section = line
+			continue
+		}
+		if section != "[Timer]" {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		k, v = strings.TrimSpace(k), strings.TrimSpace(v)
+		switch k {
+		case "OnCalendar":
+			if v == "" || hasControlChar(v) {
+				return fmt.Errorf("%s：定时任务 OnCalendar 无效", s.Name)
+			}
+			hasCalendar = true
+		case "Unit":
+			if v != s.Unit {
+				return fmt.Errorf("%s：定时器指向的服务单元不匹配 %q", s.Name, v)
+			}
+			hasUnit = true
+		}
+	}
+	if !hasCalendar || !hasUnit {
+		return fmt.Errorf("%s：定时器文件缺少合法的 OnCalendar 或 Unit=%s", s.Name, s.Unit)
+	}
+	return nil
+}
+
 // installJob 只安装时间表。自动部署要等必需钩子通过后再打开定时器。
 func (a *Agent) installJob(s *proto.AppSpec) error {
+	if s.Job == nil || s.Job.Timer != jobTimer(s.Unit) {
+		return fmt.Errorf("%s：定时任务定时器名无效", s.Name)
+	}
 	// 回滚请求已经从目标版本读出并校验了时间表，安装时不再重新读取。
 	if err := a.installUnit(s.Name, s.Job.Timer, []byte(s.Job.TimerText)); err != nil {
 		return err
@@ -169,8 +237,39 @@ func sdTimespan(v string) (int64, bool) {
 	return int64(us + 0.5), true
 }
 
-// jobStatus 定时器开没开、下次运行、上次运行的结果。
-func (a *Agent) jobStatus(s *proto.AppSpec) *proto.JobStatus {
+type jobSnapshot struct {
+	status       *proto.JobStatus
+	activeState  string
+	invocationID string
+	monoStart    string
+	wallStart    string
+	wallExit     string
+}
+
+func (s jobSnapshot) hasTrackingID() bool {
+	return s.invocationID != "" || (s.monoStart != "" && s.monoStart != "0")
+}
+
+func isNewJobInstance(before, after jobSnapshot) bool {
+	if after.invocationID != "" && after.invocationID != before.invocationID {
+		return true
+	}
+	if after.monoStart != "" && after.monoStart != "0" && after.monoStart != before.monoStart {
+		return true
+	}
+	if before.hasTrackingID() {
+		return false
+	}
+	if after.wallStart != "" && after.wallStart != "n/a" && after.wallStart != before.wallStart {
+		return true
+	}
+	if after.wallExit != "" && after.wallExit != "n/a" && after.wallExit != before.wallExit {
+		return true
+	}
+	return false
+}
+
+func (a *Agent) jobShowSnapshot(s *proto.AppSpec) jobSnapshot {
 	st := &proto.JobStatus{Schedule: s.Job.Schedule}
 	out, _ := a.Sys.Shell(jobShowCmd(s.Job.Timer, s.Unit), 10*time.Second)
 	timer, svc, _ := strings.Cut(out, "---")
@@ -180,11 +279,13 @@ func (a *Agent) jobStatus(s *proto.AppSpec) *proto.JobStatus {
 		st.Next = sdTimeISO(v)
 	}
 	st.Running = sp["ActiveState"] == "activating"
-	if start := sp["ExecMainStartTimestamp"]; start != "" && start != "n/a" {
+	start := sp["ExecMainStartTimestamp"]
+	exit := sp["ExecMainExitTimestamp"]
+	if start != "" && start != "n/a" {
 		code, _ := strconv.Atoi(sp["ExecMainStatus"])
 		run := &proto.JobRun{Start: start, Result: sp["Result"], ExitCode: code}
 		if !st.Running {
-			run.End = sp["ExecMainExitTimestamp"]
+			run.End = exit
 			run.OK = run.Result == "success"
 			if t0, t1, ok := parseSDTimes(run.Start, run.End); ok {
 				run.Sec = t1.Sub(t0).Seconds()
@@ -194,7 +295,19 @@ func (a *Agent) jobStatus(s *proto.AppSpec) *proto.JobStatus {
 		}
 		run.Start = sdTimeISO(run.Start)
 	}
-	return st
+	return jobSnapshot{
+		status:       st,
+		activeState:  sp["ActiveState"],
+		invocationID: sp["InvocationID"],
+		monoStart:    sp["ExecMainStartTimestampMonotonic"],
+		wallStart:    start,
+		wallExit:     exit,
+	}
+}
+
+// jobStatus 定时器开没开、下次运行、上次运行的结果。
+func (a *Agent) jobStatus(s *proto.AppSpec) *proto.JobStatus {
+	return a.jobShowSnapshot(s).status
 }
 
 // sdTimeISO systemd 的时间（Thu 2026-11-12 02:30:00 CST，服务器的时区）换成带时区的 RFC 3339，
@@ -222,7 +335,7 @@ func shortTime(s string) string {
 // jobShowCmd 一次读出定时器和服务的状态（中间用 --- 隔开）。
 func jobShowCmd(timer, unit string) string {
 	return "systemctl show " + shellQuote(timer) + " -p ActiveState -p NextElapseUSecRealtime 2>/dev/null; echo ---; " +
-		"systemctl show " + shellQuote(unit) + " -p ActiveState -p Result -p ExecMainStatus -p ExecMainStartTimestamp -p ExecMainExitTimestamp 2>/dev/null"
+		"systemctl show " + shellQuote(unit) + " -p ActiveState -p Result -p ExecMainStatus -p ExecMainStartTimestamp -p ExecMainExitTimestamp -p InvocationID -p ExecMainStartTimestampMonotonic 2>/dev/null"
 }
 
 // showProps systemctl show 的 键=值。
@@ -261,6 +374,12 @@ func jobResultText(r proto.JobRun) string {
 		return fmt.Sprintf("退出码 %d", r.ExitCode)
 	case r.Result == "signal" || r.Result == "core-dump":
 		return "被信号杀掉了（" + r.Result + "）"
+	case r.Result == "not-started":
+		return "提交后 5 秒内未启动（未复用历史运行结果）"
+	case r.Result == "canceled":
+		return "已取消等待（任务结果未确认）"
+	case r.Result == "wait-timeout":
+		return "超过最长等待时间仍未结束（它可能仍在服务器上运行）"
 	case r.Result == "":
 		return "没有运行"
 	}
@@ -269,9 +388,11 @@ func jobResultText(r proto.JobRun) string {
 
 // runJob 现在运行一次：启动服务，边跑边把它的输出发出去，等它结束，返回结果。
 func (a *Agent) runJob(s *proto.AppSpec) proto.JobRun {
-	if p := a.Sys.UnitProps(s.Unit); p.Active == "activating" {
+	wasRunning := a.Sys.UnitProps(s.Unit).Active == "activating"
+	if wasRunning {
 		a.warn(proto.EvWarn, s.Name, "上一次还在运行：等它结束")
 	}
+	before := a.jobShowSnapshot(s)
 	start := a.Sys.Now()
 	a.info(proto.EvStart, s.Name, "运行 %s", s.Unit)
 	if err := a.Sys.Systemctl("start", "--no-block", s.Unit); err != nil {
@@ -323,30 +444,57 @@ func (a *Agent) runJob(s *proto.AppSpec) proto.JobRun {
 		}
 		seen = max(seen, len(lines))
 	}
-	for began := false; ; {
+	began := wasRunning
+	canceled := false
+	timedOutWaitingStart := false
+	timedOutRunning := false
+	for {
 		a.Sys.Sleep(time.Second)
 		if a.canceled() {
+			canceled = true
 			break
 		}
 		emit()
 		p := a.Sys.UnitProps(s.Unit)
 		if p.Active == "activating" || p.Active == "active" {
 			began = true
-		} else if began || a.Sys.Now().Sub(start) > 5*time.Second {
-			break // 跑完了（或者太快，一秒内就结束了）
+		} else if began {
+			break // 已观察到本次启动并结束
+		} else {
+			if snap := a.jobShowSnapshot(s); isNewJobInstance(before, snap) {
+				began = true
+				break // 太快，一秒内已作为新实例跑完
+			}
+			if a.Sys.Now().Sub(start) > 5*time.Second {
+				timedOutWaitingStart = true
+				break
+			}
 		}
 		if a.Sys.Now().Sub(start) > limit {
 			a.warn(proto.EvWarn, s.Name, "超过 %s 还没结束：不等了（它还在服务器上运行）", limit)
+			timedOutRunning = true
 			break
 		}
 	}
-	if !a.canceled() {
+	if !canceled {
 		emit()
 	}
-	st := a.jobStatus(s)
 	run := proto.JobRun{Result: "unknown"}
-	if st.Last != nil {
-		run = *st.Last
+	switch {
+	case canceled:
+		run = proto.JobRun{Result: "canceled"}
+	default:
+		after := a.jobShowSnapshot(s)
+		switch {
+		case timedOutWaitingStart && !isNewJobInstance(before, after):
+			run = proto.JobRun{Result: "not-started"}
+		case !wasRunning && before.hasTrackingID() && !isNewJobInstance(before, after):
+			run = proto.JobRun{Result: "not-started"}
+		case timedOutRunning && (after.status == nil || after.status.Running || after.status.Last == nil):
+			run = proto.JobRun{Result: "wait-timeout"}
+		case after.status != nil && after.status.Last != nil:
+			run = *after.status.Last
+		}
 	}
 	if run.Sec == 0 {
 		run.Sec = a.Sys.Now().Sub(start).Seconds()
@@ -385,6 +533,12 @@ func (a *Agent) runjobCmd() int {
 	s := &a.req.Apps[0]
 	if a.current(s.Name) == "" {
 		return a.result(proto.CodeFailed, s.Name+" 还没有部署过", nil)
+	}
+	if err := a.useInstalledJob(s); err != nil {
+		return a.result(proto.CodeFailed, err.Error(), nil)
+	}
+	if !isJob(s) {
+		return a.result(proto.CodeFailed, s.Name+" 当前运行的版本不是定时任务（可能已回滚为常驻服务），不能按定时任务运行", nil)
 	}
 	run := a.runJob(s)
 	a.addHistory(proto.HistoryEntry{Action: "run", App: s.Name, Release: a.current(s.Name), Result: map[bool]string{true: "OK", false: "FAILED"}[run.OK], Msg: jobResultText(run)})

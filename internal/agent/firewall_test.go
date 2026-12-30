@@ -226,6 +226,7 @@ OpenSSH                    LIMIT IN    Anywhere
 Anywhere                   ALLOW IN    172.16.0.9
 8080/tcp                   ALLOW OUT   Anywhere
 22/tcp (v6)                ALLOW IN    Anywhere (v6)
+8443/tcp (v6)              DENY IN     Anywhere (v6)
 8443 (v6)                  ALLOW IN    Anywhere (v6)
 `
 

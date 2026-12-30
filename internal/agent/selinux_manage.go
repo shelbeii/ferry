@@ -142,26 +142,34 @@ func (a *Agent) selinuxApplyFix(fix *proto.SELinuxFixSpec) int {
 	}
 
 	for _, p := range fix.ExecPaths {
-		target := p
-		if resolved, err := filepath.EvalSymlinks(p); err == nil && resolved != "" {
-			target = resolved
+		target, err := resolveAndValidateSELinuxTarget(p, "启动程序", false, true)
+		if err != nil {
+			return a.result(proto.CodeBadInput, err.Error(), nil)
 		}
-		if !a.applySELinuxFileRule("selinux", target, "bin_t", false, "启动程序") {
-			return a.result(proto.CodeFailed, "为启动程序设置 bin_t 失败："+target, nil)
+		if _, err := a.applySELinuxFileRule("selinux", target, "bin_t", false, "启动程序"); err != nil {
+			return a.result(proto.CodeFailed, fmt.Sprintf("为启动程序设置 bin_t 失败（%s）：%v", target, err), nil)
 		}
 		a.info(proto.EvInfo, "selinux", "已为 %s 设置 bin_t 标签", target)
 	}
 	for _, p := range fix.EnvPaths {
-		if !a.applySELinuxFileRule("selinux", p, "etc_t", false, "环境变量文件") {
-			return a.result(proto.CodeFailed, "为环境变量文件设置 etc_t 失败："+p, nil)
+		target, err := resolveAndValidateSELinuxTarget(p, "环境变量文件", false, false)
+		if err != nil {
+			return a.result(proto.CodeBadInput, err.Error(), nil)
 		}
-		a.info(proto.EvInfo, "selinux", "已为 %s 设置 etc_t 标签", p)
+		if _, err := a.applySELinuxFileRule("selinux", target, "etc_t", false, "环境变量文件"); err != nil {
+			return a.result(proto.CodeFailed, fmt.Sprintf("为环境变量文件设置 etc_t 失败（%s）：%v", target, err), nil)
+		}
+		a.info(proto.EvInfo, "selinux", "已为 %s 设置 etc_t 标签", target)
 	}
 	for _, d := range fix.FileDirs {
-		if !a.applySELinuxFileRule("selinux", d.Path, d.Type, true, "目录") {
-			return a.result(proto.CodeFailed, fmt.Sprintf("为目录 %s 设置 %s 失败", d.Path, d.Type), nil)
+		target, err := resolveAndValidateSELinuxTarget(d.Path, "目录", true, false)
+		if err != nil {
+			return a.result(proto.CodeBadInput, err.Error(), nil)
 		}
-		a.info(proto.EvInfo, "selinux", "已为目录 %s 设置 %s 标签", d.Path, d.Type)
+		if _, err := a.applySELinuxFileRule("selinux", target, d.Type, true, "目录"); err != nil {
+			return a.result(proto.CodeFailed, fmt.Sprintf("为目录 %s 设置 %s 失败：%v", target, d.Type, err), nil)
+		}
+		a.info(proto.EvInfo, "selinux", "已为目录 %s 设置 %s 标签", target, d.Type)
 	}
 	if len(fix.Ports) > 0 {
 		list, _ := a.Sys.Shell("semanage port -l 2>/dev/null", 2*time.Minute)
@@ -200,13 +208,113 @@ func (a *Agent) selinuxApplyFix(fix *proto.SELinuxFixSpec) int {
 	return a.result(proto.CodeOK, "", after)
 }
 
+func validateSELinuxPath(p, label string) error {
+	if p == "" || (!path.IsAbs(p) && !filepath.IsAbs(p)) || strings.ContainsAny(p, "\n\r\\") {
+		return fmt.Errorf("%s路径无效：%q", label, p)
+	}
+	for i := 0; i < len(p); i++ {
+		if p[i] < 0x20 || p[i] == 0x7f {
+			return fmt.Errorf("%s路径包含非法控制字符：%q", label, p)
+		}
+	}
+	clean := path.Clean(filepath.ToSlash(p))
+	if filepath.ToSlash(p) != clean {
+		return fmt.Errorf("%s路径无效：%q", label, p)
+	}
+	if clean == "/" {
+		return fmt.Errorf("%s路径不能是根目录", label)
+	}
+	return nil
+}
+
+// isSELinuxSensitivePath 拒绝将 SELinux 自定义文件上下文规则（如 bin_t）施加到根目录、一级目录或关键系统敏感路径。
+func isSELinuxSensitivePath(p string) bool {
+	clean := path.Clean(filepath.ToSlash(p))
+	if clean == "/" || strings.Count(clean, "/") <= 1 {
+		return true
+	}
+	for _, d := range []string{
+		"/etc", "/root", "/boot", "/proc", "/sys", "/dev", "/run",
+		"/var/lib/selinux", "/var/lib/rpm", "/var/lib/dpkg",
+		"/usr/lib/systemd", "/lib/systemd",
+	} {
+		if clean == d || strings.HasPrefix(clean, d+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveAndValidateSELinuxTarget 解析符号链接（包括祖先目录软链与悬空软链）并重新校验解析后的真实目标路径。
+func resolveAndValidateSELinuxTarget(p, label string, expectDir, useResolved bool) (string, error) {
+	if fi, err := os.Lstat(p); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		resolved, rerr := filepath.EvalSymlinks(p)
+		if rerr != nil || resolved == "" {
+			return "", fmt.Errorf("%s符号链接无效：%s", label, p)
+		}
+		resolvedSlash := filepath.ToSlash(filepath.Clean(resolved))
+		if err := validateSELinuxResolvedTarget(p, resolved, resolvedSlash, label, expectDir); err != nil {
+			return "", err
+		}
+		if useResolved {
+			return resolvedSlash, nil
+		}
+		return p, nil
+	}
+	if resolved, err := filepath.EvalSymlinks(p); err == nil && resolved != "" {
+		resolvedSlash := filepath.ToSlash(filepath.Clean(resolved))
+		if err := validateSELinuxResolvedTarget(p, resolved, resolvedSlash, label, expectDir); err != nil {
+			return "", err
+		}
+		if useResolved {
+			return resolvedSlash, nil
+		}
+	}
+	return p, nil
+}
+
+// validateSELinuxResolvedTarget 对经 EvalSymlinks 解析后的真实目标重新做路径合法性、敏感系统路径及文件类型校验。
+func validateSELinuxResolvedTarget(orig, resolvedNative, resolvedSlash, label string, expectDir bool) error {
+	// 原始或解析后若含反斜杠、换行或控制字符，一律拒绝（在 ToSlash 之前检查原始 resolvedNative，避免 Linux 文件名含 '\' 被转换放行）。
+	if strings.ContainsAny(resolvedNative, "\n\r") {
+		return fmt.Errorf("%s符号链接目标路径无效：%q", label, resolvedNative)
+	}
+	if filepath.Separator == '/' && strings.Contains(resolvedNative, "\\") {
+		return fmt.Errorf("%s符号链接目标路径包含非法字符：%q", label, resolvedNative)
+	}
+	if err := validateSELinuxPath(resolvedSlash, label); err != nil {
+		return err
+	}
+	if isSELinuxSensitivePath(resolvedSlash) {
+		return fmt.Errorf("%s符号链接目标指向受保护的系统路径（%s），已拒绝修改 SELinux 标签", label, resolvedSlash)
+	}
+	if fi, err := os.Lstat(resolvedNative); err == nil {
+		if expectDir {
+			if !fi.IsDir() {
+				return fmt.Errorf("%s符号链接目标不是目录：%s", label, resolvedSlash)
+			}
+		} else if !fi.Mode().IsRegular() {
+			return fmt.Errorf("%s符号链接目标不是普通文件：%s", label, resolvedSlash)
+		}
+	}
+	return nil
+}
+
 func validateSELinuxFix(fix *proto.SELinuxFixSpec) error {
 	checkAbs := func(p, label string) error {
 		if p == "" || !path.IsAbs(p) || path.Clean(p) != p || strings.ContainsAny(p, "\n\r\\") {
 			return fmt.Errorf("%s路径无效：%q", label, p)
 		}
+		for i := 0; i < len(p); i++ {
+			if p[i] < 0x20 || p[i] == 0x7f {
+				return fmt.Errorf("%s路径包含非法控制字符：%q", label, p)
+			}
+		}
 		if p == "/" {
 			return fmt.Errorf("%s路径不能是根目录", label)
+		}
+		if isSELinuxSensitivePath(p) {
+			return fmt.Errorf("%s路径指向受保护的系统路径：%q", label, p)
 		}
 		return nil
 	}

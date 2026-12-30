@@ -301,6 +301,9 @@ func TestAuditR5NginxRunningUnitPrefersSystemdAndSupportsNumericUser(t *testing.
 		t.Fatalf("User=0 应合法视同 root：in=%+v err=%v", inRoot, err)
 	}
 	inUID, err := DiscoverSystemNginx(func(cmd string, _ time.Duration) (string, error) {
+		if strings.Contains(cmd, "id -nu '33'") || strings.Contains(cmd, "id -u '33'") || strings.Contains(cmd, "id -g '33'") {
+			t.Fatalf("数字 UID 绝不能调用 id -nu/-u/-g（真实 Linux 上必败）：%s", cmd)
+		}
 		switch {
 		case strings.HasPrefix(cmd, "systemctl show nginx.service"):
 			return "LoadState=loaded\nUser=33\nExecStart={ path=/usr/sbin/nginx ; argv[]=/usr/sbin/nginx -c /etc/nginx/nginx.conf ; ignore_errors=no ; }\n", nil
@@ -308,10 +311,10 @@ func TestAuditR5NginxRunningUnitPrefersSystemdAndSupportsNumericUser(t *testing.
 			return "/usr/sbin/nginx\n", nil
 		case cmd == "'/usr/sbin/nginx' -V 2>&1":
 			return "nginx version: nginx/1.24.0\nconfigure arguments: --prefix='/usr/share/nginx' --conf-path=/etc/nginx/nginx.conf\n", nil
-		case strings.Contains(cmd, "id -nu '33'") && strings.Contains(cmd, "+net_bind_service"):
+		case strings.Contains(cmd, "getent passwd '33'") && strings.Contains(cmd, "+net_bind_service"):
 			return "# configuration file /etc/nginx/nginx.conf:\nhttp { include /etc/nginx/conf.d/*.conf; }\n", nil
-		case cmd == "id -nu '33' 2>/dev/null":
-			return "www-data\n", nil
+		case strings.Contains(cmd, "getent passwd '33'") && strings.Contains(cmd, "/etc/passwd"):
+			return "www-data:x:33:33:www-data:/var/www:/usr/sbin/nologin\n", nil
 		default:
 			t.Fatalf("User=33 意外命令：%s", cmd)
 			return "", nil

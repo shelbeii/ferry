@@ -69,9 +69,9 @@ func noExecMount(path string) bool {
 	return syscall.Statfs(path, &st) == nil && uint64(st.Flags)&8 != 0 // ST_NOEXEC
 }
 
-// ownershipOf 文件的属主、组（名字查不到时用数字）与权限。
+// ownershipOf 文件的属主、组（名字查不到时用数字）与权限（不跟随符号链接）。
 func ownershipOf(path string) (Ownership, error) {
-	fi, err := os.Stat(path)
+	fi, err := os.Lstat(path)
 	if err != nil {
 		return Ownership{}, err
 	}

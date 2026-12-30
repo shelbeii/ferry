@@ -217,6 +217,8 @@ func keepCopy(from, dst, rel string) (string, error) {
 }
 
 // keepShared 共用的 k：data/<路径> 没有就先放好（运行中的版本里的 → 包里的 → 空目录），新版本里的换成指向它的链接。
+// 全程使用 os.OpenRoot 隔离用户可写的 data/ 目录，并在 root 所有隔离暂存目录内完成复制与属主整理后再原子落位，
+// 消除旧服务运行期间在 data/ 下替换中间目录为符号链接诱导 root 越界写/改属主的 TOCTOU 竞态。
 func (a *Agent) keepShared(s *proto.AppSpec, k proto.KeepItem, src, dst string, uid, gid int) error {
 	root := a.sharedDir(s.Name)
 	if !lexists(root) {
@@ -228,52 +230,115 @@ func (a *Agent) keepShared(s *proto.AppSpec, k proto.KeepItem, src, dst string, 
 			return err
 		}
 		if isService(s) {
-			a.Sys.Lchown(root, uid, gid)
+			if err := a.Sys.Lchown(root, uid, gid); err != nil {
+				return err
+			}
 		}
 	}
-	if !noLinkUnder(root, k.Path) || !noLinkUnder(dst, k.Path) {
+	relPath, err := safeCleanRel(k.Path)
+	if err != nil {
+		return err
+	}
+	if !noLinkUnder(dst, relPath) {
 		return fmt.Errorf("上层目录不能是链接")
 	}
-	data := filepath.Join(root, filepath.FromSlash(k.Path))
-	pkg := filepath.Join(dst, filepath.FromSlash(k.Path))
+	dataRoot, err := safeOpenRoot(root)
+	if err != nil {
+		return fmt.Errorf("共用目录 %s 不可用：%w", root, err)
+	}
+	defer dataRoot.Close()
+
+	// 逐级检查 data/ 下已存在的祖先目录，拒绝任何中间符号链接。
+	if parentRel := path.Dir(relPath); parentRel != "." {
+		cur := ""
+		for _, seg := range strings.Split(parentRel, "/") {
+			cur = joinRootRel(cur, seg)
+			st, lerr := dataRoot.Lstat(cur)
+			if os.IsNotExist(lerr) {
+				break
+			}
+			if lerr != nil {
+				return lerr
+			}
+			if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+				return fmt.Errorf("上层目录不能是链接")
+			}
+		}
+	}
+
+	data := filepath.Join(root, filepath.FromSlash(relPath))
+	pkg := filepath.Join(dst, filepath.FromSlash(relPath))
 	rel := strings.TrimPrefix(filepath.ToSlash(strings.TrimPrefix(data, a.appDir(s.Name))), "/")
-	if !lexists(data) {
-		if err := a.mkdirsOwned(root, path.Dir(k.Path), uid, gid, isService(s)); err != nil {
-			return err
+
+	if _, lerr := dataRoot.Lstat(relPath); os.IsNotExist(lerr) {
+		if parentRel := path.Dir(relPath); parentRel != "." {
+			if err := ensureSafeDataSubdir(a.Sys, root, parentRel, 0o755, uid, gid, isService(s), false); err != nil {
+				return err
+			}
 		}
 		from := ""
-		if src != "" && noLinkUnder(src, k.Path) {
-			from = filepath.Join(src, filepath.FromSlash(k.Path))
+		if src != "" && noLinkUnder(src, relPath) {
+			from = filepath.Join(src, filepath.FromSlash(relPath))
 		}
 		fi, ferr := os.Lstat(from)
+		chownStaged := func(p string) error {
+			if !isService(s) {
+				return nil
+			}
+			return filepath.WalkDir(p, func(cur string, _ fs.DirEntry, werr error) error {
+				if werr != nil {
+					return werr
+				}
+				return a.Sys.Lchown(cur, uid, gid)
+			})
+		}
 		switch {
 		case from != "" && ferr == nil && fi.Mode()&os.ModeSymlink == 0 && (fi.IsDir() || fi.Mode().IsRegular()):
-			// 第一次共用：复制运行中的版本里的（它自己的留着，回滚到它时还能用）
-			if err := copyTree(from, data); err != nil {
-				os.RemoveAll(data)
+			// 第一次共用：先在 root 所有的应用目录下隔离暂存完成复制与属主整理，再通过目录 fd 原子落位到 data/。
+			stageParent, err := os.MkdirTemp(a.appDir(s.Name), ".keep-tmp-")
+			if err != nil {
 				return err
 			}
-			a.info(proto.EvKeep, s.Name, "%s：放进共用目录 %s（复制运行中的版本里的 %d 个文件）", k.Path, rel, countFiles(data))
+			defer os.RemoveAll(stageParent)
+			staged := filepath.Join(stageParent, "item")
+			if err := copyTree(from, staged); err != nil {
+				return err
+			}
+			n := countFiles(staged)
+			if err := chownStaged(staged); err != nil {
+				return err
+			}
+			if err := safeMoveIntoRoot(staged, dataRoot, relPath, uid, gid, isService(s)); err != nil {
+				return err
+			}
+			a.info(proto.EvKeep, s.Name, "%s：放进共用目录 %s（复制运行中的版本里的 %d 个文件）", k.Path, rel, n)
 		case lexists(pkg):
-			if err := moveTree(pkg, data); err != nil {
+			// pkg 位于 root 所有的 versions/.tmp-<id> 内，先在隔离目录整理属主再原子落位到 data/。
+			n := countFiles(pkg)
+			if err := chownStaged(pkg); err != nil {
 				return err
 			}
-			a.info(proto.EvKeep, s.Name, "%s：放进共用目录 %s（用包里的 %d 个文件）", k.Path, rel, countFiles(data))
-		default:
-			if err := os.Mkdir(data, 0o755); err != nil {
+			if err := safeMoveIntoRoot(pkg, dataRoot, relPath, uid, gid, isService(s)); err != nil {
 				return err
+			}
+			a.info(proto.EvKeep, s.Name, "%s：放进共用目录 %s（用包里的 %d 个文件）", k.Path, rel, n)
+		default:
+			if err := dataRoot.Mkdir(relPath, 0o755); err != nil {
+				return err
+			}
+			if isService(s) {
+				if isRealSystem(a.Sys) {
+					if err := dataRoot.Lchown(relPath, uid, gid); err != nil {
+						return err
+					}
+				} else if err := a.Sys.Lchown(data, uid, gid); err != nil {
+					return err
+				}
 			}
 			a.info(proto.EvKeep, s.Name, "%s：建了空的共用目录 %s", k.Path, rel)
 		}
-		if isService(s) {
-			// 程序要能写（上传的文件等）：归运行用户
-			filepath.WalkDir(data, func(p string, _ fs.DirEntry, err error) error {
-				if err == nil {
-					a.Sys.Lchown(p, uid, gid)
-				}
-				return nil
-			})
-		}
+	} else if lerr != nil {
+		return lerr
 	} else {
 		a.info(proto.EvKeep, s.Name, "%s：用共用目录 %s", k.Path, rel)
 	}
@@ -284,27 +349,6 @@ func (a *Agent) keepShared(s *proto.AppSpec, k proto.KeepItem, src, dst string, 
 		return err
 	}
 	return os.Symlink(data, pkg)
-}
-
-// mkdirsOwned 在 root 下建 rel（用 /，"." = 不用建）的各层目录；service 为真时归运行用户。
-func (a *Agent) mkdirsOwned(root, rel string, uid, gid int, service bool) error {
-	if rel == "." || rel == "" {
-		return nil
-	}
-	p := root
-	for _, seg := range strings.Split(rel, "/") {
-		p = filepath.Join(p, seg)
-		if lexists(p) {
-			continue
-		}
-		if err := os.Mkdir(p, 0o755); err != nil {
-			return err
-		}
-		if service {
-			a.Sys.Lchown(p, uid, gid)
-		}
-	}
-	return nil
 }
 
 // keepShares 有没有共用的保留（data 目录要留着）。

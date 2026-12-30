@@ -202,9 +202,9 @@ func collectMetricSample(proc string, st *monitorState, now time.Time, diskMaxPc
 			s.CPUPct = *pct
 		}
 	}
-	if total, avail := memInfo(filepath.Join(proc, "meminfo")); total > 0 {
-		used := total - min(avail, total)
-		s.MemPct = math.Round(float64(used)*1000/float64(total)) / 10
+	if totalKB, availKB, hasAvail := memInfoKB(filepath.Join(proc, "meminfo")); totalKB > 0 && hasAvail {
+		usedKB := totalKB - min(max(availKB, 0), totalKB)
+		s.MemPct = math.Round(float64(usedKB)*1000/float64(totalKB)) / 10
 	}
 	s.Load1, s.Load5, s.Load15 = readLoadAvgs(proc)
 

@@ -2,7 +2,9 @@ package agent
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -65,7 +67,7 @@ func (a *Agent) runHooks(s *proto.AppSpec, ph hookPhase, hooks []proto.Hook, rel
 			// 只有全部必需任务均成功才标记完成。中途被其他命令打断也不能放行。
 			*ph.beforeOnce = "failed"
 		}
-		if err := a.runHook(s, h, ph, env, release, what); err != nil {
+		if err := a.runHook(s, h, ph, env, release, prev, what); err != nil {
 			if h.Optional {
 				a.warn(proto.EvHook, s.Name, "%s失败（设了 optional，接着部署）：%v", what, err)
 				continue
@@ -79,7 +81,7 @@ func (a *Agent) runHooks(s *proto.AppSpec, ph hookPhase, hooks []proto.Hook, rel
 	return nil
 }
 
-func (a *Agent) runHook(s *proto.AppSpec, h proto.Hook, ph hookPhase, env []string, release, what string) error {
+func (a *Agent) runHook(s *proto.AppSpec, h proto.Hook, ph hookPhase, env []string, release, prev, what string) error {
 	user := h.User
 	if user == "" {
 		user = s.User
@@ -107,7 +109,7 @@ func (a *Agent) runHook(s *proto.AppSpec, h proto.Hook, ph hookPhase, env []stri
 	hookEnv := append([]string{"HOME=" + home, "USER=" + user, "LOGNAME=" + user}, env...)
 	var injected map[string]string
 	if h.SecretsAll || len(h.SecretNames) > 0 {
-		sec := a.loadAppSecrets(s, release)
+		sec := a.loadReleaseSecrets(s, release)
 		if len(sec) > 0 {
 			injected = map[string]string{}
 			if h.SecretsAll {
@@ -134,7 +136,7 @@ func (a *Agent) runHook(s *proto.AppSpec, h proto.Hook, ph hookPhase, env []stri
 		}
 	}
 	x.Env = hookEnv
-	red := a.appSecretRedactor(s, release)
+	red := a.appSecretRedactor(s, release, prev)
 	a.info(proto.EvHook, s.Name, "%s（以 %s 执行，最多 %s）：%s", what, user, humanDur(x.Timeout), red.Redact(oneLineCmd(h.Run)))
 
 	var tail []string
@@ -334,4 +336,56 @@ func oneLineCmd(s string) string {
 		s = s[:200] + "…"
 	}
 	return s
+}
+
+// scanLinesLossy 流式按行读取输出：单行超过 maxLine 字节时保留前 maxLine 字节并持续丢弃该行剩余内容，
+// 避免 bufio.Scanner 遇 ErrTooLong 停止消费管道而导致子进程写满管道死锁。
+func scanLinesLossy(r io.Reader, maxLine int, line func(string)) {
+	if maxLine <= 0 {
+		maxLine = 1 << 20
+	}
+	br := bufio.NewReaderSize(r, 64<<10)
+	var buf []byte
+	discarding := false
+	emit := func() {
+		n := len(buf)
+		if n > 0 && buf[n-1] == '\r' {
+			n--
+		}
+		line(string(buf[:n]))
+		buf = buf[:0]
+		discarding = false
+	}
+	for {
+		frag, err := br.ReadSlice('\n')
+		if len(frag) > 0 {
+			hasNL := err == nil && frag[len(frag)-1] == '\n'
+			chunk := frag
+			if hasNL {
+				chunk = frag[:len(frag)-1]
+			}
+			if !discarding && len(chunk) > 0 {
+				rem := maxLine - len(buf)
+				if len(chunk) <= rem {
+					buf = append(buf, chunk...)
+				} else {
+					buf = append(buf, chunk[:rem]...)
+					discarding = true
+				}
+			}
+			if hasNL {
+				emit()
+				continue
+			}
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if err != nil {
+			if len(buf) > 0 || discarding {
+				emit()
+			}
+			return
+		}
+	}
 }

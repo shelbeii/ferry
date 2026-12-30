@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"path"
@@ -962,23 +963,49 @@ func (sc *swScan) javaInfo(p *swProc) (where, ver string) {
 	if m := reJarVer.FindStringSubmatch(jar); m != nil {
 		return jar, m[1]
 	}
-	// 从进程的根目录读 jar：容器里的进程也能读到
+	// 从进程的根目录读 jar：通过 os.OpenRoot + O_NONBLOCK 限制在 /proc/<pid>/root 内，防路径穿越与 FIFO 阻塞
 	full := jar
 	if !strings.HasPrefix(full, "/") {
 		if cwd, err := sc.readlink(filepath.Join(sc.proc, strconv.Itoa(p.pid), "cwd")); err == nil {
 			full = path.Join(cwd, full)
 		}
 	}
-	return jar, manifestVersion(filepath.Join(sc.proc, strconv.Itoa(p.pid), "root", filepath.FromSlash(full)))
+	return jar, manifestVersionInRoot(filepath.Join(sc.proc, strconv.Itoa(p.pid), "root"), full)
+}
+
+const (
+	maxManifestJarSize   = 256 << 20 // 256 MiB
+	maxManifestFileBytes = 64 << 10  // 64 KiB
+)
+
+// manifestVersionInRoot 在 procRoot 边界内以 O_NONBLOCK 读取普通 JAR 文件的 Implementation-Version。
+func manifestVersionInRoot(procRoot, full string) string {
+	fh, st, err := openProcRootRegular(procRoot, full)
+	if err != nil {
+		return ""
+	}
+	defer fh.Close()
+	return readManifestVersion(fh, st.Size())
 }
 
 // manifestVersion jar 里 META-INF/MANIFEST.MF 的 Implementation-Version。
 func manifestVersion(jar string) string {
-	z, err := zip.OpenReader(jar)
+	fh, st, err := openRegularFileNonBlocking(jar)
 	if err != nil {
 		return ""
 	}
-	defer z.Close()
+	defer fh.Close()
+	return readManifestVersion(fh, st.Size())
+}
+
+func readManifestVersion(fh *os.File, size int64) string {
+	if size <= 0 || size > maxManifestJarSize {
+		return ""
+	}
+	z, err := zip.NewReader(fh, size)
+	if err != nil {
+		return ""
+	}
 	for _, f := range z.File {
 		if f.Name != "META-INF/MANIFEST.MF" {
 			continue
@@ -988,7 +1015,7 @@ func manifestVersion(jar string) string {
 			return ""
 		}
 		defer rc.Close()
-		s := bufio.NewScanner(rc)
+		s := bufio.NewScanner(io.LimitReader(rc, maxManifestFileBytes))
 		for s.Scan() {
 			if v, ok := strings.CutPrefix(s.Text(), "Implementation-Version:"); ok {
 				return strings.TrimSpace(v)
@@ -1476,26 +1503,37 @@ func (a *Agent) pkgManager() string {
 	return ""
 }
 
-// memInfo 内存总量与可用量（MB）；读不到为 0。
-func memInfo(file string) (total, avail int64) {
+// memInfoKB 读取 /proc/meminfo 中的内存总量与可用量（kB）及是否存在有效 MemAvailable 字段。
+// 严格区分“解析到 0 kB（内存 100% 耗尽）”与“字段缺失”，避免 < 1 MB 截断为 0 MB 后误跳过内存告警。
+func memInfoKB(file string) (totalKB, availKB int64, hasAvail bool) {
 	b, err := os.ReadFile(file)
 	if err != nil {
-		return 0, 0
+		return 0, 0, false
 	}
 	for _, l := range strings.Split(string(b), "\n") {
 		f := strings.Fields(l)
 		if len(f) < 2 {
 			continue
 		}
-		n, _ := strconv.ParseInt(f[1], 10, 64)
+		n, err := strconv.ParseInt(f[1], 10, 64)
+		if err != nil || n < 0 {
+			continue
+		}
 		switch f[0] {
 		case "MemTotal:":
-			total = n / 1024
+			totalKB = n
 		case "MemAvailable:":
-			avail = n / 1024
+			availKB = n
+			hasAvail = true
 		}
 	}
-	return total, avail
+	return totalKB, availKB, hasAvail
+}
+
+// memInfo 内存总量与可用量（MB）；读不到为 0。
+func memInfo(file string) (total, avail int64) {
+	totalKB, availKB, _ := memInfoKB(file)
+	return totalKB / 1024, availKB / 1024
 }
 
 // osInfo /etc/os-release：选模板的装法用。

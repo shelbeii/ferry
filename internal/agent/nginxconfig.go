@@ -17,9 +17,11 @@ import (
 var reNumericUID = regexp.MustCompile(`^[1-9][0-9]{0,9}$`)
 
 // nginxDropPrivCommand 将 nginx -T/-t 包装为非 root 降权执行命令：
-// 优先经 setpriv 降权到目标用户的 UID/GID 与附加组并仅保留 CAP_NET_BIND_SERVICE（对齐 systemd AmbientCapabilities，
-// 保证监听 80/443 的非 root nginx 配置探测与校验不报 EACCES），若缺少 setpriv/--ambient-caps 则回退 runuser，
-// 绝不以 root 权限执行非 root 实例的配置解析。
+//  1. 兼容用户名与数字 UID：优先通过 getent passwd 与 /etc/passwd 解析 _n/_u/_g（GNU/BusyBox 的 id 仅查用户名，绝不对数字 UID 调用 id -nu）；
+//  2. 优先经 setpriv 降权到目标用户的 UID/GID 与附加组并仅保留 CAP_NET_BIND_SERVICE（对齐 systemd AmbientCapabilities，
+//     保证监听 80/443 的非 root nginx 配置探测与校验不报 EACCES）；
+//  3. 若缺少 setpriv/--ambient-caps，按顺序回退 runuser、su -s /bin/sh；全部缺失时给出安装 util-linux 的明确提示，
+//     绝不以 root 权限执行非 root 实例的配置解析。
 func nginxDropPrivCommand(userSpec, innerCmd string) (string, error) {
 	u := strings.TrimSpace(userSpec)
 	if u == "" || u == "root" || u == "0" {
@@ -29,13 +31,64 @@ func nginxDropPrivCommand(userSpec, innerCmd string) (string, error) {
 		return "", fmt.Errorf("nginx 运行用户 %q 非法，已拒绝降权执行", u)
 	}
 	qu := shellQuote(u)
+	var resolveUser string
+	if reNumericUID.MatchString(u) {
+		resolveUser = fmt.Sprintf(
+			`_pw=$({ getent passwd %[1]s 2>/dev/null || awk -F: -v k=%[1]s '$3 == k { print; exit }' /etc/passwd 2>/dev/null; } | awk -F: 'NF>=4 && $1!="" && $3~/^[0-9]+$/ && $4~/^[0-9]+$/ { print $1 ":" $3 ":" $4; exit }'); `+
+				`if [ -n "$_pw" ]; then _n=${_pw%%%%:*}; _r=${_pw#*:}; _u=${_r%%%%:*}; _g=${_r#*:}; `+
+				`else echo "无法解析 nginx 运行用户" >&2; exit 1; fi; `,
+			qu,
+		)
+	} else {
+		resolveUser = fmt.Sprintf(
+			`_pw=$({ getent passwd %[1]s 2>/dev/null || awk -F: -v k=%[1]s '$1 == k { print; exit }' /etc/passwd 2>/dev/null; } | awk -F: 'NF>=4 && $1!="" && $3~/^[0-9]+$/ && $4~/^[0-9]+$/ { print $1 ":" $3 ":" $4; exit }'); `+
+				`if [ -n "$_pw" ]; then _n=${_pw%%%%:*}; _r=${_pw#*:}; _u=${_r%%%%:*}; _g=${_r#*:}; `+
+				`elif _n=$(id -nu %[1]s 2>/dev/null) && _u=$(id -u %[1]s 2>/dev/null) && _g=$(id -g %[1]s 2>/dev/null); then :; `+
+				`else echo "无法解析 nginx 运行用户" >&2; exit 1; fi; `,
+			qu,
+		)
+	}
 	return fmt.Sprintf(
-		`{ _n=$(id -nu %[1]s 2>/dev/null) && _u=$(id -u %[1]s 2>/dev/null) && _g=$(id -g %[1]s 2>/dev/null) || { echo "无法解析 nginx 运行用户" >&2; exit 1; }; `+
+		`{ %s`+
 			`if command -v setpriv >/dev/null 2>&1 && setpriv --reuid="$_u" --regid="$_g" --init-groups --inh-caps=-all,+net_bind_service --ambient-caps=+net_bind_service -- true 2>/dev/null; then `+
-			`setpriv --reuid="$_u" --regid="$_g" --init-groups --inh-caps=-all,+net_bind_service --ambient-caps=+net_bind_service -- %[2]s; `+
-			`else runuser -u "$_n" -- %[2]s; fi; }`,
-		qu, innerCmd,
+			`setpriv --reuid="$_u" --regid="$_g" --init-groups --inh-caps=-all,+net_bind_service --ambient-caps=+net_bind_service -- %s; `+
+			`elif command -v runuser >/dev/null 2>&1; then runuser -u "$_n" -- %s; `+
+			`elif command -v su >/dev/null 2>&1; then su -s /bin/sh "$_n" -c %s; `+
+			`else echo "缺少降权工具 setpriv/runuser/su，请安装 util-linux（含 setpriv/runuser）后重试" >&2; exit 1; fi; }`,
+		resolveUser, innerCmd, innerCmd, shellQuote(innerCmd),
 	), nil
+}
+
+// parsePasswdNameForUID 从 getent passwd 或 /etc/passwd 输出中解析指定数字 UID 对应的用户名。
+func parsePasswdNameForUID(raw, wantUID string) string {
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		fields := strings.Split(line, ":")
+		if len(fields) >= 4 && fields[2] == wantUID && fields[0] != "" {
+			return fields[0]
+		}
+	}
+	return ""
+}
+
+// nginxBindPermissionHint 当非 root nginx 降权校验回退至无 ambient caps 路径并因低端口 bind() 返回 13: Permission denied 时，
+// 返回明确的可执行排查建议（升级 util-linux >= 2.31 或授予二进制 cap_net_bind_service）。
+func nginxBindPermissionHint(userSpec, bin, out string) string {
+	u := strings.TrimSpace(userSpec)
+	if u == "" || u == "root" || u == "0" {
+		return ""
+	}
+	if !strings.Contains(out, "bind()") || !strings.Contains(out, "(13: Permission denied)") {
+		return ""
+	}
+	target := strings.TrimSpace(bin)
+	if target == "" {
+		target = "<nginx>"
+	}
+	return fmt.Sprintf("（提示：若当前系统 util-linux < 2.31 导致降权校验回退后丢失 CAP_NET_BIND_SERVICE，可升级 util-linux >= 2.31，或执行 setcap cap_net_bind_service=+ep %s 后重试）", target)
 }
 
 // readSingleProcCmdline 仅读取指定单个 PID 的 /proc/<pid>/cmdline，绝不遍历子进程树，
@@ -160,13 +213,19 @@ func (a *Agent) nginxConfigInvocation(it proto.Software, in *proto.SoftwareInsta
 		inv.flags = []string{"-p", strings.TrimSuffix(h.Prefix, "/") + "/", "-c", h.Config}
 		if !h.System {
 			inv.user = strings.TrimSpace(in.User)
-			inv.userKnown = true
-		} else if it.Unit != "" {
-			if out, err := a.Sys.Shell("systemctl show -p ExecStart -p User --no-pager "+shellQuote(it.Unit), 5*time.Second); err == nil {
-				_, unitUser, known := parseSystemctlNginxShow(out)
-				if known {
-					inv.user = unitUser
-					inv.userKnown = true
+			inv.userKnown = inv.user != ""
+		} else {
+			unit := it.Unit
+			if unit == "" {
+				unit = in.Unit
+			}
+			if unit != "" {
+				if out, err := a.Sys.Shell("systemctl show -p ExecStart -p User --no-pager "+shellQuote(unit), 5*time.Second); err == nil {
+					_, unitUser, known := parseSystemctlNginxShow(out)
+					if known {
+						inv.user = unitUser
+						inv.userKnown = true
+					}
 				}
 			}
 		}

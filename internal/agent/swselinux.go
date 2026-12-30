@@ -241,6 +241,9 @@ func (a *Agent) needSEManage(pl *proto.SoftwarePlan) bool {
 	if strings.HasPrefix(pl.Dir, "/home/") && (len(pl.Env) > 0 || pl.Exec != "") {
 		return true
 	}
+	if len(pl.Env) > 0 && strings.HasPrefix(filepath.ToSlash(a.swEnvPath(pl.Name)), "/home/") {
+		return true
+	}
 	return false
 }
 
@@ -299,7 +302,7 @@ func (a *Agent) swSELinux(pl *proto.SoftwarePlan) (*proto.SwSELinux, error) {
 	}
 	autoEnv := ""
 	if len(pl.Env) > 0 {
-		envPath := swEnvFile(pl.Dir)
+		envPath := filepath.ToSlash(a.swEnvPath(pl.Name))
 		if a.hasSELinuxType(envPath, "user_home_t") {
 			autoEnv = envPath
 		}
@@ -320,21 +323,25 @@ func (a *Agent) swSELinux(pl *proto.SoftwarePlan) (*proto.SwSELinux, error) {
 	if se != nil && se.Exec != "" {
 		executable := commandExecutable(sdSplit(pl.Exec))
 		if resolved, err := filepath.EvalSymlinks(executable); err == nil && inDir(pl.Dir, resolved) && !a.hasSELinuxType(resolved, se.Exec) {
-			if a.applySELinuxFileRule(pl.Name, resolved, se.Exec, false, "启动程序") {
+			if added, _ := a.applySELinuxFileRule(pl.Name, resolved, se.Exec, false, "启动程序"); added {
 				done.ExecPath = resolved
 			}
 		}
 	} else if autoExec != "" {
-		if a.applySELinuxFileRule(pl.Name, autoExec, "bin_t", false, "启动程序") {
+		if added, err := a.applySELinuxFileRule(pl.Name, autoExec, "bin_t", false, "启动程序"); added {
 			done.ExecPath = autoExec
-			a.info(proto.EvSoftware, pl.Name, "SELinux 开着：给 %s 加上标签 bin_t（避免 systemd 报 203/EXEC）", autoExec)
+			if err == nil {
+				a.info(proto.EvSoftware, pl.Name, "SELinux 开着：给 %s 加上标签 bin_t（避免 systemd 报 203/EXEC）", autoExec)
+			}
 		}
 	}
 
 	if autoEnv != "" {
-		if a.applySELinuxFileRule(pl.Name, autoEnv, "etc_t", false, "环境变量文件") {
+		if added, err := a.applySELinuxFileRule(pl.Name, autoEnv, "etc_t", false, "环境变量文件"); added {
 			done.EnvPath = autoEnv
-			a.info(proto.EvSoftware, pl.Name, "SELinux 开着：给 %s 加上标签 etc_t（systemd 才能读取环境文件）", autoEnv)
+			if err == nil {
+				a.info(proto.EvSoftware, pl.Name, "SELinux 开着：给 %s 加上标签 etc_t（systemd 才能读取环境文件）", autoEnv)
+			}
 		}
 	}
 
@@ -375,25 +382,36 @@ func (a *Agent) swSELinux(pl *proto.SoftwarePlan) (*proto.SwSELinux, error) {
 	return done, nil
 }
 
-func (a *Agent) applySELinuxFileRule(name, path, selType string, recursive bool, label string) bool {
+// applySELinuxFileRule 登记 semanage fcontext 并立即执行 restorecon 应用磁盘上下文。
+// 返回值 fcontextAdded 表示是否已登记 fcontext（便于卸载/回滚清理），err 在任一步骤（含 restorecon）失败时均非空。
+func (a *Agent) applySELinuxFileRule(name, path, selType string, recursive bool, label string) (fcontextAdded bool, err error) {
 	pattern := regexp.QuoteMeta(path)
 	if recursive {
 		pattern += "(/.*)?"
 	}
 	spec := shellQuote(pattern)
 	cmd := fmt.Sprintf("semanage fcontext -a -t %s %s 2>&1 || semanage fcontext -m -t %s %s 2>&1", selType, spec, selType, spec)
-	if out, err := a.Sys.Shell(cmd, 2*time.Minute); err != nil {
-		a.warn(proto.EvWarn, name, "无法为%s %s 添加 SELinux 标签 %s：%v %s", label, path, selType, err, strings.TrimSpace(out))
-		return false
+	if out, serr := a.Sys.Shell(cmd, 2*time.Minute); serr != nil {
+		msg := strings.TrimSpace(out)
+		a.warn(proto.EvWarn, name, "无法为%s %s 添加 SELinux 标签 %s：%v %s", label, path, selType, serr, msg)
+		if msg != "" {
+			return false, fmt.Errorf("%w (%s)", serr, msg)
+		}
+		return false, serr
 	}
 	rcmd := "restorecon "
 	if recursive {
 		rcmd = "restorecon -R "
 	}
-	if _, err := a.Sys.Shell(rcmd+shellQuote(path)+" 2>&1", 2*time.Minute); err != nil {
-		a.warn(proto.EvWarn, name, "应用%s SELinux 标签失败：%v", label, err)
+	if out, rerr := a.Sys.Shell(rcmd+shellQuote(path)+" 2>&1", 2*time.Minute); rerr != nil {
+		msg := strings.TrimSpace(out)
+		a.warn(proto.EvWarn, name, "应用%s SELinux 标签失败（restorecon 失败）：%v %s", label, rerr, msg)
+		if msg != "" {
+			return true, fmt.Errorf("restorecon 失败：%w (%s)", rerr, msg)
+		}
+		return true, fmt.Errorf("restorecon 失败：%w", rerr)
 	}
-	return true
+	return true, nil
 }
 
 // restoreSELinuxLabels 升级替换程序后重新应用已登记的 SELinux 上下文，避免新解压文件丢失标签。
@@ -822,7 +840,7 @@ func (a *Agent) detectSELinuxBlock(in selinuxDiagInput) *proto.SELinuxBlock {
 func (a *Agent) softwareSELinuxDiag(pl *proto.SoftwarePlan, unit string) *proto.SELinuxBlock {
 	envFile := ""
 	if len(pl.Env) > 0 {
-		envFile = swEnvFile(pl.Dir)
+		envFile = filepath.ToSlash(a.swEnvPath(pl.Name))
 	}
 	return a.detectSELinuxBlock(selinuxDiagInput{
 		Operation: "swinstall",
@@ -846,7 +864,9 @@ func (a *Agent) instSELinuxDiag(op string, in *proto.SoftwareInstance) *proto.SE
 	}
 	envFiles := allUnitValues(unitText, "EnvironmentFile")
 	if len(envFiles) == 0 {
-		if _, err := os.Stat(swEnvFile(in.Dir)); err == nil {
+		if p := a.swEnvPath(in.Name); exists(p) {
+			envFiles = []string{filepath.ToSlash(p)}
+		} else if _, err := os.Stat(swEnvFile(in.Dir)); err == nil {
 			envFiles = []string{swEnvFile(in.Dir)}
 		}
 	}

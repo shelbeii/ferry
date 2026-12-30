@@ -5,6 +5,7 @@ import (
 	"archive/zip"
 	"compress/gzip"
 	"crypto/sha256"
+	"debug/elf"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -176,13 +177,18 @@ func TestSetProperties(t *testing.T) {
 }
 
 func TestSwUnitText(t *testing.T) {
+	a := &Agent{req: &proto.Request{FerryDir: "/usr/local/lib/ferry"}}
 	pl := &proto.SoftwarePlan{Title: "Sentinel 控制台", Name: "sentinel", Version: "1.8.10", Dir: "/opt/s", User: "sentinel",
 		Exec: "/j/java -Dx=${SENTINEL_PASSWORD} -Dgc=%t -jar /opt/s/sentinel-dashboard.jar", Workdir: "/opt/s", Env: map[string]string{"SENTINEL_PASSWORD": "x"}}
-	text := swUnitText(pl)
-	for _, s := range []string{ManagedMarker, "User=sentinel\n", "EnvironmentFile=" + swEnvFile("/opt/s") + "\n", "ExecStart=/j/java -Dx=${SENTINEL_PASSWORD} -Dgc=%%t -jar /opt/s/sentinel-dashboard.jar\n", "WantedBy=multi-user.target"} {
+	text := a.swUnitText(pl)
+	wantEnv := filepath.ToSlash(a.swEnvPath("sentinel"))
+	for _, s := range []string{ManagedMarker, "User=sentinel\n", "EnvironmentFile=" + wantEnv + "\n", "ExecStart=/j/java -Dx=${SENTINEL_PASSWORD} -Dgc=%%t -jar /opt/s/sentinel-dashboard.jar\n", "WantedBy=multi-user.target"} {
 		if !strings.Contains(text, s) {
 			t.Errorf("单元文件里没有 %q：\n%s", s, text)
 		}
+	}
+	if strings.Contains(text, swEnvFile("/opt/s")) {
+		t.Errorf("环境变量文件不能放在非 root 可写的安装目录内：\n%s", text)
 	}
 	if strings.Contains(text, "SENTINEL_PASSWORD=x") {
 		t.Error("密码不能写进单元文件")
@@ -448,22 +454,17 @@ func TestExtractStrip(t *testing.T) {
 	}
 }
 
-func TestParseLddProblems(t *testing.T) {
-	out := `	linux-vdso.so.1 (0x00007fff)
-	libssl.so.1.1 => not found
-	libcrypto.so.1.1 => not found
-	libc.so.6 => /lib64/libc.so.6 (0x00007f)`
-	err := parseLddProblems("/opt/app/bin/app", out)
-	if err == nil || !strings.Contains(err.Error(), "libssl.so.1.1") || !strings.Contains(err.Error(), "libcrypto.so.1.1") {
-		t.Fatalf("应报缺库：%v", err)
+func TestParseLDConfigCache(t *testing.T) {
+	out := `1024 libs found in cache '/etc/ld.so.cache'
+	libssl.so.3 (libc6,x86-64) => /lib/x86_64-linux-gnu/libssl.so.3
+	libssl.so.3 (libc6) => /lib/i386-linux-gnu/libssl.so.3
+	libc.so.6 (libc6,x86-64, OS ABI: Linux 3.2.0) => /lib64/libc.so.6`
+	cache := parseLDConfigCache(out, elf.ELFCLASS64, elf.EM_X86_64)
+	if len(cache["libssl.so.3"]) != 2 || cache["libssl.so.3"][0] != "/lib/x86_64-linux-gnu/libssl.so.3" {
+		t.Fatalf("应优先返回匹配 x86-64 架构的库路径：%v", cache["libssl.so.3"])
 	}
-	glibcOut := `/opt/app/bin/app: /lib64/libc.so.6: version 'GLIBC_2.34' not found (required by /opt/app/bin/app)`
-	err = parseLddProblems("/opt/app/bin/app", glibcOut)
-	if err == nil || !strings.Contains(err.Error(), "GLIBC_2.34") {
-		t.Fatalf("应报 glibc 版本不兼容：%v", err)
-	}
-	if err := parseLddProblems("/opt/app/bin/app", "\tlibc.so.6 => /lib64/libc.so.6\n"); err != nil {
-		t.Fatalf("全部依赖存在时不应报错：%v", err)
+	if len(cache["libc.so.6"]) != 1 || cache["libc.so.6"][0] != "/lib64/libc.so.6" {
+		t.Fatalf("应解析 libc.so.6 路径：%v", cache["libc.so.6"])
 	}
 }
 
@@ -584,7 +585,7 @@ func TestSwServiceEditAndRollback(t *testing.T) {
 	swDir := filepath.Join(ferry, "software")
 	os.MkdirAll(swDir, 0o755)
 	os.WriteFile(filepath.Join(swDir, "worker.json"), b, 0o644)
-	oldUnit := swUnitText(&proto.SoftwarePlan{Name: "worker", Title: "Worker", Dir: dir, User: "worker", Exec: bin + " --old", Workdir: dir})
+	oldUnit := (&Agent{req: &proto.Request{FerryDir: ferry}}).swUnitText(&proto.SoftwarePlan{Name: "worker", Title: "Worker", Dir: dir, User: "worker", Exec: bin + " --old", Workdir: dir})
 	os.WriteFile(filepath.Join(f.unitDir, "ferry-worker.service"), []byte(oldUnit), 0o644)
 
 	// get

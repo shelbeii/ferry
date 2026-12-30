@@ -24,10 +24,20 @@ const (
 	siteMaxFiles = 50000       // 文件比这还多的站点不算清单（一次全量上传）
 )
 
-// siteDir 版本里站点文件所在的目录：由 Ferry 的 nginx 运行的在 www/ 下。
+// isStandaloneStaticRelease 判断静态站点版本 id 是否为独立 Ferry Nginx 部署（拥有非空 unit.service）。
+func (a *Agent) isStandaloneStaticRelease(app, id string) bool {
+	if id == "" || id == LegacyID {
+		return false
+	}
+	fi, err := os.Stat(a.verFile(app, id, "unit.service"))
+	return err == nil && fi.Mode().IsRegular() && fi.Size() > 0
+}
+
+// siteDir 版本里站点文件所在的目录：仅由 Ferry 独立 Nginx 运行的版本在 www/ 下；
+// 共享 Nginx 实例站点的文件直接位于版本根目录（即使产物内包含名为 www/ 的子目录也不能误判）。
 func (a *Agent) siteDir(app, id string) string {
 	dir := a.releaseDir(app, id)
-	if www := filepath.Join(dir, dirWWW); realDir(www) && exists(filepath.Join(a.verMetaDir(app, id), "nginx.conf")) {
+	if www := filepath.Join(dir, dirWWW); realDir(www) && a.isStandaloneStaticRelease(app, id) {
 		return www
 	}
 	return dir

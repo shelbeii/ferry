@@ -568,7 +568,8 @@ func parseIptRuleTokens(toks []string, rawLine string) iptParsedRule {
 }
 
 type iptMeta struct {
-	catchAllPos   int  // INPUT 链中第一条无条件兜底 DROP/REJECT 的 1-based 位置（0 = 无）
+	catchAllPos   int  // IPv4 INPUT 链中第一条无条件兜底 DROP/REJECT（含子链兜底对应的 INPUT 跳转）的 1-based 位置（0 = 无）
+	catchAllPosV6 int  // IPv6 INPUT 链中第一条无条件兜底 DROP/REJECT 的 1-based 位置（0 = 无）
 	ferryChainPos int  // INPUT 链中 -j FERRY-INPUT 的 1-based 位置（0 = 未挂载）
 	v4Active      bool // iptables（IPv4）在拦截
 	v6Active      bool // ip6tables（IPv6）在拦截
@@ -626,42 +627,64 @@ func (sc *fwScan) iptablesState(v4Out, v6Out string, v4Chains, v6Chains map[stri
 	}
 	st.RawRules = clipRawRules(raw.String())
 
-	// 解析 IPv4 INPUT（若仅 IPv6 在拦截，则解析 IPv6）；双栈时无论 IPv6 默认策略是否 DROP 均同步合并 IPv6 来源放行规则，确保可见且可删。
+	// 解析 IPv4 INPUT（若仅 IPv6 在拦截，则解析 IPv6）；
+	// 双栈均拦截时同时保留 IPv4 与 IPv6 的全部端口/来源规则（各自标记 family="v4"/"v6"），避免漏判或关闭端口时漏删 IPv6 规则；
+	// 仅 IPv4 拦截时仍合并 IPv6 来源放行规则，确保可见且可删。
 	primaryOut := v4Out
 	primaryChains := v4Chains
+	primaryFamily := "v4"
 	if !meta.v4Active && meta.v6Active {
 		primaryOut = v6Out
 		primaryChains = v6Chains
+		primaryFamily = "v6"
 	}
-	parseIptablesIntoState(st, meta, primaryOut, primaryChains, ifc)
+	parseIptablesIntoState(st, meta, primaryOut, primaryChains, ifc, primaryFamily)
+	if !meta.v4Active && meta.v6Active {
+		meta.catchAllPosV6 = meta.catchAllPos
+	}
 	var v6SourceRules []fwRule
 	if meta.v4Active && strings.TrimSpace(v6Out) != "" {
 		v6st := &fwState{Firewall: proto.Firewall{Kind: "iptables", Active: true}}
 		v6meta := &iptMeta{v6Active: true}
-		parseIptablesIntoState(v6st, v6meta, v6Out, v6Chains, ifc)
-		for _, r := range v6st.rules {
-			if r.source != "" && strings.Contains(r.source, ":") {
-				v6SourceRules = append(v6SourceRules, r)
-				if r.label != "" && !contains(st.Rules, r.label) {
-					st.Rules = append(st.Rules, r.label)
+		parseIptablesIntoState(v6st, v6meta, v6Out, v6Chains, ifc, "v6")
+		meta.catchAllPosV6 = v6meta.catchAllPos
+		if meta.v6Active {
+			st.dualStack = true
+			st.defltV6 = v6st.deflt
+			if len(v6st.rules) > 0 {
+				meta.hasV6Rules = true
+				st.rules = append(st.rules, v6st.rules...)
+				for _, r := range v6st.rules {
+					if r.label != "" && !contains(st.Rules, r.label) {
+						st.Rules = append(st.Rules, r.label)
+					}
 				}
 			}
-		}
-		if len(v6SourceRules) > 0 {
-			meta.hasV6Rules = true
-			// 插在首条无来源（source == ""）IPv4 规则之前，避免 decideSources 在遇到 IPv4 全网规则时提前 break 遮蔽 IPv6 来源规则
-			ins := len(st.rules)
-			for i := range st.rules {
-				if st.rules[i].source == "" {
-					ins = i
-					break
+		} else {
+			for _, r := range v6st.rules {
+				if r.source != "" && strings.Contains(r.source, ":") {
+					v6SourceRules = append(v6SourceRules, r)
+					if r.label != "" && !contains(st.Rules, r.label) {
+						st.Rules = append(st.Rules, r.label)
+					}
 				}
 			}
-			merged := make([]fwRule, 0, len(st.rules)+len(v6SourceRules))
-			merged = append(merged, st.rules[:ins]...)
-			merged = append(merged, v6SourceRules...)
-			merged = append(merged, st.rules[ins:]...)
-			st.rules = merged
+			if len(v6SourceRules) > 0 {
+				meta.hasV6Rules = true
+				// 插在首条无来源（source == ""）IPv4 规则之前，避免 decideSources 在遇到 IPv4 全网规则时提前 break 遮蔽 IPv6 来源规则
+				ins := len(st.rules)
+				for i := range st.rules {
+					if st.rules[i].source == "" {
+						ins = i
+						break
+					}
+				}
+				merged := make([]fwRule, 0, len(st.rules)+len(v6SourceRules))
+				merged = append(merged, st.rules[:ins]...)
+				merged = append(merged, v6SourceRules...)
+				merged = append(merged, st.rules[ins:]...)
+				st.rules = merged
+			}
 		}
 	}
 	if strings.TrimSpace(v6Out) != "" && !meta.v6Active && len(v6SourceRules) > 0 {
@@ -699,7 +722,7 @@ func (sc *fwScan) iptablesState(v4Out, v6Out string, v4Chains, v6Chains map[stri
 	return st
 }
 
-func addUncertainRule(st *fwState, protoStr string) {
+func addUncertainRule(st *fwState, protoStr, family string) {
 	st.Uncertain = true
 	if protoStr == "all" {
 		protoStr = ""
@@ -708,11 +731,12 @@ func addUncertainRule(st *fwState, protoStr string) {
 		lo:        1,
 		hi:        65535,
 		proto:     protoStr,
+		family:    family,
 		uncertain: true,
 	})
 }
 
-func parseIptablesIntoState(st *fwState, meta *iptMeta, inputOut string, chains map[string]string, defaultIfc string) {
+func parseIptablesIntoState(st *fwState, meta *iptMeta, inputOut string, chains map[string]string, defaultIfc, family string) {
 	policy := ""
 	for _, l := range splitLines(inputOut) {
 		toks := tokenizeIptablesLine(l)
@@ -815,7 +839,7 @@ func parseIptablesIntoState(st *fwState, meta *iptMeta, inputOut string, chains 
 					st.Uncertain = true
 					for _, dp := range pr.dports {
 						if lo, hi, _, pok := parsePortProto(dp, ":"); pok {
-							st.rules = append(st.rules, fwRule{lo: lo, hi: hi, proto: protoStr, uncertain: true})
+							st.rules = append(st.rules, fwRule{lo: lo, hi: hi, proto: protoStr, family: family, uncertain: true})
 						}
 					}
 					continue
@@ -830,7 +854,7 @@ func parseIptablesIntoState(st *fwState, meta *iptMeta, inputOut string, chains 
 					walk(pr.target, sub, depth+1, childProto, pr.source)
 					delete(seen, pr.target)
 				} else {
-					addUncertainRule(st, pr.proto)
+					addUncertainRule(st, pr.proto, family)
 				}
 				continue
 			}
@@ -854,7 +878,7 @@ func parseIptablesIntoState(st *fwState, meta *iptMeta, inputOut string, chains 
 			if len(pr.dports) == 0 {
 				if pr.complex || pr.negated {
 					if allow {
-						addUncertainRule(st, pr.proto)
+						addUncertainRule(st, pr.proto, family)
 					}
 					continue
 				}
@@ -878,6 +902,7 @@ func parseIptablesIntoState(st *fwState, meta *iptMeta, inputOut string, chains 
 							allow:   true,
 							source:  pr.source,
 							kind:    "complex",
+							family:  family,
 							chain:   chainName,
 							spec:    pr.rawSpec,
 							label:   lbl,
@@ -900,6 +925,7 @@ func parseIptablesIntoState(st *fwState, meta *iptMeta, inputOut string, chains 
 						proto:   protoStr,
 						allow:   allow,
 						kind:    "complex",
+						family:  family,
 						chain:   chainName,
 						spec:    pr.rawSpec,
 						label:   lbl,
@@ -907,10 +933,10 @@ func parseIptablesIntoState(st *fwState, meta *iptMeta, inputOut string, chains 
 					})
 					continue
 				}
-				// 无端口、无来源、全协议兜底
+				// 无端口、无来源、全协议兜底（包括自定义子链无条件兜底 DROP/REJECT：inputPos 指向对应的 INPUT 跳转行号）
 				if !allow {
 					st.deflt = "blocked"
-					if chainName == "INPUT" && meta.catchAllPos == 0 {
+					if inputPos > 0 && meta.catchAllPos == 0 {
 						meta.catchAllPos = inputPos
 					}
 					terminated = true
@@ -978,6 +1004,7 @@ func parseIptablesIntoState(st *fwState, meta *iptMeta, inputOut string, chains 
 					allow:   allow,
 					source:  pr.source,
 					kind:    k,
+					family:  family,
 					chain:   chainName,
 					spec:    pr.rawSpec,
 					label:   label,
@@ -1061,7 +1088,7 @@ func (sc *fwScan) detectIptablesPersist(st *fwState, meta *iptMeta) {
 		if !r.allow || r.spec == "" {
 			continue
 		}
-		if r.source != "" && strings.Contains(r.source, ":") {
+		if r.family == "v6" || (r.source != "" && strings.Contains(r.source, ":")) {
 			if !savedRuleMatches(savedLinesV6, r) {
 				r.temp = true
 			}
@@ -1137,6 +1164,9 @@ func savedRuleMatches(saved []string, r *fwRule) bool {
 		if !sourcesEqual(pr.source, r.source) {
 			continue
 		}
+		if r.isAllPorts() && len(pr.dports) == 0 && !pr.complex && !pr.negated && !pr.hasSport && !pr.establishedOnly && !pr.invalidOnly && !isInternalIface(pr.iface) {
+			return true
+		}
 		for _, dp := range pr.dports {
 			if dp == wantPort {
 				return true
@@ -1156,7 +1186,39 @@ var (
 	reNftPortRule   = regexp.MustCompile(`\b(tcp|udp)\s+dport\s+(\{[^}]+\}|[0-9]+(?:-[0-9]+)?\b)`)
 	reNftSrcV4      = regexp.MustCompile(`\bip\s+saddr\s+([0-9a-fA-F.:/]+)\b`)
 	reNftSrcV6      = regexp.MustCompile(`\bip6\s+saddr\s+([0-9a-fA-F.:/]+)\b`)
+	reNftCtState    = regexp.MustCompile(`\bct\s+state\s+(?:\{([^}]+)\}|([a-zA-Z,]+))`)
 )
+
+// isNftConnTrackOnly 判断规则行是否仅用于已建立/关联/无效连接的连接跟踪处理（不含 new 且不含 dport 端口匹配）。
+func isNftConnTrackOnly(line string) bool {
+	if !strings.Contains(line, "ct state") {
+		return false
+	}
+	hasDport := strings.Contains(line, "dport")
+	if strings.Contains(line, "ct state vmap") && !hasDport {
+		return true
+	}
+	m := reNftCtState.FindStringSubmatch(line)
+	if m == nil {
+		return false
+	}
+	raw := m[1]
+	if raw == "" {
+		raw = m[2]
+	}
+	hasNew, hasEst, hasInv := false, false, false
+	for _, part := range strings.Split(raw, ",") {
+		switch strings.ToLower(strings.TrimSpace(part)) {
+		case "new":
+			hasNew = true
+		case "established", "related":
+			hasEst = true
+		case "invalid":
+			hasInv = true
+		}
+	}
+	return !hasNew && !hasDport && (hasEst || hasInv)
+}
 
 // nftFiltering nft list ruleset 里有没有入站拦截：hook input 的链默认 policy drop，或含无来源限制的 drop / reject。
 func nftFiltering(out string) bool {
@@ -1201,7 +1263,7 @@ func nftFiltering(out string) bool {
 }
 
 func isUnconditionalNftDeny(line string) bool {
-	if strings.Contains(line, "saddr") || strings.Contains(line, "iifname \"lo\"") || strings.Contains(line, "iif \"lo\"") || strings.Contains(line, "ct state invalid") {
+	if strings.Contains(line, "saddr") || strings.Contains(line, "iifname \"lo\"") || strings.Contains(line, "iif \"lo\"") || isNftConnTrackOnly(line) {
 		return false
 	}
 	f := strings.Fields(line)
@@ -1262,11 +1324,11 @@ func nftState(out string) *fwState {
 		if !isInput || terminated {
 			continue
 		}
-		if strings.Contains(l, "iif \"lo\"") || strings.Contains(l, "iifname \"lo\"") || strings.Contains(l, "ct state") {
+		if strings.Contains(l, "iif \"lo\"") || strings.Contains(l, "iifname \"lo\"") || isNftConnTrackOnly(l) {
 			continue
 		}
 		if strings.Contains(l, "jump ") || strings.Contains(l, "goto ") || strings.Contains(l, "@") {
-			addUncertainRule(st, "")
+			addUncertainRule(st, "", "")
 		}
 		allow := containsWord(l, "accept")
 		deny := containsWord(l, "drop") || containsWord(l, "reject")
@@ -1353,14 +1415,22 @@ func iptablesOpenCmds(st *fwState, port, portEnd int, pr, source, sourceFamily s
 		var cmds []string
 		// 1. 确保 FERRY-INPUT 链存在
 		cmds = append(cmds, fmt.Sprintf("%s -N %s 2>/dev/null || true", bin, ferryInputChain))
-		// 2. 确保 INPUT 已挂载 FERRY-INPUT（插在第一条兜底 DROP/REJECT 之前）
+		// 2. 确保 INPUT 已挂载 FERRY-INPUT（插在第一条无条件兜底 DROP/REJECT 或兜底拦截子链之前）
 		mountCmd := fmt.Sprintf("if ! %s -C INPUT -j %s 2>/dev/null; then ", bin, ferryInputChain)
-		if bin == "iptables" && st.ipt != nil && st.ipt.catchAllPos > 0 {
-			mountCmd += fmt.Sprintf("%s -I INPUT %d -j %s; ", bin, st.ipt.catchAllPos, ferryInputChain)
+		catchAll := 0
+		if st.ipt != nil {
+			if bin == "iptables" {
+				catchAll = st.ipt.catchAllPos
+			} else if bin == "ip6tables" {
+				catchAll = st.ipt.catchAllPosV6
+			}
+		}
+		if catchAll > 0 {
+			mountCmd += fmt.Sprintf("%s -I INPUT %d -j %s; ", bin, catchAll, ferryInputChain)
 		} else {
-			// 自动寻找 INPUT 中首条无条件 DROP/REJECT 之前插入，找不到则追加
+			// 自动寻找 INPUT 中首条真正的无条件全协议 DROP/REJECT 之前插入，排除 --ctstate/-p/-i/-d/--sport/限速等条件规则；找不到则追加
 			mountCmd += fmt.Sprintf(
-				`pos=$(%s -S INPUT | awk 'BEGIN{n=0} /^-A INPUT /{n++; if ($0 !~ / -s / && $0 !~ / --dport/ && ($0 ~ / -j DROP$/ || $0 ~ / -j REJECT/)) {print n; exit}}'); `+
+				`pos=$(%s -S INPUT | awk 'BEGIN{n=0} /^-A INPUT /{n++; if ($0 !~ / -s / && $0 !~ / -d / && $0 !~ / -i / && $0 !~ / -p / && $0 !~ / --dport/ && $0 !~ / --sport/ && $0 !~ / --ctstate / && $0 !~ / --state / && $0 !~ / -m limit / && $0 !~ / -m recent / && $0 !~ / -m hashlimit / && $0 !~ / -m connlimit / && $0 !~ / ! / && ($0 ~ / -j DROP$/ || $0 ~ / -j REJECT/)) {print n; exit}}'); `+
 					`if [ -n "$pos" ]; then %s -I INPUT "$pos" -j %s; else %s -A INPUT -j %s; fi; `,
 				bin, bin, ferryInputChain, bin, ferryInputChain)
 		}
@@ -1387,14 +1457,32 @@ func iptablesOpenCmds(st *fwState, port, portEnd int, pr, source, sourceFamily s
 	return all
 }
 
-// iptablesCloseCmds 删除单条明确放行规则（精确使用解析出的 chain 与 rawSpec）。
-func iptablesCloseCmds(st *fwState, r *fwRule) []string {
+// matchingV6CloseRule 在双栈 iptables 下查找与 IPv4 无来源规则对应的实际 IPv6 放行规则（使用 IPv6 自己的 chain 与 rawSpec）。
+func matchingV6CloseRule(st *fwState, r *fwRule, pr string) *fwRule {
+	if st == nil || st.Kind != "iptables" || !st.dualStack || r == nil || r.family == "v6" || r.source != "" {
+		return nil
+	}
+	if pr == "" {
+		pr = r.proto
+	}
+	if pr == "" {
+		pr = "tcp"
+	}
+	s6, r6 := st.decideFamily(r.lo, pr, "v6")
+	if s6 == "open" && r6 != nil && r6.source == "" && r6.family == "v6" {
+		return r6
+	}
+	return nil
+}
+
+// iptablesCloseSingleCmd 按单条规则实际解析出的协议族、链名与原始参数精确生成删除命令（绝不静默吞错）。
+func iptablesCloseSingleCmd(r *fwRule) string {
 	chain := r.chain
 	if chain == "" {
 		chain = "INPUT"
 	}
 	bin := "iptables"
-	if r.source != "" && strings.Contains(r.source, ":") {
+	if r.family == "v6" || (r.source != "" && strings.Contains(r.source, ":")) {
 		bin = "ip6tables"
 	}
 	// 将规则原文拆词再逐个 shellQuote，杜绝任何 shell 注入
@@ -1404,11 +1492,12 @@ func iptablesCloseCmds(st *fwState, r *fwRule) []string {
 		quoted = append(quoted, shellQuote(tok))
 	}
 	delSpec := strings.Join(quoted, " ")
-	cmds := []string{fmt.Sprintf("%s -D %s %s", bin, chain, delSpec)}
-	if bin == "iptables" && r.source == "" && st.ipt != nil && st.ipt.v6Active {
-		cmds = append(cmds, fmt.Sprintf("ip6tables -D %s %s 2>/dev/null || true", chain, delSpec))
-	}
-	return cmds
+	return fmt.Sprintf("%s -D %s %s", bin, chain, delSpec)
+}
+
+// iptablesCloseCmds 删除单条明确放行规则（精确使用解析出的协议族、chain 与 rawSpec；双栈 IPv6 规则由调用方按实际解析结果配对删除）。
+func iptablesCloseCmds(st *fwState, r *fwRule) []string {
+	return []string{iptablesCloseSingleCmd(r)}
 }
 
 // iptablesPersistCmd 持久化保存当前 iptables 规则到系统配置文件（无持久化服务返回空）。

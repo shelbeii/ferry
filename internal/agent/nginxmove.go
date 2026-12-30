@@ -127,6 +127,12 @@ func (a *Agent) switchNginxInstance(s *proto.AppSpec, id, prev string, binding n
 	if err != nil || old == nil || old.Hosting == nil {
 		return failEarly(fmt.Sprintf("无法读取原 Nginx 实例 %s：%v", binding.Instance, err))
 	}
+	if old.Kind != "nginx" || (old.Hosting.System && binding.Instance != proto.SystemNginxInstance) {
+		return failEarly(fmt.Sprintf("原 Nginx 实例 %s 的托管信息无效", binding.Instance))
+	}
+	if err := validateHostingPaths(old); err != nil {
+		return failEarly(err.Error())
+	}
 	next, err := a.hostingInstance(s)
 	if err != nil {
 		return failEarly(err.Error())
@@ -145,14 +151,34 @@ func (a *Agent) switchNginxInstance(s *proto.AppSpec, id, prev string, binding n
 		return failEarly(err.Error())
 	}
 	defer unlock()
-	before, oldErr := os.ReadFile(binding.File)
+	oldBase := filepath.Base(binding.File)
+	nextBase := filepath.Base(file)
+	oldSitesRoot, oldRootErr := openHostingSitesRoot(old, false)
+	if oldRootErr != nil && !os.IsNotExist(oldRootErr) {
+		return failEarly(oldRootErr.Error())
+	}
+	if oldSitesRoot != nil {
+		defer oldSitesRoot.Close()
+	}
+	var before []byte
+	var oldErr error
+	if oldSitesRoot != nil {
+		before, oldErr = readHostingSiteFile(oldSitesRoot, oldBase)
+	} else {
+		oldErr = oldRootErr
+	}
 	if oldErr != nil && !os.IsNotExist(oldErr) {
 		return failEarly(oldErr.Error())
 	}
 	if oldErr == nil && !strings.HasPrefix(string(before), ManagedMarker) {
 		return failEarly("原站点不是 Ferry 管理的配置，拒绝迁移")
 	}
-	targetBefore, targetErr := os.ReadFile(file)
+	nextSitesRoot, err := openHostingSitesRoot(next, true)
+	if err != nil {
+		return failEarly(err.Error())
+	}
+	defer nextSitesRoot.Close()
+	targetBefore, targetErr := readHostingSiteFile(nextSitesRoot, nextBase)
 	if targetErr != nil && !os.IsNotExist(targetErr) {
 		return failEarly(targetErr.Error())
 	}
@@ -162,6 +188,10 @@ func (a *Agent) switchNginxInstance(s *proto.AppSpec, id, prev string, binding n
 	bindingBefore, err := os.ReadFile(a.siteBindingFile(s.Name))
 	if err != nil {
 		return failEarly(err.Error())
+	}
+	acmeBefore, acmeErr := os.ReadFile(a.acmeRecordPath(s.Name))
+	if acmeErr != nil && !os.IsNotExist(acmeErr) {
+		return failEarly(acmeErr.Error())
 	}
 	oldWasRunning := isRunning(a.Sys.UnitProps(old.Unit))
 	disabled := exists(filepath.Join(a.appMetaDir(s.Name), "site-disabled"))
@@ -189,36 +219,62 @@ func (a *Agent) switchNginxInstance(s *proto.AppSpec, id, prev string, binding n
 	} else if probe, perr := a.releaseProbe(&previous, prev); perr == nil && !probe.Unknown {
 		previous.Health = probe.Health
 	}
-	// 恢复时尝试所有步骤，任何一个失败都明确报告，不掩盖配置或重载错误。
+	// 恢复时尝试所有步骤，任何一个失败都明确报告，不掩盖配置、证书属组或重载错误。
 	restore := func() error {
 		var issues []error
-		restoreFile := func(p string, bytes []byte, readErr error) {
+		restoreInRoot := func(root *os.Root, base string, data []byte, readErr error) {
 			var err error
 			if readErr == nil {
-				err = writeFileAtomic(p, bytes, 0644)
-			} else {
-				err = os.Remove(p)
-				if os.IsNotExist(err) {
-					err = nil
+				if root == nil {
+					issues = append(issues, errors.New("无法打开 nginx sites 目录以恢复配置"))
+					return
 				}
+				err = writeHostingSiteFile(root, base, data)
+			} else if root != nil {
+				err = removeHostingSiteFile(root, base)
 			}
 			if err != nil {
 				issues = append(issues, err)
 			}
 		}
-		restoreFile(file, targetBefore, targetErr)
+		restoreInRoot(nextSitesRoot, nextBase, targetBefore, targetErr)
 		if err := a.reloadHosting(next); err != nil {
 			issues = append(issues, err)
 		}
 		if err := a.activate(s, prev); err != nil {
 			issues = append(issues, err)
 		}
-		restoreFile(binding.File, before, oldErr)
+		if oldErr == nil && oldSitesRoot == nil {
+			if r, rerr := openHostingSitesRoot(old, true); rerr != nil {
+				issues = append(issues, rerr)
+			} else {
+				defer r.Close()
+				restoreInRoot(r, oldBase, before, oldErr)
+			}
+		} else {
+			restoreInRoot(oldSitesRoot, oldBase, before, oldErr)
+		}
 		if err := writeFileAtomic(a.siteBindingFile(s.Name), bindingBefore, 0644); err != nil {
 			issues = append(issues, err)
 		}
 		if disabled {
 			if err := writeFileAtomic(filepath.Join(a.appMetaDir(s.Name), "site-disabled"), []byte("disabled\n"), 0644); err != nil {
+				issues = append(issues, err)
+			}
+		}
+		if acmeErr == nil {
+			if err := os.MkdirAll(filepath.Dir(a.acmeRecordPath(s.Name)), 0o700); err != nil {
+				issues = append(issues, err)
+			} else if err := writeFileAtomic(a.acmeRecordPath(s.Name), acmeBefore, 0o600); err != nil {
+				issues = append(issues, err)
+			}
+		} else if os.IsNotExist(acmeErr) {
+			if err := os.Remove(a.acmeRecordPath(s.Name)); err != nil && !os.IsNotExist(err) {
+				issues = append(issues, err)
+			}
+		}
+		if exists(a.tlsDir(s.Name)) {
+			if err := a.chownTLSDir(s.Name, a.hostingCertUser(old)); err != nil {
 				issues = append(issues, err)
 			}
 		}
@@ -232,7 +288,7 @@ func (a *Agent) switchNginxInstance(s *proto.AppSpec, id, prev string, binding n
 	}
 	a.info(proto.EvInfo, s.Name, "迁移本站点：Nginx %s → %s（不停止共享实例）", old.Name, next.Name)
 	if oldErr == nil {
-		err = os.Remove(binding.File)
+		err = removeHostingSiteFile(oldSitesRoot, oldBase)
 	}
 	if err == nil {
 		err = a.reloadHosting(old)
@@ -241,7 +297,7 @@ func (a *Agent) switchNginxInstance(s *proto.AppSpec, id, prev string, binding n
 		err = a.activate(s, id)
 	}
 	if err == nil {
-		err = a.publishNginxSite(s, id)
+		err = a.publishNginxSiteOpts(s, id, true, false)
 	}
 	if err == nil {
 		err = a.waitProbe(s)
@@ -250,11 +306,19 @@ func (a *Agent) switchNginxInstance(s *proto.AppSpec, id, prev string, binding n
 		err = a.runHooks(s, hookPhase{name: "afterSwitch", label: "切换后的命令", dir: a.runningDir(s.Name)}, s.Hooks.AfterSwitch, id, prev)
 	}
 	if err == nil {
+		if s.TLS != nil {
+			copy := *s
+			copy.Unit = next.Unit
+			copy.User = a.hostingCertUser(next)
+			a.tlsAfterStart(&copy)
+		}
 		a.info(proto.EvSwitch, s.Name, "已切换到 Nginx %s，running → %s", next.Name, id)
 		return "OK", ""
 	}
 	a.fail(proto.EvFail, s.Name, "切换 Nginx 失败：%v", err)
-	a.markFailed(s.Name, id)
+	if a.cmd == "deploy" {
+		a.markFailed(s.Name, id)
+	}
 	if a.req.NoRollback {
 		return "FAILED", err.Error()
 	}

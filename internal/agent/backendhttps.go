@@ -37,7 +37,7 @@ func (a *Agent) backendHTTPSRelease(app, id string) (backendHTTPSRelease, bool) 
 	return release, err == nil && json.Unmarshal(data, &release) == nil
 }
 
-func validateBackendHTTPS(s *proto.AppSpec) error {
+func validateBackendHTTPS(root string, s *proto.AppSpec) error {
 	h := s.HTTPS
 	if s.Type == proto.TypeStatic || s.Job != nil || h.Port < 1 || h.Port > 65535 || len(h.TLS.Domains) == 0 ||
 		!strings.HasPrefix(h.Config, ManagedMarker) || !strings.Contains(h.Config, proto.BackendHTTPSUpstream) || (h.Cert == "") != (h.Key == "") {
@@ -47,10 +47,18 @@ func validateBackendHTTPS(s *proto.AppSpec) error {
 		if h.Instance != proto.SystemNginxInstance && !reInstName.MatchString(h.Instance) {
 			return fmt.Errorf("%s：nginx 实例名无效", s.Name)
 		}
-	} else if !strings.HasSuffix(h.Unit, ".service") || !reSafe.MatchString(strings.ReplaceAll(h.Unit, "@", "_")) ||
-		!strings.HasPrefix(h.UnitText, ManagedMarker) || !reNginxLink.MatchString(s.RuntimeNginx) ||
-		!path.IsAbs(h.Binary) || !path.IsAbs(h.Prefix) {
-		return fmt.Errorf("%s：本机 HTTPS nginx 的配置无效", s.Name)
+	} else {
+		if !strings.HasSuffix(h.Unit, ".service") || !reSafe.MatchString(strings.ReplaceAll(h.Unit, "@", "_")) ||
+			!strings.HasPrefix(h.UnitText, ManagedMarker) || !reNginxLink.MatchString(s.RuntimeNginx) ||
+			!(path.IsAbs(h.Binary) || filepath.IsAbs(h.Binary)) || !(path.IsAbs(h.Prefix) || filepath.IsAbs(h.Prefix)) {
+			return fmt.Errorf("%s：本机 HTTPS nginx 的配置无效", s.Name)
+		}
+		if root != "" {
+			wantBin := filepath.Join(filepath.Clean(root), "runtimes", s.RuntimeNginx, "nginx")
+			if filepath.Clean(filepath.FromSlash(h.Binary)) != wantBin {
+				return fmt.Errorf("%s：本机 HTTPS nginx 程序路径必须为 runtimes/%s/nginx", s.Name, s.RuntimeNginx)
+			}
+		}
 	}
 	if h.Instance == "" && (h.Unit == s.Unit || s.ZD != nil && h.Unit != s.ZD.ProxyUnit) {
 		return fmt.Errorf("%s：HTTPS 代理单元无效", s.Name)
@@ -178,12 +186,30 @@ func (a *Agent) switchZDProxy(s *proto.AppSpec, port int) error {
 		if a.readBackendHTTPS(s.Name).Unit != "" {
 			return err // 入口正在服务，必须保留它正在转发的槽位。
 		}
-		if strings.HasPrefix(s.ZD.ProxyConf, ManagedMarker) {
+		if hasHTTPProxyConf(s.ZD.ProxyConf) {
 			return a.zdProxy(s, port) // 原有 HTTP 入口仍可继续使用。
 		}
 		return err
 	}
 	return nil
+}
+
+// hasHTTPProxyConf 判断 ZD ProxyConf 是否为可独立运行的 HTTP 转发配置（而非无 listen 时的 HTTPS 占位注释）。
+// 同时兼容旧/当前引擎生成的 "# 由 ferry 生成" 配置头与 ManagedMarker 配置头。
+func hasHTTPProxyConf(conf string) bool {
+	if !strings.Contains(conf, proto.ProxyPort) {
+		return false
+	}
+	if !strings.HasPrefix(conf, ManagedMarker) && !strings.HasPrefix(conf, "# 由 ferry 生成") {
+		return false
+	}
+	for _, line := range strings.Split(conf, "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" && !strings.HasPrefix(line, "#") {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *Agent) configureBackendHTTPS(s *proto.AppSpec, port int) error {
@@ -237,14 +263,8 @@ func (a *Agent) configureBackendHTTPS(s *proto.AppSpec, port int) error {
 			return err
 		}
 		defer unlock()
-		hosted, unit, user = in, in.Unit, in.User
-		if in.Hosting.System {
-			user = "root" // 系统 nginx 的 master 默认以 root 读取证书。
-		}
+		hosted, unit, user = in, in.Unit, a.hostingCertUser(in)
 		conf = a.nginxSitePath(s, in)
-		if err := os.MkdirAll(in.Hosting.Sites, 0o755); err != nil {
-			return err
-		}
 	} else if s.ZD != nil {
 		conf = filepath.Join(a.appMetaDir(s.Name), "proxy.conf")
 	}
@@ -280,22 +300,55 @@ func (a *Agent) configureBackendHTTPS(s *proto.AppSpec, port int) error {
 
 func (a *Agent) installBackendProxy(s *proto.AppSpec, conf string, text []byte, hosted *proto.SoftwareInstance) error {
 	h := s.HTTPS
+	if hosted != nil {
+		sitesRoot, err := openHostingSitesRoot(hosted, true)
+		if err != nil {
+			return err
+		}
+		defer sitesRoot.Close()
+		base := filepath.Base(conf)
+		before, readErr := readHostingSiteFile(sitesRoot, base)
+		if readErr != nil && !os.IsNotExist(readErr) {
+			return readErr
+		}
+		if readErr == nil && !strings.HasPrefix(string(before), ManagedMarker) {
+			return errors.New("站点配置已存在且不是 Ferry 生成")
+		}
+		if err := writeHostingSiteFile(sitesRoot, base, text); err != nil {
+			return err
+		}
+		revert := func(err error) error {
+			if readErr == nil {
+				_ = writeHostingSiteFile(sitesRoot, base, before)
+			} else {
+				_ = removeHostingSiteFile(sitesRoot, base)
+			}
+			return err
+		}
+		if err := a.checkHostingNginx(hosted); err != nil {
+			return revert(err)
+		}
+		if err := a.reloadUnitAndWait(hosted.Unit); err != nil {
+			return revert(err)
+		}
+		return nil
+	}
+	if a.req != nil && a.req.Root != "" && s.RuntimeNginx != "" {
+		wantBin := filepath.Join(a.nginxDir(), s.RuntimeNginx, "nginx")
+		if filepath.Clean(filepath.FromSlash(h.Binary)) != wantBin {
+			return fmt.Errorf("本机 HTTPS nginx 程序路径无效：%s", h.Binary)
+		}
+	}
 	before, err := os.ReadFile(conf)
 	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	if hosted != nil && err == nil && !strings.HasPrefix(string(before), ManagedMarker) {
-		return errors.New("站点配置已存在且不是 Ferry 生成")
+	unitBefore, err := os.ReadFile(a.unitPath(h.Unit))
+	if err != nil && !os.IsNotExist(err) {
+		return err
 	}
-	var unitBefore []byte
-	if hosted == nil {
-		unitBefore, err = os.ReadFile(a.unitPath(h.Unit))
-		if err != nil && !os.IsNotExist(err) {
-			return err
-		}
-		if unitBefore != nil && !strings.HasPrefix(string(unitBefore), ManagedMarker) {
-			return errors.New("HTTPS 单元已存在且不是 Ferry 生成")
-		}
+	if unitBefore != nil && !strings.HasPrefix(string(unitBefore), ManagedMarker) {
+		return errors.New("HTTPS 单元已存在且不是 Ferry 生成")
 	}
 	if err := writeFileAtomic(conf, text, 0o644); err != nil {
 		return err
@@ -308,15 +361,6 @@ func (a *Agent) installBackendProxy(s *proto.AppSpec, conf string, text []byte, 
 		}
 		return err
 	}
-	if hosted != nil {
-		if err := a.checkHostingNginx(hosted); err != nil {
-			return revert(err)
-		}
-		if err := a.reloadUnitAndWait(hosted.Unit); err != nil {
-			return revert(err)
-		}
-		return nil
-	}
 	uid, gid, err := a.Sys.LookupUser(s.User)
 	if err != nil {
 		return revert(err)
@@ -324,36 +368,73 @@ func (a *Agent) installBackendProxy(s *proto.AppSpec, conf string, text []byte, 
 	if err := os.MkdirAll(h.Prefix, 0o755); err != nil {
 		return revert(err)
 	}
-	if err := os.Chmod(h.Prefix, 0o755); err != nil {
+	if err := safeChmodNoFollow(h.Prefix, 0o755); err != nil {
 		return revert(err)
 	}
 	for _, sub := range []string{"run", "tmp", "tmp/client_body", "tmp/proxy", "tmp/fastcgi", "tmp/uwsgi", "tmp/scgi"} {
-		d := filepath.Join(h.Prefix, sub)
-		if err := os.MkdirAll(d, 0o750); err != nil {
-			return revert(err)
-		}
-		if err := a.Sys.Lchown(d, uid, gid); err != nil {
+		if err := ensureSafeDataSubdir(a.Sys, h.Prefix, sub, 0o750, uid, gid, true, false); err != nil {
 			return revert(err)
 		}
 	}
-	// nginx -t 会创建 pid；先用服务用户的权限建好，低端口的校验仍由 root 运行。
-	pid := filepath.Join(h.Prefix, "run", "nginx.pid")
-	file, err := os.OpenFile(pid, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o640)
-	if err == nil {
-		err = file.Close()
-	}
-	if err != nil && !os.IsExist(err) {
+	prefixRoot, err := safeOpenRoot(h.Prefix)
+	if err != nil {
 		return revert(err)
 	}
-	if fi, err := os.Lstat(pid); err != nil || !fi.Mode().IsRegular() {
-		return revert(errors.New("nginx.pid 不是普通文件"))
+	defer prefixRoot.Close()
+	// 在 os.Root 约束下安全创建 run/nginx.pid 并移交服务用户，消除软链逃逸与属主竞态。
+	pidRel := "run/nginx.pid"
+	if st, lerr := prefixRoot.Lstat(pidRel); lerr == nil {
+		if !st.Mode().IsRegular() {
+			return revert(errors.New("nginx.pid 不是普通文件"))
+		}
+		if isRealSystem(a.Sys) {
+			if err := safeRootChmodChownNoFollow(prefixRoot, pidRel, 0o640, uid, gid); err != nil {
+				return revert(err)
+			}
+		} else if err := a.Sys.Lchown(filepath.Join(h.Prefix, "run", "nginx.pid"), uid, gid); err != nil {
+			return revert(err)
+		}
+	} else if os.IsNotExist(lerr) {
+		pf, oerr := prefixRoot.OpenFile(pidRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o640)
+		if oerr != nil {
+			return revert(oerr)
+		}
+		if isRealSystem(a.Sys) {
+			if cerr := pf.Chown(uid, gid); cerr != nil {
+				_ = pf.Close()
+				return revert(cerr)
+			}
+		}
+		if cerr := pf.Close(); cerr != nil {
+			return revert(cerr)
+		}
+		if !isRealSystem(a.Sys) {
+			if err := a.Sys.Lchown(filepath.Join(h.Prefix, "run", "nginx.pid"), uid, gid); err != nil {
+				return revert(err)
+			}
+		}
+	} else {
+		return revert(lerr)
 	}
-	if err := a.Sys.Lchown(pid, uid, gid); err != nil {
+	bin := h.Binary
+	if isRealSystem(a.Sys) {
+		realBin, checkErr := resolveRootOwnedExec(bin)
+		if checkErr != nil {
+			return revert(fmt.Errorf("拒绝以 root 执行不可信的 nginx 程序 %s：%w", bin, checkErr))
+		}
+		bin = realBin
+	}
+	innerCmd := shellQuote(bin) + " -t -q -e stderr -p " + shellQuote(h.Prefix+"/") + " -c " + shellQuote(conf)
+	cmd, err := nginxDropPrivCommand(s.User, innerCmd)
+	if err != nil {
 		return revert(err)
 	}
-	cmd := shellQuote(h.Binary) + " -t -q -e stderr -p " + shellQuote(h.Prefix+"/") + " -c " + shellQuote(conf)
 	if out, err := a.Sys.Shell(cmd+" 2>&1", 15*time.Second); err != nil {
-		return revert(fmt.Errorf("nginx 配置检查失败：%s %w", strings.TrimSpace(out), err))
+		msg := strings.TrimSpace(out)
+		if hint := nginxBindPermissionHint(s.User, bin, out); hint != "" {
+			msg += " " + hint
+		}
+		return revert(fmt.Errorf("nginx 配置检查失败：%s %w", msg, err))
 	}
 	restoreUnit := func(err error) error {
 		if unitBefore == nil {
@@ -465,10 +546,7 @@ func (a *Agent) finishBackendHTTPS(s *proto.AppSpec) {
 	user := s.User
 	if state.Instance != "" {
 		if in, err := a.loadHostingInstance(state.Instance); err == nil {
-			user = in.User
-			if in.Hosting.System {
-				user = "root"
-			}
+			user = a.hostingCertUser(in)
 		}
 	}
 	a.configureRenewal(&proto.AppSpec{Name: s.Name, Unit: state.Unit, User: user, TLS: &s.HTTPS.TLS}, true)
@@ -486,26 +564,43 @@ func (a *Agent) removeBackendHTTPS(s *proto.AppSpec) error {
 		if err != nil {
 			return err
 		}
+		if in.Kind != "nginx" || in.Hosting == nil {
+			return fmt.Errorf("%s 不是支持托管站点的独立 nginx 实例", old.Instance)
+		}
+		if in.Hosting.System && old.Instance != proto.SystemNginxInstance {
+			return errors.New("软件安装记录不能冒充系统 nginx 实例")
+		}
+		if err := validateHostingPaths(in); err != nil {
+			return err
+		}
 		unlock, err := a.lockNginxInstances(old.Instance)
 		if err != nil {
 			return err
 		}
 		defer unlock()
-		conf := a.nginxSitePath(s, in)
-		before, err := os.ReadFile(conf)
-		if err != nil && !os.IsNotExist(err) {
-			return err
-		}
-		if len(before) > 0 {
-			if !strings.HasPrefix(string(before), ManagedMarker) {
-				return errors.New("nginx 站点配置已由其他程序接管")
-			}
-			if err := os.Remove(conf); err != nil {
+		sitesRoot, err := openHostingSitesRoot(in, false)
+		if err != nil {
+			if !os.IsNotExist(err) {
 				return err
 			}
-			if err := a.reloadHosting(in); err != nil {
-				writeFileAtomic(conf, before, 0o644)
-				return err
+		} else {
+			defer sitesRoot.Close()
+			base := filepath.Base(a.nginxSitePath(s, in))
+			before, readErr := readHostingSiteFile(sitesRoot, base)
+			if readErr != nil && !os.IsNotExist(readErr) {
+				return readErr
+			}
+			if readErr == nil && len(before) > 0 {
+				if !strings.HasPrefix(string(before), ManagedMarker) {
+					return errors.New("nginx 站点配置已由其他程序接管")
+				}
+				if err := removeHostingSiteFile(sitesRoot, base); err != nil {
+					return err
+				}
+				if err := a.reloadHosting(in); err != nil {
+					_ = writeHostingSiteFile(sitesRoot, base, before)
+					return err
+				}
 			}
 		}
 	} else if s.ZD == nil || s.ZD.ProxyUnit != old.Unit {

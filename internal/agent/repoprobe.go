@@ -51,9 +51,17 @@ func (a *Agent) repoprobe() int {
 		}
 	case "apt-get":
 		for _, p := range aptSources {
-			files := []string{p}
+			var files []string
 			if fi, err := os.Stat(p); err == nil && fi.IsDir() {
-				files, _ = filepath.Glob(filepath.Join(p, "*"))
+				ents, _ := os.ReadDir(p)
+				for _, e := range ents {
+					if e.IsDir() || !isAptSourceFile(e.Name()) {
+						continue
+					}
+					files = append(files, filepath.Join(p, e.Name()))
+				}
+			} else if err == nil {
+				files = []string{p}
 			}
 			for _, f := range files {
 				if b, err := os.ReadFile(f); err == nil {
@@ -112,35 +120,58 @@ func yumRepoURLs(text string) []string {
 
 var reAptOpts = regexp.MustCompile(`\[[^\]]*\]`)
 
+// isAptSourceFile 按 APT sources.list(5) 规范仅接受 /etc/apt/sources.list.d 下的 .list 与 .sources 文件，
+// 跳过 .save / .bak / .distUpgrade / .disabled / ~ 等备份文件及隐藏文件。
+func isAptSourceFile(name string) bool {
+	if name == "" || strings.HasPrefix(name, ".") {
+		return false
+	}
+	return strings.HasSuffix(name, ".list") || strings.HasSuffix(name, ".sources")
+}
+
 // aptSourceURLs sources.list 的 deb 行、deb822（.sources）的 URIs。
+// 按段落缓冲 DEB822 URIs，确保位于 URIs 之后的 Enabled: no 同样生效。
 func aptSourceURLs(text string) []string {
-	var out []string
+	var out, cur []string
 	enabled := true
+	key := ""
+	flush := func() {
+		if enabled && len(cur) > 0 {
+			out = append(out, cur...)
+		}
+		cur, enabled, key = nil, true, ""
+	}
 	for _, raw := range strings.Split(text, "\n") {
 		line := strings.TrimSpace(raw)
 		if line == "" {
-			enabled = true // deb822 的段落之间空一行
+			flush() // deb822 的段落之间空一行
 			continue
 		}
 		if line[0] == '#' {
 			continue
 		}
-		if k, v, ok := strings.Cut(line, ":"); ok && !strings.Contains(k, " ") {
-			switch strings.ToLower(k) {
+		if (raw[0] == ' ' || raw[0] == '\t') && key == "uris" {
+			cur = append(cur, strings.Fields(line)...)
+			continue
+		}
+		if k, v, ok := strings.Cut(line, ":"); ok && !strings.ContainsAny(k, " \t") {
+			key = strings.ToLower(strings.TrimSpace(k))
+			switch key {
 			case "enabled":
-				enabled = !strings.EqualFold(strings.TrimSpace(v), "no")
+				val := strings.TrimSpace(v)
+				enabled = !strings.EqualFold(val, "no") && !strings.EqualFold(val, "false") && val != "0"
 			case "uris":
-				if enabled {
-					out = append(out, strings.Fields(v)...)
-				}
+				cur = append(cur, strings.Fields(v)...)
 			}
 			continue
 		}
+		key = ""
 		f := strings.Fields(reAptOpts.ReplaceAllString(line, " "))
 		if len(f) >= 2 && (f[0] == "deb" || f[0] == "deb-src") {
 			out = append(out, f[1])
 		}
 	}
+	flush()
 	return out
 }
 

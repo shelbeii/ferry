@@ -38,10 +38,12 @@ var reID = regexp.MustCompile(`^[0-9]{8}-[0-9]{6}-[0-9a-z]{4,12}$`)
 
 // Agent 一次命令执行的上下文。
 type Agent struct {
-	instanceLookup func(string) (*proto.SoftwareInstance, error) // 可替换的实例存储，用于隔离的文件系统测试。
-	Sys            System
-	Out            io.Writer
-	backupInput    io.Reader // 仅双向取回通道使用，接收客户端已解密的 gzip
+	instanceLookup    func(string) (*proto.SoftwareInstance, error) // 可替换的实例存储，用于隔离的文件系统测试。
+	procUIDLookup     func(int) (int, bool)                         // 可选：测试时覆盖进程 UID 查询
+	privateGroupCheck func(uid, gid int) bool                       // 可选：测试时覆盖用户私有组（UPG）校验
+	Sys               System
+	Out               io.Writer
+	backupInput       io.Reader // 仅双向取回通道使用，接收客户端已解密的 gzip
 	// Plain 输出给人看的文字（定时器里运行时进 journald），不是 JSON 事件
 	Plain bool
 
@@ -100,7 +102,7 @@ func (a *Agent) Run(cmd string, req *proto.Request) (code int) {
 	}
 	a.appRoots = map[string]string{}
 	for i := range req.Apps {
-		if err := validateApp(&req.Apps[i]); err != nil {
+		if err := validateAppWithRoot(req.Root, &req.Apps[i]); err != nil {
 			return a.result(proto.CodeBadInput, err.Error(), nil)
 		}
 		if r := req.Apps[i].Root; r != "" && r != req.Root {
@@ -110,9 +112,14 @@ func (a *Agent) Run(cmd string, req *proto.Request) (code int) {
 			a.appRoots[req.Apps[i].Name] = r
 		}
 	}
-	// 不停机发布的应用：单元、健康检查按正在用的槽位（状态、启停、日志都看它）
-	for i := range req.Apps {
-		a.applySlot(&req.Apps[i])
+	// 不停机发布的应用：非持锁查询命令直接按当前槽位解析；持部署锁的变更命令（deploy/rollback/control/secretset）
+	// 在拿锁并完成 reconcileZD 后再绑定活动槽位，避免排队等锁期间槽位切换导致操作过期旧槽位。
+	switch cmd {
+	case "deploy", "rollback", "control", "secretset":
+	default:
+		for i := range req.Apps {
+			a.applySlot(&req.Apps[i])
+		}
 	}
 	code = a.dispatch(cmd)
 	if isFirewallMutateCmd(cmd) {
@@ -268,6 +275,10 @@ func validateRoot(root string) error {
 var reSafe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 
 func validateApp(s *proto.AppSpec) error {
+	return validateAppWithRoot("", s)
+}
+
+func validateAppWithRoot(root string, s *proto.AppSpec) error {
 	if !reSafe.MatchString(s.Name) {
 		return fmt.Errorf("应用名无效：%q", s.Name)
 	}
@@ -284,7 +295,7 @@ func validateApp(s *proto.AppSpec) error {
 				return fmt.Errorf("%s：可执行文件必须是版本目录里的相对路径 %q", s.Name, x)
 			}
 		}
-		if d := s.Deps; d != nil && (d.Kind != s.Type || strings.ContainsAny(d.Registry+d.Python, " '\"\n;&|$`")) {
+		if d := s.Deps; d != nil && (d.Kind != s.Type || strings.ContainsAny(d.Registry+d.Python+d.Node, " '\"\n;&|$`")) {
 			return fmt.Errorf("%s：deps 无效", s.Name)
 		}
 		if !strings.HasSuffix(s.Unit, ".service") || !reSafe.MatchString(strings.ReplaceAll(s.Unit, "@", "_")) {
@@ -351,6 +362,9 @@ func validateApp(s *proto.AppSpec) error {
 			if s.Compose == nil || !reSafe.MatchString(s.Compose.Project) || len(s.Compose.Files) == 0 {
 				return fmt.Errorf("%s：缺少有效的 Docker Compose 配置", s.Name)
 			}
+			if err := validateComposeEnv(s.Compose.Env); err != nil {
+				return fmt.Errorf("%s：%w", s.Name, err)
+			}
 		}
 	case proto.TypeStatic:
 		if s.NginxInstance != "" && ((!reInstName.MatchString(s.NginxInstance) && s.NginxInstance != proto.SystemNginxInstance) || s.Unit != "" || s.NginxConf == "" || s.SitePort == "") {
@@ -394,13 +408,18 @@ func validateApp(s *proto.AppSpec) error {
 			return fmt.Errorf("%s：%v", s.Name, err)
 		}
 	}
+	if s.Job != nil {
+		if err := validateJob(s); err != nil {
+			return err
+		}
+	}
 	if s.ZD != nil {
 		if err := validateZD(s); err != nil {
 			return err
 		}
 	}
 	if s.HTTPS != nil {
-		if err := validateBackendHTTPS(s); err != nil {
+		if err := validateBackendHTTPS(root, s); err != nil {
 			return err
 		}
 	}

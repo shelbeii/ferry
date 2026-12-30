@@ -226,7 +226,7 @@ func TestPlan16MultiEngineDumpCommandsAndSQLiteRoundTrip(t *testing.T) {
 		}
 	}
 	mgRestore := dumpCommand(mg, []string{"MONGO_URI=mongodb://u:p@127.0.0.1:27017"}, true)
-	if !strings.Contains(mgRestore, "mongorestore --archive --drop") || !strings.Contains(mgRestore, `--uri="$MONGO_URI"`) || !strings.Contains(mgRestore, "--nsInclude='app.*'") {
+	if !strings.Contains(mgRestore, "mongorestore --archive --drop") || !strings.Contains(mgRestore, `--config "$_cfg"`) || strings.Contains(mgRestore, `--uri=`) || !strings.Contains(mgRestore, "--nsInclude='app.*'") {
 		t.Fatalf("mongodb URI 恢复命令异常：%s", mgRestore)
 	}
 

@@ -71,12 +71,24 @@ func externalIfaces(proc string, ifaces map[string]string) []string {
 func guardFile(dir string) string   { return filepath.Join(dir, "docker-guard.json") }
 func guardScript(dir string) string { return filepath.Join(dir, "docker-guard.sh") }
 
-func loadGuard(dir string) *guardState {
-	st := &guardState{}
-	if b, err := os.ReadFile(guardFile(dir)); err == nil {
-		json.Unmarshal(b, st)
+func loadGuard(dir string) (*guardState, error) {
+	var st *guardState
+	found, err := readOptionalJSON(guardFile(dir), "Docker 端口防护记录", &st)
+	if err != nil {
+		return nil, err
 	}
-	return st
+	if !found {
+		return &guardState{}, nil
+	}
+	if st == nil {
+		return nil, fmt.Errorf("Docker 端口防护记录 %s 损坏，请修复后重试", guardFile(dir))
+	}
+	for _, e := range st.Ports {
+		if e.Port <= 0 || e.Port > 65535 || (e.Proto != "tcp" && e.Proto != "udp") {
+			return nil, fmt.Errorf("Docker 端口防护记录 %s 包含无效端口条目（%d/%s），请修复后重试", guardFile(dir), e.Port, e.Proto)
+		}
+	}
+	return st, nil
 }
 
 var (
@@ -101,8 +113,12 @@ func parseGuardRules(out string) map[string]bool {
 
 // dockerGuard 看能不能拦、哪些端口拦着，填进报告。没有 Docker 映射的端口、也没拦过的时候不看。
 func (sc *fwScan) dockerGuard(rep *proto.PortReport, ports map[string]*proto.PortInfo, add func(int, string) *proto.PortInfo) {
-	saved := loadGuard(sc.ferryDir)
-	any := len(saved.Ports) > 0
+	saved, guardErr := loadGuard(sc.ferryDir)
+	if guardErr != nil {
+		rep.Notes = append(rep.Notes, fmt.Sprintf("Docker 端口防护记录读取失败（已保留现有 DOCKER-USER 规则，修复前无法修改防护列表）：%v", guardErr))
+		saved = &guardState{}
+	}
+	any := guardErr != nil || len(saved.Ports) > 0
 	for _, p := range ports {
 		any = any || p.Docker
 	}
@@ -238,7 +254,10 @@ func (a *Agent) setGuard(ifaces []string, e guardEntry, block bool) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	st := loadGuard(dir)
+	st, err := loadGuard(dir)
+	if err != nil {
+		return fmt.Errorf("读取既有 Docker 端口防护记录失败（已中止操作以防清空现有 DOCKER-USER 规则）：%w", err)
+	}
 	st.Iface = cleanIfaces[0]
 	st.Ifaces = cleanIfaces
 	var keep []guardEntry
@@ -255,13 +274,13 @@ func (a *Agent) setGuard(ifaces []string, e guardEntry, block bool) error {
 
 	script := guardScript(dir)
 	prevScript, hadPrev := os.ReadFile(script)
-	if err := writeFileAtomic(script, []byte(guardScriptTextMulti(cleanIfaces, keep)), 0o700); err != nil {
+	if err := writeFileAtomicSync(script, []byte(guardScriptTextMulti(cleanIfaces, keep)), 0o700); err != nil {
 		return err
 	}
 	if out, err := a.Sys.Shell("/bin/sh "+shellQuote(script)+" 2>&1", time.Minute); err != nil {
 		// 中途失败可能已经清掉先前的 ferry-guard 规则：立即还原旧脚本并重放以防已保护端口暴露
 		if hadPrev == nil {
-			if werr := writeFileAtomic(script, prevScript, 0o700); werr == nil {
+			if werr := writeFileAtomicSync(script, prevScript, 0o700); werr == nil {
 				_, _ = a.Sys.Shell("/bin/sh "+shellQuote(script)+" 2>&1", time.Minute)
 			}
 		} else {
@@ -279,7 +298,7 @@ func (a *Agent) setGuard(ifaces []string, e guardEntry, block bool) error {
 		return nil
 	}
 	b, _ := json.MarshalIndent(st, "", "  ")
-	if err := writeFileAtomic(guardFile(dir), append(b, '\n'), 0o600); err != nil {
+	if err := writeFileAtomicSync(guardFile(dir), append(b, '\n'), 0o600); err != nil {
 		return err
 	}
 	if !sameFile(unit, []byte(guardUnitText(script))) {
@@ -320,8 +339,14 @@ func (a *Agent) dockerPortSet(sc *fwScan, rep *proto.PortReport, p *proto.PortIn
 		}
 		return a.result(proto.CodeFailed, why, nil)
 	}
+	guardSt, err := loadGuard(a.ferryDir())
+	if err != nil {
+		msg := fmt.Sprintf("读取既有 Docker 端口防护记录失败（已保留现有 DOCKER-USER 规则）：%v", err)
+		a.fail(proto.EvFail, "", "%s", msg)
+		return a.result(proto.CodeFailed, msg, nil)
+	}
 	saved := false
-	for _, e := range loadGuard(a.ferryDir()).Ports {
+	for _, e := range guardSt.Ports {
 		saved = saved || (e.Port == p.Port && e.Proto == p.Proto)
 	}
 	ctr := p.Container

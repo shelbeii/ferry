@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -391,7 +392,6 @@ func (a *Agent) discoverConfigs(it proto.Software, in *proto.SoftwareInstance) *
 				}
 			}
 		}
-		add(swEnvFile(in.Dir), "环境变量（可能包含密码）", "environment", false)
 		add(filepath.Join(a.Sys.UnitDir(), in.Unit), "启动参数与系统服务", "service", false)
 		if in.Hosting != nil && !isNginx {
 			addGlob(filepath.Join(in.Hosting.Sites, "*.conf"), "", "site")
@@ -414,20 +414,34 @@ func (a *Agent) discoverConfigs(it proto.Software, in *proto.SoftwareInstance) *
 			addGlob(pattern, "", "known-location")
 		}
 		var args []string
-		for _, p := range a.Sys.ProcArgs(it.PID) {
-			args = append(args, p...)
-		}
 		if it.Unit != "" {
+			// 存在 systemd 单元时仅信任 root 所有的 unit 配置，绝不合并不可信的 /proc/<pid>/cmdline 或子进程树。
 			out, _ := a.Sys.Shell("systemctl show -p ExecStart -p EnvironmentFiles --no-pager "+shellQuote(it.Unit), 5*time.Second)
-			args = append(args, out)
 			for _, line := range strings.Split(out, "\n") {
 				if env, ok := strings.CutPrefix(line, "EnvironmentFiles="); ok {
 					for _, p := range strings.Fields(env) {
+						p = strings.TrimPrefix(p, "-")
 						if filepath.IsAbs(p) {
 							add(p, "环境变量", "environment", false)
 						}
 					}
+					continue
 				}
+				if strings.HasPrefix(line, "ExecStart=") {
+					if _, tail, ok := strings.Cut(line, "argv[]="); ok {
+						command, _, _ := strings.Cut(tail, " ; ")
+						args = append(args, command)
+					} else {
+						args = append(args, line)
+					}
+				}
+			}
+		} else if it.PID > 0 {
+			// 无 systemd 单元的独立进程：只读主进程自身 cmdline，绝不遍历子进程树。
+			if isRealSystem(a.Sys) {
+				args = readSingleProcCmdline(it.PID)
+			} else if procArgs := a.Sys.ProcArgs(it.PID); len(procArgs) > 0 {
+				args = procArgs[0]
 			}
 		}
 		for _, m := range configArgPath.FindAllStringSubmatch(strings.Join(args, " "), -1) {
@@ -561,8 +575,8 @@ func (a *Agent) readConfigChecked(c proto.SoftwareConfigFile, roots []string) (*
 		if err != nil {
 			return nil, nil, "", err
 		}
-		if isAppSecretsFile(p) {
-			return nil, nil, "", errors.New("应用密钥文件不能作为软件配置访问")
+		if isSensitiveConfigFile(p) {
+			return nil, nil, "", errors.New("敏感系统或密钥文件不能作为软件配置访问")
 		}
 		f, err = os.Open(p)
 	}
@@ -786,6 +800,7 @@ func (a *Agent) applySoftwareConfig(it proto.Software, in *proto.SoftwareInstanc
 	}
 	if it.Kind == "nginx" || it.Kind == "openresty" {
 		cmd := ""
+		var checkUser, checkBin string
 		if it.Container != "" {
 			cmd = "docker exec " + shellQuote(it.Container) + " nginx -t"
 		} else {
@@ -797,10 +812,15 @@ func (a *Agent) applySoftwareConfig(it proto.Software, in *proto.SoftwareInstanc
 			if err != nil {
 				return err
 			}
+			checkUser, checkBin = inv.user, inv.binary
 		}
 		out, err := a.Sys.Shell(cmd+" 2>&1", 15*time.Second)
 		if err != nil {
-			return fmt.Errorf("配置校验失败，尚未生效：%s %v", strings.TrimSpace(out), err)
+			msg := strings.TrimSpace(out)
+			if hint := nginxBindPermissionHint(checkUser, checkBin, out); hint != "" {
+				msg += " " + hint
+			}
+			return fmt.Errorf("配置校验失败，尚未生效：%s %v", msg, err)
 		}
 	}
 	if it.Container != "" {
@@ -899,13 +919,15 @@ func (a *Agent) configAllowedRoots(it proto.Software, in *proto.SoftwareInstance
 		if u := a.Sys.UnitDir(); u != "" {
 			roots = append(roots, u)
 		}
-		// 对非受管系统进程的启动/环境/nginx -T 配置文件，仅允许真实无软链且 root 所有的父目录作为根，
-		// 严禁对攻击者构造的软链目录（如 /tmp/x -> /etc/docker）执行 EvalSymlinks 后将其加入白名单根。
-		if c.Source != "service" && c.Path != "" {
+		// 对非受管系统进程的启动/环境/nginx -T 配置文件：
+		// 1. 严禁放行敏感系统目录（/、/etc、/root、/etc/ssh、/etc/sudoers.d、/etc/pam.d 等）及敏感文件；
+		// 2. 对无 systemd 的独立非 nginx 进程（c.Source == "startup" 且 it.Unit == ""），
+		//    绝不因 /proc/<pid>/cmdline 盲目将任意 root 目录加入允许根；非 root 进程只允许属主匹配的自身非敏感目录。
+		if c.Source != "service" && c.Path != "" && !isSensitiveConfigFile(c.Path) {
 			dir := filepath.Clean(filepath.Dir(c.Path))
 			allowDir := func(d string) bool {
 				d = filepath.Clean(d)
-				if d == "" || d == filepath.Dir(d) {
+				if d == "" || d == filepath.Dir(d) || isSensitiveConfigDir(d, it.Kind) {
 					return false
 				}
 				if isRealSystem(a.Sys) {
@@ -917,20 +939,37 @@ func (a *Agent) configAllowedRoots(it proto.Software, in *proto.SoftwareInstance
 						return false
 					}
 					realDir = filepath.Clean(realDir)
-					return realDir != filepath.Dir(realDir) && checkJDKParents(realDir) == nil
+					return realDir != filepath.Dir(realDir) && !isSensitiveConfigDir(realDir, it.Kind) && checkJDKParents(realDir) == nil
 				}
 				// 非真实系统（单元测试使用 fakeSys）：兼容 macOS /var -> /private/var 与 Windows 8.3 短路径祖先，
 				// 同时拒绝把符号链接目录本身加入允许根（resolveConfigWithinRoots 仍会校验目标文件不越界）。
 				st, lerr := os.Lstat(d)
-				return lerr == nil && st.Mode()&os.ModeSymlink == 0 && st.IsDir()
+				if lerr != nil || st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+					return false
+				}
+				if realDir, derr := filepath.EvalSymlinks(d); derr == nil && isSensitiveConfigDir(filepath.Clean(realDir), it.Kind) {
+					return false
+				}
+				return true
 			}
-			if allowDir(dir) {
+			isUntrustedProcStartup := it.Unit == "" && c.Source == "startup" && it.Kind != "nginx" && it.Kind != "openresty"
+			if isUntrustedProcStartup {
+				if a.allowStandaloneProcConfigDir(it, dir, c.Path) {
+					roots = append(roots, dir)
+				}
+			} else if allowDir(dir) {
 				roots = append(roots, dir)
 				if filepath.Base(dir) == "sites-enabled" {
 					parent := filepath.Dir(dir)
 					if allowDir(parent) {
 						roots = append(roots, parent)
 					}
+				}
+			} else if it.Unit != "" && (c.Source == "startup" || c.Source == "environment") && isEtcRootDir(dir) {
+				// 来自可信 systemd ExecStart / EnvironmentFiles、直接位于 /etc 下的非敏感自定义配置文件
+				//（如 /etc/redis-6380.conf）：仿照 configCandidates 仅放行精确单文件根，绝不放行整个 /etc 目录。
+				if allowTrustedEtcFile(a.Sys, c.Path) {
+					roots = append(roots, filepath.Clean(c.Path))
 				}
 			}
 		}
@@ -941,14 +980,315 @@ func (a *Agent) configAllowedRoots(it proto.Software, in *proto.SoftwareInstance
 	return roots
 }
 
+func (a *Agent) procOwnerUID(pid int) (int, bool) {
+	if pid <= 0 {
+		return 0, false
+	}
+	if a != nil && a.procUIDLookup != nil {
+		return a.procUIDLookup(pid)
+	}
+	if isRealSystem(a.Sys) {
+		st, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "status"))
+		if err != nil {
+			return 0, false
+		}
+		return procStatusUID(string(st))
+	}
+	return 0, false
+}
+
+// allowStandaloneProcConfigDir 校验无 systemd 独立进程从 /proc/<pid>/cmdline 声明的配置目录：
+// 绝不放行敏感系统目录；非 root 进程严禁动态加入 root 或他人的目录，只允许进程自身 UID 拥有且不可他人写的非软链目录与文件。
+func (a *Agent) allowStandaloneProcConfigDir(it proto.Software, dir, file string) bool {
+	dir = filepath.Clean(dir)
+	if dir == "" || dir == filepath.Dir(dir) || isSensitiveConfigDir(dir, it.Kind) || isSensitiveConfigFile(file) {
+		return false
+	}
+	procUID, ok := a.procOwnerUID(it.PID)
+	if !ok {
+		return false
+	}
+	st, err := os.Lstat(dir)
+	if err != nil || st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+		return false
+	}
+	realDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return false
+	}
+	realDir = filepath.Clean(realDir)
+	if realDir == filepath.Dir(realDir) || isSensitiveConfigDir(realDir, it.Kind) {
+		return false
+	}
+	if procUID != 0 {
+		// 非 root 进程：禁止访问 root 私有/系统目录，目录与目标文件均须归该进程 UID 所有且非符号链接。
+		// 始终拒绝其他用户可写（0o002）；若设置了组写位（0o020），仅当目录 GID 为该进程用户的独占私有组（UPG，兼容 umask 0002 的 0775）时放行。
+		dirUID, dirGID, dirPerm, okDir := a.pathOwnerInfo(dir)
+		fileUID, _, filePerm, okFile := a.pathOwnerInfo(file)
+		if !okDir || !okFile {
+			return false
+		}
+		if dirUID != procUID || fileUID != procUID {
+			return false
+		}
+		if dirPerm&0o002 != 0 || filePerm&os.ModeSymlink != 0 {
+			return false
+		}
+		if dirPerm&0o020 != 0 && !a.isPrivateUserGroup(procUID, dirGID) {
+			return false
+		}
+		return true
+	}
+	// root 进程：仍拒绝无关 /etc/<other> 目录，只允许 root 独占控制的非敏感目录
+	slashReal := filepath.ToSlash(realDir)
+	if strings.HasPrefix(slashReal, "/etc/") {
+		if it.Kind == "" || (slashReal != "/etc/"+it.Kind && !strings.HasPrefix(slashReal, "/etc/"+it.Kind+"/")) {
+			return false
+		}
+	}
+	if isRealSystem(a.Sys) {
+		return checkRootOwnedChain(dir) == nil && checkJDKParents(realDir) == nil
+	}
+	return true
+}
+
+func (a *Agent) pathOwnerInfo(p string) (uid, gid int, mode os.FileMode, ok bool) {
+	if isRealSystem(a.Sys) {
+		fi, err := os.Lstat(p)
+		if err != nil {
+			return 0, 0, 0, false
+		}
+		u, g, hasOwner := fileOwner(fi)
+		if !hasOwner {
+			u2, m2, err2 := ownerOf(p)
+			if err2 != nil {
+				return 0, 0, 0, false
+			}
+			return u2, -1, m2, true
+		}
+		return u, g, fi.Mode(), true
+	}
+	if o, err := a.Sys.Ownership(p); err == nil {
+		return o.UID, o.GID, o.Perm, true
+	}
+	if realP, err := filepath.EvalSymlinks(p); err == nil {
+		if o, oerr := a.Sys.Ownership(realP); oerr == nil {
+			return o.UID, o.GID, o.Perm, true
+		}
+	}
+	return 0, 0, 0, false
+}
+
+// isPrivateUserGroup 校验 gid 是否为 uid 的独占用户私有组（UPG），用于安全放行默认 umask 0002 的 0775 目录。
+func (a *Agent) isPrivateUserGroup(uid, gid int) bool {
+	if uid <= 0 || gid <= 0 {
+		return false
+	}
+	if a != nil && a.privateGroupCheck != nil {
+		return a.privateGroupCheck(uid, gid)
+	}
+	passwdBytes, err := os.ReadFile("/etc/passwd")
+	if err != nil {
+		return false
+	}
+	groupBytes, err := os.ReadFile("/etc/group")
+	if err != nil {
+		return false
+	}
+	return isPrivateUserGroupFromFiles(uid, gid, string(passwdBytes), string(groupBytes))
+}
+
+// isPrivateUserGroupFromFiles 根据 /etc/passwd 与 /etc/group 判断 gid 是否严格仅属于 uid（主组匹配、无其他用户同主组、/etc/group 无其他成员）。
+func isPrivateUserGroupFromFiles(uid, gid int, passwdText, groupText string) bool {
+	if uid <= 0 || gid <= 0 {
+		return false
+	}
+	var userName string
+	foundUser := false
+	for _, line := range strings.Split(passwdText, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		parts := strings.Split(line, ":")
+		if len(parts) < 4 {
+			continue
+		}
+		pUID, err1 := strconv.Atoi(strings.TrimSpace(parts[2]))
+		pGID, err2 := strconv.Atoi(strings.TrimSpace(parts[3]))
+		if err1 != nil || err2 != nil {
+			continue
+		}
+		if pUID == uid {
+			if pGID != gid {
+				return false
+			}
+			if foundUser && parts[0] != userName {
+				return false
+			}
+			userName = parts[0]
+			foundUser = true
+		} else if pGID == gid {
+			return false
+		}
+	}
+	if !foundUser || userName == "" {
+		return false
+	}
+	foundGroup := false
+	for _, line := range strings.Split(groupText, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		parts := strings.Split(line, ":")
+		if len(parts) < 4 {
+			continue
+		}
+		gGID, err := strconv.Atoi(strings.TrimSpace(parts[2]))
+		if err != nil || gGID != gid {
+			continue
+		}
+		foundGroup = true
+		members := strings.TrimSpace(parts[3])
+		if members == "" {
+			continue
+		}
+		for _, m := range strings.Split(members, ",") {
+			m = strings.TrimSpace(m)
+			if m != "" && m != userName {
+				return false
+			}
+		}
+	}
+	return foundGroup
+}
+
+// etcConfigDir /etc 目录路径（默认 /etc，测试时可覆盖以做端到端文件校验）。
+var etcConfigDir = "/etc"
+
+func isEtcRootDir(dir string) bool {
+	s := filepath.ToSlash(filepath.Clean(dir))
+	etc := filepath.ToSlash(filepath.Clean(etcConfigDir))
+	return s == "/etc" || s == etc
+}
+
+func allowTrustedEtcFile(sys System, p string) bool {
+	clean := filepath.Clean(p)
+	if isSensitiveConfigFile(clean) || !isEtcRootDir(filepath.Dir(clean)) {
+		return false
+	}
+	if isRealSystem(sys) {
+		if checkRootOwnedChain(filepath.Dir(clean)) != nil {
+			return false
+		}
+		st, err := os.Lstat(clean)
+		if err != nil || st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
+			return false
+		}
+		realP, err := filepath.EvalSymlinks(clean)
+		if err != nil || isSensitiveConfigFile(realP) {
+			return false
+		}
+		return true
+	}
+	if st, err := os.Lstat(clean); err == nil {
+		if st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
+			return false
+		}
+	}
+	return true
+}
+
+func isFerrySecretEnvDir(s string) bool {
+	return strings.HasSuffix(s, "/software/env") ||
+		strings.Contains(s, "/software/env/") ||
+		strings.HasSuffix(s, "/backup-env") ||
+		strings.Contains(s, "/backup-env/")
+}
+
+var sensitiveConfigDirs = []string{
+	"/root",
+	"/etc/ssh",
+	"/etc/sudoers.d",
+	"/etc/pam.d",
+	"/etc/security",
+	"/etc/ld.so.conf.d",
+	"/etc/systemd",
+	"/etc/cron.d",
+	"/etc/cron.daily",
+	"/etc/cron.hourly",
+	"/etc/cron.weekly",
+	"/etc/cron.monthly",
+	"/etc/ssl/private",
+	"/etc/pki",
+	"/etc/audit",
+	"/etc/polkit-1",
+	"/etc/selinux",
+	"/etc/NetworkManager",
+	"/proc",
+	"/sys",
+	"/dev",
+	"/boot",
+}
+
+func isSensitiveConfigDir(dir, kind string) bool {
+	s := filepath.ToSlash(filepath.Clean(dir))
+	if s == "/" || isEtcRootDir(s) || isFerrySecretEnvDir(s) {
+		return true
+	}
+	for _, blocked := range sensitiveConfigDirs {
+		if s == blocked || strings.HasPrefix(s, blocked+"/") {
+			return true
+		}
+	}
+	if kind != "docker" && (s == "/etc/docker" || strings.HasPrefix(s, "/etc/docker/")) {
+		return true
+	}
+	return false
+}
+
+func isSensitiveConfigFile(p string) bool {
+	if isAppSecretsFile(p) {
+		return true
+	}
+	s := filepath.ToSlash(filepath.Clean(p))
+	base := strings.ToLower(path.Base(s))
+	if base == "ferry.env" || strings.HasPrefix(base, "ferry.env.") ||
+		base == "ferry-backup.env" || strings.HasPrefix(base, "ferry-backup.env.") {
+		return true
+	}
+	if isFerrySecretEnvDir(s) || isFerrySecretEnvDir(path.Dir(s)) {
+		return true
+	}
+	switch s {
+	case "/etc/ferry-backup.env", "/etc/ld.so.conf", "/etc/passwd", "/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/etc/fstab", "/etc/hosts", "/etc/resolv.conf":
+		return true
+	}
+	if etcConfigDir != "/etc" && isEtcRootDir(filepath.Dir(s)) {
+		switch base {
+		case "ferry-backup.env", "ld.so.conf", "passwd", "shadow", "gshadow", "sudoers", "fstab", "hosts", "resolv.conf":
+			return true
+		}
+	}
+	if strings.HasPrefix(s, "/root/") || strings.HasPrefix(s, "/etc/ssh/") || strings.HasPrefix(s, "/etc/sudoers.d/") ||
+		strings.HasPrefix(s, "/etc/pam.d/") || strings.HasPrefix(s, "/etc/ld.so.conf.d/") {
+		return true
+	}
+	return false
+}
+
 func resolveConfigWithinRoots(p string, roots []string) (realRoot, rel, realP string, err error) {
+	if isSensitiveConfigFile(p) {
+		return "", "", "", errors.New("敏感系统或密钥文件不能作为软件配置访问")
+	}
 	realP, err = filepath.EvalSymlinks(p)
 	if err != nil {
 		return "", "", "", err
 	}
 	realP = filepath.Clean(realP)
-	if isAppSecretsFile(realP) {
-		return "", "", "", errors.New("应用密钥文件不能作为软件配置访问")
+	if isSensitiveConfigFile(realP) {
+		return "", "", "", errors.New("敏感系统或密钥文件不能作为软件配置访问")
 	}
 	for _, root := range roots {
 		if root == "" || root == "\x00invalid" {

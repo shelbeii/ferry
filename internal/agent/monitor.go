@@ -473,19 +473,27 @@ func (a *Agent) installMonitorTimer(cfg monitorConfig) error {
 }
 
 // selfCopy 把自己复制成 <ferryDir>/<name>（定时器用固定的路径；agent 按内容命名、旧的会被清理）。
+// 使用进程独占的 os.CreateTemp + fchmod + fsync + 原子 Rename，防止多项目并发同步时竞态破坏共享二进制。
 func (a *Agent) selfCopy(name string) (string, error) {
+	if !reSafe.MatchString(name) {
+		return "", fmt.Errorf("无效的可执行文件名：%q", name)
+	}
+	dir := a.ferryDir()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		return "", err
 	}
-	dst := filepath.Join(a.ferryDir(), name)
+	dst := filepath.Join(dir, name)
 	if sameContent(exe, dst) {
 		return dst, nil
 	}
-	if err := copyFile(exe, dst+".tmp", 0o755); err != nil {
+	if err := copyFileAtomic(exe, dst, 0o755); err != nil {
 		return "", err
 	}
-	return dst, os.Rename(dst+".tmp", dst)
+	return dst, nil
 }
 
 // ---------------------------------------------------------------- 检查

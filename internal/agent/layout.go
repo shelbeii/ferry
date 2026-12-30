@@ -2,6 +2,7 @@ package agent
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -186,10 +187,16 @@ func (a *Agent) recordSwitchHistory(app, prev, next string) {
 func (a *Agent) writeRunning(app, id string) error {
 	prev := a.current(app)
 	p := filepath.Join(a.appMetaDir(app), "running")
-	os.Remove(filepath.Join(a.oldAppMetaDir(app), "running"))
+	oldP := filepath.Join(a.oldAppMetaDir(app), "running")
 	if id == "" {
-		os.Remove(p)
-		return nil
+		var errs []error
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			errs = append(errs, err)
+		}
+		if err := os.Remove(oldP); err != nil && !os.IsNotExist(err) {
+			errs = append(errs, err)
+		}
+		return errors.Join(errs...)
 	}
 	if err := os.MkdirAll(a.appMetaDir(app), 0o755); err != nil {
 		return err
@@ -197,6 +204,7 @@ func (a *Agent) writeRunning(app, id string) error {
 	if err := writeFileAtomic(p, []byte(id+"\n"), 0o644); err != nil {
 		return err
 	}
+	_ = os.Remove(oldP)
 	a.recordSwitchHistory(app, prev, id)
 	return nil
 }
@@ -363,11 +371,13 @@ func (a *Agent) activate(s *proto.AppSpec, to string) error {
 		}
 		toDir = filepath.Join(versions, to)
 	}
+	store := ""
+	usedExchange := false
 	if hasRunning {
 		if from == "" {
 			from = a.unrecordedID(app)
 		}
-		store := filepath.Join(versions, from)
+		store = filepath.Join(versions, from)
 		if exists(store) {
 			return fmt.Errorf("%s 已存在，无法把 %s 放回去", store, from)
 		}
@@ -377,6 +387,7 @@ func (a *Agent) activate(s *proto.AppSpec, to string) error {
 				exchangeDirs(running, toDir)
 				return err
 			}
+			usedExchange = true
 		} else {
 			if err := os.Rename(running, store); err != nil {
 				return err
@@ -390,6 +401,26 @@ func (a *Agent) activate(s *proto.AppSpec, to string) error {
 		return err
 	}
 	if err := a.writeRunning(app, to); err != nil {
+		revertActivate := func() error {
+			if !hasRunning {
+				return os.Rename(running, toDir)
+			}
+			if usedExchange {
+				if rerr := os.Rename(store, toDir); rerr == nil {
+					if eerr := exchangeDirs(running, toDir); eerr == nil {
+						return nil
+					}
+					_ = os.Rename(toDir, store)
+				}
+			}
+			if rerr := os.Rename(running, toDir); rerr != nil {
+				return rerr
+			}
+			return os.Rename(store, running)
+		}
+		if rerr := revertActivate(); rerr != nil {
+			return errors.Join(err, fmt.Errorf("撤销目录切换失败：%w", rerr))
+		}
 		return err
 	}
 	a.Sys.RemoveLink(a.oldCurrentLink(app)) // 以前的 current 链接
@@ -416,6 +447,7 @@ func (a *Agent) unrecordedID(app string) string {
 func (a *Agent) deactivate(app string) error {
 	running := a.runningDir(app)
 	from := a.current(app)
+	movedStore := ""
 	if realDir(running) {
 		if from == "" {
 			from = a.unrecordedID(app)
@@ -430,9 +462,18 @@ func (a *Agent) deactivate(app string) error {
 		if err := os.Rename(running, store); err != nil {
 			return err
 		}
+		movedStore = store
+	}
+	if err := a.writeRunning(app, ""); err != nil {
+		if movedStore != "" {
+			if rerr := os.Rename(movedStore, running); rerr != nil {
+				return errors.Join(err, fmt.Errorf("撤销目录切换失败：%w", rerr))
+			}
+		}
+		return err
 	}
 	a.Sys.RemoveLink(a.oldCurrentLink(app))
-	return a.writeRunning(app, "")
+	return nil
 }
 
 // ---------------------------------------------------------------- 迁移

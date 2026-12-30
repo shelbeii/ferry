@@ -65,8 +65,12 @@ func TestSwitchToNginxWithPrivilegedWelcomePort(t *testing.T) {
 	if r.code != 0 || exists(a.unitPath(old)) || a.readSiteBinding(s.Name).Instance != in.Name {
 		t.Fatalf("应能从自带 nginx 切换到低端口共享实例：%s", r.dump())
 	}
-	if len(sys.checks) != 1 || sys.checks[0] != nginxCheckCommand(in.Hosting)+" 2>&1" {
-		t.Fatalf("必须以 agent 身份校验所选实例的完整主配置：%v", sys.checks)
+	wantCheck, err := nginxDropPrivCommand(in.User, nginxCheckCommand(in.Hosting))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sys.checks) != 1 || sys.checks[0] != wantCheck+" 2>&1" {
+		t.Fatalf("必须以降权+CAP_NET_BIND_SERVICE 校验所选非 root 实例的完整主配置：got=%v want=%q", sys.checks, wantCheck+" 2>&1")
 	}
 	for _, name := range []string{"access.log", "error.log"} {
 		file := filepath.Join(a.sharedDir(s.Name), "logs", name)
@@ -144,7 +148,11 @@ func TestFailedNginxSwitchStatusUsesRestoredStandalone(t *testing.T) {
 	if r := execConfigured(t, a, "deploy", f.stage(t, []proto.AppSpec{old}, id1, map[string][]byte{s.Name: []byte("old site")})); r.code != 0 {
 		t.Fatal(r.dump())
 	}
-	f.shellFail[nginxCheckCommand(in.Hosting)+" 2>&1"] = true
+	wantCheck, err := nginxDropPrivCommand(in.User, nginxCheckCommand(in.Hosting))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.shellFail[wantCheck+" 2>&1"] = true
 	s.SitePort, s.Health.HTTP = "45124", "http://127.0.0.1:45124/"
 	s.NginxConf = ManagedMarker + "\nserver { listen 45124; root /site; }\n"
 	r := execConfigured(t, a, "deploy", f.stage(t, []proto.AppSpec{s}, id2, map[string][]byte{s.Name: []byte("new site")}))

@@ -244,9 +244,12 @@ func (a *Agent) installCustomJDK(r *proto.RuntimeSpec, stage string) int {
 		if stage == "" {
 			return a.result(proto.CodeFailed, "服务器上没有可用的 "+home, nil)
 		}
-		if entries, err := os.ReadDir(home); err == nil && len(entries) > 0 {
-			return a.result(proto.CodeFailed, "JDK 目录已被占用："+home, nil)
-		} else if err != nil && !os.IsNotExist(err) {
+		if entries, err := os.ReadDir(home); err == nil {
+			if len(entries) > 0 {
+				return a.result(proto.CodeFailed, "JDK 目录已被占用："+home, nil)
+			}
+			_ = os.Remove(home) // 仅移除已验证为空的目录以便原子换上
+		} else if !os.IsNotExist(err) {
 			return a.result(proto.CodeFailed, err.Error(), nil)
 		}
 		if err := mkdirInstallParents(r.Dir); err != nil {
@@ -270,6 +273,10 @@ func (a *Agent) installCustomJDK(r *proto.RuntimeSpec, stage string) int {
 		os.Remove(location)
 		return a.result(code, msg, nil)
 	}
+	ver := r.Version
+	if ver == "" {
+		ver = strings.TrimPrefix(r.ID, "jdk-")
+	}
 	a.info(proto.EvRuntime, "", "JDK %d 已安装：%s", r.Java, home)
-	return a.result(proto.CodeOK, "", proto.Runtime{ID: r.ID, Java: r.Java, Version: r.Version})
+	return a.result(proto.CodeOK, "", proto.Runtime{ID: r.ID, Java: r.Java, Version: ver})
 }

@@ -101,13 +101,61 @@ func sameSet(a, b []string) bool {
 	return slices.Equal(x, y)
 }
 
-// writeCert 写证书和私钥：归 root、组为运行用户的组（nginx 以运行用户运行，要能读），先写临时文件再改名。
+// writeCertFileAtomic 在 os.Root 约束下先写入随机独占临时文件、设置 0640 与属组 0:gid、fsync 后再原子重命名，
+// 消除重命名后的权限窗口，并对全部 I/O、chmod 与 chown 错误显式返回。
+func (a *Agent) writeCertFileAtomic(tlsRoot *os.Root, dir, name string, data []byte, gid int) error {
+	f, tmpName, err := safeRootCreateTemp(tlsRoot, ".", ".ferry-cert-", 0o640)
+	if err != nil {
+		return err
+	}
+	cleanup := func(cause error) error {
+		_ = f.Close()
+		_ = tlsRoot.Remove(tmpName)
+		return cause
+	}
+	if _, err := f.Write(data); err != nil {
+		return cleanup(err)
+	}
+	if err := f.Chmod(0o640); err != nil {
+		return cleanup(err)
+	}
+	if isRealSystem(a.Sys) {
+		if err := f.Chown(0, gid); err != nil {
+			return cleanup(err)
+		}
+	}
+	if err := f.Sync(); err != nil {
+		return cleanup(err)
+	}
+	if err := f.Close(); err != nil {
+		_ = tlsRoot.Remove(tmpName)
+		return err
+	}
+	if !isRealSystem(a.Sys) {
+		if err := a.Sys.Lchown(filepath.Join(dir, tmpName), 0, gid); err != nil {
+			_ = tlsRoot.Remove(tmpName)
+			return err
+		}
+	}
+	if err := tlsRoot.Rename(tmpName, name); err != nil {
+		_ = tlsRoot.Remove(tmpName)
+		return err
+	}
+	return syncBackupDir(dir)
+}
+
+// writeCert 写证书和私钥：归 root、组为运行用户的组（nginx 以运行用户运行，要能读），
+// 按固定顺序在临时文件改名前完成 chmod/chown 与错误校验，第二份写入失败时回滚第一份，绝不留下不匹配的半套证书。
 func (a *Agent) writeCert(dir string, chain [][]byte, key *ecdsa.PrivateKey, gid int) error {
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return err
 	}
-	a.Sys.Lchown(dir, 0, gid)
-	os.Chmod(dir, 0o750)
+	if err := safeChmodNoFollow(dir, 0o750); err != nil {
+		return err
+	}
+	if err := a.Sys.Lchown(dir, 0, gid); err != nil {
+		return err
+	}
 	var certs []byte
 	for _, d := range chain {
 		certs = append(certs, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: d})...)
@@ -116,24 +164,112 @@ func (a *Agent) writeCert(dir string, chain [][]byte, key *ecdsa.PrivateKey, gid
 	if err != nil {
 		return err
 	}
-	// 私钥先换：nginx 重新加载时证书和私钥要配对，两个都写好才 reload
-	for name, data := range map[string][]byte{certKeyFile: pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: kb}), certFile: certs} {
-		p := filepath.Join(dir, name)
-		if err := writeFileAtomic(p, data, 0o640); err != nil {
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: kb})
+
+	tlsRoot, err := safeOpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer tlsRoot.Close()
+
+	type part struct {
+		name     string
+		data     []byte
+		previous []byte
+		existed  bool
+	}
+	parts := []part{
+		{name: certKeyFile, data: keyPEM},
+		{name: certFile, data: certs},
+	}
+	for i := range parts {
+		if st, lerr := tlsRoot.Lstat(parts[i].name); lerr == nil {
+			if !st.Mode().IsRegular() {
+				return fmt.Errorf("证书路径不是普通文件：%s", parts[i].name)
+			}
+			f, _, oerr := openNoFollowInRoot(tlsRoot, parts[i].name)
+			if oerr != nil {
+				return oerr
+			}
+			prev, rerr := io.ReadAll(io.LimitReader(f, 4<<20))
+			_ = f.Close()
+			if rerr != nil {
+				return rerr
+			}
+			parts[i].previous = prev
+			parts[i].existed = true
+		} else if !os.IsNotExist(lerr) {
+			return lerr
+		}
+	}
+
+	written := 0
+	rollback := func() {
+		for i := written - 1; i >= 0; i-- {
+			if parts[i].existed {
+				_ = a.writeCertFileAtomic(tlsRoot, dir, parts[i].name, parts[i].previous, gid)
+			} else {
+				_ = tlsRoot.Remove(parts[i].name)
+			}
+		}
+	}
+	for i := range parts {
+		if err := a.writeCertFileAtomic(tlsRoot, dir, parts[i].name, parts[i].data, gid); err != nil {
+			rollback()
 			return err
 		}
-		a.Sys.Lchown(p, 0, gid)
+		written++
 	}
 	return nil
 }
 
-// tlsPrepare 启动 nginx 之前：还没有证书时放一张自签名的临时证书（nginx 配置里写了证书文件，没有就起不来）。
+// chownTLSDir 将应用 tls 目录及证书/私钥文件的属组同步为指定运行用户的 GID（跨 Nginx 实例迁移与回滚时使用）。
+func (a *Agent) chownTLSDir(app, user string) error {
+	dir := a.tlsDir(app)
+	if !exists(dir) {
+		return nil
+	}
+	_, gid, err := a.Sys.LookupUser(user)
+	if err != nil {
+		return err
+	}
+	tlsRoot, err := safeOpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer tlsRoot.Close()
+	if err := a.Sys.Lchown(dir, 0, gid); err != nil {
+		return err
+	}
+	for _, name := range []string{certKeyFile, certFile} {
+		st, lerr := tlsRoot.Lstat(name)
+		if os.IsNotExist(lerr) {
+			continue
+		}
+		if lerr != nil {
+			return lerr
+		}
+		if !st.Mode().IsRegular() {
+			return fmt.Errorf("证书路径不是普通文件：%s", name)
+		}
+		if err := a.Sys.Lchown(filepath.Join(dir, name), 0, gid); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// tlsPrepare 启动 nginx 之前：还没有证书时放一张自签名的临时证书（nginx 配置里写了证书文件，没有就起不来）；
+// 已有证书时对齐目录与证书属组，确保跨实例迁移后的目标实例可读。
 func (a *Agent) tlsPrepare(s *proto.AppSpec) error {
 	if s.TLS == nil {
 		return nil
 	}
 	dir := a.tlsDir(s.Name)
 	if _, err := certInfo(dir); err == nil {
+		if s.User != "" {
+			return a.chownTLSDir(s.Name, s.User)
+		}
 		return nil
 	}
 	_, gid, err := a.Sys.LookupUser(s.User)
@@ -285,23 +421,46 @@ func (a *Agent) reloadUnitAndWait(unit string) error {
 	return nil
 }
 
-// acmeAccountKey ACME 账号的私钥（每个 CA 一个，第一次用时生成）。
+// acmeAccountKey ACME 账号的私钥（每个 CA 一个，第一次用时加锁生成避免并发覆写）。
 func (a *Agent) acmeAccountKey(ca string) (*ecdsa.PrivateKey, error) {
 	sum := sha256.Sum256([]byte(ca))
-	p := filepath.Join(a.acmeDir(), "account-"+hex.EncodeToString(sum[:6])+".pem")
-	if b, err := os.ReadFile(p); err == nil {
-		if blk, _ := pem.Decode(b); blk != nil {
-			if k, err := x509.ParseECPrivateKey(blk.Bytes); err == nil {
-				return k, nil
-			}
+	tag := hex.EncodeToString(sum[:6])
+	p := filepath.Join(a.acmeDir(), "account-"+tag+".pem")
+	readKey := func() *ecdsa.PrivateKey {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return nil
 		}
+		blk, _ := pem.Decode(b)
+		if blk == nil {
+			return nil
+		}
+		k, err := x509.ParseECPrivateKey(blk.Bytes)
+		if err != nil {
+			return nil
+		}
+		return k
+	}
+	if k := readKey(); k != nil {
+		return k, nil
+	}
+	if err := os.MkdirAll(a.acmeDir(), 0o700); err != nil {
+		return nil, err
+	}
+	unlock, err := a.Sys.Lock(filepath.Join(a.acmeDir(), "account-"+tag+".lock"), 30*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	if k := readKey(); k != nil {
+		return k, nil
 	}
 	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, err
 	}
-	kb, _ := x509.MarshalECPrivateKey(k)
-	if err := os.MkdirAll(a.acmeDir(), 0o700); err != nil {
+	kb, err := x509.MarshalECPrivateKey(k)
+	if err != nil {
 		return nil, err
 	}
 	return k, writeFileAtomic(p, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: kb}), 0o600)
@@ -402,31 +561,80 @@ func (a *Agent) issueCert(ctx context.Context, app string, t *proto.TLSSpec, cre
 }
 
 // presentHTTP HTTP 验证：挑战文件放到 <webroot>/.well-known/acme-challenge/<token>（站点的 nginx 指向这里）。
+// 使用多级 os.OpenRoot + O_NOFOLLOW + fchmod + O_EXCL，杜绝非 root 所有 webroot 内符号链接诱导 root 越界 chmod 或写文件。
 func presentHTTP(client *acme.Client, webroot string, chal *acme.Challenge) (func(), error) {
 	if webroot == "" {
 		return nil, errors.New("没有放验证文件的目录")
+	}
+	if !reACMEToken.MatchString(chal.Token) {
+		return nil, fmt.Errorf("ACME HTTP-01 验证令牌无效：%q", chal.Token)
 	}
 	body, err := client.HTTP01ChallengeResponse(chal.Token)
 	if err != nil {
 		return nil, err
 	}
-	dir := filepath.Join(webroot, ".well-known", "acme-challenge")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	cleanRoot := filepath.Clean(webroot)
+	webRoot, err := safeOpenOrCreateDirRoot(cleanRoot, 0o755)
+	if err != nil {
+		return nil, fmt.Errorf("ACME HTTP-01 验证目录不安全：%w", err)
+	}
+	defer webRoot.Close()
+
+	if err := safeRootEnsureDir(webRoot, ".well-known", 0o755, -1, -1, false); err != nil {
+		return nil, fmt.Errorf("准备 .well-known 目录失败：%w", err)
+	}
+	wkRoot, err := safeOpenSubRoot(webRoot, ".well-known")
+	if err != nil {
 		return nil, err
 	}
-	os.Chmod(filepath.Join(webroot, ".well-known"), 0o755)
-	os.Chmod(dir, 0o755)
-	if !reACMEToken.MatchString(chal.Token) {
-		return nil, fmt.Errorf("ACME HTTP-01 验证令牌无效：%q", chal.Token)
+	defer wkRoot.Close()
+
+	if err := safeRootEnsureDir(wkRoot, "acme-challenge", 0o755, -1, -1, false); err != nil {
+		return nil, fmt.Errorf("准备 acme-challenge 目录失败：%w", err)
 	}
-	p := filepath.Join(dir, chal.Token)
-	if !within(dir, p) {
-		return nil, fmt.Errorf("ACME HTTP-01 验证路径越界：%q", chal.Token)
-	}
-	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+	chalRoot, err := safeOpenSubRoot(wkRoot, "acme-challenge")
+	if err != nil {
 		return nil, err
 	}
-	return func() { os.Remove(p) }, nil
+	if st, lerr := chalRoot.Lstat(chal.Token); lerr == nil {
+		if !st.Mode().IsRegular() {
+			_ = chalRoot.Close()
+			return nil, fmt.Errorf("ACME HTTP-01 挑战路径不是普通文件：%s", chal.Token)
+		}
+		if err := chalRoot.Remove(chal.Token); err != nil {
+			_ = chalRoot.Close()
+			return nil, err
+		}
+	} else if !os.IsNotExist(lerr) {
+		_ = chalRoot.Close()
+		return nil, lerr
+	}
+	f, err := chalRoot.OpenFile(chal.Token, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		_ = chalRoot.Close()
+		return nil, err
+	}
+	if _, err := f.Write([]byte(body)); err != nil {
+		_ = f.Close()
+		_ = chalRoot.Remove(chal.Token)
+		_ = chalRoot.Close()
+		return nil, err
+	}
+	if err := f.Chmod(0o644); err != nil {
+		_ = f.Close()
+		_ = chalRoot.Remove(chal.Token)
+		_ = chalRoot.Close()
+		return nil, err
+	}
+	if err := f.Close(); err != nil {
+		_ = chalRoot.Remove(chal.Token)
+		_ = chalRoot.Close()
+		return nil, err
+	}
+	return func() {
+		_ = chalRoot.Remove(chal.Token)
+		_ = chalRoot.Close()
+	}, nil
 }
 
 // presentDNS DNS 验证：加 TXT 记录，等公共 DNS 查得到再让证书服务来验证；验证完删掉记录。
@@ -518,13 +726,9 @@ func (a *Agent) saveRenewal(rec acmeRecord) error {
 	if err := writeFileAtomic(a.acmeRecordPath(rec.App), b, 0o600); err != nil {
 		return err
 	}
-	// 记下这个部署目录（一台服务器上可以有好几个项目）
-	roots := filepath.Join(a.ferryDir(), "acme-roots")
-	have, _ := os.ReadFile(roots)
-	if !slices.Contains(strings.Split(strings.TrimSpace(string(have)), "\n"), a.req.Root) {
-		if err := writeFileAtomic(roots, []byte(strings.TrimSpace(string(have)+"\n"+a.req.Root)+"\n"), 0o644); err != nil {
-			return err
-		}
+	// 记下这个部署目录（一台服务器上可以有好几个项目），加全局锁避免并发写丢更新
+	if err := a.registerACMERoot(a.req.Root); err != nil {
+		return err
 	}
 	dst, err := a.selfCopy(acmeUnit)
 	if err != nil {
@@ -544,26 +748,144 @@ func (a *Agent) saveRenewal(rec acmeRecord) error {
 }
 
 func sameContent(a, b string) bool {
+	fa, err1 := os.Stat(a)
+	fb, err2 := os.Stat(b)
+	if err1 != nil || err2 != nil || !fa.Mode().IsRegular() || !fb.Mode().IsRegular() || fa.Size() != fb.Size() {
+		return false
+	}
 	x, err1 := os.ReadFile(a)
 	y, err2 := os.ReadFile(b)
 	return err1 == nil && err2 == nil && string(x) == string(y)
 }
 
-func copyFile(src, dst string, mode os.FileMode) error {
+// copyFileAtomic 使用同目录独占随机临时文件流式复制、fchmod、fsync、关闭后原子改名并同步目录，
+// 失败时自动清理临时文件，彻底避免固定 .tmp 文件名并发竞态与断电截断。
+func copyFileAtomic(src, dst string, mode os.FileMode) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
+	dir := filepath.Dir(dst)
+	out, err := os.CreateTemp(dir, "."+filepath.Base(dst)+".tmp-*")
 	if err != nil {
 		return err
 	}
+	tmp := out.Name()
+	cleanup := func(cause error) error {
+		_ = out.Close()
+		_ = os.Remove(tmp)
+		return cause
+	}
 	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
+		return cleanup(err)
+	}
+	if err := out.Chmod(mode); err != nil {
+		return cleanup(err)
+	}
+	if err := out.Sync(); err != nil {
+		return cleanup(err)
+	}
+	if err := out.Close(); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
-	return out.Close()
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return syncBackupDir(dir)
+}
+
+func copyFile(src, dst string, mode os.FileMode) error {
+	return copyFileAtomic(src, dst, mode)
+}
+
+// registerACMERoot 在全局文件锁保护下将项目部署根目录登记到 <ferryDir>/acme-roots，防止多项目并发启用 HTTPS 丢更新。
+func (a *Agent) registerACMERoot(root string) error {
+	if root == "" {
+		return nil
+	}
+	if err := os.MkdirAll(a.ferryDir(), 0o700); err != nil {
+		return err
+	}
+	unlock, err := a.Sys.Lock(filepath.Join(a.ferryDir(), "acme-roots.lock"), 30*time.Second)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	roots := filepath.Join(a.ferryDir(), "acme-roots")
+	have, _ := os.ReadFile(roots)
+	var lines []string
+	for _, l := range strings.Split(strings.TrimSpace(string(have)), "\n") {
+		if l != "" {
+			lines = append(lines, l)
+		}
+	}
+	if slices.Contains(lines, root) {
+		return nil
+	}
+	lines = append(lines, root)
+	return writeFileAtomic(roots, []byte(strings.Join(lines, "\n")+"\n"), 0o644)
+}
+
+// renewStaticRecord 在项目锁保护下为静态站点续期：持锁后重新读取 acmeRecordPath(rec.App) 避免使用加锁前的过期快照，
+// 若记录已被移除或已转为后端 HTTPS 则跳过，遇正在部署/回滚（ErrLocked）则跳过，防止并发交错覆写证书私钥。
+func (a *Agent) renewStaticRecord(rec acmeRecord, force bool) error {
+	unlock, err := a.lock(0)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	data, err := os.ReadFile(a.acmeRecordPath(rec.App))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	var fresh acmeRecord
+	if err := json.Unmarshal(data, &fresh); err != nil || fresh.App != rec.App {
+		return fmt.Errorf("HTTPS 续期配置无效，请重新部署：%s", rec.App)
+	}
+	if fresh.Backend {
+		return nil
+	}
+	if a.appRoots == nil {
+		a.appRoots = map[string]string{}
+	}
+	if fresh.Root != "" {
+		a.appRoots[fresh.App] = fresh.Root
+	} else {
+		delete(a.appRoots, fresh.App)
+	}
+	return a.ensureCert(fresh, force)
+}
+
+// syncACMERecordTarget 将已存在的静态站点 ACME 续期记录中的 Unit 与 User 同步至最新生效的服务单元。
+func (a *Agent) syncACMERecordTarget(app, unit, user string) {
+	p := a.acmeRecordPath(app)
+	data, err := os.ReadFile(p)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			a.warn(proto.EvCert, app, "读取 ACME 续期记录失败：%v", err)
+		}
+		return
+	}
+	var rec acmeRecord
+	if err := json.Unmarshal(data, &rec); err != nil || rec.App != app {
+		a.warn(proto.EvCert, app, "解析 ACME 续期记录失败，未能同步目标服务单元")
+		return
+	}
+	rec.Unit = unit
+	if user != "" {
+		rec.User = user
+	}
+	rec.At = a.Sys.Now()
+	b, _ := json.MarshalIndent(rec, "", "  ")
+	if err := writeFileAtomic(p, b, 0o600); err != nil {
+		a.warn(proto.EvCert, app, "同步 ACME 续期记录失败：%v", err)
+	}
 }
 
 // RenewAll ferry-acme acme-renew：定时器每天运行，检查记下的每个站点的证书，30 天内到期的续期（force：都重新申请）。
@@ -574,7 +896,11 @@ func RenewAll(sys System, out io.Writer, force bool) int {
 		fmt.Fprintln(out, err)
 		return 1
 	}
-	b, _ := os.ReadFile(filepath.Join(filepath.Dir(exe), "acme-roots"))
+	return renewAllFromDir(sys, out, filepath.Dir(exe), force)
+}
+
+func renewAllFromDir(sys System, out io.Writer, ferryDir string, force bool) int {
+	b, _ := os.ReadFile(filepath.Join(ferryDir, "acme-roots"))
 	rc := 0
 	for _, root := range strings.Split(strings.TrimSpace(string(b)), "\n") {
 		if root == "" {
@@ -589,7 +915,7 @@ func RenewAll(sys System, out io.Writer, force bool) int {
 				rc = 1
 				continue
 			}
-			a := &Agent{Sys: sys, Out: out, Plain: true, req: &proto.Request{Root: root, FerryDir: filepath.Dir(exe)}, appRoots: map[string]string{}}
+			a := &Agent{Sys: sys, Out: out, Plain: true, req: &proto.Request{Root: root, FerryDir: ferryDir}, appRoots: map[string]string{}}
 			if rec.Root != "" {
 				a.appRoots[rec.App] = rec.Root
 			}
@@ -604,7 +930,11 @@ func RenewAll(sys System, out io.Writer, force bool) int {
 				}
 				continue
 			}
-			if err := a.ensureCert(rec, force); err != nil {
+			err = a.renewStaticRecord(rec, force)
+			if errors.Is(err, ErrLocked) || os.IsNotExist(err) {
+				continue
+			}
+			if err != nil {
 				fmt.Fprintf(out, "%s %s：续期失败：%v\n", root, rec.App, err)
 				rc = 1
 			}

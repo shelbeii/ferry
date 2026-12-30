@@ -117,6 +117,11 @@ func (a *Agent) appInfo() int {
 	}
 	binding := a.readSiteBinding(s.Name)
 	s = a.deployedStaticSpec(s)
+	if current != "" && s.Type != proto.TypeStatic {
+		if resolved, err := a.installedRuntimeSpec(&s, current, nil); err == nil {
+			s = resolved
+		}
+	}
 	r := proto.AppInfo{Name: s.Name, Type: s.Type, CollectedAt: a.Sys.Now()}
 	r.Status = a.appStatus(&s, a.Sys.NginxDump)
 	if current != "" && isService(&s) {
@@ -569,8 +574,10 @@ func (a *Agent) staticRuntimeDetails(s *proto.AppSpec, f *infoFields, r *proto.A
 	} else if conf != "" {
 		r.Notes = append(r.Notes, "本站点配置文件不存在或不可读，站点可能尚未部署或已停用。")
 	}
-	if s.NginxInstance != "" || s.Unit != "" {
+	if s.Unit != "" {
 		f.path("站点文件目录（部署布局）", filepath.Join(running, dirWWW))
+	} else if s.NginxInstance != "" {
+		f.path("站点文件目录（部署布局）", running)
 	}
 }
 

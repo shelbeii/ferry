@@ -19,6 +19,7 @@ import (
 	"os/signal"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/captain/ferry/internal/agent"
@@ -81,7 +82,13 @@ func main() {
 func dbTransfer() int {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGHUP, syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
-	input := bufio.NewScanner(os.Stdin)
+	return runDBTransfer(ctx, os.Stdin, os.Stdout, dbnative.Run)
+}
+
+func runDBTransfer(ctx context.Context, r io.Reader, w io.Writer, run func(context.Context, proto.DBTransfer, func(proto.DBTransferEvent)) (proto.DBTransferResult, error)) int {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	input := bufio.NewScanner(r)
 	input.Buffer(make([]byte, 64<<10), 4<<20)
 	var request proto.DBTransfer
 	if !input.Scan() || json.Unmarshal(input.Bytes(), &request) != nil {
@@ -93,11 +100,21 @@ func dbTransfer() int {
 		input.Scan()
 		cancel()
 	}()
-	output := json.NewEncoder(os.Stdout)
-	res, err := dbnative.Run(ctx, request, func(e proto.DBTransferEvent) { _ = output.Encode(e) })
+	var outputMu sync.Mutex
+	output := json.NewEncoder(w)
+	send := func(e proto.DBTransferEvent) {
+		outputMu.Lock()
+		defer outputMu.Unlock()
+		_ = output.Encode(e)
+	}
+	res, err := run(ctx, request, send)
 	if err != nil {
 		scrub := func(s string) string {
-			for _, password := range []string{request.Source.Password, request.Target.Password} {
+			pwds := []string{request.Source.Password, request.Target.Password}
+			if len(pwds[1]) > len(pwds[0]) {
+				pwds[0], pwds[1] = pwds[1], pwds[0]
+			}
+			for _, password := range pwds {
 				if password != "" {
 					s = strings.ReplaceAll(s, password, "***")
 					s = strings.ReplaceAll(s, url.QueryEscape(password), "***")
@@ -113,10 +130,10 @@ func dbTransfer() int {
 			cp.Message = scrub(cp.Message)
 			problem = &cp
 		}
-		_ = output.Encode(proto.DBTransferEvent{Kind: "error", Text: message, Problem: problem})
+		send(proto.DBTransferEvent{Kind: "error", Text: message, Problem: problem})
 		return proto.CodeFailed
 	}
-	_ = output.Encode(proto.DBTransferEvent{Kind: "result", Result: &res})
+	send(proto.DBTransferEvent{Kind: "result", Result: &res})
 	return proto.CodeOK
 }
 

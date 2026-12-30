@@ -29,6 +29,7 @@ type fwRule struct {
 	source string // 只对这些来源；空 = 全部
 	// kind port（单个端口）| service（firewalld 服务）| app（ufw 应用）| range | list（多端口）| rich | complex
 	kind      string
+	family    string // "" = 双栈/不区分 | "v4" | "v6"
 	chain     string // iptables：所在链名（INPUT / FERRY-INPUT / 自定义链）
 	spec      string // 删除时用：firewalld 的 8080/tcp 或服务名或富规则原文；ufw 的 To 或应用名；iptables 的规则参数原文
 	verb      string // ufw：allow | limit
@@ -49,20 +50,29 @@ func (r *fwRule) isAllPorts() bool {
 // fwState 防火墙与它的端口规则。
 type fwState struct {
 	proto.Firewall
-	rules []fwRule // 按生效的顺序（ufw / iptables 先匹配的生效）
-	deflt string   // 没有规则匹配时：blocked | open；空 = 看不出来
-	ipt   *iptMeta // iptables 扩展元数据（兜底位置、持久化路径等）
+	rules     []fwRule // 按生效的顺序（ufw / iptables 先匹配的生效）
+	deflt     string   // 没有规则匹配时：blocked | open；空 = 看不出来
+	defltV6   string   // 双栈场景下 IPv6 的默认策略（为空时与 deflt 一致）
+	dualStack bool     // 是否区分 IPv4 / IPv6 分别裁决（UFW 含 v6 规则或双栈 iptables）
+	ipt       *iptMeta // iptables 扩展元数据（兜底位置、持久化路径等）
 }
 
-// decide 端口在防火墙里的状态与起作用的规则。
-func (st *fwState) decide(port int, pr string) (string, *fwRule) {
+// decideFamily 按指定协议族（"" 不区分、"v4" 或 "v6"）裁决端口状态。
+func (st *fwState) decideFamily(port int, pr, family string) (string, *fwRule) {
 	if !st.Active {
 		return "", nil
+	}
+	deflt := st.deflt
+	if family == "v6" && st.defltV6 != "" {
+		deflt = st.defltV6
 	}
 	var partial *fwRule
 	uncertain := false
 	for i := range st.rules {
 		r := &st.rules[i]
+		if family != "" && r.family != "" && r.family != family {
+			continue
+		}
 		if !r.covers(port, pr) {
 			continue
 		}
@@ -91,20 +101,76 @@ func (st *fwState) decide(port int, pr string) (string, *fwRule) {
 		}
 		return "partial", partial
 	}
-	if uncertain && st.deflt == "blocked" {
+	if uncertain && deflt == "blocked" {
 		return "", nil
 	}
-	return st.deflt, nil
+	return deflt, nil
 }
 
-// decideSources 返回端口上所有针对该端口的按来源放行列表（在遇到全网规则之前生效的；不含全端口通用来源规则，避免页面误展示单端口删除按钮）。
-func (st *fwState) decideSources(port int, pr string) []string {
+// decide 端口在防火墙里的状态与起作用的规则。
+// 双栈场景（UFW 含 v6 规则或双栈 iptables）下分别裁决 IPv4 与 IPv6，避免单协议族规则掩盖另一协议族的拦截或暴露。
+func (st *fwState) decide(port int, pr string) (string, *fwRule) {
 	if !st.Active {
-		return nil
+		return "", nil
 	}
+	if !st.dualStack {
+		return st.decideFamily(port, pr, "")
+	}
+	s4, r4 := st.decideFamily(port, pr, "v4")
+	s6, r6 := st.decideFamily(port, pr, "v6")
+	switch {
+	case s4 == "open":
+		return "open", r4
+	case s4 == "partial":
+		if s6 == "open" {
+			if r4 != nil {
+				cp := *r4
+				cp.label += "；IPv6 全部放行"
+				return "partial", &cp
+			}
+			return "partial", r6
+		}
+		return "partial", r4
+	case s4 == "blocked":
+		if s6 == "open" {
+			if r6 != nil {
+				cp := *r6
+				if !strings.Contains(cp.label, "IPv6") {
+					cp.label += "（仅 IPv6）"
+				}
+				return "partial", &cp
+			}
+			return "partial", nil
+		}
+		if s6 == "partial" {
+			return "partial", r6
+		}
+		if s6 == "" {
+			return "", nil
+		}
+		if r4 != nil {
+			return "blocked", r4
+		}
+		return "blocked", r6
+	default:
+		if s6 == "open" && r6 != nil {
+			cp := *r6
+			if !strings.Contains(cp.label, "IPv6") {
+				cp.label += "（仅 IPv6）"
+			}
+			return "partial", &cp
+		}
+		return "", nil
+	}
+}
+
+func (st *fwState) decideSourcesFamily(port int, pr, family string) []string {
 	var out []string
 	for i := range st.rules {
 		r := &st.rules[i]
+		if family != "" && r.family != "" && r.family != family {
+			continue
+		}
 		if !r.covers(port, pr) || r.uncertain {
 			continue
 		}
@@ -121,14 +187,30 @@ func (st *fwState) decideSources(port int, pr string) []string {
 	return out
 }
 
-// decideGlobalSources 返回覆盖所有端口的来源白名单列表（在遇到全网规则之前生效的）。
-func (st *fwState) decideGlobalSources(port int, pr string) []string {
+// decideSources 返回端口上所有针对该端口的按来源放行列表（在遇到全网规则之前生效的；不含全端口通用来源规则，避免页面误展示单端口删除按钮）。
+func (st *fwState) decideSources(port int, pr string) []string {
 	if !st.Active {
 		return nil
 	}
+	if !st.dualStack {
+		return st.decideSourcesFamily(port, pr, "")
+	}
+	out := st.decideSourcesFamily(port, pr, "v4")
+	for _, s := range st.decideSourcesFamily(port, pr, "v6") {
+		if !contains(out, s) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func (st *fwState) decideGlobalSourcesFamily(port int, pr, family string) []string {
 	var out []string
 	for i := range st.rules {
 		r := &st.rules[i]
+		if family != "" && r.family != "" && r.family != family {
+			continue
+		}
 		if !r.covers(port, pr) || r.uncertain {
 			continue
 		}
@@ -142,14 +224,42 @@ func (st *fwState) decideGlobalSources(port int, pr string) []string {
 	return out
 }
 
+// decideGlobalSources 返回覆盖所有端口的来源白名单列表（在遇到全网规则之前生效的）。
+func (st *fwState) decideGlobalSources(port int, pr string) []string {
+	if !st.Active {
+		return nil
+	}
+	if !st.dualStack {
+		return st.decideGlobalSourcesFamily(port, pr, "")
+	}
+	out := st.decideGlobalSourcesFamily(port, pr, "v4")
+	for _, s := range st.decideGlobalSourcesFamily(port, pr, "v6") {
+		if !contains(out, s) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 // findSourceRule 查找指定端口/范围和来源地址的放行规则（关闭特定来源白名单时使用）。
 func (st *fwState) findSourceRule(port, portEnd int, pr, source string) *fwRule {
 	if portEnd < port {
 		portEnd = port
 	}
+	wantFam := ""
+	if source != "" {
+		if strings.Contains(source, ":") {
+			wantFam = "v6"
+		} else {
+			wantFam = "v4"
+		}
+	}
 	for i := range st.rules {
 		r := &st.rules[i]
 		if !r.allow || r.source == "" || r.uncertain {
+			continue
+		}
+		if wantFam != "" && r.family != "" && r.family != wantFam {
 			continue
 		}
 		if r.lo == port && r.hi == portEnd && (r.proto == "" || r.proto == pr) && sourcesEqual(r.source, source) {
@@ -280,7 +390,7 @@ func addPort(byKey map[string]*proto.PortInfo, port int, pr string) *proto.PortI
 	return p
 }
 
-// scanListen 1. 正在监听的 TCP 与 UDP 端口，和它的进程、systemd 单元、容器；记下 sshd 监听的端口。
+// scanListen 1. 正在监听的 TCP 与 UDP 端口，和它的进程、systemd 单元、容器；记下 sshd 与 ssh.socket 监听的端口。
 // 优先用 ss -lntp / ss -lnup 读取监听地址与进程号（免去遍历全机 /proc/<pid>/fd）；不可用时退回读 /proc。
 func (sc *fwScan) scanListen(byKey map[string]*proto.PortInfo) {
 	sc.ssh = map[int]bool{}
@@ -289,6 +399,9 @@ func (sc *fwScan) scanListen(byKey map[string]*proto.PortInfo) {
 			p := addPort(byKey, e.port, "tcp")
 			p.Listen = addHost(p.Listen, e.host)
 			sc.fillListenPID(p, e.port, "tcp", e.pid)
+			if e.isSSHD {
+				sc.ssh[e.port] = true
+			}
 		}
 		if udpEntries := sc.ssListen("udp"); len(udpEntries) > 0 {
 			for _, e := range udpEntries {
@@ -299,6 +412,7 @@ func (sc *fwScan) scanListen(byKey map[string]*proto.PortInfo) {
 		} else {
 			sc.scanProcUDP(byKey)
 		}
+		sc.detectSSHPorts(byKey)
 		return
 	}
 	tcpSocks := readListen(sc.proc)
@@ -321,6 +435,202 @@ func (sc *fwScan) scanListen(byKey map[string]*proto.PortInfo) {
 		p.Listen = addHost(p.Listen, s.host)
 		sc.fillListenPID(p, s.port, "udp", owners[s.inode])
 	}
+	sc.detectSSHPorts(byKey)
+}
+
+// detectSSHPorts 补充探测 systemd socket activation（Ubuntu 22.10+/24.04 默认 ssh.socket / sshd.socket 由 PID 1 systemd 监听）
+// 以及 sshd_config / sshd_config.d/*.conf 中配置并实际监听的 SSH 端口，防止 NAT 映射或多 SSH 端口场景被误关锁死。
+func (sc *fwScan) detectSSHPorts(byKey map[string]*proto.PortInfo) {
+	if sc.run != nil {
+		if out, err := sc.run("systemctl show ssh.socket sshd.socket -p ActiveState -p Listen --no-pager 2>/dev/null", 5*time.Second); err == nil && strings.TrimSpace(out) != "" {
+			for _, port := range parseSystemdSocketPorts(out) {
+				sc.ssh[port] = true
+			}
+		}
+	}
+	if sc.root != "" {
+		for _, port := range readSSHDConfigPorts(sc.root) {
+			p := byKey[strconv.Itoa(port)+"/tcp"]
+			if p == nil {
+				continue
+			}
+			if p.Process == "" || p.Process == "sshd" || p.Process == "systemd" {
+				sc.ssh[port] = true
+			}
+		}
+	}
+}
+
+// parseSystemdSocketPorts 解析 systemctl show ssh.socket sshd.socket -p ActiveState -p Listen --no-pager 输出中
+// 处于活跃状态的 Stream 监听端口（支持 [::]:22、0.0.0.0:2222、22 等格式）。
+func parseSystemdSocketPorts(out string) []int {
+	var ports []int
+	seen := map[int]bool{}
+	add := func(p int) {
+		if p >= 1 && p <= 65535 && !seen[p] {
+			seen[p] = true
+			ports = append(ports, p)
+		}
+	}
+	flushBlock := func(active bool, listens []string) {
+		if !active {
+			return
+		}
+		for _, raw := range listens {
+			s := strings.TrimSpace(raw)
+			if s == "" {
+				continue
+			}
+			// systemctl show -p Listen 输出形如 "[::]:22 (Stream)" 或 "0.0.0.0:2222 (Stream)"
+			if i := strings.LastIndex(s, " ("); i >= 0 && strings.HasSuffix(s, ")") {
+				kind := strings.TrimSpace(s[i+2 : len(s)-1])
+				if !strings.EqualFold(kind, "Stream") {
+					continue
+				}
+				s = strings.TrimSpace(s[:i])
+			}
+			if s == "" || strings.HasPrefix(s, "/") || strings.HasPrefix(s, "@") {
+				continue
+			}
+			portStr := s
+			if i := strings.LastIndexByte(s, ':'); i >= 0 {
+				portStr = s[i+1:]
+			}
+			if p, err := strconv.Atoi(strings.TrimSpace(portStr)); err == nil {
+				add(p)
+			}
+		}
+	}
+	active := false
+	var listens []string
+	for _, line := range strings.Split(strings.ReplaceAll(out, "\r\n", "\n"), "\n") {
+		t := strings.TrimSpace(line)
+		if t == "" {
+			flushBlock(active, listens)
+			active = false
+			listens = nil
+			continue
+		}
+		if v, ok := strings.CutPrefix(t, "ActiveState="); ok {
+			switch strings.TrimSpace(v) {
+			case "active", "activating", "reloading", "listening":
+				active = true
+			default:
+				active = false
+			}
+		} else if v, ok := strings.CutPrefix(t, "Listen="); ok {
+			listens = append(listens, v)
+		} else if v, ok := strings.CutPrefix(t, "ListenStream="); ok {
+			listens = append(listens, v)
+		}
+	}
+	flushBlock(active, listens)
+	sort.Ints(ports)
+	return ports
+}
+
+// readSSHDConfigPorts 从 <root>/etc/ssh/sshd_config 及其 Include（含 sshd_config.d/*.conf）解析全局 Port 指令。
+func readSSHDConfigPorts(root string) []int {
+	mainPath := filepath.Join(root, "etc", "ssh", "sshd_config")
+	if _, err := os.Stat(mainPath); err != nil {
+		return nil
+	}
+	var ports []int
+	seenPort := map[int]bool{}
+	seenFile := map[string]bool{}
+	addPort := func(p int) {
+		if p >= 1 && p <= 65535 && !seenPort[p] {
+			seenPort[p] = true
+			ports = append(ports, p)
+		}
+	}
+	var parseFile func(p string, depth int)
+	parseFile = func(p string, depth int) {
+		if depth > 3 {
+			return
+		}
+		clean := filepath.Clean(p)
+		if seenFile[clean] {
+			return
+		}
+		seenFile[clean] = true
+		b, err := os.ReadFile(clean)
+		if err != nil {
+			return
+		}
+		for _, raw := range strings.Split(string(b), "\n") {
+			if idx := strings.IndexByte(raw, '#'); idx >= 0 {
+				raw = raw[:idx]
+			}
+			trimmed := strings.TrimSpace(raw)
+			if trimmed == "" {
+				continue
+			}
+			// OpenSSH 允许 "Port 2222" 或 "Port=2222" 语法
+			fields := strings.Fields(trimmed)
+			var key string
+			var vals []string
+			if len(fields) >= 2 && !strings.Contains(fields[0], "=") {
+				key = strings.ToLower(fields[0])
+				vals = fields[1:]
+			} else if k, v, ok := strings.Cut(trimmed, "="); ok {
+				key = strings.ToLower(strings.TrimSpace(k))
+				vals = strings.Fields(v)
+			}
+			if key == "" || len(vals) == 0 {
+				continue
+			}
+			if key == "match" {
+				break
+			}
+			switch key {
+			case "port":
+				if port, err := strconv.Atoi(strings.Trim(vals[0], `"'`)); err == nil {
+					addPort(port)
+				}
+			case "listenaddress":
+				addr := strings.Trim(vals[0], `"'`)
+				// 仅在显式携带端口时提取（如 0.0.0.0:2222、[2001:db8::1]:2222），跳过纯 IPv6 地址
+				if strings.HasPrefix(addr, "[") {
+					if idx := strings.LastIndex(addr, "]:"); idx >= 0 {
+						if port, err := strconv.Atoi(addr[idx+2:]); err == nil {
+							addPort(port)
+						}
+					}
+				} else if strings.Count(addr, ":") == 1 {
+					if _, ps, ok := strings.Cut(addr, ":"); ok {
+						if port, err := strconv.Atoi(ps); err == nil {
+							addPort(port)
+						}
+					}
+				}
+			case "include":
+				for _, pat := range vals {
+					pat = strings.Trim(pat, `"'`)
+					if pat == "" {
+						continue
+					}
+					var fullPat string
+					if strings.HasPrefix(pat, "/") {
+						fullPat = filepath.Join(root, filepath.FromSlash(strings.TrimPrefix(pat, "/")))
+					} else {
+						fullPat = filepath.Join(root, "etc", "ssh", filepath.FromSlash(pat))
+					}
+					matches, _ := filepath.Glob(fullPat)
+					sort.Strings(matches)
+					for _, m := range matches {
+						parseFile(m, depth+1)
+					}
+				}
+			}
+		}
+	}
+	parseFile(mainPath, 0)
+	if len(ports) == 0 {
+		addPort(22)
+	}
+	sort.Ints(ports)
+	return ports
 }
 
 func (sc *fwScan) scanProcUDP(byKey map[string]*proto.PortInfo) {
@@ -359,9 +669,10 @@ func (sc *fwScan) fillListenPID(p *proto.PortInfo, port int, pr string, pid int)
 }
 
 type ssListenEntry struct {
-	port int
-	host string
-	pid  int
+	port   int
+	host   string
+	pid    int
+	isSSHD bool
 }
 
 // splitPortSSAddr 解析 ss -lntp / ss -lnup 的本端地址，兼容带网卡后缀的监听（如 127.0.0.53%lo:53、0.0.0.0%eth0:80、[fe80::1%eth0]:22）。
@@ -423,7 +734,8 @@ func (sc *fwScan) ssListen(pr string) []ssListenEntry {
 				minPID = pid
 			}
 		}
-		entries = append(entries, ssListenEntry{port: port, host: host, pid: minPID})
+		isSSHD := pr == "tcp" && strings.Contains(line, `"sshd",pid=`)
+		entries = append(entries, ssListenEntry{port: port, host: host, pid: minPID, isSSHD: isSSHD})
 	}
 	if !sawPID {
 		return nil
@@ -448,12 +760,24 @@ func (sc *fwScan) finish(rep *proto.PortReport, st *fwState, byKey map[string]*p
 			p.Rule, p.Temp = rule.label, rule.temp
 		}
 		if state == "partial" {
+			v6Open := rule != nil && strings.Contains(rule.label, "IPv6 全部放行")
+			if !v6Open && st.dualStack {
+				if s6, _ := st.decideFamily(p.Port, p.Proto, "v6"); s6 == "open" {
+					v6Open = true
+				}
+			}
 			p.Sources = st.decideSources(p.Port, p.Proto)
 			if len(p.Sources) > 1 {
 				p.Rule = fmt.Sprintf("%d/%s 只允许 %s 等 %d 个来源", p.Port, p.Proto, p.Sources[0], len(p.Sources))
+				if v6Open {
+					p.Rule += "；IPv6 全部放行"
+				}
 			} else if len(p.Sources) == 0 {
 				if gsrcs := st.decideGlobalSources(p.Port, p.Proto); len(gsrcs) > 1 {
 					p.Rule = fmt.Sprintf("所有端口 只允许 %s 等 %d 个来源", gsrcs[0], len(gsrcs))
+					if v6Open {
+						p.Rule += "；IPv6 全部放行"
+					}
 				}
 			}
 		}
@@ -1197,6 +1521,7 @@ func defaultIface(proc string) string {
 // ufwLine ufw status 里的一条入站规则。
 type ufwLine struct {
 	to, app, verb, from string
+	v6                  bool
 }
 
 var (
@@ -1204,11 +1529,48 @@ var (
 	reUFWPorts = regexp.MustCompile(`^[0-9][0-9,:]*(/(tcp|udp))?$`)
 )
 
+// parseUFWFrom 清理 ufw status verbose 的 From 列：先剥离行尾 # comment，再循环剥离 (log-all)、(log) 与 (v6) 标记。
+func parseUFWFrom(raw string) (from string, v6 bool) {
+	s := strings.TrimSpace(raw)
+	if idx := strings.Index(s, " #"); idx >= 0 {
+		s = strings.TrimSpace(s[:idx])
+	}
+	if idx := strings.Index(s, "\t#"); idx >= 0 {
+		s = strings.TrimSpace(s[:idx])
+	}
+	if strings.HasPrefix(s, "#") {
+		s = ""
+	}
+	for {
+		changed := false
+		for _, suf := range []string{"(log-all)", "(log)", "(v6)"} {
+			if strings.HasSuffix(s, suf) {
+				if suf == "(v6)" {
+					v6 = true
+				}
+				s = strings.TrimSpace(strings.TrimSuffix(s, suf))
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	if s == "Anywhere" {
+		s = ""
+	}
+	if strings.Contains(s, ":") {
+		v6 = true
+	}
+	return s, v6
+}
+
 // parseUFW ufw status verbose 的结果；不是 ufw 的输出时为 nil。
 func parseUFW(out string) (*fwState, []ufwLine) {
 	st := &fwState{Firewall: proto.Firewall{Kind: "ufw"}, deflt: "blocked"}
 	found, inRules := false, false
 	var lines []ufwLine
+	hasV6 := false
 	for _, l := range splitLines(out) {
 		t := strings.TrimSpace(l)
 		switch {
@@ -1229,21 +1591,31 @@ func parseUFW(out string) (*fwState, []ufwLine) {
 			if m == nil || (m[3] != "" && m[3] != "IN") {
 				continue
 			}
-			to := strings.TrimSuffix(strings.TrimSpace(m[1]), " (v6)")
-			from := strings.TrimSuffix(strings.TrimSpace(m[4]), " (v6)")
-			ln := ufwLine{to: to, verb: strings.ToLower(m[2]), from: from}
-			// 80,443/tcp (Nginx Full)：应用的规则，verbose 时带展开的端口
-			if i := strings.LastIndex(to, " ("); i > 0 && strings.HasSuffix(to, ")") {
-				ln.to, ln.app = to[:i], to[i+2:len(to)-1]
+			toRaw := strings.TrimSpace(m[1])
+			toV6 := false
+			if strings.HasSuffix(toRaw, " (v6)") {
+				toV6 = true
+				toRaw = strings.TrimSpace(strings.TrimSuffix(toRaw, " (v6)"))
 			}
-			if from == "Anywhere" {
-				ln.from = ""
+			from, fromV6 := parseUFWFrom(m[4])
+			isV6 := toV6 || fromV6
+			if isV6 {
+				hasV6 = true
+			}
+			ln := ufwLine{to: toRaw, verb: strings.ToLower(m[2]), from: from, v6: isV6}
+			// 80,443/tcp (Nginx Full)：应用的规则，verbose 时带展开的端口
+			if i := strings.LastIndex(toRaw, " ("); i > 0 && strings.HasSuffix(toRaw, ")") {
+				ln.to, ln.app = toRaw[:i], toRaw[i+2:len(toRaw)-1]
 			}
 			lines = append(lines, ln)
 		}
 	}
 	if !found {
 		return nil, nil
+	}
+	if hasV6 {
+		st.dualStack = true
+		st.defltV6 = st.deflt
 	}
 	if st.Active {
 		st.RawRules = clipRawRules(out)
@@ -1305,6 +1677,10 @@ func (sc *fwScan) ufwRules(st *fwState, lines []ufwLine) {
 		if !allow {
 			label = "拦截 " + label
 		}
+		fam := "v4"
+		if ln.v6 {
+			fam = "v6"
+		}
 		for _, p := range ports {
 			lo, hi, pr, ok := parsePortProto(p, ":")
 			if !ok {
@@ -1314,7 +1690,7 @@ func (sc *fwScan) ufwRules(st *fwState, lines []ufwLine) {
 			if k == "port" && lo != hi {
 				k = "range"
 			}
-			st.rules = append(st.rules, fwRule{lo: lo, hi: hi, proto: pr, allow: allow, source: ln.from, kind: k, spec: spec, verb: ln.verb, label: label})
+			st.rules = append(st.rules, fwRule{lo: lo, hi: hi, proto: pr, allow: allow, source: ln.from, kind: k, family: fam, spec: spec, verb: ln.verb, label: label})
 		}
 		if !contains(st.Rules, label) {
 			st.Rules = append(st.Rules, label)
@@ -1455,14 +1831,70 @@ func (a *Agent) portset() int {
 		cmds = openCmdsWithOpts(st, port, portEnd, pr, source, srcFamily)
 
 	case "close":
+		checkSharedClose := func(target *fwRule) (int, string) {
+			var others []string
+			for _, r := range st.rules {
+				if r.kind != target.kind || r.spec != target.spec || r.chain != target.chain || r.family != target.family {
+					continue
+				}
+				if (r.source == "") != (target.source == "") || (target.source != "" && !sourcesEqual(r.source, target.source)) {
+					continue
+				}
+				for p := r.lo; p <= r.hi; p++ {
+					if (r.proto == "" || r.proto == "tcp") && sc.protected(p) {
+						return proto.CodeBadInput, fmt.Sprintf("放行 %s 的规则（%s）也放行了 SSH 端口 %d，关掉就连不上了：不能关闭", what, target.label, p)
+					}
+				}
+				if r.lo != port || r.hi != portEnd || (r.proto != "" && r.proto != pr) {
+					txt := portText(r)
+					if !contains(others, txt) {
+						others = append(others, txt)
+					}
+				}
+			}
+			if len(others) > 0 {
+				a.warn(proto.EvFirewall, "", "%s 是「%s」放行的：这条规则带的 %s 也会一起关闭", what, target.label, strings.Join(others, "、"))
+			}
+			return proto.CodeOK, ""
+		}
+		checkUnscopedRule := func(target *fwRule) (int, string) {
+			switch target.kind {
+			case "port", "service", "app":
+			case "range":
+				if isRange && target.lo == port && target.hi == portEnd {
+					// 整段范围精确匹配：允许关闭
+				} else {
+					return proto.CodeFailed, fmt.Sprintf("%d 在放行的端口范围里（%s）：Ferry 不拆分范围，请在终端处理", port, target.label)
+				}
+			case "list":
+				return proto.CodeFailed, fmt.Sprintf("%d 和别的端口写在同一条规则里（%s）：Ferry 不拆这种规则，请在终端处理", port, target.label)
+			default:
+				return proto.CodeFailed, fmt.Sprintf("放行 %s 的是一条复杂规则（%s）：Ferry 不改，请在终端处理", what, target.label)
+			}
+			if target.kind != "port" {
+				if code, msg := checkSharedClose(target); code != proto.CodeOK {
+					return code, msg
+				}
+			}
+			if target.kind == "port" && target.proto == "" {
+				a.warn(proto.EvFirewall, "", "放行 %s 的规则（%s）没写协议，tcp、udp 会一起关闭", what, target.label)
+			}
+			return proto.CodeOK, ""
+		}
 		if source != "" {
 			srcRule := st.findSourceRule(port, portEnd, pr, source)
 			if srcRule == nil {
 				a.info(proto.EvFirewall, "", "%s 没有匹配的来源放行规则", what)
 				return a.portDone(sc)
 			}
+			if srcRule.kind == "list" {
+				return a.result(proto.CodeFailed, fmt.Sprintf("%d 和别的端口写在同一条规则里（%s）：Ferry 不拆这种规则，请在终端处理", port, srcRule.label), nil)
+			}
 			if srcRule.kind == "complex" && st.Kind != "iptables" {
 				return a.result(proto.CodeFailed, fmt.Sprintf("放行 %s 的是一条复杂规则（%s）：Ferry 不改，请在终端处理", what, srcRule.label), nil)
+			}
+			if code, msg := checkSharedClose(srcRule); code != proto.CodeOK {
+				return a.result(code, msg, nil)
 			}
 			cmds = closeCmds(st, srcRule)
 		} else {
@@ -1471,47 +1903,25 @@ func (a *Agent) portset() int {
 				a.info(proto.EvFirewall, "", "%s 本来就没有放行", what)
 				return a.portDone(sc)
 			case state == "partial":
-				return a.result(proto.CodeFailed, fmt.Sprintf("%s 只对部分来源放行（%s）：请指定具体来源关闭，或在终端处理", what, rule.label), nil)
+				if rule != nil && rule.source == "" && rule.family == "v6" {
+					// 仅 IPv6 全网放行：允许按全网关闭直接移除该 IPv6 放行规则
+				} else {
+					return a.result(proto.CodeFailed, fmt.Sprintf("%s 只对部分来源放行（%s）：请指定具体来源关闭，或在终端处理", what, rule.label), nil)
+				}
 			case rule == nil:
 				return a.result(proto.CodeFailed, "找不到放行 "+what+" 的规则", nil)
 			}
-			switch rule.kind {
-			case "port", "service", "app":
-			case "range":
-				if isRange && rule.lo == port && rule.hi == portEnd {
-					// 整段范围精确匹配：允许关闭
-				} else {
-					return a.result(proto.CodeFailed, fmt.Sprintf("%d 在放行的端口范围里（%s）：Ferry 不拆分范围，请在终端处理", port, rule.label), nil)
-				}
-			case "list":
-				return a.result(proto.CodeFailed, fmt.Sprintf("%d 和别的端口写在同一条规则里（%s）：Ferry 不拆这种规则，请在终端处理", port, rule.label), nil)
-			default:
-				return a.result(proto.CodeFailed, fmt.Sprintf("放行 %s 的是一条复杂规则（%s）：Ferry 不改，请在终端处理", what, rule.label), nil)
+			if code, msg := checkUnscopedRule(rule); code != proto.CodeOK {
+				return a.result(code, msg, nil)
 			}
-			// 服务、应用或范围带着别的端口：一起关掉；其中有 SSH 端口时不许
-			if rule.kind != "port" {
-				var others []string
-				for _, r := range st.rules {
-					if r.kind != rule.kind || r.spec != rule.spec {
-						continue
-					}
-					for p := r.lo; p <= r.hi; p++ {
-						if (r.proto == "" || r.proto == "tcp") && sc.protected(p) {
-							return a.result(proto.CodeBadInput, fmt.Sprintf("放行 %s 的规则（%s）也放行了 SSH 端口 %d，关掉就连不上了：不能关闭", what, rule.label, p), nil)
-						}
-					}
-					if r.lo != port || (r.proto != "" && r.proto != pr) {
-						others = append(others, portText(r))
-					}
+			if v6Rule := matchingV6CloseRule(st, rule, pr); v6Rule != nil {
+				if code, msg := checkUnscopedRule(v6Rule); code != proto.CodeOK {
+					return a.result(code, msg, nil)
 				}
-				if len(others) > 0 {
-					a.warn(proto.EvFirewall, "", "%s 是「%s」放行的：这条规则带的 %s 也会一起关闭", what, rule.label, strings.Join(others, "、"))
-				}
+				cmds = append(closeCmds(st, rule), iptablesCloseSingleCmd(v6Rule))
+			} else {
+				cmds = closeCmds(st, rule)
 			}
-			if rule.kind == "port" && rule.proto == "" {
-				a.warn(proto.EvFirewall, "", "放行 %s 的规则（%s）没写协议，tcp、udp 会一起关闭", what, rule.label)
-			}
-			cmds = closeCmds(st, rule)
 		}
 	}
 
@@ -1551,7 +1961,13 @@ func (a *Agent) portset() int {
 		}
 	case "close":
 		now, _ := st2.decide(port, pr)
-		if (source == "" && now == "open") || (source != "" && st2.findSourceRule(port, portEnd, pr, source) != nil) {
+		stillOpenV6 := false
+		if source == "" && st2.dualStack {
+			if s6, _ := st2.decideFamily(port, pr, "v6"); s6 == "open" {
+				stillOpenV6 = true
+			}
+		}
+		if (source == "" && (now == "open" || stillOpenV6)) || (source != "" && st2.findSourceRule(port, portEnd, pr, source) != nil) {
 			a.warn(proto.EvWarn, "", "改完再看，%s 现在是 %s：可能还有别的规则在起作用", what, fwStateText(now))
 		} else {
 			a.info(proto.EvFirewall, "", "已%s %s", label, what)
@@ -1673,6 +2089,9 @@ func closeCmds(st *fwState, r *fwRule) []string {
 		verb = "allow"
 	}
 	if r.source != "" {
+		if r.kind == "app" {
+			return []string{fmt.Sprintf("ufw --force delete %s from %s to any app %s", verb, shellQuote(r.source), shellQuote(r.spec))}
+		}
 		portSpec := strconv.Itoa(r.lo)
 		if r.hi > r.lo {
 			portSpec = fmt.Sprintf("%d:%d", r.lo, r.hi)

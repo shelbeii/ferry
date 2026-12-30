@@ -32,13 +32,15 @@ func (a *Agent) swcheck() int {
 		if err := validInstallDir(c.Dir); err != nil {
 			return a.result(proto.CodeBadInput, err.Error(), nil)
 		}
-		if !reUserName.MatchString(c.User) || c.User == "root" {
+		if !reUserName.MatchString(c.User) || (c.User == "root" && !c.AllowRoot) {
 			return a.result(proto.CodeBadInput, fmt.Sprintf("运行用户无效（不能是 root）：%q", c.User), nil)
 		}
 		if ents, err := os.ReadDir(c.Dir); err == nil && len(ents) > 0 {
 			out.DirBusy = true
 		}
-		out.Blocked = a.blockedDirs(c.User, c.Dir, false)
+		if c.User != "root" {
+			out.Blocked = a.blockedDirs(c.User, c.Dir, false)
+		}
 		out.FreeMB, out.Inodes, out.ReadOnly = diskInfo(nearestDir(c.Dir))
 		out.StageFreeMB, _, _ = diskInfo(nearestDir(a.incomingDir()))
 		if c.ExecuteInDir && noExecMount(nearestDir(c.Dir)) {
@@ -49,6 +51,9 @@ func (a *Agent) swcheck() int {
 		if err := validInstallDir(c.JavaDir); err != nil {
 			return a.result(proto.CodeBadInput, "JDK "+err.Error(), nil)
 		}
+		if err := checkJDKParents(c.JavaDir); err != nil {
+			return a.result(proto.CodeBadInput, err.Error(), nil)
+		}
 		out.JavaHome = a.findJDK(c.JavaDir, c.Java)
 		javaPath := c.JavaDir
 		if out.JavaHome != "" {
@@ -57,7 +62,7 @@ func (a *Agent) swcheck() int {
 		if noExecMount(nearestDir(javaPath)) {
 			return a.result(proto.CodeBadInput, "JDK 目录所在的挂载点设置了 noexec："+c.JavaDir, nil)
 		}
-		if c.User != "" {
+		if c.User != "" && c.User != "root" {
 			_, err := os.Stat(javaPath)
 			for _, b := range a.blockedDirs(c.User, javaPath, err == nil) {
 				if !blockedHas(out.Blocked, b.Path) {

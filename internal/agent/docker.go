@@ -4,6 +4,8 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -185,33 +187,306 @@ func (a *Agent) listDockerLayerCache() []string {
 	return out
 }
 
-func verifyGzipHeader(p string) error {
-	f, err := os.Open(p)
+const maxDockerStageMetaBytes = 16 << 20
+
+// readStageRegularWithSHA256 在 stageRoot 约束下以 O_NOFOLLOW|O_NONBLOCK 读取普通文件并计算 SHA-256。
+func readStageRegularWithSHA256(stageRoot *os.Root, rel string, maxBytes int64) ([]byte, string, int64, error) {
+	f, st, err := openNoFollowInRoot(stageRoot, rel)
+	if err != nil {
+		return nil, "", 0, err
+	}
+	defer f.Close()
+	if !st.Mode().IsRegular() {
+		return nil, "", 0, fmt.Errorf("不是普通文件：%s", rel)
+	}
+	h := sha256.New()
+	data, err := io.ReadAll(io.TeeReader(io.LimitReader(f, maxBytes+1), h))
+	if err != nil {
+		return nil, "", 0, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, "", 0, fmt.Errorf("文件过大：%s", rel)
+	}
+	return data, hex.EncodeToString(h.Sum(nil)), int64(len(data)), nil
+}
+
+// hashStageRegularNoFollow 在 stageRoot 约束下以 O_NOFOLLOW|O_NONBLOCK 流式计算普通文件 SHA-256。
+func hashStageRegularNoFollow(stageRoot *os.Root, rel string) (string, int64, error) {
+	f, st, err := openNoFollowInRoot(stageRoot, rel)
+	if err != nil {
+		return "", 0, err
+	}
+	defer f.Close()
+	if !st.Mode().IsRegular() {
+		return "", 0, fmt.Errorf("不是普通文件：%s", rel)
+	}
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	if err != nil {
+		return "", 0, err
+	}
+	return hex.EncodeToString(h.Sum(nil)), n, nil
+}
+
+type dockerLayerVerifiedMeta struct {
+	DiffID     string `json:"diffId"`
+	BlobSHA256 string `json:"blobSha256"`
+	Size       int64  `json:"size"`
+}
+
+func dockerLayerVerifiedName(diffID string) string {
+	return diffID + ".tar.gz.verified"
+}
+
+func writeDockerLayerVerifiedMeta(cacheRoot *os.Root, cacheDir string, meta dockerLayerVerifiedMeta) error {
+	if !zipx.IsSHA256(meta.DiffID) || !zipx.IsSHA256(meta.BlobSHA256) || meta.Size <= 0 {
+		return fmt.Errorf("缓存层 %s 侧车摘要无效", meta.DiffID)
+	}
+	b, err := json.Marshal(meta)
+	if err != nil {
+		return err
+	}
+	name := dockerLayerVerifiedName(meta.DiffID)
+	if runtime.GOOS == "windows" {
+		_ = cacheRoot.Remove(name)
+	}
+	if err := safeRootWriteFile(cacheRoot, name, b, 0o600, -1, -1); err != nil {
+		return err
+	}
+	_ = syncBackupDir(cacheDir)
+	return nil
+}
+
+func readDockerLayerVerifiedMeta(cacheRoot *os.Root, diffID string) (dockerLayerVerifiedMeta, bool) {
+	var meta dockerLayerVerifiedMeta
+	b, _, err := safeRootReadFileNoFollow(cacheRoot, dockerLayerVerifiedName(diffID), 4096)
+	if err != nil {
+		return meta, false
+	}
+	if json.Unmarshal(b, &meta) != nil {
+		return dockerLayerVerifiedMeta{}, false
+	}
+	if meta.DiffID != diffID || !zipx.IsSHA256(meta.BlobSHA256) || meta.Size <= 0 {
+		return dockerLayerVerifiedMeta{}, false
+	}
+	return meta, true
+}
+
+var onDockerLayerGunzip func(diffID string)
+
+// verifyCachedDockerLayer 校验缓存层：拒绝符号链接/非普通文件；
+// 当 0700 root:root 缓存目录中存在匹配的 .verified 侧车元数据时，仅核对压缩文件的实际大小与压缩态 SHA-256（零 gunzip 开销且 100% 检测截断/位翻转）；
+// 若侧车缺失或不匹配，回退全量 gunzip + DiffID 深度校验并在成功后原子补写侧车。
+func verifyCachedDockerLayer(cacheRoot *os.Root, diffID string) error {
+	f, st, err := openNoFollowInRoot(cacheRoot, diffID+".tar.gz")
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	gr, err := gzip.NewReader(f)
+	if !st.Mode().IsRegular() || st.Size() <= 0 {
+		return fmt.Errorf("缓存层 %s 不是有效普通文件", diffID[:12])
+	}
+	if meta, ok := readDockerLayerVerifiedMeta(cacheRoot, diffID); ok {
+		if st.Size() != meta.Size {
+			return fmt.Errorf("缓存层 %s 大小不匹配（期望 %d，实际 %d）", diffID[:12], meta.Size, st.Size())
+		}
+		h := sha256.New()
+		n, copyErr := io.Copy(h, f)
+		if copyErr != nil {
+			return copyErr
+		}
+		got := hex.EncodeToString(h.Sum(nil))
+		if n != meta.Size || got != meta.BlobSHA256 {
+			return fmt.Errorf("缓存层 %s 压缩摘要不匹配（期望 %s，实际 %s）", diffID[:12], meta.BlobSHA256[:12], got[:12])
+		}
+		return nil
+	}
+	return verifyCachedDockerLayerGunzipFile(cacheRoot, f, diffID)
+}
+
+// verifyCachedDockerLayerDeep 始终执行全量 gunzip + DiffID 深度校验（用于 docker load 失败后的损坏层排查），
+// 校验通过后同步刷新侧车元数据。
+func verifyCachedDockerLayerDeep(cacheRoot *os.Root, diffID string) error {
+	f, st, err := openNoFollowInRoot(cacheRoot, diffID+".tar.gz")
 	if err != nil {
 		return err
 	}
-	return gr.Close()
+	defer f.Close()
+	if !st.Mode().IsRegular() || st.Size() <= 0 {
+		return fmt.Errorf("缓存层 %s 不是有效普通文件", diffID[:12])
+	}
+	return verifyCachedDockerLayerGunzipFile(cacheRoot, f, diffID)
 }
+
+func verifyCachedDockerLayerGunzipFile(cacheRoot *os.Root, f *os.File, diffID string) error {
+	if onDockerLayerGunzip != nil {
+		onDockerLayerGunzip(diffID)
+	}
+	blobHash := sha256.New()
+	cw := &countWriter{w: blobHash}
+	tr := io.TeeReader(f, cw)
+	gr, err := gzip.NewReader(tr)
+	if err != nil {
+		return err
+	}
+	diffHash := sha256.New()
+	_, copyErr := io.Copy(diffHash, gr)
+	closeErr := gr.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if extra, rerr := io.Copy(io.Discard, tr); rerr != nil {
+		return rerr
+	} else if extra > 0 {
+		return fmt.Errorf("缓存层 %s 含有异常尾部字节", diffID[:12])
+	}
+	if got := hex.EncodeToString(diffHash.Sum(nil)); got != diffID {
+		return fmt.Errorf("解压内容摘要不匹配（期望 %s，实际 %s）", diffID[:12], got[:12])
+	}
+	_ = writeDockerLayerVerifiedMeta(cacheRoot, cacheRoot.Name(), dockerLayerVerifiedMeta{
+		DiffID:     diffID,
+		BlobSHA256: hex.EncodeToString(blobHash.Sum(nil)),
+		Size:       cw.n,
+	})
+	return nil
+}
+
+// promoteDockerLayer 以 O_NOFOLLOW|O_NONBLOCK 从非 root 上传目录读取镜像层，在单次流式复制中同步校验
+// BlobSHA256、压缩大小、完整 gzip 流与解压后 diffID，写入 root 独占新 inode 临时文件，fchmod+fsync 后原子转正，
+// 彻底杜绝符号链接改权、外部硬链接缓存投毒与校验-写入 TOCTOU。
+func promoteDockerLayer(stageRoot, cacheRoot *os.Root, cacheDir string, layer proto.DockerPlanLayer) error {
+	if !zipx.IsSHA256(layer.BlobSHA256) || layer.Size <= 0 {
+		return fmt.Errorf("镜像层 %s 校验元数据无效", layer.DiffID[:12])
+	}
+	stageRel := "docker-layers/" + layer.DiffID + ".tar.gz"
+	in, st, err := openNoFollowInRoot(stageRoot, stageRel)
+	if err != nil {
+		return fmt.Errorf("打开上传镜像层 %s 失败：%w", layer.DiffID[:12], err)
+	}
+	inClosed := false
+	closeIn := func() {
+		if !inClosed {
+			_ = in.Close()
+			inClosed = true
+		}
+	}
+	defer closeIn()
+	if !st.Mode().IsRegular() {
+		return fmt.Errorf("上传的镜像层 %s 不是普通文件", layer.DiffID[:12])
+	}
+
+	out, tmpRel, err := safeRootCreateTemp(cacheRoot, ".", ".layer-"+layer.DiffID[:12]+"-", 0o600)
+	if err != nil {
+		return fmt.Errorf("创建镜像层缓存临时文件失败：%w", err)
+	}
+	cleanup := func(cause error) error {
+		_ = out.Close()
+		_ = cacheRoot.Remove(tmpRel)
+		return cause
+	}
+
+	blobHash := sha256.New()
+	cw := &countWriter{w: io.MultiWriter(out, blobHash)}
+	tr := io.TeeReader(in, cw)
+	gr, err := gzip.NewReader(tr)
+	if err != nil {
+		return cleanup(fmt.Errorf("上传的镜像层 %s 不是有效的 gzip 文件：%v", layer.DiffID[:12], err))
+	}
+	diffHash := sha256.New()
+	_, gunzipErr := io.Copy(diffHash, gr)
+	closeGzErr := gr.Close()
+	if gunzipErr != nil {
+		return cleanup(fmt.Errorf("上传的镜像层 %s gzip 流损坏：%v", layer.DiffID[:12], gunzipErr))
+	}
+	if closeGzErr != nil {
+		return cleanup(fmt.Errorf("上传的镜像层 %s gzip 结尾校验失败：%v", layer.DiffID[:12], closeGzErr))
+	}
+	// 确认压缩流尾部没有额外未消费字节。
+	if extra, rerr := io.Copy(io.Discard, tr); rerr != nil {
+		return cleanup(fmt.Errorf("读取上传镜像层 %s 尾部失败：%v", layer.DiffID[:12], rerr))
+	} else if extra > 0 {
+		return cleanup(fmt.Errorf("上传的镜像层 %s 含有异常尾部字节", layer.DiffID[:12]))
+	}
+	if gotBlob := hex.EncodeToString(blobHash.Sum(nil)); gotBlob != layer.BlobSHA256 || cw.n != layer.Size {
+		return cleanup(fmt.Errorf("上传的镜像层 %s 校验失败", layer.DiffID[:12]))
+	}
+	if gotDiff := hex.EncodeToString(diffHash.Sum(nil)); gotDiff != layer.DiffID {
+		return cleanup(fmt.Errorf("上传的镜像层 %s 解压内容与 diffID 不一致", layer.DiffID[:12]))
+	}
+
+	if err := out.Chmod(0o644); err != nil {
+		return cleanup(fmt.Errorf("设置镜像层缓存权限失败：%w", err))
+	}
+	if err := out.Sync(); err != nil {
+		return cleanup(fmt.Errorf("落盘镜像层缓存失败：%w", err))
+	}
+	if err := out.Close(); err != nil {
+		_ = cacheRoot.Remove(tmpRel)
+		return fmt.Errorf("关闭镜像层缓存失败：%w", err)
+	}
+	dstRel := layer.DiffID + ".tar.gz"
+	if runtime.GOOS == "windows" {
+		_ = cacheRoot.Remove(dstRel)
+	}
+	if err := cacheRoot.Rename(tmpRel, dstRel); err != nil {
+		_ = cacheRoot.Remove(tmpRel)
+		return fmt.Errorf("转正镜像层缓存失败：%w", err)
+	}
+	if err := writeDockerLayerVerifiedMeta(cacheRoot, cacheDir, dockerLayerVerifiedMeta{
+		DiffID:     layer.DiffID,
+		BlobSHA256: layer.BlobSHA256,
+		Size:       layer.Size,
+	}); err != nil {
+		_ = cacheRoot.Remove(dockerLayerVerifiedName(layer.DiffID))
+		return fmt.Errorf("写入镜像层校验侧车失败：%w", err)
+	}
+	_ = syncBackupDir(cacheDir)
+	closeIn()
+	_ = stageRoot.Remove(stageRel)
+	return nil
+}
+
+// purgeBadDockerLayers 在 docker load 失败后对本次涉及的缓存层执行全量 gunzip + DiffID 深检并自动剔除损坏条目及其侧车，便于下次部署自愈。
+func (a *Agent) purgeBadDockerLayers(appLabel string, cacheRoot *os.Root, diffIDs []string) []string {
+	var purged []string
+	for _, id := range diffIDs {
+		if !zipx.IsSHA256(id) {
+			continue
+		}
+		if err := verifyCachedDockerLayerDeep(cacheRoot, id); err != nil {
+			_ = cacheRoot.Remove(id + ".tar.gz")
+			_ = cacheRoot.Remove(dockerLayerVerifiedName(id))
+			purged = append(purged, id[:12])
+			a.warn(proto.EvWarn, appLabel, "已自动清理损坏的 Docker 缓存层 %s（%v），下次部署将重新上传", id[:12], err)
+		}
+	}
+	return purged
+}
+
+var (
+	verifyCachedDockerLayerFn = verifyCachedDockerLayer
+	promoteDockerLayerFn      = promoteDockerLayer
+)
 
 // verifyDockerStage 在加锁的 verifyStage 阶段校验所有容器镜像计划与新上传的层，并原子转正到共享层缓存。
 // 任意缓存缺失或损坏时自动清理损坏文件并返回错误（触发 deploy 返回 CodeVerify，由引擎自动全量重试）。
 func (a *Agent) verifyDockerStage(stage string, apps []proto.AppSpec, rels map[string]proto.ReleaseSpec) error {
+	promoted := map[string]bool{}
+	verified := map[string]bool{}
 	for _, s := range apps {
 		r := rels[s.Name]
 		if r.Docker != nil {
-			if err := a.verifyDockerRelease(s.Name, stage, r.Docker); err != nil {
+			if err := a.verifyDockerRelease(s.Name, stage, r.Docker, promoted, verified); err != nil {
 				return err
 			}
 		}
 		if r.Compose != nil {
 			for svc, dr := range r.Compose.Services {
 				dr := dr
-				if err := a.verifyDockerRelease(s.Name+"/"+svc, stage, &dr); err != nil {
+				if err := a.verifyDockerRelease(s.Name+"/"+svc, stage, &dr, promoted, verified); err != nil {
 					return err
 				}
 			}
@@ -220,7 +495,7 @@ func (a *Agent) verifyDockerStage(stage string, apps []proto.AppSpec, rels map[s
 	return nil
 }
 
-func (a *Agent) verifyDockerRelease(label, stage string, dr *proto.DockerRelease) error {
+func (a *Agent) verifyDockerRelease(label, stage string, dr *proto.DockerRelease, promoted, verified map[string]bool) error {
 	if dr == nil || dr.Transfer != proto.DockerTransferSave {
 		return nil
 	}
@@ -233,14 +508,18 @@ func (a *Agent) verifyDockerRelease(label, stage string, dr *proto.DockerRelease
 		}
 		return nil
 	}
-	planPath := filepath.Join(stage, dr.Plan)
-	got, _, err := zipx.FileSHA256(planPath)
+	if !reSafe.MatchString(dr.Plan) || !zipx.IsSHA256(dr.PlanSHA256) {
+		return fmt.Errorf("%s：镜像计划信息无效", label)
+	}
+	stageRoot, err := safeOpenRoot(stage)
+	if err != nil {
+		return fmt.Errorf("%s：打开上传目录失败：%w", label, err)
+	}
+	defer stageRoot.Close()
+
+	rawPlan, got, _, err := readStageRegularWithSHA256(stageRoot, dr.Plan, maxDockerStageMetaBytes)
 	if err != nil || got != dr.PlanSHA256 {
 		return fmt.Errorf("%s：镜像计划文件 %s 校验失败", label, dr.Plan)
-	}
-	rawPlan, err := os.ReadFile(planPath)
-	if err != nil {
-		return fmt.Errorf("%s：读取镜像计划失败：%w", label, err)
 	}
 	var plan proto.DockerPlan
 	if err := json.Unmarshal(rawPlan, &plan); err != nil {
@@ -249,7 +528,7 @@ func (a *Agent) verifyDockerRelease(label, stage string, dr *proto.DockerRelease
 	if !reSafe.MatchString(plan.ConfigFile) || !zipx.IsSHA256(plan.ConfigSHA256) {
 		return fmt.Errorf("%s：镜像配置文件信息无效", label)
 	}
-	cfgGot, cfgSize, err := zipx.FileSHA256(filepath.Join(stage, plan.ConfigFile))
+	_, cfgGot, cfgSize, err := readStageRegularWithSHA256(stageRoot, plan.ConfigFile, maxDockerStageMetaBytes)
 	if err != nil || cfgGot != plan.ConfigSHA256 || cfgSize != plan.ConfigSize {
 		return fmt.Errorf("%s：镜像配置文件 %s 校验失败", label, plan.ConfigFile)
 	}
@@ -257,39 +536,40 @@ func (a *Agent) verifyDockerRelease(label, stage string, dr *proto.DockerRelease
 	if err != nil {
 		return err
 	}
+	cacheRoot, err := safeOpenRoot(cacheDir)
+	if err != nil {
+		return fmt.Errorf("%s：打开镜像层缓存目录失败：%w", label, err)
+	}
+	defer cacheRoot.Close()
+
+	if promoted == nil {
+		promoted = map[string]bool{}
+	}
+	if verified == nil {
+		verified = map[string]bool{}
+	}
 	now := a.Sys.Now()
 	for _, layer := range plan.Layers {
 		if !zipx.IsSHA256(layer.DiffID) {
 			return fmt.Errorf("%s：镜像层 diffID 无效 %q", label, layer.DiffID)
 		}
 		cachePath := filepath.Join(cacheDir, layer.DiffID+".tar.gz")
-		stagedPath := filepath.Join(stage, "docker-layers", layer.DiffID+".tar.gz")
 		if !layer.Reused {
-			if exists(stagedPath) {
-				lgot, lsize, err := zipx.FileSHA256(stagedPath)
-				if err != nil || lgot != layer.BlobSHA256 || lsize != layer.Size {
-					return fmt.Errorf("%s：上传的镜像层 %s 校验失败", label, layer.DiffID[:12])
+			if !promoted[layer.DiffID] {
+				if err := promoteDockerLayerFn(stageRoot, cacheRoot, cacheDir, layer); err != nil {
+					return fmt.Errorf("%s：%w", label, err)
 				}
-				if err := verifyGzipHeader(stagedPath); err != nil {
-					return fmt.Errorf("%s：上传的镜像层 %s 不是有效的 gzip 文件：%v", label, layer.DiffID[:12], err)
-				}
-				tmpDst := cachePath + ".tmp-" + randHex(4)
-				if err := moveFile(stagedPath, tmpDst); err != nil {
-					return fmt.Errorf("%s：写入镜像层缓存失败：%w", label, err)
-				}
-				_ = os.Chmod(tmpDst, 0o644)
-				if runtime.GOOS == "windows" {
-					_ = os.Remove(cachePath)
-				}
-				if err := os.Rename(tmpDst, cachePath); err != nil {
-					os.Remove(tmpDst)
-					return fmt.Errorf("%s：转正镜像层缓存失败：%w", label, err)
-				}
+				promoted[layer.DiffID] = true
+				verified[layer.DiffID] = true
 			}
 		}
-		if err := verifyGzipHeader(cachePath); err != nil {
-			os.Remove(cachePath)
-			return fmt.Errorf("%s：镜像层缓存 %s 缺失或损坏（已清理，将触发全量重试）", label, layer.DiffID[:12])
+		if !verified[layer.DiffID] && !promoted[layer.DiffID] {
+			if err := verifyCachedDockerLayerFn(cacheRoot, layer.DiffID); err != nil {
+				_ = cacheRoot.Remove(layer.DiffID + ".tar.gz")
+				_ = cacheRoot.Remove(dockerLayerVerifiedName(layer.DiffID))
+				return fmt.Errorf("%s：镜像层缓存 %s 缺失或损坏（已清理，将触发全量重试）", label, layer.DiffID[:12])
+			}
+			verified[layer.DiffID] = true
 		}
 		_ = os.Chtimes(cachePath, now, now)
 	}
@@ -303,7 +583,16 @@ func (a *Agent) loadDockerImageStream(appLabel, stage string, dr *proto.DockerRe
 		a.info(proto.EvInfo, appLabel, "镜像 %s 已在服务器上，跳过加载", shortDigest(dr.ImageID))
 		return a.resolveDockerImage(dr.ImageID)
 	}
-	rawPlan, err := os.ReadFile(filepath.Join(stage, dr.Plan))
+	if !reSafe.MatchString(dr.Plan) {
+		return dockerImageInspect{}, nil, fmt.Errorf("镜像计划文件名无效：%q", dr.Plan)
+	}
+	stageRoot, err := safeOpenRoot(stage)
+	if err != nil {
+		return dockerImageInspect{}, nil, fmt.Errorf("打开上传目录失败：%w", err)
+	}
+	defer stageRoot.Close()
+
+	rawPlan, _, _, err := readStageRegularWithSHA256(stageRoot, dr.Plan, maxDockerStageMetaBytes)
 	if err != nil {
 		return dockerImageInspect{}, nil, fmt.Errorf("读取镜像计划失败：%w", err)
 	}
@@ -311,9 +600,15 @@ func (a *Agent) loadDockerImageStream(appLabel, stage string, dr *proto.DockerRe
 	if err := json.Unmarshal(rawPlan, &plan); err != nil {
 		return dockerImageInspect{}, nil, fmt.Errorf("解析镜像计划失败：%w", err)
 	}
+	if !reSafe.MatchString(plan.ConfigFile) {
+		return dockerImageInspect{}, nil, fmt.Errorf("镜像配置文件名无效：%q", plan.ConfigFile)
+	}
 	diffIDs := make([]string, 0, len(plan.Layers))
 	seenDiff := map[string]bool{}
 	for _, l := range plan.Layers {
+		if !zipx.IsSHA256(l.DiffID) {
+			return dockerImageInspect{}, nil, fmt.Errorf("镜像层 diffID 无效：%q", l.DiffID)
+		}
 		if !seenDiff[l.DiffID] {
 			seenDiff[l.DiffID] = true
 			diffIDs = append(diffIDs, l.DiffID)
@@ -324,11 +619,20 @@ func (a *Agent) loadDockerImageStream(appLabel, stage string, dr *proto.DockerRe
 		a.info(proto.EvInfo, appLabel, "镜像 %s 已存在，跳过重复加载", shortDigest(plan.ImageID))
 		return img, diffIDs, nil
 	}
-	cfgBytes, err := os.ReadFile(filepath.Join(stage, plan.ConfigFile))
+	cfgBytes, _, _, err := readStageRegularWithSHA256(stageRoot, plan.ConfigFile, maxDockerStageMetaBytes)
 	if err != nil {
 		return dockerImageInspect{}, nil, fmt.Errorf("读取镜像配置失败：%w", err)
 	}
-	cacheDir := a.dockerLayerCacheDir()
+	cacheDir, err := a.ensureDockerLayerCache()
+	if err != nil {
+		return dockerImageInspect{}, nil, err
+	}
+	cacheRoot, err := safeOpenRoot(cacheDir)
+	if err != nil {
+		return dockerImageInspect{}, nil, fmt.Errorf("打开镜像层缓存目录失败：%w", err)
+	}
+	defer cacheRoot.Close()
+
 	hexID := strings.TrimPrefix(plan.ImageID, "sha256:")
 	cfgEntryName := hexID + ".json"
 
@@ -337,7 +641,7 @@ func (a *Agent) loadDockerImageStream(appLabel, stage string, dr *proto.DockerRe
 	pr, pw := io.Pipe()
 	writeErrCh := make(chan error, 1)
 	go func() {
-		err := writeDockerSaveStream(pw, cfgEntryName, cfgBytes, anchorTag, cacheDir, plan.Layers)
+		err := writeDockerSaveStream(pw, cfgEntryName, cfgBytes, anchorTag, cacheRoot, plan.Layers)
 		_ = pw.CloseWithError(err)
 		writeErrCh <- err
 	}()
@@ -346,11 +650,16 @@ func (a *Agent) loadDockerImageStream(appLabel, stage string, dr *proto.DockerRe
 	pipeErr := a.Sys.Pipe("docker load", nil, pr, &loadOut, 15*time.Minute)
 	_ = pr.Close()
 	writeErr := <-writeErrCh
-	if writeErr != nil {
-		return dockerImageInspect{}, nil, fmt.Errorf("拼装镜像流失败：%w", writeErr)
-	}
-	if pipeErr != nil {
-		return dockerImageInspect{}, nil, fmt.Errorf("docker load 失败：%s", shortDockerErr(loadOut.String(), pipeErr))
+	if writeErr != nil || pipeErr != nil {
+		purged := a.purgeBadDockerLayers(appLabel, cacheRoot, diffIDs)
+		suffix := ""
+		if len(purged) > 0 {
+			suffix = fmt.Sprintf("（已自动清理 %d 个损坏缓存层，请重试部署）", len(purged))
+		}
+		if writeErr != nil {
+			return dockerImageInspect{}, nil, fmt.Errorf("拼装镜像流失败：%w%s", writeErr, suffix)
+		}
+		return dockerImageInspect{}, nil, fmt.Errorf("docker load 失败：%s%s", shortDockerErr(loadOut.String(), pipeErr), suffix)
 	}
 	img, err := a.dockerInspectImage(plan.ImageID)
 	if err != nil && anchorTag != "" {
@@ -363,7 +672,7 @@ func (a *Agent) loadDockerImageStream(appLabel, stage string, dr *proto.DockerRe
 }
 
 // writeDockerSaveStream 将配置、有序层文件（每层独立路径，兼容重复 diffID）和 manifest.json 流式写入标准 tar。
-func writeDockerSaveStream(w io.Writer, cfgName string, cfgBytes []byte, anchorTag, cacheDir string, layers []proto.DockerPlanLayer) error {
+func writeDockerSaveStream(w io.Writer, cfgName string, cfgBytes []byte, anchorTag string, cacheRoot *os.Root, layers []proto.DockerPlanLayer) error {
 	tw := tar.NewWriter(w)
 	now := time.Now()
 	if err := tw.WriteHeader(&tar.Header{
@@ -381,10 +690,13 @@ func writeDockerSaveStream(w io.Writer, cfgName string, cfgBytes []byte, anchorT
 
 	layerNames := make([]string, len(layers))
 	for i, l := range layers {
-		p := filepath.Join(cacheDir, l.DiffID+".tar.gz")
-		fi, err := os.Stat(p)
+		f, fi, err := openNoFollowInRoot(cacheRoot, l.DiffID+".tar.gz")
 		if err != nil {
 			return fmt.Errorf("打开缓存层 %s 失败：%w", l.DiffID[:12], err)
+		}
+		if !fi.Mode().IsRegular() {
+			_ = f.Close()
+			return fmt.Errorf("缓存层 %s 不是普通文件", l.DiffID[:12])
 		}
 		entry := fmt.Sprintf("layers/%03d-%s.tar.gz", i, l.DiffID)
 		layerNames[i] = entry
@@ -395,14 +707,11 @@ func writeDockerSaveStream(w io.Writer, cfgName string, cfgBytes []byte, anchorT
 			ModTime:  fi.ModTime(),
 			Typeflag: tar.TypeReg,
 		}); err != nil {
+			_ = f.Close()
 			return err
 		}
-		f, err := os.Open(p)
-		if err != nil {
-			return err
-		}
-		_, copyErr := io.Copy(tw, f)
-		f.Close()
+		_, copyErr := io.Copy(tw, io.LimitReader(f, fi.Size()))
+		_ = f.Close()
 		if copyErr != nil {
 			return copyErr
 		}
@@ -481,17 +790,25 @@ func (a *Agent) pruneDockerLayerCache() {
 	}
 
 	type cacheItem struct {
-		path  string
-		size  int64
-		mtime time.Time
+		diffID string
+		path   string
+		size   int64
+		mtime  time.Time
 	}
 	var total int64
 	var evictable []cacheItem
+	presentLayers := map[string]bool{}
+	var sidecars []string
 	for _, e := range ents {
 		if e.IsDir() {
 			continue
 		}
-		diffID, ok := strings.CutSuffix(e.Name(), ".tar.gz")
+		name := e.Name()
+		if diffID, ok := strings.CutSuffix(name, ".tar.gz.verified"); ok && zipx.IsSHA256(diffID) {
+			sidecars = append(sidecars, diffID)
+			continue
+		}
+		diffID, ok := strings.CutSuffix(name, ".tar.gz")
 		if !ok || !zipx.IsSHA256(diffID) {
 			continue
 		}
@@ -499,13 +816,20 @@ func (a *Agent) pruneDockerLayerCache() {
 		if err != nil {
 			continue
 		}
+		presentLayers[diffID] = true
 		total += fi.Size()
 		if !inUse[diffID] {
 			evictable = append(evictable, cacheItem{
-				path:  filepath.Join(cacheDir, e.Name()),
-				size:  fi.Size(),
-				mtime: fi.ModTime(),
+				diffID: diffID,
+				path:   filepath.Join(cacheDir, name),
+				size:   fi.Size(),
+				mtime:  fi.ModTime(),
 			})
+		}
+	}
+	for _, diffID := range sidecars {
+		if !presentLayers[diffID] {
+			_ = os.Remove(filepath.Join(cacheDir, dockerLayerVerifiedName(diffID)))
 		}
 	}
 	if total <= dockerLayerCacheCap {
@@ -518,6 +842,7 @@ func (a *Agent) pruneDockerLayerCache() {
 			break
 		}
 		if os.Remove(it.path) == nil {
+			_ = os.Remove(filepath.Join(cacheDir, dockerLayerVerifiedName(it.diffID)))
 			total -= it.size
 			removed++
 		}
@@ -570,11 +895,20 @@ func (a *Agent) installedRuntimeSpec(s *proto.AppSpec, id string, unitBytes []by
 		return spec, nil
 	}
 	if len(unitBytes) == 0 {
-		if b, err := os.ReadFile(a.verFile(s.Name, id, "unit.service")); err == nil {
-			unitBytes = b
-		} else if s.Unit != "" {
-			if b, err := os.ReadFile(a.unitPath(s.Unit)); err == nil {
+		// 对当前生效版本优先读取实际安装到 systemd 的活动单元文件（双槽发布在槽位 b 运行时，
+		// versions/<id>/unit.service 可能仍保存着部署前旧槽位的单元，而实装单元文件才是真实启动命令）。
+		if id == a.current(s.Name) && s.Unit != "" {
+			if b, err := os.ReadFile(a.unitPath(s.Unit)); err == nil && strings.HasPrefix(string(b), ManagedMarker) {
 				unitBytes = b
+			}
+		}
+		if len(unitBytes) == 0 {
+			if b, err := os.ReadFile(a.verFile(s.Name, id, "unit.service")); err == nil {
+				unitBytes = b
+			} else if s.Unit != "" {
+				if b, err := os.ReadFile(a.unitPath(s.Unit)); err == nil {
+					unitBytes = b
+				}
 			}
 		}
 	}
@@ -611,18 +945,35 @@ func (a *Agent) installedRuntimeSpec(s *proto.AppSpec, id string, unitBytes []by
 		if s.Docker != nil {
 			ds = *s.Docker
 		}
+		zdSt, hasZD := a.readZD(s.Name)
 		switch {
-		case dm != nil && dm.Container != "":
-			ds.Container = dm.Container
 		case unitCtr != "":
 			if spec.ZD != nil {
+				suffix := "-a"
 				if spec.Unit == spec.ZD.Slots[1].Unit {
-					ds.Container = strings.TrimSuffix(unitCtr, "-b")
+					suffix = "-b"
+				}
+				base, hasSuffix := strings.CutSuffix(unitCtr, suffix)
+				matchesZD := hasSuffix && base != "" && ((dm != nil && dm.Container != "" && base == dm.Container) || ((dm == nil || dm.Container == "") && hasZD))
+				if matchesZD {
+					ds.Container = base
 				} else {
-					ds.Container = strings.TrimSuffix(unitCtr, "-a")
+					spec.ZD = nil
+					ds.Container = unitCtr
 				}
 			} else {
 				ds.Container = unitCtr
+			}
+		case dm != nil && dm.Container != "":
+			ds.Container = dm.Container
+			if spec.ZD != nil && !hasZD {
+				spec.ZD = nil
+			} else if spec.ZD == nil && hasZD && len(zdSt.Units) == 2 {
+				if spec.Unit == zdSt.Units[1] {
+					ds.Container = dm.Container + "-b"
+				} else if spec.Unit == zdSt.Units[0] {
+					ds.Container = dm.Container + "-a"
+				}
 			}
 		}
 		spec.Docker = &ds
