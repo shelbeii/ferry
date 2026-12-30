@@ -1215,7 +1215,8 @@ func TestB078AgentStageKeyIsolationCleanupAndNoDataRace(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer ln.Close()
-		stageBase := t.TempDir()
+		sftpHandlers := sftp.InMemHandler()
+		_ = sftpHandlers.FileCmd.Filecmd(&sftp.Request{Method: "Mkdir", Filepath: "/tmp"})
 
 		go func() {
 			for {
@@ -1243,9 +1244,9 @@ func TestB078AgentStageKeyIsolationCleanupAndNoDataRace(t *testing.T) {
 									_ = r.Reply(true, nil)
 									go func() {
 										defer ch.Close()
-										if srv, err := sftp.NewServer(ch, sftp.WithServerWorkingDirectory(stageBase)); err == nil {
-											_ = srv.Serve()
-										}
+										srv := sftp.NewRequestServer(ch, sftpHandlers)
+										_ = srv.Serve()
+										_ = srv.Close()
 									}()
 									return
 								}

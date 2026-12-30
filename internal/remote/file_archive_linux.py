@@ -179,7 +179,7 @@ def emit_progress(name, done=0, total=0, force=False):
     if not force and now - _last_progress_at < 0.2:
         return
     _last_progress_at = now
-    payload = json.dumps({"name": name, "done": done, "total": total}, ensure_ascii=False)
+    payload = json.dumps({"name": name, "done": done, "total": total}, ensure_ascii=True)
     sys.stdout.write(PROGRESS_PREFIX + payload + "\n")
     sys.stdout.flush()
 
@@ -645,7 +645,7 @@ except Exception as exc:
     result = {"kind": "failed", "message": str(exc) or exc.__class__.__name__}
 
 try:
-    sys.stdout.write(RESULT_PREFIX + json.dumps(result, ensure_ascii=False) + "\n")
+    sys.stdout.write(RESULT_PREFIX + json.dumps(result, ensure_ascii=True) + "\n")
     sys.stdout.flush()
 except BrokenPipeError:
     sys.exit(1)

@@ -322,7 +322,8 @@ step "6. 装后在线编辑服务设置（software service get/save）与失败�
 t "读取 flatdemo 当前服务设置" ok "19090" -- F software service get e2e-sw flatdemo --json
 EDIT_OK='{"exec":"/opt/ferry-software/flatdemo/app/demo","workdir":"/opt/ferry-software/flatdemo","serviceType":"simple","readyMode":"tcp","readyPort":19090,"env":{"PORT":"19090","E2E_EDITED":"yes"}}'
 t "更新服务设置添加环境变量并重启验证通过" ok "已更新" -- Fval "$EDIT_OK" software service save e2e-sw flatdemo
-t "验证服务环境文件已写入" ok "E2E_EDITED=yes" -- dx "cat /opt/ferry-software/flatdemo/ferry.env"
+t "验证服务环境文件已写入 root 独占目录" ok "root 600 E2E_EDITED=yes" -- dx 'f=/usr/local/lib/ferry/software/env/flatdemo.env; echo $(stat -c "%U %a" "$f") $(grep -F "E2E_EDITED=yes" "$f")'
+t "验证非 root 安装目录内不留 ferry.env" ok "gone" -- dx 'test -e /opt/ferry-software/flatdemo/ferry.env && echo left || echo gone'
 edited_want=$(printf '%s' "yes" | sha256sum | cut -d' ' -f1)
 t "验证运行中进程实际读取到新环境变量" ok "$edited_want" -- dx "curl -fsS 'http://127.0.0.1:19090/env-digest?name=E2E_EDITED'"
 

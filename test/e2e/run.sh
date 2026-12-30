@@ -1728,7 +1728,7 @@ t "附加配置的普通参数" ok "found" -- dx a "grep -Fxq -- '--server.servl
 t "Sentinel 在运行" ok "UP" -- health a 18858
 t "以 sentinel 用户运行" ok "sentinel" -- dx a 'ps -o user= -p $(systemctl show -p MainPID --value ferry-sentinel)'
 t "密码不在单元文件里" ok "0" -- dx a 'grep -c Sentinel-pw1 /etc/systemd/system/ferry-sentinel.service; true'
-t "密码文件只有 root 能读" ok "root 600" -- dx a 'stat -c "%U %a" /opt/ferry-software/sentinel-1.8.10/ferry.env'
+t "密码文件只有 root 能读且位于 root 独占目录" ok "root 600 gone" -- dx a 'echo $(stat -c "%U %a" /usr/local/lib/ferry/software/env/sentinel.env) $(test -e /opt/ferry-software/sentinel-1.8.10/ferry.env && echo left || echo gone)'
 sw=$(F software e2e-a --json 2>&1)
 has "软件列表里标出 Ferry 安装的" '"manager":"Ferry"' "$sw"
 has "软件列表里有实例名与目录" '"instance":"sentinel","account":"sentinel","upgradable":true,"dir":"/opt/ferry-software/sentinel-1.8.10"' "$sw"
@@ -1769,7 +1769,7 @@ sed -i 's#identityFile: out/id_test#identityFile: id_test#' "$OUT/bk.yaml"
 BK() { FERRY_HOME="$OUT/home" "$FERRY" -c "$OUT/bk.yaml" "$@"; }
 t "设置数据备份" ok "已加上数据备份 mysql" -- BK software backup e2e-a mysql
 t "配置里加上了备份项" ok "bin: '/opt/ferry-software/mysql-8.4.10/mysql/bin'" -- cat "$OUT/bk.yaml"
-t "密码文件只有 root 能读" ok "root 600 MYSQL_PWD=Mysql-pw123" -- dx a 'f=/opt/ferry-software/mysql-8.4.10/ferry-backup.env; echo $(stat -c "%U %a" $f) $(cat $f)'
+t "密码文件只有 root 能读且位于 root 独占目录" ok "root 600 MYSQL_PWD=Mysql-pw123 gone" -- dx a 'f=/usr/local/lib/ferry/backup-env/mysql.env; echo $(stat -c "%U %a" "$f") $(cat "$f") $(test -e /opt/ferry-software/mysql-8.4.10/ferry-backup.env && echo left || echo gone)'
 t "现在备份一次" ok "" -- BK backup e2e-a run mysql
 t "用 Ferry 装的 mysqldump、选的账号备份全部库" ok "-u app_user -h 127.0.0.1 -P 13306 --all-databases MYSQL_PWD=Mysql-pw123" -- dx a 'cat /tmp/mysqldump-seen'
 t "备份文件在" ok "mysql-" -- dx a 'ls /opt/e2e/backups/mysql'
