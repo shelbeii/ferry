@@ -74,7 +74,8 @@ func parseServerClock(line string, clientAt time.Time) (*ServerClock, error) {
 }
 
 // 时间从 stdin 传入，等 SSH 通道及 sudo 认证就绪后才取本机时间。
-const serverClockSet = `sh -c 'IFS= read -r stamp && exec date -u -s "@$stamp" >/dev/null'`
+// 优先按纳秒设置（GNU coreutils），不支持小数秒（BusyBox / Alpine）时自动回退为整数 Unix 秒。
+const serverClockSet = `sh -c 'IFS= read -r stamp && { date -u -s "@$stamp" >/dev/null 2>&1 || exec date -u -s "@${stamp%%.*}" >/dev/null; }'`
 
 func (e *Engine) SyncServerTime(target string) error {
 	t, err := e.File.Target(target)
@@ -94,11 +95,14 @@ func (e *Engine) SyncServerTime(target string) error {
 	return err
 }
 
+// serverClockSetTimeout 校准服务器时钟的默认超时（测试可缩短）。
+var serverClockSetTimeout = 20 * time.Second
+
 func (s *session) setServerClock() error {
 	if s.sudo != "" && !s.allowsSudo() {
 		return &remote.SudoError{Kind: "sudo-disabled", Message: "校准服务器时间需要 root 或启用 sudo"}
 	}
-	ctx, cancel := context.WithTimeout(s.e.ctx(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(s.e.ctx(), serverClockSetTimeout)
 	defer cancel()
 	var pipe *remote.Pipe
 	var err error
@@ -109,13 +113,19 @@ func (s *session) setServerClock() error {
 		pipe, err = s.c.StartPipeContext(ctx, s.sudo+serverClockSet)
 	}
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) && s.e.ctx().Err() == nil {
+			return errors.New("同步服务器时间超时（20s）")
+		}
 		return err
 	}
 	defer pipe.Close()
 	stop := context.AfterFunc(ctx, func() { pipe.Close() })
 	defer stop()
 	if ctx.Err() != nil {
-		return ctx.Err()
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) && s.e.ctx().Err() == nil {
+			return errors.New("同步服务器时间超时（20s）")
+		}
+		return remote.ErrCanceled
 	}
 	now := time.Now()
 	_, writeErr := fmt.Fprintf(pipe.In, "%d.%09d\n", now.Unix(), now.Nanosecond())

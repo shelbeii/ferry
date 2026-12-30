@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -62,6 +63,9 @@ type conn struct {
 	osLoaded bool
 	osInfo   string
 
+	// 本次建连实际解密过的加密私钥路径（供卸载防火墙认证识别是否经由加密磁盘私钥而非 ssh-agent 登录）
+	unlockedKeys []string
+
 	// 提权 SFTP 会话缓存：仅在显式 FileSudo 且非 readOnly 时复用，与普通登录 SFTP 物理隔离，空闲自动关闭
 	sudoSftpMu   sync.Mutex
 	sudoSftp     *sudoSftpEntry
@@ -107,7 +111,7 @@ func (c *conn) close() {
 	c.srvStarting = nil
 	c.srvMu.Unlock()
 	if starting != nil {
-		starting.cancel()
+		starting.cancelStart()
 	}
 	if srv != nil {
 		srv.close()
@@ -645,6 +649,9 @@ func (e *Engine) dial(t *config.Target) (*conn, error) {
 }
 
 func (e *Engine) dialCtx(ctx context.Context, t *config.Target) (*conn, error) {
+	if _, err := poolKeyStrict(e.File, t); err != nil {
+		return nil, err
+	}
 	sudo := ""
 	if t.User != "root" {
 		sudo = "sudo -n -u root "
@@ -659,7 +666,7 @@ func (e *Engine) dialCtx(ctx context.Context, t *config.Target) (*conn, error) {
 	if cred.missingKey != "" {
 		e.Rep.Warn("这台电脑上没有私钥 %s，用默认私钥或 ssh-agent 登录了；可以在本机设置里改成这台电脑上的私钥", cred.missingKey)
 	}
-	cn := &conn{c: c, sudo: sudo, opts: opts, label: fmt.Sprintf("%s@%s:%d", t.User, t.Host, t.Port), ferryDir: t.FerryDir}
+	cn := &conn{c: c, sudo: sudo, opts: opts, label: fmt.Sprintf("%s@%s:%d", t.User, t.Host, t.Port), ferryDir: t.FerryDir, unlockedKeys: cred.usedEncryptedKeys()}
 	if cn.ferryDir == "" {
 		cn.ferryDir = AgentDir
 	}
@@ -751,45 +758,223 @@ func (s *session) canAutoReconnect() bool {
 	return s.e != nil && s.e.Pool != nil && !s.e.Background && s.e.ctx().Err() == nil
 }
 
-// compressedAgent 各架构 agent 压缩后的内容（按 arch|sha|alg 缓存，同一进程里只压缩一次）。
-var compressedAgent sync.Map
+// defaultCompressedAgentTTL 压缩后的 agent 在最后一次使用后保留的时间（约 6–8 MB）：
+// 多目标并发部署或短时重试零重复压缩，空闲超时后自动释放回 GC，避免常驻进程长期白占内存。
+const defaultCompressedAgentTTL = 10 * time.Minute
 
-func compressAgent(arch, sha, alg string, data []byte) (out []byte, ext, label string) {
+type compressedAgentEntry struct {
+	data  []byte
+	timer *time.Timer
+}
+
+type compressedAgentCall struct {
+	done chan struct{}
+	data []byte
+}
+
+type compressedAgentCache struct {
+	mu       sync.Mutex
+	ttl      time.Duration // 0 时使用 defaultCompressedAgentTTL；<0 禁用缓存
+	entries  map[string]*compressedAgentEntry
+	inflight map[string]*compressedAgentCall
+}
+
+func (c *compressedAgentCache) effectiveTTLLocked() time.Duration {
+	if c.ttl == 0 {
+		return defaultCompressedAgentTTL
+	}
+	return c.ttl
+}
+
+func (c *compressedAgentCache) evict(key string, target *compressedAgentEntry) {
+	c.mu.Lock()
+	if c.entries[key] == target {
+		delete(c.entries, key)
+	}
+	c.mu.Unlock()
+}
+
+func (c *compressedAgentCache) get(key string) ([]byte, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.entries[key]
+	if !ok {
+		return nil, false
+	}
+	data := e.data
+	if ttl := c.effectiveTTLLocked(); ttl > 0 {
+		if e.timer != nil {
+			e.timer.Stop()
+		}
+		// 替换新指针，避免恰好已触发且正等锁的旧 timer 回调误删刚续期的缓存项。
+		ne := &compressedAgentEntry{data: data}
+		ne.timer = time.AfterFunc(ttl, func() { c.evict(key, ne) })
+		c.entries[key] = ne
+	}
+	return data, true
+}
+
+func (c *compressedAgentCache) getOrCompute(key string, compute func() []byte) []byte {
+	c.mu.Lock()
+	if e, ok := c.entries[key]; ok {
+		data := e.data
+		if ttl := c.effectiveTTLLocked(); ttl > 0 {
+			if e.timer != nil {
+				e.timer.Stop()
+			}
+			ne := &compressedAgentEntry{data: data}
+			ne.timer = time.AfterFunc(ttl, func() { c.evict(key, ne) })
+			c.entries[key] = ne
+		}
+		c.mu.Unlock()
+		return data
+	}
+	if call, ok := c.inflight[key]; ok {
+		c.mu.Unlock()
+		<-call.done
+		return call.data
+	}
+	if c.inflight == nil {
+		c.inflight = map[string]*compressedAgentCall{}
+	}
+	call := &compressedAgentCall{done: make(chan struct{})}
+	c.inflight[key] = call
+	c.mu.Unlock()
+
+	var data []byte
+	defer func() {
+		call.data = data
+		c.mu.Lock()
+		delete(c.inflight, key)
+		if len(data) > 0 {
+			if ttl := c.effectiveTTLLocked(); ttl > 0 {
+				if c.entries == nil {
+					c.entries = map[string]*compressedAgentEntry{}
+				}
+				if old, ok := c.entries[key]; ok && old.timer != nil {
+					old.timer.Stop()
+				}
+				ne := &compressedAgentEntry{data: data}
+				ne.timer = time.AfterFunc(ttl, func() { c.evict(key, ne) })
+				c.entries[key] = ne
+			}
+		}
+		c.mu.Unlock()
+		close(call.done)
+	}()
+	data = compute()
+	return data
+}
+
+// compressedAgent 各架构 agent 压缩后的短期缓存（按 arch|sha|alg 去重，并发单飞，空闲 10 分钟后自动释放）。
+var compressedAgent compressedAgentCache
+
+func compressAlgMeta(alg string) (ext, label string, ok bool) {
 	switch alg {
 	case "zstd":
-		key := arch + "|" + sha + "|zstd"
-		if v, ok := compressedAgent.Load(key); ok {
-			return v.([]byte), ".zst", "，已压缩（zstd）"
-		}
-		enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedBestCompression))
-		if err == nil {
-			b := enc.EncodeAll(data, make([]byte, 0, len(data)/3))
-			enc.Close()
-			if len(b) > 0 && len(b) < len(data) {
-				compressedAgent.Store(key, b)
-				return b, ".zst", "，已压缩（zstd）"
-			}
-		}
-		return data, "", ""
+		return ".zst", "，已压缩（zstd）", true
 	case "gzip":
-		key := arch + "|" + sha + "|gzip"
-		if v, ok := compressedAgent.Load(key); ok {
-			return v.([]byte), ".gz", "，已压缩"
-		}
-		var buf bytes.Buffer
-		zw, err := gzip.NewWriterLevel(&buf, gzip.DefaultCompression)
-		if err == nil {
-			_, _ = zw.Write(data)
-			if zw.Close() == nil && buf.Len() > 0 && buf.Len() < len(data) {
-				b := buf.Bytes()
-				compressedAgent.Store(key, b)
-				return b, ".gz", "，已压缩"
-			}
-		}
-		return data, "", ""
+		return ".gz", "，已压缩", true
 	default:
+		return "", "", false
+	}
+}
+
+func compressStream(alg string, r io.Reader, rawSize int64) []byte {
+	switch alg {
+	case "zstd":
+		var buf bytes.Buffer
+		if rawSize > 0 {
+			buf.Grow(int(min(rawSize/3, 16<<20)))
+		}
+		// 单并发编码器流式压缩：避免默认按核数分配多份大窗口哈希表导致瞬时内存暴涨。
+		enc, err := zstd.NewWriter(&buf, zstd.WithEncoderLevel(zstd.SpeedBestCompression), zstd.WithEncoderConcurrency(1))
+		if err != nil {
+			return nil
+		}
+		_, copyErr := io.Copy(enc, r)
+		closeErr := enc.Close()
+		if copyErr == nil && closeErr == nil && buf.Len() > 0 && (rawSize <= 0 || int64(buf.Len()) < rawSize) {
+			return buf.Bytes()
+		}
+		return nil
+	case "gzip":
+		var buf bytes.Buffer
+		if rawSize > 0 {
+			buf.Grow(int(min(rawSize/2, 16<<20)))
+		}
+		zw, err := gzip.NewWriterLevel(&buf, gzip.DefaultCompression)
+		if err != nil {
+			return nil
+		}
+		_, copyErr := io.Copy(zw, r)
+		closeErr := zw.Close()
+		if copyErr == nil && closeErr == nil && buf.Len() > 0 && (rawSize <= 0 || int64(buf.Len()) < rawSize) {
+			return buf.Bytes()
+		}
+		return nil
+	default:
+		return nil
+	}
+}
+
+func compressAgent(arch, sha, alg string, data []byte) (out []byte, ext, label string) {
+	ext, label, ok := compressAlgMeta(alg)
+	if !ok {
 		return data, "", ""
 	}
+	key := arch + "|" + sha + "|" + alg
+	b := compressedAgent.getOrCompute(key, func() []byte {
+		return compressStream(alg, bytes.NewReader(data), int64(len(data)))
+	})
+	if len(b) > 0 && len(b) < len(data) {
+		return b, ext, label
+	}
+	return data, "", ""
+}
+
+// prepareAgentUploadPayload 按需准备待上传的 agent 载荷：
+// 优先命中压缩缓存或直接流式读取 agentbin.Open 压缩，全程无需先将 20+ MB 原始二进制整包拷进堆里。
+func prepareAgentUploadPayload(arch string, meta *agentbin.Meta, alg string) (data []byte, ext, label string, actual *agentbin.Meta, err error) {
+	actual = meta
+	if cExt, cLabel, ok := compressAlgMeta(alg); ok {
+		key := arch + "|" + meta.SHA256 + "|" + alg
+		if cached, hit := compressedAgent.get(key); hit {
+			return cached, cExt, cLabel, meta, nil
+		}
+		rc, openMeta, openErr := agentbin.Open(arch)
+		if openErr != nil {
+			return nil, "", "", nil, openErr
+		}
+		actual = openMeta
+		realKey := arch + "|" + openMeta.SHA256 + "|" + alg
+		var closed bool
+		closeRC := func() {
+			if !closed {
+				closed = true
+				rc.Close()
+			}
+		}
+		defer closeRC()
+		b := compressedAgent.getOrCompute(realKey, func() []byte {
+			defer closeRC()
+			return compressStream(alg, rc, openMeta.Size)
+		})
+		if len(b) > 0 && (openMeta.Size <= 0 || int64(len(b)) < openMeta.Size) {
+			return b, cExt, cLabel, openMeta, nil
+		}
+	}
+	// 无压缩工具或压缩后未变小：仅在本次上传期间按需读取原始字节，不放入常驻缓存。
+	rc, openMeta, openErr := agentbin.Open(arch)
+	if openErr != nil {
+		return nil, "", "", nil, openErr
+	}
+	defer rc.Close()
+	raw, readErr := io.ReadAll(rc)
+	if readErr != nil {
+		return nil, "", "", nil, readErr
+	}
+	return raw, "", "", openMeta, nil
 }
 
 // ensureAgent 确认服务器上有这个版本的 agent，没有就上传。agent 内容不随应用版本变化（只在 agent 代码改了时才重新上传），
@@ -802,10 +987,10 @@ func (e *Engine) ensureAgent(s *session) error {
 	sums := map[string]string{}
 	sizes := map[string]int64{}
 	for _, arch := range []string{"amd64", "arm64"} {
-		if b, err := agentbin.Get(arch); err == nil {
-			paths[arch] = s.ferryDir + "/ferry-agent-" + b.SHA256[:12]
-			sums[arch] = b.SHA256
-			sizes[arch] = int64(len(b.Data))
+		if m, err := agentbin.Stat(arch); err == nil {
+			paths[arch] = s.ferryDir + "/ferry-agent-" + m.SHA256[:12]
+			sums[arch] = m.SHA256
+			sizes[arch] = m.Size
 		}
 	}
 	// 以前完整核对过这个 agent（同一台服务器、同一组件目录、同一个 sha 和大小）：
@@ -824,21 +1009,7 @@ func (e *Engine) ensureAgent(s *session) error {
 	if s.passwordSudo() {
 		prefix = ""
 	}
-	check := fmt.Sprintf(`uname -m; command -v zstd >/dev/null 2>&1 && echo has-zstd || { command -v gzip >/dev/null 2>&1 && echo has-gzip || echo no-compress; }; `+
-		`unsafe=0; d=%[1]s; while [ -n "$d" ] && [ "$d" != / ]; do if [ -L "$d" ]; then echo "unsafe $d symlink symlink"; unsafe=1; elif [ -e "$d" ]; then `+
-		`u=$(stat -c %%u "$d" 2>/dev/null) || u=; m=$(stat -c %%a "$d" 2>/dev/null) || m=; `+
-		`if [ -z "$u" ] || [ -z "$m" ] || [ "$u" != 0 ] || [ $((0$m & 022)) -ne 0 ]; then echo "unsafe $d ${u:-?} ${m:-?}"; unsafe=1; fi; fi; d=$(dirname "$d"); done; `+
-		`case "$(uname -m)" in x86_64|amd64) arch=amd64; a=%[2]s; want=%[3]s; size=%[4]d;; aarch64|arm64) arch=arm64; a=%[5]s; want=%[6]s; size=%[7]d;; *) arch=;; esac; `+
-		`if [ "$unsafe" = 0 ] && [ -n "$arch" ]; then `+
-		`if [ %[8]d = 1 ] && [ %[9]s = "$want" ] && [ %[10]s = "$arch" ] && [ %[11]d = "$size" ] && [ -f "$a" ] && [ -x "$a" ] && [ ! -L "$a" ] `+
-		`&& au=$(stat -c %%u "$a" 2>/dev/null) && am=$(stat -c %%a "$a" 2>/dev/null) && asz=$(stat -c %%s "$a" 2>/dev/null) `+
-		`&& [ "$au" = 0 ] && [ $((0$am & 022)) -eq 0 ] && [ "$asz" = "$size" ]; then `+
-		`echo @@agent; echo trusted; `+
-		`else actual=$(sha256sum < "$a" 2>/dev/null) && [ "${actual%%%% *}" = "$want" ] || exit 0; echo @@agent; `+
-		`t0=$(date +%%s%%N); %[12]s"$a" version 2>/dev/null; t1=$(date +%%s%%N); echo; echo "@@took $t0 $t1"; fi; fi`,
-		shQuote(s.ferryDir), shQuote(paths["amd64"]), shQuote(sums["amd64"]), sizes["amd64"],
-		shQuote(paths["arm64"]), shQuote(sums["arm64"]), sizes["arm64"],
-		trustFlag, shQuote(trust.SHA), shQuote(trust.Arch), trust.Size, prefix)
+	check := buildEnsureAgentCheckScript(s.ferryDir, paths, sums, sizes, trustFlag, trust, prefix)
 	var out string
 	var res remote.RunResult
 	var err error
@@ -863,7 +1034,7 @@ func (e *Engine) ensureAgent(s *session) error {
 	for _, l := range strings.Split(head, "\n") {
 		if f := strings.Fields(l); len(f) == 4 && f[0] == "unsafe" {
 			return fmt.Errorf("服务器上存放 ferry 组件的目录不安全：%s 的属主 uid 是 %s、权限 %s。agent 以 root 运行，ferryDir（%s）及其上级必须归 root 且其他用户不可写\n"+
-				"修复：在服务器上执行 chown root:root %s && chmod go-w %s，或在配置里给这台服务器换一个 ferryDir", f[1], f[2], f[3], s.ferryDir, f[1], f[1])
+				"修复：在服务器上执行 chown root:root %s && chmod go-w %s（并清理目录内非 root 属主或符号链接的 ferry-agent-* 文件），或在配置里给这台服务器换一个 ferryDir", f[1], f[2], f[3], s.ferryDir, f[1], f[1])
 		}
 	}
 	lines := strings.Fields(head)
@@ -887,11 +1058,11 @@ func (e *Engine) ensureAgent(s *session) error {
 			alg = "gzip"
 		}
 	}
-	bin, err := agentbin.Get(s.arch)
+	meta, err := agentbin.Stat(s.arch)
 	if err != nil {
 		return err
 	}
-	s.agent = s.ferryDir + "/ferry-agent-" + bin.SHA256[:12]
+	s.agent = s.ferryDir + "/ferry-agent-" + meta.SHA256[:12]
 	if strings.HasPrefix(strings.TrimSpace(version), "trusted") {
 		// 上次完整核对过这个 agent：这次只核对了属主、权限和大小，不再读十几 MB 算 sha256
 		return nil
@@ -899,9 +1070,9 @@ func (e *Engine) ensureAgent(s *session) error {
 	if version != "" {
 		version, took, _ := strings.Cut(version, "@@took ")
 		e.warnSlowSudo(s.conn, took)
-		if agentVersionOK(version, bin.SHA256) {
+		if agentVersionOK(version, meta.SHA256) {
 			if trustPath != "" {
-				saveAgentTrust(trustPath, agentTrust{SHA: bin.SHA256, Arch: s.arch, Size: int64(len(bin.Data))})
+				saveAgentTrust(trustPath, agentTrust{SHA: meta.SHA256, Arch: s.arch, Size: meta.Size})
 			}
 			return nil
 		}
@@ -909,9 +1080,16 @@ func (e *Engine) ensureAgent(s *session) error {
 	if e.DisableAgentInstall {
 		return errors.New("服务器组件需要由用户在 Ferry 中安装或更新，AI 工具不会自动安装")
 	}
-	data, ext, compLabel := compressAgent(s.arch, bin.SHA256, alg, bin.Data)
+	data, ext, compLabel, uploadMeta, err := prepareAgentUploadPayload(s.arch, meta, alg)
+	if err != nil {
+		return err
+	}
+	if uploadMeta.SHA256 != meta.SHA256 {
+		meta = uploadMeta
+		s.agent = s.ferryDir + "/ferry-agent-" + meta.SHA256[:12]
+	}
 	e.Rep.Info("首次连接这个版本：上传 ferry 的服务器端组件 agent（linux/%s，%s%s），之后不再重复上传", s.arch, humanBytes(int64(len(data))), compLabel)
-	stageDir, remotePath, stageKey, err := e.uploadAgent(s, bin.SHA256, data, ext)
+	stageDir, remotePath, stageKey, err := e.uploadAgent(s, meta.SHA256, data, ext)
 	if err != nil {
 		if stageDir == "" && remotePath != "" {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -942,9 +1120,19 @@ func (e *Engine) ensureAgent(s *session) error {
 		"cd %[1]s; ls -t ferry-agent-???????????? 2>/dev/null | tail -n +4 | while IFS= read -r old; do "+
 		"if [ \"$old\" != %[5]s ]; then rm -f -- \"$old\"; fi; done || true; "+
 		"echo @@version; t0=$(date +%%s%%N); %[2]s version; t1=$(date +%%s%%N); echo; echo \"@@took $t0 $t1\"",
-		shQuote(s.ferryDir), shQuote(s.agent), unpack, shQuote(bin.SHA256), shQuote(filepath.Base(s.agent)), cleanCmd)
+		shQuote(s.ferryDir), shQuote(s.agent), unpack, shQuote(meta.SHA256), shQuote(filepath.Base(s.agent)), cleanCmd)
 	installOut, res, err := s.outputPriv(e.ctx(), "sh -c "+shQuote(script))
 	if err != nil || res.Code != 0 {
+		if shouldClearAgentStageOnInstallErr(e.ctx(), s.c, err) {
+			if stageKey != "" {
+				clearAgentStageIf(stageKey, stageDir)
+			}
+			if s.c != nil && s.c.Alive() && (stageDir != "" || remotePath != "") {
+				cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_, _ = s.c.RunContext(cctx, cleanCmd, nil, nil)
+				cancel()
+			}
+		}
 		var policyErr *remote.SudoError
 		if err != nil && (s.passwordSudo() || errors.As(err, &policyErr)) {
 			return err
@@ -952,21 +1140,59 @@ func (e *Engine) ensureAgent(s *session) error {
 		return fmt.Errorf("安装 agent 失败：%v %s", err, strings.TrimSpace(res.Stderr))
 	}
 	if stageKey != "" {
-		clearAgentStage(stageKey)
+		clearAgentStageIf(stageKey, stageDir)
 	}
 	ver, took, ok := parseInstalledAgentOutput(installOut)
 	if ok {
 		e.warnSlowSudo(s.conn, took)
 	}
-	if !ok || !agentVersionOK(ver, bin.SHA256) {
-		if err := s.agentOK(bin.SHA256); err != nil {
+	if !ok || !agentVersionOK(ver, meta.SHA256) {
+		if err := s.agentOK(meta.SHA256); err != nil {
 			return err
 		}
 	}
 	if trustPath != "" {
-		saveAgentTrust(trustPath, agentTrust{SHA: bin.SHA256, Arch: s.arch, Size: int64(len(bin.Data))})
+		saveAgentTrust(trustPath, agentTrust{SHA: meta.SHA256, Arch: s.arch, Size: meta.Size})
 	}
 	return nil
+}
+
+// buildEnsureAgentCheckScript 构造一次往返检查服务器架构、目录安全与既有 agent 文件的 POSIX sh 脚本。
+// 在进入 trusted 快速路径和 SHA-256 回退路径前，均强制校验目标文件为非符号链接的常规可执行文件、归 root 且组/他人不可写。
+func buildEnsureAgentCheckScript(ferryDir string, paths, sums map[string]string, sizes map[string]int64, trustFlag int, trust agentTrust, prefix string) string {
+	return fmt.Sprintf(`uname -m; command -v zstd >/dev/null 2>&1 && echo has-zstd || { command -v gzip >/dev/null 2>&1 && echo has-gzip || echo no-compress; }; `+
+		`unsafe=0; d=%[1]s; while [ -n "$d" ] && [ "$d" != / ]; do if [ -L "$d" ]; then echo "unsafe $d symlink symlink"; unsafe=1; elif [ -e "$d" ]; then `+
+		`u=$(stat -c %%u "$d" 2>/dev/null) || u=; m=$(stat -c %%a "$d" 2>/dev/null) || m=; `+
+		`if [ -z "$u" ] || [ -z "$m" ] || [ "$u" != 0 ] || [ $((0$m & 022)) -ne 0 ]; then echo "unsafe $d ${u:-?} ${m:-?}"; unsafe=1; fi; fi; d=$(dirname "$d"); done; `+
+		`case "$(uname -m)" in x86_64|amd64) arch=amd64; a=%[2]s; want=%[3]s; size=%[4]d;; aarch64|arm64) arch=arm64; a=%[5]s; want=%[6]s; size=%[7]d;; *) arch=;; esac; `+
+		`if [ "$unsafe" = 0 ] && [ -n "$arch" ] && [ -f "$a" ] && [ -x "$a" ] && [ ! -L "$a" ] `+
+		`&& au=$(stat -c %%u "$a" 2>/dev/null) && am=$(stat -c %%a "$a" 2>/dev/null) `+
+		`&& [ -n "$au" ] && [ -n "$am" ] && [ "$au" = 0 ] && [ $((0$am & 022)) -eq 0 ]; then `+
+		`if [ %[8]d = 1 ] && [ %[9]s = "$want" ] && [ %[10]s = "$arch" ] && [ %[11]d = "$size" ] `+
+		`&& asz=$(stat -c %%s "$a" 2>/dev/null) && [ "$asz" = "$size" ]; then `+
+		`echo @@agent; echo trusted; `+
+		`else actual=$(sha256sum < "$a" 2>/dev/null) && [ "${actual%%%% *}" = "$want" ] || exit 0; echo @@agent; `+
+		`t0=$(date +%%s%%N); %[12]s"$a" version 2>/dev/null; t1=$(date +%%s%%N); echo; echo "@@took $t0 $t1"; fi; fi`,
+		shQuote(ferryDir), shQuote(paths["amd64"]), shQuote(sums["amd64"]), sizes["amd64"],
+		shQuote(paths["arm64"]), shQuote(sums["arm64"]), sizes["arm64"],
+		trustFlag, shQuote(trust.SHA), shQuote(trust.Arch), trust.Size, prefix)
+}
+
+// shouldClearAgentStageOnInstallErr 判断安装/解压/校验失败时是否应立即清理损坏的暂存缓存：
+// 凭据待补（NeedError / SudoError）、用户取消或连接断开时保留续传缓存；其余（解压失败、SHA-256 不匹配等）必须清理避免死循环复用损坏包。
+func shouldClearAgentStageOnInstallErr(ctx context.Context, c *remote.Client, err error) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	if err != nil {
+		if isPrivilegeError(err) || errors.Is(err, remote.ErrCanceled) || errors.Is(err, ErrCanceled) || remote.ConnLost(err) {
+			return false
+		}
+	}
+	if c != nil && !c.Alive() {
+		return false
+	}
+	return true
 }
 
 func (s *session) agentCommand(cmd string) string {

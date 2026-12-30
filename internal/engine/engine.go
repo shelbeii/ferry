@@ -28,7 +28,6 @@ import (
 	"github.com/captain/ferry/internal/proto"
 	"github.com/captain/ferry/internal/remote"
 	"github.com/captain/ferry/internal/safe"
-	"github.com/captain/ferry/internal/secret"
 	"github.com/captain/ferry/internal/zipx"
 )
 
@@ -1052,15 +1051,106 @@ func orStable(series string) string {
 	return series
 }
 
+var (
+	nginxDownloadFunc = nginxrt.Download
+	nginxCacheLocksMu sync.Mutex
+	nginxCacheLocks   = map[string]chan struct{}{}
+)
+
+func lockNginxCache(ctx context.Context, dir string) (func(), error) {
+	key := filepath.Clean(dir)
+	if abs, err := filepath.Abs(key); err == nil {
+		key = filepath.Clean(abs)
+	}
+	if real, err := filepath.EvalSymlinks(key); err == nil {
+		key = filepath.Clean(real)
+	}
+	if runtime.GOOS == "windows" {
+		key = strings.ToLower(key)
+	}
+	nginxCacheLocksMu.Lock()
+	ch := nginxCacheLocks[key]
+	if ch == nil {
+		ch = make(chan struct{}, 1)
+		nginxCacheLocks[key] = ch
+	}
+	nginxCacheLocksMu.Unlock()
+	select {
+	case ch <- struct{}{}:
+		return func() { <-ch }, nil
+	case <-ctx.Done():
+		return nil, remote.ErrCanceled
+	}
+}
+
+func writeNginxMetaAtomic(dir string, m *nginxrt.Meta) error {
+	b, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".nginx-meta-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(b); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if runtime.GOOS != "windows" {
+		if err := tmp.Chmod(0o644); err != nil {
+			_ = tmp.Close()
+			return err
+		}
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, filepath.Join(dir, m.ID+".json")); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func nginxLinkRequired(p *targetPlan, link string) bool {
+	for _, it := range p.items {
+		if it.spec.RuntimeNginx == link && (it.spec.HTTPS == nil ||
+			it.app.Service.ZeroDowntime != nil && it.app.Service.ZeroDowntime.Listen != "") {
+			return true
+		}
+	}
+	return false
+}
+
 // installNginx 安装部署根目录下还没有的 nginx：本机库里没有就下载，上传后由 agent 校验、放好、更新链接。
 func (e *Engine) installNginx(p *targetPlan) error {
+	return e.installNginxWithPrefetch(p, nil)
+}
+
+func (e *Engine) installNginxWithPrefetch(p *targetPlan, prefetchedErr map[string]error) error {
+	arch := nginxrt.ArchOf(p.s.arch)
 	for _, l := range p.needNginx {
-		if err := e.installNginxLink(p, l); err != nil {
-			for _, it := range p.items {
-				if it.spec.RuntimeNginx == l && (it.spec.HTTPS == nil ||
-					it.app.Service.ZeroDowntime != nil && it.app.Service.ZeroDowntime.Listen != "") {
-					return err
-				}
+		series := strings.TrimPrefix(strings.TrimPrefix(l, "nginx"), "-")
+		var err error
+		if ferr := prefetchedErr[series+"|"+arch]; ferr != nil {
+			err = ferr
+		} else {
+			err = e.installNginxLink(p, l)
+		}
+		if err != nil {
+			if nginxLinkRequired(p, l) {
+				return err
 			}
 			e.Rep.Warn("%s 的 HTTPS nginx 安装失败，继续部署应用：%v", p.t.Name, err)
 		}
@@ -1070,8 +1160,15 @@ func (e *Engine) installNginx(p *targetPlan) error {
 
 func (e *Engine) nginxPackage(series, arch string) (*nginxrt.Meta, error) {
 	dir := e.Settings.NginxDir()
-	m := nginxrt.Find(dir, series, arch)
-	if m != nil {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, fmt.Errorf("创建 nginx 缓存目录失败：%w", err)
+	}
+	unlock, err := lockNginxCache(e.ctx(), dir)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	if m := nginxrt.Find(dir, series, arch); m != nil {
 		return m, nil
 	}
 	src := e.Settings.Runtime.NginxSource
@@ -1079,10 +1176,16 @@ func (e *Engine) nginxPackage(series, arch string) (*nginxrt.Meta, error) {
 		src = nginxrt.DefaultSource
 	}
 	e.Rep.Step("下载 nginx %s（linux/%s，%s）", orStable(series), arch, src)
-	var err error
-	m, err = nginxrt.Download(e.ctx(), src, series, arch, dir, func(done, total int64) { e.Rep.Progress("nginx", done, total) })
+	// 直接传入最终缓存目录 dir，复用 nginxrt.Download 内置的跨进程 flock + 原子二进制落盘 + 原子元数据写入，
+	// 避免绕过 .nginxrt.lock 做无锁改名和重复写元数据（锁序恒为 nginxCacheLocks -> nginxrt.lockDir，无死锁）。
+	m, err := nginxDownloadFunc(e.ctx(), src, series, arch, dir, func(done, total int64) { e.Rep.Progress("nginx", done, total) })
 	if err != nil {
 		return nil, fmt.Errorf("下载 nginx 失败：%w（可以在设置 → 运行环境里换下载源，或手动导入下载好的 nginx）", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, m.ID+".json")); os.IsNotExist(err) {
+		if err := writeNginxMetaAtomic(dir, m); err != nil {
+			return nil, fmt.Errorf("写入 nginx 缓存元数据失败：%w", err)
+		}
 	}
 	e.Rep.Info("已下载 nginx %s（%s），存放在 %s", m.Version, humanBytes(m.Size), dir)
 	return m, nil
@@ -1191,13 +1294,7 @@ func (e *Engine) runBuilds(t *config.Target, apps []*config.App, items []*item, 
 		OnWait:  func(lock string) { e.Rep.Warn("另一个构建正在使用构建锁 %s，排队等待……", lock) },
 		Ctx:     e.Ctx,
 	}
-	runner.OmitEnv = []string{ageIdentityEnv, "FERRY_SSH_KEY", "FERRY_SECRET_VALUE", "FERRY_NOTIFY", "FERRY_NOTIFY_SECRET"}
-	runner.OmitEnvPrefixes = []string{"FERRY_PASSWORD_", "FERRY_SSH_KEY_", "FERRY_PASSPHRASE_", "FERRY_SUDO_", "FERRY_DNS_", "FERRY_SECRET_"}
-	for _, app := range e.File.Apps {
-		for _, ref := range app.Service.Secrets {
-			runner.OmitEnv = append(runner.OmitEnv, secret.AppEnv(app.Name, ref.Name))
-		}
-	}
+	runner.OmitEnv, runner.OmitEnvPrefixes = e.buildOmitEnv()
 	targetSig := buildStepsSignature(steps)
 	var latestStart time.Time
 	for _, st := range steps {

@@ -2,7 +2,9 @@ package engine
 
 import (
 	"fmt"
+	"net"
 	"path"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -12,6 +14,67 @@ import (
 	"github.com/captain/ferry/internal/config"
 	"github.com/captain/ferry/internal/proto"
 )
+
+var (
+	reExpandedDockerNetwork = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]*$`)
+	reExpandedDockerHost    = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+)
+
+func validateExpandedDockerImage(image string) error {
+	if image == "" {
+		return nil
+	}
+	if strings.ContainsAny(image, " \t\r\n\x00") || strings.HasPrefix(image, "-") {
+		return fmt.Errorf("%q 不能包含空白、控制字符或以 - 开头", image)
+	}
+	return nil
+}
+
+func validateExpandedDockerNetwork(netName string, portCount int) error {
+	if netName == "" {
+		return nil
+	}
+	if strings.ContainsAny(netName, " \t\r\n\x00") || !reExpandedDockerNetwork.MatchString(netName) {
+		return fmt.Errorf("%q 无效", netName)
+	}
+	if strings.EqualFold(netName, "host") && portCount > 0 {
+		return fmt.Errorf("docker.network: host 时不能同时设置 docker.ports")
+	}
+	return nil
+}
+
+func validateExpandedDockerUser(user string) error {
+	if user == "" {
+		return nil
+	}
+	if strings.ContainsAny(user, " \t\r\n\x00") || strings.HasPrefix(user, "-") {
+		return fmt.Errorf("%q 不能包含空白、控制字符或以 - 开头", user)
+	}
+	return nil
+}
+
+func validateExpandedDockerExtraHost(h string) error {
+	if strings.ContainsAny(h, " \t\r\n\x00") {
+		return fmt.Errorf("%q 要写成 主机名:IP 或 主机名:host-gateway", h)
+	}
+	host, target, ok := strings.Cut(h, ":")
+	if !ok || host == "" || target == "" || strings.HasPrefix(host, "-") ||
+		!reExpandedDockerHost.MatchString(host) ||
+		(target != "host-gateway" && net.ParseIP(target) == nil) {
+		return fmt.Errorf("%q 要写成 主机名:IP 或 主机名:host-gateway", h)
+	}
+	return nil
+}
+
+func validateExpandedDockerEnvFile(ef string) error {
+	if strings.TrimSpace(ef) == "" || strings.ContainsAny(ef, "\r\n\x00") {
+		return fmt.Errorf("type: docker 的 service.envFile（%q）无效", ef)
+	}
+	if strings.HasPrefix(strings.TrimSpace(ef), "-") {
+		return fmt.Errorf("type: docker 的 service.envFile（%q）传给 docker run --env-file，不支持 - 前缀；文件必须存在，敏感变量请改用 service.secrets", ef)
+	}
+	return nil
+}
 
 // dockerSpecFromApp 展开并组装 type: docker 的 AppSpec.Docker 字段。
 func dockerSpecFromApp(a *config.App, sc *config.Scope) (*proto.DockerSpec, error) {
@@ -24,9 +87,15 @@ func dockerSpecFromApp(a *config.App, sc *config.Scope) (*proto.DockerSpec, erro
 	if err != nil {
 		return nil, wrap("image", err)
 	}
+	if err := validateExpandedDockerImage(image); err != nil {
+		return nil, wrap("image", err)
+	}
 	platform, err := sc.Expand(d.Platform)
 	if err != nil {
 		return nil, wrap("platform", err)
+	}
+	if strings.ContainsAny(platform, "\r\n\x00") {
+		return nil, wrap("platform", fmt.Errorf("格式无效（当前 %q）", platform))
 	}
 	platform = strings.TrimSpace(platform)
 	if err := config.ValidateDockerPlatform(platform); err != nil {
@@ -36,23 +105,43 @@ func dockerSpecFromApp(a *config.App, sc *config.Scope) (*proto.DockerSpec, erro
 	if err != nil {
 		return nil, wrap("network", err)
 	}
+	if err := validateExpandedDockerNetwork(netName, len(d.Ports)); err != nil {
+		return nil, wrap("network", err)
+	}
 	user, err := sc.Expand(d.User)
 	if err != nil {
 		return nil, wrap("user", err)
+	}
+	if err := validateExpandedDockerUser(user); err != nil {
+		return nil, wrap("user", err)
+	}
+	extraHosts, err := sc.ExpandAll(d.ExtraHosts)
+	if err != nil {
+		return nil, wrap("extraHosts", err)
+	}
+	for i, h := range extraHosts {
+		if err := validateExpandedDockerExtraHost(h); err != nil {
+			return nil, wrap(fmt.Sprintf("extraHosts[%d]", i), err)
+		}
 	}
 	envFiles, err := sc.ExpandAll(a.Service.EnvFile)
 	if err != nil {
 		return nil, fmt.Errorf("%s service.envFile：%w", a.Name, err)
 	}
+	for i, ef := range envFiles {
+		if err := validateExpandedDockerEnvFile(ef); err != nil {
+			return nil, fmt.Errorf("%s service.envFile[%d]：%w", a.Name, i, err)
+		}
+	}
 	spec := &proto.DockerSpec{
 		Container:      a.ContainerName(),
-		Image:          strings.TrimSpace(image),
+		Image:          image,
 		Platform:       platform,
 		Transfer:       d.TransferOr(),
 		Pull:           d.PullOr(),
 		EnvFiles:       envFiles,
-		Network:        strings.TrimSpace(netName),
-		User:           strings.TrimSpace(user),
+		Network:        netName,
+		User:           user,
 		StopTimeoutSec: d.StopTimeoutSec(),
 	}
 	for i, raw := range d.Ports {
@@ -99,6 +188,11 @@ func dockerUnitText(f *config.File, t *config.Target, a *config.App, sc *config.
 	if err != nil {
 		return "", wrap("service.envFile", err)
 	}
+	for i, ef := range envFiles {
+		if err := validateExpandedDockerEnvFile(ef); err != nil {
+			return "", wrap(fmt.Sprintf("service.envFile[%d]", i), err)
+		}
+	}
 	pre, err := sc.ExpandAll(svc.ExecStartPre)
 	if err != nil {
 		return "", wrap("service.execStartPre", err)
@@ -144,12 +238,23 @@ func dockerUnitText(f *config.File, t *config.Target, a *config.App, sc *config.
 	if err != nil {
 		return "", wrap("docker.network", err)
 	}
+	if err := validateExpandedDockerNetwork(netName, len(ports)); err != nil {
+		return "", wrap("docker.network", err)
+	}
 	extraHosts, err := sc.ExpandAll(d.ExtraHosts)
 	if err != nil {
 		return "", wrap("docker.extraHosts", err)
 	}
+	for i, h := range extraHosts {
+		if err := validateExpandedDockerExtraHost(h); err != nil {
+			return "", wrap(fmt.Sprintf("docker.extraHosts[%d]", i), err)
+		}
+	}
 	user, err := sc.Expand(d.User)
 	if err != nil {
+		return "", wrap("docker.user", err)
+	}
+	if err := validateExpandedDockerUser(user); err != nil {
 		return "", wrap("docker.user", err)
 	}
 	entrypoint, err := sc.ExpandAll(d.Entrypoint)

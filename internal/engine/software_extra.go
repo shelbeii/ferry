@@ -70,8 +70,9 @@ func applyExtras(pl *proto.SoftwarePlan, sets []swtpl.ExtraSet, vars swtpl.Vars)
 				pl.Env = map[string]string{}
 			}
 			for _, it := range s.Items {
-				pl.Env[it.Key] = swtpl.EnvValue(it.Value)
+				pl.Env[it.Key] = it.Value
 			}
+			pl.EnvRaw = true
 		case "args":
 			pl.Exec += s.Args()
 		default:

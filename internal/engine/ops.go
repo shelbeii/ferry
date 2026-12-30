@@ -366,13 +366,23 @@ func (e *Engine) Logs(target, app string, o LogOptions, out io.Writer, stop <-ch
 		if err := s.callData("logtail", req, &t); err != nil {
 			return err
 		}
-		if t.Stream { // diagLogs 不在应用目录下、要持续看的文件有通配符或还不存在：直接 tail
+		if t.Stream { // diagLogs 不在应用目录下、已有普通文件按断点追踪、通配符或还不存在：经安全追踪脚本读取
+			for _, l := range t.Text.Lines {
+				fmt.Fprintln(out, l)
+			}
 			fo := o
 			fo.Follow = o.Follow && t.Run.Current && o.Around == 0 && o.AroundOffset == 0 && !isGz(t.Path)
+			if t.FollowOffset > 0 && !fo.Follow {
+				return nil
+			}
 			if fo.Follow && o.Loaded != nil {
 				o.Loaded()
 			}
-			return s.streamPriv(followCmd(fo, t.Path), out, fo.Follow, stop)
+			baseDir := ""
+			if t.Run.Dir != "" && strings.HasPrefix(t.Path, t.Run.Dir+"/") {
+				baseDir = t.Run.Dir
+			}
+			return s.streamPriv(followCmdWithBaseAndOffset(fo, t.Path, baseDir, t.FollowOffset), out, fo.Follow, stop)
 		}
 		switch {
 		case (o.Around > 0 || o.AroundOffset > 0) && t.Text.First > 0: // 已知起始行号：界面据此标行号与高亮
@@ -388,46 +398,247 @@ func (e *Engine) Logs(target, app string, o LogOptions, out io.Writer, stop <-ch
 		if t.Follow == "" {
 			return nil
 		}
+		followExec, err := resolveSafeFollowCmd(t, o)
+		if err != nil {
+			return err
+		}
 		if o.Loaded != nil {
 			o.Loaded()
 		}
-		return s.streamPriv(t.Follow, out, true, stop)
+		return s.streamPriv(followExec, out, true, stop)
 	})
+}
+
+// resolveSafeFollowCmd 校验 agent 返回的 Follow 命令：放行 journalctl / docker compose / docker logs，
+// 并将旧版 agent 下发的裸 tail -c +<offset> -F 自动升级为带 safe_log/inode 复核的安全追踪脚本，绝不直接以 root 执行裸 tail -F。
+func resolveSafeFollowCmd(t proto.LogTail, o LogOptions) (string, error) {
+	cmd := strings.TrimSpace(t.Follow)
+	if strings.HasPrefix(cmd, "journalctl ") || strings.HasPrefix(cmd, "docker compose ") || strings.HasPrefix(cmd, "docker logs ") {
+		return cmd, nil
+	}
+	if offset, filePath, ok := parseLegacyTailFollow(cmd); ok {
+		fo := o
+		fo.Follow = true
+		baseDir := ""
+		if t.Run.Dir != "" && strings.HasPrefix(filePath, t.Run.Dir+"/") {
+			baseDir = t.Run.Dir
+		}
+		return followCmdWithBaseAndOffset(fo, filePath, baseDir, offset), nil
+	}
+	return "", fmt.Errorf("拒绝执行不受信任的实时日志追踪命令，请升级服务器上的 ferry-agent")
+}
+
+// parseLegacyTailFollow 解析旧版 agent 返回的 `tail -c +<offset> -F -- '<path>'` 命令。
+func parseLegacyTailFollow(cmd string) (offset int64, filePath string, ok bool) {
+	rest, found := strings.CutPrefix(cmd, "tail -c +")
+	if !found {
+		return 0, "", false
+	}
+	numStr, tailRest, found := strings.Cut(rest, " -F -- ")
+	if !found || numStr == "" {
+		return 0, "", false
+	}
+	n, err := strconv.ParseInt(numStr, 10, 64)
+	if err != nil || n <= 0 {
+		return 0, "", false
+	}
+	p, ok := unquoteSingleSh(strings.TrimSpace(tailRest))
+	if !ok || !path.IsAbs(p) || strings.ContainsAny(p, "\x00\r\n") {
+		return 0, "", false
+	}
+	return n, p, true
+}
+
+func unquoteSingleSh(s string) (string, bool) {
+	if len(s) < 2 || s[0] != '\'' || s[len(s)-1] != '\'' {
+		return "", false
+	}
+	inner := s[1 : len(s)-1]
+	var b strings.Builder
+	for i := 0; i < len(inner); i++ {
+		if inner[i] != '\'' {
+			b.WriteByte(inner[i])
+			continue
+		}
+		if i+4 <= len(inner) && inner[i:i+4] == `'\''` {
+			b.WriteByte('\'')
+			i += 3
+			continue
+		}
+		return "", false
+	}
+	return b.String(), true
 }
 
 func isGz(p string) bool { return strings.HasSuffix(strings.ToLower(p), ".gz") }
 
-// followCmd 看日志文件末尾（持续输出时跟着看）。file 有通配符时看最近修改的那个；
-// 持续输出时每 5 秒看一次有没有更新的文件（按天切分的日志到了第二天换新文件），有就换过去从头接着输出。
+func staticLogBaseDir(file string) string {
+	dir := path.Dir(file)
+	for strings.ContainsAny(dir, "*?[") {
+		parent := path.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return dir
+}
+
+func followSafeLogPreamble(baseDir string) string {
+	return "base=" + shQuote(baseDir) + `
+allowed_base=
+canon_path() {
+    [ -e "$1" ] || return 1
+    readlink -f -- "$1" 2>/dev/null || realpath -e -- "$1" 2>/dev/null
+}
+resolve_base() {
+    if [ -z "$allowed_base" ] && [ -d "$base" ]; then
+        allowed_base=$(canon_path "$base") || allowed_base=
+    fi
+}
+resolve_base
+is_secret_path() {
+    case "/$1" in
+        */.ferry-secrets.env|*/.ferry-secrets.env.tmp-*|*/.ferry-compose-runtime.env|*/.ferry-compose-runtime.env.tmp-*|*/ferry-backup.env|*/ferry-backup.env.*|*/ferry.env|*/ferry.env.*|*/backup-env/*|*/software/env/*|//etc/shadow|//etc/gshadow|//etc/sudoers|//etc/sudoers.d/*|//proc/*/environ|*/.ssh/*|*.key|*.pem|*.p12|*.pfx|*.keystore|*.jks)
+            return 0 ;;
+    esac
+    return 1
+}
+safe_log() {
+    p="$1"
+    [ -n "$p" ] || return 1
+    [ ! -L "$p" ] && [ -f "$p" ] || return 1
+    is_secret_path "$p" && return 1
+    curp="$p"
+    while [ "$curp" != "$base" ] && [ "$curp" != "/" ] && [ "$curp" != "." ]; do
+        [ ! -L "$curp" ] || return 1
+        curp=$(dirname -- "$curp")
+    done
+    resolve_base
+    [ -n "$allowed_base" ] || return 1
+    rp=$(canon_path "$p") || return 1
+    is_secret_path "$rp" && return 1
+    case "$allowed_base" in
+        /) ;;
+        *) case "$rp" in "$allowed_base"/*) ;; *) return 1 ;; esac ;;
+    esac
+    return 0
+}
+`
+}
+
+// followCmd 看日志文件末尾（持续输出时跟着看）。file 有通配符时看最近修改的安全普通文件；
+// 持续输出时使用按句柄追踪的 tail -f 并每 5 秒复核符号链接、真实路径与 inode 切换，防止 root 跟随软链越权读与子目录误展开。
 func followCmd(o LogOptions, file string) string {
+	return followCmdWithBaseAndOffset(o, file, "", 0)
+}
+
+func followCmdWithBase(o LogOptions, file, baseDir string) string {
+	return followCmdWithBaseAndOffset(o, file, baseDir, 0)
+}
+
+func followCmdWithBaseAndOffset(o LogOptions, file, baseDir string, followOffset int64) string {
+	if baseDir == "" {
+		baseDir = staticLogBaseDir(file)
+	}
+	preamble := followSafeLogPreamble(baseDir)
 	if !strings.ContainsAny(file, "*?[") {
-		cmd := fmt.Sprintf("tail -n %d", o.Lines)
-		if o.Follow {
-			cmd += " -F"
-		}
 		if isGz(file) {
-			return fmt.Sprintf("sh -c %s", shQuote(fmt.Sprintf("gzip -dc -- %s | tail -n %d", shQuote(file), o.Lines)))
+			script := preamble + fmt.Sprintf(`target=%s
+safe_log "$target" || { printf '日志文件不存在、不是普通文件或包含符号链接：%%s\n' "$target" >&2; exit 1; }
+gzip -dc -- "$target" | tail -n %d`, shQuote(file), o.Lines)
+			return "sh -c " + shQuote(script)
 		}
-		return cmd + " -- " + shQuote(file)
+		if !o.Follow {
+			script := preamble + fmt.Sprintf(`target=%s
+safe_log "$target" || { printf '日志文件不存在、不是普通文件或包含符号链接：%%s\n' "$target" >&2; exit 1; }
+tail -n %d -- "$target"`, shQuote(file), o.Lines)
+			return "sh -c " + shQuote(script)
+		}
+		initialTail := fmt.Sprintf(`tail -n %d -f -- "$target"`, o.Lines)
+		firstAppearTail := initialTail
+		elseBranch := "else\n    printf '还没有日志文件 %s，出现后自动显示\\n' \"$target\"\n"
+		if followOffset > 0 {
+			initialTail = fmt.Sprintf(`tail -c +%d -f -- "$target"`, followOffset)
+			firstAppearTail = `tail -n +1 -f -- "$target"`
+			elseBranch = ""
+		}
+		script := preamble + fmt.Sprintf(`target=%s
+cur_id=; pid=; sp=
+trap '[ -n "$sp" ] && kill "$sp" 2>/dev/null || :; [ -n "$pid" ] && kill "$pid" 2>/dev/null || :' EXIT
+trap '[ -n "$sp" ] && kill "$sp" 2>/dev/null || :; [ -n "$pid" ] && kill "$pid" 2>/dev/null || :; exit 0' INT TERM HUP
+if safe_log "$target"; then
+    cur_id=$(stat -c '%%d:%%i' -- "$target" 2>/dev/null || true)
+    %s & pid=$!
+%sfi
+while :; do
+    sleep 5 & sp=$!
+    wait "$sp" || exit 0
+    sp=
+    if safe_log "$target"; then
+        nid=$(stat -c '%%d:%%i' -- "$target" 2>/dev/null || true)
+        if [ -n "$nid" ] && [ "$nid" != "$cur_id" ]; then
+            [ -n "$pid" ] && kill "$pid" 2>/dev/null || :
+            if [ -z "$cur_id" ]; then
+                %s & pid=$!
+            else
+                tail -n +1 -f -- "$target" & pid=$!
+            fi
+            cur_id=$nid
+        fi
+    elif [ -n "$pid" ]; then
+        kill "$pid" 2>/dev/null || :
+        pid=; cur_id=
+    fi
+done`, shQuote(file), initialTail, elseBranch, firstAppearTail)
+		return "sh -c " + shQuote(script)
 	}
-	newest := "ls -1t -- " + shGlob(file) +
-		" 2>/dev/null | grep -vE '(^|/)(\\.ferry-secrets\\.env|\\.ferry-compose-runtime\\.env)(\\.tmp-[^/]*)?$' | head -n 1"
+	newestFn := fmt.Sprintf(`newest() {
+    ls -1td -- %s 2>/dev/null | while IFS= read -r cand; do
+        if safe_log "$cand"; then
+            printf '%%s\n' "$cand"
+            break
+        fi
+    done
+}
+`, shGlob(file))
 	if !o.Follow {
-		return "sh -c " + shQuote(fmt.Sprintf(`f=$(%s); [ -n "$f" ] || { printf '没有匹配 %%s 的日志文件\n' %s >&2; exit 1; }; printf '==> %%s\n' "$f"; tail -n %d -- "$f"`, newest, shQuote(file), o.Lines))
+		script := preamble + newestFn + fmt.Sprintf(`f=$(newest)
+[ -n "$f" ] || { printf '没有匹配 %%s 的日志文件\n' %s >&2; exit 1; }
+printf '==> %%s\n' "$f"
+tail -n %d -- "$f"`, shQuote(file), o.Lines)
+		return "sh -c " + shQuote(script)
 	}
-	script := fmt.Sprintf(`cur=; pid=
-trap '[ -n "$pid" ] && kill "$pid" 2>/dev/null' EXIT INT TERM HUP
-newest() { %s; }
+	script := preamble + newestFn + fmt.Sprintf(`cur=; cur_id=; pid=; sp=
+trap '[ -n "$sp" ] && kill "$sp" 2>/dev/null || :; [ -n "$pid" ] && kill "$pid" 2>/dev/null || :' EXIT
+trap '[ -n "$sp" ] && kill "$sp" 2>/dev/null || :; [ -n "$pid" ] && kill "$pid" 2>/dev/null || :; exit 0' INT TERM HUP
 cur=$(newest)
-if [ -n "$cur" ]; then printf '==> %%s\n' "$cur"; tail -n %d -F -- "$cur" & pid=$!; else printf '还没有匹配 %%s 的日志文件，出现后自动显示\n' %s; fi
-while sleep 5; do
-  f=$(newest)
-  if [ -n "$f" ] && [ "$f" != "$cur" ]; then
-    [ -n "$pid" ] && kill "$pid" 2>/dev/null
-    printf '==> 换到新的日志文件：%%s\n' "$f"
-    cur=$f; tail -n +1 -F -- "$cur" & pid=$!
-  fi
-done`, newest, o.Lines, shQuote(file))
+if [ -n "$cur" ]; then
+    cur_id=$(stat -c '%%d:%%i' -- "$cur" 2>/dev/null || true)
+    printf '==> %%s\n' "$cur"
+    tail -n %d -f -- "$cur" & pid=$!
+else
+    printf '还没有匹配 %%s 的日志文件，出现后自动显示\n' %s
+fi
+while :; do
+    sleep 5 & sp=$!
+    wait "$sp" || exit 0
+    sp=
+    f=$(newest)
+    if [ -n "$f" ]; then
+        nid=$(stat -c '%%d:%%i' -- "$f" 2>/dev/null || true)
+        if [ "$f" != "$cur" ] || { [ -n "$nid" ] && [ "$nid" != "$cur_id" ]; }; then
+            [ -n "$pid" ] && kill "$pid" 2>/dev/null || :
+            if [ "$f" != "$cur" ]; then
+                printf '==> 换到新的日志文件：%%s\n' "$f"
+            fi
+            cur=$f; cur_id=$nid; tail -n +1 -f -- "$cur" & pid=$!
+        fi
+    elif [ -n "$pid" ]; then
+        kill "$pid" 2>/dev/null || :
+        pid=; cur=; cur_id=
+    fi
+done`, o.Lines, shQuote(file))
 	return "sh -c " + shQuote(script)
 }
 
@@ -562,12 +773,9 @@ func (e *Engine) SearchLogs(target, app string, o SearchOptions) (*proto.LogSear
 		if err := s.callData("logruns", &proto.Request{Apps: specs, LogJournal: true, LogRelease: o.Release, LogRun: o.Run}, &runs); err != nil {
 			return err
 		}
-		var run *proto.LogRun
-		for i, r := range runs {
-			if (o.Release == "" && o.Run == "" && r.Current) || (o.Release != "" && r.Release == o.Release && !r.Current && (o.Run == "" || r.ID == o.Run)) {
-				run = &runs[i]
-				break
-			}
+		run, err := selectJournalSearchRun(runs, o.Release, o.Run)
+		if err != nil {
+			return err
 		}
 		ctxLines := min(max(o.Context, 0), 10)
 		cmd := journalSearchCmd(sp.Unit, run, o)
@@ -597,6 +805,27 @@ func composeSearchCmd(project, svc string, runs []proto.LogRun, o SearchOptions)
 	}
 	cmd += " -- " + shQuote(svc) + " 2>&1"
 	return appendGrepPipe(cmd, o)
+}
+
+func selectJournalSearchRun(runs []proto.LogRun, release, runID string) (*proto.LogRun, error) {
+	if release == "" && runID != "" {
+		return nil, fmt.Errorf("没有指定版本，无法定位运行记录 %s 的日志", runID)
+	}
+	for i, r := range runs {
+		if release == "" && runID == "" && r.Current {
+			return &runs[i], nil
+		}
+		if release != "" && r.Release == release && !r.Current && (runID == "" || r.ID == runID) {
+			return &runs[i], nil
+		}
+	}
+	if release != "" || runID != "" {
+		if runID != "" {
+			return nil, fmt.Errorf("没有版本 %s 以前运行的日志（%s）", release, runID)
+		}
+		return nil, fmt.Errorf("没有版本 %s 以前运行的日志", release)
+	}
+	return nil, nil
 }
 
 func journalSearchCmd(unit string, run *proto.LogRun, o SearchOptions) string {

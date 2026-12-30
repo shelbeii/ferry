@@ -19,18 +19,22 @@ func TestShGlob(t *testing.T) {
 
 func TestFollowCmd(t *testing.T) {
 	plain := followCmd(LogOptions{Lines: 100, Follow: true}, "/x/logs/app.log")
-	if plain != "tail -n 100 -F -- '/x/logs/app.log'" {
-		t.Errorf("普通文件：%s", plain)
+	if !strings.Contains(plain, "safe_log") || !strings.Contains(plain, "tail -n 100 -f") || strings.Contains(plain, " -F ") {
+		t.Errorf("普通文件实时追踪应做符号链接复核并按句柄 -f 追踪：%s", plain)
 	}
-	if gz := followCmd(LogOptions{Lines: 50}, "/x/logs/a.log.gz"); !strings.Contains(gz, "gzip -dc") {
+	plainOnce := followCmd(LogOptions{Lines: 100, Follow: false}, "/x/logs/app.log")
+	if !strings.Contains(plainOnce, "safe_log") || !strings.Contains(plainOnce, "tail -n 100 --") || strings.Contains(plainOnce, "sleep 5") {
+		t.Errorf("普通文件单次读取应做安全校验且不循环：%s", plainOnce)
+	}
+	if gz := followCmd(LogOptions{Lines: 50}, "/x/logs/a.log.gz"); !strings.Contains(gz, "gzip -dc") || !strings.Contains(gz, "safe_log") {
 		t.Errorf(".gz：%s", gz)
 	}
 	once := followCmd(LogOptions{Lines: 100}, "/x/logs/app-*.log")
-	if !strings.Contains(once, "ls -1t") || strings.Contains(once, "while sleep") {
+	if !strings.Contains(once, "ls -1td -- ") || !strings.Contains(once, "safe_log") || strings.Contains(once, "sleep 5") {
 		t.Errorf("通配符、不持续：%s", once)
 	}
 	loop := followCmd(LogOptions{Lines: 100, Follow: true}, "/x/logs/app-*.log")
-	if !strings.Contains(loop, "while sleep 5") || !strings.Contains(loop, "换到新的日志文件") {
+	if !strings.Contains(loop, "ls -1td -- ") || !strings.Contains(loop, "sleep 5 & sp=$!") || !strings.Contains(loop, "换到新的日志文件") || strings.Contains(loop, " -F ") {
 		t.Errorf("通配符、持续：%s", loop)
 	}
 }

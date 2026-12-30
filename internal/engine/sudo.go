@@ -6,9 +6,14 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
+	"time"
 
+	"github.com/captain/ferry/internal/config"
 	"github.com/captain/ferry/internal/remote"
+	"github.com/captain/ferry/internal/safe"
 	"github.com/captain/ferry/internal/secret"
+	"golang.org/x/crypto/ssh"
 )
 
 func (s *session) allowsSudo() bool {
@@ -19,13 +24,16 @@ func (s *session) passwordSudo() bool {
 	return s.allowsSudo() && s.t.SudoAuth == "password"
 }
 
-func (s *session) sudoNeed(rejected bool) *secret.NeedError {
-	t := s.t
+func sudoNeedForTarget(t *config.Target, rejected bool) *secret.NeedError {
 	return &secret.NeedError{
 		Kind: secret.KindSudo, Target: t.Name, Rejected: rejected,
 		Env: secret.SudoEnv(t.User, t.Host, t.Port), Account: secret.SudoAccount(t.User, t.Host, t.Port),
 		Prompt: fmt.Sprintf("%s@%s:%d 的 sudo 密码", t.User, t.Host, t.Port),
 	}
+}
+
+func (s *session) sudoNeed(rejected bool) *secret.NeedError {
+	return sudoNeedForTarget(s.t, rejected)
 }
 
 func (s *session) sudoPassword() (string, error) {
@@ -57,14 +65,20 @@ func (s *session) sudoPassword() (string, error) {
 	return "", need
 }
 
-func (s *session) sudoError(err error) error {
+func sudoErrorForTarget(cn *conn, t *config.Target, err error) error {
 	if errors.Is(err, remote.ErrSudoRejected) {
-		s.sudoMu.Lock()
-		s.sudoPrompted = ""
-		s.sudoMu.Unlock()
-		return s.sudoNeed(true)
+		if cn != nil {
+			cn.sudoMu.Lock()
+			cn.sudoPrompted = ""
+			cn.sudoMu.Unlock()
+		}
+		return sudoNeedForTarget(t, true)
 	}
 	return err
+}
+
+func (s *session) sudoError(err error) error {
+	return sudoErrorForTarget(s.conn, s.t, err)
 }
 
 func isPrivilegeError(err error) bool {
@@ -94,6 +108,144 @@ func (s *session) outputPriv(ctx context.Context, cmd string) (string, remote.Ru
 	return out.String(), res, err
 }
 
+var sudoFollowStopGrace = 2 * time.Second
+
+// wrapSudoFollowCmd 在 sudoAuth: password（无 PTY）下为长驻跟随命令（tail -F / journalctl -f / docker logs -f）
+// 提供可靠的生命周期绑定：保留父 stdin 为 fd 3，监听客户端关闭 stdin EOF 后向独立进程组（或子进程树）发送 SIGTERM/SIGKILL，
+// 防止关闭实时日志后远端 root 进程、OpenSSH MaxSessions 槽位与客户端等待协程持续泄漏。
+func wrapSudoFollowCmd(cmd string) string {
+	return fmt.Sprintf(`exec 3<&0
+use_pg=0
+if command -v setsid >/dev/null 2>&1; then
+  use_pg=1
+  setsid sh -c %s </dev/null 3<&- &
+else
+  sh -c %s </dev/null 3<&- &
+fi
+child=$!
+(
+  sp=
+  IFS= read -r _ <&3 2>/dev/null || :
+  exec 3<&-
+  if [ "$use_pg" = 1 ]; then
+    kill -TERM -"$child" 2>/dev/null || kill -TERM "$child" 2>/dev/null || :
+  else
+    command -v pkill >/dev/null 2>&1 && pkill -TERM -P "$child" 2>/dev/null || :
+    kill -TERM "$child" 2>/dev/null || :
+  fi
+  kill -0 -"$child" 2>/dev/null || kill -0 "$child" 2>/dev/null || exit 0
+  trap '[ -n "$sp" ] && kill "$sp" 2>/dev/null || :' EXIT
+  trap '[ -n "$sp" ] && kill "$sp" 2>/dev/null || :; exit 0' TERM
+  sleep 1 & sp=$!
+  wait "$sp" 2>/dev/null || :
+  sp=
+  if [ "$use_pg" = 1 ]; then
+    kill -KILL -"$child" 2>/dev/null || kill -KILL "$child" 2>/dev/null || :
+  else
+    command -v pkill >/dev/null 2>&1 && pkill -KILL -P "$child" 2>/dev/null || :
+    kill -KILL "$child" 2>/dev/null || :
+  fi
+) >/dev/null 2>&1 &
+watcher=$!
+exec 3<&-
+wait "$child"
+rc=$?
+kill "$watcher" 2>/dev/null || :
+wait "$watcher" 2>/dev/null || :
+exit "$rc"`, shQuote(cmd), shQuote(cmd))
+}
+
+type sudoStopWriter struct {
+	mu      sync.Mutex
+	w       io.Writer
+	stopped bool
+}
+
+func (w *sudoStopWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.stopped || w.w == nil {
+		return len(p), nil
+	}
+	return w.w.Write(p)
+}
+
+func (w *sudoStopWriter) stop() {
+	w.mu.Lock()
+	w.stopped = true
+	w.mu.Unlock()
+}
+
+func (s *session) streamSudoFollow(ctx context.Context, cmd string, out io.Writer) error {
+	p, err := s.c.StartSudoPipe(ctx, wrapSudoFollowCmd(cmd), s.sudoPassword)
+	if err != nil {
+		return err
+	}
+	sw := &sudoStopWriter{w: out}
+	var closeInOnce sync.Once
+	closeIn := func() {
+		closeInOnce.Do(func() {
+			if p.In != nil {
+				_ = p.In.Close()
+			}
+		})
+	}
+	done := make(chan error, 1)
+	safe.Go("执行 sudo 跟随流式命令", func() {
+		defer p.Close()
+		_, copyErr := io.Copy(sw, p.Out)
+		// 被跟随命令使用 </dev/null 运行，p.In 仅作为 watcher 的 EOF 停止信号；
+		// stdout 结束后无论 copyErr 是否为 nil 都立即关闭 p.In，防止远端在退出收尾阶段等待 stdin 死锁。
+		closeIn()
+		if copyErr != nil {
+			_ = p.Close()
+		}
+		werr := p.Wait()
+		if ctx.Err() != nil {
+			done <- remote.ErrCanceled
+			return
+		}
+		var exit *ssh.ExitError
+		if errors.As(werr, &exit) {
+			werr = fmt.Errorf("退出码 %d：%s", exit.ExitStatus(), strings.TrimSpace(p.Stderr()))
+		} else if werr == nil && s.c != nil {
+			s.c.MarkOK()
+		}
+		done <- errors.Join(copyErr, werr)
+	})
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		sw.stop()
+		closeIn()
+		timer := time.NewTimer(sudoFollowStopGrace)
+		select {
+		case <-done:
+			timer.Stop()
+			return remote.ErrCanceled
+		case <-timer.C:
+		}
+		_ = p.Close()
+		select {
+		case <-done:
+		case <-time.After(300 * time.Millisecond):
+			safe.Go("回收已取消的 sudo 跟随会话", func() {
+				select {
+				case <-done:
+					return
+				case <-time.After(2 * time.Second):
+				}
+				if s.c != nil && s.c.Alive() && !s.c.OKWithin(2*time.Second) {
+					_ = s.c.Ping(3 * time.Second)
+				}
+				<-done
+			})
+		}
+		return remote.ErrCanceled
+	}
+}
+
 func (s *session) streamPriv(cmd string, out io.Writer, pty bool, stop <-chan struct{}) error {
 	if s.sudo != "" && !s.allowsSudo() {
 		return &remote.SudoError{Kind: "sudo-disabled", Message: "此目标未启用 sudo，无法执行需要提权的操作"}
@@ -104,15 +256,20 @@ func (s *session) streamPriv(cmd string, out io.Writer, pty bool, stop <-chan st
 	ctx, cancel := context.WithCancel(s.e.ctx())
 	defer cancel()
 	if stop != nil {
-		go func() {
+		safe.Go("监听 sudo 流式取消", func() {
 			select {
 			case <-stop:
 				cancel()
 			case <-ctx.Done():
 			}
-		}()
+		})
 	}
-	err := s.c.StreamSudo(ctx, cmd, out, s.sudoPassword)
+	var err error
+	if pty {
+		err = s.streamSudoFollow(ctx, cmd, out)
+	} else {
+		err = s.c.StreamSudo(ctx, cmd, out, s.sudoPassword)
+	}
 	if errors.Is(err, remote.ErrCanceled) && stop != nil {
 		select {
 		case <-stop:

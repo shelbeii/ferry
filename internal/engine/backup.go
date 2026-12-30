@@ -170,14 +170,9 @@ func (e *Engine) backupItems(t *config.Target) ([]proto.BackupItem, error) {
 			it.EnvFiles = append(it.EnvFiles, ex(p))
 		}
 		it.Command, it.Restore = ex(b.Command), ex(b.Restore)
+		var rawUploadPrefix string
 		if u := b.Upload; u != nil && u.S3 != nil {
-			prefix := ex(u.S3.Prefix)
-			if prefix == "" {
-				prefix = "ferry/" + e.File.Project + "/" + t.Name + "/"
-			}
-			if !strings.HasSuffix(prefix, "/") {
-				prefix += "/"
-			}
+			rawUploadPrefix = ex(u.S3.Prefix)
 			keep := u.Keep
 			if keep <= 0 {
 				keep = b.KeepN()
@@ -192,7 +187,7 @@ func (e *Engine) backupItems(t *config.Target) ([]proto.BackupItem, error) {
 				Endpoint:   ex(u.S3.Endpoint),
 				Bucket:     ex(u.S3.Bucket),
 				Region:     ex(u.S3.Region),
-				Prefix:     prefix,
+				Prefix:     rawUploadPrefix,
 				PathStyle:  u.S3.PathStyle,
 				Encrypt:    u.EncryptOn(),
 				Recipients: recipients,
@@ -213,9 +208,14 @@ func (e *Engine) backupItems(t *config.Target) ([]proto.BackupItem, error) {
 			return nil, fmt.Errorf("%s：redis.dataDir 要写服务器上的绝对路径（当前 %q）", at, it.DataDir)
 		}
 		if it.Upload != nil {
-			if err := config.CheckBackupUploadFields(at, it.Upload.Endpoint, it.Upload.Bucket, it.Upload.Region, it.Upload.Recipients); err != nil {
+			if err := config.CheckBackupUploadFields(at, it.Upload.Endpoint, it.Upload.Bucket, it.Upload.Region, it.Upload.Recipients, rawUploadPrefix); err != nil {
 				return nil, err
 			}
+			prefix := config.NormalizeS3Prefix(rawUploadPrefix)
+			if prefix == "" {
+				prefix = config.NormalizeS3Prefix("ferry/" + e.File.Project + "/" + t.Name + "/")
+			}
+			it.Upload.Prefix = prefix
 		}
 		for _, p := range it.Paths {
 			if !path.IsAbs(p) || p == "/" {

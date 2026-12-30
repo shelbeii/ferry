@@ -11,11 +11,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/captain/ferry/internal/remote"
@@ -26,6 +29,8 @@ import (
 // 连进来的请求由这台电脑上的代理代为访问外网。服务器上的 dnf / yum / apt、模板里的 curl 照常工作
 // （依赖由它们自己算），只是下载走这台电脑的网络。用一次性的账号密码，安装结束就关掉。
 
+var errNetProxyBlocked = errors.New("禁止经本机下载代理访问本机回环、未指定或链路本地地址")
+
 // netProxy 一次安装期间的代理。
 type netProxy struct {
 	ln    net.Listener
@@ -34,13 +39,16 @@ type netProxy struct {
 	bytes atomic.Int64
 	reqs  atomic.Int64
 
-	mu        sync.Mutex
-	failed    map[string]string // 这台电脑也连不上的地址 → 原因
-	conns     map[net.Conn]bool
-	ctx       context.Context
-	cancel    context.CancelFunc
-	tr        *http.Transport
-	proxyFunc func(*http.Request) (*url.URL, error)
+	mu            sync.Mutex
+	failed        map[string]string // 这台电脑也连不上的地址 → 原因
+	conns         map[net.Conn]bool
+	ctx           context.Context
+	cancel        context.CancelFunc
+	tr            *http.Transport // 直连目标（强制 Control 校验目标 IP）
+	proxyTr       *http.Transport // 经本机上游代理转发（允许连本机上游代理端口，请求前先校验目标主机与解析 IP）
+	proxyFunc     func(*http.Request) (*url.URL, error)
+	lookupIP      func(ctx context.Context, host string) ([]net.IPAddr, error)
+	allowLoopback bool // 仅单元测试允许访问 127.0.0.1 / ::1（httptest 本地服务端）
 }
 
 // listener 能在服务器上监听的连接（*remote.Client）。
@@ -67,7 +75,6 @@ func serveNetProxy(ln net.Listener) *netProxy {
 		port = a.Port
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	dialer := &net.Dialer{Timeout: 20 * time.Second, KeepAlive: 30 * time.Second}
 	p := &netProxy{
 		ln:        ln,
 		URL:       fmt.Sprintf("http://ferry:%s@127.0.0.1:%d", pass, port),
@@ -77,13 +84,22 @@ func serveNetProxy(ln net.Listener) *netProxy {
 		ctx:       ctx,
 		cancel:    cancel,
 		proxyFunc: http.ProxyFromEnvironment,
-		tr: &http.Transport{
-			Proxy:                 http.ProxyFromEnvironment, // 这台电脑自己要走代理时照样走
-			DialContext:           dialer.DialContext,
-			ResponseHeaderTimeout: 2 * time.Minute,
-			DisableCompression:    true, // 原样转发
-			MaxIdleConnsPerHost:   8,
-		},
+		lookupIP:  net.DefaultResolver.LookupIPAddr,
+	}
+	safeDialer := p.safeDialer()
+	plainDialer := &net.Dialer{Timeout: 20 * time.Second, KeepAlive: 30 * time.Second}
+	p.tr = &http.Transport{
+		DialContext:           safeDialer.DialContext,
+		ResponseHeaderTimeout: 2 * time.Minute,
+		DisableCompression:    true, // 原样转发
+		MaxIdleConnsPerHost:   8,
+	}
+	p.proxyTr = &http.Transport{
+		Proxy:                 p.resolveProxy, // 这台电脑自己要走上游代理（如本地 127.0.0.1:7890）时照样走
+		DialContext:           plainDialer.DialContext,
+		ResponseHeaderTimeout: 2 * time.Minute,
+		DisableCompression:    true,
+		MaxIdleConnsPerHost:   8,
 	}
 	// 代理跑在桌面版的后台进程里：出错只断这一条连接，不能让整个进程退出
 	go func() {
@@ -130,6 +146,149 @@ func (p *netProxy) Close() {
 	}
 	p.mu.Unlock()
 	p.tr.CloseIdleConnections()
+	if p.proxyTr != nil {
+		p.proxyTr.CloseIdleConnections()
+	}
+}
+
+func (p *netProxy) resolveProxy(req *http.Request) (*url.URL, error) {
+	pf := p.proxyFunc
+	if pf == nil {
+		pf = http.ProxyFromEnvironment
+	}
+	return pf(req)
+}
+
+func (p *netProxy) safeDialer() *net.Dialer {
+	return &net.Dialer{
+		Timeout:   20 * time.Second,
+		KeepAlive: 30 * time.Second,
+		Control: func(_, address string, _ syscall.RawConn) error {
+			if p.allowLoopback {
+				return nil
+			}
+			host, _, err := net.SplitHostPort(address)
+			if err != nil {
+				return errNetProxyBlocked
+			}
+			addr, err := netip.ParseAddr(host)
+			if err != nil {
+				return errNetProxyBlocked
+			}
+			return checkNetProxyAddr(addr)
+		},
+	}
+}
+
+// checkNetProxyAddr 拦截回环（127.0.0.0/8、::1）、未指定（0.0.0.0/8、::）与链路本地（169.254.0.0/16、fe80::/10、链路本地组播）地址，
+// 保留公网与企业内网 RFC1918 软件源地址。
+func checkNetProxyAddr(addr netip.Addr) error {
+	if !addr.IsValid() {
+		return errNetProxyBlocked
+	}
+	addr = addr.Unmap()
+	if addr.IsLoopback() || addr.IsUnspecified() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() {
+		return errNetProxyBlocked
+	}
+	// RFC 1122 0.0.0.0/8（Linux 上连 0.x.x.x 会路由至本机回环）
+	if addr.Is4() && addr.As4()[0] == 0 {
+		return errNetProxyBlocked
+	}
+	return nil
+}
+
+func parseLegacyIPv4Addr(host string) (netip.Addr, bool) {
+	// 拦截十进制/十六进制/八进制单整数 IPv4（如 2130706433、0x7f000001、017700000001）
+	if v, err := strconv.ParseUint(host, 0, 32); err == nil {
+		b := [4]byte{byte(v >> 24), byte(v >> 16), byte(v >> 8), byte(v)}
+		return netip.AddrFrom4(b), true
+	}
+	// 拦截带前导 0 / 0x 的点分十进制变体（如 0177.0.0.1、0x7f.0.0.1）
+	parts := strings.Split(host, ".")
+	if len(parts) < 2 || len(parts) > 4 {
+		return netip.Addr{}, false
+	}
+	vals := make([]uint64, len(parts))
+	for i, part := range parts {
+		if part == "" {
+			return netip.Addr{}, false
+		}
+		v, err := strconv.ParseUint(part, 0, 32)
+		if err != nil {
+			return netip.Addr{}, false
+		}
+		vals[i] = v
+	}
+	var ip uint32
+	switch len(vals) {
+	case 2:
+		if vals[0] > 0xff || vals[1] > 0xffffff {
+			return netip.Addr{}, false
+		}
+		ip = uint32(vals[0]<<24 | vals[1])
+	case 3:
+		if vals[0] > 0xff || vals[1] > 0xff || vals[2] > 0xffff {
+			return netip.Addr{}, false
+		}
+		ip = uint32(vals[0]<<24 | vals[1]<<16 | vals[2])
+	case 4:
+		if vals[0] > 0xff || vals[1] > 0xff || vals[2] > 0xff || vals[3] > 0xff {
+			return netip.Addr{}, false
+		}
+		ip = uint32(vals[0]<<24 | vals[1]<<16 | vals[2]<<8 | vals[3])
+	}
+	return netip.AddrFrom4([4]byte{byte(ip >> 24), byte(ip >> 16), byte(ip >> 8), byte(ip)}), true
+}
+
+func extractNetProxyHostname(hostport string) string {
+	h := strings.TrimSpace(hostport)
+	if host, _, err := net.SplitHostPort(h); err == nil {
+		h = host
+	} else if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
+		h = h[1 : len(h)-1]
+	}
+	return strings.TrimSuffix(strings.TrimSpace(h), ".")
+}
+
+func (p *netProxy) checkTargetHost(ctx context.Context, hostport string, resolveDNS bool) error {
+	if p.allowLoopback {
+		return nil
+	}
+	host := extractNetProxyHostname(hostport)
+	if host == "" {
+		return errNetProxyBlocked
+	}
+	lower := strings.ToLower(host)
+	if lower == "localhost" || strings.HasSuffix(lower, ".localhost") {
+		return errNetProxyBlocked
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return checkNetProxyAddr(addr)
+	}
+	if addr, ok := parseLegacyIPv4Addr(host); ok {
+		return checkNetProxyAddr(addr)
+	}
+	if !resolveDNS {
+		return nil
+	}
+	lookup := p.lookupIP
+	if lookup == nil {
+		lookup = net.DefaultResolver.LookupIPAddr
+	}
+	ips, err := lookup(ctx, host)
+	if err != nil {
+		return nil
+	}
+	for _, ipa := range ips {
+		addr, ok := netip.AddrFromSlice(ipa.IP)
+		if !ok {
+			return errNetProxyBlocked
+		}
+		if err := checkNetProxyAddr(addr); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Summary 经这台电脑下载了多少；这台电脑也连不上的地址。
@@ -187,19 +346,25 @@ func (p *netProxy) tunnel(c net.Conn, br *bufio.Reader, host string) {
 		up  net.Conn
 		err error
 	)
-	pf := p.proxyFunc
-	if pf == nil {
-		pf = http.ProxyFromEnvironment
+	proxyURL, perr := p.resolveProxy(&http.Request{URL: &url.URL{Scheme: "https", Host: host}})
+	useUpstream := perr == nil && proxyURL != nil
+	if err = p.checkTargetHost(p.ctx, host, useUpstream); err != nil {
+		p.fail(host, err)
+		io.WriteString(c, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+		return
 	}
-	if proxyURL, perr := pf(&http.Request{URL: &url.URL{Scheme: "https", Host: host}}); perr == nil && proxyURL != nil {
+	if useUpstream {
 		up, err = remote.DialViaProxy(p.ctx, proxyURL.String(), host, 20*time.Second)
 	} else {
-		d := &net.Dialer{Timeout: 20 * time.Second}
-		up, err = d.DialContext(p.ctx, "tcp", host)
+		up, err = p.safeDialer().DialContext(p.ctx, "tcp", host)
 	}
 	if err != nil {
 		p.fail(host, err)
-		fmt.Fprintf(c, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+		if errors.Is(err, errNetProxyBlocked) {
+			io.WriteString(c, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+		} else {
+			fmt.Fprintf(c, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+		}
 		return
 	}
 	p.track(up, true)
@@ -251,9 +416,26 @@ func (p *netProxy) forward(c net.Conn, req *http.Request) bool {
 	for _, h := range []string{"Proxy-Authorization", "Proxy-Connection", "Connection", "Keep-Alive", "Te", "Trailer", "Upgrade"} {
 		out.Header.Del(h)
 	}
-	resp, err := p.tr.RoundTrip(out)
+	proxyURL, perr := p.resolveProxy(out)
+	useUpstream := perr == nil && proxyURL != nil
+	if err := p.checkTargetHost(p.ctx, req.URL.Host, useUpstream); err != nil {
+		p.fail(req.URL.Host, err)
+		msg := err.Error()
+		fmt.Fprintf(c, "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: %d\r\n\r\n%s", len(msg), msg)
+		return false
+	}
+	tr := p.tr
+	if useUpstream && p.proxyTr != nil {
+		tr = p.proxyTr
+	}
+	resp, err := tr.RoundTrip(out)
 	if err != nil {
 		p.fail(req.URL.Host, err)
+		if errors.Is(err, errNetProxyBlocked) {
+			msg := errNetProxyBlocked.Error()
+			fmt.Fprintf(c, "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: %d\r\n\r\n%s", len(msg), msg)
+			return false
+		}
 		msg := "这台电脑也连不上 " + req.URL.Host + "：" + shortNetErr(err)
 		fmt.Fprintf(c, "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: %d\r\n\r\n%s", len(msg), msg)
 		return false

@@ -17,6 +17,7 @@ import (
 	"github.com/pkg/sftp"
 
 	"github.com/captain/ferry/internal/ai"
+	"github.com/captain/ferry/internal/proto"
 	"github.com/captain/ferry/internal/remote"
 	"github.com/captain/ferry/internal/safe"
 )
@@ -278,6 +279,9 @@ func (e *Engine) ListDirOrdered(target, dir string, sorted bool) (*DirListing, e
 
 // CheckAIReadPath 检查 AI/MCP 读取或下载远程文件时的路径安全性，同时校验原始路径和符号链接展开后的真实路径。
 func (e *Engine) CheckAIReadPath(target, p string) error {
+	if isFerryManagedEnvPath(p) {
+		return errors.New("此文件是 Ferry 管理的凭据环境变量文件，不能通过 AI 读取")
+	}
 	if reason := ai.SensitiveRemotePath(p); reason != "" {
 		return errors.New(reason)
 	}
@@ -298,6 +302,9 @@ func (e *Engine) CheckAIReadPath(target, p string) error {
 			return nil
 		}
 		return err
+	}
+	if isFerryManagedEnvPath(resolved) {
+		return fmt.Errorf("此文件是 Ferry 管理的凭据环境变量文件，不能通过 AI 读取（路径指向 %s）", resolved)
 	}
 	if reason := ai.SensitiveRemotePath(resolved); reason != "" {
 		return fmt.Errorf("%s（路径指向 %s）", reason, resolved)
@@ -735,16 +742,47 @@ func parseSudoRemoveLine(line string) (kind string, idx int, ok bool) {
 	return "", 0, false
 }
 
+func hasDotDotPathSegment(p string) bool {
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func sanitizeRemovePaths(paths []string) ([]string, error) {
+	cleaned := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if p == "" {
+			return nil, fmt.Errorf("不能删除根目录")
+		}
+		if strings.ContainsRune(p, 0) {
+			return nil, fmt.Errorf("删除路径包含非法字符")
+		}
+		clean := path.Clean(p)
+		if clean == "/" || clean == "." {
+			return nil, fmt.Errorf("不能删除根目录")
+		}
+		if hasDotDotPathSegment(p) || clean == ".." {
+			return nil, errors.New("删除路径不能包含上级目录引用（..）")
+		}
+		cleaned = append(cleaned, clean)
+	}
+	return cleaned, nil
+}
+
 // RemoveFiles 删除文件或整个目录。
 func (e *Engine) RemoveFiles(target string, paths []string) error {
-	quoted := make([]string, 0, len(paths))
-	for _, p := range paths {
-		if p == "" || path.Clean(p) == "/" {
-			return fmt.Errorf("不能删除根目录")
-		}
+	cleaned, err := sanitizeRemovePaths(paths)
+	if err != nil {
+		return err
+	}
+	quoted := make([]string, 0, len(cleaned))
+	for _, p := range cleaned {
 		quoted = append(quoted, shQuote(p))
 	}
-	return e.withChange(target, "file-remove", strings.Join(paths, "、"), "", func(s *session, c *remote.FileClient) error {
+	return e.withChange(target, "file-remove", strings.Join(cleaned, "、"), "", func(s *session, c *remote.FileClient) error {
 		if e.FileSudo {
 			// 提权删除优先走单条提权脚本逐项校验 + rm -rf，避免数百文件目录经 SFTP 逐项删除耗时过久，
 			// 同时精确识别不存在或失败的条目；若 sudoers 仅授权 sftp-server 导致脚本未执行，则回退 SFTP。
@@ -755,20 +793,20 @@ func (e *Engine) RemoveFiles(target string, paths []string) error {
 			script := buildSudoRemoveScript(quoted)
 			res, runErr := s.runPriv(e.ctx(), "sh -c "+shQuote(script), nil, func(line string) {
 				kind, idx, ok := parseSudoRemoveLine(line)
-				if !ok || idx >= len(paths) {
+				if !ok || idx >= len(cleaned) {
 					return
 				}
 				seen++
 				switch kind {
 				case "FERRY_RM_OK":
-					completed = append(completed, paths[idx])
+					completed = append(completed, cleaned[idx])
 				case "FERRY_RM_MISS":
-					failures = append(failures, fmt.Errorf("删除 %s 失败：%w", paths[idx], os.ErrNotExist))
+					failures = append(failures, fmt.Errorf("删除 %s 失败：%w", cleaned[idx], os.ErrNotExist))
 				case "FERRY_RM_FAIL":
-					failedPaths = append(failedPaths, paths[idx])
+					failedPaths = append(failedPaths, cleaned[idx])
 				}
 			})
-			if runErr == nil && res.Code == 0 && seen == len(paths) && len(failures) == 0 && len(failedPaths) == 0 {
+			if runErr == nil && res.Code == 0 && seen == len(cleaned) && len(failures) == 0 && len(failedPaths) == 0 {
 				return nil
 			}
 			if seen > 0 {
@@ -784,7 +822,7 @@ func (e *Engine) RemoveFiles(target string, paths []string) error {
 						completed = append(completed, fp)
 					}
 				}
-				if len(failures) == 0 && len(completed) < len(paths) {
+				if len(failures) == 0 && len(completed) < len(cleaned) {
 					if runErr != nil {
 						failures = append(failures, runErr)
 					} else if msg := strings.TrimSpace(res.Stderr); msg != "" {
@@ -799,7 +837,7 @@ func (e *Engine) RemoveFiles(target string, paths []string) error {
 				return errors.Join(failures...)
 			}
 			// sudoers 不允许执行 shell 命令时，完整回退到提权 SFTP 逐项删除
-			for _, p := range paths {
+			for _, p := range cleaned {
 				if e.ctx().Err() != nil {
 					failures = append(failures, remote.ErrCanceled)
 					break
@@ -822,7 +860,7 @@ func (e *Engine) RemoveFiles(target string, paths []string) error {
 			return remote.ErrCanceled
 		}
 		// 没删干净（没权限），或这个账号不能执行命令（只开了 SFTP）：用 SFTP 删剩下的，出错时说清楚是哪个
-		left, err := c.ExistsRemote(e.ctx(), paths)
+		left, err := c.ExistsRemote(e.ctx(), cleaned)
 		if err != nil {
 			return err
 		}
@@ -845,8 +883,32 @@ func (e *Engine) Upload(target string, locals []string, dir string, overwrite bo
 	}
 	var names []string
 	seenDest := map[string]bool{}
+	checkAppSecretDst := func(dst string) error {
+		if proto.IsAppSecretsPath(dst) {
+			return fmt.Errorf("此文件由 Ferry 管理（%s），禁止通过文件上传覆盖，请在应用详情中更新密钥", dst)
+		}
+		return nil
+	}
+	checkTreeAppSecrets := func(localDir, remoteRoot string) error {
+		return filepath.WalkDir(localDir, func(cur string, d os.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if cur == localDir || d.Type()&os.ModeSymlink != 0 {
+				return nil
+			}
+			rel, rerr := filepath.Rel(localDir, cur)
+			if rerr != nil {
+				return rerr
+			}
+			return checkAppSecretDst(path.Join(remoteRoot, filepath.ToSlash(rel)))
+		})
+	}
 	addDest := func(name string) error {
 		dst := path.Join(dir, name)
+		if err := checkAppSecretDst(dst); err != nil {
+			return err
+		}
 		if seenDest[dst] {
 			return fmt.Errorf("本批上传有多个同名项 %q，请改名或分开上传", name)
 		}
@@ -871,6 +933,11 @@ func (e *Engine) Upload(target string, locals []string, dir string, overwrite bo
 				if err := addDest(ent.Name()); err != nil {
 					return err
 				}
+				if ent.IsDir() {
+					if err := checkTreeAppSecrets(filepath.Join(clean, ent.Name()), path.Join(dir, ent.Name())); err != nil {
+						return err
+					}
+				}
 			}
 			continue
 		}
@@ -881,8 +948,14 @@ func (e *Engine) Upload(target string, locals []string, dir string, overwrite bo
 		if !fi.IsDir() && !fi.Mode().IsRegular() {
 			continue
 		}
-		if err := addDest(filepath.Base(clean)); err != nil {
+		base := filepath.Base(clean)
+		if err := addDest(base); err != nil {
 			return err
+		}
+		if fi.IsDir() {
+			if err := checkTreeAppSecrets(clean, path.Join(dir, base)); err != nil {
+				return err
+			}
 		}
 	}
 	var size int64 = -1

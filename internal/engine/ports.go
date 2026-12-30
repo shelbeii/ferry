@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,7 +29,7 @@ func (e *Engine) Ports(target string) (*proto.PortReport, error) {
 		if err := s.callData("ports", &proto.Request{KeepPorts: keepPorts(s)}, &out); err != nil {
 			return err
 		}
-		out.Firewall.UninstallAuth = e.firewallUninstallAuth(s.t)
+		out.Firewall.UninstallAuth = e.firewallUninstallAuthForConn(s.t, s.conn)
 		return nil
 	})
 	if err != nil {
@@ -97,7 +98,7 @@ func (e *Engine) PortSetWithOptions(target string, o PortSetOptions) (*proto.Por
 		}, &out); err != nil {
 			return err
 		}
-		out.Firewall.UninstallAuth = e.firewallUninstallAuth(s.t)
+		out.Firewall.UninstallAuth = e.firewallUninstallAuthForConn(s.t, s.conn)
 		return nil
 	})
 	if err != nil {
@@ -238,7 +239,7 @@ func (e *Engine) FirewallEnable(target string, allow []string, restartDocker boo
 		if err := e.verifyAndConfirmFirewallEnable(s, &out); err != nil {
 			return err
 		}
-		out.Firewall.UninstallAuth = e.firewallUninstallAuth(s.t)
+		out.Firewall.UninstallAuth = e.firewallUninstallAuthForConn(s.t, s.conn)
 		return nil
 	})
 	if err != nil {
@@ -325,7 +326,7 @@ func (e *Engine) FirewallDisable(target string, restartDocker bool) (*proto.Port
 		if err := s.callData("fwdisable", &proto.Request{RestartDocker: restartDocker, KeepPorts: keepPorts(s)}, &out); err != nil {
 			return err
 		}
-		out.Firewall.UninstallAuth = e.firewallUninstallAuth(s.t)
+		out.Firewall.UninstallAuth = e.firewallUninstallAuthForConn(s.t, s.conn)
 		return nil
 	})
 	if err != nil {
@@ -390,11 +391,30 @@ func (e *Engine) FirewallUninstallAuthInfo(target string) (*proto.FirewallAuth, 
 	if err != nil {
 		return nil, err
 	}
-	return e.firewallUninstallAuth(t), nil
+	var cn *conn
+	if e.Pool != nil {
+		cn = e.Pool.liveConn(e.File, t)
+	}
+	return e.firewallUninstallAuthForConn(t, cn), nil
+}
+
+type firewallKeySource struct {
+	label   string
+	path    string
+	envName string
+	pem     []byte
 }
 
 func (e *Engine) firewallUninstallAuth(t *config.Target) *proto.FirewallAuth {
-	return firewallUninstallAuthForTarget(t, e.encryptedIdentityPath(t))
+	return e.firewallUninstallAuthForConn(t, nil)
+}
+
+func (e *Engine) firewallUninstallAuthForConn(t *config.Target, cn *conn) *proto.FirewallAuth {
+	label := ""
+	if ks := e.resolveEncryptedFirewallKey(t, cn); ks != nil {
+		label = ks.label
+	}
+	return firewallUninstallAuthForTarget(t, label)
 }
 
 func firewallUninstallAuthForTarget(t *config.Target, encryptedKeyPath string) *proto.FirewallAuth {
@@ -426,26 +446,78 @@ func firewallUninstallAuthForTarget(t *config.Target, encryptedKeyPath string) *
 	return &base
 }
 
-func (e *Engine) encryptedIdentityPath(t *config.Target) string {
-	if t.Auth == "password" {
-		return ""
+var sshAgentHasKeys = remote.HasSSHAgentKeys
+
+func (e *Engine) hasSSHAgent() bool {
+	return sshAgentHasKeys(e.getenv)
+}
+
+// resolveEncryptedFirewallKeyCandidate 与实际 SSH 选钥优先级（secrets.go）保持一致：
+// 1. 优先检查 FERRY_SSH_KEY_<TARGET> / FERRY_SSH_KEY；
+// 2. 其次检查显式配置的 target.IdentityFile；
+// 3. 未指定私钥时仅在 ~/.ssh 仅有唯一一把默认私钥且加密时返回该候选，并标记 implicitDefault=true。
+func (e *Engine) resolveEncryptedFirewallKeyCandidate(t *config.Target) (ks *firewallKeySource, implicitDefault bool) {
+	if t == nil || t.Auth == "password" {
+		return nil, false
+	}
+	if name, data := envKey(e.getenv, t.Name); data != nil {
+		if keyBytesEncrypted(data) {
+			return &firewallKeySource{label: "环境变量 " + name, envName: name, pem: data}, false
+		}
+		return nil, false
 	}
 	if t.IdentityFile != "" {
 		p := identity(e.File, t)
 		if p != "" && remote.KeyEncrypted(p) {
-			return p
+			return &firewallKeySource{label: p, path: p}, false
 		}
-		return ""
+		return nil, false
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return ""
+		return nil, false
 	}
+	var existing []string
+	var encrypted []string
 	for _, n := range []string{"id_ed25519", "id_ecdsa", "id_rsa"} {
 		p := filepath.Join(home, ".ssh", n)
-		if remote.KeyEncrypted(p) {
-			return p
+		if fi, statErr := os.Stat(p); statErr == nil && !fi.IsDir() {
+			existing = append(existing, p)
+			if remote.KeyEncrypted(p) {
+				encrypted = append(encrypted, p)
+			}
 		}
+	}
+	if len(existing) != 1 || len(encrypted) != 1 {
+		return nil, false
+	}
+	return &firewallKeySource{label: encrypted[0], path: encrypted[0]}, true
+}
+
+// resolveEncryptedFirewallKey 与实际 SSH 选钥优先级（secrets.go）保持一致：
+// 未指定私钥时绝不盲选 ~/.ssh 下多个私钥或 ssh-agent（含 Windows OpenSSH 命名管道）场景里的首个无关加密私钥，避免锁死卸载认证。
+func (e *Engine) resolveEncryptedFirewallKey(t *config.Target, cn *conn) *firewallKeySource {
+	ks, implicitDefault := e.resolveEncryptedFirewallKeyCandidate(t)
+	if ks == nil {
+		return nil
+	}
+	if implicitDefault {
+		if cn != nil {
+			if slices.Contains(cn.unlockedKeys, ks.path) {
+				return ks
+			}
+			return nil
+		}
+		if e.hasSSHAgent() {
+			return nil
+		}
+	}
+	return ks
+}
+
+func (e *Engine) encryptedIdentityPath(t *config.Target) string {
+	if ks := e.resolveEncryptedFirewallKey(t, nil); ks != nil {
+		return ks.label
 	}
 	return ""
 }
@@ -463,6 +535,18 @@ func resolveFirewallAuthMethod(required *proto.FirewallAuth, requested string) (
 		Method: required.Method,
 		Msg:    fmt.Sprintf("此服务器卸载防火墙要求使用 %s 认证，不允许切换为 %s", required.Method, req),
 	}
+}
+
+// resolveFirewallAuthMethodForTarget 在禁止降级的前提下，允许在 ssh-key-challenge 场景且本机存在对应加密私钥时
+// 使用更严格的 key-passphrase 实时校验，确保 FirewallUninstallAuthInfo（无活跃连接）与 FirewallUninstallAuth（活跃连接）始终一致。
+func (e *Engine) resolveFirewallAuthMethodForTarget(t *config.Target, required *proto.FirewallAuth, requested string) (string, *firewallKeySource, error) {
+	if required != nil && required.Method == "ssh-key-challenge" && strings.TrimSpace(requested) == "key-passphrase" {
+		if ks, _ := e.resolveEncryptedFirewallKeyCandidate(t); ks != nil {
+			return "key-passphrase", ks, nil
+		}
+	}
+	method, err := resolveFirewallAuthMethod(required, requested)
+	return method, nil, err
 }
 
 // FirewallInstall 在服务器上安装指定类型的防火墙；可选安装后立即安全打开（仅 firewalld / ufw）。
@@ -532,7 +616,7 @@ func (e *Engine) FirewallInstall(target string, o FirewallInstallOptions) (*prot
 				return err
 			}
 		}
-		out.Firewall.UninstallAuth = e.firewallUninstallAuth(s.t)
+		out.Firewall.UninstallAuth = e.firewallUninstallAuthForConn(s.t, s.conn)
 		return nil
 	})
 	if err != nil {
@@ -566,8 +650,8 @@ func (e *Engine) FirewallUninstallAuth(target string, o FirewallAuthOptions) (*p
 	}
 	var ticket proto.FirewallTicket
 	err := e.withTarget(target, func(s *session) error {
-		required := e.firewallUninstallAuth(s.t)
-		method, err := resolveFirewallAuthMethod(required, o.Method)
+		required := e.firewallUninstallAuthForConn(s.t, s.conn)
+		method, fallbackKey, err := e.resolveFirewallAuthMethodForTarget(s.t, required, o.Method)
 		if err != nil {
 			return err
 		}
@@ -604,11 +688,14 @@ func (e *Engine) FirewallUninstallAuth(target string, o FirewallAuthOptions) (*p
 			}
 
 		case "key-passphrase":
-			keyPath := e.encryptedIdentityPath(s.t)
-			if keyPath == "" {
-				return &FirewallAuthError{Method: method, Msg: "未找到需要密码的 SSH 私钥文件，无法完成私钥密码认证"}
+			ks := e.resolveEncryptedFirewallKey(s.t, s.conn)
+			if ks == nil {
+				ks = fallbackKey
 			}
-			if err := e.verifyKeyPassphrase(s.t, s.c.HostFingerprint, keyPath, o.Secret); err != nil {
+			if ks == nil {
+				return &FirewallAuthError{Method: method, Msg: "未找到需要密码的 SSH 私钥，无法完成私钥密码认证"}
+			}
+			if err := e.verifyKeyPassphrase(s.t, s.c.HostFingerprint, ks, o.Secret); err != nil {
 				return &FirewallAuthError{Method: method, Msg: err.Error()}
 			}
 
@@ -669,20 +756,30 @@ func (e *Engine) verifySSHPassword(t *config.Target, wantFP, password string) er
 	return nil
 }
 
-// verifyKeyPassphrase 解密私钥并用该私钥实时重连服务器（保留跳板机 / 代理链路），确认口令正确且密钥仍获授权。
-func (e *Engine) verifyKeyPassphrase(t *config.Target, wantFP, keyPath, passphrase string) error {
-	pem, err := os.ReadFile(keyPath)
-	if err != nil {
-		return fmt.Errorf("读取私钥 %s 失败：%v", keyPath, err)
+// verifyKeyPassphrase 解密私钥（支持文件私钥与 FERRY_SSH_KEY 环境变量私钥）并用该私钥实时重连服务器，
+// 确认口令正确且密钥仍获授权，绝不自动读取环境变量或系统凭据库里的口令。
+func (e *Engine) verifyKeyPassphrase(t *config.Target, wantFP string, ks *firewallKeySource, passphrase string) error {
+	if ks == nil {
+		return errors.New("未找到需要密码的 SSH 私钥")
 	}
-	if _, err := ssh.ParsePrivateKeyWithPassphrase(pem, []byte(passphrase)); err != nil {
+	var pemBytes []byte
+	var err error
+	if len(ks.pem) > 0 {
+		pemBytes = ks.pem
+	} else {
+		pemBytes, err = os.ReadFile(ks.path)
+		if err != nil {
+			return fmt.Errorf("读取私钥 %s 失败：%v", ks.path, err)
+		}
+	}
+	if _, err := ssh.ParsePrivateKeyWithPassphrase(pemBytes, []byte(passphrase)); err != nil {
 		return errors.New("SSH 私钥密码不正确，认证未通过")
 	}
 	opts := e.dialOptions(t, e.credentials(t))
 	opts.Auth = "key"
 	opts.IdentityFile = ""
-	opts.KeyData = pem
-	opts.KeyName = keyPath
+	opts.KeyData = pemBytes
+	opts.KeyName = ks.label
 	opts.OnlyIdentity = true
 	opts.Password = nil
 	opts.Challenge = nil
@@ -702,6 +799,9 @@ func (e *Engine) verifyKeyPassphrase(t *config.Target, wantFP, keyPath, passphra
 
 // verifySSHKeyLive 使用目标配置的私钥 / ssh-agent 建立全新 SSH 握手，验证当前仍具备实时登录权限。
 func (e *Engine) verifySSHKeyLive(t *config.Target, wantFP string) error {
+	if _, data := envKey(e.getenv, t.Name); data != nil && keyBytesEncrypted(data) {
+		return errors.New("环境变量中的 SSH 私钥已加密，必须通过私钥密码完成实时认证")
+	}
 	cred := e.credentials(t)
 	opts := e.dialOptions(t, cred)
 	opts.Auth = "key"
@@ -743,7 +843,7 @@ func (e *Engine) FirewallUninstall(target string, o FirewallUninstallOptions) (*
 			}
 			return err
 		}
-		out.Firewall.UninstallAuth = e.firewallUninstallAuth(s.t)
+		out.Firewall.UninstallAuth = e.firewallUninstallAuthForConn(s.t, s.conn)
 		return nil
 	})
 	if err != nil {

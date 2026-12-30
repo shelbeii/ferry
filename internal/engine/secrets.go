@@ -12,6 +12,7 @@ import (
 	"github.com/captain/ferry/internal/config"
 	"github.com/captain/ferry/internal/remote"
 	"github.com/captain/ferry/internal/secret"
+	"golang.org/x/crypto/ssh"
 )
 
 // credentials 一次连接用到的凭据：记录来源，连接成功后决定是否询问「记住」，失败时判断是否是凭据错误。
@@ -500,6 +501,31 @@ func (c *credentials) Challenge(name, instruction string, questions []string, ec
 	return answers, nil
 }
 
+func (c *credentials) usedEncryptedKeys() []string {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.keyPaths) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(c.keyPaths))
+	for p := range c.keyPaths {
+		out = append(out, p)
+	}
+	return out
+}
+
+func keyBytesEncrypted(data []byte) bool {
+	if len(data) == 0 {
+		return false
+	}
+	_, err := ssh.ParsePrivateKey(data)
+	var missing *ssh.PassphraseMissingError
+	return errors.As(err, &missing)
+}
+
 // envKey CI 里用的私钥：环境变量 FERRY_SSH_KEY_<目标名大写> 或 FERRY_SSH_KEY 的内容（私钥文件原文，
 // 也可以是 base64，或把换行写成了 \n 的一行）。设置了就只用它，不看 identityFile。
 func envKey(getenv func(string) string, target string) (string, []byte) {
@@ -519,4 +545,50 @@ func envKey(getenv func(string) string, target string) (string, []byte) {
 		return name, []byte(v + "\n")
 	}
 	return "", nil
+}
+
+// buildOmitEnv 返回构建子进程（本地 build、Docker build、Compose build）必须剥离的所有 Ferry 敏感环境变量名与前缀。
+// 所有条目统一大写，与 internal/build 及 internal/artifact 的大小写不敏感匹配约定保持一致。
+func (e *Engine) buildOmitEnv() (exact, prefixes []string) {
+	exact = []string{
+		ageIdentityEnv,
+		"FERRY_BACKUP_AGE_IDENTITY",
+		"FERRY_BACKUP_PASSWORD",
+		"FERRY_SSH_KEY",
+		"FERRY_SECRET_VALUE",
+		"FERRY_NOTIFY",
+		"FERRY_NOTIFY_SECRET",
+		"FERRY_MFA_CODE",
+		"FERRY_AI_KEY",
+		"FERRY_AI_SECRETS",
+		"FERRY_SETTINGS_SECRETS",
+		"FERRY_FW_AUTH_SECRET",
+		"FERRY_FW_UNINSTALL_TOKEN",
+		"FERRY_SOFTWARE_PASSWORD",
+		"FERRY_WEB_PASSWORD",
+		"FERRY_NATIVE_PASSWORD",
+		"FERRY_MIGRATION_PASSWORD",
+		"FERRY_DB_NEW_PASSWORD",
+		"FERRY_DB_NEW_AI_PASSWORD",
+	}
+	if e != nil && e.File != nil {
+		for _, app := range e.File.Apps {
+			for _, ref := range app.Service.Secrets {
+				exact = append(exact, secret.AppEnv(app.Name, ref.Name))
+			}
+		}
+	}
+	prefixes = []string{
+		"FERRY_PASSWORD_",
+		"FERRY_SSH_KEY_",
+		"FERRY_PASSPHRASE_",
+		"FERRY_SUDO_",
+		"FERRY_DNS_",
+		"FERRY_SECRET_",
+		"FERRY_DB_PASSWORD_",
+		"FERRY_MFA_SESSION_",
+		"FERRY_BACKUP_AGE_IDENTITY_",
+		"FERRY_AI_KEY_",
+	}
+	return exact, prefixes
 }

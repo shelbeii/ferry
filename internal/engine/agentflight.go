@@ -424,11 +424,16 @@ func (s *session) checkTargetArch() error {
 
 // ---------------------------------------------------------------- 可续传的 agent 多路上传
 
+// agentStage 不可变暂存描述：发布进 agentStages 后不得原地改写字段，避免跨连接并发数据竞争。
 type agentStage struct {
 	stageDir   string
 	remotePath string
 	state      *remote.UploadState
-	updatedAt  time.Time
+}
+
+type agentStageEntry struct {
+	stage     *agentStage
+	updatedAt time.Time
 }
 
 const (
@@ -439,35 +444,44 @@ const (
 
 var (
 	agentStageMu sync.Mutex
-	agentStages  = map[string]*agentStage{}
+	agentStages  = map[string]agentStageEntry{}
 )
 
 func agentStageKey(s *session, sha, ext string) string {
-	if s.t != nil {
-		return fmt.Sprintf("%s|%s|%d|%s|%s", s.t.User, s.t.Host, s.t.Port, sha[:min(12, len(sha))], ext)
+	short := sha[:min(12, len(sha))]
+	fp := ""
+	if s.c != nil {
+		fp = s.c.HostFingerprint
 	}
-	return fmt.Sprintf("%s|%s|%s", s.label, sha[:min(12, len(sha))], ext)
+	if s.t != nil {
+		var f *config.File
+		if s.e != nil {
+			f = s.e.File
+		}
+		return fmt.Sprintf("%s|%s|%s|%s", poolKey(f, s.t), fp, short, ext)
+	}
+	return fmt.Sprintf("%s|%s|%s|%s|%s", s.label, fp, strings.TrimSpace(s.opts.ProxyURL), short, ext)
 }
 
 func getAgentStage(key string) *agentStage {
 	now := time.Now()
 	agentStageMu.Lock()
 	defer agentStageMu.Unlock()
-	st, ok := agentStages[key]
+	ent, ok := agentStages[key]
 	if !ok {
 		return nil
 	}
-	if now.Sub(st.updatedAt) > agentStageTTL {
+	if now.Sub(ent.updatedAt) > agentStageTTL {
 		delete(agentStages, key)
 		return nil
 	}
-	st.updatedAt = now
-	return st
+	ent.updatedAt = now
+	agentStages[key] = ent
+	return ent.stage
 }
 
 func putAgentStage(key string, st *agentStage) {
 	now := time.Now()
-	st.updatedAt = now
 	agentStageMu.Lock()
 	defer agentStageMu.Unlock()
 	if len(agentStages) >= agentStageLimit {
@@ -480,12 +494,20 @@ func putAgentStage(key string, st *agentStage) {
 			clear(agentStages)
 		}
 	}
-	agentStages[key] = st
+	agentStages[key] = agentStageEntry{stage: st, updatedAt: now}
 }
 
 func clearAgentStage(key string) {
 	agentStageMu.Lock()
 	delete(agentStages, key)
+	agentStageMu.Unlock()
+}
+
+func clearAgentStageIf(key, stageDir string) {
+	agentStageMu.Lock()
+	if ent, ok := agentStages[key]; ok && (stageDir == "" || ent.stage.stageDir == stageDir) {
+		delete(agentStages, key)
+	}
 	agentStageMu.Unlock()
 }
 
@@ -523,15 +545,20 @@ func (e *Engine) uploadAgent(s *session, sha string, data []byte, ext string) (s
 	st := getAgentStage(stageKey)
 	if st != nil {
 		if !s.c.HasPrivateDir(st.stageDir) {
-			clearAgentStage(stageKey)
+			clearAgentStageIf(stageKey, st.stageDir)
 			st = nil
 		} else if st.state.Done() == total {
 			if s.c.HasRemoteFile(st.remotePath, total) {
 				e.Rep.Progress("agent", total, total)
 				return st.stageDir, st.remotePath, stageKey, nil
 			}
-			// 远端完整文件已被清理：重置断点重新上传
-			st.state = &remote.UploadState{}
+			// 远端完整文件已被清理：构造新的不可变 agentStage 重置断点，避免并发写共享 st.state 产生数据竞争
+			st = &agentStage{
+				stageDir:   st.stageDir,
+				remotePath: st.remotePath,
+				state:      &remote.UploadState{},
+			}
+			putAgentStage(stageKey, st)
 		}
 	}
 	if st == nil {
@@ -644,7 +671,7 @@ func (e *Engine) uploadAgent(s *session, sha string, data []byte, ext string) (s
 		}
 		if !remote.ConnLost(uerr) || attempt == maxAttempts || !s.c.Alive() {
 			if !remote.ConnLost(uerr) {
-				clearAgentStage(stageKey)
+				clearAgentStageIf(stageKey, st.stageDir)
 			}
 			return st.stageDir, st.remotePath, stageKey, uerr
 		}

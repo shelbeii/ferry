@@ -121,9 +121,42 @@ df -Pk "$d" 2>/dev/null | awk 'NR==2{print "disk", $4}'
 awk '/^MemTotal:/{print "mem", $2}' /proc/meminfo 2>/dev/null
 if command -v ss >/dev/null 2>&1; then ss -ltnp 2>/dev/null | awk 'NR>1{print "listen", $4, $6}'
 elif command -v netstat >/dev/null 2>&1; then netstat -ltnp 2>/dev/null | awk 'NR>2{print "listen", $4, $7}'; fi
+safe_root_path() {
+  _p=$1
+  [ -n "$_p" ] || return 1
+  while [ -n "$_p" ] && [ "$_p" != / ]; do
+    [ ! -L "$_p" ] || return 1
+    _u=$(stat -c %%u "$_p" 2>/dev/null) || return 1
+    _m=$(stat -c %%a "$_p" 2>/dev/null) || return 1
+    [ -n "$_u" ] && [ -n "$_m" ] && [ "$_u" = 0 ] && [ $((0$_m & 022)) -eq 0 ] || return 1
+    _p=$(dirname "$_p")
+  done
+  return 0
+}
+safe_root_ancestors() {
+  _p=$1
+  [ -n "$_p" ] || return 1
+  while [ -n "$_p" ] && [ "$_p" != / ]; do
+    _u=$(stat -c %%u "$_p" 2>/dev/null) || return 1
+    if [ -L "$_p" ]; then
+      [ "$_u" = 0 ] || return 1
+    else
+      _m=$(stat -c %%a "$_p" 2>/dev/null) || return 1
+      [ -n "$_u" ] && [ -n "$_m" ] && [ "$_u" = 0 ] && [ $((0$_m & 022)) -eq 0 ] || return 1
+    fi
+    _p=$(dirname "$_p")
+  done
+  return 0
+}
 for j in $(command -v java 2>/dev/null) /usr/lib/jvm/*/bin/java /usr/java/*/bin/java /usr/local/*/bin/java /opt/*/bin/java; do
   [ -x "$j" ] || continue
-  printf 'java\t%%s\t%%s\t%%s\n' "$(readlink -f "$j" 2>/dev/null || echo "$j")" "$j" "$("$j" -version 2>&1 | head -n 1)"
+  r=$(readlink -f "$j" 2>/dev/null) || continue
+  [ -f "$r" ] && [ -x "$r" ] && [ ! -L "$r" ] || continue
+  if [ "$(id -u)" = 0 ]; then
+    safe_root_path "$r" || continue
+    safe_root_ancestors "$(dirname "$j")" || continue
+  fi
+  printf 'java\t%%s\t%%s\t%%s\n' "$r" "$j" "$("$r" -version 2>&1 | head -n 1)"
 done
 n=$(command -v nginx 2>/dev/null) && echo "nginx $n"
 for f in %[3]s/software/*.json; do [ -r "$f" ] || continue; printf 'software-instance\t'; tr -d '\n' < "$f"; printf '\n'; done

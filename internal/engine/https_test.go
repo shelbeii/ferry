@@ -35,12 +35,12 @@ apps:
 		t.Fatal(err)
 	}
 	if s.TLS == nil || s.TLS.Domains[0] != "www.example.com" || s.TLS.CA != "https://acme-v02.api.letsencrypt.org/directory" ||
-		s.TLS.Webroot != "/opt/shop/apps/web/data/acme-web" || !contains(s.SharedDirs, "acme-web") {
+		s.TLS.Webroot != "/opt/shop/.ferry/apps/web/acme-web" || contains(s.SharedDirs, "acme-web") {
 		t.Fatalf("%+v %v", s.TLS, s.SharedDirs)
 	}
 	conf := s.NginxConf
 	for _, want := range []string{
-		"location ^~ /.well-known/acme-challenge/ { root /opt/shop/apps/web/data/acme-web;",
+		"location ^~ /.well-known/acme-challenge/ { root /opt/shop/.ferry/apps/web/acme-web;",
 		"location / { return 301 https://$host$request_uri; }",
 		"listen 443 ssl;", "http2 on;",
 		"ssl_certificate /opt/shop/.ferry/apps/web/tls/fullchain.pem;",

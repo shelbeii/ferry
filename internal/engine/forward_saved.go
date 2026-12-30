@@ -264,20 +264,60 @@ func withSavedTunnelsLock(write bool, fn func() error) error {
 	return fn()
 }
 
-// 相对路径从子目录返回时，工作目录可能已经展开了软链或 Windows 短路径。
-// 列表和项目移动时比较父目录的实际身份，不扩大删除范围。
-func matchesSavedConfigFilter(saved, filter string) bool {
-	if sameSavedConfigPath(saved, filter) {
-		return true
+// canonicalSavedConfigPath 解析配置路径的规范真实路径（用于同源判定与去重，不改变落盘展示路径）：
+// 依次解析文件本身或现存最近祖先目录的符号链接与 Windows 8.3 短路径，再拼回尚未创建的尾段。
+func canonicalSavedConfigPath(p string) string {
+	norm := normSavedConfigPath(p)
+	if norm == "" {
+		return ""
 	}
-	if !sameSavedConfigPath(filepath.Base(saved), filepath.Base(filter)) {
+	if resolved, err := filepath.EvalSymlinks(norm); err == nil {
+		return filepath.Clean(resolved)
+	}
+	cur := norm
+	var tail []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return norm
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return filepath.Clean(resolved)
+		}
+	}
+}
+
+// 相对路径、软链或 Windows 8.3 短路径下统一按规范真实路径与底层文件身份比对。
+func matchesSavedConfigFilter(saved, filter string) bool {
+	sNorm := normSavedConfigPath(saved)
+	fNorm := normSavedConfigPath(filter)
+	if sNorm == "" || fNorm == "" {
 		return false
 	}
-	parent, err := os.Stat(filepath.Dir(saved))
+	if sameSavedConfigPath(sNorm, fNorm) {
+		return true
+	}
+	if si, err := os.Stat(sNorm); err == nil {
+		if fi, err := os.Stat(fNorm); err == nil && os.SameFile(si, fi) {
+			return true
+		}
+	}
+	if sameSavedConfigPath(canonicalSavedConfigPath(sNorm), canonicalSavedConfigPath(fNorm)) {
+		return true
+	}
+	if !sameSavedConfigPath(filepath.Base(sNorm), filepath.Base(fNorm)) {
+		return false
+	}
+	parent, err := os.Stat(filepath.Dir(sNorm))
 	if err != nil {
 		return false
 	}
-	other, err := os.Stat(filepath.Dir(filter))
+	other, err := os.Stat(filepath.Dir(fNorm))
 	return err == nil && os.SameFile(parent, other)
 }
 
@@ -358,7 +398,11 @@ func SaveTunnelPreset(in SavedTunnel) (*SavedTunnel, error) {
 				existingIdx = i
 				continue
 			}
-			if f.Tunnels[i].routeSignature() == sig {
+			cand := f.Tunnels[i]
+			if matchesSavedConfigFilter(cand.Config, norm.Config) {
+				cand.Config = norm.Config
+			}
+			if cand.routeSignature() == sig {
 				label := f.Tunnels[i].Name
 				if label == "" {
 					label = f.Tunnels[i].ID
@@ -424,7 +468,7 @@ func RemoveSavedTunnel(id string) (bool, error) {
 
 // RemoveSavedTunnelsForTarget 删除绑定到指定 (config, target) 的全部已保存隧道规则（删除独立连接时联动清理）。
 func RemoveSavedTunnelsForTarget(configPath, target string) (int, error) {
-	cfg := strings.TrimSpace(configPath)
+	cfg := normSavedConfigPath(configPath)
 	tgt := strings.TrimSpace(target)
 	if cfg == "" || tgt == "" {
 		return 0, nil
@@ -437,7 +481,7 @@ func RemoveSavedTunnelsForTarget(configPath, target string) (int, error) {
 		}
 		next := make([]SavedTunnel, 0, len(f.Tunnels))
 		for _, item := range f.Tunnels {
-			if sameSavedConfigPath(item.Config, cfg) && item.Target == tgt {
+			if matchesSavedConfigFilter(item.Config, cfg) && item.Target == tgt {
 				removed++
 				continue
 			}
@@ -472,10 +516,16 @@ func MoveWithSavedTunnels(fromConfig, toConfig string, move func() error) (int, 
 func relinkSavedTunnels(fromConfig, toConfig string, write bool, move func() error) (int, error) {
 	from := normSavedConfigPath(fromConfig)
 	to := normSavedConfigPath(toConfig)
-	if from == "" || to == "" || sameSavedConfigPath(from, to) {
+	if from == "" || to == "" {
 		if move != nil {
 			return 0, errors.New("配置路径为空或相同")
 		}
+		return 0, nil
+	}
+	if matchesSavedConfigFilter(from, to) && move != nil {
+		return 0, errors.New("配置路径为空或相同")
+	}
+	if sameSavedConfigPath(from, to) {
 		return 0, nil
 	}
 	moved := 0
@@ -486,6 +536,10 @@ func relinkSavedTunnels(fromConfig, toConfig string, write bool, move func() err
 		}
 		routes := make(map[string]string)
 		for _, rule := range f.Tunnels {
+			if matchesSavedConfigFilter(rule.Config, from) {
+				// 属于待迁移集合的规则不预先加入目标路由表，避免软链或 Windows 8.3 短路径别名触发自身冲突。
+				continue
+			}
 			if matchesSavedConfigFilter(rule.Config, to) {
 				// 目的目录可能通过软链或 Windows 短路径被引用，比较前统一路径部分。
 				rule.Config = to
@@ -497,9 +551,17 @@ func relinkSavedTunnels(fromConfig, toConfig string, write bool, move func() err
 			if !matchesSavedConfigFilter(rule.Config, from) {
 				continue
 			}
+			if sameSavedConfigPath(rule.Config, to) {
+				sig := rule.routeSignature()
+				if other, exists := routes[sig]; exists && other != rule.ID {
+					return fmt.Errorf("隧道规则 %s 与 %s 在新位置指向相同路由，请先编辑或移除重复规则", rule.ID, other)
+				}
+				routes[sig] = rule.ID
+				continue
+			}
 			rule.Config = to
 			sig := rule.routeSignature()
-			if other, exists := routes[sig]; exists {
+			if other, exists := routes[sig]; exists && other != rule.ID {
 				return fmt.Errorf("隧道规则 %s 与 %s 在新位置指向相同路由，请先编辑或移除重复规则", rule.ID, other)
 			}
 			routes[sig] = rule.ID

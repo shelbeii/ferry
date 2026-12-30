@@ -141,7 +141,10 @@ func TestAIProductionAlwaysAsks(t *testing.T) {
 
 // AI 保存的模板标上 origin: ai
 func TestMarkAITemplate(t *testing.T) {
-	y := markAITemplate("id: demo\norigin: mine\nname: 演示\n")
+	y, err := markAITemplate("id: demo\norigin: mine\nname: 演示\n")
+	if err != nil {
+		t.Fatalf("markAITemplate 失败：%v", err)
+	}
 	if !strings.HasPrefix(y, "origin: ai") || strings.Count(y, "origin:") != 1 || !strings.Contains(y, "name: 演示") {
 		t.Fatalf("%s", y)
 	}
@@ -268,8 +271,8 @@ func TestAIDetailedToolsAndUploadHardening(t *testing.T) {
 	}
 	inDir, _ := json.Marshal(map[string]any{"locals": []string{dir}, "dir": "/opt/app"})
 	apDir := upload.Approve(context.Background(), inDir)
-	if apDir == nil || apDir.AsRoot || !strings.Contains(apDir.Detail, "3 个文件") || !strings.Contains(apDir.Detail, "23 B") {
-		t.Fatalf("目录上传确认信息不准确：%+v", apDir)
+	if apDir == nil || apDir.AsRoot || !strings.Contains(apDir.Detail, "3 个文件") || !strings.Contains(apDir.Detail, "23 B") || apDir.Danger == "" || apDir.Once == "" {
+		t.Fatalf("目录上传确认信息或子文件敏感告警不准确：%+v", apDir)
 	}
 	inEnv, _ := json.Marshal(map[string]any{"locals": []string{envFile}, "dir": "/opt/app"})
 	apEnv := upload.Approve(context.Background(), inEnv)

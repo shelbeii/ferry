@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path"
 	"regexp"
+	"strings"
 
 	"github.com/captain/ferry/internal/ai"
 	"github.com/captain/ferry/internal/config"
@@ -120,8 +122,13 @@ func (e *Engine) aiSoftwareLife(t *config.Target) []ai.Tool {
 				return nil
 			}
 			db := orDefault(a.Database, "全部库")
-			d := fmt.Sprintf("在服务器上写只有 root 能读的备份密码文件（%s 的安装目录下 ferry-backup.env）\n在 %s 的 backups 里加上一项：备份 %s 的 %s\n",
-				a.Name, orDefault(e.File.Path, "ferry.yaml"), a.Name, db)
+			ferryDir := strings.TrimRight(t.FerryDir, "/")
+			if ferryDir == "" {
+				ferryDir = AgentDir
+			}
+			envPath := path.Join(ferryDir, "backup-env", a.Name+".env")
+			d := fmt.Sprintf("在服务器上写只有 root 能读的备份密码文件（%s）\n在 %s 的 backups 里加上一项：备份 %s 的 %s\n",
+				envPath, orDefault(e.File.Path, "ferry.yaml"), a.Name, db)
 			return &ai.Approval{Kind: "软件：设置备份", Title: "给 " + a.Name + " 设置数据备份", Detail: d, AsRoot: true}
 		},
 		Run: func(ctx context.Context, in json.RawMessage) (string, error) {

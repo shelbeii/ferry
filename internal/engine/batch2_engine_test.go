@@ -32,8 +32,9 @@ func TestFollowCmdAndShGlobInjectionSafe(t *testing.T) {
 		t.Fatalf("once 分支应使用 printf + 单引号参数：%s", once)
 	}
 	loop := followCmd(LogOptions{Lines: 20, Follow: true}, evil)
-	if !strings.Contains(loop, `trap '\''[ -n "$pid" ] && kill "$pid" 2>/dev/null'\'' EXIT INT TERM`) {
-		t.Fatalf("follow 分支应注册 EXIT/INT/TERM 清理 trap：%s", loop)
+	if !strings.Contains(loop, `trap '\''[ -n "$sp" ] && kill "$sp" 2>/dev/null || :; [ -n "$pid" ] && kill "$pid" 2>/dev/null || :'\'' EXIT`) ||
+		!strings.Contains(loop, `trap '\''[ -n "$sp" ] && kill "$sp" 2>/dev/null || :; [ -n "$pid" ] && kill "$pid" 2>/dev/null || :; exit 0'\'' INT TERM HUP`) {
+		t.Fatalf("follow 分支应注册拆分的 EXIT 与 INT/TERM/HUP(exit 0) 清理 trap：%s", loop)
 	}
 	if got := shGlob("/var/log/app-[0-9].log"); got != `'/var/log/app-'[0-9]'.log'` {
 		t.Fatalf("合法字符类通配符应保留：%s", got)

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -18,6 +19,29 @@ import (
 	"github.com/captain/ferry/internal/proto"
 	"github.com/captain/ferry/internal/zipx"
 )
+
+var reExpandedComposeProject = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
+
+func validateExpandedComposeProject(proj string) error {
+	if proj == "" || strings.ContainsAny(proj, "\r\n\x00") || !reExpandedComposeProject.MatchString(proj) {
+		return fmt.Errorf("%q 无效（小写字母、数字、_ -，且以字母或数字开头）", proj)
+	}
+	return nil
+}
+
+func validateExpandedComposeProfile(prof string) error {
+	if strings.TrimSpace(prof) == "" || strings.ContainsAny(prof, " \t\r\n\x00") || strings.HasPrefix(prof, "-") {
+		return fmt.Errorf("%q 无效（不能为空、包含空白/控制字符或以 - 开头）", prof)
+	}
+	return nil
+}
+
+func validateExpandedComposeFile(p string) error {
+	if strings.TrimSpace(p) == "" || strings.ContainsAny(p, "\r\n\x00") || strings.Contains(p, `\`) {
+		return fmt.Errorf("%q 无效（请使用 / 分隔路径且不能包含换行符）", p)
+	}
+	return nil
+}
 
 // composeSpecFromApp 展开并组装 type: compose 的 AppSpec.Compose 字段。
 // 本地 compose 文件存在时一并解析服务列表、本地构建项和暴露端口；文件缺失时（如在无源码机器上查 status/logs）优雅跳过解析。
@@ -33,6 +57,9 @@ func composeSpecFromApp(f *config.File, t *config.Target, a *config.App, sc *con
 	for i, raw := range c.File {
 		p, err := lsc.Expand(raw)
 		if err != nil {
+			return nil, wrap(fmt.Sprintf("file[%d]", i), err)
+		}
+		if err := validateExpandedComposeFile(p); err != nil {
 			return nil, wrap(fmt.Sprintf("file[%d]", i), err)
 		}
 		expandedFiles = append(expandedFiles, f.LocalPath(p))
@@ -52,12 +79,23 @@ func composeSpecFromApp(f *config.File, t *config.Target, a *config.App, sc *con
 			return nil, wrap("project", err)
 		}
 	}
+	if err := validateExpandedComposeProject(proj); err != nil {
+		return nil, wrap("project", err)
+	}
 	profiles, err := sc.ExpandAll(c.Profiles)
 	if err != nil {
 		return nil, wrap("profiles", err)
 	}
+	for i, prof := range profiles {
+		if err := validateExpandedComposeProfile(prof); err != nil {
+			return nil, wrap(fmt.Sprintf("profiles[%d]", i), err)
+		}
+	}
 	env, err := sc.ExpandMap(a.Service.Env)
 	if err != nil {
+		return nil, fmt.Errorf("%s service.env：%w", a.Name, err)
+	}
+	if err := config.CheckComposeEnv(env); err != nil {
 		return nil, fmt.Errorf("%s service.env：%w", a.Name, err)
 	}
 
@@ -92,6 +130,18 @@ func composeSpecFromApp(f *config.File, t *config.Target, a *config.App, sc *con
 func composeUnitText(f *config.File, t *config.Target, a *config.App, sc *config.Scope, cs *proto.ComposeSpec) (string, error) {
 	svc := a.Service
 	wrap := func(field string, err error) error { return fmt.Errorf("%s %s：%w", a.Name, field, err) }
+
+	if cs == nil {
+		return "", fmt.Errorf("%s：缺少 compose 规格", a.Name)
+	}
+	if err := validateExpandedComposeProject(cs.Project); err != nil {
+		return "", wrap("compose.project", err)
+	}
+	for i, prof := range cs.Profiles {
+		if err := validateExpandedComposeProfile(prof); err != nil {
+			return "", wrap(fmt.Sprintf("compose.profiles[%d]", i), err)
+		}
+	}
 
 	pre, err := sc.ExpandAll(svc.ExecStartPre)
 	if err != nil {
@@ -159,7 +209,7 @@ func composeUnitText(f *config.File, t *config.Target, a *config.App, sc *config
 	} else if !svc.AutostartOn() {
 		hdr += " autostart=no"
 	}
-	line("%s", hdr)
+	line("%s", oneLine(hdr))
 
 	line("[Unit]")
 	line("Description=%s", oneLine(desc))
@@ -221,6 +271,9 @@ func (e *Engine) prepareComposeItem(p *targetPlan, it *item, o DeployOptions, tm
 	for i, raw := range c.File {
 		ex, err := lsc.Expand(raw)
 		if err != nil {
+			return fmt.Errorf("%s compose.file[%d]：%w", a.Name, i, err)
+		}
+		if err := validateExpandedComposeFile(ex); err != nil {
 			return fmt.Errorf("%s compose.file[%d]：%w", a.Name, i, err)
 		}
 		expandedFiles = append(expandedFiles, e.File.LocalPath(ex))

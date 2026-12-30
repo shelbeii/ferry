@@ -43,10 +43,36 @@ func (e *Engine) aiExecTool(s *session, target, scope, tool string) (ai.Tool, er
 	return ai.Tool{}, fmt.Errorf("%s 上不能用 %s", target, tool)
 }
 
+// precheckAIToolInput 在建连和生成确认预览前对文件写改与上传路径执行快速安全校验，
+// 防止敏感路径或受保护密钥文件触发远端读取或静默探测。
+func precheckAIToolInput(tool string, input json.RawMessage) error {
+	switch tool {
+	case "write_file", "patch_file":
+		var a struct {
+			Path string `json:"path"`
+		}
+		if err := json.Unmarshal(input, &a); err != nil {
+			return err
+		}
+		return validateAIFileWritePath(a.Path)
+	case "files_upload":
+		var a aiUploadArgs
+		if err := parseArgs(input, &a); err != nil {
+			return err
+		}
+		_, err := inspectAIUpload(a)
+		return err
+	}
+	return nil
+}
+
 // AIApproval 这次调用要用户确认的内容（确认框里显示）；只读、不用确认的返回 nil。参数不对时返回错误。
 func (e *Engine) AIApproval(target, scope, tool string, input json.RawMessage) (*ai.Approval, error) {
 	if !json.Valid(input) {
 		return nil, errors.New("参数不是 JSON")
+	}
+	if err := precheckAIToolInput(tool, input); err != nil {
+		return nil, err
 	}
 	t, err := e.File.Target(target)
 	if err != nil {

@@ -425,7 +425,7 @@ func (e *Engine) SoftwareInstall(target string, o SoftwareOptions) (*SoftwareRes
 		}
 		packageFormat = swtpl.FormatOf(v.Package.Format, file)
 	}
-	check := &proto.SwCheckSpec{Dir: dir, User: user, Java: java, JavaDir: javaDir, System: sys,
+	check := &proto.SwCheckSpec{Dir: dir, User: user, AllowRoot: v.Service.AllowRoot, Java: java, JavaDir: javaDir, System: sys,
 		NeedXZ: packageFormat == "tar.xz", ExecuteInDir: strings.HasPrefix(strings.TrimLeft(v.Service.Exec, " \t'\""), "${dir}/"), SELinux: v.SELinux}
 	e.Rep.Step("预检 %s 的安装目录、运行环境和系统依赖", tpl.Name)
 	if err := s.callData("swcheck", &proto.Request{SwCheck: check}, &chk); err != nil {
@@ -1017,6 +1017,7 @@ func renderPlan(tpl *swtpl.Template, v *swtpl.Variant, vars swtpl.Vars, pkg *swp
 		Title:       tpl.Name,
 		Exec:        strings.TrimSpace(x(v.Service.Exec)),
 		Workdir:     x(v.Service.Workdir),
+		EnvRaw:      true,
 		ServiceType: v.Service.Type,
 		AllowRoot:   v.Service.AllowRoot,
 		KeepOnFail:  v.Service.KeepOnFail,

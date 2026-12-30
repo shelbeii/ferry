@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/pem"
@@ -73,16 +74,13 @@ func (e *Engine) KeyGen(target, keyPath, write string) (*KeyGenResult, error) {
 		res.Generated = true
 		e.Rep.Info("已生成私钥 %s（公钥 %s.pub）", keyPath, keyPath)
 	}
-	pub := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey())))
-	if data, err := os.ReadFile(keyPath + ".pub"); err == nil {
-		pub = strings.TrimSpace(string(data)) // 带注释的那一行
-	}
+	pub := authorizedKeyForSigner(signer, keyPath+".pub")
 	res.Fingerprint = ssh.FingerprintSHA256(signer.PublicKey())
 
 	// 2. 用密码登录，安装公钥
 	e.Rep.Step("用密码登录 %s@%s:%d 安装公钥", t.User, t.Host, t.Port)
 	opts := e.dialOptions(t, cred)
-	opts.Auth, opts.IdentityFile = "password", ""
+	opts.Auth, opts.IdentityFile, opts.KeyData, opts.KeyName = "password", "", nil, ""
 	cred.forcePassword = true
 	c, err := remote.Dial(opts)
 	if err != nil {
@@ -104,10 +102,9 @@ func (e *Engine) KeyGen(target, keyPath, write string) (*KeyGenResult, error) {
 		e.Rep.Info("服务器上已经有这个公钥")
 	}
 
-	// 3. 只用这把私钥重新登录
+	// 3. 只用这把私钥重新登录（清除环境变量私钥覆盖，确保实测 keyPath）
 	e.Rep.Step("用新密钥登录验证")
-	vopts := e.dialOptions(t, cred)
-	vopts.Auth, vopts.IdentityFile, vopts.OnlyIdentity = "key", keyPath, true
+	vopts := e.keyGenVerifyOptions(t, cred, keyPath)
 	vc, err := remote.Dial(vopts)
 	if err != nil {
 		return nil, fmt.Errorf("公钥已安装，但用私钥登录失败（服务器可能禁用了公钥登录，或 sshd 的 AuthorizedKeysFile 不是默认位置）：%w", err)
@@ -222,6 +219,39 @@ func installKeyScript(pub string) string {
 		`chmod 600 "$HOME/.ssh/authorized_keys"`,
 		`command -v restorecon >/dev/null 2>&1 && restorecon -R "$HOME/.ssh" >/dev/null 2>&1 || true`,
 	}, "\n")
+}
+
+// keyGenVerifyOptions 构造 KeyGen 第 3 步专用连接参数：显式清空环境变量 KeyData/KeyName，
+// 并将 Passphrase 恢复为普通私钥口令回调，确保验证严格实测刚生成或复用的 keyPath。
+func (e *Engine) keyGenVerifyOptions(t *config.Target, cred *credentials, keyPath string) remote.Options {
+	vopts := e.dialOptions(t, cred)
+	vopts.Auth = "key"
+	vopts.IdentityFile = keyPath
+	vopts.OnlyIdentity = true
+	vopts.KeyData = nil
+	vopts.KeyName = ""
+	vopts.Passphrase = cred.Passphrase
+	return vopts
+}
+
+// authorizedKeyForSigner 读取伴随 .pub 公钥行（保留注释），仅在其解析出的公钥与私钥完全一致且为单行时采用，
+// 否则直接由 signer.PublicKey() 生成，防止陈旧或不匹配的 .pub 导致安装错误公钥。
+func authorizedKeyForSigner(signer ssh.Signer, pubPath string) string {
+	want := signer.PublicKey()
+	fallback := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(want)))
+	data, err := os.ReadFile(pubPath)
+	if err != nil {
+		return fallback
+	}
+	line := strings.TrimSpace(string(data))
+	if line == "" || strings.ContainsAny(line, "\r\n") {
+		return fallback
+	}
+	parsed, _, _, _, err := ssh.ParseAuthorizedKey([]byte(line))
+	if err != nil || !bytes.Equal(parsed.Marshal(), want.Marshal()) {
+		return fallback
+	}
+	return line
 }
 
 // configPath 写进配置的私钥路径：在用户目录下时写成 ~/...，统一用 /。

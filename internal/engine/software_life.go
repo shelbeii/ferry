@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path"
 	"path/filepath"
 	"strings"
 
@@ -172,7 +173,7 @@ func (e *Engine) SoftwareUpgrade(target, name string, o UpgradeOptions) (*proto.
 		return nil, &MajorUpgradeError{Target: t.Name, Name: name, From: in.Version, To: version}
 	}
 	var chk proto.SwCheck
-	if err := s.callData("swcheck", &proto.Request{SwCheck: &proto.SwCheckSpec{Dir: in.Dir, User: in.User}}, &chk); err != nil {
+	if err := s.callData("swcheck", &proto.Request{SwCheck: &proto.SwCheckSpec{Dir: in.Dir, User: in.User, AllowRoot: in.User == "root"}}, &chk); err != nil {
 		return nil, err
 	}
 	if pkg == nil {
@@ -303,12 +304,19 @@ func (e *Engine) SoftwareBackup(target, name, database string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if !ok {
-		return "", fmt.Errorf("本机没有保存 %s 的密码（可能是在别的电脑上装的）：在服务器上写好 %s/ferry-backup.env（%s=密码，只有 root 能读），再在 ferry.yaml 的 backups 里自己加上", name, in.Dir, pwVar)
+	ferryDir := strings.TrimRight(s.ferryDir, "/")
+	if ferryDir == "" {
+		ferryDir = AgentDir
 	}
-	envFile := in.Dir + "/ferry-backup.env"
+	if !ok {
+		hintPath := path.Join(ferryDir, "backup-env", name+".env")
+		return "", fmt.Errorf("本机没有保存 %s 的密码（可能是在别的电脑上装的）：在服务器上写好 %s（%s=密码，只有 root 能读），再在 ferry.yaml 的 backups 里自己加上", name, hintPath, pwVar)
+	}
+	envFile, cmd, err := softwareBackupEnvWriteCmd(ferryDir, name)
+	if err != nil {
+		return "", err
+	}
 	e.Rep.Step("在 %s 上写备份用的密码文件 %s（只有 root 能读）", t.Name, envFile)
-	cmd := "sh -c " + shQuote("umask 077; cat > "+shQuote(envFile)+" && chown root:root "+shQuote(envFile))
 	res, err := s.runPriv(e.ctx(), cmd, []byte(pwVar+"="+pw+"\n"), nil)
 	if err != nil {
 		return "", err
@@ -329,4 +337,53 @@ func (e *Engine) SoftwareBackup(target, name, database string) (string, error) {
 	}
 	e.Rep.Info("已在 %s 的 backups 里加上 %s：在「数据备份」里打开后每天 3 点备份", filepath.Base(e.File.Path), item)
 	return item, nil
+}
+
+// softwareBackupEnvWriteCmd 生成在 root 独占目录 <ferryDir>/backup-env 中安全、原子写入 0600 root:root <name>.env 的远端脚本，
+// 彻底脱离非 root 属主的安装目录（消除 TOCTOU、兼容软链数据盘与 BusyBox）。
+func softwareBackupEnvWriteCmd(ferryDir, name string) (envFile, cmd string, err error) {
+	if !strings.HasPrefix(ferryDir, "/") || path.Clean(ferryDir) != ferryDir || ferryDir == "/" || strings.ContainsAny(ferryDir, "\x00\r\n") {
+		return "", "", fmt.Errorf("Ferry 组件目录路径无效：%q", ferryDir)
+	}
+	if !reSoftwareArg.MatchString(name) || strings.Contains(name, "..") || name == "." {
+		return "", "", fmt.Errorf("软件实例名无效：%q", name)
+	}
+	envDir := ferryDir + "/backup-env"
+	envFile = envDir + "/" + name + ".env"
+	script := "set -eu\numask 077\n" +
+		"fdir=" + shQuote(ferryDir) + "\n" +
+		"envdir=" + shQuote(envDir) + "\n" +
+		"envfile=" + shQuote(envFile) + "\n" +
+		`[ -d "$fdir" ] && [ ! -L "$fdir" ] || { echo "Ferry 组件目录不存在或是符号链接" >&2; exit 1; }
+if [ -L "$envdir" ]; then
+    echo "backup-env 是符号链接，已拒绝写入" >&2
+    exit 1
+fi
+if [ -e "$envdir" ] && [ ! -d "$envdir" ]; then
+    echo "backup-env 不是目录，已拒绝写入" >&2
+    exit 1
+fi
+mkdir -p -- "$envdir"
+chmod 700 -- "$envdir"
+chown 0:0 -- "$envdir"
+if [ -L "$envfile" ]; then
+    echo "备份密码文件是符号链接，已拒绝覆盖" >&2
+    exit 1
+fi
+if [ -e "$envfile" ] && [ ! -f "$envfile" ]; then
+    echo "备份密码文件不是普通文件，已拒绝覆盖" >&2
+    exit 1
+fi
+tmp=$(mktemp "$envdir/.tmp.XXXXXX")
+trap 'rm -f -- "$tmp"' EXIT
+[ -f "$tmp" ] && [ ! -L "$tmp" ]
+chmod 0600 -- "$tmp"
+chown 0:0 -- "$tmp"
+cat > "$tmp"
+chmod 0600 -- "$tmp"
+chown 0:0 -- "$tmp"
+[ ! -L "$envdir" ] && [ ! -L "$envfile" ] && [ -f "$tmp" ] && [ ! -L "$tmp" ]
+mv -f -- "$tmp" "$envfile"
+`
+	return envFile, "sh -c " + shQuote(script), nil
 }

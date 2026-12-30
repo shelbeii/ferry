@@ -375,14 +375,14 @@ func (e *Engine) prepareUserAgent(s *session) (string, error) {
 	default:
 		return "", fmt.Errorf("不支持的服务器架构 %s", lines[0])
 	}
-	bin, err := agentbin.Get(arch)
+	meta, err := agentbin.Stat(arch)
 	if err != nil {
 		return "", err
 	}
 	dir := strings.TrimRight(lines[1], "/") + "/.cache/ferry"
-	agentPath := dir + "/ferry-agent-" + bin.SHA256[:12]
+	agentPath := dir + "/ferry-agent-" + meta.SHA256[:12]
 	checkCmd := fmt.Sprintf(`if [ -x %[1]s ] && actual=$(sha256sum < %[1]s 2>/dev/null) && [ "${actual%%%% *}" = %[2]s ]; then echo ok; fi`,
-		shQuote(agentPath), shQuote(bin.SHA256))
+		shQuote(agentPath), shQuote(meta.SHA256))
 	var okLine string
 	if _, err := s.c.RunContext(ctx, checkCmd, nil, func(line string) { okLine = strings.TrimSpace(line) }); err == nil && okLine == "ok" {
 		return agentPath, nil
@@ -390,13 +390,21 @@ func (e *Engine) prepareUserAgent(s *session) (string, error) {
 	if _, err := s.c.RunContext(ctx, "mkdir -p "+shQuote(dir)+" && chmod 700 "+shQuote(dir), nil, nil); err != nil {
 		return "", fmt.Errorf("创建用户组件目录失败：%w", err)
 	}
+	rc, openMeta, err := agentbin.Open(arch)
+	if err != nil {
+		return "", err
+	}
+	defer rc.Close()
+	if openMeta.SHA256 != meta.SHA256 {
+		agentPath = dir + "/ferry-agent-" + openMeta.SHA256[:12]
+	}
 	tmpLocal, err := os.CreateTemp("", "ferry-user-agent-*")
 	if err != nil {
 		return "", err
 	}
 	tmpPath := tmpLocal.Name()
 	defer os.Remove(tmpPath)
-	if _, err := tmpLocal.Write(bin.Data); err != nil {
+	if _, err := io.Copy(tmpLocal, rc); err != nil {
 		tmpLocal.Close()
 		return "", err
 	}

@@ -14,10 +14,99 @@ import (
 	"github.com/captain/ferry/internal/config"
 	"github.com/captain/ferry/internal/filetext"
 	"github.com/captain/ferry/internal/proto"
+	"github.com/captain/ferry/internal/remote"
 )
 
 // patchFileMax 局部编辑允许读取与修改的最大文本文件体积（2 MiB，远高于整文件覆写 write_file 的 32 KiB）。
 const patchFileMax = 2 << 20
+
+var errAIReadUnprivilegedDenied = errors.New("目标文件对当前登录用户不可读")
+
+const aiUnprivAccessCheckScript = `p="$f"
+while [ "$p" != "/" ] && [ "$p" != "." ]; do
+    if [ -L "$p" ]; then
+        echo "文件路径经过符号链接" >&2
+        exit 1
+    fi
+    d=$(dirname -- "$p")
+    if [ -e "$d" ] && [ ! -x "$d" ]; then
+        echo "FERRY_EACCES" >&2
+        exit 13
+    fi
+    p="$d"
+done
+if [ -e "$f" ] && [ ! -r "$f" ]; then
+    echo "FERRY_EACCES" >&2
+    exit 13
+fi
+`
+
+func isFerryManagedEnvPath(p string) bool {
+	clean := path.Clean(strings.TrimSpace(strings.ReplaceAll(p, "\\", "/")))
+	if clean == "" || clean == "." {
+		return false
+	}
+	low := strings.ToLower(clean)
+	base := path.Base(low)
+	if base == "ferry.env" || strings.HasPrefix(base, "ferry.env.") ||
+		base == "ferry-backup.env" || strings.HasPrefix(base, "ferry-backup.env.") {
+		return true
+	}
+	if strings.Contains(low, "/backup-env/") || strings.HasSuffix(low, "/backup-env") {
+		return true
+	}
+	if strings.Contains(low, "/software/env/") || strings.HasSuffix(low, "/software/env") {
+		return true
+	}
+	return false
+}
+
+func isSensitiveEnvFile(p string) bool {
+	clean := path.Clean(strings.TrimSpace(strings.ReplaceAll(p, "\\", "/")))
+	if clean == "" || clean == "." {
+		return false
+	}
+	base := strings.ToLower(path.Base(clean))
+	if strings.HasSuffix(base, ".example") || strings.HasSuffix(base, ".sample") || strings.HasSuffix(base, ".template") {
+		return false
+	}
+	return base == ".env" || strings.HasPrefix(base, ".env.") || strings.HasSuffix(base, ".env")
+}
+
+// validateAIFileWritePath 在读取或修改远程文件之前统一拦截非法路径、Ferry 托管密钥文件与敏感凭据路径。
+func validateAIFileWritePath(p string) error {
+	if !strings.HasPrefix(p, "/") || path.Clean(p) != p || p == "/" || strings.ContainsAny(p, "\x00\r\n") {
+		return errors.New("path 要使用规范的绝对文件路径")
+	}
+	if proto.IsAppSecretsPath(p) {
+		return errors.New("此文件由 Ferry 管理，请在应用详情中更新密钥")
+	}
+	if isFerryManagedEnvPath(p) {
+		return errors.New("此文件是 Ferry 管理的凭据环境变量文件，不能通过 AI 读取或修改")
+	}
+	if reason := ai.SensitiveRemotePath(p); reason != "" {
+		return errors.New(reason)
+	}
+	return nil
+}
+
+func deferredPatchState(filePath, oldText, newText string, replaceAll bool) string {
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "patch\x00%s\x00%t\x00%d:%s\x00%d:%s", filePath, replaceAll, len(oldText), oldText, len(newText), newText)
+	return fmt.Sprintf("deferred-patch:%x", h.Sum(nil))
+}
+
+func deferredWriteState(filePath, content, mode string) string {
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "write\x00%s\x00%s\x00%d:%s", filePath, mode, len(content), content)
+	return fmt.Sprintf("deferred-write:%x", h.Sum(nil))
+}
+
+func (s *session) outputUser(ctx context.Context, cmd string) (string, remote.RunResult, error) {
+	var out strings.Builder
+	res, err := s.c.RunContext(ctx, cmd, nil, func(line string) { out.WriteString(line); out.WriteByte('\n') })
+	return out.String(), res, err
+}
 
 const aiPatchStateScript = `snapshot() {
     canonical=$(realpath -m -- "$f") || return 1
@@ -64,28 +153,48 @@ func (e *Engine) aiPatchFile(s *session, t *config.Target, conv string) ai.Tool 
 		if err := json.Unmarshal(in, &a); err != nil {
 			return a, err
 		}
-		if !strings.HasPrefix(a.Path, "/") || path.Clean(a.Path) != a.Path || a.Path == "/" || strings.ContainsAny(a.Path, "\x00\r\n") {
-			return a, errors.New("path 要使用规范的绝对文件路径")
-		}
-		if proto.IsAppSecretsPath(a.Path) {
-			return a, errors.New("此文件由 Ferry 管理，请在应用详情中更新密钥")
+		if err := validateAIFileWritePath(a.Path); err != nil {
+			return a, err
 		}
 		if a.OldText == "" {
 			return a, errors.New("old_text 不能为空")
 		}
+		if a.OldText == a.NewText {
+			return a, errors.New("old_text 与 new_text 相同，没有需要修改的内容")
+		}
 		return a, nil
 	}
-	read := func(ctx context.Context, f string) (state, old string, err error) {
-		script := "set -eu\nf=" + ai.ShellQuote(f) + "\n" + aiPatchStateScript + `before=$(snapshot)
+	read := func(ctx context.Context, f string, privileged bool) (state, old string, err error) {
+		if s == nil {
+			return "", "", errors.New("尚未建立服务器连接")
+		}
+		prefix := "set -eu\nf=" + ai.ShellQuote(f) + "\n"
+		if !privileged {
+			prefix += aiUnprivAccessCheckScript
+		}
+		script := prefix + aiPatchStateScript + `before=$(snapshot)
 printf '%s\n' "$before"
 head -c 2097153 -- "$f" | base64 -w0
 [ "$(snapshot)" = "$before" ]
 `
 		readCtx, cancel := context.WithTimeout(ctx, commandTimeout)
 		defer cancel()
-		out, res, runErr := s.outputPriv(readCtx, "sh -c "+ai.ShellQuote(script))
+		var out string
+		var res remote.RunResult
+		var runErr error
+		if privileged {
+			out, res, runErr = s.outputPriv(readCtx, "sh -c "+ai.ShellQuote(script))
+		} else {
+			out, res, runErr = s.outputUser(readCtx, "sh -c "+ai.ShellQuote(script))
+		}
+		if !privileged && (res.Code == 13 || strings.Contains(res.Stderr, "FERRY_EACCES") || strings.Contains(out, "FERRY_EACCES")) {
+			return "", "", errAIReadUnprivilegedDenied
+		}
 		if runErr != nil || res.Code != 0 {
 			msg := strings.TrimSpace(out)
+			if msg == "" {
+				msg = strings.TrimSpace(res.Stderr)
+			}
 			if msg == "" && runErr != nil {
 				msg = runErr.Error()
 			}
@@ -103,6 +212,32 @@ head -c 2097153 -- "$f" | base64 -w0
 			return "", "", errors.New("文件读取校验失败或超过 2 MiB")
 		}
 		return st, string(data), nil
+	}
+	deferredApproval := func(a args, reason, danger string) *ai.Approval {
+		mode := "仅替换唯一匹配"
+		if a.ReplaceAll {
+			mode = "替换全部匹配"
+		}
+		detail := fmt.Sprintf("目标文件：%s（%s）\n待替换片段（old_text）：\n%s\n替换为（new_text）：\n%s\n写入后权限：保留原权限",
+			a.Path, mode, ai.Clip(a.OldText, 2000), ai.Clip(a.NewText, 2000))
+		if ai.UsesSecrets(a.NewText) {
+			detail += "\n写入时会把安全输入代号替换为实际值。"
+		}
+		once := reason
+		dangers := []string{danger}
+		if sw := ai.SensitiveWrite(a.Path); sw != "" {
+			once = sw
+			dangers = append([]string{sw + "，请核对运行和登录影响"}, dangers...)
+		}
+		return &ai.Approval{
+			Kind:   "局部修改文件",
+			Title:  fmt.Sprintf("局部修改文件 %s（确认后以 root 校验并替换）", a.Path),
+			AsRoot: true,
+			State:  deferredPatchState(a.Path, a.OldText, a.NewText, a.ReplaceAll),
+			Once:   once,
+			Danger: strings.Join(dangers, "；"),
+			Detail: detail,
+		}
 	}
 	return ai.Tool{
 		Name: "patch_file",
@@ -122,7 +257,16 @@ head -c 2097153 -- "$f" | base64 -w0
 			if _, err := ai.FillSecrets(conv, a.NewText); err != nil {
 				return nil
 			}
-			state, old, err := read(ctx, a.Path)
+			// 业务 .env 文件禁止确认前预读原文，防止盲读探测或在未同意前泄露凭据差异。
+			if isSensitiveEnvFile(a.Path) {
+				return deferredApproval(a, "修改环境变量文件（可能含密钥）", "目标文件可能是包含凭据的环境变量文件，已禁止确认前预读原文，请核对路径与替换内容")
+			}
+			// 确认前仅以当前登录用户权限读取（不静默提权到 root），杜绝 root 权限盲读预言机。
+			privPreview := t != nil && t.User == "root"
+			state, old, err := read(ctx, a.Path, privPreview)
+			if errors.Is(err, errAIReadUnprivilegedDenied) {
+				return deferredApproval(a, "目标文件仅 root 可读", "目标文件对当前登录用户不可读，确认前未以 root 读取原文，请核对路径与替换内容")
+			}
 			if err != nil {
 				return nil
 			}
@@ -159,11 +303,14 @@ head -c 2097153 -- "$f" | base64 -w0
 			if expected == "" {
 				return "", errors.New("没有已确认的文件预览，请重新查看差异")
 			}
-			state, old, err := read(ctx, a.Path)
+			deferred := expected == deferredPatchState(a.Path, a.OldText, a.NewText, a.ReplaceAll)
+			state, old, err := read(ctx, a.Path, true)
 			if err != nil {
 				return "", err
 			}
-			if state != expected {
+			if deferred {
+				expected = state
+			} else if state != expected {
 				return "", errors.New("文件在确认期间发生变化，请重新查看差异并确认")
 			}
 			filledNew, err := ai.FillSecrets(conv, a.NewText)

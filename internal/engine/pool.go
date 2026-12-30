@@ -178,10 +178,8 @@ func (p *Pool) SetIdle(idle time.Duration) {
 	p.mu.Unlock()
 }
 
-// poolKey 决定两次连接能不能共用：服务器、用户、登录方式、私钥（含文件的修改时间，重新生成后不再复用旧连接）、
-// 主机公钥、sudo 认证方式与组件目录一致时共用同一条 SSH 传输（「连接」与「项目」也能复用，免重复握手）；
-// 提权隔离仍由每次请求的 target（Plain / Sudo / SudoAuth）严格控制，Plain 请求绝不会拿到已准备好的特权 agent。
-func poolKey(f *config.File, t *config.Target) string {
+// targetBasePoolKey 返回不含跳板机链的目标基础连接池键，供 poolKey 与 jumpPoolKey 复用，避免递归重置 visited/hops。
+func targetBasePoolKey(f *config.File, t *config.Target) string {
 	id := identity(f, t)
 	if id != "" {
 		if abs, err := filepath.Abs(id); err == nil {
@@ -201,37 +199,85 @@ func poolKey(f *config.File, t *config.Target) string {
 	if ferryDir == "" {
 		ferryDir = AgentDir
 	}
-	jumpSig := jumpPoolKey(f, t.Jump, map[string]bool{t.Name: true}, 0)
-	return strings.Join([]string{t.User, t.Host, fmt.Sprint(t.Port), t.Auth, id, t.HostKey, sudoAuth, ferryDir, strings.TrimSpace(t.Proxy), jumpSig}, "|")
+	return strings.Join([]string{t.User, t.Host, fmt.Sprint(t.Port), t.Auth, id, t.HostKey, sudoAuth, ferryDir, strings.TrimSpace(t.Proxy)}, "|")
 }
 
-func jumpPoolKey(f *config.File, j *config.JumpSpec, visited map[string]bool, depth int) string {
-	if j == nil || j.Empty() || depth >= config.MaxJumpHops {
-		return ""
+// poolKey 决定两次连接能不能共用：服务器、用户、登录方式、私钥（含文件的修改时间，重新生成后不再复用旧连接）、
+// 主机公钥、sudo 认证方式与组件目录一致时共用同一条 SSH 传输（「连接」与「项目」也能复用，免重复握手）；
+// 提权隔离仍由每次请求的 target（Plain / Sudo / SudoAuth）严格控制，Plain 请求绝不会拿到已准备好的特权 agent。
+func poolKey(f *config.File, t *config.Target) string {
+	key, err := poolKeyStrict(f, t)
+	if err != nil {
+		return targetBasePoolKey(f, t) + "|jump-err=" + err.Error()
+	}
+	return key
+}
+
+// poolKeyStrict 同 poolKey，但检测到跳板机循环引用或超过最大跳数时返回明确错误。
+func poolKeyStrict(f *config.File, t *config.Target) (string, error) {
+	base := targetBasePoolKey(f, t)
+	visited := map[string]bool{}
+	if t != nil && t.Name != "" {
+		visited[t.Name] = true
+	}
+	hops := 0
+	var jump *config.JumpSpec
+	if t != nil {
+		jump = t.Jump
+	}
+	jumpSig, err := jumpPoolKey(f, jump, visited, &hops)
+	if err != nil {
+		return "", err
+	}
+	return base + "|" + jumpSig, nil
+}
+
+func jumpPoolKey(f *config.File, j *config.JumpSpec, visited map[string]bool, hops *int) (string, error) {
+	if j == nil || j.Empty() {
+		return "", nil
 	}
 	if j.Ref == "" {
+		if *hops >= config.MaxJumpHops {
+			return "", fmt.Errorf("跳板机链超过上限 %d 跳", config.MaxJumpHops)
+		}
+		*hops++
 		id := j.IdentityFile
 		if f != nil && id != "" {
 			id = f.LocalPath(id)
 		}
-		return strings.Join([]string{j.User, j.Host, fmt.Sprint(j.Port), j.Auth, id, j.HostKey, strings.TrimSpace(j.Proxy)}, ":")
+		return strings.Join([]string{j.User, j.Host, fmt.Sprint(j.Port), j.Auth, id, j.HostKey, strings.TrimSpace(j.Proxy)}, ":"), nil
 	}
 	var segs []string
 	for _, part := range config.SplitJumpRefs(j.Ref) {
 		if f != nil {
-			if ref, ok := f.Targets[part]; ok && ref != nil && !visited[part] {
+			if ref, ok := f.Targets[part]; ok && ref != nil {
+				if visited[part] {
+					return "", fmt.Errorf("检测到跳板机循环引用（%s）", part)
+				}
+				if *hops >= config.MaxJumpHops {
+					return "", fmt.Errorf("跳板机链超过上限 %d 跳", config.MaxJumpHops)
+				}
+				*hops++
 				nextVisited := make(map[string]bool, len(visited)+1)
 				for k, v := range visited {
 					nextVisited[k] = v
 				}
 				nextVisited[part] = true
-				segs = append(segs, "ref="+part+"{"+poolKey(f, ref)+","+jumpPoolKey(f, ref.Jump, nextVisited, depth+1)+"}")
+				sub, err := jumpPoolKey(f, ref.Jump, nextVisited, hops)
+				if err != nil {
+					return "", err
+				}
+				segs = append(segs, "ref="+part+"{"+targetBasePoolKey(f, ref)+","+sub+"}")
 				continue
 			}
 		}
+		if *hops >= config.MaxJumpHops {
+			return "", fmt.Errorf("跳板机链超过上限 %d 跳", config.MaxJumpHops)
+		}
+		*hops++
 		segs = append(segs, "raw="+part)
 	}
-	return strings.Join(segs, ";")
+	return strings.Join(segs, ";"), nil
 }
 
 func refOf(f *config.File, t *config.Target) poolRef {
@@ -256,7 +302,10 @@ func refMetaOf(f *config.File, t *config.Target) poolRefMeta {
 
 // Acquire 取得到目标的连接（复用或新建）；用完调用返回的 release。
 func (p *Pool) Acquire(e *Engine, t *config.Target) (*conn, func(), error) {
-	key := poolKey(e.File, t)
+	key, err := poolKeyStrict(e.File, t)
+	if err != nil {
+		return nil, nil, err
+	}
 	ref := refOf(e.File, t)
 	meta := refMetaOf(e.File, t)
 	var justDialedEnt *poolEntry
@@ -662,6 +711,24 @@ func (p *Pool) InvalidateCredential(account string) {
 			p.invalidate(ent)
 		}
 	}
+}
+
+// liveConn 返回池中当前已建立且存活的对应连接（只读查看，不拨号、不增加引用计数）。
+func (p *Pool) liveConn(f *config.File, t *config.Target) *conn {
+	if p == nil || t == nil {
+		return nil
+	}
+	key, err := poolKeyStrict(f, t)
+	if err != nil {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	ent := p.entries[key]
+	if ent == nil || ent.dialing != nil || ent.stale || ent.cn == nil || ent.cn.c == nil || !ent.cn.c.Alive() {
+		return nil
+	}
+	return ent.cn
 }
 
 // Disconnect 断开目标当前的连接；返回是否有连接被断开。

@@ -470,6 +470,7 @@ func (e *Engine) installRuntimesAll(plans []*targetPlan, cont bool) error {
 	seenJDK := map[string]bool{}
 	failedJDK := map[string]error{}
 	seenNginx := map[string]bool{}
+	failedNginx := map[string]error{}
 	var downloadErr error
 	markDownloadFailed := func(p *targetPlan, err error) error {
 		e.emitTargetState(p.t.Name, "failed", err.Error())
@@ -539,23 +540,35 @@ func (e *Engine) installRuntimesAll(plans []*targetPlan, cont bool) error {
 			continue
 		}
 		ngxArch := nginxrt.ArchOf(p.s.arch)
+		var nginxRequiredErr error
 		for _, l := range p.needNginx {
 			if e.ctx().Err() != nil {
 				return remote.ErrCanceled
 			}
 			series := strings.TrimPrefix(strings.TrimPrefix(l, "nginx"), "-")
 			k := series + "|" + ngxArch
-			if seenNginx[k] {
-				continue
-			}
-			seenNginx[k] = true
-			if _, err := e.nginxPackage(series, ngxArch); err != nil {
-				if shouldAbortContinue(err) || e.ctx().Err() != nil {
-					return remote.ErrCanceled
+			ferr := failedNginx[k]
+			if ferr == nil && !seenNginx[k] {
+				seenNginx[k] = true
+				if _, err := e.nginxPackage(series, ngxArch); err != nil {
+					if shouldAbortContinue(err) || e.ctx().Err() != nil {
+						return remote.ErrCanceled
+					}
+					failedNginx[k] = err
+					ferr = err
+					e.Rep.Warn("下载 nginx %s 失败：%v", orStable(series), err)
 				}
-				// 非必需 HTTPS nginx 允许失败并继续，在各自 installNginx 中按原策略降级处理
-				e.Rep.Warn("下载 nginx %s 失败：%v", orStable(series), err)
 			}
+			if ferr != nil && nginxLinkRequired(p, l) {
+				nginxRequiredErr = ferr
+				break
+			}
+		}
+		if nginxRequiredErr != nil {
+			if err := markDownloadFailed(p, nginxRequiredErr); err != nil {
+				return err
+			}
+			continue
 		}
 		readyTodo = append(readyTodo, p)
 	}
@@ -583,7 +596,7 @@ func (e *Engine) installRuntimesAll(plans []*targetPlan, cont bool) error {
 			errs[i] = err
 			return
 		}
-		if err := ec.installNginx(p); err != nil {
+		if err := ec.installNginxWithPrefetch(p, failedNginx); err != nil {
 			errs[i] = err
 			return
 		}

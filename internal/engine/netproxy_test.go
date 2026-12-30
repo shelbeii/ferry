@@ -28,6 +28,7 @@ func TestNetProxy(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := serveNetProxy(ln)
+	p.allowLoopback = true // 本用例访问本机 httptest 服务端，默认生产模式禁止回环（见 TestNetProxyBlocksSSRFTargets）
 	defer p.Close()
 	if !strings.HasPrefix(p.URL, "http://ferry:") || !strings.Contains(p.URL, fmt.Sprintf("@127.0.0.1:%d", ln.Addr().(*net.TCPAddr).Port)) {
 		t.Fatalf("代理地址：%s", p.URL)

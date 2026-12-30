@@ -23,11 +23,13 @@ import (
 	"github.com/captain/ferry/internal/config"
 	"github.com/captain/ferry/internal/dbx"
 	"github.com/captain/ferry/internal/proto"
+	"github.com/captain/ferry/internal/remote"
 	"github.com/captain/ferry/internal/safe"
 	"github.com/captain/ferry/internal/secret"
 	"github.com/captain/ferry/internal/settings"
 	"github.com/captain/ferry/internal/swpkg"
 	"github.com/captain/ferry/internal/swtpl"
+	"gopkg.in/yaml.v3"
 )
 
 // AI 助手的两种模式
@@ -303,10 +305,10 @@ func aiProviderScope(model ai.Config) string {
 
 func aiDetailedTool(name string) bool {
 	switch name {
-	case "app_logs", "software_logs", "software_config_get", "build_log", "audit_log", "deploy_changes",
+	case "app_logs", "software_logs", "software_config_get", "software_config_edit", "build_log", "audit_log", "deploy_changes",
 		"config_get", "db_schema", "db_query", "redis_query", "ssh_sessions", aiSudoList,
 		"files_list", "files_preview", "files_size", "files_access", "files_download",
-		"app_info", "app_log_runs", "keep_scan":
+		"patch_file", "app_info", "app_log_runs", "keep_scan":
 		return true
 	}
 	return false
@@ -1358,11 +1360,8 @@ func (e *Engine) aiWriteFile(s *session, t *config.Target, conv string) ai.Tool 
 		if err := json.Unmarshal(in, &a); err != nil {
 			return a, err
 		}
-		if !strings.HasPrefix(a.Path, "/") || path.Clean(a.Path) != a.Path || a.Path == "/" || strings.ContainsAny(a.Path, "\x00\r\n") {
-			return a, errors.New("path 要使用规范的绝对文件路径")
-		}
-		if proto.IsAppSecretsPath(a.Path) {
-			return a, errors.New("此文件由 Ferry 管理，请在应用详情中更新密钥")
+		if err := validateAIFileWritePath(a.Path); err != nil {
+			return a, err
 		}
 		if a.Mode != "" && !reMode.MatchString(a.Mode) {
 			return a, errors.New("mode 要写八进制权限，如 644")
@@ -1372,8 +1371,15 @@ func (e *Engine) aiWriteFile(s *session, t *config.Target, conv string) ai.Tool 
 		}
 		return a, nil
 	}
-	read := func(ctx context.Context, f string) (state, old string, ok bool) {
-		script := "set -eu\nf=" + ai.ShellQuote(f) + "\n" + aiFileStateScript + `before=$(snapshot)
+	read := func(ctx context.Context, f string, privileged bool) (state, old string, ok bool, unprivDenied bool) {
+		if s == nil {
+			return "", "", false, false
+		}
+		prefix := "set -eu\nf=" + ai.ShellQuote(f) + "\n"
+		if !privileged {
+			prefix += aiUnprivAccessCheckScript
+		}
+		script := prefix + aiFileStateScript + `before=$(snapshot)
 printf '%s\n' "$before"
 if [ "$before" != missing ]; then
     head -c 32769 -- "$f" | base64 -w0
@@ -1382,20 +1388,55 @@ fi
 `
 		readCtx, cancel := context.WithTimeout(ctx, commandTimeout)
 		defer cancel()
-		out, res, err := s.outputPriv(readCtx, "sh -c "+ai.ShellQuote(script))
+		var out string
+		var res remote.RunResult
+		var err error
+		if privileged {
+			out, res, err = s.outputPriv(readCtx, "sh -c "+ai.ShellQuote(script))
+		} else {
+			out, res, err = s.outputUser(readCtx, "sh -c "+ai.ShellQuote(script))
+		}
+		if !privileged && (res.Code == 13 || strings.Contains(res.Stderr, "FERRY_EACCES") || strings.Contains(out, "FERRY_EACCES")) {
+			return "", "", false, true
+		}
 		if err != nil || res.Code != 0 {
-			return "", "", false
+			return "", "", false, false
 		}
 		state, b64, ok := strings.Cut(out, "\n")
 		if !ok || state == "" {
-			return "", "", false
+			return "", "", false, false
 		}
 		data, err := base64.StdEncoding.DecodeString(strings.TrimSpace(b64))
 		if err != nil || len(data) > writeFileDiffMax || (state != "missing" &&
 			!strings.HasSuffix(state, fmt.Sprintf(":%x", sha256.Sum256(data)))) {
-			return "", "", false
+			return "", "", false, false
 		}
-		return state, string(data), true
+		return state, string(data), true, false
+	}
+	deferredApproval := func(a args, reason, danger string) *ai.Approval {
+		mode := a.Mode
+		if mode == "" {
+			mode = "已有文件保留原权限，新文件为 644"
+		}
+		detail := "新文件内容（确认前未读取服务器原文件）：\n" + a.Content + "\n写入后权限：" + mode
+		if ai.UsesSecrets(a.Content) {
+			detail += "\n写入时会把安全输入代号替换为实际值。"
+		}
+		once := reason
+		dangers := []string{danger}
+		if sw := ai.SensitiveWrite(a.Path); sw != "" {
+			once = sw
+			dangers = append([]string{sw + "，请核对运行和登录影响"}, dangers...)
+		}
+		return &ai.Approval{
+			Kind:   "写文件",
+			Title:  "写入文件 " + a.Path,
+			AsRoot: true,
+			State:  deferredWriteState(a.Path, a.Content, a.Mode),
+			Once:   once,
+			Danger: strings.Join(dangers, "；"),
+			Detail: detail,
+		}
 	}
 	return ai.Tool{
 		Name:        "write_file",
@@ -1413,7 +1454,14 @@ fi
 			if _, err := ai.FillSecrets(conv, a.Content); err != nil {
 				return nil
 			}
-			state, old, ok := read(ctx, a.Path)
+			if isSensitiveEnvFile(a.Path) {
+				return deferredApproval(a, "修改环境变量文件（可能含密钥）", "目标文件可能是包含凭据的环境变量文件，已禁止确认前预读原文，请核对路径与新内容")
+			}
+			privPreview := t != nil && t.User == "root"
+			state, old, ok, unprivDenied := read(ctx, a.Path, privPreview)
+			if unprivDenied {
+				return deferredApproval(a, "目标文件仅 root 可读", "目标文件对当前登录用户不可读，确认前未以 root 读取原文，请核对路径与新内容")
+			}
 			if !ok {
 				return nil
 			}
@@ -1457,6 +1505,7 @@ fi
 			if state == "" {
 				return "", errors.New("没有已确认的文件预览，请重新查看差异")
 			}
+			deferred := state == deferredWriteState(a.Path, a.Content, a.Mode)
 			content, err := ai.FillSecrets(conv, a.Content)
 			if err != nil {
 				return "", err
@@ -1464,8 +1513,12 @@ fi
 			if len(content) > writeFileDiffMax {
 				return "", errors.New("替换安全输入后的文件太大")
 			}
-			script := "set -eu\nf=" + ai.ShellQuote(a.Path) + "\nexpected=" + ai.ShellQuote(state) + "\n" +
-				"mode=" + ai.ShellQuote(a.Mode) + "\n" + aiFileStateScript + `
+			initExpected := "expected=" + ai.ShellQuote(state) + "\n"
+			if deferred {
+				initExpected = "expected=$(snapshot)\n"
+			}
+			script := "set -eu\nf=" + ai.ShellQuote(a.Path) + "\n" +
+				"mode=" + ai.ShellQuote(a.Mode) + "\n" + aiFileStateScript + initExpected + `
 check() {
     [ "$(snapshot)" = "$expected" ] || { echo "文件在确认期间发生变化，请重新查看差异并确认" >&2; exit 1; }
 }
@@ -1623,12 +1676,18 @@ func (e *Engine) aiSaveTemplate() ai.Tool {
 		Schema:      schema(map[string]any{"yaml": str("模板的完整 YAML")}, "yaml"),
 		Approve: func(ctx context.Context, in json.RawMessage) *ai.Approval {
 			var a args
-			json.Unmarshal(in, &a)
-			tpl, err := swtpl.Parse([]byte(a.YAML))
+			if json.Unmarshal(in, &a) != nil {
+				return nil
+			}
+			marked, err := markAITemplate(a.YAML)
+			if err != nil {
+				return nil
+			}
+			tpl, err := swtpl.Parse([]byte(marked))
 			if err != nil {
 				return nil // 格式不对：执行时把错误交回模型修改
 			}
-			ap := &ai.Approval{Kind: "保存模板：" + tpl.ID, Title: fmt.Sprintf("保存软件模板「%s」（%s）", tpl.Name, tpl.ID), Detail: a.YAML}
+			ap := &ai.Approval{Kind: "保存模板：" + tpl.ID, Title: fmt.Sprintf("保存软件模板「%s」（%s）", tpl.Name, tpl.ID), Detail: marked}
 			if old, err := swtpl.Find(e.Settings.TemplateDir(), tpl.ID); err == nil {
 				if old.Builtin {
 					ap.Title += "，会替换同 ID 的内置模板"
@@ -1643,7 +1702,11 @@ func (e *Engine) aiSaveTemplate() ai.Tool {
 			if err := json.Unmarshal(in, &a); err != nil {
 				return "", fmt.Errorf("参数格式不对：%v", err)
 			}
-			tpl, err := swtpl.Save(e.Settings.TemplateDir(), []byte(markAITemplate(a.YAML)))
+			marked, err := markAITemplate(a.YAML)
+			if err != nil {
+				return "", fmt.Errorf("模板有问题，没有保存：%v", err)
+			}
+			tpl, err := swtpl.Save(e.Settings.TemplateDir(), []byte(marked))
 			if err != nil {
 				return "", fmt.Errorf("模板有问题，没有保存：%v", err)
 			}
@@ -1652,16 +1715,52 @@ func (e *Engine) aiSaveTemplate() ai.Tool {
 	}
 }
 
-// markAITemplate 给 AI 写的模板加上 origin: ai（去掉它自己写的 origin），以后安装时界面会提醒先看步骤。
-func markAITemplate(y string) string {
-	var keep []string
-	for _, l := range strings.Split(y, "\n") {
-		if strings.HasPrefix(l, "origin:") {
+// markAITemplate 通过 yaml.v3 AST 给 AI 写的模板设置顶层 origin: ai（移除任意写法的旧 origin 键），
+// 兼容带 --- 文档头、整体缩进根映射与引号/空格形式的 origin 键，避免朴素文本拼接破坏 YAML 结构。
+func markAITemplate(y string) (string, error) {
+	if strings.TrimSpace(y) == "" {
+		return "", errors.New("模板内容为空")
+	}
+	var doc yaml.Node
+	dec := yaml.NewDecoder(strings.NewReader(y))
+	if err := dec.Decode(&doc); err != nil {
+		return "", fmt.Errorf("模板格式不对：%w", err)
+	}
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
+		return "", errors.New("模板格式不对：顶层必须是 YAML 映射对象")
+	}
+	root := doc.Content[0]
+	var rest []*yaml.Node
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		k, v := root.Content[i], root.Content[i+1]
+		if k.Kind == yaml.ScalarNode && k.Value == "origin" {
 			continue
 		}
-		keep = append(keep, l)
+		rest = append(rest, k, v)
 	}
-	return "origin: ai # 由 AI 助手保存：安装前看一下步骤\n" + strings.Join(keep, "\n")
+	keyNode := &yaml.Node{
+		Kind:  yaml.ScalarNode,
+		Tag:   "!!str",
+		Value: "origin",
+	}
+	valNode := &yaml.Node{
+		Kind:        yaml.ScalarNode,
+		Tag:         "!!str",
+		Value:       "ai",
+		LineComment: "# 由 AI 助手保存：安装前看一下步骤",
+	}
+	root.Content = append([]*yaml.Node{keyNode, valNode}, rest...)
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(&doc); err != nil {
+		_ = enc.Close()
+		return "", fmt.Errorf("生成模板 YAML 失败：%w", err)
+	}
+	if err := enc.Close(); err != nil {
+		return "", fmt.Errorf("生成模板 YAML 失败：%w", err)
+	}
+	return buf.String(), nil
 }
 
 // serverLog 在服务器的系统日志里记一笔（journalctl -t ferry-ai 能查到），失败不影响执行。

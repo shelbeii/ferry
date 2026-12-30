@@ -3,6 +3,7 @@ package engine
 import (
 	"fmt"
 	"io"
+	"sync"
 	"time"
 
 	"github.com/captain/ferry/internal/remote"
@@ -24,6 +25,26 @@ type TermIO struct {
 // LatencyEvery 终端开着时多久量一次往返时间。
 const LatencyEvery = 5 * time.Second
 
+// latencyGuard 同步解绑终端测延迟回调，确保 Terminal 返回后绝不再向已关闭的流写入延迟帧。
+type latencyGuard struct {
+	mu     sync.Mutex
+	report func(ms float64, slow bool)
+}
+
+func (g *latencyGuard) emit(ms float64, slow bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.report != nil {
+		g.report(ms, slow)
+	}
+}
+
+func (g *latencyGuard) detach() {
+	g.mu.Lock()
+	g.report = nil
+	g.mu.Unlock()
+}
+
 // Terminal 在目标上打开交互式终端：用配置里的登录方式（复用连接池里的连接），以登录用户启动 shell，
 // 伪终端类型 xterm-256color。直到 shell 退出、连接断开或请求取消；返回 shell 的退出码。
 func (e *Engine) Terminal(target string, tio TermIO) (int, error) {
@@ -36,27 +57,34 @@ func (e *Engine) Terminal(target string, tio TermIO) (int, error) {
 		if err != nil {
 			return -1, err
 		}
-		// 审计：开、关各记一条（同一个会话号，关的时候带上用了多久）；不记录里面敲的命令
-		open := s.auditEntry("terminal-open", s.label, "", nil)
-		open.Session = fmt.Sprintf("%s-t%d", processSession, termSeq.Add(1))
-		s.audit(open)
-		opened := time.Now()
+		var (
+			started   bool
+			opened    time.Time
+			sessionID string
+		)
 		stop := make(chan struct{})
-		started := false
+		guard := &latencyGuard{report: tio.OnLatency}
 		code, err := s.c.Shell(e.ctx(), remote.ShellOptions{
 			Term: "xterm-256color", Cols: tio.Cols, Rows: tio.Rows,
 			Stdin: tio.Stdin, Stdout: tio.Stdout, Resize: tio.Resize,
 			OnStart: func() {
 				started = true
+				opened = time.Now()
+				// 仅在交互 shell 真正启动后记录 terminal-open，避免半开连接自动重试留下孤儿审计记录。
+				sessionID = fmt.Sprintf("%s-t%d", processSession, termSeq.Add(1))
+				open := s.auditEntry("terminal-open", s.label, "", nil)
+				open.Session = sessionID
+				s.audit(open)
 				if tio.OnOpen != nil {
 					tio.OnOpen(s.label)
 				}
 				if tio.OnLatency != nil {
-					safe.Go("终端测延迟", func() { measureLatency(s.c, tio.OnLatency, stop) })
+					safe.Go("终端测延迟", func() { measureLatency(s.c, guard.emit, stop) })
 				}
 			},
 		})
 		close(stop)
+		guard.detach()
 		if err != nil && err != remote.ErrCanceled {
 			s.broken.Store(true)
 		} else if err == remote.ErrCanceled && !s.c.OKWithin(2*time.Second) {
@@ -68,12 +96,14 @@ func (e *Engine) Terminal(target string, tio TermIO) (int, error) {
 			s.close()
 			continue
 		}
-		closed := s.auditEntry("terminal-close", s.label, "用了 "+humanDuration(time.Since(opened).Round(time.Second)), nil)
-		closed.Session = open.Session
-		if err != nil && err != remote.ErrCanceled {
-			closed.Result, closed.Error = "failed", err.Error()
+		if started {
+			closed := s.auditEntry("terminal-close", s.label, "用了 "+humanDuration(time.Since(opened).Round(time.Second)), nil)
+			closed.Session = sessionID
+			if err != nil && err != remote.ErrCanceled {
+				closed.Result, closed.Error = "failed", err.Error()
+			}
+			s.audit(closed)
 		}
-		s.audit(closed)
 		s.close()
 		return code, err
 	}
@@ -82,10 +112,19 @@ func (e *Engine) Terminal(target string, tio TermIO) (int, error) {
 
 // measureLatency 终端开着时定时量到服务器的往返时间，直到 stop 关闭。
 func measureLatency(c *remote.Client, report func(ms float64, slow bool), stop <-chan struct{}) {
-	t := time.NewTicker(LatencyEvery)
+	runMeasureLatency(c.Latency, report, LatencyEvery, stop)
+}
+
+func runMeasureLatency(probe func(timeout, maxAge time.Duration) (time.Duration, error), report func(ms float64, slow bool), every time.Duration, stop <-chan struct{}) {
+	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
-		d, err := c.Latency(LatencyTimeout, 0)
+		select {
+		case <-stop:
+			return
+		default:
+		}
+		d, err := probe(LatencyTimeout, 0)
 		select {
 		case <-stop:
 			return

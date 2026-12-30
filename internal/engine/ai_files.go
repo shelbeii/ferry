@@ -13,21 +13,205 @@ import (
 	"github.com/captain/ferry/internal/ai"
 	"github.com/captain/ferry/internal/appdir"
 	"github.com/captain/ferry/internal/config"
+	"github.com/captain/ferry/internal/proto"
 	"github.com/captain/ferry/internal/remote"
 )
 
-func localPathStats(p string) (size int64, files int, isDir bool, err error) {
-	st, err := os.Stat(p)
+type aiUploadArgs struct {
+	Locals    []string `json:"locals"`
+	Dir       string   `json:"dir"`
+	Overwrite bool     `json:"overwrite"`
+}
+
+type aiUploadSummary struct {
+	Items      []string
+	Dangers    []string
+	Once       string
+	TotalBytes int64
+	TotalFiles int
+}
+
+func appendUniqueReason(dst []string, seen map[string]bool, reason string) []string {
+	if reason == "" || seen[reason] {
+		return dst
+	}
+	seen[reason] = true
+	return append(dst, reason)
+}
+
+func validateAIUploadRemoteDst(dst string) error {
+	if proto.IsAppSecretsPath(dst) {
+		return fmt.Errorf("目标路径 %s 属于 Ferry 管理的应用密钥文件，禁止通过文件上传覆盖，请在应用详情中更新密钥", dst)
+	}
+	if isFerryManagedEnvPath(dst) {
+		return fmt.Errorf("目标路径 %s 属于 Ferry 管理的凭据环境变量文件，禁止通过文件上传覆盖", dst)
+	}
+	return nil
+}
+
+func inspectAIUpload(a aiUploadArgs) (*aiUploadSummary, error) {
+	if len(a.Locals) == 0 {
+		return nil, errors.New("locals 不能为空")
+	}
+	if a.Dir == "" || !strings.HasPrefix(a.Dir, "/") || path.Clean(a.Dir) != a.Dir || strings.ContainsAny(a.Dir, "\x00\r\n") {
+		return nil, errors.New("dir 要使用规范的绝对目录路径")
+	}
+	for _, p := range a.Locals {
+		if strings.TrimSpace(p) == "" || strings.ContainsAny(p, "\x00\r\n") {
+			return nil, errors.New("locals 里包含无效的本机路径")
+		}
+		if !filepath.IsAbs(p) {
+			return nil, fmt.Errorf("locals 里的本机路径必须使用绝对路径：%q", p)
+		}
+	}
+	if err := remote.CheckUploadNames(a.Locals); err != nil {
+		return nil, err
+	}
+
+	out := &aiUploadSummary{}
+	seenDanger := map[string]bool{}
+	addDanger := func(reason string, requireOnce bool) {
+		out.Dangers = appendUniqueReason(out.Dangers, seenDanger, reason)
+		if requireOnce && out.Once == "" && reason != "" {
+			out.Once = reason
+		}
+	}
+
+	if err := validateAIUploadRemoteDst(a.Dir); err != nil {
+		return nil, err
+	}
+	if a.Dir == "/" {
+		addDanger("上传到服务器根目录 /", true)
+	} else if why := ai.SensitiveWrite(a.Dir); why != "" {
+		addDanger(why, true)
+	}
+
+	ferryDirSlash := canonicalFerryDirSlash()
+	for _, p := range a.Locals {
+		lst, err := os.Lstat(p)
+		if err != nil {
+			return nil, err
+		}
+		if lst.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("不支持通过 AI 直接上传符号链接，请指定真实文件或目录：%s", p)
+		}
+		clean := filepath.Clean(p)
+		topName := filepath.Base(clean)
+		topRemote := path.Join(a.Dir, topName)
+		if err := validateAIUploadRemoteDst(topRemote); err != nil {
+			return nil, err
+		}
+		if why := ai.SensitiveWrite(topRemote); why != "" {
+			addDanger(why, true)
+		}
+		if ai.SensitiveRemotePath(topRemote) != "" {
+			addDanger("上传目标涉及系统或凭据敏感路径", true)
+		}
+
+		sz, cnt, isDir, localDangers, err := localPathStatsWithFerryDir(clean, topRemote, ferryDirSlash, func(remoteDst string) error {
+			if err := validateAIUploadRemoteDst(remoteDst); err != nil {
+				return err
+			}
+			if why := ai.SensitiveWrite(remoteDst); why != "" {
+				addDanger(why, true)
+			}
+			if ai.SensitiveRemotePath(remoteDst) != "" {
+				addDanger("上传目标涉及系统或凭据敏感路径", true)
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		for _, why := range localDangers {
+			addDanger(why, true)
+		}
+		if isDir {
+			out.Items = append(out.Items, fmt.Sprintf("%s（目录，%d 个文件，共 %s）", p, cnt, humanBytes(sz)))
+		} else {
+			out.Items = append(out.Items, fmt.Sprintf("%s（%s）", p, humanBytes(sz)))
+		}
+		out.TotalBytes += sz
+		out.TotalFiles += cnt
+	}
+	return out, nil
+}
+
+// evalSymlinksFn 便于单元测试统计并验证目录遍历不发生逐文件 EvalSymlinks 系统调用。
+var evalSymlinksFn = filepath.EvalSymlinks
+
+func canonicalLocalPathSlash(p string) string {
+	clean := filepath.Clean(strings.TrimSpace(p))
+	if clean == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(clean); err == nil {
+		clean = abs
+	}
+	if real, err := evalSymlinksFn(clean); err == nil {
+		clean = filepath.Clean(real)
+	}
+	return strings.ToLower(filepath.ToSlash(clean))
+}
+
+func canonicalFerryDirSlash() string {
+	raw := filepath.Clean(appdir.Dir())
+	if raw == "" {
+		return ""
+	}
+	if real, err := evalSymlinksFn(raw); err == nil {
+		raw = filepath.Clean(real)
+	}
+	return strings.ToLower(filepath.ToSlash(raw))
+}
+
+func localPathStats(p, remoteRoot string, onRemote func(string) error) (size int64, files int, isDir bool, dangers []string, err error) {
+	return localPathStatsWithFerryDir(p, remoteRoot, canonicalFerryDirSlash(), onRemote)
+}
+
+func localPathStatsWithFerryDir(p, remoteRoot, ferryDirSlash string, onRemote func(string) error) (size int64, files int, isDir bool, dangers []string, err error) {
+	seen := map[string]bool{}
+	realRootSlash := canonicalLocalPathSlash(p)
+	if why := sensitiveLocalUploadCanonical(realRootSlash, ferryDirSlash); why != "" {
+		dangers = appendUniqueReason(dangers, seen, why)
+	}
+	st, err := os.Lstat(p)
 	if err != nil {
-		return 0, 0, false, err
+		return 0, 0, false, nil, err
 	}
 	if !st.IsDir() {
-		return st.Size(), 1, false, nil
+		if !st.Mode().IsRegular() {
+			return 0, 0, false, dangers, fmt.Errorf("只支持上传普通文件或目录：%s", p)
+		}
+		return st.Size(), 1, false, dangers, nil
 	}
 	isDir = true
-	err = filepath.WalkDir(p, func(_ string, d os.DirEntry, walkErr error) error {
+	rootPrefix := strings.TrimRight(realRootSlash, "/")
+	err = filepath.WalkDir(p, func(cur string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
+		}
+		if cur != p {
+			if d.Type()&os.ModeSymlink != 0 {
+				// UploadTree 会跳过目录内的符号链接，这里同样跳过，不将其计入文件数。
+				return nil
+			}
+			rel, rerr := filepath.Rel(p, cur)
+			if rerr != nil {
+				return rerr
+			}
+			relSlash := filepath.ToSlash(rel)
+			if relSlash != "." && relSlash != "" {
+				curCanonicalSlash := rootPrefix + "/" + strings.ToLower(relSlash)
+				if why := sensitiveLocalUploadCanonical(curCanonicalSlash, ferryDirSlash); why != "" {
+					dangers = appendUniqueReason(dangers, seen, why)
+				}
+				if onRemote != nil && remoteRoot != "" {
+					if err := onRemote(path.Join(remoteRoot, relSlash)); err != nil {
+						return err
+					}
+				}
+			}
 		}
 		if d.IsDir() || !d.Type().IsRegular() {
 			return nil
@@ -40,29 +224,20 @@ func localPathStats(p string) (size int64, files int, isDir bool, err error) {
 		files++
 		return nil
 	})
-	return size, files, isDir, err
+	return size, files, isDir, dangers, err
 }
 
 func sensitiveLocalUpload(p string) string {
-	clean := filepath.Clean(strings.TrimSpace(p))
-	if clean == "" {
+	return sensitiveLocalUploadCanonical(canonicalLocalPathSlash(p), canonicalFerryDirSlash())
+}
+
+func sensitiveLocalUploadCanonical(slash, ferryDir string) string {
+	if slash == "" {
 		return ""
 	}
-	if abs, err := filepath.Abs(clean); err == nil {
-		clean = abs
-	}
-	if real, err := filepath.EvalSymlinks(clean); err == nil {
-		clean = real
-	}
-	slash := strings.ToLower(filepath.ToSlash(clean))
-	if reason := ai.SensitiveRemotePath(slash); reason != "" {
+	if isFerryManagedEnvPath(slash) || ai.SensitiveRemotePath(slash) != "" {
 		return "包含本机敏感凭据或私钥文件"
 	}
-	rawFerryDir := filepath.Clean(appdir.Dir())
-	if realFerryDir, err := filepath.EvalSymlinks(rawFerryDir); err == nil {
-		rawFerryDir = filepath.Clean(realFerryDir)
-	}
-	ferryDir := strings.ToLower(filepath.ToSlash(rawFerryDir))
 	if ferryDir != "" && (slash == ferryDir || strings.HasPrefix(slash, ferryDir+"/")) {
 		return "包含 Ferry 本地数据目录（可能含凭据、配置或历史记录）"
 	}
@@ -375,35 +550,17 @@ func (e *Engine) aiFileTools(t *config.Target, change bool) []ai.Tool {
 				if t.Production || !t.AllowAIChanges() {
 					return nil
 				}
-				var a struct {
-					Locals    []string `json:"locals"`
-					Dir       string   `json:"dir"`
-					Overwrite bool     `json:"overwrite"`
-				}
-				if parseArgs(in, &a) != nil || len(a.Locals) == 0 || a.Dir == "" {
+				var a aiUploadArgs
+				if parseArgs(in, &a) != nil {
 					return nil
 				}
-				var d []string
-				var dangers []string
-				total := int64(0)
-				totalFiles := 0
-				for _, p := range a.Locals {
-					sz, cnt, isDir, err := localPathStats(p)
-					if err != nil {
-						return nil
-					}
-					if isDir {
-						d = append(d, fmt.Sprintf("%s（目录，%d 个文件，共 %s）", p, cnt, humanBytes(sz)))
-					} else {
-						d = append(d, fmt.Sprintf("%s（%s）", p, humanBytes(sz)))
-					}
-					if why := sensitiveLocalUpload(p); why != "" {
-						dangers = append(dangers, why)
-					}
-					total += sz
-					totalFiles += cnt
+				sum, err := inspectAIUpload(a)
+				if err != nil {
+					return nil
 				}
-				d = append(d, fmt.Sprintf("上传到服务器 %s 的 %s，共 %d 个文件（%s）", t.Name, a.Dir, totalFiles, humanBytes(total)))
+				d := append([]string(nil), sum.Items...)
+				dangers := append([]string(nil), sum.Dangers...)
+				d = append(d, fmt.Sprintf("上传到服务器 %s 的 %s，共 %d 个文件（%s）", t.Name, a.Dir, sum.TotalFiles, humanBytes(sum.TotalBytes)))
 				if a.Overwrite {
 					d = append(d, "同名文件/目录已存在时会覆盖")
 					dangers = append(dangers, "会覆盖服务器上的同名文件（确认框里显示了来源和去向）")
@@ -413,6 +570,7 @@ func (e *Engine) aiFileTools(t *config.Target, change bool) []ai.Tool {
 					Title:  fmt.Sprintf("上传 %d 项到 %s", len(a.Locals), t.Name),
 					Detail: strings.Join(d, "\n"),
 					AsRoot: t.User == "root" || e.FileSudo,
+					Once:   sum.Once,
 					Danger: strings.Join(dangers, "；"),
 				}
 			},
@@ -420,12 +578,11 @@ func (e *Engine) aiFileTools(t *config.Target, change bool) []ai.Tool {
 				if t.Production || !t.AllowAIChanges() {
 					return "", errors.New("生产服务器或不允许 AI 改动的服务器不能使用 files_upload")
 				}
-				var a struct {
-					Locals    []string `json:"locals"`
-					Dir       string   `json:"dir"`
-					Overwrite bool     `json:"overwrite"`
-				}
+				var a aiUploadArgs
 				if err := parseArgs(in, &a); err != nil {
+					return "", err
+				}
+				if _, err := inspectAIUpload(a); err != nil {
 					return "", err
 				}
 				if err := e.Upload(t.Name, a.Locals, a.Dir, a.Overwrite); err != nil {

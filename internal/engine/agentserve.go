@@ -14,9 +14,11 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/captain/ferry/internal/config"
 	"github.com/captain/ferry/internal/proto"
 	"github.com/captain/ferry/internal/remote"
 	"github.com/captain/ferry/internal/safe"
+	"github.com/captain/ferry/internal/secret"
 )
 
 // 常驻的 agent（协议见 proto/serve.go）：每条连接上开一个 ferry-agent serve，只读的查看都交给它。
@@ -55,8 +57,8 @@ var errServeDown = errors.New("常驻的 agent 用不了")
 // errServeConnDead 常驻 agent 所在的底层 SSH 连接已半开断死：调用方应重连后重试只读请求。
 var errServeConnDead = errors.New("常驻 agent 所在的连接已断开")
 
-// serveStartTimeout 开常驻 agent 的会话最多等多久：等的时候拿着 srvMu，别的查看都在等它。
-const serveStartTimeout = 15 * time.Second
+// serveStartTimeout 开常驻 agent 的会话最多等多久：启动过程不持 srvMu，并发调用方可按各自 ctx 独立取消（测试可缩短）。
+var serveStartTimeout = 15 * time.Second
 
 // serveProbeAfter / serveProbeTimeout 常驻请求迟迟无任何输出时发起底层 SSH 探活的等待阈值与超时（测试可缩短）。
 var (
@@ -76,6 +78,11 @@ func startAgentServerContext(parent context.Context, c *remote.Client, cmd strin
 	defer cancel()
 	p, err := c.StartPipeContext(ctx, cmd)
 	if err != nil {
+		// remote.StartPipeContext 会将 context.DeadlineExceeded 包装为 ErrCanceled；
+		// 仅在父上下文未主动取消且内部超时到期时还原为 DeadlineExceeded，以便区分真实超时与用户取消。
+		if errors.Is(err, remote.ErrCanceled) && errors.Is(ctx.Err(), context.DeadlineExceeded) && !errors.Is(parent.Err(), context.Canceled) {
+			return nil, context.DeadlineExceeded
+		}
 		return nil, err
 	}
 	return newAgentServer(c, p), nil
@@ -327,12 +334,120 @@ func (a *agentServer) cancel(id string) {
 	})
 }
 
+type srvStartSub struct {
+	rep    Reporter
+	getenv func(string) string
+	pooled bool
+}
+
 type srvStartFlight struct {
-	done    chan struct{}
-	cancel  context.CancelFunc
-	waiters int
-	srv     *agentServer
-	err     error
+	done       chan struct{}
+	cancel     context.CancelFunc
+	cancelCh   chan struct{}
+	cancelOnce sync.Once
+	canceled   atomic.Bool
+	waiters    int
+	nextID     int
+	subs       map[int]srvStartSub // 由 conn.srvMu 保护
+	srv        *agentServer
+	err        error
+}
+
+func newSrvStartFlight(cancel context.CancelFunc) *srvStartFlight {
+	return &srvStartFlight{
+		done:     make(chan struct{}),
+		cancel:   cancel,
+		cancelCh: make(chan struct{}),
+		subs:     map[int]srvStartSub{},
+	}
+}
+
+func (fl *srvStartFlight) cancelStart() {
+	fl.cancelOnce.Do(func() {
+		fl.canceled.Store(true)
+		close(fl.cancelCh)
+		if fl.cancel != nil {
+			fl.cancel()
+		}
+	})
+}
+
+func (fl *srvStartFlight) snapshotSubs(cn *conn) []srvStartSub {
+	cn.srvMu.Lock()
+	defer cn.srvMu.Unlock()
+	if len(fl.subs) == 0 {
+		return nil
+	}
+	maxID := 0
+	for id := range fl.subs {
+		if id > maxID {
+			maxID = id
+		}
+	}
+	out := make([]srvStartSub, 0, len(fl.subs))
+	if maxID > 0 {
+		if sub, ok := fl.subs[maxID]; ok {
+			out = append(out, sub)
+		}
+	}
+	for id, sub := range fl.subs {
+		if id != maxID {
+			out = append(out, sub)
+		}
+	}
+	return out
+}
+
+func (fl *srvStartFlight) sudoPassword(cn *conn, t *config.Target) (string, error) {
+	need := sudoNeedForTarget(t, false)
+	lookup := func(key string) string {
+		subs := fl.snapshotSubs(cn)
+		for _, sub := range subs {
+			if sub.getenv == nil {
+				continue
+			}
+			if v := sub.getenv(key); v != "" {
+				return v
+			}
+		}
+		return ""
+	}
+	v, source, err := secret.Lookup(func(key string) string {
+		if v := lookup(key); v != "" {
+			return v
+		}
+		return lookup(secret.SudoTargetEnv(t.Name))
+	}, need.Env, need.Account)
+	if err != nil {
+		for _, sub := range fl.snapshotSubs(cn) {
+			if sub.rep != nil {
+				sub.rep.Warn("%v", err)
+			}
+		}
+	}
+	if source != secret.FromNone {
+		return v, nil
+	}
+	// 仅在存活的独立 CLI 等待方下允许交互询问密码，绝不向已取消的发起方 Reporter 写入。
+	var cliRep Reporter
+	for _, sub := range fl.snapshotSubs(cn) {
+		if !sub.pooled && sub.rep != nil {
+			cliRep = sub.rep
+			break
+		}
+	}
+	if cliRep != nil {
+		cn.sudoMu.Lock()
+		defer cn.sudoMu.Unlock()
+		if cn.sudoPrompted != "" {
+			return cn.sudoPrompted, nil
+		}
+		if v, ok := cliRep.Secret(need.Prompt + "："); ok && v != "" {
+			cn.sudoPrompted = v
+			return v, nil
+		}
+	}
+	return "", need
 }
 
 // server 这条连接上常驻的 agent：还没有、已经退出的启动一个；最近启动失败过的返回 nil（单独运行）。
@@ -355,76 +470,203 @@ func (s *session) server() (*agentServer, error) {
 		s.srvMu.Unlock()
 		return nil, nil
 	}
-	// passwordSudo 模式下需要绑定当前请求的 sudoPassword 回调，仍走单飞复用启动结果但仅在无进行中启动时创建。
 	fl := s.srvStarting
+	created := false
 	if fl == nil {
-		startCtx, cancel := context.WithTimeout(context.Background(), serveStartTimeout)
-		fl = &srvStartFlight{done: make(chan struct{}), cancel: cancel}
-		s.srvStarting = fl
 		passwordSudo := s.passwordSudo()
+		var (
+			startCtx context.Context
+			cancel   context.CancelFunc
+		)
+		if passwordSudo {
+			// passwordSudo 使用不带固定 deadline 的可取消上下文 + 交互输入密码期间自动暂停的计时器：
+			// 既避免独立 CLI 交互输入 sudo 密码超过 15s 被固定 deadline 掐断，又在远端 sudo 真正挂起时按 serveStartTimeout 及时超时。
+			startCtx, cancel = context.WithCancel(context.Background())
+		} else {
+			startCtx, cancel = context.WithTimeout(context.Background(), serveStartTimeout)
+		}
+		fl = newSrvStartFlight(cancel)
+		s.srvStarting = fl
+		created = true
 		agentCmd := s.agentCommand("serve")
 		sudoPrefix := s.sudo
-		sudoPass := s.sudoPassword
-		sudoErrFn := s.sudoError
+		cn := s.conn
+		target := s.t
 		c := s.c
+		// 先登记当前发起方订阅，再启动后台协程，保证后台回调立即可见有效等待方。
+		fl.nextID++
+		subID := fl.nextID
+		fl.subs[subID] = srvStartSub{rep: s.e.Rep, getenv: s.e.getenv, pooled: s.e.Pool != nil}
+		fl.waiters++
+		s.srvMu.Unlock()
+
 		safe.Go("启动常驻 agent", func() {
 			defer cancel()
 			var (
-				srv *agentServer
-				err error
+				srv           *agentServer
+				err           error
+				startTimedOut atomic.Bool
 			)
 			if passwordSudo {
+				var (
+					timerMu    sync.Mutex
+					startTimer *time.Timer
+					startDone  bool
+				)
+				armStartTimer := func() {
+					timerMu.Lock()
+					defer timerMu.Unlock()
+					if startDone || serveStartTimeout <= 0 {
+						return
+					}
+					if startTimer != nil {
+						startTimer.Stop()
+					}
+					var tm *time.Timer
+					tm = time.AfterFunc(serveStartTimeout, func() {
+						timerMu.Lock()
+						if startTimer != tm || startDone {
+							timerMu.Unlock()
+							return
+						}
+						startTimer = nil
+						if !fl.canceled.Load() {
+							startTimedOut.Store(true)
+						}
+						timerMu.Unlock()
+						cancel()
+					})
+					startTimer = tm
+				}
+				pauseStartTimer := func() {
+					timerMu.Lock()
+					if startTimer != nil {
+						startTimer.Stop()
+						startTimer = nil
+					}
+					timerMu.Unlock()
+				}
+				stopStartTimer := func() {
+					timerMu.Lock()
+					startDone = true
+					if startTimer != nil {
+						startTimer.Stop()
+						startTimer = nil
+					}
+					timerMu.Unlock()
+				}
+				armStartTimer()
 				var p *remote.Pipe
-				p, err = c.StartSudoPipe(startCtx, agentCmd, sudoPass)
+				p, err = c.StartSudoPipe(startCtx, agentCmd, func() (string, error) {
+					pauseStartTimer()
+					if startTimedOut.Load() {
+						return "", remote.ErrCanceled
+					}
+					defer armStartTimer()
+					return fl.sudoPassword(cn, target)
+				})
+				stopStartTimer()
 				if err != nil {
-					err = sudoErrFn(err)
+					if startTimedOut.Load() && !fl.canceled.Load() && errors.Is(err, remote.ErrCanceled) {
+						err = &remote.SudoError{Kind: "sudo-timeout", Message: "等待服务器 sudo 认证超时，请检查连接或服务器的 sudo 策略后重试"}
+					}
+					err = sudoErrorForTarget(cn, target, err)
 				} else {
 					srv = newAgentServer(c, p)
 				}
 			} else {
 				srv, err = startAgentServerContext(startCtx, c, sudoPrefix+agentCmd)
 			}
-			var discard *agentServer
-			s.srvMu.Lock()
-			if s.srvStarting == fl {
-				s.srvStarting = nil
-			}
-			if err != nil {
-				if errors.Is(err, remote.ErrCanceled) || startCtx.Err() != nil {
-					fl.err = remote.ErrCanceled
-				} else if !c.Alive() || remote.ConnLost(err) {
-					fl.err = errServeConnDead
-				} else if passwordSudo {
-					fl.err = err
-				} else {
-					s.srvFailedAt = time.Now()
+			var se *remote.SudoError
+			sudoTimedOut := errors.As(err, &se) && se.Kind == "sudo-timeout"
+			timedOut := !fl.canceled.Load() && (startTimedOut.Load() || errors.Is(startCtx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) || sudoTimedOut)
+			// context.DeadlineExceeded 实现了 net.Error，会被 remote.ConnLost 误判为断连；
+			// 超时场景交给下方快速 PingContext 精确区分「半开黑洞」与「健康连接上远端 exec/sudo 挂起」。
+			connDead := err != nil && (!c.Alive() || (!timedOut && remote.ConnLost(err)))
+			if err != nil && timedOut && !connDead && c.Alive() {
+				// 内部启动超时且底层连接尚未标记死亡：锁外做一次快速探活区分「半开黑洞连接」与「远端挂起」。
+				pingTimeout := serveProbeTimeout
+				if serveStartTimeout > 0 && serveStartTimeout < pingTimeout {
+					pingTimeout = serveStartTimeout
 				}
-			} else if !c.Alive() || (s.srv != nil && s.srv.alive()) || fl.waiters <= 0 {
+				if pingTimeout < 50*time.Millisecond {
+					pingTimeout = 50 * time.Millisecond
+				}
+				pingCtx, pingCancel := context.WithCancel(context.Background())
+				stopPing := make(chan struct{})
+				safe.Go("监听常驻 agent 超时探活取消", func() {
+					select {
+					case <-fl.cancelCh:
+						pingCancel()
+					case <-stopPing:
+					}
+				})
+				perr := c.PingContext(pingCtx, pingTimeout)
+				close(stopPing)
+				pingCancel()
+				if !fl.canceled.Load() && (!c.Alive() || (perr != nil && !errors.Is(perr, remote.ErrSlow) && !errors.Is(perr, remote.ErrCanceled))) {
+					connDead = true
+				}
+			}
+			var discard *agentServer
+			cn.srvMu.Lock()
+			if cn.srvStarting == fl {
+				cn.srvStarting = nil
+			}
+			callerCanceled := fl.canceled.Load() || (!startTimedOut.Load() && errors.Is(startCtx.Err(), context.Canceled)) || fl.waiters <= 0
+			if err != nil {
+				switch {
+				case callerCanceled:
+					fl.err = remote.ErrCanceled
+				case connDead:
+					fl.err = errServeConnDead
+				case passwordSudo:
+					if timedOut {
+						cn.srvFailedAt = time.Now()
+					}
+					fl.err = err
+				case errors.Is(err, remote.ErrCanceled) && !timedOut:
+					fl.err = remote.ErrCanceled
+				default:
+					cn.srvFailedAt = time.Now()
+				}
+			} else if !c.Alive() || (cn.srv != nil && cn.srv.alive()) || fl.waiters <= 0 {
 				discard = srv
 				if !c.Alive() {
 					fl.err = errServeConnDead
-				} else if s.srv != nil && s.srv.alive() {
-					fl.srv = s.srv
+				} else if cn.srv != nil && cn.srv.alive() {
+					fl.srv = cn.srv
 				} else {
 					fl.err = remote.ErrCanceled
 				}
 			} else {
-				s.srv, s.srvFailedAt = srv, time.Time{}
+				cn.srv, cn.srvFailedAt = srv, time.Time{}
 				fl.srv = srv
 			}
-			s.srvMu.Unlock()
+			cn.srvMu.Unlock()
 			if discard != nil {
 				discard.close()
 			}
 			close(fl.done)
 		})
+		return s.waitSrvStart(ctx, fl, subID)
 	}
-	fl.waiters++
-	s.srvMu.Unlock()
+	var subID int
+	if !created {
+		fl.nextID++
+		subID = fl.nextID
+		fl.subs[subID] = srvStartSub{rep: s.e.Rep, getenv: s.e.getenv, pooled: s.e.Pool != nil}
+		fl.waiters++
+		s.srvMu.Unlock()
+	}
+	return s.waitSrvStart(ctx, fl, subID)
+}
 
+func (s *session) waitSrvStart(ctx context.Context, fl *srvStartFlight, subID int) (*agentServer, error) {
 	release := func(cancelIfLast bool) {
 		var doCancel bool
 		s.srvMu.Lock()
+		delete(fl.subs, subID)
 		fl.waiters--
 		if cancelIfLast && fl.waiters <= 0 && s.srvStarting == fl {
 			s.srvStarting = nil
@@ -432,7 +674,7 @@ func (s *session) server() (*agentServer, error) {
 		}
 		s.srvMu.Unlock()
 		if doCancel {
-			fl.cancel()
+			fl.cancelStart()
 		}
 	}
 

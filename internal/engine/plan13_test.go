@@ -142,6 +142,7 @@ func TestNetProxyTunnelHonorsUpstreamHTTPSProxy(t *testing.T) {
 		t.Fatal(err)
 	}
 	np := serveNetProxy(proxyLn)
+	np.allowLoopback = true // 本用例验证上游代理转发至本机回显目标，SSRF 拦截由 TestNetProxyBlocksSSRFTargets 覆盖
 	upURL, _ := url.Parse("http://" + upLn.Addr().String())
 	np.proxyFunc = http.ProxyURL(upURL)
 	defer np.Close()

@@ -79,7 +79,8 @@ func servedStaticSpec(f *config.File, t *config.Target, a *config.App, sc *confi
 			s.Health.Host = s.SiteNames[0]
 		}
 		if h := st.HTTPS; h != nil {
-			s.TLS = &proto.TLSSpec{Domains: tlsDomains, Email: h.Email, CA: h.CAURL(), DNS: h.DNS, Webroot: path.Join(sc.Builtins["data"], "acme-web")}
+			acmeWeb := path.Join(sc.Builtins["root"], ".ferry", "apps", a.Name, "acme-web")
+			s.TLS = &proto.TLSSpec{Domains: tlsDomains, Email: h.Email, CA: h.CAURL(), DNS: h.DNS, Webroot: acmeWeb}
 		}
 		s.NginxConf, err = nginxConf(f, t, a, sc, siteDomains, tlsDomains)
 		return err
@@ -88,9 +89,10 @@ func servedStaticSpec(f *config.File, t *config.Target, a *config.App, sc *confi
 	s.SitePort = st.Port
 	s.RuntimeNginx = st.NginxLink()
 	if h := st.HTTPS; h != nil {
-		s.SharedDirs = append(s.SharedDirs, "acme-web") // HTTP 验证的文件
+		// ACME HTTP-01 验证目录置于 root 所有的 .ferry/apps/<app>/acme-web，不放入非 root 属主的 SharedDirs（data/）。
+		acmeWeb := path.Join(sc.Builtins["root"], ".ferry", "apps", a.Name, "acme-web")
 		s.TLS = &proto.TLSSpec{Domains: tlsDomains, Email: h.Email, CA: h.CAURL(), DNS: h.DNS,
-			Webroot: path.Join(sc.Builtins["data"], "acme-web")}
+			Webroot: acmeWeb}
 	}
 	shared := sc.Builtins["data"]
 	s.DiagLogs = []string{path.Join(sc.Builtins["logs"], "error.log")}
@@ -272,8 +274,9 @@ func nginxConf(f *config.File, t *config.Target, a *config.App, sc *config.Scope
 	case h == nil:
 		siteBody()
 	default:
-		// 证书服务来取验证文件（HTTP 验证）；其余的跳到 https，或照常是站点
-		w(2, "location ^~ /.well-known/acme-challenge/ { root %s; default_type text/plain; }", path.Join(shared, "acme-web"))
+		// 证书服务来取验证文件（HTTP 验证，指向 root 所有的 .ferry/apps/<app>/acme-web）；其余的跳到 https，或照常是站点
+		acmeWeb := path.Join(sc.Builtins["root"], ".ferry", "apps", a.Name, "acme-web")
+		w(2, "location ^~ /.well-known/acme-challenge/ { root %s; default_type text/plain; }", acmeWeb)
 		if h.IsRedirect() {
 			suffix := ""
 			if h.HTTPSPort() != "443" {

@@ -12,7 +12,6 @@ import (
 	"github.com/captain/ferry/internal/artifact"
 	"github.com/captain/ferry/internal/config"
 	"github.com/captain/ferry/internal/proto"
-	"github.com/captain/ferry/internal/secret"
 )
 
 // dockerImageArtifact 本机构建或拉取完成、准备交付到目标服务器的镜像信息。
@@ -58,14 +57,7 @@ func dockerPlatformArch(platform, serverArch string) string {
 }
 
 func (e *Engine) dockerBuildOmitEnv() ([]string, []string) {
-	omit := []string{ageIdentityEnv, "FERRY_SSH_KEY", "FERRY_SECRET_VALUE", "FERRY_NOTIFY", "FERRY_NOTIFY_SECRET"}
-	for _, app := range e.File.Apps {
-		for _, ref := range app.Service.Secrets {
-			omit = append(omit, secret.AppEnv(app.Name, ref.Name))
-		}
-	}
-	prefixes := []string{"FERRY_PASSWORD_", "FERRY_SSH_KEY_", "FERRY_PASSPHRASE_", "FERRY_SUDO_", "FERRY_DNS_", "FERRY_SECRET_"}
-	return omit, prefixes
+	return e.buildOmitEnv()
 }
 
 // prepareDockerItem 为一个 type: docker 应用准备镜像（本机 build/push/pull 与架构校验；多目标同架构自动去重）。
