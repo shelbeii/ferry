@@ -96,6 +96,11 @@ Function FerryPreInstall
   StrCpy $7 "" ; 改名放一边的文件
   ${If} ${FileExists} "$INSTDIR\ferry.exe"
     ferry_pre_check:
+    ${IfNot} ${FileExists} "$INSTDIR\ferry.exe"
+      ; 绝不对不存在的 ferry.exe 调用 FileOpen ... a（NSIS 的 append 模式会新建 0 字节空文件）
+      !insertmacro FERRY_LOG "ferry.exe 不存在，跳过写入探测（防止创建 0 字节文件）"
+      Goto ferry_pre_done
+    ${EndIf}
     ClearErrors
     FileOpen $R9 "$INSTDIR\ferry.exe" a
     ${IfNot} ${Errors}
@@ -121,11 +126,30 @@ Function FerryPreInstall
           ClearErrors
           CopyFiles /SILENT "$7" "$INSTDIR\ferry.exe"
           ${If} ${Errors}
-            !insertmacro FERRY_LOG "ferry.exe 被占用，已改名为 $7，复制回原处失败"
+          ${OrIfNot} ${FileExists} "$INSTDIR\ferry.exe"
+            ; 复制失败绝不回跳 ferry_pre_check（避免 FileOpen ... a 误造 0 字节 ferry.exe 并在取消安装后损坏原 CLI）：
+            ; 清理残缺副本并尽力将 $7 改回原名后中止安装。
+            Delete "$INSTDIR\ferry.exe"
+            ClearErrors
+            Rename "$7" "$INSTDIR\ferry.exe"
+            ${IfNot} ${Errors}
+              !insertmacro FERRY_LOG "ferry.exe 被占用，已改名为 $7 但复制回原处失败，已自动恢复原文件并中止安装"
+              StrCpy $7 ""
+            ${Else}
+              !insertmacro FERRY_LOG "ferry.exe 被占用，已改名为 $7 但复制回原处失败，且无法自动改回（保留 $7，未创建 0 字节文件）"
+            ${EndIf}
+            MessageBox MB_OK|MB_ICONSTOP "无法为更新准备 $INSTDIR\ferry.exe 的临时副本，安装已中止（原有程序未破坏）。$\r$\n$\r$\n请检查磁盘空间或杀毒软件拦截后重试。$\r$\n（安装过程记在 $TEMP\ferry-install.log）" /SD IDOK
+            Pop $6
+            Pop $7
+            Pop $8
+            Pop $9
+            Pop $R8
+            Pop $R9
+            Abort "无法更新 $INSTDIR\ferry.exe"
           ${Else}
             !insertmacro FERRY_LOG "ferry.exe 被占用，已改名为 $7 并复制回原处"
+            Goto ferry_pre_check ; 复制回来的通常马上能写
           ${EndIf}
-          Goto ferry_pre_check ; 复制回来的通常马上能写
         ${EndIf}
       ${EndIf}
     ${Else}
@@ -196,16 +220,31 @@ FunctionEnd
   Pop $R8
 !macroend
 
-!macro NSIS_HOOK_PREUNINSTALL
+;  安全从 HKCU\Environment\Path 移除 $INSTDIR（保留 PathChoice、保留 REG_EXPAND_SZ/REG_SZ、不截断超长 PATH），
+;  仅在卸载确认并通过 CheckIfAppIsRunning 后于 NSIS_HOOK_POSTUNINSTALL 调用，避免用户在运行提示框点取消时提前破坏 PATH。
+Function un.FerryRemoveFromUserPath
   Push $R8
-  ${If} $UpdateMode <> 1
-    nsExec::Exec '"$INSTDIR\ferry.exe" path remove --keep-choice'
-    Pop $R8
-  ${EndIf}
+  Push $0
+  System::Call 'kernel32::SetEnvironmentVariableW(w "FERRY_UNINSTALL_DIR", w "$INSTDIR")'
+  nsExec::Exec `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -Command "$$t=$$env:FERRY_UNINSTALL_DIR; if (-not $$t) { exit 3 }; $$t=$$t.Trim().Trim([char]34).Trim().TrimEnd('\','/'); if (-not $$t) { exit 3 }; $$k=[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment',$$true); if (-not $$k) { exit 3 }; try { $$raw=$$k.GetValue('Path',$$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); if ($$null -eq $$raw) { exit 3 }; $$kind=$$k.GetValueKind('Path'); $$parts=[string]$$raw -split ';'; $$keep=New-Object System.Collections.Generic.List[string]; $$rm=$$false; foreach ($$p in $$parts) { $$n=$$p.Trim().Trim([char]34).Trim().TrimEnd('\','/'); if ($$n.Equals($$t,[System.StringComparison]::OrdinalIgnoreCase)) { $$rm=$$true } else { [void]$$keep.Add($$p) } }; if ($$rm) { $$k.SetValue('Path',($$keep -join ';'),$$kind); exit 0 } else { exit 3 } } finally { $$k.Close() }"`
   Pop $R8
+  System::Call 'kernel32::SetEnvironmentVariableW(w "FERRY_UNINSTALL_DIR", p 0)'
+  ${If} $R8 == 0
+    System::Call 'user32::SendMessageTimeoutW(p 0xffff, i 0x001A, p 0, w "Environment", i 0x0002, i 3000, *p .r0)'
+  ${EndIf}
+  Pop $0
+  Pop $R8
+FunctionEnd
+
+;  注意：Tauri NSIS 模板将 NSIS_HOOK_PREUNINSTALL 放在 CheckIfAppIsRunning 之前；
+;  用户若在「Ferry 正在运行」确认框点击取消会在此中止卸载，因此绝不在此处修改用户 PATH，改在 NSIS_HOOK_POSTUNINSTALL 中移除。
+!macro NSIS_HOOK_PREUNINSTALL
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL
+  ${If} $UpdateMode <> 1
+    Call un.FerryRemoveFromUserPath
+  ${EndIf}
   Delete "$INSTDIR\ferry.exe.old-*"
   ${If} $DeleteAppDataCheckboxState = 1
   ${AndIf} $UpdateMode <> 1

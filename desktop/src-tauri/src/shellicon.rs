@@ -316,16 +316,61 @@ mod windows_shell {
         let end = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
         PathBuf::from(OsString::from_wide(&buffer[..end]))
     }
+    fn is_local_disk_path(path: &Path) -> bool {
+        use std::path::{Component, Prefix};
+        match path.components().next() {
+            Some(Component::Prefix(prefix)) => {
+                matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+            }
+            _ => false,
+        }
+    }
+
+    fn is_unc_or_device_path(path: &Path) -> bool {
+        use std::path::{Component, Prefix};
+        if let Some(Component::Prefix(prefix)) = path.components().next() {
+            if matches!(
+                prefix.kind(),
+                Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _) | Prefix::DeviceNS(_)
+            ) {
+                return true;
+            }
+            if let Prefix::Verbatim(raw) = prefix.kind() {
+                let lower = raw.to_string_lossy().to_ascii_lowercase();
+                if lower == "unc" || lower.starts_with("unc\\") || lower.starts_with("global\\") {
+                    return true;
+                }
+            }
+        }
+        let norm = path.to_string_lossy().replace('/', "\\");
+        if norm.starts_with(r"\\") && !norm.starts_with(r"\\?\") {
+            return true;
+        }
+        if let Some(rest) = norm.strip_prefix(r"\\?\") {
+            if rest.eq_ignore_ascii_case("unc")
+                || (rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"unc\"))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     fn path_key(path: &Path) -> Option<String> {
         if !path.is_absolute() {
             return None;
         }
-        Some(
-            path.to_string_lossy()
-                .replace('/', "\\")
-                .trim_start_matches(r"\\?\")
-                .to_lowercase(),
-        )
+        let normalized = path.to_string_lossy().replace('/', "\\");
+        let stripped = if let Some(rest) = normalized.strip_prefix(r"\\?\") {
+            if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+                format!(r"\\{}", &rest[4..])
+            } else {
+                rest.to_string()
+            }
+        } else {
+            normalized
+        };
+        Some(stripped.to_lowercase())
     }
 
     struct ExecutableIdentity {
@@ -337,9 +382,13 @@ mod windows_shell {
     impl ExecutableIdentity {
         fn new(executable: &Path) -> Self {
             let raw_key = path_key(executable);
-            let canonical_key = std::fs::canonicalize(executable)
-                .ok()
-                .and_then(|p| path_key(&p));
+            let canonical_key = if is_local_disk_path(executable) && !is_unc_or_device_path(executable) {
+                std::fs::canonicalize(executable)
+                    .ok()
+                    .and_then(|p| path_key(&p))
+            } else {
+                None
+            };
             let file_name = executable
                 .file_name()
                 .map(|n| n.to_string_lossy().to_lowercase());
@@ -351,6 +400,13 @@ mod windows_shell {
         }
 
         fn matches(&self, target: &Path) -> bool {
+            self.matches_with(target, |p| std::fs::canonicalize(p))
+        }
+
+        fn matches_with<F>(&self, target: &Path, canonicalize: F) -> bool
+        where
+            F: FnOnce(&Path) -> std::io::Result<PathBuf>,
+        {
             let Some(target_key) = path_key(target) else {
                 return false;
             };
@@ -360,7 +416,12 @@ mod windows_shell {
             if self.canonical_key.as_deref() == Some(target_key.as_str()) {
                 return true;
             }
-            // 仅在文件名相同时才 canonicalize，避免扫描无关快捷方式触发额外磁盘/网络 I/O。
+            // 绝不对 UNC / VerbatimUNC / DeviceNS 或非本地盘符路径执行文件系统 canonicalize，
+            // 防止扫描到同名网络快捷方式时触发被动出站 SMB / Net-NTLMv2 凭据泄露或离线共享超时卡顿。
+            if !is_local_disk_path(target) || is_unc_or_device_path(target) {
+                return false;
+            }
+            // 仅在文件名相同时才 canonicalize，避免扫描无关快捷方式触发额外磁盘 I/O。
             let same_name = self.file_name.is_some()
                 && target
                     .file_name()
@@ -372,7 +433,7 @@ mod windows_shell {
             let Some(ref canonical) = self.canonical_key else {
                 return false;
             };
-            std::fs::canonicalize(target)
+            canonicalize(target)
                 .ok()
                 .and_then(|p| path_key(&p))
                 .is_some_and(|k| k == *canonical)
@@ -1171,6 +1232,42 @@ mod windows_shell {
             assert!(id.matches(&verbatim));
             assert!(!id.matches(&other));
             assert!(!id.matches(Path::new("relative/ferry-desktop.exe")));
+        }
+
+        #[test]
+        fn executable_identity_never_canonicalizes_unc_or_device_targets() {
+            let dir = TestDirectory::new();
+            let exe = dir.executable("current");
+            let id = ExecutableIdentity::new(&exe);
+
+            // 同名 UNC / VerbatimUNC / 正斜杠 UNC / DeviceNS 绝不能调用 canonicalize，
+            // 否则会对外部 SMB/WebDAV 发起出站连接或卡死在离线共享上。
+            for dangerous in [
+                r"\\192.0.2.1\share\ferry-desktop.exe",
+                "//192.0.2.1/share/ferry-desktop.exe",
+                r"\\?\UNC\192.0.2.1\share\ferry-desktop.exe",
+                r"\\.\pipe\ferry-desktop.exe",
+                r"\\.\GLOBALROOT\Device\LanmanRedirector\192.0.2.1\share\ferry-desktop.exe",
+            ] {
+                let p = Path::new(dangerous);
+                assert!(is_unc_or_device_path(p), "should classify as UNC/device: {dangerous}");
+                assert!(!is_local_disk_path(p), "should not be local disk: {dangerous}");
+                let matched = id.matches_with(p, |_| {
+                    panic!("must NEVER call canonicalize on UNC/device target: {dangerous}");
+                });
+                assert!(!matched, "must not match UNC/device target: {dangerous}");
+                assert!(!id.matches(p), "real matches() must reject without network I/O: {dangerous}");
+            }
+
+            // 验证 path_key 规范化 \\?\UNC\ 与 \\server\share 与 //server/share 一致
+            assert_eq!(
+                path_key(Path::new(r"\\?\UNC\Server\Share\ferry-desktop.exe")),
+                Some(r"\\server\share\ferry-desktop.exe".to_string())
+            );
+            assert_eq!(
+                path_key(Path::new("//Server/Share/ferry-desktop.exe")),
+                Some(r"\\server\share\ferry-desktop.exe".to_string())
+            );
         }
 
         #[test]

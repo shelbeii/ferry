@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "主窗口：只允许以 serve 模式启动内置的 ferry sidecar 并向它写请求，打开文件选择框，读取旧版设置存储，发系统通知，在资源管理器中显示数据目录，用系统浏览器打开项目主页",
-  "windows": ["main"],
+  "description": "主界面 WebView：只允许以 serve 模式启动/停止内置的 ferry sidecar 并向它写请求，打开文件选择框，读取旧版设置存储，发系统通知，在资源管理器中显示数据目录，用系统浏览器打开项目主页；内置浏览器子 WebView 不继承任何权限",
+  "webviews": ["main"],
   "permissions": [
     "core:default",
     "dialog:allow-open",
@@ -16,6 +16,11 @@
       "allow": [{ "url": "https://github.com/shelbeii/*" }]
     },
     "core:window:allow-destroy",
+    "core:window:allow-close",
+    "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-start-dragging",
+    "core:window:allow-start-resize-dragging",
     "core:window:allow-set-theme",
     "core:window:allow-set-background-color",
     "core:webview:allow-set-webview-background-color",
@@ -26,6 +31,7 @@
     "core:window:allow-request-user-attention",
     "notification:default",
     "shell:allow-stdin-write",
+    "shell:allow-kill",
     {
       "identifier": "shell:allow-spawn",
       "allow": [{ "name": "binaries/ferry", "sidecar": true, "args": ["serve"] }]
