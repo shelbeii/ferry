@@ -293,17 +293,27 @@ func (s *server) cancelOp(ctx context.Context, id string) (any, error) {
 	}
 	o.mu.Lock()
 	state := o.state
+	waitCancel := o.waitCancel
 	cancelFn := o.cancelFn
 	title := opTitle(o.req)
 	o.mu.Unlock()
 	if state == "done" {
 		return map[string]any{"id": id, "state": "已结束", "title": title, "note": "任务已经结束了"}, nil
 	}
+	if state == "waiting" {
+		if waitCancel != nil {
+			waitCancel()
+			return map[string]any{"id": id, "state": "已取消", "title": title, "note": "已撤销待确认请求，桌面确认框将随之关闭"}, nil
+		}
+		return nil, fmt.Errorf("%s 当前处于等待状态，无法从此处直接取消（请在确认界面拒绝）", title)
+	}
 	if cancelFn != nil {
-		cancelFn()
+		if err := cancelFn(ctx); err != nil {
+			return nil, fmt.Errorf("停止%s失败：%w", title, err)
+		}
 		return map[string]any{"id": id, "state": "已发送停止请求", "title": title, "note": "正在停止，可用 task_status 查看最终状态"}, nil
 	}
-	return nil, fmt.Errorf("%s 当前处于等待状态，无法从此处直接取消（请在确认界面拒绝）", title)
+	return nil, fmt.Errorf("%s 当前无法从此处直接停止", title)
 }
 
 // ---------------------------------------------------------------- 是否允许
@@ -761,9 +771,10 @@ type op struct {
 	progress       []string
 	notifiers      map[int]func(string) // 并发等待的 task_status 各自注册进度回调，互不覆盖
 	nextNotify     int
-	cancelFn       func() // 停止正在执行的任务（本地取消或向桌面端发取消）
-	cardStateKey   string // MCP App 卡片状态持久化键（sha256(approvalId + ":" + appToken)）
-	cardRejectMsg  string // MCP App 卡片拒绝/取消时的展示文案
+	waitCancel     context.CancelFunc          // 撤销尚未确认的桌面审批等待（主动断开审批连接触发桌面弹窗关闭）
+	cancelFn       func(context.Context) error // 停止正在执行的任务（本地取消或向桌面端发取消，透传错误）
+	cardStateKey   string                      // MCP App 卡片状态持久化键（sha256(approvalId + ":" + appToken)）
+	cardRejectMsg  string                      // MCP App 卡片拒绝/取消时的展示文案
 	doneOnce       sync.Once
 	done           chan struct{}
 }
@@ -827,26 +838,39 @@ func (s *server) sweepOpsLocked(now time.Time) {
 
 func (s *server) submit(r approve.Request) *op {
 	now := time.Now()
-	o := &op{req: r, started: now, state: "waiting", done: make(chan struct{})}
-	o.cancelFn = func() {
-		_ = approve.CancelRun(context.Background(), s.approvalPath, r.ID, r.Session)
+	askCtx, askCancel := context.WithCancel(context.Background())
+	o := &op{
+		req:        r,
+		started:    now,
+		state:      "waiting",
+		waitCancel: askCancel,
+		cancelFn: func(cctx context.Context) error {
+			return approve.CancelRun(cctx, s.approvalPath, r.ID, r.Session)
+		},
+		done: make(chan struct{}),
 	}
 	s.mu.Lock()
 	s.sweepOpsLocked(now)
 	s.ops[r.ID] = o
 	s.mu.Unlock()
 	safe.Go("等待桌面版确认", func() {
-		// 不跟着这次工具调用的 ctx：调用先返回了，请求还在桌面版那边等着
-		d, out, err := approve.Ask(context.Background(), s.approvalPath, r,
+		defer askCancel()
+		// 不跟着这次工具调用的 ctx：调用先返回了，请求还在桌面版那边等着；但可由 task_cancel 主动撤销
+		d, out, err := approve.Ask(askCtx, s.approvalPath, r,
 			func(d approve.Decision) {
 				o.mu.Lock()
 				o.decision = &d
 				if d.Approve {
 					o.state = "running"
+					o.waitCancel = nil
 				}
 				o.mu.Unlock()
 			},
 			o.addProgress)
+		if err != nil && askCtx.Err() != nil && !d.Approve {
+			s.finishOp(o, r, approve.Decision{Approve: false, Note: "任务已取消，未执行任何改动"}, nil, nil)
+			return
+		}
 		s.finishOp(o, r, d, out, err)
 	})
 	return o

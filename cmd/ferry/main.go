@@ -433,7 +433,7 @@ func run(argv []string, cio *cliIO) int {
 	case cmd == "ai-secret":
 		return aiSecretCmd(c, cio, js, fail)
 	case cmd == "datadir":
-		rc := datadirCmd(c, cio, js, con, fail)
+		rc := datadirCmd(c, cio, js, con, rep, fail)
 		configcache.Invalidate()
 		return rc
 	case cmd == "secret" && (len(c.pos) > 0 && (c.pos[0] == "list" || c.pos[0] == "show" || c.pos[0] == "forget-session") || c.flags["account"] != ""):
@@ -2269,7 +2269,7 @@ func settingsCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.S
 }
 
 // datadirCmd ferry datadir [set <目录> | reset] [--move]
-func datadirCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, fail func(error) int) int {
+func datadirCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, rep engine.Reporter, fail func(error) int) int {
 	cur := appdir.Current()
 	if len(c.pos) > 0 {
 		var dst string
@@ -2290,17 +2290,27 @@ func datadirCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, fail func(erro
 		if abs, err := filepath.Abs(dst); err == nil {
 			dst = abs
 		}
+		from := cur.Dir
+		moved := false
 		if c.has("move") {
-			if err := appdir.Move(cur.Dir, dst); err != nil {
+			if err := appdir.MoveWithCommit(from, dst, func() error {
+				return appdir.SetLocation(dst)
+			}); err != nil {
 				return fail(err)
 			}
-		}
-		if err := appdir.SetLocation(dst); err != nil {
-			return fail(err)
+			moved = true
+		} else {
+			if err := appdir.SetLocation(dst); err != nil {
+				return fail(err)
+			}
 		}
 		cur = appdir.Current()
 		cio.invalidate()
 		rebindApprovals()
+		if moved && !sameDirPath(from, cur.Dir) {
+			nextSt, _ := settings.Load()
+			fixMovedKeys(rep, nextSt, from)
+		}
 		if con != nil {
 			con.OK("数据目录：%s", cur.Dir)
 		}
@@ -2482,33 +2492,6 @@ func nginxDownload(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings
 		con.OK("已下载 nginx %s（%s）到 %s", m.Version, human(m.Size), dir)
 	}
 	return ok0(js, m)
-}
-
-// fixMovedKeys 数据目录搬走后，项目里指向旧位置 keys 下私钥（「配置免密登录」生成的）的 identityFile 改成新位置。
-func fixMovedKeys(rep engine.Reporter, st settings.Settings, from string) {
-	oldKeys := filepath.Join(from, "keys")
-	newKeys := appdir.KeysDir()
-	for _, p := range st.Desktop.Projects {
-		f, err := config.Load(p.Path)
-		if err != nil {
-			continue
-		}
-		for name, t := range f.Targets {
-			if t.IdentityFile == "" {
-				continue
-			}
-			rel, err := filepath.Rel(oldKeys, f.LocalPath(t.IdentityFile))
-			if err != nil || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
-				continue
-			}
-			np := filepath.ToSlash(filepath.Join(newKeys, rel))
-			if err := config.SetTargetIdentity(f.Path, name, np); err != nil {
-				rep.Warn("私钥已搬到 %s，但没能更新 %s 里 %s 的 identityFile：%v", np, f.Path, name, err)
-			} else {
-				rep.Info("已更新 %s：targets.%s.identityFile = %s（私钥随数据搬到了安装目录）", f.Path, name, np)
-			}
-		}
-	}
 }
 
 // createCmd ferry create -c <路径> [--dry-run|--check] [--spec <文件|->]：按向导填写的内容生成 ferry.yaml，先做静态与渲染校验再写入，不覆盖已有文件。
@@ -2717,9 +2700,9 @@ func versionInfo() map[string]any {
 	var agents []map[string]string
 	for _, arch := range []string{"amd64", "arm64"} {
 		a := map[string]string{"arch": arch, "sha256": "未内置"}
-		if b, err := agentbin.Get(arch); err == nil {
-			a["sha256"] = b.SHA256[:12]
-			a["size"] = human(int64(len(b.Data)))
+		if m, err := agentbin.Stat(arch); err == nil {
+			a["sha256"] = m.SHA256[:12]
+			a["size"] = human(m.Size)
 		}
 		agents = append(agents, a)
 	}

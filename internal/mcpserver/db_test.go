@@ -1,10 +1,13 @@
 package mcpserver
 
 import (
+	"bufio"
 	"context"
 	"database/sql"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -17,10 +20,12 @@ import (
 	"github.com/captain/ferry/internal/approve"
 	"github.com/captain/ferry/internal/dbx"
 	"github.com/captain/ferry/internal/engine"
+	"github.com/captain/ferry/internal/proto"
 	"github.com/captain/ferry/internal/settings"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	sqlite "github.com/ncruces/go-sqlite3/driver"
 	"github.com/zalando/go-keyring"
+	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func mcpDatabaseTestHome(t *testing.T) string {
@@ -717,11 +722,12 @@ func TestDBExecuteBatchClientConfirmChannels(t *testing.T) {
 	if len(targets) != 2 {
 		t.Fatalf("卡片缺少 2 个 dbTargets：%#v", sc["dbTargets"])
 	}
+	tok := appCardToken(t, r1)
 	dec, err := csApp.CallTool(context.Background(), &mcp.CallToolParams{
 		Name: "mcp_app_decide",
 		Arguments: map[string]any{
 			"approvalId": sc["approvalId"],
-			"appToken":   sc["appToken"],
+			"appToken":   tok,
 			"decision":   "approve",
 		},
 	})
@@ -733,7 +739,7 @@ func TestDBExecuteBatchClientConfirmChannels(t *testing.T) {
 	for time.Now().Before(deadline) {
 		stRes, _ := csApp.CallTool(context.Background(), &mcp.CallToolParams{
 			Name:      "mcp_app_status",
-			Arguments: map[string]any{"approvalId": sc["approvalId"], "appToken": sc["appToken"]},
+			Arguments: map[string]any{"approvalId": sc["approvalId"], "appToken": tok},
 		})
 		if m, ok := stRes.StructuredContent.(map[string]any); ok && m["state"] == "done" {
 			break
@@ -768,5 +774,519 @@ func TestDBExecuteBatchClientConfirmChannels(t *testing.T) {
 	}
 	if readTestSQLiteVal(t, f1) != 44 || readTestSQLiteVal(t, f2) != 44 {
 		t.Fatalf("两段式批准后两个库都应更新为 44：%d %d", readTestSQLiteVal(t, f1), readTestSQLiteVal(t, f2))
+	}
+}
+
+// TestB009BatchDBApprovalEstimateJSONContract 端到端验证批量改库审批的 JSON 线缆格式与 MCP App 卡片
+// 结构化数据均使用 dbEstimate / dbEstimateMax（与前端 McpDBTarget / ConfirmDBTarget 契约一致），
+// 不再出现 estimate / estimateMax 字段漂移导致逐库估算与高危标红丢失。
+func TestB009BatchDBApprovalEstimateJSONContract(t *testing.T) {
+	home := mcpDatabaseTestHome(t)
+	_ = home
+	req := approve.Request{
+		ID:            "op-b009",
+		Action:        "db-exec",
+		DBKind:        dbx.MySQL,
+		OnFailure:     "stop",
+		DBEstimate:    "订单库A：约 12 行；订单库B：约 2500 行",
+		DBEstimateMax: 2500,
+		Stmts:         []string{"UPDATE orders SET state = 1 WHERE tenant_id = 7"},
+		DBTargets: []approve.DBTarget{
+			{
+				DB:          "m1",
+				DBName:      "订单库A",
+				DBKind:      dbx.MySQL,
+				Database:    "orders_a",
+				Target:      "test-1",
+				Host:        "10.0.0.1",
+				Estimate:    "约 12 行",
+				EstimateMax: 12,
+			},
+			{
+				DB:          "m2",
+				DBName:      "订单库B",
+				DBKind:      dbx.MySQL,
+				Database:    "orders_b",
+				Target:      "test-2",
+				Host:        "10.0.0.2",
+				Estimate:    "约 2500 行",
+				EstimateMax: 2500,
+			},
+		},
+	}
+
+	// 1. 桌面审批 Hub 线缆 JSON（McpApprovals.vue 消费）
+	rawWire, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire map[string]any
+	if err := json.Unmarshal(rawWire, &wire); err != nil {
+		t.Fatal(err)
+	}
+	wireTargets, ok := wire["dbTargets"].([]any)
+	if !ok || len(wireTargets) != 2 {
+		t.Fatalf("线缆 JSON 缺少 2 个 dbTargets：%s", rawWire)
+	}
+	assertTargetEstimate := func(label string, item map[string]any, wantEst string, wantMax float64) {
+		t.Helper()
+		if _, legacy := item["estimate"]; legacy {
+			t.Fatalf("%s 不应再使用旧字段 estimate：%#v", label, item)
+		}
+		if _, legacy := item["estimateMax"]; legacy {
+			t.Fatalf("%s 不应再使用旧字段 estimateMax：%#v", label, item)
+		}
+		if item["dbEstimate"] != wantEst {
+			t.Fatalf("%s dbEstimate 期望 %q，实际 %#v", label, wantEst, item["dbEstimate"])
+		}
+		if item["dbEstimateMax"] != wantMax {
+			t.Fatalf("%s dbEstimateMax 期望 %v，实际 %#v", label, wantMax, item["dbEstimateMax"])
+		}
+	}
+	assertTargetEstimate("wire[0]", wireTargets[0].(map[string]any), "约 12 行", 12)
+	assertTargetEstimate("wire[1]", wireTargets[1].(map[string]any), "约 2500 行", 2500)
+
+	// 2. MCP App 确认卡片 StructuredContent（confirm.ts / confirm_app.html 消费）
+	s, _ := newServer(Options{Version: "test", Dir: t.TempDir()})
+	defer s.pool.Close()
+	cardRes, err := s.startMCPAppConfirm(req, "prep-tok", true)
+	if err != nil {
+		t.Fatalf("startMCPAppConfirm 失败：%v", err)
+	}
+	defer func() {
+		s.mu.Lock()
+		for _, c := range s.appCards {
+			if c.timer != nil {
+				c.timer.Stop()
+			}
+		}
+		s.mu.Unlock()
+	}()
+	_ = appCardToken(t, cardRes)
+	sc := cardRes.StructuredContent.(map[string]any)
+	scTargets, ok := sc["dbTargets"].([]any)
+	if !ok || len(scTargets) != 2 {
+		t.Fatalf("MCP App StructuredContent 缺少 2 个 dbTargets：%#v", sc["dbTargets"])
+	}
+	assertTargetEstimate("card[0]", scTargets[0].(map[string]any), "约 12 行", 12)
+	assertTargetEstimate("card[1]", scTargets[1].(map[string]any), "约 2500 行", 2500)
+	if sc["dbEstimate"] != req.DBEstimate || sc["dbEstimateMax"] != float64(2500) {
+		t.Fatalf("MCP App 顶层 dbEstimate/dbEstimateMax 丢失：%#v", sc)
+	}
+}
+
+// startFakeRedisAuditServer 启动本地最小 RESP2 服务端，验证 MCP 离线 execOneDB 对 Redis 命令与报错的审计脱敏。
+func startFakeRedisAuditServer(t *testing.T) (string, int) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go serveFakeRedisAuditConn(c)
+		}
+	}()
+
+	addr := ln.Addr().(*net.TCPAddr)
+	return addr.IP.String(), addr.Port
+}
+
+func serveFakeRedisAuditConn(c net.Conn) {
+	defer c.Close()
+	r := bufio.NewReader(c)
+	inTx := false
+	var txCmds [][]string
+	for {
+		args, err := readTestRESPArray(r)
+		if err != nil || len(args) == 0 {
+			return
+		}
+		cmd := strings.ToUpper(args[0])
+		if inTx && cmd != "EXEC" && cmd != "DISCARD" {
+			txCmds = append(txCmds, args)
+			_, _ = io.WriteString(c, "+QUEUED\r\n")
+			continue
+		}
+		switch cmd {
+		case "HELLO":
+			_, _ = io.WriteString(c, "-ERR unknown command 'HELLO'\r\n")
+		case "INFO":
+			body := "# Server\r\nredis_version:7.2.0\r\n"
+			_, _ = fmt.Fprintf(c, "$%d\r\n%s\r\n", len(body), body)
+		case "PING":
+			_, _ = io.WriteString(c, "+PONG\r\n")
+		case "SELECT", "CLIENT":
+			_, _ = io.WriteString(c, "+OK\r\n")
+		case "MULTI":
+			inTx = true
+			txCmds = nil
+			_, _ = io.WriteString(c, "+OK\r\n")
+		case "DISCARD":
+			inTx = false
+			txCmds = nil
+			_, _ = io.WriteString(c, "+OK\r\n")
+		case "EXEC":
+			inTx = false
+			_, _ = fmt.Fprintf(c, "*%d\r\n", len(txCmds))
+			for _, tc := range txCmds {
+				if len(tc) >= 2 && tc[1] == "fail:secret" {
+					_, _ = io.WriteString(c, "-ERR rejected value RedisSecretErrPayload\r\n")
+				} else {
+					_, _ = io.WriteString(c, "+OK\r\n")
+				}
+			}
+			txCmds = nil
+		default:
+			_, _ = io.WriteString(c, "+OK\r\n")
+		}
+	}
+}
+
+func readTestRESPArray(r *bufio.Reader) ([]string, error) {
+	line, err := r.ReadString('\n')
+	if err != nil {
+		return nil, err
+	}
+	line = strings.TrimRight(line, "\r\n")
+	if !strings.HasPrefix(line, "*") {
+		return strings.Fields(line), nil
+	}
+	n, err := strconv.Atoi(line[1:])
+	if err != nil || n < 0 {
+		return nil, fmt.Errorf("bad resp array %q", line)
+	}
+	out := make([]string, 0, n)
+	for i := 0; i < n; i++ {
+		hdr, err := r.ReadString('\n')
+		if err != nil {
+			return nil, err
+		}
+		hdr = strings.TrimRight(hdr, "\r\n")
+		if !strings.HasPrefix(hdr, "$") {
+			return nil, fmt.Errorf("bad resp bulk %q", hdr)
+		}
+		sz, err := strconv.Atoi(hdr[1:])
+		if err != nil || sz < 0 {
+			return nil, fmt.Errorf("bad resp bulk len %q", hdr)
+		}
+		buf := make([]byte, sz+2)
+		if _, err := io.ReadFull(r, buf); err != nil {
+			return nil, err
+		}
+		out = append(out, string(buf[:sz]))
+	}
+	return out, nil
+}
+
+// startFakeMongoAuditServer 启动本地最小 MongoDB OP_QUERY/OP_MSG 服务端，
+// 验证 MCP 离线 execOneDB 对 MongoDB 写入文档与报错的审计脱敏。
+func startFakeMongoAuditServer(t *testing.T) (string, int) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go serveFakeMongoAuditConn(c)
+		}
+	}()
+
+	addr := ln.Addr().(*net.TCPAddr)
+	return addr.IP.String(), addr.Port
+}
+
+func serveFakeMongoAuditConn(c net.Conn) {
+	defer c.Close()
+	var nextID int32 = 1
+	for {
+		var hdr [16]byte
+		if _, err := io.ReadFull(c, hdr[:]); err != nil {
+			return
+		}
+		msgLen := int(binary.LittleEndian.Uint32(hdr[0:4]))
+		reqID := int32(binary.LittleEndian.Uint32(hdr[4:8]))
+		opCode := int32(binary.LittleEndian.Uint32(hdr[12:16]))
+		if msgLen < 16 || msgLen > 4<<20 {
+			return
+		}
+		body := make([]byte, msgLen-16)
+		if _, err := io.ReadFull(c, body); err != nil {
+			return
+		}
+
+		var cmdDoc bson.D
+		switch opCode {
+		case 2004: // OP_QUERY (initial handshake)
+			pos := 4 // flags
+			for pos < len(body) && body[pos] != 0 {
+				pos++
+			}
+			pos++    // NUL
+			pos += 8 // numberToSkip + numberToReturn
+			if pos+4 > len(body) {
+				return
+			}
+			dlen := int(binary.LittleEndian.Uint32(body[pos : pos+4]))
+			if pos+dlen > len(body) {
+				return
+			}
+			_ = bson.Unmarshal(body[pos:pos+dlen], &cmdDoc)
+		case 2013: // OP_MSG
+			if len(body) < 9 || body[4] != 0 {
+				return
+			}
+			dlen := int(binary.LittleEndian.Uint32(body[5:9]))
+			if 5+dlen > len(body) {
+				return
+			}
+			_ = bson.Unmarshal(body[5:5+dlen], &cmdDoc)
+		default:
+			return
+		}
+
+		cmdName := ""
+		var cmdVal any
+		if len(cmdDoc) > 0 {
+			cmdName = strings.ToLower(cmdDoc[0].Key)
+			cmdVal = cmdDoc[0].Value
+		}
+
+		var replyDoc bson.D
+		switch cmdName {
+		case "ismaster", "hello":
+			replyDoc = bson.D{
+				{Key: "ok", Value: int32(1)},
+				{Key: "isWritablePrimary", Value: true},
+				{Key: "ismaster", Value: true},
+				{Key: "maxBsonObjectSize", Value: int32(16777216)},
+				{Key: "maxMessageSizeBytes", Value: int32(48000000)},
+				{Key: "maxWriteBatchSize", Value: int32(100000)},
+				{Key: "minWireVersion", Value: int32(0)},
+				{Key: "maxWireVersion", Value: int32(21)},
+			}
+		case "buildinfo":
+			replyDoc = bson.D{
+				{Key: "ok", Value: int32(1)},
+				{Key: "version", Value: "7.0.0"},
+			}
+		case "insert":
+			if col, _ := cmdVal.(string); col == "users_dup" {
+				replyDoc = bson.D{
+					{Key: "ok", Value: int32(0)},
+					{Key: "code", Value: int32(11000)},
+					{Key: "codeName", Value: "DuplicateKey"},
+					{Key: "errmsg", Value: `E11000 duplicate key error collection: app.users_dup dup key: { password: "MongoSecretErrPayload" }`},
+				}
+			} else {
+				replyDoc = bson.D{{Key: "ok", Value: int32(1)}, {Key: "n", Value: int32(1)}}
+			}
+		default:
+			replyDoc = bson.D{{Key: "ok", Value: int32(1)}}
+		}
+
+		docBytes, err := bson.Marshal(replyDoc)
+		if err != nil {
+			return
+		}
+		nextID++
+		var resp []byte
+		if opCode == 2004 { // OP_REPLY
+			total := 16 + 20 + len(docBytes)
+			resp = make([]byte, total)
+			binary.LittleEndian.PutUint32(resp[0:4], uint32(total))
+			binary.LittleEndian.PutUint32(resp[4:8], uint32(nextID))
+			binary.LittleEndian.PutUint32(resp[8:12], uint32(reqID))
+			binary.LittleEndian.PutUint32(resp[12:16], 1)
+			binary.LittleEndian.PutUint32(resp[32:36], 1) // numberReturned = 1
+			copy(resp[36:], docBytes)
+		} else { // OP_MSG
+			total := 16 + 4 + 1 + len(docBytes)
+			resp = make([]byte, total)
+			binary.LittleEndian.PutUint32(resp[0:4], uint32(total))
+			binary.LittleEndian.PutUint32(resp[4:8], uint32(nextID))
+			binary.LittleEndian.PutUint32(resp[8:12], uint32(reqID))
+			binary.LittleEndian.PutUint32(resp[12:16], 2013)
+			resp[20] = 0 // section kind 0
+			copy(resp[21:], docBytes)
+		}
+		if _, err := c.Write(resp); err != nil {
+			return
+		}
+	}
+}
+
+// TestR15OfflineExecOneDBAuditRedactionRedisAndMongo 验证 MCP 离线直连执行路径 execOneDB
+// 对 Redis、MongoDB 与 SQL 的写操作审计摘要及错误均做彻底脱敏，绝不将明文值、口令、文档体或原始错误落盘到 audit.jsonl。
+func TestR15OfflineExecOneDBAuditRedactionRedisAndMongo(t *testing.T) {
+	home := mcpDatabaseTestHome(t)
+	t.Cleanup(func() { dbx.Default.InvalidateAll() })
+	keyring.MockInit()
+	t.Cleanup(keyring.MockInit)
+
+	redisHost, redisPort := startFakeRedisAuditServer(t)
+	mongoHost, mongoPort := startFakeMongoAuditServer(t)
+
+	cnRedis, err := dbx.Save(dbx.Conn{
+		Kind:     dbx.Redis,
+		Name:     "离线Redis",
+		Host:     redisHost,
+		Port:     redisPort,
+		Database: "0",
+		AI:       true,
+		AIWrite:  true,
+	}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cnMongo, err := dbx.Save(dbx.Conn{
+		Kind:     dbx.MongoDB,
+		Name:     "离线Mongo",
+		Host:     mongoHost,
+		Port:     mongoPort,
+		Database: "app",
+		Direct:   true,
+		AI:       true,
+		AIWrite:  true,
+	}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cnSQLite, _ := makeTestSQLite(t, home, "离线SQLite", true)
+
+	st := settings.Defaults()
+	st.MCP.AllowChanges = true
+	ctx := context.Background()
+
+	// 1. Redis 正常写入：SET api:token SuperSecretVal
+	if res, err := execOneDB(ctx, st, cnRedis, nil, nil, "0", []string{"SET api:token SuperSecretVal"}, "", quiet{}, nil, os.Getenv); err != nil || res == nil || !res.OK {
+		t.Fatalf("Redis SET 执行失败：res=%+v err=%v", res, err)
+	}
+
+	// 2. Redis 敏感配置命令：CONFIG SET requirepass MyPass123（即使校验拦截失败也会记审计，绝不能落口令或 sha256）
+	if _, err := execOneDB(ctx, st, cnRedis, nil, nil, "0", []string{"CONFIG SET requirepass MyPass123"}, "", quiet{}, nil, os.Getenv); err == nil {
+		t.Fatal("CONFIG SET requirepass 应被 Redis AI 写规则拒绝")
+	}
+
+	// 3. Redis 服务端执行报错回显敏感值：调用方仍拿到原始错误排障，但审计必须脱敏
+	if _, err := execOneDB(ctx, st, cnRedis, nil, nil, "0", []string{"SET fail:secret RedisRuntimeSecret"}, "", quiet{}, nil, os.Getenv); err == nil || !strings.Contains(err.Error(), "RedisSecretErrPayload") {
+		t.Fatalf("Redis 报错应返回原始诊断错误给调用方：%v", err)
+	}
+
+	// 4. MongoDB 正常插入文档：真实 insertOne 语法
+	if res, err := execOneDB(ctx, st, cnMongo, nil, nil, "app", []string{
+		`{"operation":"insertOne","collection":"users","document":{"password":"MongoSecret123","email":"u@secret.test"}}`,
+	}, "", quiet{}, nil, os.Getenv); err != nil || res == nil || !res.OK {
+		t.Fatalf("MongoDB insertOne 执行失败：res=%+v err=%v", res, err)
+	}
+
+	// 5. MongoDB 服务端报错回显文档敏感字段：调用方拿到原始错误，审计脱敏
+	if _, err := execOneDB(ctx, st, cnMongo, nil, nil, "app", []string{
+		`{"operation":"insertOne","collection":"users_dup","document":{"password":"MongoSecretDup999"}}`,
+	}, "", quiet{}, nil, os.Getenv); err == nil || !strings.Contains(err.Error(), "MongoSecretErrPayload") {
+		t.Fatalf("MongoDB 报错应返回原始诊断错误给调用方：%v", err)
+	}
+
+	// 6. MongoDB 非法字段名 {"op":"insertOne",...}：摘要退化为 #1 MONGO，同样绝不落明文密码
+	if _, err := execOneDB(ctx, st, cnMongo, nil, nil, "app", []string{
+		`{"op":"insertOne","collection":"users","document":{"password":"MongoSecretLegacy123"}}`,
+	}, "", quiet{}, nil, os.Getenv); err == nil {
+		t.Fatal("MongoDB 未知字段 op 应返回解析错误")
+	}
+
+	// 7. SQL (SQLite) 失败：通过 dbx.SanitizeAuditDBError 脱敏，绝不落字面量或原始 SQLite 错误
+	if _, err := execOneDB(ctx, st, cnSQLite, nil, nil, "", []string{
+		"INSERT INTO missing_secret_tbl(password) VALUES ('SqlSecretLeak789')",
+	}, "", quiet{}, nil, os.Getenv); err == nil {
+		t.Fatal("SQLite 插入不存在表应失败")
+	}
+
+	// 检查落盘 audit.jsonl（LocalAuditLog 返回新在前，共 7 条）
+	entries, err := engine.LocalAuditLog(proto.AuditQuery{Limit: 20}, "", "")
+	if err != nil {
+		t.Fatalf("读取本机审计日志失败：%v", err)
+	}
+	if len(entries) != 7 {
+		t.Fatalf("期望写入 7 条审计记录，实际 %d 条：%+v", len(entries), entries)
+	}
+
+	// 按时间正序检查每条审计记录的 Kind / Result / Detail / Error
+	// entries[6]=#1 Redis SET, [5]=#2 Redis CONFIG, [4]=#3 Redis fail, [3]=#4 Mongo ok, [2]=#5 Mongo err, [1]=#6 Mongo op, [0]=#7 SQLite err
+	eRedisSet := entries[6]
+	if eRedisSet.Kind != "redis-exec" || eRedisSet.Result != "ok" || !strings.Contains(eRedisSet.Detail, "#1 SET key=api:token args=2 sha256=") {
+		t.Fatalf("#1 Redis SET 审计异常：%+v", eRedisSet)
+	}
+	eRedisCfg := entries[5]
+	if eRedisCfg.Kind != "redis-exec" || eRedisCfg.Result != "failed" ||
+		eRedisCfg.Detail != "请求 1 条\n#1 CONFIG SET args=2" ||
+		strings.Contains(eRedisCfg.Detail, "sha256=") ||
+		eRedisCfg.Error != dbx.SanitizeAuditDBError(dbx.Redis).Error() {
+		t.Fatalf("#2 Redis CONFIG SET 审计异常：%+v", eRedisCfg)
+	}
+	eRedisFail := entries[4]
+	if eRedisFail.Kind != "redis-exec" || eRedisFail.Result != "failed" ||
+		!strings.Contains(eRedisFail.Detail, "#1 SET key=fail:secret args=2 sha256=") ||
+		eRedisFail.Error != dbx.SanitizeAuditDBError(dbx.Redis).Error() {
+		t.Fatalf("#3 Redis 运行时失败审计异常：%+v", eRedisFail)
+	}
+	eMongoOK := entries[3]
+	if eMongoOK.Kind != "db-exec" || eMongoOK.Result != "ok" ||
+		eMongoOK.Detail != "请求 1 条\n#1 insertOne collection=users docFields=2" || eMongoOK.Error != "" {
+		t.Fatalf("#4 MongoDB 成功审计异常：%+v", eMongoOK)
+	}
+	eMongoErr := entries[2]
+	if eMongoErr.Kind != "db-exec" || eMongoErr.Result != "failed" ||
+		eMongoErr.Detail != "请求 1 条\n#1 insertOne collection=users_dup docFields=1" ||
+		eMongoErr.Error != dbx.SanitizeAuditDBError(dbx.MongoDB).Error() {
+		t.Fatalf("#5 MongoDB 失败审计异常：%+v", eMongoErr)
+	}
+	eMongoOp := entries[1]
+	if eMongoOp.Kind != "db-exec" || eMongoOp.Result != "failed" ||
+		eMongoOp.Detail != "请求 1 条\n#1 MONGO" ||
+		eMongoOp.Error != dbx.SanitizeAuditDBError(dbx.MongoDB).Error() {
+		t.Fatalf("#6 MongoDB 非法 op 审计异常：%+v", eMongoOp)
+	}
+	eSQLFail := entries[0]
+	if eSQLFail.Kind != "db-exec" || eSQLFail.Result != "failed" ||
+		!strings.Contains(eSQLFail.Detail, "#1 INSERT missing_secret_tbl sha256=") ||
+		eSQLFail.Error != dbx.SanitizeAuditDBError(dbx.SQLite).Error() {
+		t.Fatalf("#7 SQLite 失败审计异常：%+v", eSQLFail)
+	}
+
+	// 全文件扫描 audit.jsonl：绝不允许任何明文凭据或原始错误载荷落盘
+	rawAudit, err := os.ReadFile(filepath.Join(home, "audit.jsonl"))
+	if err != nil {
+		t.Fatalf("读取 audit.jsonl 失败：%v", err)
+	}
+	auditText := string(rawAudit)
+	for _, secret := range []string{
+		"SuperSecretVal",
+		"MyPass123",
+		"RedisRuntimeSecret",
+		"RedisSecretErrPayload",
+		"MongoSecret123",
+		"u@secret.test",
+		"MongoSecretDup999",
+		"MongoSecretErrPayload",
+		"MongoSecretLegacy123",
+		"SqlSecretLeak789",
+		"no such table",
+	} {
+		if strings.Contains(auditText, secret) {
+			t.Fatalf("audit.jsonl 泄露明文凭据或原始错误 %q：\n%s", secret, auditText)
+		}
 	}
 }

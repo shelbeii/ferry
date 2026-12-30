@@ -80,7 +80,11 @@ func (s *server) execDirectIntoOp(o *op, r approve.Request, ev approve.ConfirmEv
 	o.req = r
 	o.state = "running"
 	o.decision = &d
-	o.cancelFn = cancel
+	o.waitCancel = nil
+	o.cancelFn = func(context.Context) error {
+		cancel()
+		return nil
+	}
 	o.mu.Unlock()
 
 	taskID := directTaskHistID(r.ID)
@@ -349,6 +353,41 @@ func ExecuteRequest(ctx context.Context, r approve.Request, o ExecOptions) (any,
 	}
 }
 
+var (
+	settingsRegisterMu   sync.Mutex
+	settingsRegisterWait = 3 * time.Second
+)
+
+// registerProjectInSettings 使用与 settings.Save 完全一致的 settings.json.lock 跨进程互斥并原子写回 settings.json，
+// 避免锁名不一致导致并发丢配置，也不在锁内二次调用 settings.Save 引发同进程自死锁。
+func registerProjectInSettings(cfgPath, projectName string) error {
+	settingsRegisterMu.Lock()
+	defer settingsRegisterMu.Unlock()
+	unlock, err := flock.Lock(appdir.SettingsFile()+".lock", settingsRegisterWait, nil)
+	if err != nil {
+		return fmt.Errorf("未能获取设置锁（%w）", err)
+	}
+	defer unlock()
+	st, err := settings.Load()
+	if err != nil {
+		return fmt.Errorf("读取 Ferry 设置失败（%w）", err)
+	}
+	for _, p := range st.Desktop.Projects {
+		if samePath(p.Path, cfgPath) {
+			return nil
+		}
+	}
+	st.Desktop.Projects = append(st.Desktop.Projects, settings.Project{Path: cfgPath, Name: projectName})
+	b, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return fmt.Errorf("编码 Ferry 设置失败（%w）", err)
+	}
+	if err := appdir.WriteFileAtomic(appdir.SettingsFile(), append(b, '\n'), 0o600); err != nil {
+		return fmt.Errorf("写入 Ferry 项目列表失败（%w）", err)
+	}
+	return nil
+}
+
 func executeCreate(r approve.Request, registerProject bool) (any, error) {
 	content, err := generateProject(r.Spec, r.Config)
 	if err != nil {
@@ -373,30 +412,9 @@ func executeCreate(r approve.Request, registerProject bool) (any, error) {
 	}
 	note := "已生成配置文件并加进 Ferry 的项目列表；新服务器第一次连接前要在 Ferry 里核对主机公钥"
 	if registerProject {
-		// 加入 Ferry 项目列表（跨进程加锁，防止与桌面端并发改设置丢数据），下次打开桌面版即可看到
-		unlock, lerr := flock.Lock(filepath.Join(appdir.Dir(), "settings.lock"), 3*time.Second, nil)
-		if lerr != nil {
-			note = "已生成配置文件，但写入 Ferry 项目列表时未能获取设置锁（" + lerr.Error() + "），请在 Ferry 里手动添加该文件"
-		} else {
-			defer unlock()
-			st, err := settings.Load()
-			if err != nil {
-				note = "已生成配置文件，但读取 Ferry 设置失败（" + err.Error() + "），请在 Ferry 里手动添加该文件"
-			} else {
-				exists := false
-				for _, p := range st.Desktop.Projects {
-					if samePath(p.Path, r.Config) {
-						exists = true
-						break
-					}
-				}
-				if !exists {
-					st.Desktop.Projects = append(st.Desktop.Projects, settings.Project{Path: r.Config, Name: r.Project})
-					if err := settings.Save(st); err != nil {
-						note = "已生成配置文件，但写入 Ferry 项目列表失败（" + err.Error() + "），请在 Ferry 里手动添加该文件"
-					}
-				}
-			}
+		// 加入 Ferry 项目列表（与 settings.Save 共用 settings.json.lock 跨进程加锁），下次打开桌面版即可看到
+		if err := registerProjectInSettings(r.Config, r.Project); err != nil {
+			note = "已生成配置文件，但写入 Ferry 项目列表时" + err.Error() + "，请在 Ferry 里手动添加该文件"
 		}
 	}
 	return map[string]any{
@@ -489,17 +507,21 @@ func execOneDB(ctx context.Context, st settings.Settings, cn *dbx.Conn, f *confi
 	if err == nil && !res.OK {
 		err = engine.AIExecError(res)
 	}
-	// 记录审计（与桌面版 cmd/ferry/db.go 保持一致）
+	// 记录审计（与桌面版 cmd/ferry/db.go 保持一致，对 SQL / Redis / MongoDB 统一脱敏摘要与报错）
 	kind, obj := "db-exec", cn.Name
-	auditErr := err
-	detail := strings.Join(stmts, ";\n")
-	if cn.Kind == dbx.Redis {
+	var detail string
+	switch cn.Kind {
+	case dbx.Redis:
 		kind = "redis-exec"
-	} else if cn.Kind != dbx.MongoDB {
+		detail = dbx.RedisBatchAuditSummary(stmts)
+	case dbx.MongoDB:
+		detail = dbx.MongoBatchAuditSummary(stmts)
+	default:
 		detail = dbx.SQLSummary(cn.Kind, stmts)
-		if auditErr != nil {
-			auditErr = errors.New("SQL 操作失败，详见本次执行结果")
-		}
+	}
+	var auditErr error
+	if err != nil {
+		auditErr = dbx.SanitizeAuditDBError(cn.Kind)
 	}
 	if database != "" {
 		obj += " / " + database

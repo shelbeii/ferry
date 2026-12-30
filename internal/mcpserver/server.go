@@ -15,6 +15,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -82,6 +83,7 @@ type server struct {
 	session      string        // 这个 ferry mcp 进程的随机标识（桌面版「这次连接不再接受」按它算）
 
 	mu                sync.Mutex
+	closed            bool                       // New 返回的 closeFn 已执行，阻止淘汰定时器在关闭后继续续期
 	ops               map[string]*op             // 交给桌面版或本地直接执行的改动
 	confirms          map[string]pendingConfirm  // SEP-2322 MRTR 待确认表单（按 requestState）
 	plans             map[string]pendingPlan     // 两段式 confirm_change 待确认计划（按 approvalId）
@@ -107,6 +109,7 @@ func New(o Options) (*mcp.Server, func()) {
 				close(s.watchStop)
 			}
 			s.mu.Lock()
+			s.closed = true
 			for _, card := range s.appCards {
 				if card.timer != nil {
 					card.timer.Stop()
@@ -124,6 +127,7 @@ func newServer(o Options) (*server, *mcp.Server) {
 		o.Getenv = os.Getenv
 	}
 	st, _ := loadSettingsCached()
+	reconcilePersistedCardStates()
 	s := &server{
 		approvalPath: approverFile(),
 		o:            o,
@@ -672,6 +676,187 @@ func clientName(req *mcp.CallToolRequest) string {
 	return ""
 }
 
+var (
+	// reSensitiveJSONKey 与 internal/ai/redact.go 的 reKV 保持同一敏感键语义，并补充 passphrase 与常见 *_key 变体。
+	reSensitiveJSONKey = regexp.MustCompile(`(?i)(?:password|passwd|pwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|secret[_-]?key|signing[_-]?key|encryption[_-]?key|master[_-]?key|client[_-]?key|credential|requirepass|masterauth|authorization)`)
+	rePureSecretToken  = regexp.MustCompile(`^\{\{\s*secret:[a-z][a-z0-9_]{0,39}\s*\}\}$`)
+	reEnvVarRef        = regexp.MustCompile(`^\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)$`)
+	jsonNotSecret      = map[string]bool{
+		"yes": true, "no": true, "true": true, "false": true, "on": true, "off": true,
+		"none": true, "null": true, "nil": true, "required": true, "optional": true,
+		"": true, "******": true, "<hidden>": true, "xxx": true,
+	}
+)
+
+func isSensitiveJSONKey(key string) bool {
+	return key != "" && reSensitiveJSONKey.MatchString(key)
+}
+
+func redactSensitiveString(val string) string {
+	trimmed := strings.TrimSpace(val)
+	if jsonNotSecret[strings.ToLower(trimmed)] || rePureSecretToken.MatchString(trimmed) || reEnvVarRef.MatchString(trimmed) {
+		return val
+	}
+	return "******"
+}
+
+const maxEmbeddedJSONDepth = 4
+
+func tableColumnName(col any) string {
+	switch c := col.(type) {
+	case string:
+		return c
+	case map[string]any:
+		name, _ := c["name"].(string)
+		return name
+	}
+	return ""
+}
+
+// redactEmbeddedJSON 对嵌在字符串值里的合法 JSON 对象/数组（如 MongoDB Extended JSON 单元格、
+// SQL JSON 列或 calls.jsonl 中的 JSON 参数）递归执行键名感知脱敏；非 JSON 或无改动时原样返回。
+func redactEmbeddedJSON(val string, depth int) (string, bool) {
+	if depth >= maxEmbeddedJSONDepth {
+		return "", false
+	}
+	trimmed := strings.TrimSpace(val)
+	if len(trimmed) < 2 {
+		return "", false
+	}
+	first, last := trimmed[0], trimmed[len(trimmed)-1]
+	if !((first == '{' && last == '}') || (first == '[' && last == ']')) {
+		return "", false
+	}
+	if !json.Valid([]byte(trimmed)) {
+		return "", false
+	}
+	var nested any
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	dec.UseNumber()
+	if err := dec.Decode(&nested); err != nil {
+		return "", false
+	}
+	redacted, changed := redactJSONTreeDepth(nested, 0, depth+1)
+	if !changed {
+		return val, true
+	}
+	var out strings.Builder
+	enc := json.NewEncoder(&out)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(redacted); err != nil {
+		return "", false
+	}
+	return strings.TrimSuffix(out.String(), "\n"), true
+}
+
+func redactJSONString(val string, sensitive bool, maxFieldBytes, depth int) string {
+	var out string
+	if sensitive {
+		out = redactSensitiveString(val)
+	} else if redacted, ok := redactEmbeddedJSON(val, depth); ok {
+		out = redacted
+	} else {
+		out = ai.Redact(val)
+	}
+	if maxFieldBytes > 0 {
+		out = ai.Clip(out, maxFieldBytes)
+	}
+	return out
+}
+
+// redactJSONTree 保留 JSON 键名上下文进行脱敏：
+//   - 对敏感键名（password/secret/token/api_key/requirepass 等）下的明文字符串强制脱敏；
+//   - 对 {path/key/name: "...PASSWORD", value: "..."} 形式的配置修改/键值条目同步脱敏 value；
+//   - 对 db_query 返回的 {columns: [...], rows: [[...]]} 表格结果按敏感列名脱敏对应单元格
+//     （兼容 string 列名与真实 dbx.AIResult 的 {"name":"...","type":"..."} 对象列）；
+//   - 对嵌在字符串中的合法 JSON 对象/数组（如 MongoDB Extended JSON 单元格）递归执行键名脱敏；
+//   - 保留 {{secret:...}} 代号、纯环境变量引用（$VAR / ${VAR}）以及布尔/占位符白名单。
+func redactJSONTree(x any, maxFieldBytes int) any {
+	out, _ := redactJSONTreeDepth(x, maxFieldBytes, 0)
+	return out
+}
+
+func redactJSONTreeDepth(x any, maxFieldBytes, depth int) (any, bool) {
+	changed := false
+	var walk func(any) any
+	walk = func(node any) any {
+		switch t := node.(type) {
+		case string:
+			out := redactJSONString(t, false, maxFieldBytes, depth)
+			if out != t {
+				changed = true
+			}
+			return out
+		case []any:
+			for i := range t {
+				t[i] = walk(t[i])
+			}
+			return t
+		case map[string]any:
+			sensitiveValueField := false
+			for _, idKey := range []string{"path", "key", "name"} {
+				if idVal, ok := t[idKey].(string); ok && isSensitiveJSONKey(idVal) {
+					sensitiveValueField = true
+					break
+				}
+			}
+			// 检测表格结果 {columns: [...], rows: [[...]]} 的敏感列索引
+			var sensitiveCols map[int]bool
+			if cols, ok := t["columns"].([]any); ok {
+				if _, hasRows := t["rows"].([]any); hasRows {
+					for i, col := range cols {
+						if isSensitiveJSONKey(tableColumnName(col)) {
+							if sensitiveCols == nil {
+								sensitiveCols = map[int]bool{}
+							}
+							sensitiveCols[i] = true
+						}
+					}
+				}
+			}
+			for k, v := range t {
+				if k == "rows" && len(sensitiveCols) > 0 {
+					if rows, ok := v.([]any); ok {
+						for ri, row := range rows {
+							cells, ok := row.([]any)
+							if !ok {
+								rows[ri] = walk(row)
+								continue
+							}
+							for ci, cell := range cells {
+								if s, ok := cell.(string); ok && sensitiveCols[ci] {
+									out := redactJSONString(s, true, maxFieldBytes, depth)
+									if out != s {
+										changed = true
+									}
+									cells[ci] = out
+								} else {
+									cells[ci] = walk(cell)
+								}
+							}
+						}
+						t[k] = rows
+						continue
+					}
+				}
+				if s, ok := v.(string); ok {
+					sensitive := isSensitiveJSONKey(k) || (k == "value" && sensitiveValueField)
+					out := redactJSONString(s, sensitive, maxFieldBytes, depth)
+					if out != s {
+						changed = true
+					}
+					t[k] = out
+					continue
+				}
+				t[k] = walk(v)
+			}
+			return t
+		}
+		return node
+	}
+	return walk(x), changed
+}
+
 // redactLogArgs 写入 calls.jsonl 前对入参做敏感信息脱敏与体积截断，避免密码/Token 明文落盘或大文件撑爆日志。
 func redactLogArgs(in any) json.RawMessage {
 	const (
@@ -687,23 +872,7 @@ func redactLogArgs(in any) json.RawMessage {
 		s, _ := json.Marshal(ai.Clip(ai.Redact(string(b)), maxFieldBytes))
 		return s
 	}
-	var walk func(any) any
-	walk = func(x any) any {
-		switch t := x.(type) {
-		case string:
-			return ai.Clip(ai.Redact(t), maxFieldBytes)
-		case []any:
-			for i := range t {
-				t[i] = walk(t[i])
-			}
-		case map[string]any:
-			for k := range t {
-				t[k] = walk(t[k])
-			}
-		}
-		return x
-	}
-	redacted, err := json.Marshal(walk(tree))
+	redacted, err := json.Marshal(redactJSONTree(tree, maxFieldBytes))
 	if err != nil {
 		return nil
 	}
@@ -758,34 +927,18 @@ func loggedReq[In any](s *server, name string, fn func(context.Context, *mcp.Cal
 	}
 }
 
-// redactJSON 转成 JSON，其中每个字符串分别去掉敏感信息（整段文本一起处理会吃掉引号，JSON 就坏了）。
+// redactJSON 转成 JSON，保留键名上下文去掉敏感信息（整段文本一起处理会吃掉引号，JSON 就坏了）。
 func redactJSON(v any) string {
 	b, _ := json.Marshal(v)
 	var tree any
 	if json.Unmarshal(b, &tree) != nil {
 		return ai.Redact(string(b))
 	}
-	var walk func(any) any
-	walk = func(x any) any {
-		switch t := x.(type) {
-		case string:
-			return ai.Redact(t)
-		case []any:
-			for i := range t {
-				t[i] = walk(t[i])
-			}
-		case map[string]any:
-			for k := range t {
-				t[k] = walk(t[k])
-			}
-		}
-		return x
-	}
 	var out strings.Builder
 	enc := json.NewEncoder(&out)
 	enc.SetEscapeHTML(false) // 日志里的 ==>、<、& 原样给编程软件
 	enc.SetIndent("", " ")
-	enc.Encode(walk(tree))
+	enc.Encode(redactJSONTree(tree, 0))
 	return strings.TrimRight(out.String(), "\n")
 }
 

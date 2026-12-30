@@ -7,6 +7,7 @@ import (
 
 	"github.com/captain/ferry/internal/engine"
 	"github.com/captain/ferry/internal/proto"
+	"github.com/captain/ferry/internal/safe"
 	"github.com/captain/ferry/internal/ui"
 )
 
@@ -46,7 +47,14 @@ func runMultiTargets[T any](targets []string, limit int, fn func(target string) 
 		go func(i int, target string) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			data, err := fn(target)
+			var (
+				data T
+				err  error
+			)
+			func() {
+				defer safe.Recover("多目标并发执行 "+target, &err)
+				data, err = fn(target)
+			}()
 			res := MultiTargetResult[T]{Target: target, OK: err == nil, Data: data}
 			if err != nil {
 				res.Error = err.Error()

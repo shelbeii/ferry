@@ -229,6 +229,42 @@ export function shouldIgnoreToolResult(
   )
 }
 
+/** 服务重启后从磁盘恢复的旧 running 状态已无后台协程继续推送，收敛为不再轮询的终态提示。 */
+export function normalizePersistedSnapshot(data: OpSnapshot): OpSnapshot {
+  if (data.persisted && data.state === 'running') {
+    return {
+      ...data,
+      state: 'error',
+      error:
+        data.error ||
+        data.message ||
+        'MCP 服务已重启，无法继续追踪实时进度；如操作已在 Ferry 桌面版启动，请在任务面板或通过 deploy_history / app_status 查看结果',
+    }
+  }
+  return data
+}
+
+/** 拒绝理由输入框 Enter 快捷键守卫：中文等 IME 输入法组合态上屏时绝不误触提交拒绝。 */
+export function shouldSubmitRejectOnKeydown(
+  e: Pick<KeyboardEvent, 'key' | 'isComposing' | 'keyCode'>,
+  busy: boolean,
+  expired: boolean,
+): boolean {
+  if (e.key !== 'Enter') return false
+  if (e.isComposing || e.keyCode === 229) return false
+  return !busy && !expired
+}
+
+/** 倒计时定时器步进守卫：在途提交决策（busy）期间暂停本地超时覆写，避免临近 5 分钟边界误闪为已过期。 */
+export function shouldTickCountdown(state: {
+  sameCard: boolean
+  hasSnapshot: boolean
+  syncing: boolean
+  busy: boolean
+}): boolean {
+  return state.sameCard && !state.hasSnapshot && !state.syncing && !state.busy
+}
+
 function summarizeOutcomeResult(result: unknown): {
   inline?: string
   summary?: string
@@ -327,21 +363,46 @@ export function classifyCodeLine(line: string): 'add' | 'del' | 'hunk' | '' {
   return ''
 }
 
+function extractMetaAppToken(meta: unknown): string {
+  if (!meta || typeof meta !== 'object') return ''
+  const m = meta as Record<string, unknown>
+  if (typeof m.appToken === 'string' && m.appToken) return m.appToken
+  if (typeof m['ferry/appToken'] === 'string' && m['ferry/appToken']) return m['ferry/appToken']
+  const ferryMeta = m.ferry
+  if (ferryMeta && typeof ferryMeta === 'object') {
+    const tok = (ferryMeta as Record<string, unknown>).appToken
+    if (typeof tok === 'string' && tok) return tok
+  }
+  return ''
+}
+
 export function extractStructuredData(result: unknown): Record<string, unknown> | null {
   if (!result || typeof result !== 'object') return null
-  const r = result as { structuredContent?: unknown; content?: { type?: string; text?: string }[] }
+  const r = result as {
+    _meta?: Record<string, unknown>
+    structuredContent?: unknown
+    content?: { type?: string; text?: string }[]
+  }
+  let data: Record<string, unknown> | null = null
   if (r.structuredContent && typeof r.structuredContent === 'object') {
-    return r.structuredContent as Record<string, unknown>
+    data = { ...(r.structuredContent as Record<string, unknown>) }
+  } else {
+    const text = r.content?.find((c) => c.type === 'text' && typeof c.text === 'string')?.text
+    if (!text) return null
+    try {
+      const parsed = JSON.parse(text)
+      if (parsed && typeof parsed === 'object') data = { ...(parsed as Record<string, unknown>) }
+    } catch {
+      return { kind: 'text', text }
+    }
   }
-  const text = r.content?.find((c) => c.type === 'text' && typeof c.text === 'string')?.text
-  if (!text) return null
-  try {
-    const parsed = JSON.parse(text)
-    if (parsed && typeof parsed === 'object') return parsed as Record<string, unknown>
-  } catch {
-    return { kind: 'text', text }
+  if (!data) return null
+  // 优先从 SEP-1865 _meta 读取仅 UI 可见的 appToken（不暴露给模型上下文）
+  const metaToken = extractMetaAppToken(r._meta)
+  if (metaToken) {
+    data.appToken = metaToken
   }
-  return null
+  return data
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(
@@ -407,12 +468,30 @@ interface RunningDomRefs {
   resultEl: HTMLPreElement
 }
 
-function mount() {
-  const root = document.getElementById('app')
-  if (!root) return
+export interface ConfirmAppClient {
+  connect(): Promise<unknown>
+  getHostContext(): McpUiHostContext | undefined
+  getHostCapabilities(): { message?: unknown; updateModelContext?: unknown } | undefined
+  callServerTool(params: { name: string; arguments?: Record<string, unknown> }): Promise<{
+    isError?: boolean
+    _meta?: Record<string, unknown>
+    structuredContent?: unknown
+    content?: { type?: string; text?: string }[]
+  }>
+  sendMessage(params: { role: 'user'; content: { type: 'text'; text: string }[] }): Promise<{ isError?: boolean }>
+  updateModelContext(params: { content: { type: 'text'; text: string }[] }): Promise<unknown>
+  onhostcontextchanged?: (ctx: McpUiHostContext) => void
+  ontoolinput?: (params: unknown) => void
+  ontoolcancelled?: (params: unknown) => void
+  ontoolresult?: (result: {
+    isError?: boolean
+    _meta?: Record<string, unknown>
+    structuredContent?: unknown
+    content?: { type?: string; text?: string }[]
+  }) => void
+}
 
-  const app = new App({ name: 'ferry-confirm', version: '1.0.0' }, {})
-
+export function mountConfirmApp(root: HTMLElement, app: ConfirmAppClient): { dispose: () => void } {
   let card: ConfirmCardData | null = null
   let snapshot: OpSnapshot | null = null
   let syncing = false
@@ -672,7 +751,14 @@ function mount() {
   function startCountdown(currentCard: ConfirmCardData) {
     clearCountdown()
     countdownTimer = window.setInterval(() => {
-      if (card !== currentCard || snapshot || syncing) {
+      if (
+        !shouldTickCountdown({
+          sameCard: card === currentCard,
+          hasSnapshot: !!snapshot,
+          syncing,
+          busy,
+        })
+      ) {
         clearCountdown()
         return
       }
@@ -740,8 +826,9 @@ function mount() {
       return
     }
     try {
-      const data = await fetchServerStatus(currentCard)
-      if (!data || card !== currentCard) return
+      const raw = await fetchServerStatus(currentCard)
+      if (!raw || card !== currentCard) return
+      const data = normalizePersistedSnapshot(raw)
       const nextSig = snapshotSignature(data)
       if (data.state === 'running') {
         if (nextSig === lastRenderedSig) return
@@ -758,9 +845,10 @@ function mount() {
     }
   }
 
-  function applyAuthoritativeSnapshot(currentCard: ConfirmCardData, data: OpSnapshot) {
+  function applyAuthoritativeSnapshot(currentCard: ConfirmCardData, raw: OpSnapshot) {
     if (card !== currentCard) return
     syncing = false
+    const data = normalizePersistedSnapshot(raw)
     if (data.state === 'waiting') {
       if (formatCountdown(currentCard.expiresAt).expired) {
         clearDeliveryWatch()
@@ -792,6 +880,12 @@ function mount() {
   }
 
   async function hydrateFromServer(currentCard: ConfirmCardData, seq: number) {
+    if (!currentCard.appToken?.trim()) {
+      syncing = false
+      snapshot = null
+      renderCard()
+      return
+    }
     try {
       await connectPromise
       const latest = await fetchServerStatus(currentCard)
@@ -819,8 +913,10 @@ function mount() {
   }
 
   async function decide(decision: 'approve' | 'reject') {
-    if (!card || busy || syncing) return
+    if (!card || !card.appToken?.trim() || busy || syncing) return
     const currentCard = card
+    // 提交审批期间暂停本地过期倒计时，避免临近 5 分钟边界时短暂误显为已过期
+    clearCountdown()
     busy = true
     renderCard()
     try {
@@ -875,7 +971,7 @@ function mount() {
   }
 
   async function cancelRunning() {
-    if (!card || cancelling) return
+    if (!card || !card.appToken?.trim() || cancelling) return
     const currentCard = card
     cancelling = true
     if (runningRefs) {
@@ -889,10 +985,26 @@ function mount() {
         name: 'mcp_app_cancel',
         arguments: { approvalId: currentCard.approvalId, appToken: currentCard.appToken },
       })
-      const data = extractStructuredData(res) as OpSnapshot | null
-      if (data && card === currentCard) {
-        snapshot = data
-        lastRenderedSig = snapshotSignature(data)
+      if (res?.isError) {
+        // 若后台卡片已因服务重启失效，立即回查状态收敛，避免卡在 running 无法退出
+        const latest = await fetchServerStatus(currentCard).catch(() => null)
+        if (latest && card === currentCard) {
+          const normalized = normalizePersistedSnapshot(latest)
+          snapshot = normalized
+          lastRenderedSig = snapshotSignature(normalized)
+        } else {
+          const errData = extractStructuredData(res) as OpSnapshot | null
+          if (errData && card === currentCard) {
+            snapshot = { ...(snapshot ?? { state: 'running' }), message: errData.error || errData.message || '停止失败' }
+          }
+        }
+      } else {
+        const data = extractStructuredData(res) as OpSnapshot | null
+        if (data && card === currentCard) {
+          const normalized = normalizePersistedSnapshot(data)
+          snapshot = normalized
+          lastRenderedSig = snapshotSignature(normalized)
+        }
       }
     } catch (e) {
       if (snapshot && card === currentCard) {
@@ -1161,6 +1273,19 @@ function mount() {
         runningRefs = { titleEl, stopBtn, msgEl, errEl, logEl, resultEl }
       }
       bodyNodes.push(statusBox)
+    } else if (!currentCard.appToken?.trim()) {
+      const statusBox = el('div', { class: 'status fail' }, [
+        el('div', { class: 'status-head-row' }, [
+          el('div', { class: 'status-head' }, ['当前客户端未传递安全令牌，无法在卡片内确认']),
+        ]),
+        el('div', { class: 'status-msg' }, [
+          '当前 MCP 客户端在转发工具结果时剥离了 _meta 安全令牌（appToken），为保障审批安全已禁用卡片内「同意执行 / 拒绝」操作。',
+        ]),
+        el('div', { class: 'status-msg muted' }, [
+          '请前往 Ferry 桌面版「设置 → 命令行与 MCP」，将改动确认渠道切换为「桌面端确认」或「表单 / 两段式确认」后重新发起操作。',
+        ]),
+      ])
+      bodyNodes.push(statusBox)
     } else {
       if (showRejectReason) {
         const input = el('input', {
@@ -1174,7 +1299,8 @@ function mount() {
           rejectReason = input.value
         })
         input.addEventListener('keydown', (e) => {
-          if (e.key === 'Enter' && !busy && !countdown.expired) {
+          if (shouldSubmitRejectOnKeydown(e, busy, countdown.expired)) {
+            e.preventDefault()
             void decide('reject')
           }
         })
@@ -1200,7 +1326,10 @@ function mount() {
       rejectBtn.addEventListener('click', () => void decide('reject'))
       approveBtn.addEventListener('click', () => void decide('approve'))
 
-      const cdEl = el('span', { class: `countdown ${countdown.expired ? 'fail-text' : 'muted'}` }, [countdown.text])
+      const showExpired = !busy && countdown.expired
+      const cdEl = el('span', { class: `countdown ${showExpired ? 'fail-text' : 'muted'}` }, [
+        busy ? '正在提交确认…' : countdown.text,
+      ])
       countdownEl = cdEl
 
       bodyNodes.push(
@@ -1241,7 +1370,6 @@ function mount() {
       const seq = ++syncSeq
       card = nextCard
       snapshot = null
-      syncing = true
       busy = false
       cancelling = false
       notifyState = 'hidden'
@@ -1252,6 +1380,12 @@ function mount() {
       detailsExpanded = false
       lastRenderedSig = ''
       expandedBlocks.clear()
+      if (!nextCard.appToken?.trim()) {
+        syncing = false
+        renderCard()
+        return
+      }
+      syncing = true
       renderSyncingCard(nextCard)
       void hydrateFromServer(nextCard, seq)
       return
@@ -1272,6 +1406,19 @@ function mount() {
       applyContext(app.getHostContext())
     })
     .catch(() => undefined)
+
+  return {
+    dispose: () => {
+      clearTimers()
+    },
+  }
+}
+
+function mount() {
+  const root = document.getElementById('app')
+  if (!root) return
+  const app = new App({ name: 'ferry-confirm', version: '1.0.0' }, {})
+  mountConfirmApp(root, app as unknown as ConfirmAppClient)
 }
 
 if (typeof document !== 'undefined') {

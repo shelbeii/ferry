@@ -17,6 +17,38 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
+func appCardToken(t *testing.T, res *mcp.CallToolResult) string {
+	t.Helper()
+	if res == nil {
+		t.Fatal("CallToolResult 为空")
+	}
+	if sc, ok := res.StructuredContent.(map[string]any); ok {
+		if _, leaked := sc["appToken"]; leaked {
+			t.Fatalf("appToken 绝不能出现在模型可见的 StructuredContent 中：%#v", sc)
+		}
+	}
+	tok, _ := res.Meta["appToken"].(string)
+	if tok == "" {
+		t.Fatalf("CallToolResult.Meta 缺少 appToken：%#v", res.Meta)
+	}
+	if len(res.Content) > 0 {
+		if tc, ok := res.Content[0].(*mcp.TextContent); ok && strings.Contains(tc.Text, tok) {
+			t.Fatal("appToken 绝不能泄露到模型可读的 Content 文本中")
+		}
+	}
+	if b, err := json.Marshal(res.StructuredContent); err == nil && strings.Contains(string(b), tok) {
+		t.Fatalf("appToken 绝不能泄露到 StructuredContent 任何位置：%s", b)
+	}
+	return tok
+}
+
+func disableAppMinAnswer(t *testing.T) {
+	t.Helper()
+	old := minAppAnswer
+	minAppAnswer = 0
+	t.Cleanup(func() { minAppAnswer = old })
+}
+
 func isAppOnlyTool(tl *mcp.Tool) bool {
 	if tl == nil || tl.Meta == nil {
 		return false
@@ -320,6 +352,7 @@ func TestTwoStepConfirmAndTamperProtection(t *testing.T) {
 
 func TestMCPAppCardFlowAndSecurity(t *testing.T) {
 	_, file := setupConfirmEnv(t)
+	disableAppMinAnswer(t)
 	st, _ := settings.Load()
 	st.MCP.ConfirmIn = "client"
 	settings.Save(st)
@@ -345,7 +378,7 @@ func TestMCPAppCardFlowAndSecurity(t *testing.T) {
 		t.Fatalf("MCP App 资源异常：%v %+v", err, res)
 	}
 
-	// 2. 发起改动：返回 StructuredContent（含 appToken）与 Content（绝不泄露 appToken）
+	// 2. 发起改动：appToken 仅在 _meta（Meta）中传递，StructuredContent 与 Content 均绝不泄露 appToken
 	r1, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
 		Name:      "app_control",
 		Arguments: map[string]any{"target": "test", "action": "restart", "apps": []string{"api"}, "reason": "卡片测试"},
@@ -358,14 +391,10 @@ func TestMCPAppCardFlowAndSecurity(t *testing.T) {
 		t.Fatalf("缺少确认卡片结构化数据：%#v", r1.StructuredContent)
 	}
 	approvalID, _ := sc["approvalId"].(string)
-	appToken, _ := sc["appToken"].(string)
-	if approvalID == "" || appToken == "" {
-		t.Fatalf("缺少 approvalId / appToken：%#v", sc)
+	if approvalID == "" {
+		t.Fatalf("缺少 approvalId：%#v", sc)
 	}
-	modelText := r1.Content[0].(*mcp.TextContent).Text
-	if strings.Contains(modelText, appToken) {
-		t.Fatal("appToken 绝不能泄露到模型可读的 Content 文本中")
-	}
+	appToken := appCardToken(t, r1)
 
 	// 3. 错误 appToken 被拦截
 	if bad, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
@@ -424,8 +453,8 @@ func TestOfflineDirectExecutionWhenDesktopClosed(t *testing.T) {
 	// 1. 默认设置（桌面端确认）+ 桌面端未打开 → 提示打开 Ferry 桌面版
 	csPlain := connect(t, filepath.Dir(shop))
 	if text, isErr := callText(t, csPlain, "config_edit", map[string]any{
-		"edits":  []map[string]any{{"op": "set", "path": "apps.api.service.jvmArgs", "value": []string{"-Xmx256m"}}},
-		"reason": "调内存",
+		"edits":  []map[string]any{{"op": "set", "path": "apps.api.service.description", "value": "商城 API 服务"}},
+		"reason": "更新服务说明",
 	}); !isErr || !strings.Contains(text, "Ferry 桌面版") {
 		t.Fatalf("桌面端模式未开桌面版应报错：%v %s", isErr, text)
 	}
@@ -436,8 +465,8 @@ func TestOfflineDirectExecutionWhenDesktopClosed(t *testing.T) {
 	st.MCP.ClientConfirmFallback = "two_step"
 	settings.Save(st)
 	if text, isErr := callText(t, csPlain, "config_edit", map[string]any{
-		"edits":  []map[string]any{{"op": "set", "path": "apps.api.service.jvmArgs", "value": []string{"-Xmx256m"}}},
-		"reason": "调内存",
+		"edits":  []map[string]any{{"op": "set", "path": "apps.api.service.description", "value": "商城 API 服务"}},
+		"reason": "更新服务说明",
 	}); !isErr || !strings.Contains(text, "Ferry 桌面版") || !strings.Contains(text, "常规运维") {
 		t.Fatalf("standard 模式下离线 config_edit 应提示打开桌面版：%v %s", isErr, text)
 	}
@@ -474,8 +503,8 @@ func TestOfflineDirectExecutionWhenDesktopClosed(t *testing.T) {
 
 	// 3d. 非高危 config_edit 通过两段式 confirm_change 离线直接执行！
 	text, isErr := callText(t, csPlain, "config_edit", map[string]any{
-		"edits":  []map[string]any{{"op": "set", "path": "apps.api.service.jvmArgs", "value": []string{"-Xmx256m"}}},
-		"reason": "离线调 JVM 内存",
+		"edits":  []map[string]any{{"op": "set", "path": "apps.api.service.description", "value": "商城 API（两段式）"}},
+		"reason": "离线更新服务说明",
 	})
 	if isErr {
 		t.Fatalf("离线两段式预检失败：%s", text)
@@ -500,13 +529,13 @@ func TestOfflineDirectExecutionWhenDesktopClosed(t *testing.T) {
 		t.Fatalf("离线两段式执行失败：%v %s", isErr, out)
 	}
 	yamlBytes, _ := os.ReadFile(shop)
-	if !strings.Contains(string(yamlBytes), "-Xmx256m") {
+	if !strings.Contains(string(yamlBytes), "商城 API（两段式）") {
 		t.Fatalf("ferry.yaml 未实际写入：\n%s", yamlBytes)
 	}
 
 	// 3e. TOCTOU 防护：预检后外部修改了 ferry.yaml，离线确认执行必须中止
 	text, isErr = callText(t, csPlain, "config_edit", map[string]any{
-		"edits":  []map[string]any{{"op": "set", "path": "apps.api.service.jvmArgs", "value": []string{"-Xmx512m"}}},
+		"edits":  []map[string]any{{"op": "set", "path": "apps.api.service.description", "value": "商城 API（TOCTOU）"}},
 		"reason": "TOCTOU 测试",
 	})
 	if isErr || json.Unmarshal([]byte(text), &step1) != nil {
@@ -545,9 +574,10 @@ func TestOfflineDirectExecutionWhenDesktopClosed(t *testing.T) {
 	if sc["desktopOnline"] != false {
 		t.Fatalf("应标明 desktopOnline=false：%#v", sc)
 	}
+	cardTok := appCardToken(t, rCard)
 	dec, err := csApp.CallTool(context.Background(), &mcp.CallToolParams{
 		Name:      "mcp_app_decide",
-		Arguments: map[string]any{"approvalId": sc["approvalId"], "appToken": sc["appToken"], "decision": "approve"},
+		Arguments: map[string]any{"approvalId": sc["approvalId"], "appToken": cardTok, "decision": "approve"},
 	})
 	if err != nil || dec.IsError {
 		t.Fatalf("离线卡片执行失败：%v %+v", err, dec)
@@ -567,13 +597,13 @@ func TestOfflineDirectExecutionWhenDesktopClosed(t *testing.T) {
 		return &mcp.ElicitResult{Action: "accept", Content: map[string]any{"approve": true}}, nil
 	})
 	if out, isErr := callText(t, csEl, "config_edit", map[string]any{
-		"edits":  []map[string]any{{"op": "set", "path": "apps.api.service.jvmArgs", "value": []string{"-Xmx768m"}}},
+		"edits":  []map[string]any{{"op": "set", "path": "apps.api.service.description", "value": "商城 API（表单离线）"}},
 		"reason": "表单离线改配置",
 	}); isErr || !strings.Contains(out, `"state": "完成"`) {
 		t.Fatalf("表单离线执行失败：%v %s", isErr, out)
 	}
 	yamlBytes, _ = os.ReadFile(shop)
-	if !strings.Contains(string(yamlBytes), "-Xmx768m") {
+	if !strings.Contains(string(yamlBytes), "商城 API（表单离线）") {
 		t.Fatalf("表单离线写入未生效：\n%s", yamlBytes)
 	}
 }
@@ -675,6 +705,7 @@ func TestLegacyProtocolElicitationHeartbeatAndErrorFallback(t *testing.T) {
 
 func TestMCPAppActiveWaitAndAutoResumeFlag(t *testing.T) {
 	_, file := setupConfirmEnv(t)
+	disableAppMinAnswer(t)
 	st, _ := settings.Load()
 	st.MCP.ConfirmIn = "client"
 	settings.Save(st)
@@ -708,7 +739,7 @@ func TestMCPAppActiveWaitAndAutoResumeFlag(t *testing.T) {
 	sc := r1.StructuredContent.(map[string]any)
 	opID := sc["opId"].(string)
 	approvalID := sc["approvalId"].(string)
-	appToken := sc["appToken"].(string)
+	appToken := appCardToken(t, r1)
 
 	type statusOut struct {
 		text  string
@@ -753,6 +784,7 @@ func TestMCPAppActiveWaitAndAutoResumeFlag(t *testing.T) {
 		t.Fatalf("第 2 次 app_control 失败：%v %+v", err, r2)
 	}
 	sc2 := r2.StructuredContent.(map[string]any)
+	tok2 := appCardToken(t, r2)
 	waitCh2 := make(chan statusOut, 1)
 	go func() {
 		txt, isErr := callText(t, cs, "task_status", map[string]any{"id": sc2["opId"], "wait": 10})
@@ -762,7 +794,7 @@ func TestMCPAppActiveWaitAndAutoResumeFlag(t *testing.T) {
 
 	dec2, err := cs.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "mcp_app_decide",
-		Arguments: map[string]any{"approvalId": sc2["approvalId"], "appToken": sc2["appToken"], "decision": "reject"},
+		Arguments: map[string]any{"approvalId": sc2["approvalId"], "appToken": tok2, "decision": "reject"},
 	})
 	if err != nil || dec2.IsError {
 		t.Fatalf("mcp_app_decide 拒绝失败：%v %+v", err, dec2)
@@ -786,6 +818,7 @@ func TestMCPAppActiveWaitAndAutoResumeFlag(t *testing.T) {
 		t.Fatalf("第 3 次 app_control 失败：%v %+v", err, r3)
 	}
 	sc3 := r3.StructuredContent.(map[string]any)
+	tok3 := appCardToken(t, r3)
 	go func() {
 		r := <-reqs
 		hub.Decide(r.ID, approve.Decision{Approve: true, Note: r.ConfirmNote})
@@ -793,7 +826,7 @@ func TestMCPAppActiveWaitAndAutoResumeFlag(t *testing.T) {
 	}()
 	dec3, err := cs.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "mcp_app_decide",
-		Arguments: map[string]any{"approvalId": sc3["approvalId"], "appToken": sc3["appToken"], "decision": "approve"},
+		Arguments: map[string]any{"approvalId": sc3["approvalId"], "appToken": tok3, "decision": "approve"},
 	})
 	if err != nil || dec3.IsError {
 		t.Fatalf("第 3 次 mcp_app_decide 失败：%v %+v", err, dec3)
@@ -808,7 +841,7 @@ func TestMCPAppActiveWaitAndAutoResumeFlag(t *testing.T) {
 	}
 	st3, err := cs.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "mcp_app_status",
-		Arguments: map[string]any{"approvalId": sc3["approvalId"], "appToken": sc3["appToken"]},
+		Arguments: map[string]any{"approvalId": sc3["approvalId"], "appToken": tok3},
 	})
 	if err != nil || st3.IsError {
 		t.Fatalf("mcp_app_status 失败：%v %+v", err, st3)
@@ -828,6 +861,7 @@ func TestMCPAppActiveWaitAndAutoResumeFlag(t *testing.T) {
 		t.Fatalf("第 4 次 app_control 失败：%v %+v", err, r4)
 	}
 	sc4 := r4.StructuredContent.(map[string]any)
+	tok4 := appCardToken(t, r4)
 	// 先模拟上一轮 task_status 正常超时返回（未结束态）
 	oldCap := waitCap
 	waitCap = 40 * time.Millisecond
@@ -843,7 +877,7 @@ func TestMCPAppActiveWaitAndAutoResumeFlag(t *testing.T) {
 	}()
 	dec4, err := cs.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "mcp_app_decide",
-		Arguments: map[string]any{"approvalId": sc4["approvalId"], "appToken": sc4["appToken"], "decision": "approve"},
+		Arguments: map[string]any{"approvalId": sc4["approvalId"], "appToken": tok4, "decision": "approve"},
 	})
 	if err != nil || dec4.IsError {
 		t.Fatalf("第 4 次 mcp_app_decide 失败：%v %+v", err, dec4)
@@ -856,7 +890,7 @@ func TestMCPAppActiveWaitAndAutoResumeFlag(t *testing.T) {
 	time.Sleep(1300 * time.Millisecond)
 	st4, err := cs.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "mcp_app_status",
-		Arguments: map[string]any{"approvalId": sc4["approvalId"], "appToken": sc4["appToken"]},
+		Arguments: map[string]any{"approvalId": sc4["approvalId"], "appToken": tok4},
 	})
 	if err != nil || st4.IsError {
 		t.Fatalf("第 4 次 mcp_app_status 失败：%v %+v", err, st4)
@@ -872,6 +906,7 @@ func TestMCPAppActiveWaitAndAutoResumeFlag(t *testing.T) {
 		t.Fatalf("第 5 次 app_control 失败：%v %+v", err, r5)
 	}
 	sc5 := r5.StructuredContent.(map[string]any)
+	tok5 := appCardToken(t, r5)
 	cancelCtx, cancel := context.WithTimeout(ctx, 40*time.Millisecond)
 	_, _ = cs.CallTool(cancelCtx, &mcp.CallToolParams{
 		Name:      "task_status",
@@ -887,7 +922,7 @@ func TestMCPAppActiveWaitAndAutoResumeFlag(t *testing.T) {
 	}()
 	dec5, err := cs.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "mcp_app_decide",
-		Arguments: map[string]any{"approvalId": sc5["approvalId"], "appToken": sc5["appToken"], "decision": "approve"},
+		Arguments: map[string]any{"approvalId": sc5["approvalId"], "appToken": tok5, "decision": "approve"},
 	})
 	if err != nil || dec5.IsError {
 		t.Fatalf("第 5 次 mcp_app_decide 失败：%v %+v", err, dec5)
@@ -900,6 +935,7 @@ func TestMCPAppActiveWaitAndAutoResumeFlag(t *testing.T) {
 
 func TestMCPAppStatusPersistsAcrossRestartAndReportsExpired(t *testing.T) {
 	_, file := setupConfirmEnv(t)
+	disableAppMinAnswer(t)
 	st, _ := settings.Load()
 	st.MCP.ConfirmIn = "client"
 	settings.Save(st)
@@ -929,7 +965,7 @@ func TestMCPAppStatusPersistsAcrossRestartAndReportsExpired(t *testing.T) {
 	}
 	sc := r1.StructuredContent.(map[string]any)
 	approvalID := sc["approvalId"].(string)
-	appToken := sc["appToken"].(string)
+	appToken := appCardToken(t, r1)
 
 	// 1. 活卡片传错误 appToken 必须拒绝
 	if bad, err := cs1.CallTool(ctx, &mcp.CallToolParams{

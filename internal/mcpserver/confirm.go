@@ -28,6 +28,9 @@ const confirmTTL = approve.Timeout
 // minAnswer Elicitation 回答至少隔这么久才算人看过、点过；更快的是客户端未展示确认框就自动返回的。
 var minAnswer = 1500 * time.Millisecond
 
+// minAppAnswer MCP App 确认卡片最短人工交互耗时（防未展示或程序化毫秒级自批；同时受 minAnswer==0 测试开关控制）。
+var minAppAnswer = 500 * time.Millisecond
+
 // elicitHeartbeat 旧版 MCP 协议同步调用 ss.Elicit 时发送进度心跳的间隔（低于常见的 60s 超时，同时避免高频进度通知引起客户端表单重绘闪烁）。
 var elicitHeartbeat = 45 * time.Second
 
@@ -113,6 +116,18 @@ func VerifyClientCommit(r *approve.Request, ev approve.ConfirmEvidence) error {
 	}
 	switch ev.Channel {
 	case "mcp-app":
+		if ev.Action != "accept" {
+			return errors.New("确认卡片未同意执行")
+		}
+		limit := minAppAnswer
+		if minAnswer <= 0 {
+			limit = 0
+		} else if minAnswer < limit {
+			limit = minAnswer
+		}
+		if limit > 0 && ev.TookMs < limit.Milliseconds() {
+			return fmt.Errorf("确认卡片操作过快（%d ms），不能确认是本人点击", ev.TookMs)
+		}
 		return nil
 	case "elicitation":
 		if ev.Action != "accept" {
@@ -260,9 +275,21 @@ func (s *server) sweepPendingLocked(now time.Time) {
 		}
 	}
 	for k, a := range s.appCards {
-		if !now.Before(a.expiresAt) {
-			delete(s.appCards, k)
+		if !a.decided || now.Before(a.expiresAt) {
+			continue
 		}
+		if a.op != nil {
+			a.op.mu.Lock()
+			active := a.op.state != "done"
+			a.op.mu.Unlock()
+			if active {
+				continue
+			}
+		}
+		if a.timer != nil {
+			a.timer.Stop()
+		}
+		delete(s.appCards, k)
 	}
 }
 
@@ -839,13 +866,20 @@ func (s *server) runCommitOnOp(o *op, prepareToken string, r approve.Request, ev
 		r.ConfirmChannel = ev.Channel
 		r.ConfirmNote = ev.Note
 	}
+	commitCtx, commitCancel := context.WithCancel(context.Background())
 	o.mu.Lock()
 	o.req = r
-	o.cancelFn = func() {
-		_ = approve.CancelRun(context.Background(), s.approvalPath, r.ID, r.Session)
+	if ev.FallbackToDesktop {
+		o.waitCancel = commitCancel
+	} else {
+		o.waitCancel = nil
+	}
+	o.cancelFn = func(cctx context.Context) error {
+		return approve.CancelRun(cctx, s.approvalPath, r.ID, r.Session)
 	}
 	o.mu.Unlock()
 	go func() {
+		defer commitCancel()
 		defer func() {
 			if rec := recover(); rec != nil {
 				o.mu.Lock()
@@ -861,16 +895,21 @@ func (s *server) runCommitOnOp(o *op, prepareToken string, r approve.Request, ev
 				}
 			}
 		}()
-		d, out, err := approve.Commit(context.Background(), s.approvalPath, prepareToken, r.Session, ev,
+		d, out, err := approve.Commit(commitCtx, s.approvalPath, prepareToken, r.Session, ev,
 			func(d approve.Decision) {
 				o.mu.Lock()
 				o.decision = &d
 				if d.Approve {
 					o.state = "running"
+					o.waitCancel = nil
 				}
 				o.mu.Unlock()
 			},
 			o.addProgress)
+		if err != nil && commitCtx.Err() != nil && !d.Approve {
+			s.finishOp(o, r, approve.Decision{Approve: false, Note: "任务已取消，未执行任何改动"}, nil, nil)
+			return
+		}
 		if fallbackDirect && errors.Is(err, approve.ErrNoDesktop) && desktopOnlyExecReason(r) == "" {
 			s.execDirectIntoOp(o, r, ev)
 			return

@@ -83,15 +83,24 @@ func notifyCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Set
 		if id == "" {
 			return fail(errors.New(notifyUsage))
 		}
+		kind := notifyChannelKind(st, id)
 		v := strings.TrimSpace(cio.getenv("FERRY_SECRET_VALUE"))
 		if v == "" && con != nil {
-			v, _ = con.Secret(map[bool]string{true: "加签密钥：", false: "机器人地址（含令牌）："}[sign])
+			prompt := "机器人地址（含令牌）："
+			if sign {
+				prompt = "加签密钥："
+			} else if kind == "email" {
+				prompt = "邮件服务地址（smtp:// 或 smtps://）："
+			}
+			v, _ = con.Secret(prompt)
 		}
 		if v == "" {
 			return fail(errors.New("没有输入：在终端中运行，或通过环境变量 FERRY_SECRET_VALUE 提供"))
 		}
-		if !sign && !strings.HasPrefix(v, "https://") && !strings.HasPrefix(v, "http://") {
-			return fail(errors.New("地址要以 https:// 开头"))
+		if !sign {
+			if err := validateNotifyURL(kind, v); err != nil {
+				return fail(err)
+			}
 		}
 		if err := secret.Set(account(), v); err != nil {
 			return fail(err)
@@ -166,4 +175,34 @@ func notifyTestTarget(cio *cliIO, st settings.Settings, id string) (notify.Targe
 		return t, errors.New("还没有填机器人地址")
 	}
 	return t, nil
+}
+
+func notifyChannelKind(st settings.Settings, id string) string {
+	for _, ch := range st.Notify.Channels {
+		if ch.ID == id {
+			return ch.Kind
+		}
+	}
+	return ""
+}
+
+// validateNotifyURL 与 internal/settings/transaction.go 保持完全一致的协议校验规则。
+func validateNotifyURL(kind, value string) error {
+	isHTTP := strings.HasPrefix(value, "https://") || strings.HasPrefix(value, "http://")
+	isSMTP := strings.HasPrefix(value, "smtp://") || strings.HasPrefix(value, "smtps://")
+	switch kind {
+	case "email":
+		if !isSMTP {
+			return errors.New("邮件通知地址要以 smtp:// 或 smtps:// 开头")
+		}
+	case "":
+		if !isHTTP && !isSMTP {
+			return errors.New("通知地址要以 https://、http://、smtp:// 或 smtps:// 开头")
+		}
+	default:
+		if !isHTTP {
+			return errors.New("通知地址要以 https:// 或 http:// 开头")
+		}
+	}
+	return nil
 }

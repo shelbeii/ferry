@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/captain/ferry/internal/engine"
 	"github.com/captain/ferry/internal/proto"
@@ -312,7 +313,24 @@ func streamAuditCSV(ctx context.Context, p string, q proto.AuditQuery, all bool,
 			if a.Result == "failed" {
 				res = "失败"
 			}
-			if err := w.Write([]string{a.Time.Local().Format("2006-01-02 15:04:05"), a.Actor, a.Project, a.Target, proto.AuditKindText(a.Kind), a.Object, a.Detail, res, a.Error, a.Session, a.RecordID, a.Source}); err != nil {
+			row := []string{
+				a.Time.Local().Format("2006-01-02 15:04:05"),
+				a.Actor,
+				a.Project,
+				a.Target,
+				proto.AuditKindText(a.Kind),
+				a.Object,
+				a.Detail,
+				res,
+				a.Error,
+				a.Session,
+				a.RecordID,
+				a.Source,
+			}
+			for i := range row {
+				row[i] = neutralizeCSVFormula(row[i])
+			}
+			if err := w.Write(row); err != nil {
 				return 0, err
 			}
 			n++
@@ -355,4 +373,53 @@ func streamAuditCSV(ctx context.Context, p string, q proto.AuditQuery, all bool,
 		return 0, err
 	}
 	return n, nil
+}
+
+// neutralizeCSVFormula 中和电子表格公式注入（CSV Injection）：
+// 对以 =、+、-、@、\t、\r（或前导空白后以 =、+、-、@）开头的单元格前置单引号 '，
+// 仅保留无前导空白的合法纯负数（如 -123、-3.14）与普通时间戳/数字的原样格式。
+func neutralizeCSVFormula(cell string) string {
+	if cell == "" {
+		return ""
+	}
+	switch cell[0] {
+	case '\t', '\r':
+		return "'" + cell
+	case '=', '+', '@':
+		return "'" + cell
+	case '-':
+		if isPlainNegativeNumber(cell) {
+			return cell
+		}
+		return "'" + cell
+	}
+	trimmed := strings.TrimLeftFunc(cell, unicode.IsSpace)
+	if trimmed == "" {
+		return cell
+	}
+	switch trimmed[0] {
+	case '=', '+', '-', '@':
+		return "'" + cell
+	}
+	return cell
+}
+
+func isPlainNegativeNumber(s string) bool {
+	if len(s) < 2 || s[0] != '-' {
+		return false
+	}
+	seenDot := false
+	digits := 0
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= '0' && c <= '9':
+			digits++
+		case c == '.' && !seenDot && digits > 0 && i+1 < len(s):
+			seenDot = true
+		default:
+			return false
+		}
+	}
+	return digits > 0
 }

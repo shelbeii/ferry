@@ -21,6 +21,7 @@ import (
 
 func TestMCPAppDesktopRejectionPreservesReason(t *testing.T) {
 	_, file := setupConfirmEnv(t)
+	disableAppMinAnswer(t)
 	st, _ := settings.Load()
 	st.MCP.ConfirmIn = "client"
 	settings.Save(st)
@@ -48,6 +49,7 @@ func TestMCPAppDesktopRejectionPreservesReason(t *testing.T) {
 	}
 	sc := r1.StructuredContent.(map[string]any)
 	opID := sc["opId"].(string)
+	tok1 := appCardToken(t, r1)
 
 	type statusOut struct {
 		text  string
@@ -68,7 +70,7 @@ func TestMCPAppDesktopRejectionPreservesReason(t *testing.T) {
 
 	dec, err := cs.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "mcp_app_decide",
-		Arguments: map[string]any{"approvalId": sc["approvalId"], "appToken": sc["appToken"], "decision": "approve"},
+		Arguments: map[string]any{"approvalId": sc["approvalId"], "appToken": tok1, "decision": "approve"},
 	})
 	if err != nil || dec.IsError {
 		t.Fatalf("mcp_app_decide 失败：%v %+v", err, dec)
@@ -303,6 +305,7 @@ func TestOpsEvictionAndAskSecretOfflineGuard(t *testing.T) {
 
 func TestTaskCancelAndMCPAppRejectWithReason(t *testing.T) {
 	_, file := setupConfirmEnv(t)
+	disableAppMinAnswer(t)
 	st, _ := settings.Load()
 	st.MCP.ConfirmIn = "client"
 	settings.Save(st)
@@ -336,11 +339,12 @@ func TestTaskCancelAndMCPAppRejectWithReason(t *testing.T) {
 		t.Fatalf("app_control 失败：%v %+v", err, r1)
 	}
 	sc1 := r1.StructuredContent.(map[string]any)
+	tok1 := appCardToken(t, r1)
 	dec1, err := cs.CallTool(ctx, &mcp.CallToolParams{
 		Name: "mcp_app_decide",
 		Arguments: map[string]any{
 			"approvalId": sc1["approvalId"],
-			"appToken":   sc1["appToken"],
+			"appToken":   tok1,
 			"decision":   "reject",
 			"reason":     "先别重启，还在跑批任务",
 		},
@@ -362,12 +366,13 @@ func TestTaskCancelAndMCPAppRejectWithReason(t *testing.T) {
 		t.Fatalf("第 2 次 app_control 失败：%v %+v", err, r2)
 	}
 	sc2 := r2.StructuredContent.(map[string]any)
+	tok2 := appCardToken(t, r2)
 	if out, isErr := callText(t, cs, "task_cancel", map[string]any{"id": sc2["opId"]}); isErr || !strings.Contains(out, "已取消") {
 		t.Fatalf("task_cancel 取消待确认卡片失败：%v %s", isErr, out)
 	}
 	if decAfter, err := cs.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "mcp_app_decide",
-		Arguments: map[string]any{"approvalId": sc2["approvalId"], "appToken": sc2["appToken"], "decision": "approve"},
+		Arguments: map[string]any{"approvalId": sc2["approvalId"], "appToken": tok2, "decision": "approve"},
 	}); err != nil || !decAfter.IsError {
 		t.Fatalf("已取消的卡片不应允许再同意：%v %+v", err, decAfter)
 	}
@@ -382,6 +387,7 @@ func TestTaskCancelAndMCPAppRejectWithReason(t *testing.T) {
 		t.Fatalf("第 3 次 app_control 失败：%v %+v", err, r3)
 	}
 	sc3 := r3.StructuredContent.(map[string]any)
+	tok3 := appCardToken(t, r3)
 	go func() {
 		r := <-reqs
 		hub.Decide(r.ID, approve.Decision{Approve: true, Note: r.ConfirmNote})
@@ -393,14 +399,14 @@ func TestTaskCancelAndMCPAppRejectWithReason(t *testing.T) {
 	}()
 	dec3, err := cs.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "mcp_app_decide",
-		Arguments: map[string]any{"approvalId": sc3["approvalId"], "appToken": sc3["appToken"], "decision": "approve"},
+		Arguments: map[string]any{"approvalId": sc3["approvalId"], "appToken": tok3, "decision": "approve"},
 	})
 	if err != nil || dec3.IsError {
 		t.Fatalf("第 3 次 decide 失败：%v %+v", err, dec3)
 	}
 	can3, err := cs.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "mcp_app_cancel",
-		Arguments: map[string]any{"approvalId": sc3["approvalId"], "appToken": sc3["appToken"]},
+		Arguments: map[string]any{"approvalId": sc3["approvalId"], "appToken": tok3},
 	})
 	if err != nil || can3.IsError {
 		t.Fatalf("mcp_app_cancel 失败：%v %+v", err, can3)

@@ -154,9 +154,11 @@ func connectionCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, fail func(e
 		}
 		name := in.Name
 		if old := cf.Targets[name]; old != nil {
-			// 主机、端口、用户没变时保留已固定的主机公钥
-			if old.Host == t.Host && old.Port == t.Port && old.User == t.User {
-				t.HostKey = old.HostKey
+			// 主机、端口、用户（归一化默认端口 22 与默认用户 root）没变时保留已固定的主机公钥
+			if strings.TrimSpace(old.Host) == t.Host && orPort(old.Port) == orPort(t.Port) && orDefault(strings.TrimSpace(old.User), "root") == orDefault(t.User, "root") {
+				if t.HostKey == "" {
+					t.HostKey = old.HostKey
+				}
 			}
 		} else {
 			name = connName(cf, &t)

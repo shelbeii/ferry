@@ -17,8 +17,9 @@ import (
 	"github.com/captain/ferry/internal/dbx"
 	"github.com/captain/ferry/internal/engine"
 	"github.com/captain/ferry/internal/proto"
+	"github.com/captain/ferry/internal/remote"
 	"github.com/captain/ferry/internal/safe"
-
+	"github.com/captain/ferry/internal/secret"
 	"github.com/captain/ferry/internal/settings"
 	"github.com/captain/ferry/internal/ui"
 )
@@ -66,6 +67,7 @@ type dbReq struct {
 	Session         string       `json:"session"`
 	SQL             string       `json:"sql"`
 	Stmts           []string     `json:"stmts"`
+	Transactional   bool         `json:"transactional"`
 	DBCheck         string       `json:"dbCheck"` // 审批时展示的连接配置
 	Changes         []dbx.Change `json:"changes"`
 	Design          *dbx.Design  `json:"design"`
@@ -159,7 +161,7 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 	newEngine := func(v *dbx.Via) (*engine.Engine, error) {
 		f, err := config.LoadWithLocal(v.Config)
 		if err != nil {
-			return nil, err
+			return nil, annotateViaErr(v, err)
 		}
 		return &engine.Engine{File: f, Rep: rep, Settings: st, AcceptNewHostKey: st.Connect.AcceptNewHostKey,
 			Pool: cio.pool, Ctx: cio.ctx, Getenv: cio.getenv}, nil
@@ -169,7 +171,11 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 		if err != nil {
 			return nil, err
 		}
-		return e.OpenTunnel(v.Target)
+		tn, err := e.OpenTunnel(v.Target)
+		if err != nil {
+			return nil, annotateViaErr(v, err)
+		}
+		return tn, nil
 	}
 	// 密码：刚填的 → 这次运行里填过的 → 凭据库 → Ferry 装这个软件时保存的
 	password := func(cn *dbx.Conn, fresh bool) (string, bool, error) {
@@ -218,6 +224,9 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 			return nil, nil, err
 		}
 		cl, release, err := dbx.Default.Open(cio.ctx, cn, pw, openTunnel)
+		if err != nil && cn != nil {
+			err = annotateViaErr(cn.Via, err)
+		}
 		var ne *dbx.NeedPasswordError
 		if errors.As(err, &ne) && !have {
 			ne.Rejected = false // 没填过密码（试了空密码）：请用户填
@@ -249,12 +258,13 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 		if len(args) != 2 || c.flags["config"] == "" {
 			return fail(errors.New("请选择执行服务器和要安装的迁移工具"))
 		}
-		worker, err := newEngine(&dbx.Via{Config: c.flags["config"], Target: args[0]})
+		workerVia := &dbx.Via{Config: c.flags["config"], Target: args[0]}
+		worker, err := newEngine(workerVia)
 		if err != nil {
 			return fail(err)
 		}
 		if err := worker.InstallDBTransferTools(args[0], args[1]); err != nil {
-			return fail(err)
+			return fail(annotateViaErr(workerVia, err))
 		}
 		return out(nil)
 	case "native-plan", "native-run":
@@ -308,7 +318,7 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 			if tunnel != nil && cn.Container != "" {
 				addr, err := tunnel.ContainerAddr(cio.ctx, cn.Container, port)
 				if err != nil {
-					return proto.DBEndpoint{}, err
+					return proto.DBEndpoint{}, annotateViaErr(cn.Via, err)
 				}
 				var rawPort string
 				host, rawPort, err = net.SplitHostPort(addr)
@@ -361,6 +371,9 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 			Tables: m.Tables, Threads: m.Threads, Directory: m.Directory, TempDir: m.TempDir, SourceSSH: m.SourceSSH,
 			AllowLocalInfile: m.AllowLocalInfile, AllowDumpFallback: m.AllowDumpFallback, CreateTargetDB: m.CreateTargetDB}
 		result, err := worker.DBTransfer(m.Worker.Target, request, sourceDial, targetDial)
+		if err != nil {
+			err = annotateViaErr(&m.Worker, err)
+		}
 		if !request.Plan {
 			object := targetName
 			if m.Directory != "" {
@@ -511,7 +524,7 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 		}
 		cred, err := e.DBCredentials(req.Via.Target, *req.Cred)
 		if err != nil {
-			return fail(err)
+			return fail(annotateViaErr(req.Via, err))
 		}
 		return out(cred)
 	case "close":
@@ -540,6 +553,7 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 		m := &dbx.Manager{}
 		cl, release, err := m.Open(cio.ctx, &probe, pw, openTunnel)
 		if err != nil {
+			err = annotateViaErr(cn.Via, err)
 			var ne *dbx.NeedPasswordError
 			if errors.As(err, &ne) {
 				return fail(fmt.Errorf("密码不对：%s", ne.Msg))
@@ -563,6 +577,7 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 			ai.ID = "test-ai"
 			_, arelease, err := m.Open(cio.ctx, &ai, aiPw, openTunnel)
 			if err != nil {
+				err = annotateViaErr(cn.Via, err)
 				var ne *dbx.NeedPasswordError
 				if errors.As(err, &ne) {
 					return fail(fmt.Errorf("AI 用的账号 %s 连不上，密码不对：%s", cn.AIUser, ne.Msg))
@@ -677,6 +692,9 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 		// AI 的改动：和 AI 查询一样的账号（设了 AI 用的账号时用那个）
 		e := &engine.Engine{Rep: rep, Settings: st, AcceptNewHostKey: st.Connect.AcceptNewHostKey, Pool: cio.pool, Ctx: cio.ctx, Getenv: cio.getenv}
 		cl, release, err = e.OpenAIDB(cn)
+		if err != nil {
+			err = annotateViaErr(cn.Via, err)
+		}
 	} else {
 		cl, release, err = open(cn, false)
 	}
@@ -712,9 +730,10 @@ func dbCmd(c *cli, cio *cliIO, js *ui.JSON, con *ui.Console, st settings.Setting
 		kind, obj := "db-exec", cn.Name
 		if cn.Kind == dbx.Redis {
 			kind = "redis-exec"
-		} else if cn.Kind != dbx.MongoDB && err != nil {
-			// 数据库错误可能回显口令、SQL 片段和冲突字段值。原错误只给当前调用方。
-			err = errors.New("SQL 操作失败，详见本次执行结果")
+		}
+		if err != nil {
+			// 数据库/Redis/MongoDB 原始错误可能回显口令、命令值、文档片段或冲突字段值；原错误只给当前调用方。
+			err = sanitizeAuditDBError(cn.Kind)
 		}
 		if db != "" {
 			obj += " / " + db
@@ -943,6 +962,29 @@ nonRetrySwitch:
 		if len(req.Stmts) == 0 {
 			return fail(errors.New("没有要执行的语句"))
 		}
+		if req.Transactional && cn.Kind == dbx.Postgres {
+			rs, rolledBack, err := cl.ExecTx(ctx, db, req.Stmts)
+			auditDetail, auditErr := dbx.ExecAudit(cn.Kind, req.Stmts, rs, err)
+			if rolledBack {
+				if auditDetail == "" {
+					auditDetail = "事务已回滚"
+				} else {
+					auditDetail = "事务已回滚；" + auditDetail
+				}
+				if auditErr == nil {
+					auditErr = errors.New("SQL 事务已回滚")
+				}
+			}
+			auditDB(auditDetail, auditErr)
+			if err != nil {
+				if js != nil && (len(rs) > 0 || rolledBack) {
+					js.Result(false, map[string]any{"results": rs, "rolledBack": rolledBack}, err)
+					return 1
+				}
+				return fail(err)
+			}
+			return out(map[string]any{"results": rs, "rolledBack": rolledBack})
+		}
 		rs, err := cl.Exec(ctx, db, req.Stmts)
 		auditDB(dbx.ExecAudit(cn.Kind, req.Stmts, rs, err))
 		if err != nil {
@@ -967,9 +1009,12 @@ nonRetrySwitch:
 		if err == nil && !r.OK {
 			err = engine.AIExecError(r)
 		}
-		if cn.Kind == dbx.Redis || cn.Kind == dbx.MongoDB {
-			auditDB(strings.Join(req.Stmts, ";\n"), err)
-		} else {
+		switch cn.Kind {
+		case dbx.Redis:
+			auditDB(redisBatchAuditSummary(req.Stmts), err)
+		case dbx.MongoDB:
+			auditDB(mongoBatchAuditSummary(req.Stmts), err)
+		default:
 			auditDB(dbx.SQLSummary(cn.Kind, req.Stmts), err)
 		}
 		if err != nil {
@@ -1019,7 +1064,7 @@ nonRetrySwitch:
 			return fail(errors.New("只有经 SSH 连接的远程 SQLite 支持刷新快照"))
 		}
 		if err := cl.RefreshSQLite(ctx); err != nil {
-			return fail(err)
+			return fail(annotateViaErr(cn.Via, err))
 		}
 		return out(map[string]any{"version": cl.Version, "refreshed": true})
 	case "mongo-find":
@@ -1039,9 +1084,7 @@ nonRetrySwitch:
 			return fail(errors.New("缺少 MongoDB 写操作参数"))
 		}
 		r, err := cl.MongoWrite(ctx, db, req.Table, *req.MongoWrite)
-		if b, merr := json.Marshal(req.MongoWrite); merr == nil {
-			auditDB(req.Table+": "+string(b), err)
-		}
+		auditDB(mongoWriteAuditSummary(req.Table, *req.MongoWrite, r), err)
 		if err != nil {
 			return fail(err)
 		}
@@ -1098,9 +1141,7 @@ nonRetrySwitch:
 			return fail(errors.New("没有要做的改动"))
 		}
 		r, err := cl.RedisApply(ctx, db, *req.Edit)
-		if b, merr := json.Marshal(req.Edit); merr == nil {
-			auditDB(string(b), err)
-		}
+		auditDB(redisEditAuditSummary(*req.Edit), err)
 		if err != nil {
 			return fail(err)
 		}
@@ -1122,7 +1163,7 @@ nonRetrySwitch:
 			if r.Reply != nil && r.Reply.T == "err" {
 				rerr = fmt.Errorf("%v", r.Reply.V)
 			}
-			auditDB(req.Line, rerr)
+			auditDB(redisCommandAuditSummary(req.Line), rerr)
 		}
 		if err != nil {
 			return fail(err)
@@ -1272,6 +1313,34 @@ func limitedDBCommand(cn *dbx.Conn, sub string) bool {
 		return cn.Kind == dbx.MongoDB
 	}
 	return false
+}
+
+// annotateViaErr 为经 SSH 隧道或远端目标配置触发的未知主机与凭据错误补充来源配置路径与目标名，
+// 使跨项目同名目标、多隧道迁移与跳板机场景能准确路由 TrustDialog / SecretDialog；
+// 仅补齐空字段，绝不覆盖底层已填充的更具体信息（例如跳板机自身的目标名）。
+func annotateViaErr(v *dbx.Via, err error) error {
+	if err == nil || v == nil {
+		return err
+	}
+	var uh *remote.UnknownHostError
+	if errors.As(err, &uh) && uh != nil {
+		if uh.Config == "" {
+			uh.Config = v.Config
+		}
+		if uh.Target == "" {
+			uh.Target = v.Target
+		}
+	}
+	var ne *secret.NeedError
+	if errors.As(err, &ne) && ne != nil {
+		if ne.Config == "" {
+			ne.Config = v.Config
+		}
+		if ne.Target == "" {
+			ne.Target = v.Target
+		}
+	}
+	return err
 }
 
 // browse 表数据的筛选、排序、翻页。

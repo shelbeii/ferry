@@ -128,7 +128,7 @@ func TestMCPDockerComposeSecurityAndFeatures(t *testing.T) {
 		{"apps.api.docker.user", "0:0", true},
 		{"apps.api.docker.network", "host", true},
 		{"apps.stack.compose.file", []string{"compose.yaml"}, true},
-		{"apps.api.docker.image", "nginx:1.28", false},
+		{"apps.api.docker.image", "nginx:1.28", true},
 		{"apps.api.docker.pull", "always", false},
 	} {
 		out, isErr := callText(t, cs, "config_check", map[string]any{
