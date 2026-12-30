@@ -172,7 +172,7 @@ func TestMCPConfirmSettings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.MCP.ConfirmInClient() || s.MCP.AllowAllInClient() || s.MCP.FallbackTwoStep() || !s.MCP.DangerRequiresDesktop() {
+	if s.MCP.ConfirmInClient() || s.MCP.AllowAllInClient() || s.MCP.FallbackTwoStep() || !s.MCP.DangerRequiresDesktop() || s.MCP.CardAutoResume() {
 		t.Fatalf("默认 MCP 确认设置不对：%+v", s.MCP)
 	}
 
@@ -183,6 +183,7 @@ func TestMCPConfirmSettings(t *testing.T) {
 	s.MCP.ClientConfirmScope = "all"
 	s.MCP.ClientConfirmFallback = "two_step"
 	s.MCP.ForceDesktopOnDanger = &off
+	s.MCP.CardWaitMode = "auto_resume"
 	if err := Save(s); err != nil {
 		t.Fatal(err)
 	}
@@ -190,19 +191,19 @@ func TestMCPConfirmSettings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !got.MCP.ConfirmInClient() || !got.MCP.AllowAllInClient() || !got.MCP.FallbackTwoStep() || got.MCP.DangerRequiresDesktop() {
+	if !got.MCP.ConfirmInClient() || !got.MCP.AllowAllInClient() || !got.MCP.FallbackTwoStep() || got.MCP.DangerRequiresDesktop() || !got.MCP.CardAutoResume() {
 		t.Fatalf("保存后的 MCP 确认设置不对：%+v", got.MCP)
 	}
 
 	// 非法值被规范化回安全默认
-	if err := os.WriteFile(appdir.SettingsFile(), []byte(`{"mcp":{"confirmIn":"bogus","clientConfirmScope":"weird","clientConfirmFallback":"magic"}}`), 0o600); err != nil {
+	if err := os.WriteFile(appdir.SettingsFile(), []byte(`{"mcp":{"confirmIn":"bogus","clientConfirmScope":"weird","clientConfirmFallback":"magic","cardWaitMode":"invalid"}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	norm, err := Load()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if norm.MCP.ConfirmIn != "" || norm.MCP.ClientConfirmScope != "" || norm.MCP.ClientConfirmFallback != "" || !norm.MCP.DangerRequiresDesktop() {
+	if norm.MCP.ConfirmIn != "" || norm.MCP.ClientConfirmScope != "" || norm.MCP.ClientConfirmFallback != "" || norm.MCP.CardWaitMode != "" || !norm.MCP.DangerRequiresDesktop() {
 		t.Fatalf("非法值未规范化：%+v", norm.MCP)
 	}
 }

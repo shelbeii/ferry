@@ -90,6 +90,10 @@ type MCP struct {
 	// ForceDesktopOnDanger 检测到高危操作（Danger 非空，如危险命令、无 WHERE 删改、改构建/钩子命令等）时，
 	// 强制在 Ferry 桌面端弹窗确认（默认 true；nil 时视为 true）
 	ForceDesktopOnDanger *bool `json:"forceDesktopOnDanger,omitempty"`
+	// CardWaitMode MCP 确认卡片（MCP Apps）的等待方式：
+	// 空（默认）= 同会话等待（引导 AI 立即调用 task_status(wait=40) 保持在当前小会话等待，不注入代发消息气泡）；
+	// auto_resume = 结束后自动续接（引导 AI 结束本轮回复避免部分宿主多步重排卡片闪烁，确认后由卡片通过 ui/message 自动发消息唤醒 AI）
+	CardWaitMode string `json:"cardWaitMode,omitempty"`
 	// 调用记录（数据目录的 mcp/calls.jsonl）：保留多少天、最多占用多少 MB（超出时从最旧的删起）
 	LogKeepDays int `json:"logKeepDays"` // 默认 30
 	LogMaxMB    int `json:"logMaxMB"`    // 默认 20
@@ -123,6 +127,9 @@ func (m MCP) FallbackTwoStep() bool { return m.ClientConfirmFallback == "two_ste
 func (m MCP) DangerRequiresDesktop() bool {
 	return m.ForceDesktopOnDanger == nil || *m.ForceDesktopOnDanger
 }
+
+// CardAutoResume MCP 确认卡片是否采用「结束本轮 + 终态自动发消息续接」模式（默认 false，使用同会话 task_status 等待）。
+func (m MCP) CardAutoResume() bool { return m.CardWaitMode == "auto_resume" }
 
 // AI 服务器助手。可以配置多个模型，对话时选用；各模型的 API Key 存在系统凭据库（ferry ai-key set --model <ID>），不在这里。
 type AI struct {
@@ -461,6 +468,9 @@ func (s *Settings) normalize() {
 	if s.MCP.ForceDesktopOnDanger == nil {
 		v := true
 		s.MCP.ForceDesktopOnDanger = &v
+	}
+	if s.MCP.CardWaitMode != "auto_resume" {
+		s.MCP.CardWaitMode = ""
 	}
 	if s.MCP.LogKeepDays <= 0 {
 		s.MCP.LogKeepDays = 30

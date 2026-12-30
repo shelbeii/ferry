@@ -67,6 +67,7 @@ type appDecideIn struct {
 type appStatusIn struct {
 	ApprovalID string `json:"approvalId" jsonschema:"待确认卡片的 approvalId"`
 	AppToken   string `json:"appToken" jsonschema:"卡片内部令牌"`
+	Notified   bool   `json:"notified,omitempty" jsonschema:"卡片已通过 ui/message 把终态结果发回对话时置为 true，避免宿主重挂载后重复提示"`
 }
 
 // addMCPApp 注册 MCP Apps 确认卡片资源和仅供卡片调用（模型不可见）的专属工具。
@@ -254,8 +255,14 @@ func (s *server) startMCPAppConfirm(r approve.Request, prepareToken string, desk
 
 	title := opTitle(r)
 	target := targetSummary(r)
+	st, _ := loadSettingsCached()
+	autoResume := st.MCP.CardAutoResume()
+	nextPrompt := fmt.Sprintf("确认卡片已经展示给用户。请不要提前结束回复，立即调用 task_status(id=%q, wait=40) 等待用户在卡片中点击「同意执行」或「拒绝」并拿到结果；如果返回仍在等待或执行中，请继续调用 task_status 直到完成、拒绝或超时，不要重复发起原改动工具。", r.ID)
+	if autoResume {
+		nextPrompt = fmt.Sprintf("确认卡片已展示给用户。请简短提示用户在卡片中确认后立即结束本轮回复，不要立刻调用 task_status 或其他工具（避免编程软件重排卡片引发闪烁，也不要重复发起原改动工具）。用户点击同意执行或拒绝并出结果后，卡片会自动把结果发回对话（或在不支持自动续接的软件中由用户回复继续）；届时如需完整输出或日志再调用 task_status(id=%q) 查询。", r.ID)
+	}
 
-	// 供模型阅读的文本（绝不包含 appToken）：引导模型立即调 task_status 等待用户点完卡片并拿到结果，不要提前结束回复
+	// 供模型阅读的文本（绝不包含 appToken）：按当前设置的卡片等待模式引导模型
 	modelSummary := map[string]any{
 		"state":               "等用户在确认卡片里操作",
 		"confirmationChannel": "mcp-app",
@@ -265,7 +272,7 @@ func (s *server) startMCPAppConfirm(r approve.Request, prepareToken string, desk
 		"target":              target,
 		"desktopOnline":       desktopOnline,
 		"expiresInSeconds":    int(confirmTTL.Seconds()),
-		"next":                fmt.Sprintf("确认卡片已经展示给用户。请不要提前结束回复，立即调用 task_status(id=%q, wait=40) 等待用户在卡片中点击「同意执行」或「拒绝」并拿到结果；如果返回仍在等待或执行中，请继续调用 task_status 直到完成、拒绝或超时，不要重复发起原改动工具。", r.ID),
+		"next":                nextPrompt,
 	}
 	if r.Danger != "" {
 		modelSummary["danger"] = r.Danger
@@ -304,6 +311,8 @@ func (s *server) startMCPAppConfirm(r approve.Request, prepareToken string, desk
 		"reason":        r.Reason,
 		"client":        r.Client,
 		"desktopOnline": desktopOnline,
+		"autoResume":    autoResume,
+		"createdAt":     now.Format(time.RFC3339Nano),
 		"expiresAt":     exp.Format(time.RFC3339),
 	}
 
@@ -552,6 +561,13 @@ func (s *server) mcpAppStatus(in appStatusIn) (any, error) {
 		title := opTitle(card.req)
 		s.mu.Unlock()
 		if opRef != nil {
+			if in.Notified {
+				opRef.mu.Lock()
+				if opRef.state == "done" {
+					opRef.modelDelivered = true
+				}
+				opRef.mu.Unlock()
+			}
 			snap := opSnapshot(opRef)
 			if rejected && snap["message"] == nil {
 				snap["message"] = rejectMsg

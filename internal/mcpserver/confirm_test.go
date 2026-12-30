@@ -727,16 +727,23 @@ func TestMCPAppActiveWaitAndAutoResumeFlag(t *testing.T) {
 	ctx := context.Background()
 	restart := map[string]any{"target": "test", "action": "restart", "apps": []string{"api"}, "reason": "双轨等待测试"}
 
-	// 1. 轨道 A（同意）：模型拿到确认卡片后立即调 task_status 阻塞等待，用户点同意后 task_status 立即被唤醒并拿到完成结果，且 modelListening=true
+	// 1. 轨道 A（默认同会话等待）：返回文本引导模型立即调 task_status 阻塞等待，cardData 携带 createdAt 且 autoResume=false；
+	// 用户点同意后 task_status 立即被唤醒并拿到完成结果，且 modelListening=true
 	r1, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "app_control", Arguments: restart})
 	if err != nil || r1.IsError {
 		t.Fatalf("app_control 失败：%v %+v", err, r1)
 	}
 	modelText := r1.Content[0].(*mcp.TextContent).Text
-	if !strings.Contains(modelText, "task_status") {
-		t.Fatalf("返回给模型的文本应引导立即调用 task_status 等待：%s", modelText)
+	if !strings.Contains(modelText, "请不要提前结束回复，立即调用 task_status") {
+		t.Fatalf("默认同会话等待模式下应引导立即调用 task_status 等待：%s", modelText)
 	}
 	sc := r1.StructuredContent.(map[string]any)
+	if createdAt, _ := sc["createdAt"].(string); createdAt == "" {
+		t.Fatalf("cardData 应携带 createdAt 供前端识别新建卡片：%#v", sc)
+	}
+	if sc["autoResume"] != false {
+		t.Fatalf("默认同会话等待模式下 cardData.autoResume 应为 false：%#v", sc)
+	}
 	opID := sc["opId"].(string)
 	approvalID := sc["approvalId"].(string)
 	appToken := appCardToken(t, r1)
@@ -849,6 +856,69 @@ func TestMCPAppActiveWaitAndAutoResumeFlag(t *testing.T) {
 	st3Map := st3.StructuredContent.(map[string]any)
 	if st3Map["modelListening"] != true || st3Map["modelDelivered"] != true {
 		t.Fatalf("模型通过 task_status 拿到终态结果后 modelListening/modelDelivered 应均为 true：%#v", st3Map)
+	}
+
+	// 3b. 卡片通过 ui/message 自动通知模型后调用 mcp_app_status(notified=true)，服务端应置 modelDelivered=true，避免宿主重挂载重复提示
+	r3b, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "app_control", Arguments: restart})
+	if err != nil || r3b.IsError {
+		t.Fatalf("第 3b 次 app_control 失败：%v %+v", err, r3b)
+	}
+	sc3b := r3b.StructuredContent.(map[string]any)
+	tok3b := appCardToken(t, r3b)
+	dec3b, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "mcp_app_decide",
+		Arguments: map[string]any{"approvalId": sc3b["approvalId"], "appToken": tok3b, "decision": "reject"},
+	})
+	if err != nil || dec3b.IsError {
+		t.Fatalf("第 3b 次 mcp_app_decide 拒绝失败：%v %+v", err, dec3b)
+	}
+	if m := dec3b.StructuredContent.(map[string]any); m["modelDelivered"] != false {
+		t.Fatalf("未回执前 modelDelivered 应为 false：%#v", m)
+	}
+	ack3b, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "mcp_app_status",
+		Arguments: map[string]any{"approvalId": sc3b["approvalId"], "appToken": tok3b, "notified": true},
+	})
+	if err != nil || ack3b.IsError {
+		t.Fatalf("mcp_app_status(notified=true) 失败：%v %+v", err, ack3b)
+	}
+	if m := ack3b.StructuredContent.(map[string]any); m["modelDelivered"] != true {
+		t.Fatalf("回执 notified=true 后 modelDelivered 应变为 true：%#v", m)
+	}
+	// 再次不带 notified 查询（模拟宿主重挂载卡片），modelDelivered 保持 true
+	remount3b, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "mcp_app_status",
+		Arguments: map[string]any{"approvalId": sc3b["approvalId"], "appToken": tok3b},
+	})
+	if err != nil || remount3b.IsError {
+		t.Fatalf("重挂载查询 mcp_app_status 失败：%v %+v", err, remount3b)
+	}
+	if m := remount3b.StructuredContent.(map[string]any); m["modelDelivered"] != true {
+		t.Fatalf("重挂载后 modelDelivered 应保持 true：%#v", m)
+	}
+
+	// 3c. 切换 CardWaitMode=auto_resume 后立即生效：返回文本引导结束本轮不调 task_status，cardData.autoResume=true
+	stAuto, _ := settings.Load()
+	stAuto.MCP.CardWaitMode = "auto_resume"
+	if err := settings.Save(stAuto); err != nil {
+		t.Fatal(err)
+	}
+	r3c, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "app_control", Arguments: restart})
+	if err != nil || r3c.IsError {
+		t.Fatalf("auto_resume 模式 app_control 失败：%v %+v", err, r3c)
+	}
+	autoText := r3c.Content[0].(*mcp.TextContent).Text
+	if !strings.Contains(autoText, "结束本轮回复") || !strings.Contains(autoText, "不要立刻调用 task_status") {
+		t.Fatalf("auto_resume 模式下应引导结束本轮不立即调用 task_status：%s", autoText)
+	}
+	sc3c := r3c.StructuredContent.(map[string]any)
+	if sc3c["autoResume"] != true {
+		t.Fatalf("auto_resume 模式下 cardData.autoResume 应为 true：%#v", sc3c)
+	}
+	// 恢复回默认同会话等待模式，保证后续用例测默认路径
+	stAuto.MCP.CardWaitMode = ""
+	if err := settings.Save(stAuto); err != nil {
+		t.Fatal(err)
 	}
 
 	// 4. 两轮 task_status 轮询间隙宽限期：上一轮 task_status 超时返回后宽限期内仍视作 modelListening=true（modelDelivered=false），超时后降为 false

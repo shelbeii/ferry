@@ -1025,7 +1025,11 @@ func (o *op) view() (any, error) {
 	case "waiting":
 		if o.waitState != "" {
 			v["state"] = o.waitState
-			v["next"] = "用户还没点同意或拒绝（最多等 5 分钟，用户可在核查期间延长）。请不要提前结束回复，继续调用 task_status(id=\"" + o.req.ID + "\", wait=40) 等待结果"
+			if st, _ := loadSettingsCached(); st.MCP.CardAutoResume() {
+				v["next"] = "用户还没在确认卡片里点击同意或拒绝（最多保留 5 分钟）。请简短提示用户在卡片中确认并结束本轮回复，无需继续轮询 task_status"
+			} else {
+				v["next"] = "用户还没点同意或拒绝（最多等 5 分钟，用户可在核查期间延长）。请不要提前结束回复，继续调用 task_status(id=\"" + o.req.ID + "\", wait=40) 等待结果"
+			}
 		} else {
 			v["state"] = "等用户在 Ferry 里确认"
 			if len(o.progress) > 0 {
