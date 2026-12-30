@@ -1,6 +1,6 @@
 // 「数据库」：调用 ferry db …（internal/dbx）。连接、库、表、查询结果的类型和调用都在这里。
 import { reactive, ref, type Ref } from 'vue'
-import { call, clearSessionCredential, ferry, FerryError, isSecretKind, sessionEnv, setSessionCredential, type ErrorDetail, type Software } from './ferry'
+import { call, clearSessionCredential, ferry, FerryError, isLocalOnlyCommand, isSecretKind, sessionEnv, setSessionCredential, type ErrorDetail, type Inspect, type Software } from './ferry'
 import { queuedRequest } from './requestQueue'
 import { secretRequest, trustRequest, startTask } from './state'
 import { dbEndpoint, tcpListens, type Endpoint } from './softwareWeb'
@@ -169,53 +169,421 @@ export function routineCallSql(kind: string, r: DbRoutine): string {
   return `SELECT ${name}(${hint});\n`
 }
 
-/** 从 CREATE FUNCTION / PROCEDURE 语句里取出类型、模式、名称 */
-export function parseRoutineHead(sql: string): { type: 'function' | 'procedure'; schema?: string; name: string } | null {
-  const m = /CREATE\s+(?:OR\s+REPLACE\s+)?(?:DEFINER\s*=\s*\S+\s+)?(FUNCTION|PROCEDURE)\s+((?:[`"][^`"]+[`"]|[\w$]+)(?:\s*\.\s*(?:[`"][^`"]+[`"]|[\w$]+))?)/i.exec(sql)
-  if (!m) return null
-  const parts = m[2].split(/\s*\.\s*/).map((x) => x.replace(/^[`"]|[`"]$/g, ''))
-  return { type: m[1].toLowerCase() as 'function' | 'procedure', schema: parts.length > 1 ? parts[0] : undefined, name: parts[parts.length - 1] }
+/** 跳过 SQL 空白与注释（-- 单行注释与 /* *\/ 块注释，支持 PostgreSQL 嵌套块注释） */
+function skipSqlTrivia(sql: string, pos: number): number {
+  const n = sql.length
+  while (pos < n) {
+    const ch = sql[pos]
+    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n' || ch === '\f') {
+      pos++
+      continue
+    }
+    if (ch === '-' && sql[pos + 1] === '-') {
+      const nl = sql.indexOf('\n', pos + 2)
+      pos = nl < 0 ? n : nl + 1
+      continue
+    }
+    if (ch === '/' && sql[pos + 1] === '*') {
+      pos += 2
+      let depth = 1
+      while (pos < n && depth > 0) {
+        if (sql[pos] === '/' && sql[pos + 1] === '*') {
+          depth++
+          pos += 2
+        } else if (sql[pos] === '*' && sql[pos + 1] === '/') {
+          depth--
+          pos += 2
+        } else {
+          pos++
+        }
+      }
+      if (depth > 0) return n
+      continue
+    }
+    break
+  }
+  return pos
 }
 
-/** 去掉开头的 SQL 注释（-- 和 /* *\/），方便解析语句头 */
-function stripLeadingSqlComments(sql: string): string {
-  let s = sql.trimStart()
-  while (true) {
-    if (s.startsWith('--')) {
-      const nl = s.indexOf('\n')
-      s = nl < 0 ? '' : s.slice(nl + 1).trimStart()
-    } else if (s.startsWith('/*')) {
-      const end = s.indexOf('*/')
-      if (end < 0) return ''
-      s = s.slice(end + 2).trimStart()
-    } else {
-      return s
+/** 读取一个 SQL 标识符（支持反引号/双引号、双写转义引号及引号内点号；PostgreSQL 未加引号时按规则折叠为小写） */
+function scanSqlIdent(sql: string, pos: number, foldPg: boolean): { value: string; quoted: boolean; end: number } | null {
+  pos = skipSqlTrivia(sql, pos)
+  if (pos >= sql.length) return null
+  const q = sql[pos]
+  if (q === '`' || q === '"') {
+    let i = pos + 1
+    let out = ''
+    while (i < sql.length) {
+      if (sql[i] === q) {
+        if (sql[i + 1] === q) {
+          out += q
+          i += 2
+          continue
+        }
+        return out ? { value: out, quoted: true, end: i + 1 } : null
+      }
+      out += sql[i++]
+    }
+    return null
+  }
+  const rest = sql.slice(pos)
+  const m = /^[\w$\u0080-\uFFFF]+/.exec(rest)
+  if (!m) return null
+  const raw = m[0]
+  return {
+    value: foldPg ? raw.replace(/[A-Z]/g, (c) => c.toLowerCase()) : raw,
+    quoted: false,
+    end: pos + raw.length,
+  }
+}
+
+/** 读取可选模式限定的 SQL 标识符（schema.name 或 name） */
+function scanQualifiedSqlIdent(sql: string, pos: number, foldPg: boolean): { schema?: string; name: string; end: number } | null {
+  const first = scanSqlIdent(sql, pos, foldPg)
+  if (!first) return null
+  const afterFirst = skipSqlTrivia(sql, first.end)
+  if (sql[afterFirst] === '.') {
+    const second = scanSqlIdent(sql, afterFirst + 1, foldPg)
+    if (!second) return null
+    return { schema: first.value, name: second.value, end: second.end }
+  }
+  return { name: first.value, end: first.end }
+}
+
+/** 消费一个 SQL 关键字（大小写不敏感，要求词边界），失败返回 -1 */
+function consumeSqlWord(sql: string, pos: number, word: string): number {
+  pos = skipSqlTrivia(sql, pos)
+  const slice = sql.slice(pos, pos + word.length)
+  if (slice.toUpperCase() !== word.toUpperCase()) return -1
+  const next = sql[pos + word.length]
+  if (next && /[\w$\u0080-\uFFFF]/.test(next)) return -1
+  return pos + word.length
+}
+
+/** 跳过可选的 MySQL DEFINER = user@host 子句 */
+function skipSqlDefiner(sql: string, pos: number): number {
+  const afterDefiner = consumeSqlWord(sql, pos, 'DEFINER')
+  if (afterDefiner < 0) return pos
+  let p = skipSqlTrivia(sql, afterDefiner)
+  if (sql[p] !== '=') return pos
+  p = skipSqlTrivia(sql, p + 1)
+  const scanDefinerPart = (start: number): number => {
+    const q = sql[start]
+    if (q === '`' || q === "'" || q === '"') {
+      let i = start + 1
+      while (i < sql.length) {
+        if (sql[i] === q) {
+          if (sql[i + 1] === q) { i += 2; continue }
+          return i + 1
+        }
+        i++
+      }
+      return -1
+    }
+    let i = start
+    while (i < sql.length && !/[\s@]/.test(sql[i])) i++
+    return i > start ? i : -1
+  }
+  p = scanDefinerPart(p)
+  if (p < 0) return pos
+  const afterUser = skipSqlTrivia(sql, p)
+  if (sql[afterUser] === '@') {
+    const hostStart = skipSqlTrivia(sql, afterUser + 1)
+    const afterHost = scanDefinerPart(hostStart)
+    if (afterHost < 0) return pos
+    return afterHost
+  }
+  return p
+}
+
+/** 从 CREATE FUNCTION / PROCEDURE 语句里取出类型、模式、名称（自动忽略前导注释，PostgreSQL 下对未加引号标识符折叠为小写） */
+export function parseRoutineHead(sql: string, kind?: DbKind): { type: 'function' | 'procedure'; schema?: string; name: string } | null {
+  const foldPg = kind === 'postgres'
+  let pos = consumeSqlWord(sql, 0, 'CREATE')
+  if (pos < 0) return null
+  const afterOr = consumeSqlWord(sql, pos, 'OR')
+  if (afterOr >= 0) {
+    const afterReplace = consumeSqlWord(sql, afterOr, 'REPLACE')
+    if (afterReplace < 0) return null
+    pos = afterReplace
+  }
+  pos = skipSqlDefiner(sql, pos)
+  let type: 'function' | 'procedure'
+  const afterFn = consumeSqlWord(sql, pos, 'FUNCTION')
+  if (afterFn >= 0) {
+    type = 'function'
+    pos = afterFn
+  } else {
+    const afterProc = consumeSqlWord(sql, pos, 'PROCEDURE')
+    if (afterProc < 0) return null
+    type = 'procedure'
+    pos = afterProc
+  }
+  const ident = scanQualifiedSqlIdent(sql, pos, foldPg)
+  if (!ident) return null
+  return { type, schema: ident.schema, name: ident.name }
+}
+
+/** 在触发器语句剩余部分中跳过注释与字符串字面量，查找顶层 ON 关键字 */
+function findSqlKeywordPos(sql: string, start: number, keyword: string): number {
+  const upper = keyword.toUpperCase()
+  let pos = start
+  const n = sql.length
+  while (pos < n) {
+    pos = skipSqlTrivia(sql, pos)
+    if (pos >= n) return -1
+    const ch = sql[pos]
+    if (ch === "'" || ch === '"' || ch === '`') {
+      pos++
+      while (pos < n) {
+        if (sql[pos] === ch) {
+          if (sql[pos + 1] === ch) { pos += 2; continue }
+          pos++
+          break
+        }
+        if (ch === "'" && sql[pos] === '\\') { pos += 2; continue }
+        pos++
+      }
+      continue
+    }
+    if (/[\w$\u0080-\uFFFF]/.test(ch)) {
+      let end = pos + 1
+      while (end < n && /[\w$\u0080-\uFFFF]/.test(sql[end])) end++
+      if (sql.slice(pos, end).toUpperCase() === upper) return end
+      pos = end
+      continue
+    }
+    pos++
+  }
+  return -1
+}
+
+/** 从 CREATE TRIGGER 语句里取出触发器名、所属表及可选模式（自动忽略注释、支持引号内点号与 PostgreSQL 非引号小写折叠） */
+export function parseTriggerHead(sql: string, kind?: DbKind): { name: string; schema?: string; table?: string } | null {
+  const foldPg = kind === 'postgres'
+  let pos = consumeSqlWord(sql, 0, 'CREATE')
+  if (pos < 0) return null
+  const afterOr = consumeSqlWord(sql, pos, 'OR')
+  if (afterOr >= 0) {
+    const afterReplace = consumeSqlWord(sql, afterOr, 'REPLACE')
+    if (afterReplace < 0) return null
+    pos = afterReplace
+  }
+  pos = skipSqlDefiner(sql, pos)
+  const afterConstraint = consumeSqlWord(sql, pos, 'CONSTRAINT')
+  if (afterConstraint >= 0) pos = afterConstraint
+  pos = consumeSqlWord(sql, pos, 'TRIGGER')
+  if (pos < 0) return null
+  const trigIdent = scanQualifiedSqlIdent(sql, pos, foldPg)
+  if (!trigIdent) return null
+  const afterOn = findSqlKeywordPos(sql, trigIdent.end, 'ON')
+  if (afterOn < 0) return { name: trigIdent.name }
+  const tblIdent = scanQualifiedSqlIdent(sql, afterOn, foldPg)
+  if (!tblIdent) return { name: trigIdent.name }
+  return {
+    name: trigIdent.name,
+    schema: tblIdent.schema,
+    table: tblIdent.name,
+  }
+}
+
+/** 保存函数/存储过程后，从最新列表精准匹配刚保存的对象（PostgreSQL 下优先识别新增重载 OID，其次保留原地更新的 old.oid）。 */
+export function matchSavedRoutine(
+  routines: readonly DbRoutine[],
+  opts: {
+    kind: DbKind
+    head: { type: 'function' | 'procedure'; schema?: string; name: string }
+    old?: DbRoutine
+    preOids?: ReadonlySet<number> | null
+  },
+): DbRoutine | undefined {
+  const mysql = opts.kind === 'mysql'
+  const { head, old, preOids } = opts
+  const nameEq = (a: string, b: string, ci: boolean) => (ci ? a.toLowerCase() === b.toLowerCase() : a === b)
+  const filterBy = (ci: boolean) =>
+    routines.filter(
+      (x) =>
+        nameEq(x.name, head.name, ci) &&
+        x.type === head.type &&
+        (head.schema
+          ? nameEq(x.schema ?? '', head.schema, ci)
+          : mysql || !old || x.schema === old.schema || x.schema === 'public'),
+    )
+  let same = filterBy(false)
+  if (!same.length && mysql) same = filterBy(true)
+  if (!same.length) return undefined
+  if (!mysql) {
+    // 1) 新建、改名或改参数签名产生的新重载：优先从保存前 OID 差集中选择新增 OID
+    if (preOids) {
+      const created = same.filter((x) => typeof x.oid === 'number' && !preOids.has(x.oid))
+      if (created.length) return [...created].sort((a, b) => (b.oid ?? 0) - (a.oid ?? 0))[0]
+    }
+    // 2) 原地 CREATE OR REPLACE 更新已有重载：保持原 OID 不变，必须优先命中 old.oid
+    if (old?.oid !== undefined) {
+      const byOid = same.find((x) => x.oid === old.oid)
+      if (byOid) return byOid
+    }
+    if (!head.schema && old?.schema) {
+      const inOldSchema = same.filter((x) => x.schema === old.schema)
+      if (inOldSchema.length) return [...inOldSchema].sort((a, b) => (b.oid ?? 0) - (a.oid ?? 0))[0]
     }
   }
+  return [...same].sort((a, b) => (b.oid ?? 0) - (a.oid ?? 0))[0]
 }
 
-/** 从 CREATE TRIGGER 语句里取出触发器名、所属表及可选模式 */
-export function parseTriggerHead(sql: string): { name: string; schema?: string; table?: string } | null {
-  const s = stripLeadingSqlComments(sql)
-  const head = /^CREATE\s+(?:OR\s+REPLACE\s+)?(?:DEFINER\s*=\s*\S+\s+)?(?:CONSTRAINT\s+)?TRIGGER\s+((?:`(?:[^`]|``)+`|"(?:[^"]|"")+"|[\w$]+)(?:\s*\.\s*(?:`(?:[^`]|``)+`|"(?:[^"]|"")+"|[\w$]+))?)/i.exec(s)
-  if (!head) return null
-  const unquote = (raw: string) => {
-    const t = raw.trim()
-    if (t.startsWith('`') && t.endsWith('`')) return t.slice(1, -1).replace(/``/g, '`')
-    if (t.startsWith('"') && t.endsWith('"')) return t.slice(1, -1).replace(/""/g, '"')
-    return t
+/** 保存触发器后，从最新列表精准匹配刚保存的触发器。 */
+export function matchSavedTrigger(
+  triggers: readonly DbTrigger[],
+  opts: {
+    kind: DbKind
+    head: { name: string; schema?: string; table?: string }
+    targetSchema?: string
+    targetTable?: string
+  },
+): DbTrigger | undefined {
+  const mysql = opts.kind === 'mysql'
+  const { head, targetSchema, targetTable } = opts
+  const eq = (a: string | undefined, b: string | undefined, ci: boolean) =>
+    ci ? (a ?? '').toLowerCase() === (b ?? '').toLowerCase() : (a ?? '') === (b ?? '')
+  const findBy = (ci: boolean) =>
+    triggers.find(
+      (x) =>
+        eq(x.name, head.name, ci) &&
+        (!targetTable || eq(x.table, targetTable, ci)) &&
+        (mysql || !targetSchema || eq(x.schema, targetSchema, ci)),
+    )
+  return findBy(false) ?? (mysql ? findBy(true) : undefined)
+}
+
+function skipJsonWs(s: string, pos: number): number {
+  while (pos < s.length) {
+    const c = s.charCodeAt(pos)
+    if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d) pos++
+    else break
   }
-  const nameParts = head[1].split(/\s*\.\s*/).map(unquote)
-  const name = nameParts[nameParts.length - 1]
-  const rest = s.slice(head[0].length)
-  const onMatch = /\bON\s+((?:`(?:[^`]|``)+`|"(?:[^"]|"")+"|[\w$]+)(?:\s*\.\s*(?:`(?:[^`]|``)+`|"(?:[^"]|"")+"|[\w$]+))?)/i.exec(rest)
-  if (!onMatch) return { name }
-  const tblParts = onMatch[1].split(/\s*\.\s*/).map(unquote)
-  return {
-    name,
-    schema: tblParts.length > 1 ? tblParts[0] : undefined,
-    table: tblParts[tblParts.length - 1],
+  return pos
+}
+
+function scanJsonString(s: string, pos: number): number {
+  if (s[pos] !== '"') return -1
+  let i = pos + 1
+  while (i < s.length) {
+    const c = s[i]
+    if (c === '\\') {
+      i += 2
+      continue
+    }
+    if (c === '"') return i + 1
+    i++
   }
+  return -1
+}
+
+const JSON_PRIM_RE = /(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)/y
+
+function scanJsonValue(s: string, pos: number): number {
+  pos = skipJsonWs(s, pos)
+  if (pos >= s.length) return -1
+  const ch = s[pos]
+  if (ch === '"') return scanJsonString(s, pos)
+  if (ch === '{') {
+    let i = skipJsonWs(s, pos + 1)
+    if (s[i] === '}') return i + 1
+    while (i < s.length) {
+      i = scanJsonString(s, i)
+      if (i < 0) return -1
+      i = skipJsonWs(s, i)
+      if (s[i] !== ':') return -1
+      i = scanJsonValue(s, i + 1)
+      if (i < 0) return -1
+      i = skipJsonWs(s, i)
+      if (s[i] === '}') return i + 1
+      if (s[i] !== ',') return -1
+      i = skipJsonWs(s, i + 1)
+    }
+    return -1
+  }
+  if (ch === '[') {
+    let i = skipJsonWs(s, pos + 1)
+    if (s[i] === ']') return i + 1
+    while (i < s.length) {
+      i = scanJsonValue(s, i)
+      if (i < 0) return -1
+      i = skipJsonWs(s, i)
+      if (s[i] === ']') return i + 1
+      if (s[i] !== ',') return -1
+      i = skipJsonWs(s, i + 1)
+    }
+    return -1
+  }
+  JSON_PRIM_RE.lastIndex = pos
+  const m = JSON_PRIM_RE.exec(s)
+  return m ? pos + m[0].length : -1
+}
+
+/** 仅去除 JSON 字符串字面量之外的多余空白，严格保留所有对象键的原始顺序。 */
+function compactJsonPreserveOrder(raw: string): string {
+  let out = ''
+  let i = 0
+  while (i < raw.length) {
+    const ch = raw[i]
+    if (ch === '"') {
+      const end = scanJsonString(raw, i)
+      if (end < 0) return raw
+      out += raw.slice(i, end)
+      i = end
+      continue
+    }
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      i++
+      continue
+    }
+    out += ch
+    i++
+  }
+  return out
+}
+
+/**
+ * 纯词法抽取 MongoDB 文档顶层 `_id` 并构造成 `{"_id":...}` 过滤条件。
+ * 不经 JS 对象 JSON.parse/stringify 往返，避免 ECMA-262 将数字字符串键提前而破坏复合 _id 的 BSON 字段顺序。
+ */
+export function extractMongoIdFilter(rawJson: string): string | null {
+  let i = skipJsonWs(rawJson, 0)
+  if (rawJson[i] !== '{') return null
+  i = skipJsonWs(rawJson, i + 1)
+  if (rawJson[i] === '}') return null
+  while (i < rawJson.length) {
+    const keyEnd = scanJsonString(rawJson, i)
+    if (keyEnd < 0) return null
+    let key: string
+    try {
+      key = JSON.parse(rawJson.slice(i, keyEnd)) as string
+    } catch {
+      return null
+    }
+    i = skipJsonWs(rawJson, keyEnd)
+    if (rawJson[i] !== ':') return null
+    const valStart = skipJsonWs(rawJson, i + 1)
+    const valEnd = scanJsonValue(rawJson, valStart)
+    if (valEnd < 0) return null
+    if (key === '_id') {
+      const next = rawJson[skipJsonWs(rawJson, valEnd)]
+      if (next !== ',' && next !== '}') return null
+      const rawVal = rawJson.slice(valStart, valEnd)
+      try {
+        JSON.parse(rawVal)
+      } catch {
+        return null
+      }
+      return `{"_id":${compactJsonPreserveOrder(rawVal)}}`
+    }
+    i = skipJsonWs(rawJson, valEnd)
+    if (rawJson[i] === '}') return null
+    if (rawJson[i] !== ',') return null
+    i = skipJsonWs(rawJson, i + 1)
+  }
+  return null
 }
 
 /** 生成新建触发器模板（MySQL / PostgreSQL） */
@@ -491,6 +859,7 @@ export interface DbReq {
   session?: string
   sql?: string
   stmts?: string[]
+  transactional?: boolean
   changes?: DbChange[]
   design?: DbDesign
   op?: string
@@ -808,13 +1177,264 @@ function ask<T extends { retry?: () => void; cancel?: () => void }>(r: Ref<T | n
   })
 }
 
+/** 该 db 子命令是否纯本地执行（不打开远端数据库连接，不应把连接标为已连接）。 */
+export function isLocalDbSubcommand(sub: string): boolean {
+  return isLocalOnlyCommand(['db', sub])
+}
+
+function normConfigPath(p: string): string {
+  const norm = p.replace(/\\/g, '/').replace(/\/+/g, '/').replace(/\/$/, '')
+  return /^[A-Z]:\//.test(norm) ? norm[0].toLowerCase() + norm.slice(1) : norm
+}
+
+function sameVia(a?: DbVia | null, b?: DbVia | null): boolean {
+  if (!a || !b) return false
+  return normConfigPath(a.config) === normConfigPath(b.config) && a.target === b.target
+}
+
+function dedupeVias(list: readonly (DbVia | null | undefined)[]): DbVia[] {
+  const out: DbVia[] = []
+  for (const v of list) {
+    if (!v?.config || !v?.target) continue
+    if (!out.some((x) => sameVia(x, v))) out.push(v)
+  }
+  return out
+}
+
+function parseHostPort(raw: string): { host: string; port: number } | null {
+  const s = raw.trim()
+  if (!s) return null
+  if (s.startsWith('[')) {
+    const close = s.indexOf(']')
+    if (close < 0) return null
+    const host = s.slice(1, close).toLowerCase()
+    const rest = s.slice(close + 1)
+    const port = rest.startsWith(':') ? Number(rest.slice(1)) || 22 : 22
+    return { host, port }
+  }
+  const lastColon = s.lastIndexOf(':')
+  if (lastColon > 0 && s.indexOf(':') === lastColon) {
+    const port = Number(s.slice(lastColon + 1))
+    if (Number.isInteger(port) && port > 0) return { host: s.slice(0, lastColon).toLowerCase(), port }
+  }
+  return { host: s.toLowerCase(), port: 22 }
+}
+
+function parseSecretAccount(account?: string): { user: string; host: string; port: number } | null {
+  if (!account) return null
+  const kindSep = account.indexOf(':')
+  if (kindSep < 0) return null
+  const kind = account.slice(0, kindSep).toLowerCase()
+  if (kind !== 'password' && kind !== 'sudo' && kind !== 'mfa') return null
+  const rest = account.slice(kindSep + 1)
+  const at = rest.indexOf('@')
+  if (at < 0) return null
+  const user = rest.slice(0, at)
+  const hostPort = rest.slice(at + 1)
+  const lastColon = hostPort.lastIndexOf(':')
+  if (lastColon < 0) return null
+  const port = Number(hostPort.slice(lastColon + 1))
+  if (!Number.isInteger(port) || port <= 0) return null
+  const host = hostPort.slice(0, lastColon).replace(/^\[|\]$/g, '').toLowerCase()
+  return { user, host, port }
+}
+
+function parsePassphraseKey(detail?: ErrorDetail): string | null {
+  if (detail?.account) {
+    const sep = detail.account.indexOf(':')
+    if (sep > 0 && detail.account.slice(0, sep).toLowerCase() === 'passphrase') {
+      const rest = detail.account.slice(sep + 1).trim()
+      if (rest) return rest
+    }
+  }
+  if (detail?.kind?.startsWith('passphrase-') && detail.key?.trim()) {
+    return detail.key.trim()
+  }
+  return null
+}
+
+function normKeyPath(p: string): string {
+  const s = p.trim().replace(/\\/g, '/').replace(/\/+/g, '/').replace(/\/$/, '')
+  return /^[A-Z]:\//.test(s) ? s[0].toLowerCase() + s.slice(1) : s
+}
+
+function keyBaseName(p: string): string {
+  const i = p.lastIndexOf('/')
+  return i >= 0 ? p.slice(i + 1) : p
+}
+
+function matchIdentityFile(identityFile: string, configDir: string, wantKey: string): 'exact' | 'tilde' | 'basename' | null {
+  const cand = normKeyPath(identityFile)
+  const want = normKeyPath(wantKey)
+  if (!cand || !want) return null
+  if (cand === want) return 'exact'
+  if (cand.startsWith('~/')) {
+    const suffix = cand.slice(2)
+    if (suffix && want.endsWith('/' + suffix)) return 'tilde'
+  }
+  if (!cand.startsWith('/') && !/^[a-z]:\//.test(cand) && configDir) {
+    const joined = normKeyPath(configDir + '/' + cand.replace(/^\.\//, ''))
+    if (joined === want) return 'exact'
+  }
+  const candBase = keyBaseName(cand)
+  const wantBase = keyBaseName(want)
+  if (candBase && candBase === wantBase) return 'basename'
+  return null
+}
+
+function jumpMatchesAddr(
+  jump: NonNullable<Inspect['targets'][number]['local']>['jump'] | undefined,
+  wantAddr: { host: string; port: number },
+  allTargets?: Inspect['targets'],
+): boolean {
+  if (!jump) return false
+  if (typeof jump === 'string') {
+    const trimmed = jump.trim()
+    if (!trimmed) return false
+    const at = trimmed.indexOf('@')
+    const hp = parseHostPort(at >= 0 ? trimmed.slice(at + 1) : trimmed)
+    if (hp && hp.host === wantAddr.host && hp.port === wantAddr.port) return true
+    const refTarget = allTargets?.find((t) => t.name === trimmed)
+    if (refTarget) {
+      const h = refTarget.host.replace(/^\[|\]$/g, '').toLowerCase()
+      return h === wantAddr.host && (refTarget.port || 22) === wantAddr.port
+    }
+    return false
+  }
+  if (jump.host) {
+    const h = jump.host.replace(/^\[|\]$/g, '').toLowerCase()
+    if (h === wantAddr.host && (jump.port || 22) === wantAddr.port) return true
+  }
+  if (jump.ref) {
+    const refTarget = allTargets?.find((t) => t.name === jump.ref)
+    if (refTarget) {
+      const h = refTarget.host.replace(/^\[|\]$/g, '').toLowerCase()
+      return h === wantAddr.host && (refTarget.port || 22) === wantAddr.port
+    }
+  }
+  return false
+}
+
+/** 收集单次 dbCall / dbRun 涉及的全部候选 SSH 隧道（含 migrate-plan 目标端）。 */
+export function collectCallVias(conn: DbConn | undefined, req?: DbReq): DbVia[] {
+  const list: (DbVia | null | undefined)[] = [conn?.via]
+  if (req?.migration?.targetConn) {
+    const targetConn = dbConns.value.find((c) => c.id === req.migration!.targetConn)
+    if (targetConn?.via) list.push(targetConn.via)
+  }
+  return dedupeVias(list)
+}
+
+/** 收集 dbNativePlan 涉及的全部候选 SSH 隧道（按后端打开顺序：中转/容器源端、目标端、执行服务器）。 */
+export function collectNativePlanVias(conn: DbConn, request: DbNativeMigrationOptions): DbVia[] {
+  const worker = request.worker
+  const list: (DbVia | null | undefined)[] = []
+  const addEndpointVia = (c?: DbConn) => {
+    if (!c?.via) return
+    const needsTunnel = (!sameVia(c.via, worker) && !!request.relay) || !!c.container
+    if (needsTunnel) list.push(c.via)
+  }
+  addEndpointVia(conn)
+  const targetConn = request.targetConn ? dbConns.value.find((c) => c.id === request.targetConn) : undefined
+  addEndpointVia(targetConn)
+  list.push(worker)
+  return dedupeVias(list)
+}
+
+/** 根据后端错误详情从候选 SSH 隧道列表中精准定位应弹窗认证/信任的服务器配置。 */
+export async function resolveRetryVia(
+  candidates: readonly DbVia[],
+  detail?: ErrorDetail,
+  inspectConfig: (config: string) => Promise<Inspect | null> = (config) =>
+    call<Inspect>(['inspect', '-c', config]).catch(() => null),
+  opts?: { fallbackToFirst?: boolean },
+): Promise<DbVia | undefined> {
+  const fallbackToFirst = opts?.fallbackToFirst ?? true
+  // 1) 后端若直接带回权威 config（及 target），优先精确匹配（包括跳板机未知主机、同名目标私钥口令与跨隧道场景）
+  if (detail?.config) {
+    const wantCfg = normConfigPath(detail.config)
+    const byCfg = candidates.filter((v) => normConfigPath(v.config) === wantCfg && (!detail.target || v.target === detail.target))
+    if (byCfg.length === 1) return byCfg[0]
+    if (detail.target && byCfg.length === 0) {
+      return { config: detail.config, target: detail.target }
+    }
+  }
+  if (!candidates.length) return undefined
+  if (candidates.length === 1) return candidates[0]
+  let pool = [...candidates]
+  if (detail?.config) {
+    const wantCfg = normConfigPath(detail.config)
+    const byCfg = pool.filter((v) => normConfigPath(v.config) === wantCfg && (!detail.target || v.target === detail.target))
+    if (byCfg.length === 1) return byCfg[0]
+    if (byCfg.length > 1) pool = byCfg
+  }
+  // 2) NeedError / UnknownHostError 携带 target：不同 target 名可直接唯一命中，无需本地 inspect
+  if (detail?.target) {
+    const byTarget = pool.filter((v) => v.target === detail.target)
+    if (byTarget.length === 1) return byTarget[0]
+    if (byTarget.length > 1) pool = byTarget
+  }
+  // 3) 多个候选（如 UnknownHostError 或跨项目同名 target）：通过纯本地 inspect 核对 host:port / user / identityFile / jump
+  const wantAddr = detail?.addr ? parseHostPort(detail.addr) : null
+  const wantAccount = parseSecretAccount(detail?.account)
+  const wantKey = parsePassphraseKey(detail)
+  if (wantAddr || wantAccount || wantKey) {
+    const cache = new Map<string, Inspect | null>()
+    const matches: { via: DbVia; untrusted: boolean; rank: number }[] = []
+    for (const v of pool) {
+      const cfgKey = normConfigPath(v.config)
+      let ins = cache.get(cfgKey)
+      if (ins === undefined) {
+        ins = await inspectConfig(v.config)
+        cache.set(cfgKey, ins)
+      }
+      const target = ins?.targets?.find((t) => t.name === v.target)
+      if (!target) continue
+      const host = target.host.replace(/^\[|\]$/g, '').toLowerCase()
+      const port = target.port || 22
+      if (wantAddr && host === wantAddr.host && port === wantAddr.port) {
+        matches.push({ via: v, untrusted: !detail?.fingerprint || target.hostKey !== detail.fingerprint, rank: 3 })
+      } else if (wantAddr && detail?.jump && jumpMatchesAddr(target.local?.jump, wantAddr, ins?.targets)) {
+        matches.push({ via: v, untrusted: true, rank: 2 })
+      } else if (wantAccount && host === wantAccount.host && port === wantAccount.port && (!wantAccount.user || target.user === wantAccount.user)) {
+        matches.push({ via: v, untrusted: true, rank: 3 })
+      } else if (wantKey) {
+        const idFile = target.identityFile || target.local?.identityFile || ''
+        const tier = matchIdentityFile(idFile, ins?.dir ?? '', wantKey)
+        if (tier) {
+          matches.push({ via: v, untrusted: true, rank: tier === 'exact' ? 3 : tier === 'tilde' ? 2 : 1 })
+        }
+      }
+    }
+    if (matches.length) {
+      const bestRank = Math.max(...matches.map((m) => m.rank))
+      const top = matches.filter((m) => m.rank === bestRank)
+      if (top.length === 1) return top[0].via
+      // basename 兜底仅在唯一命中时采用；精确/波浪号级别多匹配时优先选未信任项
+      if (bestRank >= 2) {
+        if (fallbackToFirst) return top.find((m) => m.untrusted)?.via ?? top[0].via
+        const untrusted = top.filter((m) => m.untrusted)
+        if (untrusted.length === 1) return untrusted[0].via
+      }
+    }
+  }
+  return fallbackToFirst ? pool[0] : undefined
+}
+
 /** 连接问题（主机公钥、SSH 密码、数据库密码）先请用户处理，处理好了再试一次。 */
-async function withRetry<T>(conn: DbConn | undefined, run: () => Promise<T>, tries = 3): Promise<T> {
+async function withRetry<T>(
+  conn: DbConn | undefined,
+  run: () => Promise<T>,
+  tries = 3,
+  vias?: readonly DbVia[],
+): Promise<T> {
+  const candidates = dedupeVias(vias ?? (conn?.via ? [conn.via] : []))
+  const maxTries = Math.max(tries, candidates.length > 1 ? candidates.length * 2 + 2 : tries)
   for (let i = 0; ; i++) {
     try {
       return await run()
     } catch (e) {
-      if (!(e instanceof FerryError) || i >= tries) throw e
+      if (!(e instanceof FerryError) || i >= maxTries) throw e
       const d = e.detail
       if (conn && (d?.kind === 'db-password-required' || d?.kind === 'db-password-rejected')) {
         const passwordConn = dbConns.value.find(c => c.id === d.id) ?? conn
@@ -826,13 +1446,16 @@ async function withRetry<T>(conn: DbConn | undefined, run: () => Promise<T>, tri
         if (!ok) throw new FerryError('没有填密码', d)
         continue
       }
-      const via = conn?.via
-      if (via && e.unknownHost) {
+      if (candidates.length && e.unknownHost) {
+        const via = await resolveRetryVia(candidates, d)
+        if (!via) throw e
         const ok = await ask(trustRequest, { target: via.target, config: via.config })
         if (!ok) throw e
         continue
       }
-      if (via && d && isSecretKind(d.kind)) {
+      if (candidates.length && d && isSecretKind(d.kind)) {
+        const via = await resolveRetryVia(candidates, d)
+        if (!via) throw e
         const ok = await ask(secretRequest as Ref<{ detail: ErrorDetail; config: string; retry?: () => void; cancel?: () => void } | null>, { detail: d as ErrorDetail, config: via.config })
         if (!ok) throw e
         continue
@@ -844,14 +1467,23 @@ async function withRetry<T>(conn: DbConn | undefined, run: () => Promise<T>, tri
 
 /** 调用 ferry db <sub> <连接> [库]，自动处理要密码、核对主机公钥的情况。 */
 export async function dbCall<T>(conn: DbConn, sub: string, db: string | undefined, req: DbReq = {}): Promise<T> {
-  const r = await withRetry(conn, () => call<T>(['db', sub, conn.id, ...(db !== undefined ? [db] : [])], reqEnv(req)))
-  dbOpened[conn.id] = true
+  const r = await withRetry(
+    conn,
+    () => call<T>(['db', sub, conn.id, ...(db !== undefined ? [db] : [])], reqEnv(req)),
+    3,
+    collectCallVias(conn, req),
+  )
+  if (!isLocalDbSubcommand(sub)) dbOpened[conn.id] = true
   return r
 }
 
 export function dbNativePlan(conn: DbConn, db: string, request: DbNativeMigrationOptions): Promise<DbNativeMigrationPlan> {
-  const executor = { ...conn, via: request.worker }
-  return withRetry(executor, () => call<DbNativeMigrationPlan>(['db', 'native-plan', conn.id, db], reqEnv({ nativeMigration: request })))
+  return withRetry(
+    conn,
+    () => call<DbNativeMigrationPlan>(['db', 'native-plan', conn.id, db], reqEnv({ nativeMigration: request })),
+    3,
+    collectNativePlanVias(conn, request),
+  )
 }
 
 // 批次错误可能包含已生效的写入。保留逐句结果，不进入凭证重试。
@@ -891,7 +1523,10 @@ export function dbRun<T>(
     }
     if (!r.ok) throw new FerryError(r.error ?? '未知错误', r.detail)
     return r.data as T
-  }).then((r) => { dbOpened[conn.id] = true; return r })
+  }, 3, collectCallVias(conn, req)).then((r) => {
+    if (!isLocalDbSubcommand(sub)) dbOpened[conn.id] = true
+    return r
+  })
   return { done, cancel: () => { canceled = true; void current?.kill() } }
 }
 

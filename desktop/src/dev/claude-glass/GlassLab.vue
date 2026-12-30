@@ -202,6 +202,7 @@ body:has(.cgl) { overflow: auto; background: var(--el-bg-color-page); }
 .cgl-stage { position: relative; height: 640px; border-radius: 30px; overflow: hidden; background: #eef1f7; }
 html.dark .cgl-stage { background: #0d121c; }
 .cgl-backdrop { position: absolute; inset: 0; overflow: auto; scrollbar-width: none; }
+.cgl-backdrop::-webkit-scrollbar { display: none; }
 .cgl-overlay { position: absolute; inset: 0; pointer-events: none; }
 .cgl-overlay > *, .cgl-top > * { pointer-events: auto; }
 .cgl-top { position: absolute; top: 18px; left: 20px; right: 20px; display: flex; justify-content: space-between; align-items: center; gap: 12px; pointer-events: none; }

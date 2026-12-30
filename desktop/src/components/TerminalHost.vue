@@ -183,7 +183,7 @@ onBeforeUnmount(() => {
   right: 0;
   bottom: 0;
   z-index: 1500;
-  max-height: calc(100vh - 40px);
+  max-height: calc(100vh - var(--ferry-titlebar-h, 0px) - 40px);
   display: flex;
   flex-direction: column;
   background: var(--term-bg, #1e1e1e);
@@ -192,7 +192,7 @@ onBeforeUnmount(() => {
 }
 .term-host.full {
   left: 0;
-  top: 0;
+  top: var(--ferry-titlebar-h, 0px);
   max-height: none;
 }
 .drag {

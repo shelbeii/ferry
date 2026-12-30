@@ -51,6 +51,7 @@ interface BrowseState {
 
 async function load(path = offsets.value, nextBrowse?: BrowseState) {
   if (busy.value) return
+  if (nextBrowse?.clearCount || path !== offsets.value) stopCount()
   const seq = ++loadSeq
   busy.value = true
   error.value = ''
@@ -78,7 +79,10 @@ async function load(path = offsets.value, nextBrowse?: BrowseState) {
         filters.value = nextBrowse.filters
         sorts.value = nextBrowse.sorts
         where.value = nextBrowse.where
-        if (nextBrowse.clearCount) totalCount.value = null
+        if (nextBrowse.clearCount) {
+          stopCount()
+          totalCount.value = null
+        }
         if (nextBrowse.closePanel) panel.value = ''
       }
       result.value = data
@@ -136,6 +140,8 @@ async function countRows() {
 }
 
 function applyBrowse(nextFilters: DbFilter[], nextSorts: DbSort[], nextWhere: string) {
+  if (busy.value || refreshingSnap.value) return
+  stopCount()
   void load([0], { filters: nextFilters, sorts: nextSorts, where: nextWhere, clearCount: true, closePanel: true })
 }
 
@@ -156,12 +162,23 @@ function sortBy(col: string) {
   void load([0], { filters: filters.value, sorts: nextSorts, where: where.value })
 }
 
+function manualRefresh() {
+  if (busy.value || refreshingSnap.value) return
+  stopCount()
+  totalCount.value = null
+  void load()
+}
+
 async function refreshRemoteSnapshot() {
   if (!isRemoteSQLite.value || refreshingSnap.value) return
   refreshingSnap.value = true
   try {
     await dbCall(props.conn, 'sqlite-refresh', 'main')
+    stopLoad()
+    stopCount()
+    totalCount.value = null
     info.value = undefined
+    result.value = undefined
     ElMessage.success('已从服务器拉取最新 SQLite 快照')
     await load([0])
   } catch (err) {
@@ -184,19 +201,19 @@ function next() {
 
 onMounted(() => void load())
 onBeforeUnmount(() => { stopLoad(); stopCount() })
-defineExpose({ reload: () => load() })
+defineExpose({ reload: () => { stopCount(); totalCount.value = null; return load() } })
 </script>
 
 <template>
   <div class="browse-table">
     <div class="bar">
       <el-button-group>
-        <el-button size="small" :type="mode === 'rows' ? 'primary' : 'default'" :disabled="busy" @click="show('rows')">数据</el-button>
-        <el-button size="small" :type="mode === 'columns' ? 'primary' : 'default'" :disabled="busy" @click="show('columns')">列结构</el-button>
+        <el-button size="small" :type="mode === 'rows' ? 'primary' : 'default'" :disabled="busy || refreshingSnap" @click="show('rows')">数据</el-button>
+        <el-button size="small" :type="mode === 'columns' ? 'primary' : 'default'" :disabled="busy || refreshingSnap" @click="show('columns')">列结构</el-button>
       </el-button-group>
-      <el-button size="small" :loading="busy" @click="load()">刷新</el-button>
+      <el-button size="small" :loading="busy" :disabled="refreshingSnap" @click="manualRefresh">刷新</el-button>
       <el-button v-if="busy" size="small" type="warning" plain @click="stopLoad">停止</el-button>
-      <el-button v-if="isRemoteSQLite" size="small" :icon="Refresh" :loading="refreshingSnap" @click="refreshRemoteSnapshot">刷新远端快照</el-button>
+      <el-button v-if="isRemoteSQLite" size="small" :icon="Refresh" :loading="refreshingSnap" :disabled="busy" @click="refreshRemoteSnapshot">刷新远端快照</el-button>
       <DbFilterBar
         v-if="canFilter && mode === 'rows'"
         v-model:panel="panel"
@@ -204,6 +221,7 @@ defineExpose({ reload: () => load() })
         :filters="filters"
         :sorts="sorts"
         :where="where"
+        :disabled="busy || refreshingSnap"
         @apply="applyBrowse"
       />
       <el-button size="small" :disabled="!result?.sql" @click="result?.sql && emit('query', result.sql)">在查询窗口打开</el-button>
@@ -246,13 +264,13 @@ defineExpose({ reload: () => load() })
       </div>
     </div>
     <div v-if="mode === 'rows' && result" class="bar paging">
-      <el-button size="small" :disabled="busy || offsets.length <= 1" @click="load(offsets.slice(0, -1))">上一页</el-button>
+      <el-button size="small" :disabled="busy || refreshingSnap || offsets.length <= 1" @click="load(offsets.slice(0, -1))">上一页</el-button>
       <span>第 {{ offsets.length }} 页 · {{ result.rows?.length ?? 0 }} 行</span>
-      <el-button size="small" :disabled="busy || !result.more" @click="next">下一页</el-button>
+      <el-button size="small" :disabled="busy || refreshingSnap || !result.more" @click="next">下一页</el-button>
       <template v-if="canFilter">
         <span class="sep">·</span>
         <span v-if="totalCount !== null">共 {{ totalCount.toLocaleString() }} 行</span>
-        <el-button v-else link size="small" :loading="counting" @click="countRows">统计总行数</el-button>
+        <el-button v-else link size="small" :loading="counting" :disabled="busy || refreshingSnap" @click="countRows">统计总行数</el-button>
         <el-button v-if="counting" link size="small" type="warning" @click="stopCount">停止</el-button>
       </template>
     </div>

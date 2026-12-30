@@ -64,6 +64,8 @@ async function load(force = false) {
   }
 }
 watch(() => [props.conn.id, props.db, props.schema, props.what], () => {
+  all.value = []
+  error.value = ''
   selected.value = ''
   filter.value = ''
   sort.value = { col: props.what === 'backup' ? 'modified' : 'name', desc: props.what === 'backup' }
@@ -175,7 +177,7 @@ function sortBy(k: string) {
   sort.value = sort.value.col === k ? { col: k, desc: !sort.value.desc } : { col: k, desc: false }
 }
 
-const current = computed(() => all.value.find((x) => x.key === selected.value) ?? null)
+const current = computed(() => (loading.value ? null : all.value.find((x) => x.key === selected.value) ?? null))
 
 const countText = computed(() => {
   const n = all.value.length
@@ -235,18 +237,26 @@ function cellTip(it: DbObjItem, k: string): string {
 const icons: Record<DbObjItem['kind'], Component> = { table: Grid, view: View, func: Grid, trigger: Grid, query: Document, backup: Box }
 
 function pick(it: DbObjItem) {
+  if (loading.value) return
   selected.value = it.key
 }
+function openItem(it: DbObjItem) {
+  if (loading.value) return
+  emit('open', it)
+}
 function onContext(e: MouseEvent, it: DbObjItem) {
+  if (loading.value) return
   pick(it)
   emit('context', e, it)
 }
 function act(k: string) {
-  if (current.value) emit('action', k, current.value)
+  if (loading.value || !current.value) return
+  emit('action', k, current.value)
 }
 
 // ↑↓ 换选中的行，回车打开
 async function onKey(e: KeyboardEvent) {
+  if (loading.value) return
   if (e.key === 'Enter' && current.value) {
     e.preventDefault()
     emit('open', current.value)
@@ -344,7 +354,7 @@ defineExpose({ reload: () => load(true) })
       <el-input v-model="filter" size="small" :prefix-icon="Search" :placeholder="what === 'query' ? '按名称、内容筛选' : what === 'backup' ? '按名称筛选' : what === 'trigger' ? '按名称、表名或定义筛选' : '按名称、注释筛选'" clearable class="filter" />
     </div>
     <el-alert v-if="error" type="error" :closable="false" :title="error" class="err" />
-    <div ref="body" v-loading="loading && !all.length" class="box" tabindex="0" @keydown="onKey">
+    <div ref="body" v-loading="loading" class="box" tabindex="0" @keydown="onKey">
       <table>
         <colgroup>
           <col v-for="c in cols" :key="c.k" :style="{ width: c.w + 'px' }" />
@@ -364,7 +374,7 @@ defineExpose({ reload: () => load(true) })
             :key="it.key"
             :class="[it.kind, { on: it.key === selected }]"
             @mousedown="pick(it)"
-            @dblclick="emit('open', it)"
+            @dblclick="openItem(it)"
             @contextmenu.prevent="onContext($event, it)"
           >
             <td v-for="c in cols" :key="c.k" :class="{ num: c.num, muted: c.k === 'updated' || c.k === 'owner' || c.k === 'modified' || c.k === 'preview' || c.k === 'created', mono: c.k === 'preview' || c.k === 'args' || c.k === 'statement' }" :title="cellTip(it, c.k)">

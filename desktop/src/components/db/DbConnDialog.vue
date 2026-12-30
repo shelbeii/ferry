@@ -69,33 +69,74 @@ async function loadServers() {
   loadingServers.value = false
 }
 const serverOpt = computed(() => groups.value.flatMap((g) => g.options).find((o) => o.value === f.server))
-const serverTitle = computed(() => serverOpt.value?.label.replace(/（.*$/, '') ?? '')
+const serverTitle = computed(() => {
+  if (serverOpt.value) return serverOpt.value.label.replace(/（.*$/, '')
+  const origVia = shownConn.value?.via ?? shownConn.value?.from?.via
+  if (origVia && `${origVia.config}\n${origVia.target}` === f.server) {
+    return origVia.title ?? ''
+  }
+  return ''
+})
 
 // 从服务器上的软件里选
 const swLoading = ref(false)
 const swError = ref('')
 const swItems = ref<Software[] | null>(null)
+const swServer = ref('')
+let swSeq = 0
+function resetSoftware() {
+  swSeq++
+  swLoading.value = false
+  swItems.value = null
+  swError.value = ''
+  swServer.value = ''
+}
 async function loadSoftware() {
-  if (!f.server) return
-  const [config, target] = f.server.split('\n')
+  const server = f.server
+  if (!server) return
+  const [config, target] = server.split('\n')
+  const seq = ++swSeq
   swLoading.value = true
   swError.value = ''
+  swItems.value = null
+  swServer.value = server
   try {
     const r = await call<SoftwareReport>(['software', target, '-c', config])
-    swItems.value = r.items.filter(isDbSoftware)
-    if (!swItems.value.length) swError.value = '这台服务器上没找到可连接的数据库'
+    if (seq !== swSeq || f.server !== server || !open.value) return
+    const dbItems = r.items.filter(isDbSoftware)
+    if (editing.value) {
+      const targetKind = f.kind
+      const via = { config, target, title: serverTitle.value }
+      const serverName = serverTitle.value || target
+      swItems.value = dbItems.filter((sw) => connFromSoftware(sw, via, serverName)?.kind === targetKind)
+      if (!swItems.value.length) {
+        swError.value = dbItems.length
+          ? `这台服务器上没找到可用的 ${kindLabel[targetKind]} 数据库（编辑已有连接时不能切换数据库类型）`
+          : '这台服务器上没找到可连接的数据库'
+      }
+    } else {
+      swItems.value = dbItems
+      if (!swItems.value.length) swError.value = '这台服务器上没找到可连接的数据库'
+    }
   } catch (e) {
+    if (seq !== swSeq || f.server !== server || !open.value) return
     swError.value = (e as Error).message
   } finally {
-    swLoading.value = false
+    if (seq === swSeq) swLoading.value = false
   }
 }
 function pickSoftware(sw: Software) {
-  const [config, target] = f.server.split('\n')
+  const server = swServer.value || f.server
+  if (!server || server !== f.server) return
+  const [config, target] = server.split('\n')
   const c = connFromSoftware(sw, { config, target, title: serverTitle.value }, serverTitle.value || target)
   if (!c) return
-  fill(c)
-  swItems.value = null
+  if (editing.value && c.kind !== f.kind) {
+    swError.value = `编辑已有连接时不能切换数据库类型（当前为 ${kindLabel[f.kind]}）`
+    return
+  }
+  fill(editing.value ? { ...c, kind: f.kind } : c)
+  resetSoftware()
   testMsg.value = null
 }
 function swLabel(sw: Software) {
@@ -259,6 +300,7 @@ watch(() => props.conn, (c) => {
   credSeq++
   probeSeq++
   testSeq++
+  resetSoftware()
   activeTestCancel?.()
   activeTestCancel = null
   activeAutoCancel?.()
@@ -308,12 +350,13 @@ const isSQLite = computed(() => f.kind === 'sqlite')
 const isClickHouse = computed(() => f.kind === 'clickhouse')
 const isDameng = computed(() => f.kind === 'dm')
 const useAIAccount = computed(() => !isSQLite.value && f.ai && f.aiOwn)
+const useContainer = computed(() => f.via && !!f.container)
 watch(() => f.server, () => {
-  swItems.value = null
-  swError.value = ''
+  resetSoftware()
   if (!editing.value && serverOpt.value?.production) f.readOnly = true
 })
 watch(() => f.via, (v, old) => {
+  if (!v) resetSoftware()
   if (v && !groups.value.length) void loadServers()
   if (from.value && v !== old) {
     applyMode()
@@ -327,7 +370,7 @@ const autoName = computed(() => {
     const base = f.file.split(/[\\/]/).pop() || 'SQLite'
     return f.via && serverTitle.value ? `${base} · ${serverTitle.value}` : base
   }
-  const where = f.container ? `容器 ${f.container}` : `${f.host || '127.0.0.1'}:${f.port}`
+  const where = useContainer.value ? `容器 ${f.container}` : `${f.host || '127.0.0.1'}:${f.port}`
   const who = f.user ? `${f.user}@` : `${kindLabel[f.kind]} `
   return f.via && serverTitle.value ? `${who}${where} · ${serverTitle.value}` : `${who}${where}`
 })
@@ -353,14 +396,14 @@ function payload(): Partial<DbConn> {
   }
   return {
     ...common,
-    host: f.container ? '' : f.host.trim(),
+    host: useContainer.value ? '' : f.host.trim(),
     port: Number(f.port),
     user: f.user.trim(),
     database: f.database.trim() || undefined,
     authSource: isMongo.value ? f.authSource.trim() || undefined : undefined,
-    direct: isMongo.value && (f.direct || !!f.container) || undefined,
+    direct: isMongo.value && (f.direct || useContainer.value) || undefined,
     via: f.via && f.server ? { config, target, title: serverTitle.value } : null,
-    container: f.via ? f.container || undefined : undefined,
+    container: useContainer.value ? f.container : undefined,
     software: f.via ? f.software || undefined : undefined,
     aiUser: useAIAccount.value ? f.aiUser.trim() : undefined,
     tls: f.tls === 'auto' ? undefined : f.tls,
@@ -378,7 +421,7 @@ function check(): string {
     return f.file.trim() ? '' : '请选择 SQLite 文件'
   }
   if (f.via && !f.server) return '请选经哪台服务器连'
-  if (!f.container && !f.host.trim()) return '请填地址'
+  if (!useContainer.value && !f.host.trim()) return '请填地址'
   if (!f.user.trim() && !isRedis.value && (!isMongo.value || f.password)) return '请填用户名'
   if (isRedis.value && f.database.trim() && !/^(db)?\d+$/i.test(f.database.trim())) return '库编号要填数字（0、1、2……）'
   if (!(Number(f.port) > 0)) return '请填端口'
@@ -452,6 +495,7 @@ async function save() {
 function onClosed() {
   if (open.value) return
   cancelTest()
+  resetSoftware()
   autoSeq++
   activeAutoCancel?.()
   activeAutoCancel = null
@@ -462,6 +506,7 @@ function onClosed() {
 }
 onBeforeUnmount(() => {
   cancelTest()
+  resetSoftware()
   autoSeq++
   activeAutoCancel?.()
   activeAutoCancel = null
@@ -472,7 +517,7 @@ onBeforeUnmount(() => {
   <el-dialog v-model="open" :title="editing ? '修改数据库连接' : '新建数据库连接'" width="600px" append-to-body :close-on-click-modal="false" @closed="onClosed">
     <el-form label-width="96px" size="default" @submit.prevent>
       <el-form-item label="数据库">
-        <el-select v-model="f.kind" class="grow">
+        <el-select v-model="f.kind" :disabled="editing" class="grow">
           <el-option v-for="(l, k) in kindLabel" :key="k" :value="k" :label="l" />
         </el-select>
       </el-form-item>
@@ -546,7 +591,7 @@ onBeforeUnmount(() => {
         </el-form-item>
       </template>
       <el-form-item :label="f.via ? '数据库地址' : '地址'">
-        <div v-if="f.container" class="row">
+        <div v-if="useContainer" class="row">
           <span class="grow">容器 <b>{{ f.container }}</b> 里（端口没映射到服务器上，连接时查容器的地址）</span>
           <el-button link @click="f.container = ''; f.host = '127.0.0.1'">改成填地址</el-button>
         </div>
@@ -555,7 +600,7 @@ onBeforeUnmount(() => {
           <span>端口</span>
           <el-input-number v-model="f.port" :min="1" :max="65535" :controls="false" class="port" />
         </div>
-        <div v-if="f.container" class="row mt">
+        <div v-if="useContainer" class="row mt">
           <span>容器内端口</span>
           <el-input-number v-model="f.port" :min="1" :max="65535" :controls="false" class="port" />
         </div>
@@ -599,7 +644,7 @@ onBeforeUnmount(() => {
         <el-input v-model="f.authSource" placeholder="不填使用 admin" />
       </el-form-item>
       <el-form-item v-if="isMongo" label="副本集">
-        <GlassToggle :model-value="f.direct || !!f.container" :disabled="!!f.container" @update:model-value="f.direct = $event">只连填写的节点</GlassToggle>
+        <GlassToggle :model-value="f.direct || useContainer" :disabled="useContainer" @update:model-value="f.direct = $event">只连填写的节点</GlassToggle>
         <div class="note">发现副本集时，各节点地址须可从连接发起端访问。经 SSH 连接时由 SSH 服务器访问。</div>
       </el-form-item>
       </template>

@@ -2,9 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import 'element-plus'
 import type { AppSettings } from './ferry'
 
-const { rpc, setTheme, nativeTheme, syncIcon, syncFavicon, waitIcon, glassThemeChanged } = vi.hoisted(() => ({
+const { rpc, invoke, setTheme, setBackgroundColor, nativeTheme, syncIcon, syncFavicon, waitIcon, glassThemeChanged } = vi.hoisted(() => ({
   rpc: vi.fn(),
+  invoke: vi.fn(),
   setTheme: vi.fn(),
+  setBackgroundColor: vi.fn(),
   nativeTheme: vi.fn(),
   syncIcon: vi.fn(),
   syncFavicon: vi.fn(),
@@ -13,7 +15,9 @@ const { rpc, setTheme, nativeTheme, syncIcon, syncFavicon, waitIcon, glassThemeC
 }))
 vi.mock('./ferry', async original => ({ ...await original<typeof import('./ferry')>(), call: rpc }))
 vi.mock('./platform', () => ({ isTauri: true, storeGet: vi.fn() }))
-vi.mock('@tauri-apps/api/window', () => ({ getCurrentWindow: () => ({ setTheme, theme: nativeTheme }) }))
+vi.mock('@tauri-apps/api/core', () => ({ invoke }))
+vi.mock('@tauri-apps/api/window', () => ({ getCurrentWindow: () => ({ setTheme, setBackgroundColor, theme: nativeTheme }) }))
+vi.mock('@tauri-apps/api/webview', () => ({ getCurrentWebview: () => ({ setBackgroundColor }) }))
 vi.mock('./appIcon', () => ({ syncAppIcon: syncIcon, syncFavicon, waitForAppIcon: waitIcon }))
 vi.mock('./glass/runtime', () => ({
   glass: { enabled: true, transparency: 90 }, GLASS_TRANSPARENCY_DEFAULT: 90, themeChanged: glassThemeChanged,
@@ -26,7 +30,9 @@ let cache: Map<string, string>
 beforeEach(() => {
   vi.resetModules()
   rpc.mockReset()
+  invoke.mockReset().mockResolvedValue(undefined)
   setTheme.mockReset().mockResolvedValue(undefined)
+  setBackgroundColor.mockReset().mockResolvedValue(undefined)
   nativeTheme.mockReset().mockResolvedValue('light')
   syncIcon.mockReset().mockResolvedValue(undefined)
   syncFavicon.mockReset()
@@ -153,9 +159,14 @@ describe('主题初始化与系统跟随', () => {
     expect(syncIcon).toHaveBeenCalledExactlyOnceWith('dark')
     media.matches = false
     media.onchange!()
+    await waitForTheme()
     expect(dark).toBe(false)
     expect(dataset.theme).toBe('light')
     expect(syncIcon).toHaveBeenLastCalledWith('light', { debounceMs: 500 })
+    expect(invoke).toHaveBeenLastCalledWith('sync_window_chrome', {
+      captionColor: '#f2f5fa',
+      borderColor: '#cfd8e6',
+    })
     applyTheme('dark')
     await waitForTheme()
     expect(media.onchange).toBeNull()
@@ -169,6 +180,10 @@ describe('主题初始化与系统跟随', () => {
     expect(dark).toBe(true)
     expect(dataset.theme).toBe('obsidian')
     expect(setTheme).toHaveBeenLastCalledWith('dark')
+    expect(invoke).toHaveBeenLastCalledWith('sync_window_chrome', {
+      captionColor: '#050507',
+      borderColor: '#222631',
+    })
     expect(syncFavicon).toHaveBeenLastCalledWith('obsidian')
     expect(syncIcon).not.toHaveBeenCalled()
 
@@ -212,6 +227,10 @@ describe('主题初始化与系统跟随', () => {
     expect(dark).toBe(true)
     expect(dataset.theme).toBe('dimmed-sage')
     expect(setTheme).toHaveBeenCalledTimes(1)
+    expect(invoke).toHaveBeenLastCalledWith('sync_window_chrome', {
+      captionColor: '#1b2326',
+      borderColor: '#36464c',
+    })
     expect(syncIcon).toHaveBeenLastCalledWith('dimmed-sage')
     expect(glassThemeChanged).toHaveBeenCalledTimes(2)
 
@@ -220,6 +239,10 @@ describe('主题初始化与系统跟随', () => {
     expect(dark).toBe(true)
     expect(dataset.theme).toBe('obsidian')
     expect(setTheme).toHaveBeenCalledTimes(1)
+    expect(invoke).toHaveBeenLastCalledWith('sync_window_chrome', {
+      captionColor: '#050507',
+      borderColor: '#222631',
+    })
     expect(syncIcon).toHaveBeenLastCalledWith('obsidian')
     expect(glassThemeChanged).toHaveBeenCalledTimes(3)
   })

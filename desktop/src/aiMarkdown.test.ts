@@ -11,11 +11,18 @@ describe('AI Markdown 渲染与代码块复制头', () => {
     expect(html).toContain('&lt;script&gt;alert(1)&lt;/script&gt;')
   })
 
-  it('未标注语言的代码块回退为 text，禁止 javascript: 链接，仅放行 http(s) 链接，表格套横向滚动容器', () => {
-    const html = renderMarkdown('```\nplain\n```\n\n[xss](javascript:alert(1)) [ok](https://example.com)\n\n| A | B |\n| - | - |\n| 1 | 2 |')
+  it('B233: 未标注语言的代码块回退为 text，禁止 javascript: 链接，外部链接去除原生 href 改用 data-external-href 与 draggable=false，表格套横向滚动容器', () => {
+    const html = renderMarkdown(
+      '```\nplain\n```\n\n[xss](javascript:alert(1)) [ok](https://example.com) https://ops.example.com/health\n\n| A | B |\n| - | - |\n| 1 | 2 |',
+    )
     expect(html).toContain('<span class="code-lang">text</span>')
+    expect(html).not.toMatch(/\shref=/)
     expect(html).not.toContain('href="javascript:')
-    expect(html).toContain('<a href="https://example.com">ok</a>')
+    expect(html).not.toContain('data-external-href="javascript:')
+    expect(html).toContain('data-external-href="https://example.com"')
+    expect(html).toContain('data-external-href="https://ops.example.com/health"')
+    expect(html).toContain('draggable="false"')
+    expect(html).toContain('role="link"')
     expect(html).toContain('<div class="table-wrap"><table>')
   })
 

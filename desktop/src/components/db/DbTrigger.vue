@@ -9,6 +9,7 @@ import {
   buildTriggerTemplate,
   confirmSql,
   dbCall,
+  matchSavedTrigger,
   parseTriggerHead,
   type DbConn,
   type DbResult,
@@ -51,7 +52,7 @@ const isDark = () => document.documentElement.classList.contains('dark')
 let observer: MutationObserver | null = null
 
 // 新建时的快捷模板配置栏
-const tplHead = props.template ? parseTriggerHead(props.template) : null
+const tplHead = props.template ? parseTriggerHead(props.template, props.conn.kind) : null
 const tplName = ref(props.trigger?.name ?? tplHead?.name ?? (props.table ? `trg_${props.table}_before_insert` : 'trg_new'))
 const tplTable = ref(props.trigger?.table ?? tplHead?.table ?? props.table ?? '')
 const tplTiming = ref<'BEFORE' | 'AFTER' | 'INSTEAD OF'>('BEFORE')
@@ -121,7 +122,7 @@ async function save() {
   if (ro.value || saving.value) return
   const sql = text.value.trim()
   if (!sql) return
-  const head = parseTriggerHead(sql)
+  const head = parseTriggerHead(sql, props.conn.kind)
   if (!head) {
     void ElMessageBox.alert('这里只能写建触发器的语句（CREATE TRIGGER …）。', '没有保存', { type: 'warning' })
     return
@@ -154,14 +155,15 @@ async function save() {
       schema: isPg.value ? targetSchema : undefined,
       table: targetTable || undefined,
     })
-    const found = r.triggers.find(
-      (x) =>
-        x.name === head.name &&
-        (!targetTable || x.table === targetTable) &&
-        (!isPg.value || !targetSchema || x.schema === targetSchema),
-    )
+    const found = matchSavedTrigger(r.triggers ?? [], {
+      kind: props.conn.kind,
+      head,
+      targetSchema,
+      targetTable: targetTable || undefined,
+    })
     if (found) current.value = found
-    if (text.value.trim() === sql) await load()
+    const renamed = !!old && (head.name !== old.name || (!!targetTable && targetTable !== old.table) || (isPg.value && !!targetSchema && targetSchema !== (old.schema || 'public')))
+    if (text.value.trim() === sql && (found || !renamed)) await load()
     emit('saved', current.value ?? null)
   } catch (e) {
     void ElMessageBox.alert((e as Error).message, '没有保存', { type: 'error' })

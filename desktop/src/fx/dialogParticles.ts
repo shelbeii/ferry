@@ -179,11 +179,34 @@ function pickPalette(): { colors: [number, number, number][]; maxAlpha: number }
   return { colors: particles.colors.map(n => parseColor(sc, n)), maxAlpha: particles.maxAlpha }
 }
 
-// 窗口在布局里的位置：打开动画里窗口带着缩放，按布局尺寸换回来
-function layoutRect(el: HTMLElement): DOMRect {
+function parseOriginRatio(token: string | undefined, size: number): number {
+  if (!token) return 0.5
+  if (token.endsWith('%')) {
+    const pct = parseFloat(token)
+    return Number.isFinite(pct) ? pct / 100 : 0.5
+  }
+  if (token.endsWith('px') && size > 0) {
+    const px = parseFloat(token)
+    return Number.isFinite(px) ? px / size : 0.5
+  }
+  if (token === 'left' || token === 'top') return 0
+  if (token === 'right' || token === 'bottom') return 1
+  return 0.5
+}
+
+// 窗口在布局里的位置：无 transform 时保留精确亚像素包围盒；存在缩放时按真实 transform-origin 换算回布局坐标
+export function layoutRect(el: HTMLElement): DOMRect {
   const b = el.getBoundingClientRect()
-  const w = el.offsetWidth || b.width, h = el.offsetHeight || b.height
-  return new DOMRect(b.left + b.width / 2 - w / 2, b.top + b.height / 2 - h / 2, w, h)
+  const cs = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null
+  if (!cs || !cs.transform || cs.transform === 'none') {
+    return new DOMRect(b.left, b.top, b.width, b.height)
+  }
+  const w = el.offsetWidth || b.width
+  const h = el.offsetHeight || b.height
+  const parts = cs.transformOrigin?.trim().split(/\s+/)
+  const rx = parseOriginRatio(parts?.[0], w)
+  const ry = parseOriginRatio(parts?.[1], h)
+  return new DOMRect(b.left + rx * (b.width - w), b.top + ry * (b.height - h), w, h)
 }
 
 // 打开时窗口内容加载后高度会变：动画期间每帧看一下窗口的位置，变了就发过去（主线程卡住的那几帧粒子按上次的位置继续）。

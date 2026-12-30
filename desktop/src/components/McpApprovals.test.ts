@@ -52,10 +52,10 @@ const { default: SecretDialog } = await import('./SecretDialog.vue')
 const { default: ContinueDialog } = await import('./ContinueDialog.vue')
 
 vi.stubGlobal('window', {
-  setTimeout: globalThis.setTimeout.bind(globalThis),
-  clearTimeout: globalThis.clearTimeout.bind(globalThis),
-  setInterval: globalThis.setInterval.bind(globalThis),
-  clearInterval: globalThis.clearInterval.bind(globalThis),
+  setTimeout: (...args: Parameters<typeof setTimeout>) => globalThis.setTimeout(...args),
+  clearTimeout: (...args: Parameters<typeof clearTimeout>) => globalThis.clearTimeout(...args),
+  setInterval: (...args: Parameters<typeof setInterval>) => globalThis.setInterval(...args),
+  clearInterval: (...args: Parameters<typeof clearInterval>) => globalThis.clearInterval(...args),
 })
 
 const findDialog = (root: ReturnType<typeof node>) =>
@@ -95,8 +95,20 @@ function mountComponent(comp: unknown, props: Record<string, unknown> = {}) {
     },
   })
   app.component('ElDropdown', {
-    setup(_p: Record<string, unknown>, { slots }: SetupContext) {
-      return () => h('div', { class: 'el-dropdown' }, [slots.default?.(), slots.dropdown?.()])
+    props: ['disabled', 'splitButton'],
+    emits: ['click', 'command'],
+    setup(p: { disabled?: boolean }, { slots, emit }: SetupContext) {
+      return () =>
+        h(
+          'div',
+          {
+            class: 'el-dropdown',
+            disabled: p.disabled,
+            onClick: (e: unknown) => emit('click', e),
+            onCommand: (cmd: unknown) => emit('command', cmd),
+          },
+          [slots.default?.(), slots.dropdown?.()],
+        )
     },
   })
   app.component('ElDropdownMenu', stubSlot('div', 'el-dropdown-menu'))
@@ -341,6 +353,271 @@ describe('McpApprovals 与认证弹窗暂时收起体验', () => {
       await expect(pending).resolves.toBe(true)
       await nextTick()
       expect(hasDockPrompts.value).toBe(false)
+    } finally {
+      app.unmount()
+    }
+  })
+
+  it('B007: 拉黑会话后立即清空同会话其余排队请求（含 deploy 与 secret），不误弹也不调 ai-secret，并保留其他会话', async () => {
+    vi.useFakeTimers()
+    let emitLine!: (l: FerryLine) => void
+    spawn.mockImplementation((_args: string[], cb: (l: FerryLine) => void) => {
+      emitLine = cb
+      return { done: new Promise<FerryResult<unknown>>(() => {}), kill: vi.fn(async () => {}) }
+    })
+    callMock.mockResolvedValue({})
+
+    const { root, app } = mountComponent(McpApprovals)
+    try {
+      await nextTick()
+      const nowIso = new Date().toISOString()
+      const expIso = new Date(Date.now() + 5 * 60_000).toISOString()
+
+      // 同一异常会话 sess-bad 并发排队 3 条请求（deploy + deploy + secret），另一正常会话 sess-ok 排队 1 条
+      emitLine({
+        kind: 'mcp-request',
+        id: 'req-bad-1',
+        time: nowIso,
+        expiresAt: expIso,
+        session: 'sess-bad',
+        client: 'Cursor',
+        action: 'restart',
+        project: 'mall',
+        config: 'D:/mall/ferry.yaml',
+        target: 'test-1',
+        host: '10.0.0.1',
+        apps: ['api'],
+        reason: '请求1',
+      } as unknown as FerryLine)
+      emitLine({
+        kind: 'mcp-request',
+        id: 'req-bad-2',
+        time: nowIso,
+        expiresAt: expIso,
+        session: 'sess-bad',
+        client: 'Cursor',
+        action: 'deploy',
+        project: 'mall',
+        config: 'D:/mall/ferry.yaml',
+        target: 'test-1',
+        host: '10.0.0.1',
+        apps: ['web'],
+        reason: '请求2',
+      } as unknown as FerryLine)
+      emitLine({
+        kind: 'mcp-request',
+        id: 'req-bad-3',
+        time: nowIso,
+        expiresAt: expIso,
+        session: 'sess-bad',
+        client: 'Cursor',
+        action: 'secret',
+        project: 'mall',
+        config: 'D:/mall/ferry.yaml',
+        target: 'test-1',
+        host: '10.0.0.1',
+        fields: [{ name: 'db_pw', label: '数据库密码', kind: 'password' }],
+        reason: '请求3填密',
+      } as unknown as FerryLine)
+      emitLine({
+        kind: 'mcp-request',
+        id: 'req-ok-1',
+        time: nowIso,
+        expiresAt: expIso,
+        session: 'sess-ok',
+        client: 'Claude Code',
+        action: 'restart',
+        project: 'mall',
+        config: 'D:/mall/ferry.yaml',
+        target: 'test-2',
+        host: '10.0.0.2',
+        apps: ['worker'],
+        reason: '其他正常会话请求',
+      } as unknown as FerryLine)
+      await nextTick()
+
+      // 队列总数应为 4，当前展示 req-bad-1
+      expect(text(root)).toContain('1/4')
+      expect(text(root)).toContain('请求1')
+
+      // 点击「拒绝，并且这次连接不再接受改动请求」
+      const rejectDropdown = all(root).find(
+        (n) => String(n.props.class ?? '').includes('el-dropdown') && text(n).includes('拒绝，并且这次连接不再接受改动请求'),
+      )
+      expect(rejectDropdown).toBeTruthy()
+      ;(rejectDropdown!.props.onCommand as (cmd: string) => void)('block')
+      for (let i = 0; i < 6; i++) await Promise.resolve()
+      await nextTick()
+
+      // 1. 首条请求带 --block 发给后端
+      expect(callMock).toHaveBeenCalledWith(
+        expect.arrayContaining(['mcp-decide', 'req-bad-1', 'reject', '--block']),
+      )
+      // 2. 同会话的 req-bad-2（deploy）与 req-bad-3（secret）已被立即清除，直接切到 sess-ok 的 req-ok-1
+      const rendered = text(root)
+      expect(rendered).toContain('其他正常会话请求')
+      expect(rendered).not.toContain('请求2')
+      expect(rendered).not.toContain('请求3填密')
+      expect(rendered).not.toContain('数据库密码')
+      expect(callMock).not.toHaveBeenCalledWith(expect.arrayContaining(['ai-secret']), expect.anything())
+      expect(callMock).not.toHaveBeenCalledWith(expect.arrayContaining(['approve']))
+
+      // 3. 之后同一已拉黑会话再来新 secret 请求，应直接自动拒绝且绝不入队、不调用 ai-secret
+      callMock.mockClear()
+      emitLine({
+        kind: 'mcp-request',
+        id: 'req-bad-4',
+        time: nowIso,
+        expiresAt: expIso,
+        session: 'sess-bad',
+        client: 'Cursor',
+        action: 'secret',
+        project: 'mall',
+        config: 'D:/mall/ferry.yaml',
+        target: 'test-1',
+        host: '10.0.0.1',
+        fields: [{ name: 'api_key', label: '接口密钥', kind: 'password' }],
+        reason: '拉黑后再次填密',
+      } as unknown as FerryLine)
+      await nextTick()
+      expect(callMock).toHaveBeenCalledWith(expect.arrayContaining(['mcp-decide', 'req-bad-4', 'reject']))
+      expect(callMock).not.toHaveBeenCalledWith(expect.arrayContaining(['ai-secret']), expect.anything())
+      expect(text(root)).toContain('其他正常会话请求')
+      expect(text(root)).not.toContain('拉黑后再次填密')
+
+      // 4. 等切条防误触守卫过期后，正常会话 sess-ok 仍可正常批准
+      vi.advanceTimersByTime(600)
+      await nextTick()
+      callMock.mockClear()
+      const approveBtn = all(root).find((n) => n.tag === 'button' && text(n).trim() === '同意执行')
+      expect(approveBtn).toBeTruthy()
+      ;(approveBtn!.props.onClick as () => void)()
+      for (let i = 0; i < 6; i++) await Promise.resolve()
+      await nextTick()
+      expect(callMock).toHaveBeenCalledWith(expect.arrayContaining(['mcp-decide', 'req-ok-1', 'approve']))
+    } finally {
+      vi.useRealTimers()
+      app.unmount()
+    }
+  })
+
+  it('B007: 拉黑时若首条请求恰已过期失败，用同会话排队项把 --block 可靠送达后端', async () => {
+    let emitLine!: (l: FerryLine) => void
+    spawn.mockImplementation((_args: string[], cb: (l: FerryLine) => void) => {
+      emitLine = cb
+      return { done: new Promise<FerryResult<unknown>>(() => {}), kill: vi.fn(async () => {}) }
+    })
+    callMock
+      .mockRejectedValueOnce(new Error('这个请求已经结束了'))
+      .mockResolvedValueOnce({})
+
+    const { root, app } = mountComponent(McpApprovals)
+    try {
+      await nextTick()
+      const nowIso = new Date().toISOString()
+      const expIso = new Date(Date.now() + 5 * 60_000).toISOString()
+      emitLine({
+        kind: 'mcp-request',
+        id: 'req-exp-1',
+        time: nowIso,
+        expiresAt: expIso,
+        session: 'sess-race',
+        client: 'Cursor',
+        action: 'restart',
+        project: 'mall',
+        config: 'D:/mall/ferry.yaml',
+        target: 'test-1',
+        host: '10.0.0.1',
+        apps: ['api'],
+      } as unknown as FerryLine)
+      emitLine({
+        kind: 'mcp-request',
+        id: 'req-exp-2',
+        time: nowIso,
+        expiresAt: expIso,
+        session: 'sess-race',
+        client: 'Cursor',
+        action: 'restart',
+        project: 'mall',
+        config: 'D:/mall/ferry.yaml',
+        target: 'test-1',
+        host: '10.0.0.1',
+        apps: ['web'],
+      } as unknown as FerryLine)
+      await nextTick()
+
+      const rejectDropdown = all(root).find(
+        (n) => String(n.props.class ?? '').includes('el-dropdown') && text(n).includes('拒绝，并且这次连接不再接受改动请求'),
+      )!
+      ;(rejectDropdown.props.onCommand as (cmd: string) => void)('block')
+      for (let i = 0; i < 8; i++) await Promise.resolve()
+      await nextTick()
+
+      expect(callMock).toHaveBeenCalledWith(expect.arrayContaining(['mcp-decide', 'req-exp-1', 'reject', '--block']))
+      expect(callMock).toHaveBeenCalledWith(expect.arrayContaining(['mcp-decide', 'req-exp-2', 'reject', '--block']))
+      expect(findDialog(root).props['data-open']).toBe('false')
+    } finally {
+      app.unmount()
+    }
+  })
+
+  it('B009: 批量改数据库审批弹窗按后端 dbEstimate/dbEstimateMax 契约展示逐库估算与 >=1000 行高危标红', async () => {
+    let emitLine!: (l: FerryLine) => void
+    spawn.mockImplementation((_args: string[], cb: (l: FerryLine) => void) => {
+      emitLine = cb
+      return { done: new Promise<FerryResult<unknown>>(() => {}), kill: vi.fn(async () => {}) }
+    })
+
+    const { root, app } = mountComponent(McpApprovals)
+    try {
+      await nextTick()
+      // 使用与 Go approve.DBTarget 序列化完全一致的 JSON 字段名（dbEstimate / dbEstimateMax）
+      emitLine({
+        kind: 'mcp-request',
+        id: 'req-batch-b009',
+        time: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 5 * 60_000).toISOString(),
+        session: 'sess-db',
+        client: 'Cursor',
+        action: 'db-exec',
+        dbKind: 'mysql',
+        onFailure: 'stop',
+        dbEstimate: '订单库A：约 12 行；订单库B：约 2500 行',
+        dbEstimateMax: 2500,
+        stmts: ['UPDATE orders SET state = 1 WHERE tenant_id = 7'],
+        dbTargets: [
+          {
+            db: 'm1',
+            dbName: '订单库A',
+            dbKind: 'mysql',
+            database: 'orders_a',
+            target: 'test-1',
+            host: '10.0.0.1',
+            dbEstimate: '约 12 行',
+            dbEstimateMax: 12,
+          },
+          {
+            db: 'm2',
+            dbName: '订单库B',
+            dbKind: 'mysql',
+            database: 'orders_b',
+            target: 'test-2',
+            host: '10.0.0.2',
+            dbEstimate: '约 2500 行',
+            dbEstimateMax: 2500,
+          },
+        ],
+        detail: ['批量执行 2 个 MySQL 库', 'UPDATE orders SET state = 1 WHERE tenant_id = 7;'],
+        reason: '批量修复租户订单状态',
+      } as unknown as FerryLine)
+      await nextTick()
+
+      const estSpans = all(root).filter((n) => String(n.props.class ?? '').includes('db-target-est'))
+      expect(estSpans).toHaveLength(2)
+      expect(text(estSpans[0])).toBe('约 12 行')
+      expect(String(estSpans[0].props.class ?? '')).not.toContain('big-rows')
+      expect(text(estSpans[1])).toBe('约 2500 行')
+      expect(String(estSpans[1].props.class ?? '')).toContain('big-rows')
     } finally {
       app.unmount()
     }

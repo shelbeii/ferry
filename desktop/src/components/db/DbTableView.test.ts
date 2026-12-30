@@ -15,6 +15,8 @@ const gridSpy = vi.hoisted(() => ({
   props: {} as Record<string, unknown>,
   emitSort: null as ((col: string) => void) | null,
   emitEdit: null as ((r: number, c: number, v: string | null) => void) | null,
+  emitEditAdded: null as ((r: number, c: number, v: string | null | undefined) => void) | null,
+  clearCalls: 0,
   selected: [] as number[],
 }))
 
@@ -26,7 +28,8 @@ vi.mock('./DbGrid.vue', () => ({
       gridSpy.props = props
       gridSpy.emitSort = (col: string) => emit('sort', col)
       gridSpy.emitEdit = (r: number, c: number, v: string | null) => emit('edit', r, c, v)
-      expose({ clearSelection: () => { gridSpy.selected = [] }, selectedRows: () => gridSpy.selected })
+      gridSpy.emitEditAdded = (r: number, c: number, v: string | null | undefined) => emit('edit-added', r, c, v)
+      expose({ clearSelection: () => { gridSpy.clearCalls++; gridSpy.selected = [] }, selectedRows: () => gridSpy.selected })
       return () => h('db-grid', { editable: props.editable, offset: props.offset })
     },
   },
@@ -414,5 +417,28 @@ describe('DbTableView 交互一致性（F15 / F16 / F17 / F07）', () => {
     await nextTick()
     expect(gridSpy.props.offset).toBe(0)
     expect(page.text()).toContain('第 1–2 行')
+  })
+
+  it('B222: 撤销改动时清理表格选区，越界 editAdded 事件安全忽略不抛异常', async () => {
+    vi.mocked(ferry).mockImplementation((args) => {
+      if (args[1] === 'table') return { done: Promise.resolve({ ok: true, data: sampleInfo }), kill: vi.fn() }
+      return { done: Promise.resolve({ ok: true, data: sampleRows }), kill: vi.fn() }
+    })
+
+    const page = mountTable()
+    await vi.waitFor(() => expect(page.text()).toContain('第 1–2 行'))
+
+    page.click('加一行')
+    await nextTick()
+    expect(page.text()).toContain('1 处改动没保存')
+
+    const beforeClears = gridSpy.clearCalls
+    page.click('撤销改动')
+    await nextTick()
+    expect(gridSpy.clearCalls).toBeGreaterThan(beforeClears)
+
+    // 越界索引（-1 与已删除的 0）均安全忽略不抛 TypeError
+    expect(() => gridSpy.emitEditAdded!(0, 0, 'x')).not.toThrow()
+    expect(() => gridSpy.emitEditAdded!(-1, 0, 'y')).not.toThrow()
   })
 })

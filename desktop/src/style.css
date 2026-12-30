@@ -307,19 +307,19 @@ html.dark {
   display: flex;
   flex-direction: column;
   max-width: calc(100vw - 40px);
-  max-height: calc(100dvh - var(--el-dialog-margin-top) - 24px);
+  max-height: calc(100dvh - var(--ferry-titlebar-h, 0px) - var(--el-dialog-margin-top) - 24px);
   margin-bottom: 24px;
   padding: 0;
 }
-.el-dialog.is-align-center { max-height: calc(100dvh - 48px); }
-.el-dialog.is-fullscreen { max-width: 100vw; max-height: 100dvh; border-radius: 0; }
+.el-dialog.is-align-center { max-height: calc(100dvh - var(--ferry-titlebar-h, 0px) - 48px); }
+.el-dialog.is-fullscreen { max-width: 100vw; max-height: calc(100dvh - var(--ferry-titlebar-h, 0px)); border-radius: 0; }
 .el-message-box {
   --el-messagebox-width: 520px;
   display: inline-flex;
   flex-direction: column;
   width: var(--el-messagebox-width);
   max-width: calc(100vw - 40px);
-  max-height: calc(100dvh - 48px);
+  max-height: calc(100dvh - var(--ferry-titlebar-h, 0px) - 48px);
   padding: 0;
 }
 .el-drawer.rtl { border-radius: var(--ferry-overlay-radius) 0 0 var(--ferry-overlay-radius); }
@@ -646,7 +646,36 @@ html.cg-on .el-popover { line-height: 1.7; overflow-wrap: anywhere; }
 }
 .el-alert { border-radius: 9px; }
 .el-empty__description p { max-width: 360px; line-height: 1.8; }
-* { scrollbar-width: thin; scrollbar-color: var(--el-border-color) transparent; }
+/* 全局细滚动条（横纵统一为原先一半宽度：5px 轨道 / 3px 胶囊滑块，与侧栏保持一致） */
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--el-border-color) padding-box;
+  border: 1px solid transparent;
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background-color: var(--el-text-color-placeholder);
+}
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+@supports not selector(::-webkit-scrollbar) {
+  * { scrollbar-width: thin; scrollbar-color: var(--el-border-color) transparent; }
+}
+/* Element Plus 表格、下拉框等 <el-scrollbar> 组件（默认 6px 减半为 3px，与全局 3px 滑块视觉等宽） */
+.el-scrollbar__bar.is-vertical { width: 3px; }
+.el-scrollbar__bar.is-horizontal { height: 3px; }
+/* 内置终端 xterm.js 自定义滚动条（默认 14px 收细为 5px 轨道 / 3px 胶囊滑块） */
+.xterm .xterm-scrollable-element > .scrollbar.vertical { width: 5px !important; }
+.xterm .xterm-scrollable-element > .scrollbar.vertical > .slider { width: 3px !important; left: 1px !important; border-radius: 999px; }
+.xterm .xterm-scrollable-element > .scrollbar.horizontal { height: 5px !important; }
+.xterm .xterm-scrollable-element > .scrollbar.horizontal > .slider { height: 3px !important; top: 1px !important; border-radius: 999px; }
 /* 全局动态数字等宽对齐：秒表、进度百分比、速率、徽标与用量跳动时两侧排版零抖动 */
 :is(.el-progress__text, .el-badge__content, .live-sub, .live-time, .log-summary, .log-notice, .loading-sub, .ai-drawer :is(.tool-dur, .tool-group-head, .usage, .usage-inline, .total, .thinking), .tunnel-card-top .small) {
   font-variant-numeric: tabular-nums;
@@ -758,6 +787,43 @@ html.cg-on .el-message .el-message__content { color: var(--el-text-color-primary
 html.cg-on .el-message .el-message__badge { display: none; }
 /* 顶部悬浮待处理胶囊（PendingPromptDock）展开时，ElMessage 向下错开避免互相重叠 */
 html.ferry-dock-open .el-message { margin-top: 44px; }
+/* 自绘一体化窗口栏适配：
+   - Windows / Linux：左图标栏与侧栏直达顶部，遮罩铺满全窗避免左上出现亮边断层，
+     抽屉、弹窗、确认框、消息条从顶部窗口栏下方起始，避免遮挡或重叠窗口控制按钮；
+   - macOS：顶部为 36px 红绿灯统一顶栏，所有弹层统一从顶栏下方起始。 */
+html.ferry-custom-titlebar:not(.ferry-titlebar-mac) .el-drawer.rtl,
+html.ferry-custom-titlebar:not(.ferry-titlebar-mac) .el-drawer.ltr {
+  top: var(--ferry-titlebar-h);
+  height: calc(100% - var(--ferry-titlebar-h));
+}
+html.ferry-custom-titlebar:not(.ferry-titlebar-mac) .el-dialog:not(.is-align-center, .is-fullscreen) {
+  margin-top: max(var(--el-dialog-margin-top, 8vh), calc(var(--ferry-titlebar-h) + 8px));
+}
+html.ferry-custom-titlebar:not(.ferry-titlebar-mac) .el-dialog.is-fullscreen {
+  margin-top: var(--ferry-titlebar-h);
+  height: calc(100dvh - var(--ferry-titlebar-h));
+}
+html.ferry-custom-titlebar:not(.ferry-titlebar-mac) .is-message-box .el-overlay-message-box {
+  padding-top: calc(var(--ferry-titlebar-h) + 16px);
+}
+html.ferry-custom-titlebar.ferry-titlebar-mac .el-overlay {
+  top: var(--ferry-titlebar-h);
+  height: calc(100% - var(--ferry-titlebar-h));
+}
+html.ferry-custom-titlebar.ferry-titlebar-mac .el-overlay-dialog,
+html.ferry-custom-titlebar.ferry-titlebar-mac .is-message-box .el-overlay-message-box,
+html.ferry-custom-titlebar.ferry-titlebar-mac .el-overlay.ferry-fx-mask::before {
+  top: var(--ferry-titlebar-h);
+}
+html.ferry-custom-titlebar .el-message {
+  margin-top: var(--ferry-titlebar-h);
+}
+html.ferry-custom-titlebar.ferry-dock-open .el-message {
+  margin-top: calc(var(--ferry-titlebar-h) + 44px);
+}
+html.ferry-custom-titlebar .el-notification {
+  margin-top: var(--ferry-titlebar-h);
+}
 html.cg-on .el-message-fade-enter-from,
 html.cg-on .el-message-fade-leave-to { opacity: 0; transform: translate(-50%, -14px) scale(.86); }
 html.dark.cg-on .el-message {
@@ -816,6 +882,8 @@ html.cg-on .el-picker__popper :is(.el-picker-panel__sidebar, .el-picker-panel__f
 html.cg-on .el-select-dropdown__list,
 html.cg-on .el-dropdown__popper .el-dropdown-menu,
 html.cg-on .db-grid-menu { padding: 6px; }
+/* 窄视口或长文案下保持下拉菜单图标 1:1 尺寸，避免 flex 收缩导致图标错位 */
+.el-dropdown-menu__item > .el-icon { flex-shrink: 0; }
 html.cg-on :is(.el-select-dropdown__item, .el-dropdown-menu__item, .el-autocomplete-suggestion li, .cg-menu-item, .db-grid-menu li) { border-radius: 9px; }
 html.cg-on .db-grid-menu li.sep:not(:first-of-type) {
   margin-top: 9px;
@@ -874,34 +942,31 @@ html.dark .cg-menu-pill {
     0 4px 14px -6px rgb(0 0 0 / .6),
     0 0 0 .5px rgb(255 255 255 / .1);
 }
-/* 打开：按 Popper 真实锚点方位弹出、略带回弹；收起快一些、不回弹 */
-.el-popper[data-popper-placement^="bottom"] { transform-origin: center top; }
-.el-popper[data-popper-placement="bottom-start"] { transform-origin: left top; }
-.el-popper[data-popper-placement="bottom-end"] { transform-origin: right top; }
-.el-popper[data-popper-placement^="top"] { transform-origin: center bottom; }
-.el-popper[data-popper-placement="top-start"] { transform-origin: left bottom; }
-.el-popper[data-popper-placement="top-end"] { transform-origin: right bottom; }
-.el-popper[data-popper-placement^="right"] { transform-origin: left center; }
-.el-popper[data-popper-placement^="left"] { transform-origin: right center; }
-html.cg-on :is(.el-select__popper, .el-dropdown__popper, .el-autocomplete__popper, .el-picker__popper, .cg-menu-popover, .db-grid-menu).el-zoom-in-top-enter-active {
-  transition: opacity .16s ease-out, transform .38s cubic-bezier(.22, 1, .36, 1);
+/* 下拉框、下拉菜单、日期选择、参数浮层与右键菜单的统一开关过渡（覆盖 Element Plus 默认的 scaleY(0)/scaleY(1) 及异步样式分包）：
+   在任意系统与缩放档位（100%–200%+ / 跨屏多 DPI）下均不使用 transform 缩放或位移动画，
+   彻底消除 bottom-end/top-end 右侧锚点引起的左侧图标横移、粒子落点偏移，以及动画结束后 Chromium/WebView2
+   撤销动画合成层导致的 SVG 像素对齐跳动与文字清晰度突变（无论是否开启液态玻璃或粒子特效）。 */
+html :is(.el-select__popper, .el-dropdown__popper, .el-autocomplete__popper, .el-picker__popper, .el-popover.el-popper, .cg-menu-popover, .db-grid-menu).el-zoom-in-top-enter-active {
+  transition: opacity .16s ease-out;
+  transform: none;
 }
-html.cg-on :is(.el-select__popper, .el-dropdown__popper, .el-autocomplete__popper, .el-picker__popper, .cg-menu-popover, .db-grid-menu).el-zoom-in-top-leave-active {
-  transition: opacity .14s ease-in, transform .16s ease-in;
+html :is(.el-select__popper, .el-dropdown__popper, .el-autocomplete__popper, .el-picker__popper, .el-popover.el-popper, .cg-menu-popover, .db-grid-menu).el-zoom-in-top-leave-active {
+  transition: opacity .12s ease-in;
+  transform: none;
 }
-html.cg-on :is(.el-select__popper, .el-dropdown__popper, .el-autocomplete__popper, .el-picker__popper, .cg-menu-popover, .db-grid-menu):is(.el-zoom-in-top-enter-from, .el-zoom-in-top-leave-active) {
+html :is(.el-select__popper, .el-dropdown__popper, .el-autocomplete__popper, .el-picker__popper, .el-popover.el-popper, .cg-menu-popover, .db-grid-menu):is(.el-zoom-in-top-enter-from, .el-zoom-in-top-leave-active, .el-zoom-in-top-leave-to) {
   opacity: 0;
-  transform: translateY(-6px) scale(.92);
-}
-html.cg-on :is(.el-select__popper, .el-dropdown__popper, .el-autocomplete__popper, .el-picker__popper, .cg-menu-popover)[data-popper-placement^=top]:is(.el-zoom-in-top-enter-from, .el-zoom-in-top-leave-active) {
-  transform: translateY(6px) scale(.92);
+  transform: none;
 }
 .db-grid-menu.el-zoom-in-top-leave-active { pointer-events: none; }
-/* 下拉框与右键菜单的粒子动画（html.fx-particles，见 fx/popperParticles.ts）：保留触发器方位锚点做 0.978 -> 1 的微幅舒展，不引发字体模糊跳变 */
-html.fx-particles :is(:is(.el-select__popper, .el-dropdown__popper, .el-autocomplete__popper, .el-picker__popper, .el-popover).el-popper, .db-grid-menu).el-zoom-in-top-enter-from {
-  transform: scale(.978);
+/* 粒子动画（html.fx-particles，见 fx/popperParticles.ts）：进场保持纯透明度过渡并与粒子 180ms 淡入对齐，
+   确保 transitionrun 正常触发且不再残余 380ms 长尾合成层 */
+html.fx-particles :is(.el-select__popper, .el-dropdown__popper, .el-autocomplete__popper, .el-picker__popper, .el-popover.el-popper, .cg-menu-popover, .db-grid-menu).el-zoom-in-top-enter-active {
+  transition: opacity .18s ease-out;
+  transform: none;
 }
-html.fx-particles :is(:is(.el-select__popper, .el-dropdown__popper, .el-autocomplete__popper, .el-picker__popper, .el-popover).el-popper, .db-grid-menu).el-zoom-in-top-leave-active {
+html.fx-particles :is(.el-select__popper, .el-dropdown__popper, .el-autocomplete__popper, .el-picker__popper, .el-popover.el-popper, .cg-menu-popover, .db-grid-menu).el-zoom-in-top-leave-active {
+  transition: opacity .14s ease-in;
   transform: none;
 }
 /* 确认框也一样：不再下落（ferry-pop-in），由粒子收拢、淡入（popperParticles.ts 用 Web Animations 改透明度，盖过这里的 opacity: 0）。

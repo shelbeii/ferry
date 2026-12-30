@@ -3,10 +3,10 @@ import { onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Delete, Plus } from '@element-plus/icons-vue'
 import { call, type SwServiceEdit, type SwServiceView } from '../ferry'
-import { startTask } from '../state'
+import { startTask, type Task } from '../state'
 import LoadingBlock from './LoadingBlock.vue'
 
-const props = defineProps<{ config: string; target: string; instance: string }>()
+const props = defineProps<{ config: string; target: string; instance: string; done?: (k: string, t: Task) => void }>()
 const emit = defineEmits<{ close: []; saved: [] }>()
 
 const loading = ref(true)
@@ -102,16 +102,20 @@ function save() {
     env: Object.keys(env).length ? env : undefined,
     logs: logs.length ? logs : undefined,
   }
+  const { target, instance, config, done } = props
+  const k = `${config}|${target}`
   startTask(
-    `更新 ${props.target} 上 ${props.instance} 的服务设置`,
-    ['software', 'service', 'save', props.target, props.instance, '-c', props.config],
+    `更新 ${target} 上 ${instance} 的服务设置`,
+    ['software', 'service', 'save', target, instance, '-c', config],
     (t) => {
       if (t.status === 'ok') {
-        ElMessage.success(`${props.instance} 服务设置已更新并重启通过`)
+        ElMessage.success(`${instance} 服务设置已更新并重启通过`)
+        done?.(k, t)
         emit('saved')
       }
     },
     { FERRY_FILE_VALUE: JSON.stringify(payload) },
+    { config, target },
   )
   visible.value = false
 }

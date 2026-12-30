@@ -11,22 +11,47 @@ import {
 import { drawerOpen } from '../state'
 
 const DOCK_ID = 'rollout-continue'
+const SWITCH_GUARD_MS = 500
 const minimized = ref(false)
 const shown = ref(rolloutContinueRequest.value)
+const switchGuardActive = ref(false)
+let switchGuardTimer: number | undefined
+
+function clearSwitchGuard() {
+  if (switchGuardTimer !== undefined) {
+    window.clearTimeout(switchGuardTimer)
+    switchGuardTimer = undefined
+  }
+  switchGuardActive.value = false
+}
+
+function armSwitchGuard() {
+  clearSwitchGuard()
+  switchGuardActive.value = true
+  switchGuardTimer = window.setTimeout(() => {
+    switchGuardActive.value = false
+    switchGuardTimer = undefined
+  }, SWITCH_GUARD_MS)
+}
 
 onMounted(() => setContinueDialogMounted(true))
 onBeforeUnmount(() => {
   setContinueDialogMounted(false)
+  clearSwitchGuard()
   removeDockPrompt(DOCK_ID)
 })
 
-watch(rolloutContinueRequest, (req) => {
+watch(rolloutContinueRequest, (req, prev) => {
   if (req) {
+    const switchedHead = !!prev && prev.id !== req.id
     shown.value = req
     minimized.value = false
     removeDockPrompt(DOCK_ID)
+    if (switchedHead) armSwitchGuard()
+    else clearSwitchGuard()
   } else {
     minimized.value = false
+    clearSwitchGuard()
     removeDockPrompt(DOCK_ID)
   }
 })
@@ -60,10 +85,13 @@ function minimize(openTasks = false) {
   if (openTasks) drawerOpen.value = true
 }
 
-function answer(yes: boolean) {
+function answer(yes: boolean, expectedId?: number) {
+  if (switchGuardActive.value) return
   const req = rolloutContinueRequest.value
-  if (!req) return
+  if (!req || !expectedId || req.id !== expectedId) return
+  if (!shown.value || shown.value.id !== req.id) return
   minimized.value = false
+  clearSwitchGuard()
   removeDockPrompt(DOCK_ID)
   settleRolloutContinue(req.id, yes)
 }
@@ -102,8 +130,8 @@ function answer(yes: boolean) {
     </template>
     <template #footer>
       <el-button @click="minimize(true)">去任务面板查看</el-button>
-      <el-button @click="answer(false)">停下</el-button>
-      <el-button type="primary" @click="answer(true)">继续部署</el-button>
+      <el-button :disabled="switchGuardActive || !shown" @click="answer(false, shown?.id)">停下</el-button>
+      <el-button type="primary" :disabled="switchGuardActive || !shown" @click="answer(true, shown?.id)">继续部署</el-button>
     </template>
   </el-dialog>
 </template>

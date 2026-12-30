@@ -16,6 +16,13 @@ export interface TerminalPalette {
   statusText: string
 }
 
+export interface WindowChromePalette {
+  /** Windows 11 顶部 1px 非客户区防闪烁底色（与页面底色对齐） */
+  caption: string
+  /** Windows 11 1px 窗口外框颜色（DWMWA_BORDER_COLOR） */
+  border: string
+}
+
 export interface ThemeDefinition {
   id: ResolvedTheme
   label: string
@@ -27,6 +34,8 @@ export interface ThemeDefinition {
     surface: string
     primary: string
   }
+  /** 原生窗口外框与非客户区协同色板 */
+  chrome: WindowChromePalette
   /** 弹窗、下拉框粒子特效的调色盘 */
   particles: {
     colors: string[]
@@ -43,6 +52,7 @@ export const THEMES: readonly ThemeDefinition[] = [
     summary: '冷雾白底 · 靛蓝',
     dark: false,
     swatches: { page: '#f2f5fa', surface: '#ffffff', primary: '#4f46e5' },
+    chrome: { caption: '#f2f5fa', border: '#cfd8e6' },
     particles: { colors: ['#4f46e5', '#3f38b7', '#4a72d4', '#7b62e6'], maxAlpha: 0.78 },
     terminal: {
       background: '#1e1e1e',
@@ -60,6 +70,7 @@ export const THEMES: readonly ThemeDefinition[] = [
     summary: '午夜深蓝 · 靛蓝',
     dark: true,
     swatches: { page: '#0d1421', surface: '#141c2b', primary: '#9297ff' },
+    chrome: { caption: '#0d1421', border: '#29364b' },
     particles: { colors: ['#e8efff', '#c9dafc', '#a0cfff', '#d6d0ff'], maxAlpha: 0.5 },
     terminal: {
       background: '#121822',
@@ -77,6 +88,7 @@ export const THEMES: readonly ThemeDefinition[] = [
     summary: '羊皮暖白 · 陶土琥珀',
     dark: false,
     swatches: { page: '#f4efe4', surface: '#fcfaf4', primary: '#b85d19' },
+    chrome: { caption: '#f4efe4', border: '#d5cab6' },
     particles: { colors: ['#b85d19', '#9c4c12', '#c97b32', '#8c5327'], maxAlpha: 0.74 },
     terminal: {
       background: '#1f1a16',
@@ -94,6 +106,7 @@ export const THEMES: readonly ThemeDefinition[] = [
     summary: '暖炭暗夜 · 航标金',
     dark: true,
     swatches: { page: '#13110f', surface: '#1c1815', primary: '#e59546' },
+    chrome: { caption: '#13110f', border: '#322b24' },
     particles: { colors: ['#f7e4cb', '#f0c48b', '#e59546', '#d8b490'], maxAlpha: 0.5 },
     terminal: {
       background: '#110e0c',
@@ -111,6 +124,7 @@ export const THEMES: readonly ThemeDefinition[] = [
     summary: '中暗青灰 · 鼠尾草绿',
     dark: true,
     swatches: { page: '#1b2326', surface: '#232d31', primary: '#5ec4a4' },
+    chrome: { caption: '#1b2326', border: '#36464c' },
     particles: { colors: ['#dcf2ea', '#a8dfd0', '#5ec4a4', '#94c7bd'], maxAlpha: 0.48 },
     terminal: {
       background: '#161d20',
@@ -128,6 +142,7 @@ export const THEMES: readonly ThemeDefinition[] = [
     summary: '纯黑高对比 · 冰川青',
     dark: true,
     swatches: { page: '#050507', surface: '#0d0e12', primary: '#38bdf8' },
+    chrome: { caption: '#050507', border: '#222631' },
     particles: { colors: ['#eef8ff', '#bae6fd', '#38bdf8', '#cbd5e1'], maxAlpha: 0.54 },
     terminal: {
       background: '#040507',

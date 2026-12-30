@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   clearDockPrompts,
+  computeDockZIndex,
   DOCK_URGENT_MS,
   dockHasDanger,
   dockPrimaryPrompt,
@@ -143,5 +144,28 @@ describe('pendingPrompts 挂起托盘状态管理', () => {
     await expect(p2).resolves.toBe(false)
 
     expect(rolloutContinueRequest.value).toBeNull()
+  })
+
+  it('B197: computeDockZIndex 浮在重开抽屉之上且严格低于活跃前台提示弹窗', () => {
+    expect(computeDockZIndex([])).toBe(2001)
+    // 重开后的抽屉拿到更高 z-index 时，胶囊紧贴其上
+    expect(computeDockZIndex([{ zIndex: 2048, foregroundModal: false }])).toBe(2049)
+    // 仅有活跃前台提示弹窗时，胶囊绝不反盖活跃弹窗
+    expect(computeDockZIndex([{ zIndex: 2005, foregroundModal: true }])).toBe(2001)
+    expect(computeDockZIndex([{ zIndex: 2001, foregroundModal: true }])).toBe(2000)
+    // 抽屉(2015) + 活跃提示弹窗(2020)并存时，胶囊位于两者之间
+    expect(
+      computeDockZIndex([
+        { zIndex: 2015, foregroundModal: false },
+        { zIndex: 2020, foregroundModal: true },
+      ]),
+    ).toBe(2016)
+    // 极端情况下即便其他遮罩更高，仍优先保证低于活跃提示弹窗
+    expect(
+      computeDockZIndex([
+        { zIndex: 2030, foregroundModal: false },
+        { zIndex: 2010, foregroundModal: true },
+      ]),
+    ).toBe(2009)
   })
 })

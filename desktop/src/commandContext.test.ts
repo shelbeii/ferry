@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { commandTarget } from './commandContext'
+import { commandDbRequestContext, commandTarget } from './commandContext'
 
 describe('任务与认证的目标解析', () => {
   it.each(['install', 'start', 'stop', 'restart', 'remove', 'restore', 'upgrade', 'backup', 'logs', 'password'])('software %s 始终归属真实服务器', (action) => {
@@ -28,6 +28,12 @@ describe('任务与认证的目标解析', () => {
       ['files', 'ls', '41', '/'],
       ['keygen', '41'],
       ['speedtest', '41', '-c', 'ferry.yaml'],
+      ['run-job', '41', 'nightly-sync', '-c', 'ferry.yaml', '--yes'],
+      ['https-renew', '41', 'web', '-c', 'ferry.yaml'],
+      ['server-time', '41', '-c', 'ferry.yaml'],
+      ['server-time', '41', 'sync', '-c', 'ferry.yaml'],
+      ['releases', '41', 'api', '-c', 'ferry.yaml'],
+      ['history', '41', '-c', 'ferry.yaml', '--page', '1'],
       ['software', 'service', 'save', '41', 'minio', '-c', 'ferry.yaml'],
       ['software', 'service', 'get', '41', 'minio', '-c', 'ferry.yaml'],
       ['selinux', '41', '-c', 'ferry.yaml'],
@@ -41,7 +47,35 @@ describe('任务与认证的目标解析', () => {
     ]) expect(commandTarget(args)).toBe('41')
     expect(commandTarget(['software', '41', '-c', 'ferry.yaml'])).toBe('41')
   })
-  it.each([['runtime', 'list'], ['software', 'latest', 'nginx'], ['software', 'lib', 'import', 'nginx.tar'], ['software', 'template', 'save'], ['settings'], ['status', '-c', 'ferry.yaml'], ['mcp-exec'], ['mcp-exec', '-c', 'ferry.yaml']])('本地命令不产生虚构服务器 %j', (...args) => {
+  it.each([['runtime', 'list'], ['software', 'latest', 'nginx'], ['software', 'lib', 'import', 'nginx.tar'], ['software', 'template', 'save'], ['settings'], ['status', '-c', 'ferry.yaml'], ['mcp-exec'], ['mcp-exec', '-c', 'ferry.yaml'], ['run-job', '-c', 'ferry.yaml']])('本地命令不产生虚构服务器 %j', (...args) => {
     expect(commandTarget(args)).toBeUndefined()
+  })
+
+  it('B199: 提取数据库后台任务的连接 ID 与显式 worker/via SSH 上下文', () => {
+    expect(commandDbRequestContext(['deploy', 'prod'])).toBeUndefined()
+    expect(commandDbRequestContext(['db', 'backup', 'conn-1', 'orders'])).toEqual({
+      connId: 'conn-1',
+      targetConnId: undefined,
+      worker: undefined,
+      via: undefined,
+    })
+    expect(
+      commandDbRequestContext(
+        ['db', 'native-run', 'src-1', 'appdb', '-c', '/p/ferry.yaml'],
+        {
+          FERRY_DB_REQ: JSON.stringify({
+            nativeMigration: {
+              targetConn: 'dst-2',
+              worker: { config: '/p/ferry.yaml', target: 'wk-1' },
+            },
+          }),
+        },
+      ),
+    ).toEqual({
+      connId: 'src-1',
+      targetConnId: 'dst-2',
+      worker: { config: '/p/ferry.yaml', target: 'wk-1' },
+      via: undefined,
+    })
   })
 })

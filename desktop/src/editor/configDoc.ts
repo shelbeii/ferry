@@ -11,18 +11,125 @@ export function parse(text: string): Document {
   return parseDocument(text, { keepSourceTokens: false })
 }
 
-/** 改过的文档转回文字：没改到的行保持 src 原样。 */
+function splitLines(s: string): string[] {
+  if (!s) return []
+  return (s.endsWith('\n') ? s.slice(0, -1) : s).split('\n')
+}
+
+function leadingIndent(s: string): string {
+  const m = /^[ \t]*/.exec(s)
+  return m ? m[0] : ''
+}
+
+function normalizeYamlLine(line: string): string {
+  let body = ''
+  let comment = ''
+  let quote: "'" | '"' | '' = ''
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]
+    if (quote) {
+      body += ch
+      if (quote === '"' && ch === '\\' && i + 1 < line.length) {
+        body += line[++i]
+      } else if (quote === "'" && ch === "'" && line[i + 1] === "'") {
+        body += line[++i]
+      } else if (ch === quote) {
+        quote = ''
+      }
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch
+      body += ch
+      continue
+    }
+    if (ch === '#' && (i === 0 || /\s/.test(line[i - 1]))) {
+      comment = line.slice(i).trimEnd()
+      break
+    }
+    body += ch
+  }
+  let norm = ''
+  quote = ''
+  let pendingSpace = false
+  const trimmed = body.trim()
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i]
+    if (quote) {
+      if (pendingSpace) {
+        norm += ' '
+        pendingSpace = false
+      }
+      norm += ch
+      if (quote === '"' && ch === '\\' && i + 1 < trimmed.length) {
+        norm += trimmed[++i]
+      } else if (quote === "'" && ch === "'" && trimmed[i + 1] === "'") {
+        norm += trimmed[++i]
+      } else if (ch === quote) {
+        quote = ''
+      }
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      if (pendingSpace) {
+        const prev = norm[norm.length - 1]
+        if (prev && prev !== '{' && prev !== '[') norm += ' '
+        pendingSpace = false
+      }
+      quote = ch
+      norm += ch
+      continue
+    }
+    if (/\s/.test(ch)) {
+      pendingSpace = true
+      continue
+    }
+    if (pendingSpace) {
+      const prev = norm[norm.length - 1]
+      if (prev && prev !== '{' && prev !== '[' && ch !== '}' && ch !== ']' && ch !== ',') {
+        norm += ' '
+      }
+      pendingSpace = false
+    }
+    norm += ch
+  }
+  return comment ? (norm ? `${norm} ${comment}` : comment) : norm
+}
+
+function linesAligned(origLine: string, r0Line: string): boolean {
+  if (origLine === r0Line) return true
+  const oEmpty = origLine.trim() === ''
+  const rEmpty = r0Line.trim() === ''
+  if (oEmpty || rEmpty) return oEmpty && rEmpty
+  if (leadingIndent(origLine) !== leadingIndent(r0Line)) return false
+  return normalizeYamlLine(origLine) === normalizeYamlLine(r0Line)
+}
+
+/** 改过的文档转回文字：没改到的行保持 src 原样；任一行无法对齐或回写校验不等价时安全回退到规范输出。 */
 export function serialize(src: string, doc: Document): string {
   const r1 = doc.toString(OUT)
-  const orig = src.split('\n')
-  const r0 = parse(src).toString(OUT).split('\n')
-  if (r0.length !== orig.length) return r1
+  const r0Doc = parse(src)
+  if (r0Doc.errors.length) return r1
+  const r0Str = r0Doc.toString(OUT)
+  if (r0Str === r1) return src
+  if (src.includes('\r')) return r1
+  const orig = splitLines(src)
+  const r0 = splitLines(r0Str)
+  if (!orig.length || r0.length !== orig.length) return r1
+  for (let i = 0; i < r0.length; i++) {
+    if (!linesAligned(orig[i], r0[i])) return r1
+  }
   const out: string[] = []
-  for (const op of lineDiff(r0, r1.split('\n'))) {
+  for (const op of lineDiff(r0, splitLines(r1))) {
     if (op.t === '=') out.push(orig[op.a])
     else if (op.t === '+') out.push(op.text)
   }
-  return out.join('\n')
+  const candidate = out.length ? out.join('\n') + (src.endsWith('\n') ? '\n' : '') : ''
+  const verified = parse(candidate)
+  if (verified.errors.length) return r1
+  const verifiedStr = verified.toString(OUT)
+  if (verifiedStr !== r1 && verifiedStr !== parse(r1).toString(OUT)) return r1
+  return candidate
 }
 
 // ---------------------------------------------------------------- 读
@@ -32,13 +139,28 @@ export function nodeAt(doc: Document, path: Path): unknown {
   return path.length ? doc.getIn(path, true) : doc.contents
 }
 
-/** 路径上（含）有没有 YAML 别名、合并键（<<）：这样的地方表单不改。 */
-export function hasAlias(doc: Document, path: Path): boolean {
+function hasMergeKey(n: YAMLMap): boolean {
+  return n.items.some((p) => isScalar(p.key) && p.key.value === '<<')
+}
+
+function containsAlias(n: unknown): boolean {
+  if (isAlias(n)) return true
+  if (isMap(n)) return hasMergeKey(n) || n.items.some((p) => containsAlias(p.key) || containsAlias(p.value))
+  if (isSeq(n)) return n.items.some((x) => containsAlias(x))
+  return false
+}
+
+/** 路径上（含）有没有 YAML 别名、合并键（<<）：这样的地方表单不改。deep 为 true 时递归检查目标节点内部。 */
+export function hasAlias(doc: Document, path: Path, deep = false): boolean {
   let n: unknown = doc.contents
   for (let i = 0; ; i++) {
     if (isAlias(n)) return true
-    if (isMap(n) && n.items.some((p) => isScalar(p.key) && p.key.value === '<<')) return true
-    if (i >= path.length || !isCollection(n)) return false
+    if (isMap(n) && hasMergeKey(n)) return true
+    if (i >= path.length) {
+      if (deep) return containsAlias(n)
+      return isSeq(n) && n.items.some((x) => isAlias(x))
+    }
+    if (!isCollection(n)) return false
     n = n.get(path[i], true)
   }
 }

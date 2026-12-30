@@ -95,7 +95,9 @@ const files = ref<BFile[]>([])
 const error = ref('')
 const busy = ref('')
 const canceling = ref(false)
-let activeRun: Running<unknown> | null = null
+const cancelStuck = ref(false)
+let cancelGraceTimer: ReturnType<typeof setTimeout> | undefined
+let activeRun: { run: Running<unknown>; key: string; canceled: boolean } | null = null
 const log = ref<string[]>([])
 const progress = ref<{ label: string; done: number; total: number; pct: number; speed?: number }>()
 const filter = ref('')
@@ -172,31 +174,118 @@ async function load() {
 }
 onMounted(load)
 onBeforeUnmount(() => {
+  clearCancelTimer()
   reads.cancelAll()
   if (activeRun) {
-    const run = activeRun
+    const run = activeRun.run
     activeRun = null
-    void run.kill()
+    void run.kill().catch(() => undefined)
   }
 })
 
-async function cancelLong() {
-  if (!activeRun || canceling.value) return
-  canceling.value = true
-  try {
-    await activeRun.kill()
-  } catch {
-    // 进程可能已结束
+function clearCancelTimer() {
+  if (cancelGraceTimer !== undefined) {
+    clearTimeout(cancelGraceTimer)
+    cancelGraceTimer = undefined
   }
 }
 
+function cancelToast(key: string): string {
+  if (key.startsWith('restore:')) return '已取消当前恢复操作'
+  if (key.startsWith('delete:')) return '已取消当前删除操作'
+  if (key.startsWith('fetch:')) return '已取消当前取回操作'
+  if (key.startsWith('download:')) return '已取消当前下载操作'
+  if (key.startsWith('verify:')) return '已取消当前校验操作'
+  if (key === 'on' || key === 'off') return '已取消切换备份开关'
+  if (key === 'retry-upload') return '已取消补传操作'
+  if (key === 'keep-local') return '已取消移出补传队列操作'
+  return '已取消当前备份操作'
+}
+
+async function cancelLong(retry = false) {
+  const entry = activeRun
+  if (!entry || (canceling.value && !retry)) return
+  if (!retry && entry.key.startsWith('restore:')) {
+    try {
+      await ElMessageBox.confirm(
+        '正在执行数据恢复，中途取消可能导致目标数据不完整或残留未完成恢复锁。确认要中止当前恢复吗？',
+        '中止数据恢复',
+        { type: 'warning', confirmButtonText: '确认中止', cancelButtonText: '继续等待' },
+      )
+    } catch {
+      return
+    }
+    if (activeRun !== entry || !busy.value) return
+  }
+  canceling.value = true
+  cancelStuck.value = false
+  clearCancelTimer()
+  cancelGraceTimer = setTimeout(() => {
+    cancelGraceTimer = undefined
+    if (activeRun === entry && busy.value) {
+      cancelStuck.value = true
+    }
+  }, 5000)
+  try {
+    await entry.run.kill('report-failure', () => {
+      entry.canceled = true
+    })
+    entry.canceled = true
+  } catch (e) {
+    if (activeRun === entry) {
+      clearCancelTimer()
+      entry.canceled = false
+      canceling.value = false
+      cancelStuck.value = false
+      ElMessage.error(`发送取消指令失败：${(e as Error)?.message || String(e)}，请重试`)
+    }
+  }
+}
+
+async function forceCloseDialog() {
+  const entry = activeRun
+  if (!entry || !cancelStuck.value) return
+  try {
+    await ElMessageBox.confirm(
+      '远端进程尚未响应取消。强制关闭弹窗后，后台仍会继续中止该进程；关闭后请重新打开备份面板核对实际状态。确认强制关闭吗？',
+      '强制关闭弹窗',
+      { type: 'warning', confirmButtonText: '强制关闭', cancelButtonText: '继续等待' },
+    )
+  } catch {
+    return
+  }
+  if (activeRun !== entry) {
+    visible.value = false
+    return
+  }
+  clearCancelTimer()
+  activeRun = null
+  void entry.run.kill().catch(() => undefined)
+  busy.value = ''
+  canceling.value = false
+  cancelStuck.value = false
+  progress.value = undefined
+  visible.value = false
+}
+
+function beforeClose(done: () => void) {
+  if (!busy.value) done()
+}
+
 /** 要等一会儿的操作：服务器上的进展显示在下面（支持实时字节/速度进度与随时取消）。 */
-async function long<T>(key: string, args: string[], onFailure?: (data?: T) => void): Promise<T | undefined> {
+async function long<T>(
+  key: string,
+  args: string[],
+  onFailure?: (data?: T) => void,
+  onCancel?: () => void,
+): Promise<T | undefined> {
   if (busy.value) return
   if (!key.startsWith('restore:') && !key.startsWith('delete:')) review.invalidate()
   const current = captureContext()
   busy.value = key
   canceling.value = false
+  cancelStuck.value = false
+  clearCancelTimer()
   error.value = ''
   log.value = []
   progress.value = undefined
@@ -218,13 +307,15 @@ async function long<T>(key: string, args: string[], onFailure?: (data?: T) => vo
     }
   }
   const run = ferry<T>([...args, '-c', props.config], onLine)
-  activeRun = run
+  const entry = { run, key, canceled: false }
+  activeRun = entry
   try {
     const r = await run.done
-    if (activeRun === run) activeRun = null
+    if (activeRun !== entry) return
     if (!current()) return
-    if (canceling.value) {
-      ElMessage.info('已取消当前备份操作')
+    if (entry.canceled || canceling.value) {
+      ElMessage.info(cancelToast(key))
+      onCancel?.()
       return
     }
     if (!r.ok) {
@@ -234,13 +325,17 @@ async function long<T>(key: string, args: string[], onFailure?: (data?: T) => vo
     }
     return r.data ?? ({} as T)
   } catch (e) {
-    if (activeRun === run) activeRun = null
-    if (current() && !canceling.value) error.value = (e as Error).message
+    if (activeRun !== entry) return
+    if (current() && !entry.canceled && !canceling.value) error.value = (e as Error).message
   } finally {
-    if (activeRun === run) activeRun = null
-    busy.value = ''
-    canceling.value = false
-    progress.value = undefined
+    if (activeRun === entry) {
+      activeRun = null
+      clearCancelTimer()
+      busy.value = ''
+      canceling.value = false
+      cancelStuck.value = false
+      progress.value = undefined
+    }
   }
 }
 
@@ -315,8 +410,11 @@ async function changeBackup(action: 'restore' | 'delete' | 'force', f: BackupSel
   }, confirmProduction)
   if (!request?.valid()) return
   const key = (action === 'delete' ? 'delete:' : 'restore:') + f.name
-  if (await long<Status>(key, request.args, (data) => request.failed(data?.restoreFailure))) {
+  let canceled = false
+  if (await long<Status>(key, request.args, (data) => request.failed(data?.restoreFailure), () => { canceled = true })) {
     ElMessage.success(action === 'delete' ? '已删除' : '已恢复')
+    await load()
+  } else if (canceled && key.startsWith('restore:')) {
     await load()
   }
 }
@@ -458,7 +556,17 @@ watch(
 </script>
 
 <template>
-  <el-dialog v-model="visible" :title="`数据备份（${target}）`" width="820px" append-to-body @closed="emit('close')">
+  <el-dialog
+    v-model="visible"
+    :title="`数据备份（${target}）`"
+    width="820px"
+    append-to-body
+    :close-on-click-modal="!busy"
+    :close-on-press-escape="!busy"
+    :show-close="!busy"
+    :before-close="beforeClose"
+    @closed="emit('close')"
+  >
     <div ref="bodyEl">
     <LoadingBlock v-if="!status && !error" :text="`正在连接 ${target}…`" :rows="4" min-height="200px" />
     <el-alert v-if="error" type="error" :title="error" :closable="false" show-icon class="block">
@@ -493,7 +601,7 @@ watch(
       </template>
       <template v-else>
         <div class="state">
-          <GlassSwitch :model-value="status.on" :loading="busy === 'on' || busy === 'off'" active-text="开" inactive-text="关" aria-label="数据备份" @change="(v: boolean) => toggle(v)" />
+          <GlassSwitch :model-value="status.on" :disabled="!!busy" :loading="busy === 'on' || busy === 'off'" active-text="开" inactive-text="关" aria-label="数据备份" @change="(v: boolean) => toggle(v)" />
           <template v-if="status.timerError"><span class="warn err">{{ status.timerError }}</span><el-button :disabled="!!busy" @click="toggle(true)">重试启用</el-button></template>
           <span v-else class="small">{{ status.on ? '开着：服务器上按时备份' : '没开：不定时备份、部署前也不备份（下面的「现在备份」、恢复照样能用）' }}</span>
           <span class="muted small">· 备份文件在服务器的 {{ status.dir }}</span>
@@ -613,9 +721,22 @@ watch(
     </template>
     </div>
     <template #footer>
-      <el-button v-if="busy" type="warning" plain :loading="canceling" @click="cancelLong">{{ canceling ? '正在取消…' : '取消当前操作' }}</el-button>
-      <el-button :disabled="!!busy" @click="load">刷新</el-button>
-      <el-button v-if="status?.items.length" type="primary" :loading="busy === 'run:'" :disabled="!!busy" @click="runNow()">全部现在备份</el-button>
+      <div class="dialog-footer">
+        <span v-if="busy" class="footer-hint" :class="cancelStuck ? 'warn' : 'muted'">
+          {{ cancelStuck ? '远端进程尚未响应取消' : '操作进行中，关闭前请等待完成或点击取消' }}
+        </span>
+        <div class="footer-actions">
+          <template v-if="busy">
+            <template v-if="cancelStuck">
+              <el-button type="warning" plain @click="cancelLong(true)">重试取消</el-button>
+              <el-button type="danger" plain @click="forceCloseDialog">强制关闭弹窗</el-button>
+            </template>
+            <el-button v-else type="warning" plain :loading="canceling" :disabled="canceling" @click="cancelLong()">{{ canceling ? '正在取消…' : '取消当前操作' }}</el-button>
+          </template>
+          <el-button :disabled="!!busy" @click="load">刷新</el-button>
+          <el-button v-if="status?.items.length" type="primary" :loading="busy === 'run:'" :disabled="!!busy" @click="runNow()">全部现在备份</el-button>
+        </div>
+      </div>
     </template>
   </el-dialog>
 </template>
@@ -672,5 +793,22 @@ watch(
 }
 .block {
   margin: 8px 0;
+}
+.dialog-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.footer-hint {
+  margin-right: auto;
+  font-size: 12px;
+}
+.footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 </style>

@@ -13,7 +13,7 @@ const errors = reactive<Record<string, { msg: string; unknownHost: boolean }>>({
 <script setup lang="ts">
 // 服务器上连着的 SSH：谁、归属来源（本机 Ferry / 本机其他软件 / 同 IP 其他设备 / 外部）、认证方式、连了多久、在干什么；可以断开（当前连接除外）。
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage, ElMessageBox, type TableInstance } from 'element-plus'
 import { InfoFilled, Key, Refresh, SwitchButton } from '@element-plus/icons-vue'
 import { call, FerryError, type SSHSession } from '../ferry'
 import { secretRequest, trustRequest, trustedTick } from '../state'
@@ -57,6 +57,12 @@ const readHint = computed(() => reads.status.value[key.value])
 onBeforeUnmount(reads.cancelAll)
 const kicking = ref(false)
 const selected = ref<SSHSession[]>([])
+const tableRef = ref<TableInstance>()
+
+function clearSelected() {
+  selected.value = []
+  tableRef.value?.clearSelection()
+}
 
 async function load(_background = false, signal?: AbortSignal, onActivity?: () => void) {
   const k = key.value
@@ -85,7 +91,7 @@ watch(
   key,
   (_, previous) => {
     if (previous) reads.cancel(previous)
-    selected.value = []
+    clearSelected()
     if (Date.now() - (loadedAt[key.value] ?? 0) >= freshMs) load()
   },
   { immediate: true },
@@ -178,7 +184,7 @@ async function kick(rows: SSHSession[]) {
     ElMessage.error({ message: (e as Error).message, duration: 6000 })
     load()
   } finally {
-    if (current()) { kicking.value = false; selected.value = [] }
+    if (current()) { kicking.value = false; clearSelected() }
   }
 }
 watch(key, () => { kicking.value = false })
@@ -253,6 +259,7 @@ watch(
 
       <div class="table-box">
         <el-table
+          ref="tableRef"
           :data="matchingSessions"
           row-key="pid"
           :empty-text="sessionQuery.trim() || sessionFilter !== 'all' ? '没有匹配的 SSH 连接' : '没有已登录的 SSH 连接'"

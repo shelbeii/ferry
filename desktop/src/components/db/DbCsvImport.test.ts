@@ -93,6 +93,42 @@ describe('CSV 导入预览', () => {
     expect(page.csv().columns).toEqual(['id', 'Code'])
   })
 
+  it('B212: 大小写歧义列可显式选择不导入（跳过），且多列歧义不会陷入死锁', async () => {
+    mock.dbRun.mockReturnValueOnce({ done: Promise.resolve({ columns: [{ name: 'id' }, { name: 'Code' }, { name: 'code' }] }) })
+    const response = pending()
+    mock.ferry.mockReturnValueOnce(response)
+    const page = await mount()
+    response.resolve(preview('ambig-skip', ['id', 'CODE', 'CoDe', 'cOdE']))
+    await page.choose('ambig.csv')
+    expect(page.disabled()).toBe(true)
+    // 3 个歧义表头对应 2 个目标列：映射 2 列，第 3 列显式选不导入（跳过）
+    page.change(4, 'Code')
+    page.change(5, 'code')
+    page.change(6, '\0skip')
+    await flush()
+    expect(page.disabled()).toBe(false)
+    page.submit()
+    expect(page.csv().columns).toEqual(['id', 'Code', 'code', ''])
+  })
+
+  it('B212: 歧义列先选定目标列后再清空为不导入时不会重新锁死提交按钮', async () => {
+    mock.dbRun.mockReturnValueOnce({ done: Promise.resolve({ columns: [{ name: 'id' }, { name: 'Code' }, { name: 'code' }] }) })
+    const response = pending()
+    mock.ferry.mockReturnValueOnce(response)
+    const page = await mount()
+    response.resolve(preview('ambig-clear', ['id', 'CODE']))
+    await page.choose('ambig2.csv')
+    expect(page.disabled()).toBe(true)
+    page.change(4, 'Code')
+    await flush()
+    expect(page.disabled()).toBe(false)
+    page.change(4, '')
+    await flush()
+    expect(page.disabled()).toBe(false)
+    page.submit()
+    expect(page.csv().columns).toEqual(['id', ''])
+  })
+
   it('显式映射 PostgreSQL 自增列时提示序列调整和权限', async () => {
     mock.dbRun.mockReturnValueOnce({ done: Promise.resolve({ columns: [{ name: 'id', type: 'integer', auto: true }] }) })
     const response = pending()

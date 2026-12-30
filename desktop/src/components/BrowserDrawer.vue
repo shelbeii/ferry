@@ -6,7 +6,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { ArrowLeft, ArrowRight, RefreshRight, Close, Plus } from '@element-plus/icons-vue'
-import { ElMessageBox } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { isTauri } from '../platform'
 import { isMac } from '../os'
 import { browserOpen, browserRequest, uiPref, setUiPref } from '../state'
@@ -187,6 +187,7 @@ watch(viewport, (el) => {
   if (el) {
     resize = new ResizeObserver(() => {
       if (showDevtools.value) devtoolsWidth.value = clampWidth(devtoolsWidth.value)
+      if (browserOpen.value) checkCovered()
       place()
     })
     resize.observe(el)
@@ -228,7 +229,7 @@ function rectsOverlap(a: DOMRect, b: DOMRect): boolean {
   return a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
 }
 
-// 仅当存在层级高于当前浏览器抽屉的 .el-overlay，或与网页区域重叠的提示条/通知/弹出菜单时才让开原生子 WebView
+// 仅当存在层级高于当前浏览器抽屉的 .el-overlay，或与网页区域重叠的提示条/通知/弹出菜单/待处理悬浮胶囊浮层时才让开原生子 WebView
 function checkCovered() {
   if (certAsking) { covered.value = true; return }
   const selfOverlay = document.querySelector<HTMLElement>('body > .el-overlay.browser-overlay')
@@ -241,10 +242,19 @@ function checkCovered() {
   if (higherOverlay) { covered.value = true; return }
   const vpRect = viewport.value?.getBoundingClientRect()
   if (!vpRect || vpRect.width < 1 || vpRect.height < 1) { covered.value = false; return }
-  covered.value = [...document.querySelectorAll<HTMLElement>('body > .el-message, body > .el-notification, body > .el-popper, body > [id^="el-popper-container-"] > .el-popper')].some((el) => {
+  const popupHit = [...document.querySelectorAll<HTMLElement>('body > .el-message, body > .el-notification, body > .el-popper, body > [id^="el-popper-container-"] > .el-popper')].some((el) => {
     if (!isShownPopup(el)) return false
     const z = parseFloat(getComputedStyle(el).zIndex) || 0
     return z >= selfZ && rectsOverlap(el.getBoundingClientRect(), vpRect)
+  })
+  if (popupHit) { covered.value = true; return }
+  covered.value = [...document.querySelectorAll<HTMLElement>('body > .ferry-dock-layer')].some((layer) => {
+    if (!isShownPopup(layer)) return false
+    const layerZ = parseFloat(getComputedStyle(layer).zIndex) || 0
+    if (layerZ < selfZ) return false
+    return [...layer.querySelectorAll<HTMLElement>('.ferry-dock-pill, .ferry-dock-popover')].some(
+      (el) => isShownPopup(el) && rectsOverlap(el.getBoundingClientRect(), vpRect),
+    )
   })
 }
 
@@ -252,8 +262,13 @@ function checkCovered() {
 
 function onOpened() {
   opened.value = true
+  checkCovered()
   if (blank.value) focusAddress()
-  else call('browser_action', { action: 'focus' })
+  else if (!covered.value) call('browser_action', { action: 'focus' })
+}
+function onWindowResize() {
+  if (browserOpen.value) checkCovered()
+  place()
 }
 function onClose() {
   opened.value = false
@@ -333,11 +348,22 @@ function startTimers() {
       bodyObs?.observe(node, { childList: true })
       for (const child of node.children) watchPopupNode(child)
     }
+    const watchDockLayer = (node: Node) => {
+      if (!(node instanceof HTMLElement) || !node.classList.contains('ferry-dock-layer') || watched.has(node)) return
+      watched.add(node)
+      obs.observe(node, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['style', 'class', 'aria-hidden'],
+      })
+    }
     bodyObs = new MutationObserver((records) => {
       for (const r of records) {
         for (const n of r.addedNodes) {
           watchPopupNode(n)
           watchContainer(n)
+          watchDockLayer(n)
         }
       }
       checkCovered()
@@ -345,6 +371,7 @@ function startTimers() {
     bodyObs.observe(document.body, { childList: true })
     for (const el of document.querySelectorAll(`body > :is(${POPUP_SEL})`)) watchPopupNode(el)
     for (const c of document.querySelectorAll('body > [id^="el-popper-container-"]')) watchContainer(c)
+    for (const layer of document.querySelectorAll('body > .ferry-dock-layer')) watchDockLayer(layer)
   }
   timer = window.setInterval(() => {
     if (opened.value && !blank.value && !document.hidden) invoke('browser_sync').catch(() => {})
@@ -407,7 +434,7 @@ const unlisten: UnlistenFn[] = []
 let mounted = false // 读到了已有的标签（之前处理别处要打开的网址会开重复的标签）
 onMounted(async () => {
   window.addEventListener('keydown', onKey, true)
-  window.addEventListener('resize', place)
+  window.addEventListener('resize', onWindowResize)
   if (browserOpen.value) startTimers()
   if (!isTauri) {
     mounted = true
@@ -416,6 +443,16 @@ onMounted(async () => {
   unlisten.push(await listen<Snapshot>('browser-tabs', (e) => apply(e.payload)))
   unlisten.push(await listen<string>('browser-key', (e) => onPageKey(e.payload)))
   unlisten.push(await listen<CertAsk>('browser-cert', (e) => enqueueCert(e.payload)))
+  unlisten.push(
+    await listen<{ message?: string } | string>('browser-notice', (e) => {
+      const msg = typeof e.payload === 'string' ? e.payload : e.payload?.message
+      if (msg) ElMessage.warning(msg)
+    }),
+  )
+  if (unmounted) {
+    unlisten.splice(0).forEach((u) => u())
+    return
+  }
   apply(await invoke<Snapshot>('browser_tabs'))
   mounted = true
   if (browserOpen.value && (await openRequested())) return
@@ -425,11 +462,11 @@ onBeforeUnmount(() => {
   unmounted = true
   certQueue.length = 0
   window.removeEventListener('keydown', onKey, true)
-  window.removeEventListener('resize', place)
+  window.removeEventListener('resize', onWindowResize)
   stopTimers()
   clearTimeout(release)
   resize?.disconnect()
-  unlisten.forEach((u) => u())
+  unlisten.splice(0).forEach((u) => u())
 })
 </script>
 

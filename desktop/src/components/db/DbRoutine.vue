@@ -1,11 +1,11 @@
 <script setup lang="ts">
 // 函数、存储过程的定义：看、改、保存（Ctrl+S）。新建时 routine 为空，内容是模板。
 // MySQL 不能直接替换：保存时先删掉原来的再建，建不成时 ferry 会把原来的建回去；PostgreSQL 用 CREATE OR REPLACE。
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Check, VideoPlay, Refresh } from '@element-plus/icons-vue'
 import { createSqlEditor, type SqlEditor } from '../../editor/sqlEditor'
-import { dbCall, confirmSql, parseRoutineHead, type DbConn, type DbRoutine } from '../../db'
+import { dbCall, confirmSql, matchSavedRoutine, parseRoutineHead, type DbConn, type DbRoutine } from '../../db'
 
 const props = defineProps<{ conn: DbConn; db: string; routine?: DbRoutine; template?: string }>()
 const emit = defineEmits<{
@@ -17,6 +17,12 @@ const emit = defineEmits<{
 const host = ref<HTMLDivElement>()
 let editor: SqlEditor | null = null
 const current = ref<DbRoutine | undefined>(props.routine)
+watch(
+  () => props.routine,
+  (v) => {
+    if (v) current.value = v
+  },
+)
 const loaded = ref(props.template ?? '')
 const text = ref(props.template ?? '')
 const loading = ref(false)
@@ -62,7 +68,7 @@ async function save() {
   if (ro.value || saving.value) return
   const sql = text.value.trim()
   if (!sql) return
-  const head = parseRoutineHead(sql)
+  const head = parseRoutineHead(sql, props.conn.kind)
   if (!head) {
     void ElMessageBox.alert('这里只能写建函数、存储过程的语句（CREATE FUNCTION / CREATE PROCEDURE …）。', '没有保存', { type: 'warning' })
     return
@@ -79,15 +85,25 @@ async function save() {
   if (!(await confirmSql(props.conn, old ? `保存 ${old.name}` : `新建${head.type === 'function' ? '函数' : '存储过程'} ${head.name}`, stmts, { okText: '保存', note, whole: true }))) return
   saving.value = true
   try {
+    let preOids: Set<number> | null = null
+    if (!mysql) {
+      try {
+        const before = await dbCall<{ routines: DbRoutine[] }>(props.conn, 'routines', props.db)
+        preOids = new Set(before.routines.map((x) => x.oid).filter((x): x is number => typeof x === 'number'))
+      } catch {
+        preOids = null
+      }
+    }
     await dbCall(props.conn, 'routine-save', props.db, { routine: old ? ref0(old) : null, sql })
     loaded.value = sql
     ElMessage.success('已保存')
-    // 找到保存后的那个（新建、改名后要知道它是谁，下次保存才对）
+    // 找到保存后的那个（新建、改名或改参数签名后要精准定位，PG 重载函数不能盲选最大 OID）
     const r = await dbCall<{ routines: DbRoutine[] }>(props.conn, 'routines', props.db)
-    const same = r.routines.filter((x) => x.name === head.name && x.type === head.type && (!head.schema || x.schema === head.schema) && (mysql || head.schema || !old || x.schema === old.schema || x.schema === 'public'))
-    const found = same.sort((a, b) => (b.oid ?? 0) - (a.oid ?? 0))[0]
+    const found = matchSavedRoutine(r.routines, { kind: props.conn.kind, head, old, preOids })
     if (found) current.value = found
-    if (text.value.trim() === sql) await load()
+    if (text.value.trim() === sql && (found || !old || (head.name === old.name && (head.schema ?? old.schema) === old.schema))) {
+      await load()
+    }
     emit('saved', current.value ?? null)
   } catch (e) {
     void ElMessageBox.alert((e as Error).message, '没有保存', { type: 'error' })

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { dialogTransition, setParticles } from './dialogParticles'
+import { dialogTransition, layoutRect, setParticles } from './dialogParticles'
 
 afterEach(() => {
   vi.unstubAllGlobals()
@@ -115,5 +115,76 @@ describe('dialogParticles 退场遮罩、减动效与中断保护', () => {
 
     callLeave(overlay as unknown as Element, done)
     expect(dlg?.animate).not.toHaveBeenCalled()
+  })
+})
+
+describe('layoutRect 与下拉浮层跨 DPI 无缩放防跳变约束', () => {
+  it('无 transform 时直接保留精确亚像素包围盒，不经 offsetWidth 四舍五入', () => {
+    vi.stubGlobal('DOMRect', class {
+      constructor(public x = 0, public y = 0, public width = 0, public height = 0) {}
+      get left() { return this.x }
+      get top() { return this.y }
+    })
+    vi.stubGlobal('getComputedStyle', () => ({ transform: 'none', transformOrigin: '65px 76.5px' }))
+    const el = {
+      offsetWidth: 130,
+      offsetHeight: 153,
+      getBoundingClientRect: () => ({ left: 143.6875, top: 516.796875, width: 129.921875, height: 153 }),
+    } as unknown as HTMLElement
+
+    const r = layoutRect(el)
+    expect(r.left).toBeCloseTo(143.6875, 4)
+    expect(r.top).toBeCloseTo(516.796875, 4)
+    expect(r.width).toBeCloseTo(129.921875, 4)
+    expect(r.height).toBeCloseTo(153, 4)
+  })
+
+  it('存在缩放时按真实 transform-origin（right top / 百分比 / center）反推布局坐标', () => {
+    vi.stubGlobal('DOMRect', class {
+      constructor(public x = 0, public y = 0, public width = 0, public height = 0) {}
+      get left() { return this.x }
+      get top() { return this.y }
+    })
+    const el = {
+      offsetWidth: 130,
+      offsetHeight: 150,
+      // 0.92 缩放绕右上角：真实布局 (144, 500, 130, 150) -> 缩放后 right=274 不变, left=274-119.6=154.4, top=500
+      getBoundingClientRect: () => ({ left: 154.4, top: 500, width: 119.6, height: 138 }),
+    } as unknown as HTMLElement
+
+    vi.stubGlobal('getComputedStyle', () => ({ transform: 'matrix(0.92, 0, 0, 0.92, 0, 0)', transformOrigin: '130px 0px' }))
+    const rightTop = layoutRect(el)
+    expect(rightTop.left).toBeCloseTo(144, 4)
+    expect(rightTop.top).toBeCloseTo(500, 4)
+
+    vi.stubGlobal('getComputedStyle', () => ({ transform: 'matrix(0.92, 0, 0, 0.92, 0, 0)', transformOrigin: '100% 0%' }))
+    const pctOrigin = layoutRect(el)
+    expect(pctOrigin.left).toBeCloseTo(144, 4)
+    expect(pctOrigin.top).toBeCloseTo(500, 4)
+
+    const centered = {
+      offsetWidth: 200,
+      offsetHeight: 100,
+      getBoundingClientRect: () => ({ left: 108, top: 54, width: 184, height: 92 }),
+    } as unknown as HTMLElement
+    vi.stubGlobal('getComputedStyle', () => ({ transform: 'matrix(0.92, 0, 0, 0.92, 0, 0)', transformOrigin: '100px 50px' }))
+    const centerRect = layoutRect(centered)
+    expect(centerRect.left).toBeCloseTo(100, 4)
+    expect(centerRect.top).toBeCloseTo(50, 4)
+  })
+
+  it('style.css 中下拉/右键浮层过渡禁用 transform 缩放且保持图标 flex-shrink: 0', async () => {
+    const fsName = 'node:fs'
+    const fs = (await import(/* @vite-ignore */ fsName)) as { readFileSync(p: URL, enc: string): string }
+    const css = fs.readFileSync(new URL('../style.css', import.meta.url), 'utf8')
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+    const zoomBlocks = css.match(/[^{}]*el-zoom-in-top[^{}]*\{[^}]*\}/g) ?? []
+    expect(zoomBlocks.length).toBeGreaterThanOrEqual(5)
+    for (const block of zoomBlocks) {
+      expect(block).not.toMatch(/scale[XY]?\(/i)
+      expect(block).not.toMatch(/translate[XY]?\(/i)
+      expect(block).not.toMatch(/transition:[^;]*\btransform\b/i)
+    }
+    expect(css).toMatch(/\.el-dropdown-menu__item\s*>\s*\.el-icon\s*\{\s*flex-shrink:\s*0;\s*\}/)
   })
 })

@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { CopyDocument, Delete, EditPen, Plus, Refresh, Search } from '@element-plus/icons-vue'
-import { dbCall, dbRun, type DbConn, type MongoIndexInfo, type MongoResult, type MongoWriteResult } from '../../db'
+import { dbCall, dbRun, extractMongoIdFilter, type DbConn, type MongoIndexInfo, type MongoResult, type MongoWriteResult } from '../../db'
 import { pickSaveFile, reveal } from '../../platform'
 import { startTask } from '../../state'
 
@@ -41,6 +41,7 @@ const editor = reactive({
 })
 const editLoading = ref(false)
 let editSeq = 0
+let loadSeq = 0
 let disposed = false
 
 function invalidateEdit() {
@@ -49,15 +50,7 @@ function invalidateEdit() {
 }
 
 function extractIdObject(rawJson: string): string | null {
-  try {
-    const obj = JSON.parse(rawJson) as Record<string, unknown>
-    if (obj && typeof obj === 'object' && '_id' in obj) {
-      return JSON.stringify({ _id: obj._id })
-    }
-  } catch {
-    // 忽略非标准解析错误
-  }
-  return null
+  return extractMongoIdFilter(rawJson)
 }
 
 function docSummary(rawJson: string): string {
@@ -79,8 +72,14 @@ async function load(
   nextSort = appliedSort.value,
   nextProj = appliedProj.value,
   path = offsets.value,
+  force = false,
 ) {
-  if (busy.value) return
+  if (busy.value) {
+    if (!force) return
+    cancel?.()
+    cancel = undefined
+  }
+  const seq = ++loadSeq
   invalidateEdit()
   busy.value = true
   error.value = ''
@@ -96,17 +95,22 @@ async function load(
   })
   cancel = r.cancel
   try {
-    result.value = await r.done
+    const res = await r.done
+    if (disposed || seq !== loadSeq) return
+    result.value = res
     appliedFilter.value = nextFilter
     appliedSort.value = nextSort
     appliedProj.value = nextProj
     offsets.value = path
     collapsed.value = {}
   } catch (err) {
+    if (disposed || seq !== loadSeq) return
     error.value = (err as Error).message
   } finally {
-    cancel = undefined
-    busy.value = false
+    if (seq === loadSeq) {
+      cancel = undefined
+      busy.value = false
+    }
   }
 }
 
@@ -186,14 +190,18 @@ async function saveDoc() {
       })
       ElMessage.success('已插入文档')
     } else {
-      await dbCall<MongoWriteResult>(props.conn, 'mongo-write', props.db, {
+      const res = await dbCall<MongoWriteResult>(props.conn, 'mongo-write', props.db, {
         table: props.collection,
         mongoWrite: { op: 'replace', filter: editor.filter, document: editor.doc },
       })
+      if ((res?.matched ?? 0) === 0) {
+        ElMessage.error('未找到要更新的文档（可能已被删除或 _id 已变更），编辑内容已保留')
+        return
+      }
       ElMessage.success('已更新文档')
     }
     editor.open = false
-    await load()
+    await load(appliedFilter.value, appliedSort.value, appliedProj.value, offsets.value, true)
   } catch (err) {
     ElMessage.error((err as Error).message)
   } finally {
@@ -202,6 +210,7 @@ async function saveDoc() {
 }
 
 async function deleteDoc(d: { json: string; cut?: boolean }) {
+  if (busy.value || editLoading.value) return
   if (d.cut) {
     ElMessage.warning('预览已截断，无法安全解析 _id 删除')
     return
@@ -221,12 +230,16 @@ async function deleteDoc(d: { json: string; cut?: boolean }) {
     return
   }
   try {
-    await dbCall<MongoWriteResult>(props.conn, 'mongo-write', props.db, {
+    const res = await dbCall<MongoWriteResult>(props.conn, 'mongo-write', props.db, {
       table: props.collection,
       mongoWrite: { op: 'delete', filter: idFilter },
     })
-    ElMessage.success('已删除文档')
-    await load()
+    if ((res?.deleted ?? 0) === 0) {
+      ElMessage.warning('未找到要删除的文档（可能已被其他操作删除）')
+    } else {
+      ElMessage.success('已删除文档')
+    }
+    await load(appliedFilter.value, appliedSort.value, appliedProj.value, offsets.value, true)
   } catch (err) {
     ElMessage.error((err as Error).message)
   }
@@ -374,8 +387,8 @@ defineExpose({ reload: () => (tab.value === 'indexes' ? loadIndexes() : load()) 
             <span class="doc-sum mono">{{ docSummary(d.json) }}</span>
             <span style="flex: 1" />
             <el-button link size="small" :icon="CopyDocument" @click.stop="copyDoc(d.json)">复制</el-button>
-            <el-button v-if="!ro && !d.cut" link size="small" :icon="EditPen" :disabled="editLoading" @click.stop="openEdit(d)">编辑</el-button>
-            <el-button v-if="!ro && !d.cut" link size="small" type="danger" :icon="Delete" @click.stop="deleteDoc(d)">删除</el-button>
+            <el-button v-if="!ro && !d.cut" link size="small" :icon="EditPen" :disabled="busy || editLoading" @click.stop="openEdit(d)">编辑</el-button>
+            <el-button v-if="!ro && !d.cut" link size="small" type="danger" :icon="Delete" :disabled="busy || editLoading" @click.stop="deleteDoc(d)">删除</el-button>
           </header>
           <pre v-if="!collapsed[i]">{{ d.json }}</pre>
           <span v-if="d.cut" class="cut">预览已截断，完整内容请导出查看。</span>

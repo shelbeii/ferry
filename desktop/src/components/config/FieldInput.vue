@@ -4,7 +4,7 @@
 import { computed, ref, watch } from 'vue'
 import { Delete, Plus } from '@element-plus/icons-vue'
 import type { SchemaNode } from '../../editor/schema'
-import { DUR_UNITS, DUR_UNITS_SEC, durMs, durText, splitDur } from '../../editor/duration'
+import { DUR_UNITS, DUR_UNITS_SEC, durMs, durText, formatDurInput, splitDur } from '../../editor/duration'
 
 type Scalar = string | number | boolean | null
 export type FieldValue = Scalar | string[] | [string, string][] | undefined
@@ -79,7 +79,13 @@ const numError = computed(() => {
 
 // ---------------------------------------------------------------- 时长：数字 + 单位
 
-const durUnits = computed(() => (props.node.ms ? DUR_UNITS : DUR_UNITS_SEC))
+const durUnits = computed(() =>
+  props.node.ms
+    ? DUR_UNITS
+    : durUnit.value === 'ms'
+      ? [{ ...DUR_UNITS[0], disabled: true }, ...DUR_UNITS_SEC]
+      : DUR_UNITS_SEC,
+)
 const durNum = ref('')
 const durUnit = ref('s')
 /** 配置里的值写法不认识（如 1.5x）：用文字框原样改 */
@@ -90,7 +96,10 @@ watch(
     const p = v == null || Array.isArray(v) || v === '' ? null : splitDur(v)
     durNum.value = p ? String(p.n) : ''
     if (p) durUnit.value = p.u
-    else if (v == null && props.node.default) durUnit.value = splitDur(props.node.default)?.u ?? 's'
+    else if (v == null && props.node.default) {
+      const defU = splitDur(props.node.default)?.u
+      durUnit.value = defU && (props.node.ms || defU !== 'ms') ? defU : 's'
+    }
   },
   { immediate: true },
 )
@@ -100,13 +109,8 @@ function onDurInput(v: string) {
 }
 
 function commitDur() {
-  const s = durNum.value.trim()
-  if (!s) return props.value == null ? undefined : emit('commit', undefined)
-  const unit = !props.node.ms && durUnit.value === 'ms' ? 's' : durUnit.value
-  const next = `${Number(s)}${unit}`
-  const cur = splitDur(props.value)
-  if (cur && cur.n === Number(s) && cur.u === unit) return
-  emit('commit', next)
+  const res = formatDurInput(durNum.value, durUnit.value, props.value)
+  if (res.changed) emit('commit', res.value)
 }
 
 function setDurUnit(u: string) {
@@ -303,7 +307,7 @@ function delPair(i: number) {
       @change="commitDur"
     />
     <el-select :model-value="durUnit" size="small" class="ctl-unit" :disabled="disabled" aria-label="单位" @update:model-value="setDurUnit">
-      <el-option v-for="u in durUnits" :key="u.v" :label="u.label" :value="u.v" />
+      <el-option v-for="u in durUnits" :key="u.v" :label="u.label" :value="u.v" :disabled="'disabled' in u && !!u.disabled" />
     </el-select>
     <span v-if="durError" class="ev-error small">{{ durError }}</span>
     <span v-else-if="defaultText && !durNum.trim()" class="muted small">不写时：{{ defaultText }}</span>

@@ -1,5 +1,5 @@
 // 液态玻璃在浏览器里的部分：全局参数、位移图缓存、自适应明暗与弹层冻结。
-import { reactive, ref, watchEffect } from 'vue'
+import { reactive, ref, watch, watchEffect } from 'vue'
 import { supportsSvgBackdropFilter } from '../os'
 import { nextOverlayZIndex } from '../overlayZIndex'
 import { lensField, type LensSpec } from './optics'
@@ -269,6 +269,24 @@ const IDLE_FILTER_LIMIT = 16
 let defsSvg: Element | null = null
 let nextFilterSeq = 1
 
+function evictIdleFilters(limit: number) {
+  while (idleFilterKeys.length > limit) {
+    const evictKey = idleFilterKeys.shift()!
+    const victim = filterPool.get(evictKey)
+    if (victim && victim.refs === 0) {
+      victim.el.remove()
+      filterPool.delete(evictKey)
+    }
+  }
+}
+
+watch(() => glass.enabled, (on) => {
+  if (!on) {
+    cache.clear()
+    evictIdleFilters(0)
+  }
+})
+
 function ensureSharedDefsSvg(): Element | null {
   if (typeof document === 'undefined' || !document.body || typeof document.createElementNS !== 'function') return null
   if (defsSvg && defsSvg.ownerDocument === document && (defsSvg as unknown as { isConnected?: boolean }).isConnected !== false) {
@@ -388,14 +406,7 @@ export function acquireLensFilter(
       cur.refs = Math.max(0, cur.refs - 1)
       if (cur.refs === 0) {
         idleFilterKeys.push(key)
-        while (idleFilterKeys.length > IDLE_FILTER_LIMIT) {
-          const evictKey = idleFilterKeys.shift()!
-          const victim = filterPool.get(evictKey)
-          if (victim && victim.refs === 0) {
-            victim.el.remove()
-            filterPool.delete(evictKey)
-          }
-        }
+        evictIdleFilters(glass.enabled ? IDLE_FILTER_LIMIT : 0)
       }
     },
   }

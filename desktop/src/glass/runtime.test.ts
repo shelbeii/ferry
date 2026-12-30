@@ -358,6 +358,13 @@ describe('模态弹层冻结底层玻璃', () => {
     expect(probeHits).toBe(initialHits)
     expect(env.listeners.get('pointermove')?.size ?? 0).toBe(0)
 
+    // 关闭液态玻璃后立即清理空闲 SVG <filter> 节点，释放离屏滤镜资源
+    expect(mod.sharedFilterStats().totalFilters).toBe(1)
+    mod.glass.enabled = false
+    await Promise.resolve()
+    expect(mod.sharedFilterStats()).toEqual({ totalFilters: 0, activeFilters: 0, activeRefs: 0 })
+    mod.glass.enabled = true
+
     unTone()
   })
 })

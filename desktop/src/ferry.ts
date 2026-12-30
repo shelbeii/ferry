@@ -31,6 +31,7 @@ export interface ErrorDetail {
   kind: 'password-required' | 'password-rejected' | 'passphrase-required' | 'passphrase-rejected' | 'sudo-required' | 'sudo-rejected' | 'unknown-host' | 'key-missing' | string
   /** ID of the saved database connection that needs a password. */
   id?: string
+  config?: string
   target?: string
   key?: string
   env?: string
@@ -38,6 +39,7 @@ export interface ErrorDetail {
   prompt?: string
   addr?: string
   fingerprint?: string
+  jump?: string
   /** java-mismatch：哪个应用、需要的 / 现在的 Java 大版本 */
   app?: string
   need?: number
@@ -260,25 +262,31 @@ const LOCAL_ONLY_COMMANDS = new Set([
   'detect',
   'create',
   'disconnect',
+  'config-schema',
+  'config-get',
+  'config-edit',
 ])
 const LOCAL_ONLY_SUBCOMMANDS: Record<string, Set<string>> = {
   db: new Set([
+    // 注：'saved' 非远程 db 子命令，保留兼容 auditClosure.test.ts 历史用例；真实隧道规则命令在 forward.saved。
     'list', 'saved', 'history', 'save', 'remove', 'delete', 'close', 'danger',
     'cleanup-credentials', 'csv-preview', 'queries', 'query-load', 'query-save',
     'query-rename', 'query-delete', 'backups', 'backup-delete',
   ]),
-  forward: new Set(['list', 'close', 'drain', 'reach', 'save-account', 'forget-account']),
+  forward: new Set(['list', 'close', 'drain', 'reach', 'saved', 'save-account', 'forget-account']),
   update: new Set(['check']),
   secret: new Set(['list', 'show', 'delete', 'forget-session']),
   runtime: new Set(['list', 'import', 'remove', 'use']),
   software: new Set(['templates', 'template', 'latest', 'lib']),
   probe: new Set(['prepare']),
 }
-const VALUE_FLAGS = new Set(['-c', '--config', '--dir'])
+/** ferry secrets <target> <action> 中仅 push 连接服务器，其余动作均为纯本地操作。 */
+const LOCAL_ONLY_SECRETS_ACTIONS = new Set(['', 'list', 'team', 'set', 'unset', 'keygen'])
+const VALUE_FLAGS = new Set(['-c', '--config', '--dir', '--target'])
 
-function positionalTokens(args: readonly string[]): [string, string] {
+function positionalTokens(args: readonly string[]): [string, string, string] {
   const pos: string[] = []
-  for (let i = 0; i < args.length && pos.length < 2; i++) {
+  for (let i = 0; i < args.length && pos.length < 3; i++) {
     const a = args[i] ?? ''
     if (VALUE_FLAGS.has(a)) {
       i++
@@ -287,13 +295,14 @@ function positionalTokens(args: readonly string[]): [string, string] {
     if (a.startsWith('-')) continue
     pos.push(a)
   }
-  return [pos[0] ?? '', pos[1] ?? '']
+  return [pos[0] ?? '', pos[1] ?? '', pos[2] ?? '']
 }
 
 export function isLocalOnlyCommand(args: readonly string[]): boolean {
-  const [cmd, sub] = positionalTokens(args)
+  const [cmd, sub, action] = positionalTokens(args)
   if (!cmd) return false
   if (LOCAL_ONLY_COMMANDS.has(cmd)) return true
+  if (cmd === 'secrets') return !!sub && LOCAL_ONLY_SECRETS_ACTIONS.has(action)
   const subs = LOCAL_ONLY_SUBCOMMANDS[cmd]
   if (subs && subs.has(sub)) return true
   return false
@@ -379,7 +388,7 @@ export function ferry<T = unknown>(args: string[], onLine?: (l: FerryLine) => vo
 /** 一次性调用，直接拿结果；失败抛出 FerryError。 */
 export async function call<T = unknown>(args: string[], env: Record<string, string> = {}): Promise<T> {
   const r = await ferry<T>(args, undefined, env).done
-  if (!r.ok) throw new FerryError(r.error ?? '未知错误', r.detail)
+  if (!r.ok) throw new FerryError(r.error ?? '未知错误', r.detail, r.data)
   return r.data as T
 }
 
@@ -613,6 +622,7 @@ export class FerryError extends Error {
   constructor(
     message: string,
     public detail?: ErrorDetail,
+    public data?: unknown,
   ) {
     super(message)
   }
@@ -1938,6 +1948,9 @@ const EV_LABELS: Record<string, string> = {
   LOGS: '日志',
   RUNTIME: '运行环境',
   SOFTWARE: '软件',
+  INSTALL_PHASE: '安装',
+  INSTALL_TASK: '安装任务',
+  HEARTBEAT: '进度',
   FIREWALL: '防火墙',
 }
 export const evLabel = (code?: string) => (code ? EV_LABELS[code] ?? code : '')
@@ -1981,7 +1994,7 @@ export const AUDIT_GROUPS: { label: string; kinds: Record<string, string> }[] = 
   { label: '部署、启停', kinds: { deploy: '部署', rollback: '回滚', control: '启停应用', runjob: '运行定时任务', runtime: '安装 JDK', 'runtime-remove': '卸载 JDK', 'runtime-install': '安装运行环境', 'runtime-uninstall': '卸载运行环境', 'https-renew': '续期 HTTPS 证书', secretset: '更新应用密钥' } },
   { label: '终端、服务器', kinds: { 'terminal-open': '打开终端', 'terminal-close': '关闭终端', 'server-time-sync': '校准服务器时间' } },
   { label: '文件', kinds: { 'file-save': '保存文件', 'file-rename': '改名', 'file-remove': '删除文件', 'file-upload': '上传文件', 'file-mkdir': '新建文件夹', 'file-compress': '压缩文件', 'file-extract': '解压文件' } },
-  { label: '数据库', kinds: { 'db-exec': '执行 SQL', 'redis-exec': '执行 Redis 命令' } },
+  { label: '数据库', kinds: { 'db-exec': '执行 SQL', 'redis-exec': '执行 Redis 命令', 'db-migrate': '数据库迁移', 'db-native-migration': '服务器端数据库迁移', 'db-tools-install': '安装迁移工具' } },
   {
     label: '软件',
     kinds: {

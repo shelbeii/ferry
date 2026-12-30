@@ -112,10 +112,15 @@ function notifyStaleBinaries(count: number): void {
   })
 }
 
+/** 是否有正在进行的下载或安装任务（已打开安装包 'opened' 不属于进行中，不应锁死后续检查更新或重装） */
+export function isUpdateBusy(): boolean {
+  return updater.phase === 'download' || updater.phase === 'install'
+}
+
 /** 打开更新对话框；若因版本不一致打开且尚未拉取发布信息，自动带 --force 查一次。 */
 export function openUpdateDialog(): void {
   updater.dialog = true
-  if (!updater.info && updater.mismatch && !updater.checking && !updater.phase) {
+  if (!updater.info && updater.mismatch && !updater.checking && !isUpdateBusy()) {
     void checkUpdate(false, true)
   }
 }
@@ -143,7 +148,11 @@ export async function checkInstallHealth(): Promise<void> {
 
 /** 查一次。manual：用户点的（失败时抛出）；force：版本不一致时即使命令行已是最新也拉取发布信息。 */
 export async function checkUpdate(manual = false, force = false): Promise<UpdateInfo | undefined> {
-  if (updater.checking || updater.phase) return updater.info
+  if (updater.checking || isUpdateBusy()) return updater.info
+  if (updater.phase === 'opened') {
+    updater.phase = ''
+    updater.message = ''
+  }
   updater.checking = true
   try {
     const [desktopVer, firstInfo] = await Promise.all([
@@ -216,7 +225,7 @@ let job: Running<{ message: string }> | undefined
 export async function installUpdate(): Promise<void> {
   const info = updater.info
   const repair = !info?.newer && !!updater.mismatch
-  if ((!info?.newer && !repair) || !info?.install || updater.phase) return
+  if ((!info?.newer && !repair) || !info?.install || isUpdateBusy()) return
   Object.assign(updater, { phase: 'download', done: 0, total: info.size ?? 0, error: '', message: '' })
   const args = ['update', 'install']
   if (info.install === 'installer') args.push('--restart')

@@ -124,20 +124,45 @@ function lost(srv: Server, why: string) {
 
 /**
  * 串行双优先级发帧：始终同一时刻只写一帧且同请求 id 内严格保序；
- * 取消、终端按键、流控与 resize 高优先插队，避免多 MB 的任务历史保存等大帧阻塞交互体验。
+ * 取消、终端按键、流控与 resize 高优先插队，避免多 MB 的任务历史保存等大帧阻塞交互体验，
+ * 同时绝不允许同 id 的控制帧越过尚未发出的 run 帧。
  */
 const HIGH_PRIORITY_OPS = new Set(['cancel', 'input', 'flow', 'resize', 'quit'])
 export function inOrder(send: (msg: string) => Promise<void>): (msg: unknown) => Promise<void> {
-  type QueueItem = { msg: unknown; resolve: () => void; reject: (e: unknown) => void }
+  type QueueItem = { id?: string; seq: number; msg: unknown; resolve: () => void; reject: (e: unknown) => void }
   const high: QueueItem[] = []
   const normal: QueueItem[] = []
+  let nextSeq = 0
   let draining = false
+  const pickNext = (): QueueItem => {
+    for (let i = 0; i < high.length; i++) {
+      const item = high[i]
+      if (!item.id) return high.splice(i, 1)[0]
+      let blocked = false
+      for (let j = 0; j < normal.length; j++) {
+        if (normal[j].id === item.id && normal[j].seq < item.seq) {
+          blocked = true
+          break
+        }
+      }
+      if (blocked) continue
+      for (let j = 0; j < i; j++) {
+        if (high[j].id === item.id) {
+          blocked = true
+          break
+        }
+      }
+      if (blocked) continue
+      return high.splice(i, 1)[0]
+    }
+    return normal.shift()!
+  }
   const drain = async () => {
     if (draining) return
     draining = true
     try {
       while (high.length > 0 || normal.length > 0) {
-        const next = high.shift() ?? normal.shift()!
+        const next = pickNext()
         try {
           await send(serveFrame(next.msg))
           next.resolve()
@@ -151,9 +176,11 @@ export function inOrder(send: (msg: string) => Promise<void>): (msg: unknown) =>
   }
   return (msg) =>
     new Promise<void>((resolve, reject) => {
-      const op = msg && typeof msg === 'object' ? (msg as { op?: unknown }).op : undefined
+      const obj = msg && typeof msg === 'object' ? (msg as { op?: unknown; id?: unknown }) : undefined
+      const op = obj?.op
+      const id = typeof obj?.id === 'string' && obj.id ? obj.id : undefined
       const q = typeof op === 'string' && HIGH_PRIORITY_OPS.has(op) ? high : normal
-      q.push({ msg, resolve, reject })
+      q.push({ id, seq: ++nextSeq, msg, resolve, reject })
       void drain()
     })
 }
@@ -288,6 +315,11 @@ export async function writeConfig(path: string, content: string): Promise<void> 
   await bridge('/write_config', { path, content })
 }
 
+/** 桌面端安全保存日志文件（后端限制仅允许 .log / .txt 原子写入，避免 WebKitGTK / WKWebView 拦截 blob: 下载）。 */
+export async function saveLogFile(path: string, content: string): Promise<void> {
+  if (isTauri) await invoke('save_log_file', { path, content })
+}
+
 // ---------------------------------------------------------------- 内置浏览器
 
 /** 内置浏览器的数据（缓存、Cookie、登录状态等）占用多少字节；null = 不能单独统计、清理（macOS、浏览器调试时） */
@@ -419,15 +451,23 @@ export async function appInfo(): Promise<{ name: string; version: string; tauri:
   return { name: await app.getName(), version: await app.getVersion(), tauri: await app.getTauriVersion() }
 }
 
-/** 复制密码：Windows 与 macOS 上均标记不进剪贴板历史、不同步到云/通用剪贴板，30 秒后还在剪贴板里就清掉；其他系统普通复制。
+function isUnsupportedSecretClipError(e: unknown): boolean {
+  const msg = e instanceof Error ? e.message : typeof e === 'string' ? e : ''
+  return msg.trim().toLowerCase() === 'unsupported'
+}
+
+/** 复制密码：Windows 与 macOS 上均标记不进剪贴板历史、不同步到云/通用剪贴板，30 秒后还在剪贴板里就清掉；
+ *  仅非 Tauri 浏览器调试或无原生安全剪贴板的平台（后端明确返回 unsupported）回退普通复制，避免安全剪贴板失败时 fail-open 泄露明文。
  *  返回 true = 用了不进历史、会自动清的复制 */
 export async function copySecret(text: string): Promise<boolean> {
   if (isTauri) {
     try {
       await invoke('copy_secret', { text })
       return true
-    } catch {
-      // 不是 Windows：下面普通复制
+    } catch (e) {
+      if (!isUnsupportedSecretClipError(e)) {
+        throw e instanceof Error ? e : new Error(String(e))
+      }
     }
   }
   await navigator.clipboard.writeText(text)

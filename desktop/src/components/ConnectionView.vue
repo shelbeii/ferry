@@ -4,8 +4,9 @@ import { computed, defineAsyncComponent, onActivated, onBeforeUnmount, onDeactiv
 import { ElMessageBox } from 'element-plus'
 import { ChatDotRound, Close, Delete, EditPen, FolderOpened, Monitor, Plus, Share, SwitchButton, User } from '@element-plus/icons-vue'
 import { type Connection } from '../ferry'
-import { connGen, freeNumber, hangupConnection, newTermTab, pageTerminals, resolvedTheme, type TermTab } from '../state'
-import { countServerTunnels, openTunnelDrawer, resetAutoStartForServer, triggerAutoStartTunnels } from '../tunnels'
+import type { AiQuestion } from '../ai'
+import { aiAskRequest, connGen, freeNumber, hangupConnection, newTermTab, pageTerminals, resolvedTheme, type TermTab } from '../state'
+import { countServerTunnels, openTunnelDrawer, resetAutoStartForServer, sameConfigPath, triggerAutoStartTunnels } from '../tunnels'
 import { themeDef } from '../theme'
 import SshPanel from './SshPanel.vue'
 import ServerInfoPanel from './ServerInfoPanel.vue'
@@ -37,6 +38,24 @@ const serverPanel = ref<InstanceType<typeof ServerInfoPanel>>()
 const aiOpen = ref(false)
 const aiUsed = ref(false) // 第一次打开后才创建（之后关掉再打开还是原来的对话）
 const aiStatus = ref({ running: false, pending: false })
+const aiQuestion = ref<AiQuestion>()
+
+function onAiQuestionHandled(question: AiQuestion) {
+  if (aiQuestion.value === question) aiQuestion.value = undefined
+}
+
+// 任务面板里点了「让 AI 看看」：是这个独立连接就打开对应服务器的 AI 助手
+watch(
+  aiAskRequest,
+  (r) => {
+    if (!r || !sameConfigPath(r.config, props.config) || r.target !== props.conn.name) return
+    aiAskRequest.value = null
+    aiQuestion.value = { text: r.text }
+    aiUsed.value = true
+    aiOpen.value = true
+  },
+  { immediate: true },
+)
 
 const addr = computed(() => `${props.conn.user}@${props.conn.host}:${props.conn.port}`)
 // 有终端连着（或正在连接）：显示「断开」
@@ -108,6 +127,7 @@ watch(
     tabs.splice(0)
     filesOpen.value = sshOpen.value = serverOpen.value = aiOpen.value = false
     aiStatus.value = { running: false, pending: false }
+    aiQuestion.value = undefined
     runtimeOpen.value = false
   },
 )
@@ -201,7 +221,7 @@ onBeforeUnmount(() => tabs.forEach(drop))
     <el-drawer v-if="serverUsed" v-model="serverOpen" direction="rtl" size="80%" append-to-body :title="`服务器信息：${conn.title}`" @open="serverPanel?.load()">
       <ServerInfoPanel ref="serverPanel" :config="config" :target="conn.name" :connected="tabs.some((t) => t.state === 'open')" :active="shown && serverOpen" bar />
     </el-drawer>
-    <AiDrawer v-if="aiUsed" v-model="aiOpen" :config="config" :target="conn.name" :server="conn" :title="conn.title" plain @status-change="aiStatus = $event" />
+    <AiDrawer v-if="aiUsed" v-model="aiOpen" :config="config" :target="conn.name" :server="conn" :title="conn.title" :question="aiQuestion" plain @question-handled="onAiQuestionHandled" @status-change="aiStatus = $event" />
   </div>
 </template>
 

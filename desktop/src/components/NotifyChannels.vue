@@ -69,6 +69,8 @@ const blank = (): NotifyChannel => ({ id: '', name: '', kind: 'dingtalk', on: []
 const draft = reactive<NotifyChannel>(blank())
 const draftURL = ref('')
 const draftSign = ref('')
+const draftSignDeleted = ref(false)
+const draftHasSavedSign = computed(() => !draftSignDeleted.value && !!draft.id && has('sign', draft.id))
 const testing = ref(false)
 const testResult = ref<{ ok: boolean; msg: string }>()
 // 「成功」「失败」两个开关：都开 = 空列表（都发）
@@ -95,6 +97,7 @@ function openEdit(i: number) {
   Object.assign(draft, blank(), c ? { ...c, on: [...(c.on ?? [])], scope: [...(c.scope ?? [])] } : {})
   draftURL.value = ''
   draftSign.value = ''
+  draftSignDeleted.value = false
   testResult.value = undefined
   editing.value = true
 }
@@ -121,14 +124,17 @@ function saveEdit() {
   } else {
     props.notify.channels[editIndex.value] = { ...draft }
   }
-  for (const [what, v] of [
-    ['url', url],
-    ['sign', draftSign.value.trim()],
-  ] as const) {
-    if (v) {
-      pending[`${what}:${draft.id}`] = v
-      pendingDeletes.delete(`${what}:${draft.id}`)
-    }
+  const sign = draftSign.value.trim()
+  if (url) {
+    pending[`url:${draft.id}`] = url
+    pendingDeletes.delete(`url:${draft.id}`)
+  }
+  if (sign) {
+    pending[`sign:${draft.id}`] = sign
+    pendingDeletes.delete(`sign:${draft.id}`)
+  } else if (draftSignDeleted.value) {
+    delete pending[`sign:${draft.id}`]
+    pendingDeletes.add(`sign:${draft.id}`)
   }
   editing.value = false
 }
@@ -148,8 +154,7 @@ async function remove(i: number) {
 }
 
 function deleteDraftSign() {
-  delete pending[`sign:${draft.id}`]
-  pendingDeletes.add(`sign:${draft.id}`)
+  draftSignDeleted.value = true
   draftSign.value = ''
 }
 
@@ -160,10 +165,10 @@ async function test() {
   testResult.value = undefined
   const env: Record<string, string> = { FERRY_NOTIFY_TEST_KIND: draft.kind }
   const url = draftURL.value.trim() || (draft.id ? pending[`url:${draft.id}`] : '')
-  const sign = draftSign.value.trim() || (draft.id ? pending[`sign:${draft.id}`] : '')
+  const sign = draftSign.value.trim() || (!draftSignDeleted.value && draft.id ? pending[`sign:${draft.id}`] : '')
   if (url) env.FERRY_NOTIFY_TEST_URL = url
   if (sign) env.FERRY_NOTIFY_TEST_SIGN = sign
-  else if (draft.id && pendingDeletes.has(`sign:${draft.id}`)) env.FERRY_NOTIFY_TEST_NO_SIGN = '1'
+  else if (draftSignDeleted.value || (draft.id && pendingDeletes.has(`sign:${draft.id}`))) env.FERRY_NOTIFY_TEST_NO_SIGN = '1'
   const saved = draft.id && stored.value[draft.id]?.url && !pendingDeletes.has(`url:${draft.id}`)
   try {
     await call(['notify', 'test', ...(saved ? [draft.id] : [])], env)
@@ -176,7 +181,7 @@ async function test() {
   }
 }
 let testSequence = 0
-watch(() => [editing.value, JSON.stringify(draft), draftURL.value, draftSign.value], () => { testSequence++; testing.value = false; testResult.value = undefined }, { flush: 'sync' })
+watch(() => [editing.value, JSON.stringify(draft), draftURL.value, draftSign.value, draftSignDeleted.value], () => { testSequence++; testing.value = false; testResult.value = undefined }, { flush: 'sync' })
 
 function getSecretChanges() { return notifySecretChanges(pending, pendingDeletes) }
 function acceptSecretChanges() {
@@ -236,9 +241,9 @@ defineExpose({ getSecretChanges, acceptSecretChanges })
               type="password"
               show-password
               class="mono"
-              :placeholder="draft.id && has('sign', draft.id) ? '已保存（填写则替换）' : draft.kind === 'webhook' ? '可选：HMAC-SHA256 签名密钥' : draft.kind === 'telegram' ? 'URL 已带 chat_id 时可留空' : draft.kind === 'email' ? 'URL 已含密码时可留空' : '机器人设了加签 / 签名校验才填'"
+              :placeholder="draftHasSavedSign ? '已保存（填写则替换）' : draft.kind === 'webhook' ? '可选：HMAC-SHA256 签名密钥' : draft.kind === 'telegram' ? 'URL 已带 chat_id 时可留空' : draft.kind === 'email' ? 'URL 已含密码时可留空' : '机器人设了加签 / 签名校验才填'"
             />
-            <GlassButton v-if="draft.id && has('sign', draft.id)" @click="deleteDraftSign">删除</GlassButton>
+            <GlassButton v-if="draftHasSavedSign" @click="deleteDraftSign">删除</GlassButton>
           </div>
         </el-form-item>
         <el-form-item label="什么时候发">

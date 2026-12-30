@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch 
 import { ElMessage } from 'element-plus'
 import { Search, Close, Loading } from '@element-plus/icons-vue'
 import { bytes, ferryRaw, time, type LogRun, type LogSearch, type Running } from '../ferry'
+import { isTauri, pickSaveFile, saveLogFile } from '../platform'
 import { readCall, ReadCanceled, useReadRequests } from '../readRequests'
 import { buildLogAiPrompt, createLogLineMatcher, filterLogLines, type LogLevelFilter } from '../aiRunbooks'
 
@@ -116,13 +117,25 @@ const virtualCtxLines = computed(() => {
   }
 })
 
-function downloadLog() {
+async function downloadLog() {
+  const suffix = composeService.value ? `-${composeService.value}` : ''
+  const filename = `${props.app}${suffix}-${props.target}.log`
+  if (isTauri) {
+    try {
+      const picked = await pickSaveFile('保存日志', filename, '日志文件', ['log', 'txt'])
+      if (!picked) return
+      await saveLogFile(picked, text.value)
+      ElMessage.success('日志已保存')
+    } catch (e) {
+      ElMessage.error(`保存日志失败：${(e as Error)?.message || String(e)}`)
+    }
+    return
+  }
   const blob = new Blob([text.value], { type: 'text/plain;charset=utf-8' })
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url
-  const suffix = composeService.value ? `-${composeService.value}` : ''
-  a.download = `${props.app}${suffix}-${props.target}.log`
+  a.download = filename
   a.click()
   URL.revokeObjectURL(url)
 }

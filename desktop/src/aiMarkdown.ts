@@ -5,6 +5,24 @@ import { highlightCode } from './aiCodeHighlight'
 const markdown = new MarkdownIt({ html: false, linkify: true, breaks: true })
 markdown.validateLink = (url) => /^https?:\/\//i.test(url.trim())
 
+// 移除外链的原生 href，改写为 data-external-href 并禁用拖拽，彻底阻止中键/右键/拖放导致主 WebView 跳离应用
+markdown.renderer.rules.link_open = (tokens, idx, options, _env, self) => {
+  const token = tokens[idx]
+  const href = (token.attrGet('href') ?? '').trim()
+  if (token.attrs) {
+    token.attrs = token.attrs.filter(([name]) => name !== 'href')
+  }
+  if (/^https?:\/\//i.test(href)) {
+    token.attrSet('data-external-href', href)
+    token.attrSet('role', 'link')
+    token.attrSet('tabindex', '0')
+    token.attrSet('draggable', 'false')
+    token.attrSet('rel', 'noopener noreferrer')
+    if (!token.attrGet('title')) token.attrSet('title', href)
+  }
+  return self.renderToken(tokens, idx, options)
+}
+
 // 表格放进可横向滚动的框里，宽表格不撑破抽屉
 markdown.renderer.rules.table_open = () => '<div class="table-wrap"><table>'
 markdown.renderer.rules.table_close = () => '</table></div>'

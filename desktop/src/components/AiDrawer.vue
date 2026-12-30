@@ -1,3 +1,184 @@
+<script lang="ts">
+import { auditKindText } from '../ferry'
+
+const CALL_VERBS: Record<string, string> = { start: '启动', stop: '停止', restart: '重启' }
+
+function asRecord(v: unknown): Record<string, unknown> {
+  return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {}
+}
+
+function asText(v: unknown): string {
+  if (v == null) return ''
+  if (typeof v === 'string') return v
+  if (typeof v === 'number' || typeof v === 'boolean') return String(v)
+  return ''
+}
+
+function asList(v: unknown): unknown[] {
+  if (Array.isArray(v)) return v
+  return v == null || v === '' ? [] : [v]
+}
+
+function asTextList(v: unknown): string[] {
+  return asList(v).map(asText).filter(Boolean)
+}
+
+export function aiCallPurpose(c?: { input?: unknown }): string {
+  return asText(asRecord(c?.input).purpose)
+}
+
+export function formatAiCallTitle(c?: { name?: unknown; input?: unknown }): string {
+  const name = asText(c?.name)
+  if (!c) return ''
+  try {
+    const raw = asRecord(c.input)
+    const str = (k: string) => asText(raw[k])
+    switch (name) {
+      case 'run_command':
+        return str('command')
+      case 'app_status':
+        return '查看各应用的状态'
+      case 'app_logs':
+        return `看 ${str('app')}${str('service') ? '（服务 ' + str('service') + '）' : ''} 的${str('source') === 'file' ? '日志文件' : '服务输出'}${str('path') ? '（' + str('path') + '）' : ''}${str('keyword') ? '，搜索「' + str('keyword') + '」' : ''}`
+      case 'server_software':
+        return '列出服务器上已有的软件'
+      case 'app_releases':
+        return `查看${str('app') ? ' ' + str('app') + ' ' : '应用'}保留的版本`
+      case 'software_templates':
+        return '查看软件模板库'
+      case 'template_guide':
+        return '查看软件模板的格式'
+      case 'write_file':
+        return `写文件 ${str('path')}`
+      case 'patch_file':
+        return `局部修改 ${str('path')}`
+      case 'software_config_get':
+        return str('id') ? `查看软件配置 ${str('id')}` : `列出 ${str('instance') || str('unit') || str('container') || '软件'} 的配置文件`
+      case 'software_config_edit':
+        return `修改软件配置 ${str('id')}${raw.apply ? '（并重载生效）' : ''}`
+      case 'app_control': {
+        const apps = asTextList(raw.apps)
+        const action = str('action')
+        return `${CALL_VERBS[action] ?? action}应用 ${apps.join('、')}`
+      }
+      case 'rollback':
+        return `回滚 ${str('app')}${str('to') ? ' 到 ' + str('to') : ''}`
+      case 'software_install':
+        return `安装软件 ${str('template') || '（自定义模板）'}${str('version') ? ' ' + str('version') : ''}`
+      case 'software_control': {
+        const action = str('action')
+        return `${CALL_VERBS[action] ?? action}软件 ${str('name')}`
+      }
+      case 'software_upgrade':
+        return `升级软件 ${str('name')}${str('version') ? ' 到 ' + str('version') : ''}`
+      case 'software_restore':
+        return `恢复软件 ${str('name')}`
+      case 'software_backup':
+        return `给 ${str('name')} 设置数据备份`
+      case 'server_ports':
+        return '查看端口和防火墙'
+      case 'ssh_sessions':
+        return '查看谁连着服务器'
+      case 'server_check':
+        return '测试连接和网络延迟'
+      case 'port_check':
+        return `从这台电脑测端口 ${asTextList(raw.ports).join('、')}`
+      case 'preflight':
+        return '部署前检查'
+      case 'software_logs':
+        return `看 ${str('name') || str('unit') || str('container')} 的日志`
+      case 'deploy_changes':
+        return '查看部署会带上线的改动'
+      case 'build_log':
+        return str('file') ? `看构建日志 ${str('file')}` : '查看构建日志'
+      case 'port_control':
+        return `${str('action') === 'close' ? '关闭' : '放行'}端口 ${str('port')}`
+      case 'firewall_enable':
+        return '打开防火墙'
+      case 'ssh_disconnect':
+        return `断开 SSH 连接（PID ${asTextList(raw.pids).join('、')}）`
+      case 'backup_run':
+        return `现在备份 ${str('name') || '全部'}`
+      case 'backup_status':
+        return `查看数据备份${raw.remote ? '（异地的）' : raw.files ? '（备份文件）' : ''}`
+      case 'backup_fetch':
+        return `把异地的备份 ${str('file')} 取回服务器`
+      case 'run_job':
+        return `现在运行定时任务 ${str('app')}`
+      case 'server_problems':
+        return '检查服务器有没有问题'
+      case 'deploy_history':
+        return '查看部署记录'
+      case 'audit_log': {
+        const kind = str('kind')
+        return `查看审计记录${kind ? `（${auditKindText(kind)}）` : ''}`
+      }
+      case 'deploy':
+        return `部署 ${asTextList(raw.apps).join('、')}`
+      case 'ask_secret':
+        return `请你填写：${asList(raw.fields).map((f) => asText(asRecord(f).label)).filter(Boolean).join('、')}`
+      case 'save_software_template':
+        return '保存软件模板'
+      case 'db_connections':
+        return '查看数据库连接'
+      case 'db_schema':
+        return str('table') ? `看表结构 ${str('table')}` : str('database') ? `看库 ${str('database')} 里的表` : '看有哪些库'
+      case 'db_query':
+        return `查询数据库${str('database') ? ' ' + str('database') : ''}`
+      case 'db_execute': {
+        const conns = asTextList(raw.connections)
+        if (conns.length > 1) return `批量改数据库（${conns.length} 个库）`
+        const conn = str('connection') || conns[0] || ''
+        return `改数据库${conn ? ' ' + conn : ''}${str('database') ? ' · ' + str('database') : ''}`
+      }
+      case 'config_schema':
+        return str('query') ? `查配置项：${str('query')}` : str('path') ? `查配置项 ${str('path')} 的说明` : '查有哪些配置项'
+      case 'config_get':
+        return str('scope') === 'local' ? '看这台电脑的本机设置' : str('path') ? `看配置 ${str('path')}` : '看项目配置 ferry.yaml'
+      case 'config_edit': {
+        const edits = asList(raw.edits)
+        const what = edits.map((e) => asText(asRecord(e).path)).filter(Boolean).slice(0, 3).join('、')
+        return `${str('scope') === 'local' ? '改本机设置' : '改项目配置'}${what ? '：' + what : ''}${edits.length > 3 ? ` 等 ${edits.length} 处` : ''}`
+      }
+      case 'redis_query':
+        return `Redis：${str('command').slice(0, 60)}`
+      case 'redis_execute': {
+        const conns = asTextList(raw.connections)
+        const cnt = str('commands').split('\n').filter((l) => l.trim()).length
+        if (conns.length > 1) return `批量改 Redis（${conns.length} 个连接，${cnt} 条命令）`
+        const conn = str('connection') || conns[0] || ''
+        return `改 Redis${conn ? ' ' + conn : ''}（${cnt} 条命令）`
+      }
+      case 'files_list':
+        return str('path') ? `列目录 ${str('path')}` : '列目录'
+      case 'files_list_sudo':
+        return `用 sudo 列目录 ${str('path')}`
+      case 'files_preview':
+        return `查看文件 ${str('path')}`
+      case 'files_size':
+        return `文件大小 ${str('path')}`
+      case 'files_access':
+        return `检查权限 ${str('path')}`
+      case 'files_download':
+        return `下载 ${asTextList(raw.paths).map((p) => p.split('/').pop() || p).join('、')}`
+      case 'files_upload':
+        return `上传 ${asList(raw.locals).length} 个文件到 ${str('dir')}`
+      case 'server_info':
+        return '查看服务器信息'
+      case 'app_info':
+        return `查看 ${str('app')} 的运行情况`
+      case 'app_log_runs':
+        return `查看 ${str('app')} 的历史运行`
+      case 'keep_scan':
+        return `查看 ${str('app')} 要保留的文件`
+    }
+    return name
+  } catch {
+    return name
+  }
+}
+</script>
+
 <script setup lang="ts">
 // AI 助手默认只读。允许改动后，有限自动确认仅适用于符合条件的非生产项目应用操作。
 // 每句话（或每次确认）调用一次 ferry ai，对话的上下文和待确认的操作保存在 ferry 那边（按对话 ID 接着来）。
@@ -8,7 +189,7 @@ import 'element-plus/es/components/image/style/css'
 import 'element-plus/es/components/image-viewer/style/css'
 import 'element-plus/es/components/popconfirm/style/css'
 import { Promotion, VideoPause, Plus, Setting, CaretRight, CaretBottom, Loading, WarningFilled, Clock, Delete, Cpu, Opportunity, ArrowDown, EditPen, Download, Close, Picture, FullScreen, Lock, InfoFilled, CopyDocument, RefreshRight, Check } from '@element-plus/icons-vue'
-import { auditKindText, call, ferry, isSecretKind, type FerryLine } from '../ferry'
+import { call, ferry, isSecretKind, type FerryLine } from '../ferry'
 import { onFileDrop, openUrl, pickSaveFile } from '../platform'
 import { appSettings, secretRequest, trustRequest, settingsRequest, noteConfigWritten } from '../state'
 import { defaultEffort, effortLabel, effortOptions, modelEffort, addUsage, zeroUsage, usageText, formatTotalUsage, findModelByName, type AiQuestion, type Usage } from '../ai'
@@ -198,7 +379,7 @@ function useRunbook(rb: AiRunbook) {
     input.value = input.value.trim() ? `${input.value}\n${rb.prompt}` : rb.prompt
     return
   }
-  void send(rb.prompt)
+  void send(rb.prompt, { images: [], clearComposer: false })
 }
 
 const waitingItem = computed(() => items.value.find((x) => x.waiting))
@@ -744,11 +925,13 @@ async function run(message: string, decide?: { choice: string; id: string; reaso
     items.value.push({ kind: 'usage', text: usageText(turnUsage, findModelByName(models.value, turnModel)), fresh: true })
   }
   if (!r.ok) {
+    // 审批已被后端消费后（approvalId 不再匹配原待确认项），不再挂载必然失效的 --decide 重试闭包
+    const effectiveRetry = !decide || r.data?.approvalId === decide.id ? retry : undefined
     const d = r.detail
     if (d?.kind === 'unknown-host') {
-      trustRequest.value = { target: d.target || props.target, config: props.config, retry }
-    } else if (d && isSecretKind(d.kind) && retry) {
-      secretRequest.value = { detail: d, config: props.config, retry }
+      trustRequest.value = { target: d.target || props.target, config: props.config, retry: effectiveRetry }
+    } else if (d && isSecretKind(d.kind) && effectiveRetry) {
+      secretRequest.value = { detail: d, config: props.config, retry: effectiveRetry }
     }
     const errText = r.error ?? '出错了'
     const errKind = classifyAiError(errText)
@@ -756,7 +939,7 @@ async function run(message: string, decide?: { choice: string; id: string; reaso
       kind: 'error',
       text: errKind === 'cancelled' ? '已停止生成' : errText,
       errorKind: errKind,
-      retry,
+      retry: effectiveRetry,
       fresh: true,
     })
     // 进行到一半的工具调用不会再有结果
@@ -778,7 +961,7 @@ async function run(message: string, decide?: { choice: string; id: string; reaso
       for (const s of next.secrets) {
         if (!secureValues.some((x) => x.name === s.name)) secureValues.push(s)
       }
-      void send(next.text, false, next.images)
+      void send(next.text, { images: next.images, clearComposer: false })
     })
   }
   return r
@@ -804,21 +987,35 @@ function cancelEdit() {
   attachments.value = []
 }
 
-async function send(text = input.value, retry = false, images = attachments.value, retryRewind = 0) {
-  text = text.trim()
-  if ((!text && !images.length) || running.value || loadingConversation.value || adding.value) return
+interface SendOptions {
+  retry?: boolean
+  images?: AiImage[]
+  rewind?: number
+  clearComposer?: boolean
+}
+
+async function send(text?: string, opts: SendOptions = {}) {
+  const fromComposer = text === undefined
+  const clearComposer = opts.clearComposer ?? fromComposer
+  const retry = !!opts.retry
+  const rawText = (fromComposer ? input.value : text).trim()
+  const images = opts.images !== undefined ? opts.images : (fromComposer ? [...attachments.value] : [])
+  if ((!rawText && !images.length) || running.value || loadingConversation.value || adding.value) return
   if (!models.value.length) { ElMessage.warning('请先在模型设置里添加一个模型'); return }
-  let rewind = retry ? retryRewind : 0
-  if (!retry && editing.value > 0 && conv.value) {
-    // 去掉这句和它后面的，换成新的这句
+  let rewind = opts.rewind ?? 0
+  if (!retry && rewind === 0 && fromComposer && editing.value > 0 && conv.value) {
     rewind = editing.value
+  }
+  if (!retry && rewind > 0) {
+    // 去掉这句和它后面的，换成新的这句
     let n = 0
     const at = items.value.findIndex((x) => x.kind === 'user' && ++n === rewind)
     if (at >= 0) items.value = items.value.slice(0, at)
+    if (!conv.value) rewind = 0
   }
-  editing.value = 0
+  if (fromComposer || rewind > 0) editing.value = 0
   // 这句话里用到的安全输入的值（随这句交给 Ferry）；仅在发送成功后清理，失败重试或编辑重发时不丢失
-  const secrets = secureValues.filter((x) => text.includes(`{{secret:${x.name}}}`))
+  const secrets = secureValues.filter((x) => rawText.includes(`{{secret:${x.name}}}`))
   const usedNames = new Set(secrets.map((x) => x.name))
   // 发起新轮次或点击重试时均清空历史错误卡片的旧重试回调，防止成功后残余按钮误用早期 turnRewind 回退删除后续历史
   for (const x of items.value) {
@@ -832,20 +1029,22 @@ async function send(text = input.value, retry = false, images = attachments.valu
       w.done = true
       w.decision = 'skipped'
     }
-    items.value.push({ kind: 'user', text, images: images.length ? images : undefined, fresh: true })
-    input.value = ''
-    attachments.value = []
+    items.value.push({ kind: 'user', text: rawText, images: images.length ? images : undefined, fresh: true })
+    if (clearComposer) {
+      input.value = ''
+      attachments.value = []
+    }
   }
   // 捕获本轮用户消息的 1-based 序号：重试时保留同一位置 --rewind（Go 端会仅在 conv.UserCount() >= rewind 时安全回退，避免重复追加）
   const turnRewind = rewind > 0 ? rewind : items.value.filter((x) => x.kind === 'user').length
   following.value = scrollFollow.forceFollow()
   const conversation = conversationSeq
-  const res = await run(text, undefined, () => {
+  const res = await run(rawText, undefined, () => {
     if (disposed || conversation !== conversationSeq) return
     for (const s of secrets) {
       if (!secureValues.some((x) => x.name === s.name)) secureValues.push(s)
     }
-    send(text, true, images, turnRewind)
+    void send(rawText, { retry: true, images, rewind: turnRewind, clearComposer: false })
   }, rewind, images, secrets)
   if (res?.ok && conversation === conversationSeq) {
     secureValues = secureValues.filter((x) => !usedNames.has(x.name))
@@ -900,11 +1099,11 @@ async function interruptAndSendQueued() {
   for (const s of q.secrets) {
     if (!secureValues.some((x) => x.name === s.name)) secureValues.push(s)
   }
-  void send(q.text, false, q.images)
+  void send(q.text, { images: q.images, clearComposer: false })
 }
 
 function regenerateLast() {
-  if (running.value || loadingConversation.value) return
+  if (running.value || loadingConversation.value || adding.value) return
   let lastUserIdx = -1
   let userOrdinal = 0
   for (let i = 0; i < items.value.length; i++) {
@@ -915,8 +1114,7 @@ function regenerateLast() {
   }
   if (lastUserIdx < 0) return
   const prev = items.value[lastUserIdx]
-  editing.value = userOrdinal
-  void send(prev.text ?? '', false, [...(prev.images ?? [])])
+  void send(prev.text ?? '', { images: [...(prev.images ?? [])], rewind: userOrdinal, clearComposer: false })
 }
 
 async function decide(it: Item, choice: 'approve' | 'approve-batch' | 'always' | 'reject', secrets: SecretValue[] = [], reason = '') {
@@ -962,6 +1160,18 @@ function startRejectWithReason(id: string) {
 
 function submitRejectWithReason(it: Item) {
   void decide(it, 'reject', [], rejectReason.value)
+}
+
+function onRejectReasonKeydown(e: Event | KeyboardEvent, it: Item) {
+  const ke = e as KeyboardEvent
+  if (ke.isComposing || ke.keyCode === 229) return
+  if (ke.key === 'Enter') {
+    ke.preventDefault()
+    submitRejectWithReason(it)
+  } else if (ke.key === 'Escape') {
+    ke.preventDefault()
+    rejectingId.value = ''
+  }
 }
 
 async function stop() {
@@ -1152,8 +1362,9 @@ watch([open, () => props.question], ([shown, question]) => {
 }, { immediate: true })
 
 function onKey(e: KeyboardEvent) {
+  if (e.isComposing || e.keyCode === 229) return
   if (e.key === 'Escape' && editing.value) { e.preventDefault(); cancelEdit(); return }
-  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+  if (e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault()
     if (running.value) queueCurrentInput()
     else send()
@@ -1171,145 +1382,8 @@ function lineCount(text?: string): number {
   return text.replace(/\n$/, '').split('\n').length
 }
 
-const verbs: Record<string, string> = { start: '启动', stop: '停止', restart: '重启' }
-
 function callTitle(c: Call): string {
-  const i = c.input as Record<string, string>
-  switch (c.name) {
-    case 'run_command':
-      return i.command ?? ''
-    case 'app_status':
-      return '查看各应用的状态'
-    case 'app_logs':
-      return `看 ${i.app}${i.service ? '（服务 ' + i.service + '）' : ''} 的${i.source === 'file' ? '日志文件' : '服务输出'}${i.path ? '（' + i.path + '）' : ''}${i.keyword ? '，搜索「' + i.keyword + '」' : ''}`
-    case 'server_software':
-      return '列出服务器上已有的软件'
-    case 'app_releases':
-      return `查看${i.app ? ' ' + i.app + ' ' : '应用'}保留的版本`
-    case 'software_templates':
-      return '查看软件模板库'
-    case 'template_guide':
-      return '查看软件模板的格式'
-    case 'write_file':
-      return `写文件 ${i.path ?? ''}`
-    case 'patch_file':
-      return `局部修改 ${i.path ?? ''}`
-    case 'software_config_get':
-      return i.id ? `查看软件配置 ${i.id}` : `列出 ${i.instance || i.unit || i.container || '软件'} 的配置文件`
-    case 'software_config_edit':
-      return `修改软件配置 ${i.id ?? ''}${c.input.apply ? '（并重载生效）' : ''}`
-    case 'app_control': {
-      const apps = (c.input.apps as string[] | undefined) ?? []
-      return `${verbs[i.action] ?? i.action}应用 ${apps.join('、')}`
-    }
-    case 'rollback':
-      return `回滚 ${i.app}${i.to ? ' 到 ' + i.to : ''}`
-    case 'software_install':
-      return `安装软件 ${i.template || '（自定义模板）'}${i.version ? ' ' + i.version : ''}`
-    case 'software_control':
-      return `${verbs[i.action] ?? i.action}软件 ${i.name}`
-    case 'software_upgrade':
-      return `升级软件 ${i.name}${i.version ? ' 到 ' + i.version : ''}`
-    case 'software_restore':
-      return `恢复软件 ${i.name}`
-    case 'software_backup':
-      return `给 ${i.name} 设置数据备份`
-    case 'server_ports':
-      return '查看端口和防火墙'
-    case 'ssh_sessions':
-      return '查看谁连着服务器'
-    case 'server_check':
-      return '测试连接和网络延迟'
-    case 'port_check':
-      return `从这台电脑测端口 ${((c.input.ports as number[] | undefined) ?? []).join('、')}`
-    case 'preflight':
-      return '部署前检查'
-    case 'software_logs':
-      return `看 ${i.name || i.unit || i.container} 的日志`
-    case 'deploy_changes':
-      return '查看部署会带上线的改动'
-    case 'build_log':
-      return i.file ? `看构建日志 ${i.file}` : '查看构建日志'
-    case 'port_control':
-      return `${i.action === 'close' ? '关闭' : '放行'}端口 ${i.port}`
-    case 'firewall_enable':
-      return '打开防火墙'
-    case 'ssh_disconnect':
-      return `断开 SSH 连接（PID ${((c.input.pids as number[] | undefined) ?? []).join('、')}）`
-    case 'backup_run':
-      return `现在备份 ${i.name || '全部'}`
-    case 'backup_status':
-      return `查看数据备份${c.input.remote ? '（异地的）' : c.input.files ? '（备份文件）' : ''}`
-    case 'backup_fetch':
-      return `把异地的备份 ${i.file ?? ''} 取回服务器`
-    case 'run_job':
-      return `现在运行定时任务 ${i.app ?? ''}`
-    case 'server_problems':
-      return '检查服务器有没有问题'
-    case 'deploy_history':
-      return '查看部署记录'
-    case 'audit_log':
-      return `查看审计记录${i.kind ? `（${auditKindText(String(i.kind))}）` : ''}`
-    case 'deploy':
-      return `部署 ${((c.input.apps as string[] | undefined) ?? []).join('、')}`
-    case 'ask_secret':
-      return `请你填写：${((c.input.fields as SecretField[] | undefined) ?? []).map((f) => f.label).join('、')}`
-    case 'save_software_template':
-      return '保存软件模板'
-    case 'db_connections':
-      return '查看数据库连接'
-    case 'db_schema':
-      return i.table ? `看表结构 ${i.table}` : i.database ? `看库 ${i.database} 里的表` : '看有哪些库'
-    case 'db_query':
-      return `查询数据库${i.database ? ' ' + i.database : ''}`
-    case 'db_execute': {
-      const conns = (c.input.connections as string[] | undefined) ?? []
-      if (conns.length > 1) return `批量改数据库（${conns.length} 个库）`
-      const conn = i.connection || conns[0] || ''
-      return `改数据库${conn ? ' ' + conn : ''}${i.database ? ' · ' + i.database : ''}`
-    }
-    case 'config_schema':
-      return i.query ? `查配置项：${i.query}` : i.path ? `查配置项 ${i.path} 的说明` : '查有哪些配置项'
-    case 'config_get':
-      return i.scope === 'local' ? '看这台电脑的本机设置' : i.path ? `看配置 ${i.path}` : '看项目配置 ferry.yaml'
-    case 'config_edit': {
-      const edits = (c.input.edits as { path?: string }[] | undefined) ?? []
-      const what = edits.map((e) => e.path).filter(Boolean).slice(0, 3).join('、')
-      return `${i.scope === 'local' ? '改本机设置' : '改项目配置'}${what ? '：' + what : ''}${edits.length > 3 ? ` 等 ${edits.length} 处` : ''}`
-    }
-    case 'redis_query':
-      return `Redis：${String(i.command ?? '').slice(0, 60)}`
-    case 'redis_execute': {
-      const conns = (c.input.connections as string[] | undefined) ?? []
-      const cnt = String(i.commands ?? '').split('\n').filter((l) => l.trim()).length
-      if (conns.length > 1) return `批量改 Redis（${conns.length} 个连接，${cnt} 条命令）`
-      const conn = i.connection || conns[0] || ''
-      return `改 Redis${conn ? ' ' + conn : ''}（${cnt} 条命令）`
-    }
-    case 'files_list':
-      return i.path ? `列目录 ${i.path}` : '列目录'
-    case 'files_list_sudo':
-      return `用 sudo 列目录 ${i.path ?? ''}`
-    case 'files_preview':
-      return `查看文件 ${i.path ?? ''}`
-    case 'files_size':
-      return `文件大小 ${i.path ?? ''}`
-    case 'files_access':
-      return `检查权限 ${i.path ?? ''}`
-    case 'files_download':
-      return `下载 ${((c.input as { paths?: string[] }).paths ?? []).map((p) => p.split('/').pop()).join('、')}`
-    case 'files_upload':
-      return `上传 ${((c.input as { locals?: string[] }).locals ?? []).length} 个文件到 ${i.dir ?? ''}`
-    case 'server_info':
-      return '查看服务器信息'
-    case 'app_info':
-      return `查看 ${i.app ?? ''} 的运行情况`
-    case 'app_log_runs':
-      return `查看 ${i.app ?? ''} 的历史运行`
-    case 'keep_scan':
-      return `查看 ${i.app ?? ''} 要保留的文件`
-  }
-  return c.name
+  return formatAiCallTitle(c)
 }
 
 const decisionText: Record<string, string> = {
@@ -1340,10 +1414,20 @@ function mdItem(it: Item): string {
   return html
 }
 
+function externalLinkOf(target: EventTarget | null): HTMLAnchorElement | null {
+  if (!target || typeof (target as Element).closest !== 'function') return null
+  return (target as Element).closest<HTMLAnchorElement>('a[data-external-href], a[href]')
+}
+
+function openExternalLink(a: HTMLAnchorElement) {
+  const href = (a.getAttribute('data-external-href') ?? a.getAttribute('href') ?? '').trim()
+  if (/^https?:\/\//i.test(href)) openUrl(href).catch((err) => ElMessage.error(String(err)))
+}
+
 // 处理回复内的代码块一键复制与外部链接打开（不在应用窗口里跳转）
 function onBotClick(e: MouseEvent) {
-  const target = e.target as HTMLElement
-  const copyBtn = target.closest<HTMLButtonElement>('[data-copy-code]')
+  const target = e.target as Element | null
+  const copyBtn = target && typeof target.closest === 'function' ? target.closest<HTMLButtonElement>('[data-copy-code]') : null
   if (copyBtn) {
     const code = copyBtn.closest('.code-block')?.querySelector('pre code')?.textContent ?? ''
     if (code) {
@@ -1359,11 +1443,33 @@ function onBotClick(e: MouseEvent) {
     }
     return
   }
-  const a = target.closest('a')
+  const a = externalLinkOf(e.target)
   if (!a) return
   e.preventDefault()
-  const href = a.getAttribute('href') ?? ''
-  if (/^https?:\/\//i.test(href)) openUrl(href).catch((err) => ElMessage.error(String(err)))
+  openExternalLink(a)
+}
+
+function onBotAuxClick(e: MouseEvent) {
+  const a = externalLinkOf(e.target)
+  if (!a) return
+  e.preventDefault()
+  e.stopPropagation()
+  if (e.button === 1) openExternalLink(a)
+}
+
+function onBotDragStart(e: DragEvent) {
+  const a = externalLinkOf(e.target)
+  if (!a) return
+  e.preventDefault()
+  e.stopPropagation()
+}
+
+function onBotKeydown(e: KeyboardEvent) {
+  if (e.key !== 'Enter') return
+  const a = externalLinkOf(e.target)
+  if (!a) return
+  e.preventDefault()
+  openExternalLink(a)
 }
 
 function openSettings() {
@@ -1520,7 +1626,7 @@ function copy(text: string) {
           {{ allowChange ? `说说要在 ${title} 上做什么。${changeHint}` : `说说要查什么，助手会在 ${title} 上执行只读命令查看，然后告诉你结果。` }}
         </div>
         <div class="examples">
-          <el-button v-for="e in examples" :key="e" size="small" round @click="send(e)">{{ e }}</el-button>
+          <el-button v-for="e in examples" :key="e" size="small" round @click="send(e, { images: [], clearComposer: false })">{{ e }}</el-button>
           <el-button v-for="rb in runbooks" :key="rb.id" size="small" round plain type="primary" :title="rb.prompt" @click="useRunbook(rb)">{{ rb.title }}</el-button>
         </div>
       </div>
@@ -1550,7 +1656,7 @@ function copy(text: string) {
                 <span v-else class="cmd">{{ callTitle(git.call!) }}</span>
                 <span v-if="git.durationMs" class="muted small tool-dur">{{ formatDuration(git.durationMs) }}</span>
               </div>
-              <div v-if="git.call?.input?.purpose" class="muted small purpose">AI 提供的理由：{{ git.call.input.purpose }}</div>
+              <div v-if="aiCallPurpose(git.call)" class="muted small purpose">AI 提供的理由：{{ aiCallPurpose(git.call) }}</div>
               <div v-if="git.expanded && git.result" class="out-wrap">
                 <div class="out-bar">
                   <span class="muted small">{{ lineCount(git.result) }} 行</span>
@@ -1625,6 +1731,9 @@ function copy(text: string) {
             :stagger-step-ms="streamStaggerMs"
             :on-emit-element="onStreamElement"
             @click="onBotClick"
+            @auxclick="onBotAuxClick"
+            @dragstart="onBotDragStart"
+            @keydown="onBotKeydown"
           />
           <div v-if="!entry.item.streaming" class="bot-foot" :class="{ 'ai-enter': entry.item.fresh }">
             <el-button size="small" text class="copy-answer" :icon="CopyDocument" @click="copy(entry.item.text ?? '')">复制回复</el-button>
@@ -1648,7 +1757,7 @@ function copy(text: string) {
             <span v-else class="cmd">{{ callTitle(entry.item.call!) }}</span>
             <span v-if="entry.item.durationMs" class="muted small tool-dur">{{ formatDuration(entry.item.durationMs) }}</span>
           </div>
-          <div v-if="entry.item.call?.input?.purpose" class="muted small purpose">AI 提供的理由：{{ entry.item.call.input.purpose }}</div>
+          <div v-if="aiCallPurpose(entry.item.call)" class="muted small purpose">AI 提供的理由：{{ aiCallPurpose(entry.item.call) }}</div>
 
           <!-- 要确认的操作 -->
           <div v-if="entry.item.waiting && entry.item.approval" class="confirm ai-enter">
@@ -1700,8 +1809,7 @@ function copy(text: string) {
                 size="small"
                 placeholder="告诉 AI 如何调整方案（如：端口改 16379 / 先只操作 api），按 Enter 发送"
                 :disabled="running"
-                @keydown.enter.prevent="submitRejectWithReason(entry.item)"
-                @keydown.esc.prevent="rejectingId = ''"
+                @keydown="(e: Event | KeyboardEvent) => onRejectReasonKeydown(e, entry.item)"
               />
               <el-button size="small" type="warning" plain :disabled="running || !rejectReason.trim()" @click="submitRejectWithReason(entry.item)">发送意见</el-button>
             </div>
@@ -1927,13 +2035,13 @@ html.dark[data-theme="dimmed-sage"] .cg.ai-head-glass { --cg-fill: linear-gradie
 html.dark[data-theme="obsidian"] .cg.ai-head-glass { --cg-fill: linear-gradient(180deg, rgb(14 16 22 / clamp(.88, calc(.95 * var(--cg-k, 1)), .98)), rgb(9 10 14 / clamp(.82, calc(.9 * var(--cg-k, 1)), .97))); }
 .ai-drawer.ai-glass .pending-banner { position: absolute; top: var(--ai-head, 0px); left: 0; right: 0; z-index: 2; }
 .ai-drawer.ai-glass .ai-body { padding-top: calc(var(--ai-head, 0px) + var(--ai-banner, 0px) + 14px); padding-bottom: calc(var(--ai-input, 0px) + 4px); scroll-padding-top: calc(var(--ai-head, 0px) + var(--ai-banner, 0px)); }
-.ai-drawer.ai-glass .ai-body::-webkit-scrollbar { width: 8px; height: 8px; }
 .ai-drawer.ai-glass .ai-body::-webkit-scrollbar-track {
   margin-top: calc(var(--ai-head, 0px) + var(--ai-banner, 0px));
   margin-bottom: var(--ai-input, 0px);
 }
 .ai-drawer.ai-glass .ai-body::-webkit-scrollbar-thumb {
-  background: color-mix(in srgb, var(--el-border-color) 75%, transparent);
+  background: color-mix(in srgb, var(--el-border-color) 75%, transparent) padding-box;
+  border: 1px solid transparent;
   border-radius: 999px;
 }
 .ai-drawer.ai-glass .ai-input { position: absolute; left: 0; right: 0; bottom: 0; z-index: 2; pointer-events: none; }
@@ -2235,6 +2343,7 @@ html.dark[data-theme="obsidian"] .cg.composer-glass { --cg-fill: linear-gradient
 .msg.bot :deep(a) {
   color: var(--el-color-primary);
   text-decoration: none;
+  cursor: pointer;
 }
 .msg.bot :deep(a:hover) {
   text-decoration: underline;

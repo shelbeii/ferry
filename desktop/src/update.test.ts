@@ -175,4 +175,46 @@ describe('update health check and install flow', () => {
     expect(mocks.shutdownFerry).toHaveBeenCalledTimes(1)
     expect(mocks.exitApp).toHaveBeenCalledTimes(1)
   })
+
+  it('B204: macOS dmg / Linux replace 进入 phase=opened 后不再永久锁死后续 checkUpdate 与 installUpdate', async () => {
+    mocks.ferry.mockReturnValue({
+      done: Promise.resolve({ ok: true, data: { message: '已更新 /usr/local/bin/ferry' } }),
+      kill: vi.fn(),
+    })
+    updater.info = {
+      current: '0.18.8',
+      latest: '0.18.9',
+      newer: true,
+      page: 'https://github.com/shelbeii/ferry/releases/tag/v0.18.9',
+      install: 'replace',
+    }
+
+    await installUpdate()
+    expect(updater.phase).toBe('opened')
+    expect(updater.message).toBe('已更新 /usr/local/bin/ferry')
+
+    // 即使仍停留在 opened，手动/定时 checkUpdate 也能正常重新查询并清掉 opened
+    mocks.call.mockResolvedValueOnce({
+      current: '0.18.8',
+      latest: '0.19.0',
+      newer: true,
+      page: 'https://github.com/shelbeii/ferry/releases/tag/v0.19.0',
+      install: 'dmg',
+    })
+    const refreshed = await checkUpdate(true)
+    expect(mocks.call).toHaveBeenCalledWith(['update', 'check'])
+    expect(refreshed?.latest).toBe('0.19.0')
+    expect(updater.phase).toBe('')
+    expect(updater.message).toBe('')
+
+    // 再次进入 opened 后，直接再次 installUpdate 也不会被锁死
+    updater.phase = 'opened'
+    mocks.ferry.mockReturnValueOnce({
+      done: Promise.resolve({ ok: true, data: { message: 'dmg 已打开' } }),
+      kill: vi.fn(),
+    })
+    await installUpdate()
+    expect(mocks.ferry).toHaveBeenCalledTimes(2)
+    expect(updater.phase).toBe('opened')
+  })
 })

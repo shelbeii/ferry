@@ -128,13 +128,37 @@ function isMigrateRun(t: Pick<Task, 'operation'> & Partial<Pick<Task, 'title'>>)
   return t.operation === 'db migrate-run' || t.operation === 'migrate-run' || !!t.title?.startsWith('迁移数据库 · ')
 }
 
-function isNativeRun(t: Pick<Task, 'operation'> & Partial<Pick<Task, 'title'>>) {
+export function isNativeRun(t: Pick<Task, 'operation'> & Partial<Pick<Task, 'title'>>) {
   return (
     t.operation === 'db native-run' ||
     t.operation === 'native-run' ||
     !!t.title?.startsWith('服务器端迁移数据库 · ') ||
     !!t.title?.startsWith('实例物理克隆 · ')
   )
+}
+
+export function isPercentProgressTask(t: Pick<Task, 'operation'> & Partial<Pick<Task, 'title'>>): boolean {
+  return isNativeRun(t) || !!t.title?.includes('测速')
+}
+
+export function formatTaskProgressSummary(
+  t: Pick<Task, 'operation' | 'title' | 'step'>,
+  p: NonNullable<Task['progress']>,
+  formatBytes: (n: number) => string,
+): string {
+  const label = (p.label ?? '').trim()
+  // 表数量进度（例如 dbnative 导出/导入「导出（3/20 表）」）：直接显示表数量而非误格式化为字节
+  if (/（\d+\/\d+\s*表）$/.test(label)) return label
+  // 百分比进度（db native-run / 测速等以 total=100 汇报阶段百分比，而非 100 字节）
+  if (isPercentProgressTask(t) && p.total === 100 && p.done >= 0 && p.done <= 100) {
+    return label ? `${label} · ${p.done}%` : `${p.done}%`
+  }
+  const showLabel = label && label !== (t.step?.text ?? '').trim() ? `${label} · ` : ''
+  const sizePart = p.total ? `${formatBytes(p.done)} / ${formatBytes(p.total)}` : formatBytes(p.done)
+  const speed = !p.speed
+    ? '计算速度…'
+    : `${formatBytes(p.speed)}/s${p.eta !== undefined ? ' · ' + (p.eta >= 60 ? `剩余约 ${Math.ceil(p.eta / 60)} 分钟` : `剩余约 ${Math.max(1, Math.round(p.eta))} 秒`) : ''}`
+  return `${showLabel}${sizePart} · ${speed}`
 }
 
 function isSensitiveDbRun(t: Pick<Task, 'operation'> & Partial<Pick<Task, 'title'>>) {
@@ -296,4 +320,142 @@ export function diagnosticText(t: Task, target: string, format: (l: Task['lines'
     (['step', 'info', 'warn', 'error'].includes(l.kind) && l.msg?.startsWith(target + '：'))).slice(-40).map(format)
   const details = [report?.error, ...(report?.recoveryIssues ?? []), phase?.msg, !multi && t.error, ...lines].filter(Boolean).join('\n').slice(-6000)
   return [`请排查服务器 ${target} 上的任务${t.release ? ' ' + t.release : ''}。`, details || '没有该目标独立的日志，结果待核对。', '请先只查看应用状态、日志、端口和磁盘，说明原因与修复方法，不要改动。'].join('\n')
+}
+
+function normalizeRoutePath(p: string): string {
+  const s = (p || '').trim().replace(/\\/g, '/').replace(/\/+/g, '/')
+  return s.length > 1 && s.endsWith('/') ? s.slice(0, -1) : s
+}
+
+function isSameRoutePath(a: string, b: string): boolean {
+  const na = normalizeRoutePath(a)
+  const nb = normalizeRoutePath(b)
+  if (!na || !nb) return na === nb
+  if (/^[a-zA-Z]:\//.test(na) || na.startsWith('//') || /^[a-zA-Z]:\//.test(nb) || nb.startsWith('//')) {
+    return na.toLowerCase() === nb.toLowerCase()
+  }
+  return na === nb
+}
+
+export type TaskAiRoute =
+  | { kind: 'connection'; routePath: string; config: string; target: string }
+  | { kind: 'project'; routePath: string; config: string; target: string }
+  | { kind: 'missing'; reason: string }
+
+/** 解析「让 AI 看看为什么失败」应跳转的路由：区分独立连接与项目，已移除时返回缺失原因防止损坏 currentPath。 */
+export function resolveTaskAiRoute(
+  config: string | undefined,
+  target: string,
+  ctx: {
+    projects: ReadonlyArray<{ path: string }>
+    connections: ReadonlyArray<{ name: string }>
+    connectionsPath: string
+    connPrefix?: string
+  },
+): TaskAiRoute {
+  if (!config) {
+    return { kind: 'missing', reason: '该任务未关联项目或独立连接配置，无法打开对应的 AI 助手' }
+  }
+  const prefix = ctx.connPrefix ?? 'conn:'
+  if (ctx.connectionsPath && isSameRoutePath(config, ctx.connectionsPath)) {
+    const conn = ctx.connections.find((c) => c.name === target)
+    if (!conn) {
+      return { kind: 'missing', reason: `连接「${target}」已从列表删除，无法打开对应的 AI 助手` }
+    }
+    return { kind: 'connection', routePath: prefix + conn.name, config: ctx.connectionsPath, target: conn.name }
+  }
+  const project = ctx.projects.find((p) => isSameRoutePath(p.path, config))
+  if (!project) {
+    return { kind: 'missing', reason: '该项目已从工作台列表移除，请先重新添加项目后再使用 AI 排查' }
+  }
+  return { kind: 'project', routePath: project.path, config: project.path, target }
+}
+
+export const LOG_ROW_EST = 22
+export const LOG_VIRTUAL_THRESHOLD = 160
+export const LOG_OVERSCAN = 28
+
+export interface VirtualLogWindow {
+  start: number
+  end: number
+  padTop: number
+  padBottom: number
+  totalHeight: number
+  offsets: Float64Array | null
+}
+
+function findRowAtOffset(offsets: Float64Array, n: number, y: number): number {
+  if (y <= 0) return 0
+  if (y >= offsets[n]) return n - 1
+  let lo = 0
+  let hi = n - 1
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (offsets[mid + 1] <= y) lo = mid + 1
+    else hi = mid
+  }
+  return lo
+}
+
+/**
+ * 基于已测实高 + 默认估高的任务日志虚拟窗口计算：
+ * - 跟尾与自由滚动共用同一累计高度轴，切换时不会因折行导致高度塌缩或弹回；
+ * - 始终将 scrollTop 钳制在 [0, max(0, totalHeight - vh)] 并保证 start < end，杜绝空视口。
+ */
+export function computeVirtualLogWindow(opts: {
+  count: number
+  viewHeight: number
+  scrollTop: number
+  followOutput: boolean
+  getRowHeight: (index: number) => number
+  threshold?: number
+  overscan?: number
+  rowEst?: number
+}): VirtualLogWindow {
+  const n = opts.count
+  const threshold = opts.threshold ?? LOG_VIRTUAL_THRESHOLD
+  const overscan = opts.overscan ?? LOG_OVERSCAN
+  const rowEst = opts.rowEst ?? LOG_ROW_EST
+  if (n <= 0) {
+    return { start: 0, end: 0, padTop: 0, padBottom: 0, totalHeight: 0, offsets: null }
+  }
+  if (n <= threshold) {
+    return { start: 0, end: n, padTop: 0, padBottom: 0, totalHeight: 0, offsets: null }
+  }
+  const offsets = new Float64Array(n + 1)
+  for (let i = 0; i < n; i++) {
+    const h = opts.getRowHeight(i)
+    offsets[i + 1] = offsets[i] + (Number.isFinite(h) && h > 0 ? h : rowEst)
+  }
+  const totalHeight = offsets[n]
+  const vh = Math.max(240, opts.viewHeight)
+
+  if (opts.followOutput) {
+    const targetTop = Math.max(0, totalHeight - vh)
+    const firstVisible = findRowAtOffset(offsets, n, targetTop)
+    const start = Math.max(0, firstVisible - overscan * 2)
+    return {
+      start,
+      end: n,
+      padTop: offsets[start],
+      padBottom: 0,
+      totalHeight,
+      offsets,
+    }
+  }
+
+  const maxScrollTop = Math.max(0, totalHeight - vh)
+  const effectiveScrollTop = Math.max(0, Math.min(opts.scrollTop, maxScrollTop))
+  const firstVisible = findRowAtOffset(offsets, n, effectiveScrollTop)
+  const lastVisible = findRowAtOffset(offsets, n, effectiveScrollTop + vh)
+  const start = Math.max(0, firstVisible - overscan)
+  const end = Math.min(n, Math.max(start + 1, lastVisible + 1 + overscan))
+  return {
+    start,
+    end,
+    padTop: offsets[start],
+    padBottom: Math.max(0, totalHeight - offsets[end]),
+    totalHeight,
+    offsets,
+  }
 }

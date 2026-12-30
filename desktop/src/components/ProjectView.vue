@@ -17,7 +17,7 @@ import { useInteractionScope } from '../interactionScope'
 import { sessionFilterLabel, type SessionFilter } from '../sshSessions'
 import ServerClock from './ServerClock.vue'
 import { activeSpeedTarget, speedTestDialog } from '../speedtest'
-import { countServerTunnels, openTunnelDrawer, resetAutoStartForServer, triggerAutoStartTunnels } from '../tunnels'
+import { countServerTunnels, openTunnelDrawer, resetAutoStartForServer, sameConfigPath, triggerAutoStartTunnels } from '../tunnels'
 import { serverInfoCards } from '../serverinfo'
 import { pickFile, readConfig } from '../platform'
 import { confirmProduction } from '../ui'
@@ -336,7 +336,7 @@ watch(configWritten, (r) => {
 watch(
   aiAskRequest,
   (r) => {
-    if (!r || r.config !== props.project.path) return
+    if (!r || !sameConfigPath(r.config, props.project.path)) return
     aiAskRequest.value = null
     activeTarget.value = r.target
     openAi(r.target, r.text)
@@ -2273,30 +2273,9 @@ watch(
   margin: -3px;
   padding: 3px;
 }
-/* 列表的滚动条：和全局的细滚动条一个样子，但轨道从盖在列表上面的工具栏下沿开始（--bar-end 由 measureBar 量出）。
-   标准的 scrollbar-width / scrollbar-color 没法让轨道往下挪，这里换成 ::-webkit-scrollbar（设了前两个属性它就不起作用，所以先恢复成 auto） */
-.body > .list {
-  scrollbar-width: auto;
-  scrollbar-color: auto;
-}
-.body > .list::-webkit-scrollbar {
-  width: 10px;
-  height: 10px;
-}
+/* 列表的滚动条沿用全局 5px 细滚动条，仅让轨道从吸顶工具栏下沿开始（--bar-end 由 measureBar 量出）。 */
 .body > .list::-webkit-scrollbar-track {
-  background: transparent;
   margin-top: var(--bar-end, 0px);
-}
-.body > .list::-webkit-scrollbar-thumb {
-  background: var(--el-border-color) padding-box;
-  border: 2px solid transparent;
-  border-radius: 5px;
-}
-.body > .list::-webkit-scrollbar-thumb:hover {
-  background-color: var(--el-border-color-darker);
-}
-.body > .list::-webkit-scrollbar-corner {
-  background: transparent;
 }
 /* 列表里的东西放不下时由列表滚动，不能被压扁（表格外框裁剪了溢出，会被压到列表那么高、下面的行看不到也滚不动） */
 .list > *,
@@ -2320,7 +2299,7 @@ watch(
 .list :deep(.table-box .el-table__body-wrapper .el-scrollbar__bar.is-horizontal) {
   position: sticky;
   bottom: 2px;
-  margin: -6px 2px 0;
+  margin: -3px 2px 0;
   z-index: 5;
 }
 /* 液态玻璃：列表往上延伸到功能切换下面（高度 --float-h 由 measureFloat 量出），

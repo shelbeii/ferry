@@ -113,4 +113,35 @@ describe('新增应用的运行配置', () => {
     expect(doc.toJS().apps[1].type).toBe('docker')
     expect(doc.toJS().apps[1].build).toEqual({ command: 'go generate ./...', workdir: 'backend' })
   })
+
+  it('R05/B228: 已有应用内部使用 <<: *common_env 合并键时仍可新增应用且原合并键完整保留', () => {
+    const withMerge = `version: 1
+project: shop
+x_common_env: &common_env
+  TZ: Asia/Shanghai
+targets:
+  prod: {host: 10.0.0.1, runAs: app}
+apps:
+  - name: api
+    type: java
+    artifact: {path: api.jar}
+    service:
+      env:
+        <<: *common_env
+        MODE: prod
+`
+    const doc = parse(withMerge)
+    expect(setupError(doc, setup())).toBe('')
+    const idx = applyAppSetup(doc, setup())
+    expect(idx).toBe(1)
+    const out = serialize(withMerge, doc)
+    expect(out).toContain('<<: *common_env')
+    expect(out).toContain('MODE: prod')
+    const reparsed = parse(out)
+    expect(reparsed.errors).toEqual([])
+    const parsed = reparsed.toJS()
+    expect(parsed.apps).toHaveLength(2)
+    expect(parsed.apps[1].name).toBe('web')
+    expect(parsed.apps[0].service.env).toEqual({ '<<': { TZ: 'Asia/Shanghai' }, MODE: 'prod' })
+  })
 })

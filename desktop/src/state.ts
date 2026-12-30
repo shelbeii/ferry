@@ -4,10 +4,11 @@ import { ElMessageBox } from 'element-plus'
 import { call, ferry, isSecretKind, type AppSettings, type BusyItem, type Connection, type ErrorDetail, type FerryLine, type SELinuxBlock, type SELinuxStatus, type SettingsResponse } from './ferry'
 import { getCurrentWindow, UserAttentionType } from '@tauri-apps/api/window'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
+import { invoke } from '@tauri-apps/api/core'
 import { isTauri, storeGet } from './platform'
 import { glass, GLASS_TRANSPARENCY_DEFAULT, themeChanged } from './glass/runtime'
 import { setParticles } from './fx/dialogParticles'
-import { commandTarget } from './commandContext'
+import { commandDbRequestContext, commandTarget } from './commandContext'
 import { forgetCoverage, type Coverage } from './projectCoverage'
 import { importHistory, taskFailureMessage, taskOperation } from './taskPolicy'
 import { mergeRetries, queuedRequest } from './requestQueue'
@@ -82,12 +83,13 @@ let media: MediaQueryList | undefined
 let themeRevision = 0
 let nativeThemeUpdate = Promise.resolve()
 let appliedNativeMode: 'dark' | 'light' | null | undefined
-let appliedNativeBg: string | undefined
+let appliedNativeChrome: ResolvedTheme | undefined
 
-async function syncNativeBackground(resolved: ResolvedTheme) {
-  const bg = themeDef(resolved).swatches.page
-  if (appliedNativeBg === bg) return
-  appliedNativeBg = bg
+async function syncNativeChrome(resolved: ResolvedTheme) {
+  if (appliedNativeChrome === resolved) return
+  appliedNativeChrome = resolved
+  const def = themeDef(resolved)
+  const bg = def.swatches.page
   try {
     const win = getCurrentWindow()
     await win.setBackgroundColor?.(bg)
@@ -96,6 +98,12 @@ async function syncNativeBackground(resolved: ResolvedTheme) {
     const webview = getCurrentWebview()
     await webview.setBackgroundColor?.(bg)
   } catch { /* 同上 */ }
+  try {
+    await invoke('sync_window_chrome', {
+      captionColor: def.chrome.caption,
+      borderColor: def.chrome.border,
+    })
+  } catch { /* 测试环境或非支持平台忽略 */ }
 }
 
 export interface ApplyThemeOptions {
@@ -124,8 +132,14 @@ export function applyTheme(theme: string, options: ApplyThemeOptions = {}) {
   media.onchange = theme === 'system'
     ? () => {
         const resolved: ResolvedTheme = media?.matches ? 'dark' : 'light'
-        if (!setDom(resolved) || preview) return
-        void syncAppIcon(resolved, { debounceMs: SYSTEM_ICON_DEBOUNCE_MS })
+        if (!setDom(resolved)) return
+        if (isTauri) {
+          nativeThemeUpdate = nativeThemeUpdate.then(async () => {
+            if (current !== themeRevision) return
+            await syncNativeChrome(resolved)
+          }).catch(() => {})
+        }
+        if (!preview) void syncAppIcon(resolved, { debounceMs: SYSTEM_ICON_DEBOUNCE_MS })
       }
     : null
   const initialResolved = resolveTheme(theme, !!media.matches)
@@ -150,9 +164,9 @@ export function applyTheme(theme: string, options: ApplyThemeOptions = {}) {
       if (theme === 'system') {
         const nativeResolved: ResolvedTheme = await window.theme() === 'dark' ? 'dark' : 'light'
         if (setDom(nativeResolved) && !preview) void syncAppIcon(nativeResolved)
-        await syncNativeBackground(nativeResolved)
+        await syncNativeChrome(nativeResolved)
       } else {
-        await syncNativeBackground(initialResolved)
+        await syncNativeChrome(initialResolved)
       }
     }).catch(error => {
       console.warn('同步 Ferry 窗口主题失败', error)
@@ -400,7 +414,7 @@ export function startTask(
   args: string[],
   onDone?: (t: Task) => void,
   env: Record<string, string> = {},
-  opts: { openDrawer?: boolean; operation?: string } = {},
+  opts: { openDrawer?: boolean; operation?: string; config?: string; target?: string } = {},
 ): Task {
   const now = Date.now()
   const migration = args[0] === 'db' && args[1] === 'migrate-run'
@@ -549,12 +563,18 @@ export function startTask(
       throw e
     }
   }
-  task.config = configOf(args)
-  task.target = targetOf(args)
+  const dbCtx = commandDbRequestContext(args, env)
+  const explicitConfig = opts.config || configOf(args) || dbCtx?.worker?.config || dbCtx?.via?.config || ''
+  const explicitTarget = opts.target || targetOf(args) || dbCtx?.worker?.target || dbCtx?.via?.target
+  task.config = opts.config || configOf(args)
+  task.target = opts.target || targetOf(args)
   const readOnly = ['status', 'logs', 'server-info', 'changes', 'app-info', 'app-runtimes', 'speedtest'].includes(operation)
   if (readOnly || operation === 'db backup') {
     // 备份可能是还原前置步骤。独立重做时绝不沿用还原回调。
-    task.retry = () => startTask(title, args)
+    task.retry = () =>
+      opts.config || opts.target
+        ? startTask(title, args, undefined, {}, { config: opts.config, target: opts.target })
+        : startTask(title, args)
   }
   if (operation === 'deploy' && task.config) {
     const config = task.config
@@ -613,37 +633,168 @@ export function startTask(
       return
     }
     const d = r.detail
-    if (d?.kind === 'unknown-host' || (!d && r.error?.includes('未知主机'))) {
-      // 核对并记录后用同样的参数、同样的环境变量（如这次输入的密码，只在内存里）接着做，不用再点一次、再输一次密码
-      trustRequest.value = { target: d?.target || guessTarget(args), config: configOf(args) || undefined, retry: resume }
-    } else if (d?.kind === 'busy-artifacts' && d.items?.length) {
-      // 本机有程序占着要构建的 jar：弹窗列出来，可以结束它们后重新部署
-      busyRequest.value = { config: configOf(args), target: d.target ?? '', items: d.items, retry: resume }
-    } else if (d?.kind === 'app-secrets-required' && d.target && d.app) {
-      appSecretsRequest.value = { config: configOf(args), target: d.target, apps: [d.app], retry: resume }
-    } else if (d && isSecretKind(d.kind)) {
-      // 需要密码：弹框询问，填好后重新执行同一个任务
-      secretRequest.value = { detail: d, config: configOf(args), retry: resume }
-    } else if (d?.kind === 'blocked-dirs' && !args.includes('--fix-parents')) {
-      // 安装软件：运行用户进不了上级目录（还没上传、没改动）。问一下，同意就加上权限接着装
-      askFixParents(d).then((yes) => yes && task.retryWith?.(['--fix-parents']))
-    } else if (d?.kind === 'pkg-changes' && !args.includes('--allow-changes')) {
-      // 安装软件：从软件源装包会顺带升级、删除已装的包（还没改动）。问一下，同意就接着装
-      askPkgChanges(d).then((yes) => yes && task.retryWith?.(['--allow-changes']))
-    } else if (d?.kind === 'selinux-blocked' && d.selinux) {
-      // 操作被 SELinux 拦截：自动弹出快捷处理窗口，处理完后可一键重试原任务
-      selinuxRequest.value = {
-        config: configOf(args),
-        target: d.target || guessTarget(args),
-        block: d.selinux,
-        status: d.selinux.status,
-        retry: operation === 'software install' || operation === 'port install' ? resume : task.retry,
-        editRetry: task.editRetry,
+    const isUnknownHost = d?.kind === 'unknown-host' || (!d && !!r.error?.includes('未知主机'))
+    const isSecretPrompt = !!d && isSecretKind(d.kind)
+    const isSELinuxBlocked = d?.kind === 'selinux-blocked' && !!d.selinux
+    const finishPrompt = (resolvedConfig: string, resolvedTarget: string) => {
+      if (isUnknownHost) {
+        if (resolvedTarget && resolvedConfig) {
+          // 核对并记录后用同样的参数、同样的环境变量（如这次输入的密码，只在内存里）接着做，不用再点一次、再输一次密码
+          trustRequest.value = { target: resolvedTarget, config: resolvedConfig, retry: resume }
+        } else {
+          task.reviewHint = '缺少该任务对应的 SSH 服务器配置，无法自动弹出主机公钥核对；请先在对应项目、连接或数据库设置中测试连接后再重试。'
+        }
+      } else if (d?.kind === 'busy-artifacts' && d.items?.length) {
+        // 本机有程序占着要构建的 jar：弹窗列出来，可以结束它们后重新部署
+        busyRequest.value = { config: resolvedConfig || configOf(args), target: d.target ?? '', items: d.items, retry: resume }
+      } else if (d?.kind === 'app-secrets-required' && d.target && d.app) {
+        appSecretsRequest.value = { config: resolvedConfig || configOf(args), target: d.target, apps: [d.app], retry: resume }
+      } else if (isSecretPrompt && d) {
+        if (resolvedConfig || d.env) {
+          // 需要密码：弹框询问，填好后重新执行同一个任务（若无 config，SecretDialog 会隐藏「记住到凭据库」仅本次生效）
+          secretRequest.value = { detail: d, config: resolvedConfig, retry: resume }
+        } else {
+          task.reviewHint = '缺少该任务对应的 SSH 凭据上下文，请在对应项目、连接或数据库设置中重新认证后再试。'
+        }
+      } else if (d?.kind === 'blocked-dirs' && !args.includes('--fix-parents')) {
+        // 安装软件：运行用户进不了上级目录（还没上传、没改动）。问一下，同意就加上权限接着装
+        askFixParents(d).then((yes) => yes && task.retryWith?.(['--fix-parents']))
+      } else if (d?.kind === 'pkg-changes' && !args.includes('--allow-changes')) {
+        // 安装软件：从软件源装包会顺带升级、删除已装的包（还没改动）。问一下，同意就接着装
+        askPkgChanges(d).then((yes) => yes && task.retryWith?.(['--allow-changes']))
+      } else if (isSELinuxBlocked && d?.selinux) {
+        if (resolvedConfig && resolvedTarget) {
+          // 操作被 SELinux 拦截：自动弹出快捷处理窗口，处理完后可一键重试原任务
+          selinuxRequest.value = {
+            config: resolvedConfig,
+            target: resolvedTarget,
+            block: d.selinux,
+            status: d.selinux.status,
+            retry: operation === 'software install' || operation === 'port install' ? resume : task.retry,
+            editRetry: task.editRetry,
+          }
+        } else {
+          task.reviewHint = '缺少该任务对应的服务器配置，请在项目或连接页中检查 SELinux 状态后再试。'
+        }
       }
+      onDone?.(task)
     }
-    onDone?.(task)
+
+    const baseTarget = d?.target || explicitTarget || guessTarget(args)
+    const sshOrSelinux = isUnknownHost || isSecretPrompt || isSELinuxBlocked
+    // 1) 优先采纳后端直接返回的权威 config + target（覆盖跨隧道 native-run / 跳板机 / 同名目标场景）
+    if (sshOrSelinux && d?.config && d?.target) {
+      finishPrompt(d.config, d.target)
+      return
+    }
+    const targetMismatch = !!(d?.target && explicitTarget && d.target !== explicitTarget)
+    const multiTunnelDb = !!dbCtx && (isUnknownHost || isSecretPrompt) && !!(dbCtx.worker || dbCtx.targetConnId)
+    const needsDbViaLookup =
+      !!dbCtx &&
+      sshOrSelinux &&
+      (!explicitConfig || !baseTarget || !!d?.config || targetMismatch || multiTunnelDb)
+    if (needsDbViaLookup) {
+      void resolveDbVia(dbCtx, d).then((via) => {
+        const allowExplicit = !targetMismatch && !multiTunnelDb && !d?.config
+        const resolvedConfig = via.config || d?.config || (allowExplicit ? explicitConfig : '')
+        const resolvedTarget = via.target || d?.target || (allowExplicit ? baseTarget : '')
+        finishPrompt(resolvedConfig, resolvedTarget)
+      })
+      return
+    }
+    finishPrompt(d?.config || explicitConfig, baseTarget)
   })
   return task
+}
+
+function normStateConfigPath(p: string): string {
+  const norm = p.replace(/\\/g, '/').replace(/\/+/g, '/').replace(/\/$/, '')
+  return /^[A-Z]:\//.test(norm) ? norm[0].toLowerCase() + norm.slice(1) : norm
+}
+
+async function resolveDbVia(
+  dbCtx: ReturnType<typeof commandDbRequestContext>,
+  detail?: ErrorDetail,
+): Promise<{ config?: string; target?: string }> {
+  if (!dbCtx) return {}
+  if (detail?.config && detail?.target) {
+    return { config: detail.config, target: detail.target }
+  }
+  type DbViaEntry = { id: string; container?: string; via?: { config?: string; target?: string } | null }
+  const ids = [dbCtx.connId, dbCtx.targetConnId].filter((x): x is string => !!x)
+  let conns: DbViaEntry[] = []
+  let resolveRetryViaFn:
+    | ((
+        candidates: readonly { config: string; target: string }[],
+        d?: ErrorDetail,
+        inspectConfig?: undefined,
+        opts?: { fallbackToFirst?: boolean },
+      ) => Promise<{ config: string; target: string } | undefined>)
+    | undefined
+  try {
+    const mod = await import('./db')
+    if (Array.isArray(mod.dbConns?.value)) conns = mod.dbConns.value
+    if (typeof mod.resolveRetryVia === 'function') resolveRetryViaFn = mod.resolveRetryVia
+  } catch {
+    // 独立单测未挂载 db 模块时回退到纯本地 db list
+  }
+  if (ids.some((id) => !conns.some((c) => c.id === id))) {
+    try {
+      const res = await call<{ connections?: DbViaEntry[] } | DbViaEntry[]>(['db', 'list'])
+      const list = Array.isArray(res) ? res : res?.connections
+      if (Array.isArray(list)) {
+        const merged = [...conns]
+        for (const item of list) {
+          if (!merged.some((c) => c.id === item.id)) merged.push(item)
+        }
+        conns = merged
+      }
+    } catch {
+      // 读取本地数据库连接失败时安全降级
+    }
+  }
+  const candidates: { config: string; target: string }[] = []
+  const addVia = (v?: { config?: string; target?: string } | null) => {
+    if (!v?.config || !v?.target) return
+    const cfg = normStateConfigPath(v.config)
+    if (!candidates.some((x) => normStateConfigPath(x.config) === cfg && x.target === v.target)) {
+      candidates.push({ config: v.config, target: v.target })
+    }
+  }
+  const matchesDetailHint = (v: { config: string; target: string }) =>
+    (!!detail?.target && v.target === detail.target) ||
+    (!!detail?.config && normStateConfigPath(v.config) === normStateConfigPath(detail.config))
+
+  if (dbCtx.worker) {
+    for (const id of ids) {
+      const c = conns.find((item) => item.id === id)
+      if (!c?.via?.config || !c?.via?.target) continue
+      const via = { config: c.via.config, target: c.via.target }
+      // native-run 仅在启用中转或连接容器时额外打开 src/dst 隧道；若报错显式指向其 target/config 也一并纳入
+      if (dbCtx.relay || !!c.container || matchesDetailHint(via)) addVia(via)
+    }
+    addVia(dbCtx.worker)
+  } else {
+    addVia(dbCtx.via)
+    for (const id of ids) {
+      const c = conns.find((item) => item.id === id)
+      addVia(c?.via)
+    }
+  }
+  if (!candidates.length) return {}
+  if (resolveRetryViaFn) {
+    return (await resolveRetryViaFn(candidates, detail, undefined, { fallbackToFirst: false })) ?? {}
+  }
+  if (detail?.config) {
+    const wantCfg = normStateConfigPath(detail.config)
+    const byCfg = candidates.filter((v) => normStateConfigPath(v.config) === wantCfg && (!detail.target || v.target === detail.target))
+    if (byCfg.length === 1) return byCfg[0]
+  }
+  if (detail?.target) {
+    const byTarget = candidates.filter((v) => v.target === detail.target)
+    if (byTarget.length === 1) return byTarget[0]
+  }
+  return candidates.length === 1 ? candidates[0] : {}
 }
 
 /** 部署中途问要不要继续（先发的已上线）：继续 / 停下；桌面端挂载 ContinueDialog 时支持暂时收起去查看日志。 */

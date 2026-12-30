@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { ArrowDown, Clock, CopyDocument, FullScreen, Lock, View, WarningFilled } from '@element-plus/icons-vue'
 import {
+  computeDockZIndex,
   DOCK_EXTEND_HINT_MS,
   dockHasDanger,
   dockPrimaryPrompt,
@@ -11,14 +12,14 @@ import {
   formatDockCountdown,
   hasDockPrompts,
   type DockPrompt,
+  type OverlayLayerSample,
 } from '../pendingPrompts'
-import { nextOverlayZIndex } from '../overlayZIndex'
 
 const now = ref(Date.now())
 const previewOpen = ref(false)
 const listOpen = ref(false)
 const pulsing = ref(false)
-const dockZ = ref(3000)
+const dockZ = ref(2001)
 
 // 自由拖动偏移量（相对顶部居中默认锚点），列表清空时自动复位
 const offset = ref({ x: 0, y: 0 })
@@ -40,31 +41,70 @@ const hasPreview = computed(() => {
   return !!p && ((p.previewLines?.length ?? 0) > 0 || !!p.subtitle)
 })
 
+const observedOverlays = new WeakSet<Element>()
+let bodyObserver: MutationObserver | undefined
+let overlayAttrObserver: MutationObserver | undefined
+
+function observeOverlayElement(el: Element) {
+  if (!overlayAttrObserver || observedOverlays.has(el)) return
+  observedOverlays.add(el)
+  overlayAttrObserver.observe(el, { attributes: true, attributeFilter: ['style', 'class'] })
+}
+
+function registerOverlaysUnder(node: ParentNode | null | undefined) {
+  if (!overlayAttrObserver || !node) return
+  if ('classList' in node && (node as Element).classList?.contains('el-overlay')) {
+    observeOverlayElement(node as Element)
+  }
+  if (typeof node.querySelectorAll === 'function') {
+    for (const el of node.querySelectorAll('.el-overlay')) {
+      observeOverlayElement(el)
+    }
+  }
+}
+
 function syncDockZIndex() {
   if (!hasDockPrompts.value) return
   if (typeof document === 'undefined') return
-  let maxOther = 2000
+  const samples: OverlayLayerSample[] = []
   for (const el of document.querySelectorAll<HTMLElement>('.el-overlay')) {
+    observeOverlayElement(el)
     if (el.style.display === 'none') continue
-    if (el.querySelector('.ferry-prompt-modal')) continue
-    const z = Number.parseInt(getComputedStyle(el).zIndex || el.style.zIndex || '0', 10)
-    if (Number.isFinite(z) && z > maxOther) maxOther = z
+    if (/(?:^|\s|\S-?)leave-(?:active|to)(?:\s|$)/.test(el.className)) continue
+    const cs = typeof getComputedStyle === 'function' ? getComputedStyle(el) : undefined
+    if (cs?.display === 'none') continue
+    const computedZ = Number.parseInt(cs?.zIndex || '', 10)
+    const inlineZ = Number.parseInt(el.style.zIndex || '', 10)
+    const zIndex = Number.isFinite(computedZ) ? computedZ : inlineZ
+    if (!Number.isFinite(zIndex) || zIndex <= 0) continue
+    const foregroundModal = Boolean(el.querySelector('.ferry-prompt-modal')) || el.classList.contains('is-message-box')
+    samples.push({ zIndex, foregroundModal })
   }
-  const candidate = Math.max(maxOther + 1, nextOverlayZIndex())
-  dockZ.value = candidate
+  dockZ.value = computeDockZIndex(samples)
 }
 
-let overlayObserver: MutationObserver | undefined
 onMounted(() => {
-  if (typeof document !== 'undefined' && typeof MutationObserver === 'function') {
-    overlayObserver = new MutationObserver(() => {
+  if (typeof document !== 'undefined' && typeof MutationObserver === 'function' && document.body) {
+    overlayAttrObserver = new MutationObserver(() => {
       if (hasDockPrompts.value) syncDockZIndex()
     })
-    overlayObserver.observe(document.body, { childList: true, subtree: false })
+    registerOverlaysUnder(document.body)
+    bodyObserver = new MutationObserver((records) => {
+      for (const rec of records) {
+        for (const added of rec.addedNodes) {
+          if (added && typeof (added as ParentNode).querySelectorAll === 'function') {
+            registerOverlaysUnder(added as ParentNode)
+          }
+        }
+      }
+      if (hasDockPrompts.value) syncDockZIndex()
+    })
+    bodyObserver.observe(document.body, { childList: true, subtree: false })
   }
 })
 onBeforeUnmount(() => {
-  overlayObserver?.disconnect()
+  bodyObserver?.disconnect()
+  overlayAttrObserver?.disconnect()
   window.clearTimeout(pulseTimer)
   stopDragListeners()
 })
@@ -78,6 +118,7 @@ watch(hasDockPrompts, (active, _, onCleanup) => {
   }
   now.value = Date.now()
   syncDockZIndex()
+  void nextTick(syncDockZIndex)
   const timer = window.setInterval(() => {
     if (!document.hidden) now.value = Date.now()
   }, 1000)
@@ -115,7 +156,10 @@ function onDragMove(e: PointerEvent) {
   dragStart.moved = true
   dragging.value = true
   const maxX = Math.max(120, window.innerWidth / 2 - 140)
-  const maxY = Math.max(120, window.innerHeight - 96)
+  const titlebarH = typeof document !== 'undefined' && typeof getComputedStyle === 'function'
+    ? (parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--ferry-titlebar-h')) || 0)
+    : 0
+  const maxY = Math.max(120, window.innerHeight - titlebarH - 96)
   offset.value = {
     x: Math.max(-maxX, Math.min(maxX, dragStart.ox + dx)),
     y: Math.max(-4, Math.min(maxY, dragStart.oy + dy)),
@@ -334,7 +378,7 @@ const dockTransform = computed(() => `translate(calc(-50% + ${offset.value.x}px)
 
 .ferry-dock-anchor {
   position: fixed;
-  top: 10px;
+  top: calc(var(--ferry-titlebar-h, 0px) + 6px);
   left: 50%;
   display: flex;
   flex-direction: column;

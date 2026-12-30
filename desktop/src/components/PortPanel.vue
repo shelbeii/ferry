@@ -62,7 +62,10 @@ const reads = useReadRequests()
 const probeReads = useReadRequests()
 const loading = computed(() => !!reads.loading.value[key.value])
 const readHint = computed(() => reads.status.value[key.value])
-onBeforeUnmount(reads.cancelAll)
+onBeforeUnmount(() => {
+  reads.cancelAll()
+  probeReads.cancelAll()
+})
 
 async function load(_background = false, signal?: AbortSignal, onActivity?: () => void) {
   const k = key.value
@@ -388,6 +391,7 @@ function openEnable() {
 }
 
 function doEnable() {
+  const current = captureContext()
   const allow = [...new Set([...enableSel.value, ...extraList.value])]
   const args = ['port', 'enable', props.target, '-y', '-c', props.config]
   if (allow.length) args.push('--allow', allow.join(','))
@@ -396,7 +400,9 @@ function doEnable() {
   enableOpen.value = false
   startTask(`打开 ${props.target} 的防火墙`, args, (t) => {
     if (t.status === 'ok' && t.data) cache[k] = t.data as PortReport
-    else load()
+    else if (current()) load()
+    else delete cache[k]
+    delete probes[k]
   })
 }
 
@@ -415,13 +421,15 @@ function openDisable() {
 }
 
 function doDisable() {
+  const current = captureContext()
   const args = ['port', 'disable', props.target, '-y', '-c', props.config]
   if (needDocker.value && disableDocker.value) args.push('--restart-docker')
   const k = key.value
   disableOpen.value = false
   startTask(`关闭 ${props.target} 的防火墙`, args, (t) => {
     if (t.status === 'ok' && t.data) cache[k] = t.data as PortReport
-    else load()
+    else if (current()) load()
+    else delete cache[k]
     delete probes[k]
   })
 }

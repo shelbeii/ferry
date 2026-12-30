@@ -6,6 +6,7 @@ import { Plus, Delete, List, Setting, Monitor, Fold, Expand, FolderOpened, MoreF
 import { ask } from '@tauri-apps/plugin-dialog'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { isTauri } from './platform'
+import { isMac } from './os'
 import { call, FerryError, type Connection, type Inspect, type SELinuxStatus } from './ferry'
 import type { PaletteItem } from './commandPalette'
 import { appSecretsRequest, connectionsPath as connPath, CONN_PREFIX, formatConnectionTip, pageTerminals, loadTaskHistory, selinuxRequest, selinuxTick, type SELinuxRequest } from './state'
@@ -25,6 +26,7 @@ import { notifyLayoutChanged } from './glass/runtime'
 import { dockHasDanger, dockPrimaryPrompt, dockTotalCount, hasDockPrompts, restoreDockPrompt } from './pendingPrompts'
 import PendingPromptDock from './components/PendingPromptDock.vue'
 import ContinueDialog from './components/ContinueDialog.vue'
+import WindowTitlebar from './components/WindowTitlebar.vue'
 
 // 用到时才加载（编辑器、终端、AI 助手和各个对话框不放进启动时加载的代码里；主项目工作台在首帧壳层挂载后与读取设置并行预热）
 const loadProjectView = () => import('./components/ProjectView.vue')
@@ -99,6 +101,11 @@ const loaded = ref(false)
 const startupError = ref('')
 const navigationQuery = ref('')
 const navigationSearch = ref<{ focus: () => void }>()
+const asideScrolled = ref(false)
+function onAsideScroll(e: Event) {
+  const el = e.target as HTMLElement | null
+  asideScrolled.value = (el?.scrollTop ?? 0) > 2
+}
 function focusNavigation(event: KeyboardEvent) {
   if (event.defaultPrevented) return
   if ((event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === 'k' && paletteOpen.value) {
@@ -242,11 +249,23 @@ const paletteItems = computed<PaletteItem[]>(() => {
 async function initialize() {
   loaded.value = false
   startupError.value = ''
+  let connectionsLoadedOk = true
   try {
     await Promise.all([
       loadProjects(),
-      loadConnections().catch((e) => ElMessage.warning({ message: `读取保存的连接失败：${(e as Error).message}`, duration: 6000 })),
+      loadConnections().catch((e) => {
+        connectionsLoadedOk = false
+        ElMessage.warning({ message: `读取保存的连接失败：${(e as Error).message}`, duration: 6000 })
+      }),
     ])
+    // 兜底修复历史上可能落盘的无效 currentPath（如已移除项目路径或误写入的 connections.yaml），避免重启后卡在空白欢迎页
+    const cur = currentPath.value
+    const validProject = projects.value.some((p) => p.path === cur)
+    const validConn = cur.startsWith(CONN_PREFIX) && (!connectionsLoadedOk || connections.value.some((c) => CONN_PREFIX + c.name === cur))
+    if (cur && cur !== OVERVIEW_PATH && !validProject && !validConn) {
+      const fallback = projects.value[0]?.path || (connections.value[0] ? CONN_PREFIX + connections.value[0].name : '')
+      await selectProject(fallback).catch(() => { currentPath.value = fallback })
+    }
   } catch (e) {
     startupError.value = (e as Error).message
   } finally {
@@ -288,6 +307,31 @@ watch(currentPath, () => {
 /** 选中的是「新建连接」保存的服务器 */
 const currentConn = computed(() =>
   currentPath.value.startsWith(CONN_PREFIX) ? connections.value.find((c) => CONN_PREFIX + c.name === currentPath.value) : undefined,
+)
+// 防止缺少 config 或 target 的请求停留在 queuedRequest 队首被 v-if 静默隐藏，永久死锁后续所有认证/SELinux 弹窗
+watch(
+  [trustRequest, current],
+  ([req, cur]) => {
+    if (!req) return
+    const cfg = req.config || cur?.path || ''
+    if (!cfg || !req.target) {
+      ElMessage.warning('无法确定主机公钥核对所属的服务器配置，请先在对应项目、连接或数据库设置中检查后再试')
+      trustRequest.value = null
+    }
+  },
+  { immediate: true },
+)
+watch(
+  [selinuxRequest, current],
+  ([req, cur]) => {
+    if (!req) return
+    const cfg = req.config || cur?.path || ''
+    if (!cfg || !req.target) {
+      ElMessage.warning('无法确定 SELinux 处理所属的服务器配置，请先打开对应项目或连接后再试')
+      selinuxRequest.value = null
+    }
+  },
+  { immediate: true },
 )
 const running = computed(() => tasks.filter((t) => t.status === 'running').length)
 
@@ -409,6 +453,10 @@ function connTip(c: Connection) {
 }
 
 // 列表每一行的操作收在「⋯」菜单里（右键也能打开）：选项目时不会误点到删除
+// 覆盖 Element Plus 默认 fallback-placements: ['bottom', 'top']，窄高屏底部项向上翻转时仍与「⋯」右对齐（top-end）
+const END_DROPDOWN_POPPER_OPTIONS = {
+  modifiers: [{ name: 'flip', options: { fallbackPlacements: ['top-end', 'bottom-start', 'top-start'] } }],
+}
 const menus = new Map<string, { handleOpen: () => void }>()
 const menuOpen = ref('')
 function setMenu(key: string, el: unknown) {
@@ -468,9 +516,11 @@ async function moveConfig(path: string) {
 </script>
 
 <template>
-  <el-container class="shell" :style="{ '--ferry-side': sideWidth + 'px' }">
+  <div class="app-frame" :style="{ '--ferry-side': sideWidth + 'px' }">
+    <WindowTitlebar v-if="isTauri" />
+    <el-container class="shell">
     <!-- 最左边的图标栏：收起 / 展开项目列表、添加、数据库、浏览器、任务、设置 -->
-    <nav class="rail" aria-label="主导航">
+    <nav class="rail" :data-tauri-drag-region="isTauri && !isMac ? '' : undefined" aria-label="主导航">
       <FerryLogo class="logo" />
       <el-tooltip :show-after="HOVER_DELAY" :trigger-keys="[]" content="全局总览" placement="right">
         <button class="rail-btn" :class="{ on: overviewOpen }" aria-label="全局总览" @click="selectProject(OVERVIEW_PATH)">
@@ -494,7 +544,7 @@ async function moveConfig(path: string) {
           </el-dropdown-menu>
         </template>
       </el-dropdown>
-      <span class="rail-gap" />
+      <span class="rail-gap" :data-tauri-drag-region="isTauri && !isMac ? '' : undefined" />
       <el-tooltip :show-after="HOVER_DELAY" :trigger-keys="[]" :content="runningTunnelCount ? `SSH 隧道：${runningTunnelCount} 条运行中` : 'SSH 隧道'" placement="right">
         <button class="rail-btn" :class="{ on: tunnelOpen }" aria-label="SSH 隧道" @click="tunnelOpen ? (tunnelOpen = false) : openTunnelDrawer(null)">
           <el-badge :value="runningTunnelCount" :hidden="runningTunnelCount === 0" type="success" class="rail-badge">
@@ -551,18 +601,21 @@ async function moveConfig(path: string) {
       </el-tooltip>
     </nav>
     <aside v-show="listOpen" class="aside">
-      <ProjectScene
-        v-if="listOpen"
-        :identity="current?.path ?? currentConn?.name ?? ''"
-        :name="current?.name ?? currentConn?.title ?? ''"
-        :mode="current ? 'project' : currentConn ? 'connection' : 'welcome'"
-        :traits="current ? projectTraits[current.path] : undefined"
-        :summary="currentCoverage"
-        :connected="!!(currentConn && connState[currentConn.name]?.open)"
-        :running="running"
-        @open-tasks="drawerOpen = true"
-      />
-      <div class="navigation-search"><el-input ref="navigationSearch" v-model="navigationQuery" :prefix-icon="Search" placeholder="搜索项目或连接" clearable size="small" aria-label="搜索项目或连接" title="Ctrl / ⌘ + K 快速定位" /></div>
+      <div class="aside-head" :class="{ scrolled: asideScrolled }" :data-tauri-drag-region="isTauri && !isMac ? '' : undefined">
+        <ProjectScene
+          v-if="listOpen"
+          :identity="current?.path ?? currentConn?.name ?? ''"
+          :name="current?.name ?? currentConn?.title ?? ''"
+          :mode="current ? 'project' : currentConn ? 'connection' : 'welcome'"
+          :traits="current ? projectTraits[current.path] : undefined"
+          :summary="currentCoverage"
+          :connected="!!(currentConn && connState[currentConn.name]?.open)"
+          :running="running"
+          @open-tasks="drawerOpen = true"
+        />
+        <div class="navigation-search"><el-input ref="navigationSearch" v-model="navigationQuery" :prefix-icon="Search" placeholder="搜索项目或连接" clearable size="small" aria-label="搜索项目或连接" title="Ctrl / ⌘ + K 快速定位" /></div>
+      </div>
+      <div class="aside-scroll" :data-tauri-drag-region="isTauri && !isMac ? '' : undefined" @scroll.passive="onAsideScroll">
       <div class="aside-title"><span>项目</span></div>
       <el-empty v-if="loaded && !startupError && projects.length === 0 && connections.length === 0" description="点最左边的 + 新建项目、添加已有的 ferry.yaml，或新建连接" :image-size="60" />
       <ul class="projects">
@@ -590,6 +643,7 @@ async function moveConfig(path: string) {
             :ref="(el: unknown) => setMenu(p.path, el)"
             trigger="click"
             placement="bottom-end"
+            :popper-options="END_DROPDOWN_POPPER_OPTIONS"
             class="pmore"
             :class="{ open: menuOpen === p.path }"
             @visible-change="(v: boolean) => (menuOpen = v ? p.path : menuOpen === p.path ? '' : menuOpen)"
@@ -641,6 +695,7 @@ async function moveConfig(path: string) {
               :ref="(el: unknown) => setMenu(CONN_PREFIX + c.name, el)"
               trigger="click"
               placement="bottom-end"
+              :popper-options="END_DROPDOWN_POPPER_OPTIONS"
               class="pmore"
               :class="{ open: menuOpen === CONN_PREFIX + c.name }"
               @visible-change="(v: boolean) => (menuOpen = v ? CONN_PREFIX + c.name : menuOpen === CONN_PREFIX + c.name ? '' : menuOpen)"
@@ -661,8 +716,11 @@ async function moveConfig(path: string) {
         </ul>
       </template>
       <p v-if="navigationQuery && !matchingProjects.length && !matchingConnections.length" class="nav-empty">没有找到匹配的项目或连接</p>
+      </div>
     </aside>
-    <el-main class="main" :style="terminalShown && terminals.length ? { paddingBottom: `min(${terminalHeight + 16}px, max(0px, calc(100dvh - 160px)))` } : {}">
+    <div class="workspace-col">
+      <div v-if="isTauri && !isMac" class="workspace-top-pad" aria-hidden="true" />
+      <el-main class="main" :style="terminalShown && terminals.length ? { paddingBottom: `min(${terminalHeight + 16}px, max(0px, calc(100dvh - var(--ferry-titlebar-h, 0px) - 160px)))` } : {}">
       <!-- 切换项目时保留各项目页（状态、所选目标），切回来不用从头加载 -->
       <!-- 连接页也保留：切到别的项目再切回来，终端还连着 -->
       <KeepAlive :max="10">
@@ -695,7 +753,8 @@ async function moveConfig(path: string) {
         <div class="welcome-actions"><el-button type="primary" :icon="Plus" @click="newOpen = true">新建项目</el-button><el-button :icon="FolderOpened" @click="add">添加已有项目</el-button><el-button @click="connEdit = null">连接服务器</el-button></div>
         <div class="welcome-features"><span><b>01</b> 自动识别应用</span><span><b>02</b> 部署前检查</span><span><b>03</b> 失败自动回滚</span></div>
       </div>
-    </el-main>
+      </el-main>
+    </div>
     <TaskDrawer v-if="taskDrawerUsed" />
     <TunnelDrawer v-model="tunnelOpen" />
     <CommandPalette v-model="paletteOpen" :items="paletteItems" />
@@ -724,7 +783,7 @@ async function moveConfig(path: string) {
     <UpdateDialog v-if="updater.dialog" />
     <NewProjectDialog v-if="newOpen" @close="newOpen = false" />
     <TrustDialog
-      v-if="trustRequest && (trustRequest.config || current)"
+      v-if="trustRequest && trustRequest.target && (trustRequest.config || current)"
       :key="requestKey(trustRequest)"
       :config="trustRequest.config || current!.path"
       :target="trustRequest.target"
@@ -754,7 +813,7 @@ async function moveConfig(path: string) {
       :config="appSecretsRequest.config" :target="appSecretsRequest.target" :apps="appSecretsRequest.apps"
       can-retry @retry="onAppSecretsDone" @close="appSecretsRequest = null" />
     <SELinuxDialog
-      v-if="selinuxRequest && (selinuxRequest.config || current)"
+      v-if="selinuxRequest && selinuxRequest.target && (selinuxRequest.config || current)"
       :key="requestKey(selinuxRequest)"
       :request="selinuxRequest"
       :config="selinuxRequest.config || current!.path"
@@ -768,13 +827,14 @@ async function moveConfig(path: string) {
       @edit-retry="(req) => onSELinuxEditRetry(req ?? selinuxRequest)"
       @close="selinuxRequest = null"
     />
-  </el-container>
+    </el-container>
+  </div>
 </template>
 
 <style scoped>
 .startup-error { max-width: 740px; margin: 24px auto; }
 .startup-error p { white-space: pre-wrap; overflow-wrap: anywhere; }
-.navigation-search { padding: 0 12px 14px; }
+.navigation-search { padding: 0 12px 10px; }
 .nav-empty { padding: 12px 16px; font-size: 12px; color: var(--el-text-color-secondary); }
 .welcome { display: flex; flex-direction: column; align-items: flex-start; justify-content: center; max-width: 820px; min-height: 70vh; margin: auto; padding: 24px; box-sizing: border-box; }
 .welcome-kicker { color: var(--el-color-primary); font-size: 11px; font-weight: 600; letter-spacing: 3px; }
@@ -784,8 +844,29 @@ async function moveConfig(path: string) {
 .welcome-actions .el-button { margin-left: 0; }
 .welcome-features { display: flex; flex-wrap: wrap; gap: 28px; margin-top: 60px; color: var(--el-text-color-secondary); font-size: 12px; }
 .welcome-features b { color: var(--el-color-primary); margin-right: 8px; font-family: monospace; }
-.shell {
+.app-frame {
   height: 100%;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.shell {
+  flex: 1;
+  min-height: 0;
+}
+.workspace-col {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.workspace-top-pad {
+  flex: none;
+  height: var(--ferry-titlebar-h, 28px);
+}
+:global(html.ferry-custom-titlebar:not(.ferry-titlebar-mac)) .main {
+  padding-top: 4px;
 }
 .rail {
   width: 56px;
@@ -846,30 +927,29 @@ async function moveConfig(path: string) {
   box-sizing: border-box;
   background: var(--el-fill-color-extra-light);
   border-right: 1px solid var(--el-border-color-lighter);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+.aside-head {
+  flex-shrink: 0;
+  padding: 12px 10px 0;
+  border-bottom: 1px solid transparent;
+  transition: border-color 160ms ease;
+}
+.aside-head.scrolled {
+  border-bottom-color: var(--el-border-color-lighter);
+}
+.aside-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-x: hidden;
   overflow-y: auto;
-  padding: 12px 10px;
-  /* 重置全局 scrollbar-width: thin 以便自定义 5px 细滚动条（约为原先一半宽度，释放侧栏横向空间） */
-  scrollbar-width: auto;
-  scrollbar-color: auto;
+  padding: 6px 10px 16px;
 }
-.aside::-webkit-scrollbar {
-  width: 5px;
-  height: 5px;
-}
-.aside::-webkit-scrollbar-track {
-  background: transparent;
+.aside-scroll::-webkit-scrollbar-track {
   margin-block: 4px;
-}
-.aside::-webkit-scrollbar-thumb {
-  background: var(--el-border-color) padding-box;
-  border: 1px solid transparent;
-  border-radius: 999px;
-}
-.aside::-webkit-scrollbar-thumb:hover {
-  background-color: var(--el-text-color-placeholder);
-}
-.aside::-webkit-scrollbar-corner {
-  background: transparent;
 }
 .aside-title {
   display: flex;

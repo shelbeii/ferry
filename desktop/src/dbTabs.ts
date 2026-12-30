@@ -197,3 +197,188 @@ export function isQueryTabDirty(t: QueryTabLike): boolean {
   if (t.kind !== 'query') return false
   return t.saved ? (t.sql ?? '') !== (t.savedSql ?? '') : isQueryTabUnsavedDraft(t)
 }
+
+export interface MigrateDbTabKeyResult<T extends { key: string; mountId?: string; rev?: number }> {
+  changed: boolean
+  tabs: T[]
+  active: string
+  evictedKeys: string[]
+  migrated: boolean
+}
+
+/**
+ * 计算标签页与面板的 Vue :key：
+ * - 分配了稳定 mountId 的标签在迁移逻辑 key 时保持同一组件实例不卸载重挂载；
+ * - 仅在 rev 递增（强制重挂载：如表改名刷新或连接端点变更）时才改变 VNode key。
+ */
+export function dbTabVNodeKey(t: { key: string; mountId?: string; rev?: number }): string {
+  const base = t.mountId || t.key
+  return t.rev ? `${base}#${t.rev}` : base
+}
+
+/**
+ * 迁移单个标签页（如新建或改名保存后的函数、存储过程、触发器）到新的规范 key：
+ * - 若 newKey === oldKey：原地 patch，不触发重挂载；
+ * - 若 newKey !== oldKey：先淘汰任何已存在的同名冲突标签，再将目标标签迁移至 newKey，同步更新 active 与 loadedTabs；
+ *   若目标标签拥有稳定 mountId（且不与被淘汰标签冲突），保持其 VNode 挂载键不变（不递增 rev），保留编辑器实例与撤销栈；
+ *   仅在未分配 mountId 且淘汰了同名旧标签时递增 rev，避免与被淘汰旧标签撞车。
+ */
+export function migrateDbTabKey<T extends { key: string; mountId?: string; rev?: number }>(
+  tabs: readonly T[],
+  active: string,
+  loadedTabs: Set<string>,
+  opts: {
+    oldKey: string
+    newKey: string
+    patch: (t: T) => T
+    nextRev?: () => number
+  },
+): MigrateDbTabKeyResult<T> {
+  const { oldKey, newKey, patch, nextRev } = opts
+  if (!tabs.some((t) => t.key === oldKey)) {
+    return { changed: false, tabs: tabs.slice(), active, evictedKeys: [], migrated: false }
+  }
+  if (oldKey === newKey) {
+    return {
+      changed: true,
+      tabs: tabs.map((t) => (t.key === oldKey ? patch(t) : t)),
+      active,
+      evictedKeys: [],
+      migrated: false,
+    }
+  }
+  const evictedKeys: string[] = []
+  const evictedMountIds = new Set<string>()
+  const kept: T[] = []
+  for (const t of tabs) {
+    if (t.key === newKey) {
+      evictedKeys.push(t.key)
+      if (t.mountId) evictedMountIds.add(t.mountId)
+      loadedTabs.delete(t.key)
+      continue
+    }
+    kept.push(t)
+  }
+  const nextActive = active === oldKey || active === newKey ? newKey : active
+  const nextTabs = kept.map((t) => {
+    if (t.key !== oldKey) return t
+    const updated = patch(t)
+    if (loadedTabs.has(oldKey) || nextActive === newKey) {
+      loadedTabs.delete(oldKey)
+      loadedTabs.add(newKey)
+    }
+    const needsRemount = (!updated.mountId || evictedMountIds.has(updated.mountId)) && evictedKeys.length > 0
+    return needsRemount && nextRev ? { ...updated, key: newKey, rev: nextRev() } : { ...updated, key: newKey }
+  })
+  if (nextActive) loadedTabs.add(nextActive)
+  return { changed: true, tabs: nextTabs, active: nextActive, evictedKeys, migrated: true }
+}
+
+export interface ConnEndpointLike {
+  id?: string
+  kind?: string
+  host?: string
+  port?: number
+  file?: string
+  via?: { config?: string; target?: string } | null
+  container?: string
+  software?: string
+  database?: string
+  authSource?: string
+  direct?: boolean
+}
+
+/** 计算数据库连接实际指向的目标端点签名（用于判断是否需要重置已打开的数据/结构/对象标签页）。 */
+export function connEndpointSignature(c: ConnEndpointLike): string {
+  const viaCfg = (c.via?.config ?? '').replace(/\\/g, '/').replace(/\/+/g, '/').replace(/\/$/, '')
+  return JSON.stringify([
+    c.kind ?? '',
+    (c.host ?? '').trim(),
+    Number(c.port ?? 0),
+    (c.file ?? '').trim(),
+    c.via ? [viaCfg, c.via.target ?? ''] : null,
+    (c.container ?? '').trim(),
+    (c.software ?? '').trim(),
+    (c.database ?? '').trim(),
+    (c.authSource ?? '').trim(),
+    !!c.direct,
+  ])
+}
+
+export interface ReconcileSavedConnTabsResult<T extends { key: string; rev?: number; kind: string; conn: ConnEndpointLike }> {
+  tabs: T[]
+  active: string
+  closedKeys: string[]
+  resetKeys: string[]
+}
+
+/**
+ * 编辑保存连接后协调该连接下已打开的标签页：
+ * - 数据库引擎 kind 变更：关闭该连接的全部标签页，防止跨引擎组件错配；
+ * - 实际目标端点变更（host/port/file/via/container/database 等）：保留查询标签（DbQuery 自身响应 conn 变更并保留 SQL 草稿），其余标签页递增 rev 强制重建并重新拉取目标数据，防止把旧库行主键提交到新服务器；
+ * - 仅修改连接名/只读/AI 等非端点属性：原地更新 conn 引用。
+ */
+export function reconcileSavedConnTabs<C extends ConnEndpointLike & { id: string; kind: string }, T extends { key: string; rev?: number; kind: string; conn: C }>(
+  tabs: readonly T[],
+  active: string,
+  loadedTabs: Set<string>,
+  savedConn: C,
+  nextRev: () => number,
+): ReconcileSavedConnTabsResult<T> {
+  const nextSig = connEndpointSignature(savedConn)
+  const beforeIdx = tabs.findIndex((t) => t.key === active)
+  const closedKeys: string[] = []
+  const resetKeys: string[] = []
+  const nextTabs: T[] = []
+  for (const t of tabs) {
+    if (t.conn.id !== savedConn.id) {
+      nextTabs.push(t)
+      continue
+    }
+    if (t.conn.kind !== savedConn.kind) {
+      closedKeys.push(t.key)
+      loadedTabs.delete(t.key)
+      continue
+    }
+    if (connEndpointSignature(t.conn) !== nextSig) {
+      if (t.kind === 'query') {
+        nextTabs.push({ ...t, conn: savedConn })
+      } else {
+        resetKeys.push(t.key)
+        nextTabs.push({ ...t, conn: savedConn, rev: nextRev() })
+      }
+      continue
+    }
+    nextTabs.push({ ...t, conn: savedConn })
+  }
+  let nextActive = active
+  if (!nextTabs.some((t) => t.key === nextActive)) {
+    nextActive = nextTabs[Math.min(Math.max(beforeIdx, 0), nextTabs.length - 1)]?.key ?? ''
+  }
+  if (nextActive) loadedTabs.add(nextActive)
+  return { tabs: nextTabs, active: nextActive, closedKeys, resetKeys }
+}
+
+export interface ObjItemLike {
+  kind: 'table' | 'view' | 'func' | 'trigger' | 'query' | 'backup'
+  t?: unknown
+  r?: unknown
+  tr?: unknown
+  f?: unknown
+}
+
+/** 校验「对象」列表中的行对象与当前对象分类 what 是否一致，防止切换分类加载窗口期跨分类误操作或解引用崩溃。 */
+export function objItemMatchesWhat(
+  it: ObjItemLike,
+  what?: 'all' | 'table' | 'view' | 'func' | 'trigger' | 'query' | 'backup',
+): boolean {
+  switch (what ?? 'all') {
+    case 'all': return (it.kind === 'table' || it.kind === 'view') && !!it.t
+    case 'table': return it.kind === 'table' && !!it.t
+    case 'view': return it.kind === 'view' && !!it.t
+    case 'func': return it.kind === 'func' && !!it.r
+    case 'trigger': return it.kind === 'trigger' && !!it.tr
+    case 'query': return it.kind === 'query' && !!it.f
+    case 'backup': return it.kind === 'backup' && !!it.f
+  }
+}

@@ -294,23 +294,38 @@ async function openUpgrade(row: Software) {
     if (upgrading.value === u) u.loading = false
   }
 }
-const upTo = computed(() => upgrading.value?.version.trim() || upgrading.value?.latest || '')
+const selectedUpgradePkg = computed(() => {
+  const u = upgrading.value
+  return u?.pkg ? u.library.find((m) => m.file === u.pkg) : undefined
+})
+const upTo = computed(() => {
+  const u = upgrading.value
+  if (!u) return ''
+  // 选中本机包时只认手填版本或所选本机包自身版本，绝不回退到线上 latest
+  if (u.pkg) return u.version.trim() || selectedUpgradePkg.value?.version?.trim() || ''
+  return u.version.trim() || u.latest || ''
+})
+const majorOf = (v?: string) => (v ?? '').replace(/^v/i, '').split('.')[0]
+const upMajor = computed(() => !!upgrading.value?.row.version && !!upTo.value && majorOf(upgrading.value.row.version) !== majorOf(upTo.value))
+watch(upTo, () => {
+  if (upgrading.value) upgrading.value.major = false
+})
 const canRunUpgrade = computed(() => {
   const u = upgrading.value
   if (!u) return false
-  if (u.pkg) return true
+  if (u.pkg) return !upMajor.value || u.major
   return !!upTo.value && upTo.value !== u.row.version && (!upMajor.value || u.major)
 })
-const majorOf = (v?: string) => (v ?? '').replace(/^v/i, '').split('.')[0]
-const upMajor = computed(() => !upgrading.value?.pkg && !!upgrading.value?.row.version && !!upTo.value && majorOf(upgrading.value.row.version) !== majorOf(upTo.value))
 function upgrade() {
   const u = upgrading.value
   if (!u || !upgradingOpen.value || !canRunUpgrade.value) return
   const target = props.target, config = props.config, k = key.value
   const args = ['software', 'upgrade', target, u.row.instance!]
-  if (upTo.value) args.push('--version', upTo.value)
+  // 指定本机包且留空输入框时不传 --version，交由后端读取本机包元数据版本
+  const versionArg = u.pkg ? u.version.trim() : upTo.value
+  if (versionArg) args.push('--version', versionArg)
   if (u.pkg) args.push('--package', u.pkg)
-  if (u.major) args.push('--major')
+  if (upMajor.value && u.major) args.push('--major')
   args.push('-c', config)
   startTask(`把 ${target} 上的 ${u.row.instance} 升级到 ${upTo.value || u.pkg}`, args, () => refreshTarget(k))
   upgradingOpen.value = false
@@ -676,7 +691,7 @@ function listenTip(l: string): string {
     </template>
     <FilesDrawer v-if="fileLocations.length" v-model="filesOpen" :config="config" :target="target" :title="filesTitle" :path="fileLocations[0].path" :locations="fileLocations" />
     <InstallSoftwareDialog v-if="installOpen" :config="config" :target="target" :report="report" :done="onInstalled" :initial-custom="retryCustomInit" @close="installOpen = false; retryCustomInit = undefined" />
-    <SoftwareServiceDialog v-if="serviceEditInstance" :config="config" :target="target" :instance="serviceEditInstance" @close="serviceEditInstance = ''" @saved="load()" />
+    <SoftwareServiceDialog v-if="serviceEditInstance" :config="config" :target="target" :instance="serviceEditInstance" :done="refreshTarget" @close="serviceEditInstance = ''" />
     <SoftwareWebDialog v-if="webOf" :sw="webOf" :config="config" :target="target" :host="host" :title="target" @close="webOf = null" @opened="(w) => w === 'builtin' && emit('leave')" />
     <SoftwareConfigDialog v-if="configOf" :key="key" :config="config" :target="target" :software="configOf" @close="configOf = undefined" @changed="load()" />
     <SoftwareLogsDialog v-if="logsName" :config="config" :target="target" :name="logsName" @close="logsName = ''" />
@@ -755,9 +770,16 @@ function listenTip(l: string): string {
         <p>现在是 <b>{{ upgrading.row.version || '（未记录版本）' }}</b>。换掉程序，配置和数据带到新版本；新版本起不来时自动换回现在的版本。</p>
         <el-form label-width="100px">
           <el-form-item label="升到版本">
-            <el-input v-model="upgrading.version" class="mono" :placeholder="upgrading.loading ? '正在查最新版本…' : upgrading.latest || '选下方本机包时可留空'" />
+            <el-input
+              v-model="upgrading.version"
+              class="mono"
+              :placeholder="upgrading.loading ? '正在查最新版本…' : upgrading.pkg ? (selectedUpgradePkg?.version || '留空将使用所选本机包的版本') : (upgrading.latest || '选下方本机包时可留空')"
+            />
             <div class="muted small">
-              <template v-if="upgrading.latest">最新 {{ upgrading.latest }}，不填就升到它</template>
+              <template v-if="upgrading.pkg">
+                {{ selectedUpgradePkg?.version ? `已选本机包版本 ${selectedUpgradePkg.version}，留空将直接使用它` : '已选本机包，留空将由本机包自动确定版本' }}
+              </template>
+              <template v-else-if="upgrading.latest">最新 {{ upgrading.latest }}，不填就升到它</template>
               <template v-else-if="!upgrading.loading">自定义软件或无下载地址的模板，可直接选择下方本机库中的新安装包</template>
             </div>
           </el-form-item>

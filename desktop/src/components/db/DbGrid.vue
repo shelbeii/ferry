@@ -109,6 +109,24 @@ watch(() => props.rows, () => {
   anchor = -1
   endDrag()
 })
+// 新增行被删除或撤销改动清空时，及时钳位或清理选区/编辑态/查看器/右键菜单，防止越界锁死键盘交互
+watch(() => props.added?.length ?? 0, (len, prev = 0) => {
+  if (sel.value?.added) {
+    if (len <= 0) sel.value = null
+    else if (sel.value.row >= len) sel.value = { ...sel.value, row: len - 1 }
+  }
+  if (len < prev || (editing.value?.added && editing.value.row >= len)) {
+    if (editing.value?.added) editing.value = null
+  }
+  if (viewer.value?.added && (len < prev || viewer.value.row >= len)) {
+    viewerOpen.value = false
+    viewer.value = null
+  }
+  if (menu.value?.added && (len < prev || menu.value.row >= len)) {
+    menu.value = null
+    offMenu?.()
+  }
+})
 watch(() => props.editable, (ed) => {
   if (!ed) {
     editing.value = null
@@ -154,12 +172,18 @@ function valueOf(row: number, col: number, added: boolean): DbCell | undefined {
   if (e && col in e) return e[col]
   return props.rows[row]?.[col]
 }
+function isValidCell(row: number, col: number, added: boolean): boolean {
+  if (col < 0 || col >= props.columns.length) return false
+  const len = added ? (props.added?.length ?? 0) : props.rows.length
+  return row >= 0 && row < len
+}
 function isEdited(row: number, col: number) {
   const e = props.edits?.[row]
   return !!e && col in e
 }
 function canEdit(col: number, added: boolean, row = -1) {
   if (!props.editable || props.readOnlyCols?.includes(col)) return false
+  if (!isValidCell(row, col, added)) return false
   if (!added && props.deleted?.has(row)) return false
   const v = added ? undefined : props.rows[row]?.[col]
   return !(v && typeof v === 'object') // 二进制、截断的长文本不能直接改
@@ -189,6 +213,7 @@ function rowAt(clientY: number) {
 function pick(row: number, col: number, added: boolean, e: MouseEvent) {
   if (e.button !== 0 || (e.target as HTMLElement).closest('textarea')) return
   e.preventDefault() // 拖动时不选中文字
+  if (editing.value && !editInput) editing.value = null
   wrap.value?.focus({ preventScroll: true }) // 也让正在改的格子失去焦点、保存
   sel.value = { row, col, added }
   if (added) return
@@ -251,6 +276,7 @@ function endDrag() {
 onBeforeUnmount(endDrag)
 
 async function startEdit(row: number, col: number, added: boolean) {
+  if (!isValidCell(row, col, added)) return
   if (!canEdit(col, added, row)) {
     const v = valueOf(row, col, added)
     if (v !== undefined) openViewer(row, col, added)
@@ -289,6 +315,7 @@ function onEditKey(e: KeyboardEvent) {
 
 const viewerOpen = ref(false)
 function openViewer(row: number, col: number, added: boolean) {
+  if (!isValidCell(row, col, added)) return
   const v = valueOf(row, col, added)
   viewer.value = { title: props.columns[col].name, text: v === undefined || v === null ? '' : cellText(v), row, col, added, editable: canEdit(col, added, row) }
   viewerOpen.value = true
@@ -365,9 +392,14 @@ function menuDo(action: string) {
 }
 
 function onKey(e: KeyboardEvent) {
+  if (editing.value && !editInput) editing.value = null
   if (editing.value || viewer.value) return
   const s = sel.value
   if (!s) return
+  if (!isValidCell(s.row, s.col, s.added)) {
+    sel.value = null
+    return
+  }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
     e.preventDefault()
     const v = valueOf(s.row, s.col, s.added)
@@ -380,12 +412,17 @@ function onKey(e: KeyboardEvent) {
     emit('remove', [...selRows.value])
   } else if (e.key.startsWith('Arrow')) {
     e.preventDefault()
-    const total = s.added ? (props.added?.length ?? 0) : baseRows.value
+    const rowTotal = s.added ? (props.added?.length ?? 0) : baseRows.value
+    const colTotal = props.columns.length
+    if (rowTotal <= 0 || colTotal <= 0) {
+      sel.value = null
+      return
+    }
     let { row, col } = s
     if (e.key === 'ArrowUp') row = Math.max(0, row - 1)
-    if (e.key === 'ArrowDown') row = Math.min(total - 1, row + 1)
+    if (e.key === 'ArrowDown') row = Math.min(rowTotal - 1, row + 1)
     if (e.key === 'ArrowLeft') col = Math.max(0, col - 1)
-    if (e.key === 'ArrowRight') col = Math.min(props.columns.length - 1, col + 1)
+    if (e.key === 'ArrowRight') col = Math.min(colTotal - 1, col + 1)
     sel.value = { row, col, added: s.added }
     reveal(row, s.added, col)
     if (s.added) return
@@ -485,7 +522,7 @@ function autoFitCol(i: number) {
 }
 onBeforeUnmount(endResize)
 
-defineExpose({ selectedRows: () => [...selRows.value], clearSelection: () => { selRows.value = new Set(); sel.value = null } })
+defineExpose({ selectedRows: () => [...selRows.value], clearSelection: () => { selRows.value = new Set(); sel.value = null; editing.value = null } })
 </script>
 
 <template>

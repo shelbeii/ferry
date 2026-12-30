@@ -29,7 +29,7 @@ import {
   humanSize, kindLabel, formatDbConnTitle, dbCapabilities, exportTo, exportLabels, routineCallSql, buildTriggerTemplate, nextQueryTitle, type ExportKind, type DbConn, type DbDatabase, type DbTable, type DbResult, type DbFrom,
   type DbRoutine, type DbTrigger, type DbFileItem, type DbObjItem, type DbObjWhat, type DbMigrationTable,
 } from '../../db'
-import { edgeScrollSpeed, isQueryTabDirty, isQueryTabUnsavedDraft, moveTab, renameDbTabs, resolveTabDropIndex } from '../../dbTabs'
+import { dbTabVNodeKey, edgeScrollSpeed, isQueryTabDirty, isQueryTabUnsavedDraft, migrateDbTabKey, moveTab, objItemMatchesWhat, reconcileSavedConnTabs, renameDbTabs, resolveTabDropIndex } from '../../dbTabs'
 import { nextOverlayZIndex } from '../../overlayZIndex'
 import { requestKey } from '../../requestQueue'
 import { pickFile, reveal } from '../../platform'
@@ -261,7 +261,9 @@ function onNodeClick(d: TreeData, node: Node) {
 
 interface Tab {
   key: string
-  /** 重命名替换冲突标签时递增，强制 Vue 销毁旧实例并重新挂载新表视图 */
+  /** 标签页创建时分配的稳定组件挂载键：迁移逻辑 key（如函数/触发器新建或改名保存）时保持组件实例不卸载重挂载 */
+  mountId: string
+  /** 强制重挂载序号（表改名刷新、连接端点变更时递增） */
   rev?: number
   kind: 'table' | 'query' | 'design' | 'redis' | 'rcmd' | 'objects' | 'routine' | 'trigger'
   title: string
@@ -290,7 +292,7 @@ const active = ref('')
 const loadedTabs = reactive(new Set<string>())
 const refs = reactive<Record<string, { hasChanges?: () => boolean; reload?: () => void; reloadTriggers?: () => void; newKey?: () => void } | null>>({})
 const refOwners = new Map<string, string>()
-const tabVNodeKey = (t: Tab) => (t.rev ? `${t.key}#${t.rev}` : t.key)
+const tabVNodeKey = (t: Tab) => dbTabVNodeKey(t)
 function setPaneRef(key: string, owner: string, el: unknown) {
   if (el) {
     refs[key] = el as never
@@ -301,12 +303,14 @@ function setPaneRef(key: string, owner: string, el: unknown) {
   }
 }
 let qn = 0 // 只用来让标签的 sid 不重复；查询的名字见 nextQueryTitle
+let tabMountSeq = 0
+const nextTabMountId = () => `m${++tabMountSeq}`
 let tabRev = 0 // 组件级单调递增重挂载序号，确保改名/覆盖标签的 VNode key 绝不与被淘汰旧标签撞车
 
 function openTable(d: { conn: DbConn; db?: string; schema?: string; name?: string; type: string }) {
   const key = `t:${d.conn.id}:${d.db}:${d.schema ?? ''}:${d.name}`
   if (!tabs.value.some((t) => t.key === key)) {
-    tabs.value.push({ key, kind: 'table', title: d.name!, conn: d.conn, db: d.db ?? '', schema: d.schema, table: d.name, view: d.type === 'view' })
+    tabs.value.push({ key, mountId: nextTabMountId(), kind: 'table', title: d.name!, conn: d.conn, db: d.db ?? '', schema: d.schema, table: d.name, view: d.type === 'view' })
   }
   active.value = key
 }
@@ -321,12 +325,12 @@ function openObjects(d: TreeData, what: DbObjWhat) {
     o.schema = schema
     o.what = what
   } else {
-    tabs.value.unshift({ key, kind: 'objects', title: '对象', conn: d.conn, db: d.db ?? '', schema, what })
+    tabs.value.unshift({ key, mountId: nextTabMountId(), kind: 'objects', title: '对象', conn: d.conn, db: d.db ?? '', schema, what })
   }
   active.value = key
 }
-/** 「对象」列表里的一行 → 树上的节点（右键菜单、操作都按树节点做）；it 为空是整个库（模式、分组） */
-function objNode(o: Tab, it: DbObjItem | null): TreeData {
+/** 「对象」列表里的一行 → 树上的节点（右键菜单、操作都按树节点做）；it 为空是整个库（模式、分组）；跨分类失配返回 null */
+function objNode(o: Tab, it: DbObjItem | null): TreeData | null {
   if (!it) {
     const g = o.what ? whatGroup[o.what] : undefined
     if (g) return groupNode(o.conn, o.db, g, o.schema)
@@ -334,40 +338,51 @@ function objNode(o: Tab, it: DbObjItem | null): TreeData {
       ? { id: `s:${o.conn.id}:${o.db}:${o.schema}`, label: o.schema, type: 'schema', conn: o.conn, db: o.db, schema: o.schema }
       : { id: `d:${o.conn.id}:${o.db}`, label: o.db, type: 'db', conn: o.conn, db: o.db }
   }
+  if (!objItemMatchesWhat(it, o.what)) return null
   if (it.r) return funcLeaf(o.conn, o.db, it.r)
   if (it.tr) return triggerLeaf(o.conn, o.db, it.tr)
   if (it.f) return fileLeaf(o.conn, o.db, it.kind === 'query' ? 'savedq' : 'backup', it.f)
-  return tableLeaf({ id: '', label: '', type: 'db', conn: o.conn, db: o.db }, it.t!)
+  if (it.t) return tableLeaf({ id: '', label: '', type: 'db', conn: o.conn, db: o.db }, it.t)
+  return null
 }
 function openObjItem(o: Tab, it: DbObjItem) {
   const d = objNode(o, it)
+  if (!d) return
   if (d.type === 'table' || d.type === 'view') openTable(d)
-  else if (d.type === 'func') openRoutine(d.conn, d.db!, d.routine!)
-  else if (d.type === 'trigger') openTrigger(d.conn, d.db!, d.trigger!)
-  else if (d.type === 'savedq') void openSavedQuery(d.conn, d.db!, d.name!)
+  else if (d.type === 'func' && d.routine) openRoutine(d.conn, d.db!, d.routine)
+  else if (d.type === 'trigger' && d.trigger) openTrigger(d.conn, d.db!, d.trigger)
+  else if (d.type === 'savedq' && d.name) void openSavedQuery(d.conn, d.db!, d.name)
+}
+function onObjAction(o: Tab, k: string, it: DbObjItem | null) {
+  const d = objNode(o, it)
+  if (d) void doAction(d, k)
+}
+function onObjContext(e: MouseEvent, o: Tab, it: DbObjItem) {
+  const d = objNode(o, it)
+  if (d) onContext(e, d)
 }
 function openQuery(conn: DbConn, db = '', sql = '') {
   const sid = `q${Date.now().toString(36)}${++qn}`
   const key = 'q:' + sid
-  tabs.value.push({ key, kind: 'query', title: nextQueryTitle(tabs.value.map((t) => t.title)), conn, db: db || conn.database || (conn.kind === 'sqlite' ? 'main' : ''), sql, initialSql: sql, sid })
+  tabs.value.push({ key, mountId: nextTabMountId(), kind: 'query', title: nextQueryTitle(tabs.value.map((t) => t.title)), conn, db: db || conn.database || (conn.kind === 'sqlite' ? 'main' : ''), sql, initialSql: sql, sid })
   active.value = key
   saveTabs()
 }
 function openDesign(conn: DbConn, db: string, schema?: string, table?: string) {
   const key = `g:${conn.id}:${db}:${schema ?? ''}:${table ?? '新表' + Date.now()}`
-  if (!tabs.value.some((t) => t.key === key)) tabs.value.push({ key, kind: 'design', title: table ? `设计 ${table}` : '新建表', conn, db, schema, table })
+  if (!tabs.value.some((t) => t.key === key)) tabs.value.push({ key, mountId: nextTabMountId(), kind: 'design', title: table ? `设计 ${table}` : '新建表', conn, db, schema, table })
   active.value = key
 }
 function openRedis(conn: DbConn, db: string) {
   const key = `r:${conn.id}:${db}`
-  if (!tabs.value.some((t) => t.key === key)) tabs.value.push({ key, kind: 'redis', title: `db${db}`, conn, db })
+  if (!tabs.value.some((t) => t.key === key)) tabs.value.push({ key, mountId: nextTabMountId(), kind: 'redis', title: `db${db}`, conn, db })
   active.value = key
   return key
 }
 function openRedisConsole(conn: DbConn, db = '') {
   const sid = `rc${Date.now().toString(36)}${++qn}`
   const key = 'rc:' + sid
-  tabs.value.push({ key, kind: 'rcmd', title: '命令行', conn, db: db || conn.database?.replace(/^db/i, '') || '0', sid })
+  tabs.value.push({ key, mountId: nextTabMountId(), kind: 'rcmd', title: '命令行', conn, db: db || conn.database?.replace(/^db/i, '') || '0', sid })
   active.value = key
 }
 /** Redis 的库里键变了：树上的键数跟着刷新 */
@@ -382,9 +397,31 @@ function routineKey(conn: DbConn, db: string, r: DbRoutine) {
 }
 function openRoutine(conn: DbConn, db: string, r: DbRoutine) {
   const key = routineKey(conn, db, r)
-  if (!tabs.value.some((t) => t.key === key)) tabs.value.push({ key, kind: 'routine', title: r.name, conn, db, schema: r.schema, routine: r })
+  if (!tabs.value.some((t) => t.key === key)) tabs.value.push({ key, mountId: nextTabMountId(), kind: 'routine', title: r.name, conn, db, schema: r.schema, routine: r })
   active.value = key
 }
+function dropTabCaches(keys: readonly string[]) {
+  for (const key of keys) {
+    tabEls.delete(key)
+    tabElOwners.delete(key)
+    delete refs[key]
+    refOwners.delete(key)
+  }
+}
+function migrateTabCaches(oldKey: string, newKey: string, owner: string, evictedKeys: readonly string[]) {
+  const prevRef = refs[oldKey]
+  const prevEl = tabEls.get(oldKey)
+  dropTabCaches([oldKey, ...evictedKeys])
+  if (prevRef) {
+    refs[newKey] = prevRef
+    refOwners.set(newKey, owner)
+  }
+  if (prevEl) {
+    tabEls.set(newKey, prevEl)
+    tabElOwners.set(newKey, owner)
+  }
+}
+
 async function newRoutine(d: TreeData, type: 'function' | 'procedure') {
   const word = type === 'function' ? '函数' : '存储过程'
   const name = await askName(`新建${word}`, `${word}名`)
@@ -401,17 +438,40 @@ async function newRoutine(d: TreeData, type: 'function' | 'procedure') {
       ? `CREATE OR REPLACE FUNCTION ${id}(x integer)\nRETURNS integer\nLANGUAGE plpgsql\nAS $$\nBEGIN\n  RETURN x + 1;\nEND;\n$$`
       : `CREATE OR REPLACE PROCEDURE ${id}(x integer)\nLANGUAGE plpgsql\nAS $$\nBEGIN\n  RAISE NOTICE '%', x;\nEND;\n$$`
   }
-  const key = `rt:new:${Date.now().toString(36)}`
-  tabs.value.push({ key, kind: 'routine', title: `新建${word} ${name}`, conn: d.conn, db: d.db!, schema: d.schema, template: sql })
+  const key = `rt:new:${Date.now().toString(36)}-${++qn}`
+  tabs.value.push({ key, mountId: nextTabMountId(), kind: 'routine', title: `新建${word} ${name}`, conn: d.conn, db: d.db!, schema: d.schema, template: sql })
   active.value = key
 }
 function onRoutineSaved(t: Tab, r: DbRoutine | null) {
+  const prevSchema = t.routine?.schema ?? t.schema
   if (r) {
-    t.routine = r
-    t.title = r.name
-    t.template = undefined
+    const oldKey = t.key
+    const prevOwner = tabVNodeKey(t)
+    const newKey = routineKey(t.conn, t.db, r)
+    const res = migrateDbTabKey(tabs.value, active.value, loadedTabs, {
+      oldKey,
+      newKey,
+      patch: (item) => ({ ...item, routine: r, schema: r.schema, title: r.name, template: undefined }),
+      nextRev: () => ++tabRev,
+    })
+    if (res.changed) {
+      if (res.migrated) {
+        const nextTab = res.tabs.find((x) => x.key === newKey)
+        if (nextTab && tabVNodeKey(nextTab) === prevOwner) {
+          migrateTabCaches(oldKey, newKey, prevOwner, res.evictedKeys)
+        } else {
+          dropTabCaches([oldKey, ...res.evictedKeys])
+        }
+      }
+      active.value = res.active
+      tabs.value = res.tabs
+    }
   }
-  refreshGroup(t.conn, t.db, 'funcs', r?.schema ?? t.schema)
+  const nextSchema = r?.schema ?? prevSchema
+  refreshGroup(t.conn, t.db, 'funcs', nextSchema)
+  if (prevSchema && nextSchema && prevSchema !== nextSchema) {
+    refreshGroup(t.conn, t.db, 'funcs', prevSchema)
+  }
 }
 
 // ---- 触发器
@@ -422,7 +482,7 @@ function triggerKey(conn: DbConn, db: string, tr: DbTrigger) {
 function openTrigger(conn: DbConn, db: string, tr: DbTrigger) {
   const key = triggerKey(conn, db, tr)
   if (!tabs.value.some((t) => t.key === key)) {
-    tabs.value.push({ key, kind: 'trigger', title: tr.name, conn, db, schema: tr.schema, table: tr.table, trigger: tr })
+    tabs.value.push({ key, mountId: nextTabMountId(), kind: 'trigger', title: tr.name, conn, db, schema: tr.schema, table: tr.table, trigger: tr })
   }
   active.value = key
 }
@@ -446,22 +506,44 @@ async function newTrigger(d: { conn: DbConn; db?: string; schema?: string; name?
     event: 'INSERT',
     orientation: 'ROW',
   })
-  const key = `trg:new:${Date.now().toString(36)}`
-  tabs.value.push({ key, kind: 'trigger', title: `新建触发器 ${name}`, conn: d.conn, db: d.db!, schema: d.schema, table, template: sql })
+  const key = `trg:new:${Date.now().toString(36)}-${++qn}`
+  tabs.value.push({ key, mountId: nextTabMountId(), kind: 'trigger', title: `新建触发器 ${name}`, conn: d.conn, db: d.db!, schema: d.schema, table, template: sql })
   active.value = key
 }
 function onTriggerSaved(t: Tab, tr: DbTrigger | null) {
   const prevSchema = t.trigger?.schema ?? t.schema
   const prevTable = t.trigger?.table ?? t.table
   if (tr) {
-    t.trigger = tr
-    t.schema = tr.schema
-    t.table = tr.table
-    t.title = tr.name
-    t.template = undefined
+    const oldKey = t.key
+    const prevOwner = tabVNodeKey(t)
+    const newKey = triggerKey(t.conn, t.db, tr)
+    const res = migrateDbTabKey(tabs.value, active.value, loadedTabs, {
+      oldKey,
+      newKey,
+      patch: (item) => ({ ...item, trigger: tr, schema: tr.schema, table: tr.table, title: tr.name, template: undefined }),
+      nextRev: () => ++tabRev,
+    })
+    if (res.changed) {
+      if (res.migrated) {
+        const nextTab = res.tabs.find((x) => x.key === newKey)
+        if (nextTab && tabVNodeKey(nextTab) === prevOwner) {
+          migrateTabCaches(oldKey, newKey, prevOwner, res.evictedKeys)
+        } else {
+          dropTabCaches([oldKey, ...res.evictedKeys])
+        }
+      }
+      active.value = res.active
+      tabs.value = res.tabs
+    }
   }
-  refreshGroup(t.conn, t.db, 'triggers', tr?.schema ?? prevSchema)
-  refreshDesignTriggers(t.conn, t.db, tr?.schema ?? prevSchema, tr?.table ?? prevTable)
+  const nextSchema = tr?.schema ?? prevSchema
+  const nextTable = tr?.table ?? prevTable
+  refreshGroup(t.conn, t.db, 'triggers', nextSchema)
+  refreshDesignTriggers(t.conn, t.db, nextSchema, nextTable)
+  if ((prevSchema && nextSchema && prevSchema !== nextSchema) || (prevTable && nextTable && prevTable !== nextTable)) {
+    refreshGroup(t.conn, t.db, 'triggers', prevSchema)
+    refreshDesignTriggers(t.conn, t.db, prevSchema, prevTable)
+  }
 }
 function onTriggerToggled(t: Tab, tr: DbTrigger) {
   t.trigger = tr
@@ -477,7 +559,7 @@ async function openSavedQuery(conn: DbConn, db: string, name: string) {
   try {
     const r = await dbCall<{ sql: string }>(conn, 'query-load', db, { name })
     const sid = `q${Date.now().toString(36)}${++qn}`
-    tabs.value.push({ key: 'q:' + sid, kind: 'query', title: name, conn, db, sql: r.sql, sid, saved: name, savedDb: db, savedSql: r.sql })
+    tabs.value.push({ key: 'q:' + sid, mountId: nextTabMountId(), kind: 'query', title: name, conn, db, sql: r.sql, sid, saved: name, savedDb: db, savedSql: r.sql })
     active.value = 'q:' + sid
     saveTabs()
   } catch (e) {
@@ -1233,7 +1315,7 @@ function restoreTabs() {
       // 沿用已经存在的标签，避免升级时丢失尚未手动保存的草稿。
       if (!queryHistory(q.conn).drafts) setDrafts(queryHistory(q.conn), true)
       const sid = `q${Date.now().toString(36)}${++qn}`
-      tabs.value.push({ key: 'q:' + sid, kind: 'query', title: q.title || nextQueryTitle(tabs.value.map((t) => t.title)), conn, db: q.db, sql: q.sql, sid, saved: q.saved, savedDb: q.savedDb, savedSql: q.savedSql, initialSql: q.initialSql })
+      tabs.value.push({ key: 'q:' + sid, mountId: nextTabMountId(), kind: 'query', title: q.title || nextQueryTitle(tabs.value.map((t) => t.title)), conn, db: q.db, sql: q.sql, sid, saved: q.saved, savedDb: q.savedDb, savedSql: q.savedSql, initialSql: q.initialSql })
     }
     if (tabs.value.length && !active.value) active.value = tabs.value[0].key
   } catch { /* 没有存过 */ }
@@ -1616,16 +1698,18 @@ async function doAction(d: TreeData, k: string) {
     case 'new-trigger': return newTrigger(d)
     case 'open':
       if (d.type === 'rdb') return openRedis(d.conn, d.db!)
-      if (d.type === 'func') return openRoutine(d.conn, d.db!, d.routine!)
-      if (d.type === 'trigger') return openTrigger(d.conn, d.db!, d.trigger!)
-      if (d.type === 'savedq') return openSavedQuery(d.conn, d.db!, d.name!)
-      return openTable(d)
+      if (d.type === 'func') return d.routine ? openRoutine(d.conn, d.db!, d.routine) : undefined
+      if (d.type === 'trigger') return d.trigger ? openTrigger(d.conn, d.db!, d.trigger) : undefined
+      if (d.type === 'savedq') return d.name ? openSavedQuery(d.conn, d.db!, d.name) : undefined
+      if (d.type === 'table' || d.type === 'view') return openTable(d)
+      return
     case 'open-trigger-table':
       if (d.trigger?.table) return openDesign(d.conn, d.db!, d.trigger.schema || d.schema, d.trigger.table)
       return
-    case 'run': return openQuery(d.conn, d.db, routineCallSql(d.conn.kind, d.routine!))
+    case 'run': return d.routine ? openQuery(d.conn, d.db, routineCallSql(d.conn.kind, d.routine)) : undefined
     case 'drop-routine': {
-      const r = d.routine!
+      const r = d.routine
+      if (!r) return
       const ok = await runOp(d, r.type === 'procedure' ? 'drop-procedure' : 'drop-function', [r.name, r.args ?? ''], `删除${r.type === 'procedure' ? '存储过程' : '函数'} ${r.name}`, parentId(d))
       if (ok) {
         const key = routineKey(d.conn, d.db!, r)
@@ -1635,7 +1719,8 @@ async function doAction(d: TreeData, k: string) {
     }
     case 'enable-trigger':
     case 'disable-trigger': {
-      const tr = d.trigger!
+      const tr = d.trigger
+      if (!tr) return
       const enable = k === 'enable-trigger'
       const ok = await runOp(
         { ...d, schema: tr.schema || d.schema },
@@ -1653,7 +1738,8 @@ async function doAction(d: TreeData, k: string) {
       return
     }
     case 'drop-trigger': {
-      const tr = d.trigger!
+      const tr = d.trigger
+      if (!tr) return
       const args = d.conn.kind === 'mysql' ? [tr.name] : [tr.name, tr.table]
       const ok = await runOp(
         { ...d, schema: tr.schema || d.schema },
@@ -1669,15 +1755,15 @@ async function doAction(d: TreeData, k: string) {
       }
       return
     }
-    case 'rename-query': return renameSavedQuery(d)
-    case 'delete-query': return deleteSavedQuery(d)
+    case 'rename-query': return d.name ? renameSavedQuery(d) : undefined
+    case 'delete-query': return d.name ? deleteSavedQuery(d) : undefined
     case 'reveal': return revealFiles(d)
     case 'backup': return backupDb(d.conn, d.db!)
-    case 'restore': return restoreBackup(d)
-    case 'delete-backup': return deleteBackup(d)
-    case 'design': return openDesign(d.conn, d.db!, d.schema, d.name)
-    case 'select': return openQuery(d.conn, d.db, d.conn.kind === 'sqlserver'
-      ? `SELECT TOP (100) * FROM ${qualified(d)};\n` : `SELECT * FROM ${qualified(d)} LIMIT 100;\n`)
+    case 'restore': return d.file ? restoreBackup(d) : undefined
+    case 'delete-backup': return d.file && d.name ? deleteBackup(d) : undefined
+    case 'design': return d.name ? openDesign(d.conn, d.db!, d.schema, d.name) : undefined
+    case 'select': return d.name ? openQuery(d.conn, d.db, d.conn.kind === 'sqlserver'
+      ? `SELECT TOP (100) * FROM ${qualified(d)};\n` : `SELECT * FROM ${qualified(d)} LIMIT 100;\n`) : undefined
     case 'export-csv': return exportNode(d, 'csv')
     case 'export-csv-null': return exportNode(d, 'csv-null')
     case 'export-insert': return exportNode(d, 'insert')
@@ -1685,20 +1771,22 @@ async function doAction(d: TreeData, k: string) {
     case 'export-dump': return exportNode(d, 'dump')
     case 'import-sql': return importSql(d)
     case 'import-csv':
+      if (!d.name) return
       csvNode = parentId(d)
-      csvTarget.value = { conn: d.conn, db: d.db ?? '', schema: d.schema, table: d.name! }
+      csvTarget.value = { conn: d.conn, db: d.db ?? '', schema: d.schema, table: d.name }
       return
-    case 'rename': return renameNode(d)
+    case 'rename': return d.name ? renameNode(d) : undefined
     case 'copy-name':
       await navigator.clipboard.writeText(d.name ?? d.schema ?? d.db ?? '')
       return void ElMessage.success({ message: '已复制', duration: 1200 })
-    case 'truncate': return runOp(d, 'truncate', [d.name!], `清空表 ${d.name}`, parentId(d))
+    case 'truncate': return d.name ? runOp(d, 'truncate', [d.name], `清空表 ${d.name}`, parentId(d)) : undefined
     case 'drop-table': {
-      const ok = await runOp(d, 'drop-table', [d.name!], `删除表 ${d.name}`, parentId(d))
+      if (!d.name) return
+      const ok = await runOp(d, 'drop-table', [d.name], `删除表 ${d.name}`, parentId(d))
       if (ok) refreshGroup(d.conn, d.db!, 'triggers', d.schema)
       return
     }
-    case 'drop-view': return runOp(d, 'drop-view', [d.name!], `删除视图 ${d.name}`, parentId(d))
+    case 'drop-view': return d.name ? runOp(d, 'drop-view', [d.name], `删除视图 ${d.name}`, parentId(d)) : undefined
   }
 }
 /** 刷新什么：树上的上一级；没展开过时按类型找分组，再没有就是库 */
@@ -1718,7 +1806,18 @@ const migrationSource = ref<{ conn: DbConn; db: string; table?: DbMigrationTable
 const nativeSource = ref<{ conn: DbConn; db: string; table?: DbMigrationTable; instance?: boolean } | null>(null)
 async function onSaved(c: DbConn) {
   const openAfterSave = !connDialog.value?.id && (!!connDialog.value?.from || c.kind === 'sqlite')
-  for (const t of tabs.value) if (t.conn.id === c.id) t.conn = c
+  const reconciled = reconcileSavedConnTabs(tabs.value, active.value, loadedTabs, c, () => ++tabRev)
+  if (reconciled.closedKeys.length || reconciled.resetKeys.length) {
+    dropTabCaches([...reconciled.closedKeys, ...reconciled.resetKeys])
+  }
+  active.value = reconciled.active
+  tabs.value = reconciled.tabs
+  if (reconciled.closedKeys.length) {
+    saveTabs()
+    ElMessage.info(`连接引擎已变更，已关闭该连接下 ${reconciled.closedKeys.length} 个不兼容标签页`)
+  } else if (reconciled.resetKeys.length) {
+    ElMessage.info(`连接目标已变更，已重置该连接下 ${reconciled.resetKeys.length} 个标签页以加载最新数据`)
+  }
   treeKey.value++
   if (openAfterSave) {
     await loadDbConns().catch(() => {})
@@ -1763,13 +1862,25 @@ watch(dbRequest, async (r) => {
   }
 }, { immediate: true })
 
-// 连接 10 分钟没用会自动断开：抽屉开着时隔一会儿看一次，断开的连接收起来、图标变回灰色
+// 连接 10 分钟没用会自动断开：抽屉开着且窗口可见时隔一会儿看一次，断开的连接收起来、图标变回灰色
 let pollTimer = 0
+const isDbDocHidden = () => typeof document !== 'undefined' && !!document.hidden
+const onDbVisibility = () => {
+  if (dbOpen.value && !isDbDocHidden()) void refreshDbOpened().catch(() => {})
+}
 watch(dbOpen, (open) => {
   clearInterval(pollTimer)
+  if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+    document.removeEventListener('visibilitychange', onDbVisibility)
+  }
   if (open) {
     void refreshDbOpened().catch(() => {})
-    pollTimer = window.setInterval(() => void refreshDbOpened().catch(() => {}), 20000)
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', onDbVisibility)
+    }
+    pollTimer = window.setInterval(() => {
+      if (!isDbDocHidden()) void refreshDbOpened().catch(() => {})
+    }, 20000)
     void nextTick(() => {
       updateTabsScroll()
       void scrollActiveTabIntoView()
@@ -1780,6 +1891,9 @@ watch(dbOpen, (open) => {
 }, { immediate: true })
 onBeforeUnmount(() => {
   preflightState.value?.cancel()
+  if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+    document.removeEventListener('visibilitychange', onDbVisibility)
+  }
   clearInterval(pollTimer)
   if (saveTimer) flushSaveTabs()
 })
@@ -1965,8 +2079,8 @@ function nodeIcon(d: TreeData) {
                   :schema="t.schema"
                   :what="t.what ?? 'all'"
                   @open="(x: DbObjItem) => openObjItem(t, x)"
-                  @action="(k: string, x: DbObjItem | null) => doAction(objNode(t, x), k)"
-                  @context="(e: MouseEvent, x: DbObjItem) => onContext(e, objNode(t, x))"
+                  @action="(k: string, x: DbObjItem | null) => onObjAction(t, k, x)"
+                  @context="(e: MouseEvent, x: DbObjItem) => onObjContext(e, t, x)"
                 />
                 <DbBrowseTable
                   v-else-if="t.kind === 'table' && dbCapabilities[t.conn.kind].sql && dbCapabilities[t.conn.kind].limitedDesktop"

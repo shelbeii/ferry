@@ -34,8 +34,9 @@ const truncate = ref(false)
 const batchCommit = ref(false)
 const sequenceColumns = ref<string[]>([])
 const binaryColumns = ref<string[]>([])
+const SKIP_COL = '\0skip'
 const binaryEncoding = ref<'' | 'hex' | 'text'>('')
-const ambiguous = ref<number[]>([])
+const pendingAmbiguous = ref<number[]>([])
 interface CsvPreview { previewId: string; delimiter: string; encoding: string; rows: string[][]; size: number }
 const request = computed(() => file.value && destination.value
   ? { file: file.value, delimiter: val(delimiter.value), encoding: val(encoding.value) }
@@ -86,8 +87,20 @@ const body = computed(() => (preview.value?.rows ?? []).slice(header.value ? 1 :
 const picked = computed(() => mapping.value.slice(0, width.value).filter(Boolean))
 const hasSequence = computed(() => picked.value.some(c => sequenceColumns.value.includes(c)))
 const hasBinary = computed(() => picked.value.some(c => binaryColumns.value.includes(c)))
-const needsMapping = computed(() => header.value && ambiguous.value.some(i => !mapping.value[i]))
+const needsMapping = computed(() => header.value && pendingAmbiguous.value.length > 0)
 const dup = computed(() => picked.value.find((c, i) => picked.value.indexOf(c) !== i) ?? '')
+
+function mapSelectValue(i: number): string {
+  if (header.value && pendingAmbiguous.value.includes(i)) return ''
+  return mapping.value[i] || SKIP_COL
+}
+
+function onMapChange(i: number, value: string | undefined) {
+  mapping.value[i] = !value || value === SKIP_COL ? '' : value
+  if (pendingAmbiguous.value.includes(i)) {
+    pendingAmbiguous.value = pendingAmbiguous.value.filter(x => x !== i)
+  }
+}
 
 async function choose() {
   if (!columns.value.length) return
@@ -104,7 +117,7 @@ async function choose() {
 watch(request, async (csv, _, onCleanup) => {
   preview.value = null
   mapping.value = []
-  ambiguous.value = []
+  pendingAmbiguous.value = []
   binaryEncoding.value = ''
   if (!csv) return
   error.value = ''
@@ -123,14 +136,15 @@ watch(request, async (csv, _, onCleanup) => {
 }, { flush: 'sync' })
 
 function autoMap() {
+  pendingAmbiguous.value = []
   const first = preview.value?.rows[0] ?? []
   const byName = first.map((h, i) => {
     if (columns.value.includes(h)) return h
     const matches = columns.value.filter(c => c.trim().toLowerCase() === h.trim().toLowerCase())
-    if (matches.length > 1) ambiguous.value.push(i)
+    if (matches.length > 1) pendingAmbiguous.value.push(i)
     return matches.length === 1 ? matches[0] : ''
   })
-  if (ambiguous.value.length || byName.filter(Boolean).length >= Math.max(1, Math.ceil(first.length / 2))) {
+  if (pendingAmbiguous.value.length || byName.filter(Boolean).length >= Math.max(1, Math.ceil(first.length / 2))) {
     header.value = true
     mapping.value = Array.from({ length: width.value }, (_, i) => byName[i] ?? '')
   } else {
@@ -226,13 +240,22 @@ async function run() {
         </el-select>
       </div>
       <el-alert v-if="hasSequence" type="info" :closable="false" title="已映射自增列。导入会在提交前按原步长推进专属序列，需要序列修改权限。共享或循环序列会中止本批导入。" />
-      <el-alert v-if="needsMapping" type="warning" :closable="false" title="部分表头对应多个目标列，请手动确认映射。" />
+      <el-alert v-if="needsMapping" type="warning" :closable="false" title="部分表头对应多个目标列，请手动选择目标列或选择「不导入（跳过）」。" />
       <div v-if="preview" class="grid">
         <table>
           <thead>
             <tr>
               <th v-for="i in width" :key="i">
-                <el-select v-model="mapping[i - 1]" size="small" placeholder="不导入" clearable class="map" :class="{ off: !mapping[i - 1] }">
+                <el-select
+                  :model-value="mapSelectValue(i - 1)"
+                  size="small"
+                  :placeholder="header && pendingAmbiguous.includes(i - 1) ? '请确认映射' : '不导入'"
+                  :clearable="!!mapping[i - 1]"
+                  class="map"
+                  :class="{ off: !mapping[i - 1], ambig: header && pendingAmbiguous.includes(i - 1) }"
+                  @update:model-value="(v: string | undefined) => onMapChange(i - 1, v)"
+                >
+                  <el-option :value="SKIP_COL" label="不导入（跳过）" />
                   <el-option v-for="c in columns" :key="c" :value="c" :label="c" />
                 </el-select>
                 <div v-if="header" class="muted small head">{{ preview.rows[0]?.[i - 1] }}</div>
@@ -311,6 +334,9 @@ th {
 }
 .map {
   width: 100%;
+}
+.map.ambig :deep(.el-select__wrapper) {
+  box-shadow: 0 0 0 1px var(--el-color-warning) inset;
 }
 .head {
   margin-top: 4px;

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, onActivated, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import {
   Connection as ConnectionIcon,
   CopyDocument,
@@ -309,19 +309,36 @@ watch(visibleTasks, () => {
 })
 
 let clockTimer: number | undefined
+let overviewActive = true
+const isDocHidden = () => typeof document !== 'undefined' && !!document.hidden
+const onOverviewVisibility = () => {
+  if (overviewActive && !isDocHidden()) now.value = Date.now()
+}
 onMounted(() => {
   void loadTunnels()
   playOverviewCascades()
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', onOverviewVisibility)
+  }
   clockTimer = window.setInterval(() => {
-    now.value = Date.now()
+    if (overviewActive && !isDocHidden()) now.value = Date.now()
   }, 30_000)
 })
 onActivated(() => {
+  overviewActive = true
+  now.value = Date.now()
   playOverviewCascades()
+})
+onDeactivated(() => {
+  overviewActive = false
 })
 onBeforeUnmount(() => {
   disposed = true
+  overviewActive = false
   overviewReads.cancelAll()
+  if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+    document.removeEventListener('visibilitychange', onOverviewVisibility)
+  }
   if (clockTimer !== undefined) clearInterval(clockTimer)
   taskListResize?.disconnect()
 })

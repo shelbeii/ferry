@@ -4,6 +4,7 @@ import { computed, onMounted, ref } from 'vue'
 import { ElAutocomplete, ElMessage, ElMessageBox } from 'element-plus'
 import 'element-plus/es/components/autocomplete/style/css'
 import { Plus, Delete, Top, Bottom, Check, Refresh, View, EditPen, SwitchButton } from '@element-plus/icons-vue'
+import { FerryError } from '../../ferry'
 import { dbCall, confirmSql, type DbConn, type DbDesign, type DbColumnDef, type DbIndexDef, type DbTableInfo, type DbResult, type DbTrigger } from '../../db'
 
 const props = defineProps<{ conn: DbConn; db: string; schema?: string; table?: string }>()
@@ -21,6 +22,8 @@ const mysql = computed(() => props.conn.kind === 'mysql')
 const ro = computed(() => !!props.conn.readOnly)
 const loading = ref(false)
 const saving = ref(false)
+const staleAfterPartial = ref(false)
+const formDisabled = computed(() => saving.value || staleAfterPartial.value)
 const error = ref('')
 const tab = ref<'columns' | 'indexes' | 'triggers' | 'options' | 'sql'>('columns')
 const name = ref('')
@@ -64,22 +67,24 @@ let baseline = snapshot()
 const hasChanges = () => baseline !== snapshot()
 
 async function reload() {
-  if (hasChanges()) {
+  if (saving.value) return
+  if (!staleAfterPartial.value && hasChanges()) {
     try {
       await ElMessageBox.confirm('重新读取会丢弃未保存的表设计。', '重新读取', { type: 'warning' })
     } catch {
       return
     }
   }
-  await load()
+  await load(true)
 }
 
-async function load() {
+async function load(force = false): Promise<boolean> {
   const initial = snapshot()
   const reqSeq = ++loadSeq
   error.value = ''
   if (!props.table) {
     loading.value = false
+    staleAfterPartial.value = false
     name.value = ''
     if (mysql.value) {
       engine.value = 'InnoDB'
@@ -92,14 +97,15 @@ async function load() {
     triggers.value = []
     selectedTrigger.value = ''
     triggerDef.value = ''
+    preview.value = []
     orig.value = null
     baseline = snapshot()
-    return
+    return true
   }
   loading.value = true
   try {
     const ti = await dbCall<DbTableInfo>(props.conn, 'table', props.db, { schema: props.schema, table: props.table })
-    if (reqSeq !== loadSeq || initial !== snapshot()) return
+    if (reqSeq !== loadSeq || (!force && initial !== snapshot())) return false
     orig.value = ti
     name.value = ti.name
     comment.value = ti.comment ?? ''
@@ -117,12 +123,16 @@ async function load() {
       key: ++seq, name: i.name, orig: i.name, columns: [...i.columns], unique: i.unique, method: i.method, def: i.def,
       kind: i.unique ? 'unique' : (i.method ?? '').toUpperCase() === 'FULLTEXT' ? 'fulltext' : 'index',
     }))
+    staleAfterPartial.value = false
+    preview.value = []
     baseline = snapshot()
     triggers.value = ti.triggers ?? []
     syncTriggerSelection()
+    return true
   } catch (e) {
-    if (reqSeq !== loadSeq) return
+    if (reqSeq !== loadSeq) return false
     error.value = (e as Error).message
+    return false
   } finally {
     if (reqSeq === loadSeq) loading.value = false
   }
@@ -228,11 +238,13 @@ async function dropTrigger(tr: DbTrigger) {
 }
 
 function addCol(after?: number) {
+  if (formDisabled.value) return
   const c = newCol()
   if (after === undefined) cols.value.push(c)
   else cols.value.splice(after + 1, 0, c)
 }
 function onTogglePk(c: Col) {
+  if (formDisabled.value) return
   if (c.pk) {
     if (!pkOrder.value.includes(c.key)) pkOrder.value = [...pkOrder.value, c.key]
   } else {
@@ -244,26 +256,33 @@ function pkRank(c: Col): number {
   return pkOrder.value.indexOf(c.key) + 1
 }
 function removeCol(i: number) {
+  if (formDisabled.value) return
   const c = cols.value[i]
   cols.value.splice(i, 1)
   pkOrder.value = pkOrder.value.filter((k) => k !== c.key)
   for (const ix of idxs.value) ix.columns = ix.columns.filter((x) => x !== c.name && !x.startsWith(c.name + '('))
 }
 function move(i: number, d: number) {
+  if (formDisabled.value) return
   const j = i + d
   if (j < 0 || j >= cols.value.length) return
   const a = cols.value
   ;[a[i], a[j]] = [a[j], a[i]]
 }
 function addIndex() {
+  if (formDisabled.value) return
   const n = idxs.value.length + 1
   idxs.value.push({ key: ++seq, name: `idx_${name.value || 'table'}_${n}`, columns: [], kind: 'index' })
+}
+function removeIndex(i: number) {
+  if (formDisabled.value) return
+  idxs.value.splice(i, 1)
 }
 const colNames = computed(() => cols.value.map((c) => c.name).filter(Boolean))
 
 /** 改列名时，索引里的列跟着改 */
 function renameCol(c: Col, old: string) {
-  if (!old || old === c.name) return
+  if (formDisabled.value || !old || old === c.name) return
   for (const ix of idxs.value) ix.columns = ix.columns.map((x) => (x === old ? c.name : x.startsWith(old + '(') ? c.name + x.slice(old.length) : x))
 }
 
@@ -304,20 +323,21 @@ async function buildSQL(): Promise<string[] | null> {
 }
 
 async function showSQL() {
+  if (formDisabled.value) return
   tab.value = 'sql'
   await buildSQL()
 }
 
 async function save() {
-  if (ro.value || saving.value) return
+  if (ro.value || formDisabled.value) return
   if (!name.value.trim()) {
     error.value = '请填表名'
     return
   }
   saving.value = true
   error.value = ''
+  let execSent = false
   try {
-    const submitted = snapshot()
     const savedName = name.value.trim()
     const savedSchema = mysql.value ? undefined : (schemaName.value.trim() || 'public')
     const stmts = await buildSQL()
@@ -328,21 +348,68 @@ async function save() {
     }
     const note = mysql.value && stmts.length > 0 && props.table ? 'MySQL 改表结构不能撤销；表很大时可能要等一会儿，期间表会被锁住。' : undefined
     if (!(await confirmSql(props.conn, props.table ? `修改表 ${props.table}` : '新建表', stmts, { okText: props.table ? '修改' : '新建', note }))) return
-    const r = await dbCall<{ results: DbResult[] }>(props.conn, 'exec', props.db, { stmts })
-    const bad = r.results.find((x) => x.error)
-    if (bad) {
-      const done = r.results.length - 1
-      await ElMessageBox.alert(`${bad.error}\n\n出错的语句：\n${bad.sql}${done ? `\n\n前面 ${done} 条已经执行了。` : ''}`, '没有全部成功', { type: 'error' })
+    execSent = true
+    const pg = props.conn.kind === 'postgres'
+    const r = await dbCall<{ results: DbResult[]; rolledBack?: boolean }>(
+      props.conn,
+      'exec',
+      props.db,
+      pg ? { stmts, transactional: true } : { stmts },
+    )
+    const badIdx = r.results.findIndex((x) => x.error)
+    if (badIdx >= 0) {
+      const bad = r.results[badIdx]
+      const done = badIdx
+      const rolledBack = r.rolledBack === true
+      const suffix = rolledBack
+        ? '\n\n本次修改已在同一事务内全部回滚，表结构未发生改动，草稿已保留，修正后可直接重新保存。'
+        : done
+          ? `\n\n前面 ${done} 条已经执行了${props.table ? '，正在重新读取服务器最新表结构以同步改动。' : '。'}`
+          : ''
+      await ElMessageBox.alert(
+        `${bad.error}\n\n出错的语句：\n${bad.sql}${suffix}`,
+        '没有全部成功',
+        { type: 'error' },
+      )
+      if (!rolledBack && done > 0 && props.table) {
+        const synced = await load(true)
+        if (!synced) {
+          staleAfterPartial.value = true
+          error.value = '前面部分修改已执行，但重新读取最新表结构失败。为避免生成误删列语句，已锁定保存，请点击「重新读取」同步。'
+        }
+      }
       return
     }
     ElMessage.success(props.table ? '已修改' : '已新建')
-    baseline = submitted
+    // 先把本地 orig 同步为已提交的列名/索引名，再强制重载服务端结构，彻底杜绝陈旧 orig 生成 DROP COLUMN
+    for (const c of cols.value) c.orig = c.name.trim()
+    for (const ix of idxs.value) ix.orig = ix.name.trim()
+    baseline = snapshot()
     emit('saved', savedName, savedSchema)
-    if (!hasChanges() && props.table && props.table === savedName) {
-      await load()
+    if (props.table && props.table === savedName) {
+      const synced = await load(true)
+      if (!synced) {
+        staleAfterPartial.value = true
+        error.value = '修改已保存，但重新读取最新表结构失败。请点击「重新读取」同步后再继续修改。'
+      }
     }
   } catch (e) {
-    error.value = (e as Error).message
+    const msg = (e as Error).message
+    const errData = e instanceof FerryError
+      ? (e.data as { results?: DbResult[]; rolledBack?: boolean } | undefined)
+      : undefined
+    if (errData?.rolledBack === true) {
+      const bad = errData.results?.find((x) => x.error)
+      const body = bad
+        ? `${bad.error}\n\n出错的语句：\n${bad.sql}\n\n本次修改已在同一事务内全部回滚，表结构未发生改动，草稿已保留，修正后可直接重新保存。`
+        : `${msg}\n\n本次修改已在同一事务内全部回滚，表结构未发生改动，草稿已保留，修正后可直接重新保存。`
+      await ElMessageBox.alert(body, '没有全部成功', { type: 'error' })
+      return
+    }
+    error.value = msg
+    if (execSent && props.table && !msg.includes('没有填密码') && !msg.includes('已取消')) {
+      staleAfterPartial.value = true
+    }
   } finally {
     saving.value = false
   }
@@ -360,24 +427,27 @@ defineExpose({ hasChanges, reload, reloadTriggers })
 <template>
   <div v-loading="loading" class="ds">
     <div class="bar">
-      <el-input v-if="!mysql" v-model="schemaName" size="small" class="schema" :disabled="!!table" placeholder="模式">
+      <el-input v-if="!mysql" v-model="schemaName" size="small" class="schema" :disabled="!!table || formDisabled" placeholder="模式">
         <template #prepend>模式</template>
       </el-input>
-      <el-input v-model="name" size="small" class="tname" placeholder="表名">
+      <el-input v-model="name" size="small" class="tname" :disabled="formDisabled" placeholder="表名">
         <template #prepend>表名</template>
       </el-input>
-      <el-radio-group v-model="tab" size="small">
+      <el-radio-group v-model="tab" size="small" :disabled="saving">
         <el-radio-button value="columns">列（{{ cols.length }}）</el-radio-button>
         <el-radio-button value="indexes">索引（{{ idxs.length }}）</el-radio-button>
         <el-radio-button value="triggers">触发器（{{ triggers.length }}）</el-radio-button>
         <el-radio-button value="options">表选项</el-radio-button>
-        <el-radio-button value="sql" @click="showSQL">SQL 预览</el-radio-button>
+        <el-radio-button value="sql" :disabled="staleAfterPartial" @click="showSQL">SQL 预览</el-radio-button>
       </el-radio-group>
       <span class="grow" />
-      <el-button v-if="table" size="small" :icon="Refresh" @click="reload">重新读取</el-button>
-      <el-button size="small" :icon="View" @click="showSQL">看 SQL</el-button>
-      <el-button size="small" type="primary" :icon="Check" :disabled="ro" :loading="saving" @click="save">{{ table ? '保存修改' : '新建表' }}</el-button>
+      <el-button v-if="table" size="small" :icon="Refresh" :disabled="saving" @click="reload">重新读取</el-button>
+      <el-button size="small" :icon="View" :disabled="formDisabled" @click="showSQL">看 SQL</el-button>
+      <el-button size="small" type="primary" :icon="Check" :disabled="ro || staleAfterPartial" :loading="saving" @click="save">{{ table ? '保存修改' : '新建表' }}</el-button>
     </div>
+    <el-alert v-if="staleAfterPartial" type="warning" :closable="false" title="服务器表结构可能已发生变化，为防止生成误删列 DDL 已锁定编辑与保存，请重新读取同步。" class="err">
+      <el-button v-if="table" link type="primary" :loading="loading" @click="reload">立即重新读取</el-button>
+    </el-alert>
     <el-alert v-if="error" type="error" :closable="false" :title="error" class="err" />
 
     <div v-if="tab === 'columns'" class="pane">
@@ -398,31 +468,31 @@ defineExpose({ hasChanges, reload, reloadTriggers })
         <tbody>
           <tr v-for="(c, i) in cols" :key="c.key" :class="{ gen: c.generated }">
             <td class="w-move">
-              <el-button link size="small" :icon="Top" :disabled="i === 0 || (!mysql && !!table)" @click="move(i, -1)" />
-              <el-button link size="small" :icon="Bottom" :disabled="i === cols.length - 1 || (!mysql && !!table)" @click="move(i, 1)" />
+              <el-button link size="small" :icon="Top" :disabled="formDisabled || i === 0 || (!mysql && !!table)" @click="move(i, -1)" />
+              <el-button link size="small" :icon="Bottom" :disabled="formDisabled || i === cols.length - 1 || (!mysql && !!table)" @click="move(i, 1)" />
             </td>
-            <td><el-input v-model="c.name" size="small" :disabled="c.generated" @focus="oldNames[c.key] = c.name" @blur="renameCol(c, oldNames[c.key] || '')" /></td>
+            <td><el-input v-model="c.name" size="small" :disabled="formDisabled || c.generated" @focus="oldNames[c.key] = c.name" @blur="renameCol(c, oldNames[c.key] || '')" /></td>
             <td>
-              <el-autocomplete v-model="c.type" size="small" :fetch-suggestions="suggestType" :disabled="c.generated" class="type" />
+              <el-autocomplete v-model="c.type" size="small" :fetch-suggestions="suggestType" :disabled="formDisabled || c.generated" class="type" />
             </td>
-            <td class="w-chk"><el-checkbox v-model="c.pk" :disabled="c.generated || ro" @change="onTogglePk(c)" /><span v-if="pkRank(c)" class="muted" style="font-size: 11px; margin-left: 2px">{{ pkRank(c) }}</span></td>
-            <td class="w-chk"><el-checkbox v-model="c.nullable" :disabled="c.pk || c.generated" /></td>
-            <td class="w-chk"><el-checkbox v-model="c.auto" :disabled="c.generated" /></td>
+            <td class="w-chk"><el-checkbox v-model="c.pk" :disabled="formDisabled || c.generated || ro" @change="onTogglePk(c)" /><span v-if="pkRank(c)" class="muted" style="font-size: 11px; margin-left: 2px">{{ pkRank(c) }}</span></td>
+            <td class="w-chk"><el-checkbox v-model="c.nullable" :disabled="formDisabled || c.pk || c.generated" /></td>
+            <td class="w-chk"><el-checkbox v-model="c.auto" :disabled="formDisabled || c.generated" /></td>
             <td>
               <div class="dflt">
-                <el-checkbox v-model="c.hasDefault" :disabled="c.auto || c.generated" title="有默认值" />
-                <el-input v-model="c.defaultText" size="small" :disabled="!c.hasDefault || c.auto || c.generated" :placeholder="c.hasDefault ? `'文字' 或 0 或 CURRENT_TIMESTAMP` : '没有默认值'" class="mono" />
+                <el-checkbox v-model="c.hasDefault" :disabled="formDisabled || c.auto || c.generated" title="有默认值" />
+                <el-input v-model="c.defaultText" size="small" :disabled="formDisabled || !c.hasDefault || c.auto || c.generated" :placeholder="c.hasDefault ? `'文字' 或 0 或 CURRENT_TIMESTAMP` : '没有默认值'" class="mono" />
               </div>
             </td>
-            <td><el-input v-model="c.comment" size="small" :disabled="c.generated" /></td>
+            <td><el-input v-model="c.comment" size="small" :disabled="formDisabled || c.generated" /></td>
             <td class="w-op">
-              <el-button link size="small" :icon="Plus" title="在下面插一列" @click="addCol(i)" />
-              <el-button link size="small" type="danger" :icon="Delete" title="删掉这一列" :disabled="c.generated" @click="removeCol(i)" />
+              <el-button link size="small" :icon="Plus" title="在下面插一列" :disabled="formDisabled" @click="addCol(i)" />
+              <el-button link size="small" type="danger" :icon="Delete" title="删掉这一列" :disabled="formDisabled || c.generated" @click="removeCol(i)" />
             </td>
           </tr>
         </tbody>
       </table>
-      <el-button size="small" :icon="Plus" class="add" @click="addCol()">加一列</el-button>
+      <el-button size="small" :icon="Plus" class="add" :disabled="formDisabled" @click="addCol()">加一列</el-button>
       <div class="help">
         默认值按 SQL 写：文字加单引号，如 <code>'abc'</code>；数字直接写；函数如 <code>CURRENT_TIMESTAMP</code>；<code>NULL</code> 表示默认为空。
         <template v-if="!mysql && table">PostgreSQL 不能调整已有列的顺序。</template>
@@ -442,25 +512,25 @@ defineExpose({ hasChanges, reload, reloadTriggers })
         </thead>
         <tbody>
           <tr v-for="(ix, i) in idxs" :key="ix.key">
-            <td><el-input v-model="ix.name" size="small" /></td>
+            <td><el-input v-model="ix.name" size="small" :disabled="formDisabled" /></td>
             <td>
               <span v-if="ix.def" class="mono" :title="ix.def">表达式索引：{{ ix.def }}</span>
-              <el-select v-else v-model="ix.columns" size="small" multiple filterable allow-create class="icols" placeholder="选列（MySQL 前缀索引写 列名(10)）">
+              <el-select v-else v-model="ix.columns" size="small" multiple filterable allow-create :disabled="formDisabled" class="icols" placeholder="选列（MySQL 前缀索引写 列名(10)）">
                 <el-option v-for="n in colNames" :key="n" :value="n" :label="n" />
               </el-select>
             </td>
             <td class="w-kind">
-              <el-select v-model="ix.kind" size="small" :disabled="!!ix.def">
+              <el-select v-model="ix.kind" size="small" :disabled="formDisabled || !!ix.def">
                 <el-option value="index" label="普通" />
                 <el-option value="unique" label="唯一" />
                 <el-option v-if="mysql" value="fulltext" label="全文（FULLTEXT）" />
               </el-select>
             </td>
-            <td class="w-op"><el-button link size="small" type="danger" :icon="Delete" @click="idxs.splice(i, 1)" /></td>
+            <td class="w-op"><el-button link size="small" type="danger" :icon="Delete" :disabled="formDisabled" @click="removeIndex(i)" /></td>
           </tr>
         </tbody>
       </table>
-      <el-button size="small" :icon="Plus" class="add" @click="addIndex">加一个索引</el-button>
+      <el-button size="small" :icon="Plus" class="add" :disabled="formDisabled" @click="addIndex">加一个索引</el-button>
       <div class="help">主键在「列」里勾选。</div>
     </div>
 
@@ -522,7 +592,7 @@ defineExpose({ hasChanges, reload, reloadTriggers })
     </div>
 
     <div v-else-if="tab === 'options'" class="pane opts">
-      <el-form label-width="90px" size="small">
+      <el-form label-width="90px" size="small" :disabled="formDisabled">
         <el-form-item label="表的说明"><el-input v-model="comment" /></el-form-item>
         <template v-if="mysql">
           <el-form-item label="存储引擎">

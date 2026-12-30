@@ -56,6 +56,26 @@ function fieldPath(k: string): Path {
   return [...props.path, k]
 }
 
+function isLeafField(c?: SchemaNode): boolean {
+  return !!c && c.short !== '@build' && c.short !== '@jump' && c.kind !== 'obj' && c.kind !== 'objMap' && c.kind !== 'objList'
+}
+
+/** 单个字段（含标量/列表/映射叶节点与嵌套容器）是否包含 YAML 别名或合并键。 */
+function fieldReadonly(k: string, c?: SchemaNode): boolean {
+  if (readonly.value) return true
+  if (shortScalar.value) return hasAlias(doc.value, props.path, true)
+  return hasAlias(doc.value, fieldPath(k), isLeafField(c ?? props.node.fields?.[k]))
+}
+
+/** 破坏性整段删除或模式切换前，深度检查目标子树是否包含任何 YAML 别名或合并键。 */
+function subtreeAliased(path: Path): boolean {
+  return readonly.value || hasAlias(doc.value, path, true)
+}
+
+function fieldSubtreeAliased(k: string): boolean {
+  return subtreeAliased(fieldPath(k))
+}
+
 function isSet(k: string): boolean {
   if (shortScalar.value) return k === props.node.short
   return has(doc.value, fieldPath(k))
@@ -169,6 +189,7 @@ function writePath(d: Document, k: string): Path {
 }
 
 function commit(k: string, c: SchemaNode, v: FieldValue) {
+  if (fieldReadonly(k, c)) return
   ctx.edit((d) => {
     const p = writePath(d, k)
     if (v === undefined) {
@@ -186,15 +207,18 @@ function commit(k: string, c: SchemaNode, v: FieldValue) {
 }
 
 function enableEmptyObj(k: string) {
+  if (fieldReadonly(k)) return
   ctx.edit((d) => setEmptyMap(d, writePath(d, k)))
   opened.add(k)
 }
 
-function removeField(k: string) {
+function removeField(k: string, c?: SchemaNode) {
+  if (fieldReadonly(k, c) || fieldSubtreeAliased(k)) return
   ctx.edit((d) => remove(d, writePath(d, k), props.keep))
 }
 
 async function addMapItem(k:string) {
+  if (fieldReadonly(k)) return
   try {
     const result=await ElMessageBox.prompt('填写应用名','添加运行环境',{inputValidator:(value)=>ctx.names.value.apps.includes(value.trim())||'请选择配置中已有的应用名'})
     const key=result.value.trim()
@@ -231,6 +255,7 @@ function itemCount(k: string): number {
 }
 
 async function addItem(k: string, c: SchemaNode) {
+  if (fieldReadonly(k, c)) return
   const short = c.item?.short
   let value: unknown = {}
   if (short) {
@@ -247,10 +272,18 @@ async function addItem(k: string, c: SchemaNode) {
 }
 
 function moveItem(k: string, i: number, to: number) {
+  if (fieldReadonly(k)) return
   ctx.edit((d) => move(d, fieldPath(k), i, to))
 }
 
+function removeMapItem(k: string, name: string, c?: SchemaNode) {
+  const target = [...fieldPath(k), name]
+  if (fieldReadonly(k, c) || subtreeAliased(target)) return
+  ctx.edit((d) => remove(d, target, props.keep))
+}
+
 function removeItem(k: string, i: number) {
+  if (fieldReadonly(k) || subtreeAliased([...fieldPath(k), i])) return
   ctx.edit((d) => remove(d, [...fieldPath(k), i], props.keep))
 }
 
@@ -265,6 +298,7 @@ const buildState = computed(() => {
 })
 
 function setBuildMode(m: string | number | boolean | undefined) {
+  if (fieldReadonly('build') || fieldSubtreeAliased('build')) return
   buildMode.value = m === 'ref' || m === 'inline' ? m : ''
   const names = ctx.names.value.builds
   ctx.edit((d) => {
@@ -276,6 +310,7 @@ function setBuildMode(m: string | number | boolean | undefined) {
 }
 
 function setBuildRef(v: string) {
+  if (fieldReadonly('build')) return
   ctx.edit((d) => setScalar(d, fieldPath('build'), v))
 }
 
@@ -297,6 +332,7 @@ const jumpTargetOptions = computed(() => {
 })
 
 function setJumpMode(m: string | number | boolean | undefined) {
+  if (fieldReadonly('jump') || fieldSubtreeAliased('jump')) return
   jumpMode.value = m === 'ref' || m === 'inline' ? m : ''
   ctx.edit((d) => {
     const p = fieldPath('jump')
@@ -308,6 +344,7 @@ function setJumpMode(m: string | number | boolean | undefined) {
 const jumpRef = computed(() => (jumpState.value === 'ref' ? String(scalarAt(doc.value, fieldPath('jump')) ?? '') : ''))
 
 function setJumpRef(v: string | undefined) {
+  if (fieldReadonly('jump')) return
   const s = (v ?? '').trim()
   ctx.edit((d) => {
     const p = fieldPath('jump')
@@ -333,14 +370,15 @@ const kindText: Record<string, string> = { list: '列表', map: '名字 → 值'
             <span class="key mono">{{ k }}</span>
           </div>
           <div class="doc muted">{{ c.doc }}</div>
+          <div v-if="!readonly && fieldReadonly(k, c)" class="ev-warn small">此项使用了 YAML 别名或合并键（* / &lt;&lt;），请到「YAML」页修改</div>
           <div class="build">
-            <el-radio-group :model-value="buildState" size="small" :disabled="readonly" @update:model-value="setBuildMode">
+            <el-radio-group :model-value="buildState" size="small" :disabled="fieldReadonly(k, c) || fieldSubtreeAliased(k)" @update:model-value="setBuildMode">
               <el-radio-button value="none">不构建</el-radio-button>
               <el-radio-button value="ref">用「构建」里的</el-radio-button>
               <el-radio-button value="inline">直接写命令</el-radio-button>
             </el-radio-group>
             <template v-if="buildState === 'ref'">
-              <el-select v-if="ctx.names.value.builds.length" :model-value="buildRef" size="small" class="build-ref" :disabled="readonly" @update:model-value="setBuildRef">
+              <el-select v-if="ctx.names.value.builds.length" :model-value="buildRef" size="small" class="build-ref" :disabled="fieldReadonly(k, c)" @update:model-value="setBuildRef">
                 <el-option v-for="b in ctx.names.value.builds" :key="b" :label="b" :value="b" />
               </el-select>
               <span v-else class="muted small">还没有构建，先在左边「构建」里新增一条</span>
@@ -357,11 +395,12 @@ const kindText: Record<string, string> = { list: '列表', map: '名字 → 值'
             <span class="label">{{ c.label }}</span>
             <span class="key mono">{{ k }}</span>
             <span class="spacer" />
-            <el-button v-if="isSet(k) && !readonly" size="small" text :icon="Delete" @click="setJumpMode('none')">删除</el-button>
+            <el-button v-if="isSet(k) && !fieldReadonly(k, c) && !fieldSubtreeAliased(k)" size="small" text :icon="Delete" @click="setJumpMode('none')">删除</el-button>
           </div>
           <div class="doc muted">{{ c.doc }}</div>
+          <div v-if="!readonly && fieldReadonly(k, c)" class="ev-warn small">此项使用了 YAML 别名或合并键（* / &lt;&lt;），请到「YAML」页修改</div>
           <div class="build">
-            <el-radio-group :model-value="jumpState" size="small" :disabled="readonly" @update:model-value="setJumpMode">
+            <el-radio-group :model-value="jumpState" size="small" :disabled="fieldReadonly(k, c) || fieldSubtreeAliased(k)" @update:model-value="setJumpMode">
               <el-radio-button value="none">不经跳板机</el-radio-button>
               <el-radio-button value="ref">目标名 / 简写地址</el-radio-button>
               <el-radio-button value="inline">自定义跳板机参数</el-radio-button>
@@ -376,7 +415,7 @@ const kindText: Record<string, string> = { list: '列表', map: '名字 → 值'
               allow-create
               default-first-option
               clearable
-              :disabled="readonly"
+              :disabled="fieldReadonly(k, c)"
               @update:model-value="setJumpRef"
             >
               <el-option v-for="t in jumpTargetOptions" :key="t" :label="t" :value="t" />
@@ -397,8 +436,8 @@ const kindText: Record<string, string> = { list: '列表', map: '名字 → 值'
             <span v-if="!isSet(k)" class="muted small">没写</span>
             <span v-if="blocked(k, c)" class="ev-warn small">{{ blocked(k, c) }}</span>
             <span class="spacer" />
-            <el-button v-if="c.allowEmpty && !isSet(k) && !readonly" size="small" text type="primary" @click.stop="enableEmptyObj(k)">启用（写入 {}）</el-button>
-            <el-button v-if="isSet(k) && !readonly" size="small" text :icon="Delete" @click.stop="removeField(k)">删除整段</el-button>
+            <el-button v-if="c.allowEmpty && !isSet(k) && !fieldReadonly(k, c)" size="small" text type="primary" @click.stop="enableEmptyObj(k)">启用（写入 {}）</el-button>
+            <el-button v-if="isSet(k) && !fieldReadonly(k, c) && !fieldSubtreeAliased(k)" size="small" text :icon="Delete" @click.stop="removeField(k, c)">删除整段</el-button>
           </div>
           <div class="doc muted">{{ c.doc }}</div>
           <div v-if="isOpen(k)" class="sect-body">
@@ -409,9 +448,10 @@ const kindText: Record<string, string> = { list: '列表', map: '名字 → 值'
         <div v-else-if="c.kind==='objMap' && c.map" class="sect" :class="{set:isSet(k)}" :data-path="fieldPath(k).join('.')">
           <div class="sect-head" @click="toggle(k)"><el-icon class="arrow"><ArrowDown v-if="isOpen(k)" /><ArrowRight v-else /></el-icon><span class="label">{{ c.label }}</span><span class="key mono">{{ k }}</span></div>
           <div class="doc muted">{{ c.doc }}</div>
+          <div v-if="!readonly && fieldReadonly(k, c)" class="ev-warn small">此项使用了 YAML 别名或合并键（* / &lt;&lt;），请到「YAML」页修改</div>
           <div v-if="isOpen(k)" class="sect-body">
-            <div v-for="name in keysAt(doc,fieldPath(k))" :key="name" class="card"><div class="card-head"><b>{{ name }}</b><span class="spacer" /><el-button v-if="!readonly" size="small" text :icon="Delete" @click="ctx.edit((d)=>remove(d,[...fieldPath(k),name],keep))">删除覆盖</el-button></div><ConfigFields :path="[...fieldPath(k),name]" :node="c.map" :app-type="k === 'appRuntimes' ? ctx.names.value.appTypes[name] : appType" :keep="keep" /></div>
-            <el-button v-if="!readonly" size="small" :icon="Plus" @click="addMapItem(k)">添加应用运行环境</el-button>
+            <div v-for="name in keysAt(doc,fieldPath(k))" :key="name" class="card"><div class="card-head"><b>{{ name }}</b><span class="spacer" /><el-button v-if="!fieldReadonly(k, c) && !subtreeAliased([...fieldPath(k), name])" size="small" text :icon="Delete" @click="removeMapItem(k, name, c)">删除覆盖</el-button></div><ConfigFields :path="[...fieldPath(k),name]" :node="c.map" :app-type="k === 'appRuntimes' ? ctx.names.value.appTypes[name] : appType" :keep="keep" /></div>
+            <el-button v-if="!fieldReadonly(k, c)" size="small" :icon="Plus" @click="addMapItem(k)">添加应用运行环境</el-button>
           </div>
         </div>
 
@@ -425,20 +465,21 @@ const kindText: Record<string, string> = { list: '列表', map: '名字 → 值'
             <span v-if="blocked(k, c)" class="ev-warn small">{{ blocked(k, c) }}</span>
           </div>
           <div class="doc muted">{{ c.doc }}</div>
+          <div v-if="!readonly && fieldReadonly(k, c)" class="ev-warn small">此项使用了 YAML 别名或合并键（* / &lt;&lt;），请到「YAML」页修改</div>
           <div v-if="isOpen(k)" class="sect-body">
             <div v-for="i in itemCount(k)" :key="i" class="card">
               <div class="card-head">
                 <span class="muted small">第 {{ i }} 项</span>
                 <span class="spacer" />
-                <template v-if="!readonly">
+                <template v-if="!fieldReadonly(k, c)">
                   <el-button size="small" text :icon="ArrowUp" :disabled="i === 1" aria-label="上移" @click="moveItem(k, i - 1, i - 2)" />
                   <el-button size="small" text :icon="ArrowDown" :disabled="i === itemCount(k)" aria-label="下移" @click="moveItem(k, i - 1, i)" />
-                  <el-button size="small" text :icon="Delete" @click="removeItem(k, i - 1)">删除</el-button>
+                  <el-button v-if="!subtreeAliased([...fieldPath(k), i - 1])" size="small" text :icon="Delete" @click="removeItem(k, i - 1)">删除</el-button>
                 </template>
               </div>
               <ConfigFields :path="[...fieldPath(k), i - 1]" :node="c.item" :app-type="appType" :keep="keep" />
             </div>
-            <el-button v-if="!readonly" size="small" :icon="Plus" @click="addItem(k, c)">添加{{ c.item.label }}</el-button>
+            <el-button v-if="!fieldReadonly(k, c)" size="small" :icon="Plus" @click="addItem(k, c)">添加{{ c.item.label }}</el-button>
           </div>
         </div>
 
@@ -456,11 +497,12 @@ const kindText: Record<string, string> = { list: '列表', map: '名字 → 值'
                 :node="c"
                 :value="valueOf(k, c)"
                 :options="options(k)"
-                :disabled="readonly || (!!blocked(k, c) && !isSet(k))"
+                :disabled="fieldReadonly(k, c) || (!!blocked(k, c) && !isSet(k))"
                 @commit="(v) => commit(k, c, v)"
               />
-              <el-button v-if="isSet(k) && !readonly && !(shortScalar && k === node.short && required(c))" size="small" text class="del" @click="removeField(k)">删除</el-button>
+              <el-button v-if="isSet(k) && !fieldReadonly(k, c) && !(shortScalar && k === node.short && required(c))" size="small" text class="del" @click="removeField(k, c)">删除</el-button>
             </div>
+            <div v-if="!readonly && fieldReadonly(k, c)" class="ev-warn small">此项使用了 YAML 别名或合并键（* / &lt;&lt;），请到「YAML」页修改</div>
             <div v-if="blocked(k, c)" class="ev-warn small">{{ blocked(k, c) }}</div>
             <div v-if="c.doc" class="doc muted">{{ c.doc }}</div>
           </div>

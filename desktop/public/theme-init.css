@@ -2,8 +2,15 @@
    不能写成 index.html 里的 <style>：桌面版会给它加 nonce，CSP 里有 nonce 后 'unsafe-inline' 失效，
    编辑器（CodeMirror）、终端运行时插入的样式都会被拦住。 */
 html {
+  --ferry-titlebar-h: 0px;
   background: #f2f5fa;
   color-scheme: light;
+}
+html.ferry-custom-titlebar {
+  --ferry-titlebar-h: 28px;
+}
+html.ferry-custom-titlebar.ferry-titlebar-mac {
+  --ferry-titlebar-h: 36px;
 }
 html.dark {
   background: #0d1421;

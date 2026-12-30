@@ -651,11 +651,34 @@ async function drainGrantedQueuedPeers(excludeId: string) {
   }
 }
 
+function pruneBlockedSessionQueue(session: string, keepId?: string): McpRequest[] {
+  if (!session) return []
+  const pruned: McpRequest[] = []
+  for (const item of queue.value) {
+    if (item.session === session && item.id !== keepId) {
+      pruned.push(item)
+      cleanupRequestState(item.id)
+    }
+  }
+  if (pruned.length > 0) {
+    const prunedIds = new Set(pruned.map((x) => x.id))
+    queue.value = queue.value.filter((x) => !prunedIds.has(x.id))
+  }
+  return pruned
+}
+
 async function decide(approve: boolean, blockSession = false, allowSameSql = false, expectedId?: string) {
   const r = current.value
   if (!r || deciding.value || switchGuardActive.value) return
   if (!expectedId || r.id !== expectedId) return
   if (!shown.value || r.id !== shown.value.id) return
+  if (approve && r.session && blocked.has(r.session)) {
+    cleanupRequestState(r.id)
+    pruneBlockedSessionQueue(r.session)
+    queue.value = queue.value.filter((x) => x.id !== r.id && x.session !== r.session)
+    ElMessage.warning(`该连接已被拒绝，不再接受改动请求（${clientOf(r)}）`)
+    return
+  }
   if (approve && isMultiTargetDbReq(r) && selectedDbKeys.value.length === 0) {
     ElMessage.warning('请至少勾选一个要执行的数据库')
     return
@@ -681,15 +704,29 @@ async function decide(approve: boolean, blockSession = false, allowSameSql = fal
       }
     } else {
       rejected.set(keyOf(r), Date.now())
+      let prunedPeers: McpRequest[] = []
       if (blockSession && r.session) {
         blocked.add(r.session)
         sameSqlGrants.revokeSession(r.session)
+        prunedPeers = pruneBlockedSessionQueue(r.session, r.id)
       }
-      await reply(r, false, blockSession ? `你在 Ferry 里拒绝了，并且不再接受 ${clientOf(r)} 这次连接的改动请求` : '', blockSession)
+      const note = blockSession ? `你在 Ferry 里拒绝了，并且不再接受 ${clientOf(r)} 这次连接的改动请求` : ''
+      const ok = await reply(r, false, note, blockSession)
+      if (!ok && blockSession && prunedPeers.length > 0) {
+        // 若当前条恰好在点击瞬间已结束，用已清理的同会话排队项把 --block 可靠送达后端 Hub
+        for (const peer of prunedPeers) {
+          if (await reply(peer, false, note, true)) break
+        }
+      }
     }
   } finally {
     cleanupRequestState(r.id)
-    queue.value = queue.value.filter((x) => x.id !== r.id)
+    if (!approve && blockSession && r.session) {
+      pruneBlockedSessionQueue(r.session)
+      queue.value = queue.value.filter((x) => x.id !== r.id && x.session !== r.session)
+    } else {
+      queue.value = queue.value.filter((x) => x.id !== r.id)
+    }
     deciding.value = false
   }
 }
@@ -700,6 +737,13 @@ async function decideBatch(allowSameSql = false, expectedId?: string, expectedPe
   if (!head || deciding.value || switchGuardActive.value) return
   if (!expectedId || head.id !== expectedId) return
   if (!shown.value || head.id !== shown.value.id) return
+  if (head.session && blocked.has(head.session)) {
+    cleanupRequestState(head.id)
+    pruneBlockedSessionQueue(head.session)
+    queue.value = queue.value.filter((x) => x.id !== head.id && x.session !== head.session)
+    ElMessage.warning(`该连接已被拒绝，不再接受改动请求（${clientOf(head)}）`)
+    return
+  }
   const allowedIds = expectedPeerIds ? new Set(expectedPeerIds) : null
   const peers = sameSqlPeers(head, queue.value).filter((p) => !allowedIds || allowedIds.has(p.id))
   if (peers.length <= 1) {
@@ -750,6 +794,13 @@ async function fill(values: SecretValue[], expectedId?: string) {
   if (!r || deciding.value || switchGuardActive.value) return
   if (!expectedId || r.id !== expectedId) return
   if (!shown.value || r.id !== shown.value.id) return
+  if (r.session && blocked.has(r.session)) {
+    cleanupRequestState(r.id)
+    pruneBlockedSessionQueue(r.session)
+    queue.value = queue.value.filter((x) => x.id !== r.id && x.session !== r.session)
+    ElMessage.warning(`该连接已被拒绝，不再提交密码（${clientOf(r)}）`)
+    return
+  }
   deciding.value = true
   try {
     await call(['ai-secret', '--scope', scopeOf(r)], { FERRY_AI_SECRETS: JSON.stringify(values) })

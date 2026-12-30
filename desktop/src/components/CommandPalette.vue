@@ -64,7 +64,7 @@ function onDialogOpened() {
 }
 
 function onWindowKeydown(e: KeyboardEvent) {
-  if (!open.value || e.defaultPrevented || e.isComposing) return
+  if (!open.value || e.defaultPrevented || e.isComposing || e.keyCode === 229) return
   if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Enter') {
     onKeydown(e)
   }
@@ -109,6 +109,7 @@ function scrollActiveIntoView() {
 }
 
 function onKeydown(e: KeyboardEvent) {
+  if (e.isComposing || e.keyCode === 229) return
   if (e.key === 'ArrowDown') {
     e.preventDefault()
     if (results.value.length) {

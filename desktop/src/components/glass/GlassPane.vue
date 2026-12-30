@@ -183,6 +183,7 @@ watch(() => glass.enabled, (on) => {
     releaseSharedFilter?.()
     releaseSharedFilter = undefined
     sharedFilterId.value = ''
+    image.value = null
     stop()
     delete root.value?.dataset.tone
     return

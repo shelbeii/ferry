@@ -5,7 +5,7 @@ import MarkdownIt from 'markdown-it'
 import { bytes } from '../ferry'
 import { exitApp, openUrl } from '../platform'
 import { pageTerminals, tasks, terminals } from '../state'
-import { cancelUpdate, checkUpdate, installUpdate, updater } from '../update'
+import { cancelUpdate, checkUpdate, installUpdate, isUpdateBusy, updater } from '../update'
 
 // 新版本：更新了什么、点「更新」下载安装包并安装；若检测到桌面程序与内置命令版本不一致，提供一键重装修复
 const info = computed(() => updater.info)
@@ -50,12 +50,12 @@ function onNotesClick(e: MouseEvent) {
 }
 
 function retryNotes() {
-  if (updater.checking || updater.phase) return
+  if (updater.checking || isUpdateBusy()) return
   void checkUpdate(false, repairMode.value)
 }
 
 onMounted(() => {
-  if (updater.checking || updater.phase) return
+  if (updater.checking || isUpdateBusy()) return
   if (!updater.info && updater.mismatch) {
     void checkUpdate(false, true)
   } else if ((updater.info?.newer || updater.mismatch) && !updater.info?.notes) {
@@ -64,12 +64,16 @@ onMounted(() => {
 })
 
 function close() {
-  if (updater.phase === 'download' || updater.phase === 'install') return
+  if (isUpdateBusy()) return
+  if (updater.phase === 'opened') {
+    updater.phase = ''
+    updater.message = ''
+  }
   updater.dialog = false
 }
 
 function beforeClose(done: () => void) {
-  if (updater.phase !== 'download' && updater.phase !== 'install') done()
+  if (!isUpdateBusy()) done()
 }
 </script>
 
@@ -123,6 +127,10 @@ function beforeClose(done: () => void) {
         </div>
       </div>
       <el-alert v-else-if="updater.phase === 'install'" type="success" :closable="false" show-icon class="mt" title="正在启动安装程序：Ferry 马上关闭，装好后自动重新打开" />
+      <el-alert v-else-if="updater.phase === 'opened' && info.install === 'replace'" type="success" :closable="false" show-icon class="mt" title="新版本已更新完成">
+        <p v-if="updater.message" class="pre">{{ updater.message }}</p>
+        <p>退出并重新打开 Ferry 后生效。</p>
+      </el-alert>
       <el-alert v-else-if="updater.phase === 'opened'" type="success" :closable="false" show-icon class="mt" title="安装包已打开">
         <p>退出 Ferry，把安装包里的 Ferry 拖到「应用程序」里替换旧的，再打开 Ferry。</p>
       </el-alert>

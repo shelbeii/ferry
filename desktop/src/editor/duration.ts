@@ -44,6 +44,18 @@ export function splitDur(v: unknown): { n: number; u: string } | null {
   return { n: ms, u: 'ms' }
 }
 
+/** 组合表单里的数字和单位；保留当前单位不发生静默量级换算（绝不把 ms 直接改写成 s）。 */
+export function formatDurInput(numText: string, unit: string, currentValue: unknown): { changed: boolean; value: string | undefined } {
+  const s = numText.trim()
+  if (!s) return currentValue == null ? { changed: false, value: undefined } : { changed: true, value: undefined }
+  if (!/^\d+$/.test(s)) return { changed: false, value: undefined }
+  const n = Number(s)
+  const u = UNIT_MS[unit] ? unit : 's'
+  const cur = splitDur(currentValue)
+  if (cur && cur.n === n && cur.u === u) return { changed: false, value: undefined }
+  return { changed: true, value: `${n}${u}` }
+}
+
 /** 给人看：5 秒、10 分钟、1 小时 30 分钟；写法不认识时原样返回。 */
 export function durText(v: unknown): string {
   const ms = durMs(v)

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { DUR_UNITS, DUR_UNITS_SEC, durMs, durText, splitDur } from './duration'
+import { DUR_UNITS, DUR_UNITS_SEC, durMs, durText, formatDurInput, splitDur } from './duration'
 
 describe('duration', () => {
   it('读出配置里的写法', () => {
@@ -35,5 +35,14 @@ describe('duration', () => {
   it('整秒时长单位不含毫秒', () => {
     expect(DUR_UNITS.map((u) => u.v)).toEqual(['ms', 's', 'm', 'h'])
     expect(DUR_UNITS_SEC.map((u) => u.v)).toEqual(['s', 'm', 'h'])
+  })
+
+  it('B230: formatDurInput 保留亚秒毫秒单位，绝不把 ms 静默改写成 s', () => {
+    expect(formatDurInput('1000', 'ms', '1.5s')).toEqual({ changed: true, value: '1000ms' })
+    expect(formatDurInput('1500', 'ms', '1.5s')).toEqual({ changed: false, value: undefined })
+    expect(formatDurInput('800', 'ms', '500ms')).toEqual({ changed: true, value: '800ms' })
+    expect(formatDurInput('5', 's', '1.5s')).toEqual({ changed: true, value: '5s' })
+    expect(formatDurInput('', 'ms', '500ms')).toEqual({ changed: true, value: undefined })
+    expect(formatDurInput('', 's', undefined)).toEqual({ changed: false, value: undefined })
   })
 })

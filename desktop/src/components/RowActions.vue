@@ -4,6 +4,9 @@ import { ArrowDown } from '@element-plus/icons-vue'
 import type { RowAction } from '../rowActions'
 
 const props = withDefaults(defineProps<{ actions: RowAction[]; label: string; inlineCount?: number }>(), { inlineCount: 2 })
+const END_DROPDOWN_POPPER_OPTIONS = {
+  modifiers: [{ name: 'flip', options: { fallbackPlacements: ['top-end', 'bottom-start', 'top-start'] } }],
+}
 const inline = computed(() => props.actions.slice(0, props.inlineCount))
 const more = computed(() => props.actions.slice(props.inlineCount))
 </script>
@@ -11,7 +14,7 @@ const more = computed(() => props.actions.slice(props.inlineCount))
 <template>
   <div class="row-actions" @click.stop>
     <el-button v-for="action in inline" :key="action.id" link :type="action.danger ? 'danger' : 'primary'" size="small" :disabled="action.disabled" :title="action.title" @click="action.run">{{ action.label }}</el-button>
-    <el-dropdown v-if="more.length" trigger="click" placement="bottom-end">
+    <el-dropdown v-if="more.length" trigger="click" placement="bottom-end" :popper-options="END_DROPDOWN_POPPER_OPTIONS">
       <el-button link type="primary" size="small" :aria-label="`${label}的更多操作`">更多<el-icon class="more-arrow"><ArrowDown /></el-icon></el-button>
       <template #dropdown>
         <el-dropdown-menu>

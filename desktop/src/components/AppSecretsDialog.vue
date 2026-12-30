@@ -1,3 +1,7 @@
+<script lang="ts">
+let nextAppSecretsDockSeq = 0
+</script>
+
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -16,7 +20,7 @@ const props = defineProps<{
   canRetry?: boolean
 }>()
 const emit = defineEmits<{ close: []; changed: [rows: AppSecretStatus[]]; pushed: []; retry: [] }>()
-const DOCK_ID = 'app-secrets-dialog'
+const dockId = `app-secrets-dialog-${++nextAppSecretsDockSeq}`
 const visible = ref(true)
 const minimized = ref(false)
 const loading = ref(false)
@@ -163,13 +167,13 @@ function minimize() {
 
 function restore() {
   minimized.value = false
-  removeDockPrompt(DOCK_ID)
+  removeDockPrompt(dockId)
 }
 
 watch([minimized, visible], ([isMin, isVis]) => {
   if (isMin && isVis) {
     upsertDockPrompt({
-      id: DOCK_ID,
+      id: dockId,
       kind: 'app-secrets',
       badge: '应用密钥',
       title: `应用密钥（${props.target}）`,
@@ -177,7 +181,7 @@ watch([minimized, visible], ([isMin, isVis]) => {
       onRestore: restore,
     })
   } else {
-    removeDockPrompt(DOCK_ID)
+    removeDockPrompt(dockId)
   }
 })
 
@@ -187,7 +191,7 @@ function onDialogModelUpdate(v: boolean) {
 
 function onDialogClosed() {
   if (!minimized.value) {
-    removeDockPrompt(DOCK_ID)
+    removeDockPrompt(dockId)
     emit('close')
   }
 }
@@ -196,7 +200,7 @@ onMounted(load)
 onBeforeUnmount(() => {
   disposed = true
   value.value = ''
-  removeDockPrompt(DOCK_ID)
+  removeDockPrompt(dockId)
 })
 const tableWrap = ref<HTMLElement>()
 const cascade = useCascade(tableWrap, '.el-table__body tbody > tr.el-table__row')
@@ -293,8 +297,8 @@ watch(
         </el-button>
         <el-button :icon="Minus" :disabled="saving" title="暂时收起到顶部悬浮条，去查看或复制密钥后再回来填" @click="minimize">暂时收起</el-button>
         <el-button v-if="canRetry" type="primary" :disabled="loading || saving || !!error || requiredMissing || !!selection"
-          @click="minimized = false; removeDockPrompt(DOCK_ID); emit('retry'); visible = false">继续</el-button>
-        <el-button :disabled="saving" @click="minimized = false; removeDockPrompt(DOCK_ID); visible = false">关闭</el-button>
+          @click="minimized = false; removeDockPrompt(dockId); emit('retry'); visible = false">继续</el-button>
+        <el-button :disabled="saving" @click="minimized = false; removeDockPrompt(dockId); visible = false">关闭</el-button>
       </div>
     </template>
   </el-dialog>

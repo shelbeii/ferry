@@ -107,11 +107,95 @@ describe('serialize', () => {
   })
 
   it('别名、合并键', () => {
-    const d = parse('a: &x {b: 1}\nc:\n  <<: *x\n  d: 2\ne: *x\n')
+    const d = parse('a: &x {b: 1}\nc:\n  <<: *x\n  d: 2\ne: *x\nf:\n  - *x\n  - plain\ng:\n  host: 10.0.0.1\n  vars:\n    <<: *x\n    B: "2"\n  env:\n    A: *x\n')
     const p = (...x: Path) => x
     expect(hasAlias(d, p('a'))).toBe(false)
     expect(hasAlias(d, p('c'))).toBe(true)
     expect(hasAlias(d, p('e'))).toBe(true)
+    expect(hasAlias(d, p('f'))).toBe(true)
+    expect(hasAlias(d, p('g'))).toBe(false)
+    expect(hasAlias(d, p('g', 'vars'))).toBe(true)
+    expect(hasAlias(d, p('g', 'vars'), true)).toBe(true)
+    expect(hasAlias(d, p('g', 'env'), true)).toBe(true)
+    expect(hasAlias(d, p('g', 'host'), true)).toBe(false)
+  })
+
+  it('R05/B228: hasAlias 浅检查仅检查序列直接元素，不因应用或 objList 子项内部含 <<: *anchor 而误锁整个序列', () => {
+    const yamlWithMerge = [
+      'x_common_env: &common_env',
+      '  TZ: Asia/Shanghai',
+      'apps:',
+      '  - name: api',
+      '    type: java',
+      '    artifact: {path: api.jar}',
+      '    service:',
+      '      env:',
+      '        <<: *common_env',
+      '        MODE: prod',
+      '    hooks:',
+      '      beforeSwitch:',
+      '        - run: ./migrate.sh',
+      '          env:',
+      '            <<: *common_env',
+      '  - name: worker',
+      '    type: binary',
+      '',
+    ].join('\n')
+    const d = parse(yamlWithMerge)
+    expect(hasAlias(d, ['apps'])).toBe(false)
+    expect(hasAlias(d, ['apps'], true)).toBe(true)
+    expect(hasAlias(d, ['apps', 0, 'service', 'env'])).toBe(true)
+    expect(hasAlias(d, ['apps', 0, 'service', 'env'], true)).toBe(true)
+    expect(hasAlias(d, ['apps', 0, 'hooks', 'beforeSwitch'])).toBe(false)
+    expect(hasAlias(d, ['apps', 0, 'hooks', 'beforeSwitch'], true)).toBe(true)
+  })
+
+  it('B225: 双空行或跨行流式集合叠加无末尾换行时，删除字段绝不误删相邻配置', () => {
+    const doubleBlankNoNL = [
+      'version: 1',
+      '',
+      '',
+      'targets:',
+      '  prod:',
+      '    host: 10.0.0.1',
+      '    production: true',
+      '    confirm: false',
+    ].join('\n')
+    const out1 = edit(doubleBlankNoNL, (d) => remove(d, ['targets', 'prod', 'confirm'], 2))
+    const js1 = parse(out1).toJS()
+    expect(parse(out1).errors).toEqual([])
+    expect(js1.targets.prod).toEqual({ host: '10.0.0.1', production: true })
+
+    const multilineFlowNoNL = [
+      'version: 1',
+      'vars: {',
+      '  a: 1,',
+      '  b: 2',
+      '}',
+      'targets:',
+      '  prod:',
+      '    host: 10.0.0.1',
+      '    production: true',
+      '    confirm: false',
+    ].join('\n')
+    const out2 = edit(multilineFlowNoNL, (d) => remove(d, ['targets', 'prod', 'confirm'], 2))
+    const js2 = parse(out2).toJS()
+    expect(parse(out2).errors).toEqual([])
+    expect(js2.targets.prod).toEqual({ host: '10.0.0.1', production: true })
+    expect(js2.vars).toEqual({ a: 1, b: 2 })
+
+    // 正常无末尾换行（无缩行错位）仍保留注释且正确删除目标字段
+    const alignedNoNL = [
+      'version: 1',
+      'targets:',
+      '  prod:',
+      '    host: 10.0.0.1   # 生产机',
+      '    production: true',
+      '    confirm: false',
+    ].join('\n')
+    const out3 = edit(alignedNoNL, (d) => remove(d, ['targets', 'prod', 'confirm'], 2))
+    expect(out3).toContain('host: 10.0.0.1   # 生产机')
+    expect(parse(out3).toJS().targets.prod).toEqual({ host: '10.0.0.1', production: true })
   })
 
   it('boolOrListAt、显式空列表 [] 与显式空对象 {}', () => {

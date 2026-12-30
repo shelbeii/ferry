@@ -6,7 +6,128 @@ export const queryTabsKey = 'ferry.db.queries'
 const historyPrefix = 'ferry.db.history.'
 const policyPrefix = 'ferry.db.retention.'
 const draftsPrefix = 'ferry.db.drafts.'
+export const legacyRedisHistoryKey = 'ferry.db.redis.history'
 const day = 86400000
+
+interface RedisHistoryState {
+  id: string
+  entries: string[]
+  generation: number
+}
+const redisHistories = new Map<string, RedisHistoryState>()
+
+function purgeLegacyRedisHistory() {
+  try { localStorage.removeItem(legacyRedisHistoryKey) } catch { /* 忽略不可用的本地存储 */ }
+}
+
+function tokenizeRedisLine(line: string): string[] {
+  const out: string[] = []
+  let i = 0
+  const n = line.length
+  while (i < n) {
+    while (i < n && /\s/.test(line[i])) i++
+    if (i >= n) break
+    const q = line[i]
+    if (q === '"' || q === "'") {
+      i++
+      let tok = ''
+      while (i < n && line[i] !== q) {
+        if (line[i] === '\\' && i + 1 < n) {
+          tok += line[i + 1]
+          i += 2
+          continue
+        }
+        tok += line[i++]
+      }
+      if (i < n && line[i] === q) i++
+      out.push(tok)
+    } else {
+      let tok = ''
+      while (i < n && !/\s/.test(line[i])) tok += line[i++]
+      out.push(tok)
+    }
+  }
+  return out
+}
+
+const SENSITIVE_REDIS_CONFIG_KEYS = new Set([
+  'requirepass',
+  'masterauth',
+  'masteruser',
+  'tls-key-file-pass',
+  'tls-client-key-file-pass',
+])
+
+/** 判定 Redis 命令是否包含认证口令/敏感凭据（默认不记入命令历史，界面回显也脱敏）。 */
+export function isSensitiveRedisCommand(line: string): boolean {
+  const tokens = tokenizeRedisLine(line)
+  if (!tokens.length) return false
+  const cmd = tokens[0].toUpperCase()
+  const sub = (tokens[1] ?? '').toUpperCase()
+  if (cmd === 'AUTH') return true
+  if (cmd === 'ACL' && sub === 'SETUSER') return true
+  if (cmd === 'CONFIG' && sub === 'SET') {
+    for (let i = 2; i < tokens.length; i += 2) {
+      const key = tokens[i].toLowerCase()
+      if (SENSITIVE_REDIS_CONFIG_KEYS.has(key) || /(?:^|[-_])pass(?:word|phrase)?$/i.test(key)) return true
+    }
+    return false
+  }
+  if (cmd === 'HELLO') {
+    for (let i = 2; i < tokens.length; i++) {
+      if (tokens[i].toUpperCase() === 'AUTH') return true
+    }
+    return false
+  }
+  if (cmd === 'MIGRATE') {
+    for (let i = 1; i < tokens.length; i++) {
+      const t = tokens[i].toUpperCase()
+      if (t === 'AUTH' || t === 'AUTH2') return true
+    }
+    return false
+  }
+  return false
+}
+
+/** 命令行终端回显时对含口令的 Redis 命令脱敏，避免密码明文留在滚动记录里。 */
+export function redactRedisCommand(line: string): string {
+  const tokens = tokenizeRedisLine(line)
+  if (!tokens.length) return line
+  const cmd = tokens[0].toUpperCase()
+  const sub = (tokens[1] ?? '').toUpperCase()
+  if (cmd === 'AUTH') return tokens.length > 2 ? `${tokens[0]} ${tokens[1]} ******` : `${tokens[0]} ******`
+  if (cmd === 'ACL' && sub === 'SETUSER') return tokens.length > 2 ? `${tokens[0]} ${tokens[1]} ${tokens[2]} ******` : `${tokens[0]} ${tokens[1]} ******`
+  if (cmd === 'CONFIG' && sub === 'SET') return `${tokens[0]} ${tokens[1]} ******`
+  if (cmd === 'HELLO' || cmd === 'MIGRATE') return `${tokens[0]} ******`
+  return line
+}
+
+/** 按连接 ID 隔离的 Redis 命令行历史（仅保留在本次会话内存，不写入 localStorage）。 */
+export function redisHistory(id: string): RedisHistoryState {
+  purgeLegacyRedisHistory()
+  const existing = redisHistories.get(id)
+  if (existing) return existing
+  const state = reactive<RedisHistoryState>({ id, entries: [], generation: 0 })
+  redisHistories.set(id, state)
+  return state
+}
+
+export function recordRedisCommand(id: string, line: string): boolean {
+  const trimmed = line.trim()
+  if (!trimmed || isSensitiveRedisCommand(trimmed)) return false
+  const s = redisHistory(id)
+  if (s.entries[s.entries.length - 1] !== line) {
+    s.entries = [...s.entries, line].slice(-200)
+  }
+  return true
+}
+
+export function clearRedisHistory(id: string) {
+  const s = redisHistories.get(id)
+  if (!s) return
+  s.entries = []
+  s.generation++
+}
 
 interface HistoryState {
   id: string
@@ -98,6 +219,7 @@ export function clearQueryHistory(s: HistoryState) {
 }
 
 export function closeQueryHistory(id: string) {
+  clearRedisHistory(id)
   const s = histories.get(id)
   if (!s) return
   s.generation++
@@ -119,6 +241,9 @@ export function setDrafts(s: HistoryState, enabled: boolean) {
 }
 
 export function removeQueryHistory(id: string) {
+  clearRedisHistory(id)
+  redisHistories.delete(id)
+  purgeLegacyRedisHistory()
   const s = queryHistory(id)
   s.generation++
   clearQueryHistory(s)
@@ -128,6 +253,7 @@ export function removeQueryHistory(id: string) {
 }
 
 export function sweepQueryHistory() {
+  purgeLegacyRedisHistory()
   // 未打开查询标签的连接也要处理，避免过期或旧版历史一直留在磁盘上。
   try {
     for (let i = localStorage.length - 1; i >= 0; i--) {

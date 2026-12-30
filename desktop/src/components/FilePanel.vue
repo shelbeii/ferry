@@ -1081,9 +1081,13 @@ function transfer<T = unknown>(kind: FileJob, args: string[], what: string, done
             '已经存在', { type: 'warning', confirmButtonText: '覆盖' })
         }
       } catch {
+        settlePendingSudo()
         return
       }
-      if (seq !== transferSeq) return
+      if (seq !== transferSeq) {
+        settlePendingSudo()
+        return
+      }
       return transfer(kind, args, what, done, kind === 'download' && action.value === 'skip' ? 'skip' : 'overwrite', singleFile)
     }
     const err = new FerryError(res.error ?? '未知错误', res.detail)

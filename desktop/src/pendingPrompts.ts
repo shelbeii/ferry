@@ -156,6 +156,34 @@ export function dismissTaskPrompts(taskId: number): void {
   }
 }
 
+export interface OverlayLayerSample {
+  zIndex: number
+  foregroundModal: boolean
+}
+
+/**
+ * 计算悬浮托盘胶囊的理想 z-index：
+ * - 始终浮在普通抽屉与非提示遮罩之上（避免重开抽屉后被遮挡）；
+ * - 存在活跃前台提示弹窗（.ferry-prompt-modal / MessageBox）时严格钳制在其之下，绝不反盖活跃弹窗。
+ */
+export function computeDockZIndex(overlays: ReadonlyArray<OverlayLayerSample>): number {
+  let maxOther = 2000
+  let minForeground = Number.POSITIVE_INFINITY
+  for (const ov of overlays) {
+    if (!Number.isFinite(ov.zIndex) || ov.zIndex <= 0) continue
+    if (ov.foregroundModal) {
+      if (ov.zIndex < minForeground) minForeground = ov.zIndex
+    } else if (ov.zIndex > maxOther) {
+      maxOther = ov.zIndex
+    }
+  }
+  const aboveOthers = Math.max(2001, maxOther + 1)
+  if (Number.isFinite(minForeground)) {
+    return Math.max(1, Math.min(aboveOthers, minForeground - 1))
+  }
+  return aboveOthers
+}
+
 export function resetRolloutContinueForTest(): void {
   continueQueue.value = []
   continueDialogMounted = false

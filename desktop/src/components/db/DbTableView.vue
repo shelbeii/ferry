@@ -265,7 +265,7 @@ function onEdit(row: number, col: number, v: string | null) {
   }
 }
 function onEditAdded(row: number, col: number, v: string | null | undefined) {
-  if (editLocked.value) return
+  if (editLocked.value || row < 0 || row >= added.value.length) return
   const r = [...added.value[row]]
   r[col] = v
   added.value[row] = r
@@ -291,12 +291,13 @@ function removeSelected() {
   onRemove(rows)
 }
 function onRemoveAdded(row: number) {
-  if (editLocked.value) return
+  if (editLocked.value || row < 0 || row >= added.value.length) return
   added.value = added.value.filter((_, i) => i !== row)
 }
 function discardChanges() {
   if (saving.value) return
   resetChanges()
+  grid.value?.clearSelection()
 }
 
 function buildChanges(): DbChange[] {

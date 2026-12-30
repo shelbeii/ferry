@@ -1,5 +1,21 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { clearQueryHistory, closeQueryHistory, queryHistory, queryTabsKey, recordQuery, removeQueryHistory, setDrafts, setHistoryPolicy, sweepQueryHistory } from './dbQueryHistory'
+import {
+  clearQueryHistory,
+  clearRedisHistory,
+  closeQueryHistory,
+  isSensitiveRedisCommand,
+  legacyRedisHistoryKey,
+  queryHistory,
+  queryTabsKey,
+  recordQuery,
+  recordRedisCommand,
+  redactRedisCommand,
+  redisHistory,
+  removeQueryHistory,
+  setDrafts,
+  setHistoryPolicy,
+  sweepQueryHistory,
+} from './dbQueryHistory'
 
 const data = new Map<string, string>()
 beforeEach(() => {
@@ -97,5 +113,43 @@ describe('查询历史和标签草稿', () => {
     expect(s.entries[0].db).toBe('B')
     expect(s.entries[1].db).toBe('A')
     expect(s.entries.at(-1)?.sql).toBe('SELECT 2')
+  })
+
+  it('B216: Redis 命令历史按连接隔离、纯内存不落盘、过滤敏感口令并随断开/删除/启动清理', () => {
+    data.set(legacyRedisHistoryKey, JSON.stringify(['AUTH leakedSecret', 'SET token abc']))
+    sweepQueryHistory()
+    expect(data.has(legacyRedisHistoryKey)).toBe(false)
+
+    expect(isSensitiveRedisCommand('AUTH mySecret')).toBe(true)
+    expect(isSensitiveRedisCommand('auth default "my pass"')).toBe(true)
+    expect(isSensitiveRedisCommand('ACL SETUSER alice on >s3cr3t')).toBe(true)
+    expect(isSensitiveRedisCommand('CONFIG SET requirepass topsecret')).toBe(true)
+    expect(isSensitiveRedisCommand('CONFIG SET maxmemory 1gb masterauth s3cr3t')).toBe(true)
+    expect(isSensitiveRedisCommand('HELLO 3 AUTH default secret')).toBe(true)
+    expect(isSensitiveRedisCommand('MIGRATE 10.0.0.2 6379 k 0 5000 AUTH2 u p')).toBe(true)
+    expect(isSensitiveRedisCommand('GET user:1')).toBe(false)
+    expect(isSensitiveRedisCommand('CONFIG GET maxmemory')).toBe(false)
+    expect(redactRedisCommand('AUTH mySecret')).toBe('AUTH ******')
+    expect(redactRedisCommand('AUTH alice mySecret')).toBe('AUTH alice ******')
+    expect(redactRedisCommand('ACL SETUSER alice on >s3cr3t')).toBe('ACL SETUSER alice ******')
+
+    expect(recordRedisCommand('r1', 'AUTH mySecret')).toBe(false)
+    expect(recordRedisCommand('r1', 'SET api:token secretValue')).toBe(true)
+    expect(recordRedisCommand('r1', 'GET api:token')).toBe(true)
+    expect(redisHistory('r1').entries).toEqual(['SET api:token secretValue', 'GET api:token'])
+    expect(redisHistory('r2').entries).toEqual([])
+    expect(data.size).toBe(0)
+
+    closeQueryHistory('r1')
+    expect(redisHistory('r1').entries).toEqual([])
+
+    recordRedisCommand('r1', 'PING')
+    clearRedisHistory('r1')
+    expect(redisHistory('r1').entries).toEqual([])
+
+    recordRedisCommand('r1', 'INFO')
+    removeQueryHistory('r1')
+    expect(redisHistory('r1').entries).toEqual([])
+    expect(data.has(legacyRedisHistoryKey)).toBe(false)
   })
 })

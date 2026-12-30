@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { computed, h, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Loading, RefreshRight, Search } from '@element-plus/icons-vue'
-import { tasks, taskHistoryWarning, drawerOpen, selectedTaskId as selectedId, loadTaskDetail, reconcileInstallTask, removeTasks, askFixParents, askPkgChanges, aiAskRequest, currentPath, selectProject, selinuxRequest, taskLineMeta, type Task } from '../state'
+import { tasks, taskHistoryWarning, drawerOpen, selectedTaskId as selectedId, loadTaskDetail, reconcileInstallTask, removeTasks, askFixParents, askPkgChanges, aiAskRequest, currentPath, selectProject, selinuxRequest, taskLineMeta, projects, connections, connectionsPath, CONN_PREFIX, type Task } from '../state'
 import { bytes, call, evLabel, padWidth, type FerryLine, type DeployReport, type AppOutcome } from '../ferry'
 import { selinuxCauseTitle } from '../selinux'
 import { ElMessage, ElMessageBox, ElRadio, ElRadioGroup } from 'element-plus'
 import { useTaskList } from '../taskList'
-import { cancelEffect, dbImportFailureHint, importKind, taskBadge, taskPhase, diagnosticTargets, diagnosticText, sqlImportSummary, progressPercent } from '../taskPolicy'
+import { cancelEffect, computeVirtualLogWindow, dbImportFailureHint, formatTaskProgressSummary, importKind, LOG_ROW_EST, LOG_VIRTUAL_THRESHOLD, resolveTaskAiRoute, taskBadge, taskPhase, diagnosticTargets, diagnosticText, sqlImportSummary, progressPercent } from '../taskPolicy'
 
 const { query, statusFilter, filteredTasks, visibleTasks, hasMore, reset, loadMore, reveal, ensureVisible } = useTaskList(tasks)
 const selected = computed<Task | undefined>(() => {
@@ -123,6 +123,7 @@ onBeforeUnmount(() => {
   listResize?.disconnect()
   logResize?.disconnect()
   if (logScrollRaf) cancelAnimationFrame(logScrollRaf)
+  clearLogScrollGuard()
 })
 watch(
   () => tasks.map((t) => t.id),
@@ -139,7 +140,14 @@ const logBox = ref<HTMLElement>()
 const followOutput = ref(true)
 const logScrollTop = ref(0)
 const logViewHeight = ref(360)
+const measuredHeights = new Map<number, number>()
+const measureVersion = ref(0)
 let logScrollRaf = 0
+let adjustClearRaf = 0
+let adjustingLogScroll = false
+let expectedScrollTop = 0
+let lastObservedScrollTop = 0
+let lastLogWidth = 0
 let logResize: ResizeObserver | undefined
 
 const recentStages = computed(() => {
@@ -148,50 +156,148 @@ const recentStages = computed(() => {
   return s.recentSteps ?? s.lines.filter((l) => l.kind === 'step' && l.msg).slice(-5)
 })
 
-const LOG_ROW_EST = 22
-const LOG_VIRTUAL_THRESHOLD = 160
-const LOG_OVERSCAN = 28
-
 const virtualLog = computed(() => {
+  void measureVersion.value
   const all = selected.value?.lines ?? []
-  const n = all.length
-  if (n <= LOG_VIRTUAL_THRESHOLD) {
-    return { items: all, padTop: 0, padBottom: 0 }
-  }
-  const vh = Math.max(240, logViewHeight.value)
-  // 跟尾模式下直接锚定末尾窗口，避免新批次涌入时 scrollTop 更新晚半拍产生空白闪烁
-  if (followOutput.value) {
-    const visibleCount = Math.ceil(vh / LOG_ROW_EST) + LOG_OVERSCAN * 2
-    const start = Math.max(0, n - visibleCount)
-    return { items: all.slice(start, n), padTop: start * LOG_ROW_EST, padBottom: 0 }
-  }
-  const first = Math.max(0, Math.floor(logScrollTop.value / LOG_ROW_EST) - LOG_OVERSCAN)
-  const last = Math.min(n, Math.ceil((logScrollTop.value + vh) / LOG_ROW_EST) + LOG_OVERSCAN)
+  const win = computeVirtualLogWindow({
+    count: all.length,
+    viewHeight: logViewHeight.value,
+    scrollTop: logScrollTop.value,
+    followOutput: followOutput.value,
+    getRowHeight: (i) => {
+      const line = all[i]
+      return line ? (measuredHeights.get(taskLineMeta(line).uid) ?? LOG_ROW_EST) : LOG_ROW_EST
+    },
+  })
   return {
-    items: all.slice(first, last),
-    padTop: first * LOG_ROW_EST,
-    padBottom: Math.max(0, (n - last) * LOG_ROW_EST),
+    start: win.start,
+    items: all.slice(win.start, win.end),
+    padTop: win.padTop,
+    padBottom: win.padBottom,
+    offsets: win.offsets,
   }
 })
+
+function clearLogScrollGuard() {
+  adjustingLogScroll = false
+  if (adjustClearRaf) {
+    cancelAnimationFrame(adjustClearRaf)
+    adjustClearRaf = 0
+  }
+}
+
+function setLogScrollTop(top: number) {
+  const box = logBox.value
+  if (!box) return
+  const prevTop = box.scrollTop
+  box.scrollTop = Math.max(0, top)
+  const nextTop = box.scrollTop
+  logScrollTop.value = nextTop
+  lastObservedScrollTop = nextTop
+  if (nextTop === prevTop) return
+  expectedScrollTop = nextTop
+  adjustingLogScroll = true
+  if (adjustClearRaf) cancelAnimationFrame(adjustClearRaf)
+  adjustClearRaf = requestAnimationFrame(() => {
+    adjustClearRaf = 0
+    adjustingLogScroll = false
+  })
+}
+
+function measureVisibleLogRows() {
+  const box = logBox.value
+  const lines = selected.value?.lines
+  if (!box || typeof box.querySelectorAll !== 'function' || !lines || lines.length <= LOG_VIRTUAL_THRESHOLD) return
+  const win = virtualLog.value
+  const offsets = win.offsets
+  const rowEls = box.querySelectorAll<HTMLElement>('[data-log-uid]')
+  if (!rowEls.length) return
+  let changed = false
+  let deltaAbove = 0
+  const currentTop = box.scrollTop
+  for (const el of rowEls) {
+    const uid = Number(el.dataset.logUid)
+    const idx = Number(el.dataset.logIdx)
+    if (!Number.isFinite(uid) || !Number.isFinite(idx)) continue
+    const h = el.getBoundingClientRect().height || el.offsetHeight
+    if (!Number.isFinite(h) || h <= 0) continue
+    const prev = measuredHeights.get(uid) ?? LOG_ROW_EST
+    if (Math.abs(prev - h) >= 0.5) {
+      measuredHeights.set(uid, h)
+      changed = true
+      if (!followOutput.value && offsets && idx >= 0 && idx < lines.length && offsets[idx] < currentTop) {
+        deltaAbove += h - prev
+      }
+    }
+  }
+  if (!changed) return
+  measureVersion.value++
+  if (!followOutput.value && deltaAbove !== 0) {
+    setLogScrollTop(currentTop + deltaAbove)
+  }
+}
+
+watch(
+  [() => virtualLog.value.start, () => virtualLog.value.items.length, () => selected.value?.id],
+  () => {
+    measureVisibleLogRows()
+  },
+  { flush: 'post' },
+)
 
 watch(logBox, (el) => {
   logResize?.disconnect()
   if (el) {
     logViewHeight.value = el.clientHeight || 360
-    logResize = new ResizeObserver(() => { logViewHeight.value = el.clientHeight || logViewHeight.value })
+    lastLogWidth = el.clientWidth
+    logResize = new ResizeObserver(() => {
+      logViewHeight.value = el.clientHeight || logViewHeight.value
+      if (el.clientWidth > 0 && lastLogWidth > 0 && Math.abs(el.clientWidth - lastLogWidth) >= 2) {
+        lastLogWidth = el.clientWidth
+        measuredHeights.clear()
+        measureVersion.value++
+        void nextTick(measureVisibleLogRows)
+      } else if (el.clientWidth > 0) {
+        lastLogWidth = el.clientWidth
+      }
+    })
     logResize.observe(el)
   }
 })
 
 watch(() => selected.value?.id, () => {
+  clearLogScrollGuard()
+  measuredHeights.clear()
+  measureVersion.value++
   logScrollTop.value = 0
+  lastObservedScrollTop = 0
   followOutput.value = true
   void followLatest()
 })
 function onOutputScroll() {
   const box = logBox.value
   if (!box) return
-  followOutput.value = box.scrollHeight - box.scrollTop - box.clientHeight < 48
+  const currentTop = box.scrollTop
+  if (adjustingLogScroll) {
+    clearLogScrollGuard()
+    if (Math.abs(currentTop - expectedScrollTop) <= 2) {
+      logScrollTop.value = currentTop
+      lastObservedScrollTop = currentTop
+      return
+    }
+  }
+  const distFromBottom = box.scrollHeight - currentTop - box.clientHeight
+  const wasFollowing = followOutput.value
+  if (distFromBottom >= 48) {
+    followOutput.value = false
+  } else if (followOutput.value || currentTop > lastObservedScrollTop) {
+    // 仅在用户主动向下滚到底部时恢复跟尾，防止高度收缩触发浏览器截断 scrollTop 时反向弹回底部
+    followOutput.value = true
+  }
+  lastObservedScrollTop = currentTop
+  if (wasFollowing && !followOutput.value) {
+    logScrollTop.value = currentTop
+  }
   if (!logScrollRaf) {
     logScrollRaf = requestAnimationFrame(() => {
       logScrollRaf = 0
@@ -202,18 +308,19 @@ function onOutputScroll() {
 async function followLatest() {
   followOutput.value = true
   await nextTick()
-  if (logBox.value) {
-    logBox.value.scrollTop = logBox.value.scrollHeight
-    logScrollTop.value = logBox.value.scrollTop
+  measureVisibleLogRows()
+  await nextTick()
+  if (logBox.value && followOutput.value) {
+    setLogScrollTop(logBox.value.scrollHeight)
   }
 }
 watch(
   () => selected.value?.received ?? selected.value?.lines.length, // 行数到上限后不再变：看收到的总行数
   async () => {
     await nextTick()
+    measureVisibleLogRows()
     if (logBox.value && followOutput.value) {
-      logBox.value.scrollTop = logBox.value.scrollHeight
-      logScrollTop.value = logBox.value.scrollTop
+      setLogScrollTop(logBox.value.scrollHeight)
     }
   },
 )
@@ -305,13 +412,29 @@ async function askAI(t: Task) {
     if (!picked || !options.includes(choice.value)) return
     target = choice.value
   }
+  const routeCtx = () => ({
+    projects: projects.value,
+    connections: connections.value,
+    connectionsPath: connectionsPath.value,
+    connPrefix: CONN_PREFIX,
+  })
+  const preRoute = resolveTaskAiRoute(t.config, target, routeCtx())
+  if (preRoute.kind === 'missing') {
+    ElMessage.warning(preRoute.reason)
+    return
+  }
   const text = diagnosticText(t, target, lineText)
   const confirmed = await ElMessageBox.confirm(text, `发给 AI 前确认 · ${target}`, {
     customClass: 'task-ai-preview', confirmButtonText: '发送给 AI', cancelButtonText: '返回',
   }).then(() => true, () => false)
   if (!confirmed) return
-  if (currentPath.value !== t.config) await selectProject(t.config!)
-  aiAskRequest.value = { config: t.config!, target, text }
+  const route = resolveTaskAiRoute(t.config, target, routeCtx())
+  if (route.kind === 'missing') {
+    ElMessage.warning(route.reason)
+    return
+  }
+  if (currentPath.value !== route.routePath) await selectProject(route.routePath)
+  aiAskRequest.value = { config: route.config, target: route.target, text }
   drawerOpen.value = false
 }
 
@@ -351,29 +474,8 @@ function elapsed(t: Task): string {
 /** 多久没有新输出（秒） */
 const idle = computed(() => (selected.value && selected.value.status === 'running' ? Math.floor((now.value - selected.value.lastAt) / 1000) : 0))
 
-function speedText(p: NonNullable<Task['progress']>): string {
-  if (!p.speed) return '计算速度…'
-  const eta = p.eta !== undefined ? (p.eta >= 60 ? `剩余约 ${Math.ceil(p.eta / 60)} 分钟` : `剩余约 ${Math.max(1, Math.round(p.eta))} 秒`) : ''
-  return `${bytes(p.speed)}/s${eta ? ' · ' + eta : ''}`
-}
-
 function progressSummary(t: Task, p: NonNullable<Task['progress']>): string {
-  const label = (p.label ?? '').trim()
-  // 表数量进度（例如 dbnative 导出/导入「导出（3/20 表）」）：直接显示表数量而非误格式化为字节
-  if (/（\d+\/\d+\s*表）$/.test(label)) return label
-  // 百分比进度（dbnative / 测速等以 total=100 汇报阶段百分比，而非 100 字节）
-  const isPercentTask =
-    t.operation === 'db-native' ||
-    t.title.includes('数据库原生迁移') ||
-    t.title.includes('物理迁移') ||
-    t.title.includes('逻辑迁移') ||
-    t.title.includes('测速')
-  if (isPercentTask && p.total === 100 && p.done >= 0 && p.done <= 100) {
-    return label ? `${label} · ${p.done}%` : `${p.done}%`
-  }
-  const showLabel = label && label !== (t.step?.text ?? '').trim() ? `${label} · ` : ''
-  const sizePart = p.total ? `${bytes(p.done)} / ${bytes(p.total)}` : bytes(p.done)
-  return `${showLabel}${sizePart} · ${speedText(p)}`
+  return formatTaskProgressSummary(t, p, bytes)
 }
 
 
@@ -568,7 +670,13 @@ async function clearFinished() {
           <div v-else-if="!selected.lines.length" class="muted">{{ selected.status === 'running' ? '等待任务输出…' : '没有保留执行输出' }}</div>
           <template v-else>
             <div v-if="virtualLog.padTop > 0" :style="{ height: `${virtualLog.padTop}px` }" aria-hidden="true" />
-            <div v-for="l in virtualLog.items" :key="taskLineMeta(l).uid" :class="[lineClass(l), { 'has-fix': !!taskLineMeta(l).fix }]">
+            <div
+              v-for="(l, i) in virtualLog.items"
+              :key="taskLineMeta(l).uid"
+              :data-log-uid="taskLineMeta(l).uid"
+              :data-log-idx="virtualLog.start + i"
+              :class="[lineClass(l), { 'has-fix': !!taskLineMeta(l).fix }]"
+            >
               <template v-if="taskLineMeta(l).fix">
                 <span class="tag">{{ l.kind === 'warn' ? '提示' : '问题' }}</span>{{ taskLineMeta(l).fix![0] }}
                 <span class="fix"><span class="tag">修复</span>{{ taskLineMeta(l).fix![1] }}</span>
