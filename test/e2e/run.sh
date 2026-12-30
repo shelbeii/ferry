@@ -1937,25 +1937,105 @@ t "--json 里说明要改动哪些包" fail '"kind":"pkg-changes"' -- F software
 t "同意后接着装" ok "已安装 redis-chg" -- F software install e2e-a redis --name redis-chg --port 16384 --network server --allow-changes
 F software remove e2e-a redis-chg --purge >/dev/null 2>&1
 
-# 下载经这台电脑：「软件源」在这台电脑的 127.0.0.2 上，服务器直接访问不到，只能经 SSH 反向端口由这台电脑代为下载
+# 下载经这台电脑：
+# 1) 先验证本机下载代理严格拦截 127.0.0.2 回环地址（SSRF 防护）；
+# 2) 再将测试「软件源」绑定到本机非回环私网 IP，并用容器内 OUTPUT iptables 拦截容器直连，
+#    验证服务器直连失败、--network local 与自动探测均经 SSH 反向端口由这台电脑代为下载。
 mkdir -p "$OUT/repo" && echo rpm-via-ferry > "$OUT/repo/redis.rpm"
-python -m http.server 18931 --bind 127.0.0.2 --directory "$OUT/repo" >/dev/null 2>&1 &
+PY_BIN=""
+for _py in python3 python; do
+  if command -v "$_py" >/dev/null 2>&1 && "$_py" -c 'import http.server' >/dev/null 2>&1; then
+    PY_BIN=$_py
+    break
+  fi
+done
+[[ -n $PY_BIN ]] || die "需要可用的 Python 3（带 http.server）"
+REPO_HOST=$("$PY_BIN" -c '
+import ipaddress, re, socket, subprocess
+cands = []
+try:
+    out = subprocess.check_output(["ip", "-4", "-o", "addr", "show", "scope", "global"], text=True, stderr=subprocess.DEVNULL)
+    for m in re.finditer(r"inet\s+(\d+\.\d+\.\d+\.\d+)/", out):
+        if m.group(1) not in cands:
+            cands.append(m.group(1))
+except Exception:
+    pass
+try:
+    for _, _, _, _, sa in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+        if sa[0] not in cands:
+            cands.append(sa[0])
+except Exception:
+    pass
+try:
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.connect(("192.0.2.1", 80))
+    ip = s.getsockname()[0]
+    s.close()
+    if ip not in cands:
+        cands.append(ip)
+except Exception:
+    pass
+rfc1918 = [ipaddress.ip_network("192.168.0.0/16"), ipaddress.ip_network("172.16.0.0/12"), ipaddress.ip_network("10.0.0.0/8")]
+bench = ipaddress.ip_network("198.18.0.0/15")
+def score(addr):
+    a = ipaddress.ip_address(addr)
+    if a.is_loopback or a.is_unspecified or a.is_link_local or a.is_multicast:
+        return 99
+    if any(a in n for n in rfc1918):
+        return 0
+    if a in bench:
+        return 2
+    return 1
+for ip in sorted(cands, key=score):
+    if score(ip) >= 99:
+        continue
+    try:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind((ip, 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+        cli = socket.create_connection((ip, port), timeout=1)
+        conn, _ = srv.accept()
+        cli.close(); conn.close(); srv.close()
+        print(ip)
+        raise SystemExit(0)
+    except Exception:
+        pass
+' 2>/dev/null | tr -d '\r\n')
+[[ -n $REPO_HOST ]] || die "找不到可用于本地下载代理测试的非回环 IPv4 地址"
+"$PY_BIN" -m http.server 18931 --bind "$REPO_HOST" --directory "$OUT/repo" >/dev/null 2>&1 &
 REPOPID=$!
 e2e_register_pid "$REPOPID"
-for i in $(seq 1 40); do curl -s -m 1 -o /dev/null http://127.0.0.2:18931/redis.rpm && break; sleep 0.25; done
+for i in $(seq 1 40); do curl -s --noproxy '*' -m 1 -o /dev/null "http://${REPO_HOST}:18931/redis.rpm" && break; sleep 0.25; done
+dx a "iptables -I OUTPUT -d ${REPO_HOST} -p tcp --dport 18931 -j REJECT"
+F_noproxy() { HTTP_PROXY= http_proxy= HTTPS_PROXY= https_proxy= ALL_PROXY= all_proxy= F "$@"; }
+
+# 1) 验证本机下载代理严格拦截回环 SSRF（127.0.0.2）
 dx a 'cat > /usr/local/bin/dnf <<"EOS"
 #!/bin/sh
 [ "$1" = install ] || exit 1
-# 演练（--assumeno）：和真的 dnf 一样列出事务，以 Operation aborted. 结束、退出码 1；只有新装的包，没有要改动的已装包
 case "$*" in *--assumeno*) printf "Dependencies resolved.\nInstalling:\n redis x86_64 6.2 appstream 1 M\n\nTransaction Summary\nInstall  1 Package\n\nOperation aborted.\n"; exit 1;; esac
 curl -fsS http://127.0.0.2:18931/redis.rpm -o /tmp/redis.rpm || { echo "下载失败"; exit 1; }
+EOS
+chmod 755 /usr/local/bin/dnf'
+t "本机下载代理拦截回环地址（SSRF 防护）" fail "禁止经本机下载代理访问本机回环" -- F_noproxy software install e2e-a redis --name redis-ssrf --port 16380 --network local
+
+# 2) 验证非回环软件源：容器直连被拒，--network local 与自动探测经本机代理成功
+cat > "$OUT/repo/fake-dnf" <<EOS
+#!/bin/sh
+[ "\$1" = install ] || exit 1
+# 演练（--assumeno）：和真的 dnf 一样列出事务，以 Operation aborted. 结束、退出码 1；只有新装的包，没有要改动的已装包
+case "\$*" in *--assumeno*) printf "Dependencies resolved.\nInstalling:\n redis x86_64 6.2 appstream 1 M\n\nTransaction Summary\nInstall  1 Package\n\nOperation aborted.\n"; exit 1;; esac
+curl -fsS "http://${REPO_HOST}:18931/redis.rpm" -o /tmp/redis.rpm || { echo "下载失败"; exit 1; }
 grep -q rpm-via-ferry /tmp/redis.rpm || exit 1
 cp /usr/local/bin/demoserver /usr/bin/redis-server
 echo "Installed: redis"
 EOS
-chmod 755 /usr/local/bin/dnf'
-t "下载走服务器的网络：服务器连不上就失败，提示改经这台电脑" fail "下载方式选成「经这台电脑」" -- F software install e2e-a redis --name redis-srv --port 16381 --network server
-sw=$(F software install e2e-a redis --name redis-loc --port 16382 --network local 2>&1)
+tr -d '\r' < "$OUT/repo/fake-dnf" > "$OUT/repo/fake-dnf.lf"
+docker cp "$OUT/repo/fake-dnf.lf" "$containerPrefix-a:/usr/local/bin/dnf" >/dev/null
+dx a 'chmod 755 /usr/local/bin/dnf'
+t "下载走服务器的网络：服务器连不上就失败，提示改经这台电脑" fail "下载方式选成「经这台电脑」" -- F_noproxy software install e2e-a redis --name redis-srv --port 16381 --network server
+sw=$(F_noproxy software install e2e-a redis --name redis-loc --port 16382 --network local 2>&1)
 printf '
 ### software install redis --network local
 %s
@@ -1971,7 +2051,7 @@ name=e2e
 baseurl=http://192.0.2.1/el9/
 enabled=1
 " > /etc/yum.repos.d/ferry-e2e.repo'
-sw=$(F software install e2e-a redis --name redis-auto --port 16383 2>&1)
+sw=$(F_noproxy software install e2e-a redis --name redis-auto --port 16383 2>&1)
 printf '
 ### software install redis（自动）
 %s
@@ -1979,6 +2059,7 @@ printf '
 has "自动：探测出连不上的软件源" "服务器连不上软件源 192.0.2.1（" "$sw"
 has "自动：改经这台电脑下载并装好" "已安装 redis-auto" "$sw"
 F software remove e2e-a redis-auto --purge >/dev/null 2>&1
+dx a "iptables -D OUTPUT -d ${REPO_HOST} -p tcp --dport 18931 -j REJECT 2>/dev/null || true"
 dx a 'rm -f /etc/yum.repos.d/ferry-e2e.repo /tmp/redis.rpm'
 kill $REPOPID 2>/dev/null
 dx a 'rm -f /usr/local/bin/dnf /usr/bin/redis-server /etc/systemd/system/redis.service; systemctl daemon-reload'

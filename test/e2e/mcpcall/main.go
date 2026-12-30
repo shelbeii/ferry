@@ -10,7 +10,8 @@
 //   - MCPCALL_ELICIT=approve|decline|fast-approve   开启 MCP Elicitation 表单处理器
 //   - MCPCALL_ELICIT_DELAY_MS=1600                  模拟人工查看耗时（毫秒）
 //   - MCPCALL_PROTOCOL=2025-11-25                   指定协商的 MCP 协议版本
-//   - MCPCALL_APP=approve|reject                    声明支持 MCP Apps（io.modelcontextprotocol/ui），自动拉取卡片资源并通过 app-only 工具确认/拒绝
+//   - MCPCALL_APP=approve|reject|fast-approve       声明支持 MCP Apps（io.modelcontextprotocol/ui），自动拉取卡片资源并通过 app-only 工具确认/拒绝
+//   - MCPCALL_APP_DELAY_MS=600                      MCP Apps 同意前的模拟人工查看耗时（毫秒，默认 600ms；fast-approve 时为 0）
 //   - MCPCALL_TWO_STEP=1                            遇到两段式 pendingConfirmation 时自动带着 confirmArgs 调用 confirm_change
 //   - MCPCALL_READ_RESOURCE=<uri>                   连接后直接读取指定 MCP 资源 / 资源模板并打印内容（无需传工具名）
 package main
@@ -132,12 +133,34 @@ func main() {
 					os.Exit(2)
 				}
 				approvalID, _ := sc["approvalId"].(string)
-				appToken, _ := sc["appToken"].(string)
+				if _, leaked := sc["appToken"]; leaked {
+					fmt.Fprintln(os.Stderr, "MCP App appToken 泄露到了 StructuredContent 中")
+					os.Exit(2)
+				}
+				appToken, _ := r.Meta["appToken"].(string)
 				if appToken == "" || strings.Contains(text, appToken) {
 					fmt.Fprintln(os.Stderr, "MCP App appToken 缺失或泄露到了文本内容中")
 					os.Exit(2)
 				}
-				decArgs := map[string]any{"approvalId": approvalID, "appToken": appToken, "decision": appMode}
+				if b, merr := json.Marshal(sc); merr == nil && strings.Contains(string(b), appToken) {
+					fmt.Fprintln(os.Stderr, "MCP App appToken 泄露到了 StructuredContent 嵌套字段中")
+					os.Exit(2)
+				}
+				appDelayMs := 600
+				if rawDelay := os.Getenv("MCPCALL_APP_DELAY_MS"); rawDelay != "" {
+					if v, err := strconv.Atoi(rawDelay); err == nil {
+						appDelayMs = v
+					}
+				}
+				decision := appMode
+				if appMode == "fast-approve" {
+					decision = "approve"
+					appDelayMs = 0
+				}
+				if decision == "approve" && appDelayMs > 0 {
+					time.Sleep(time.Duration(appDelayMs) * time.Millisecond)
+				}
+				decArgs := map[string]any{"approvalId": approvalID, "appToken": appToken, "decision": decision}
 				if reason := os.Getenv("MCPCALL_APP_REASON"); reason != "" {
 					decArgs["reason"] = reason
 				}
