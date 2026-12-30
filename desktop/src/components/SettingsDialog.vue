@@ -596,12 +596,13 @@ async function copyAbout() {
 function resetForm() {
   // 响应式对象不能 structuredClone：转成普通对象再改
   const s = JSON.parse(JSON.stringify(appSettings.value)) as AppSettings
-  s.mcp ??= { allowChanges: false, targets: [], confirmIn: '', clientConfirmScope: '', clientConfirmFallback: '', forceDesktopOnDanger: true, logKeepDays: 30, logMaxMB: 20, downloadKeepDays: 30, downloadMaxMB: 1024 } // 旧版本的设置里没有
+  s.mcp ??= { allowChanges: false, targets: [], confirmIn: '', clientConfirmScope: '', clientConfirmFallback: '', forceDesktopOnDanger: true, cardWaitMode: '', logKeepDays: 30, logMaxMB: 20, downloadKeepDays: 30, downloadMaxMB: 1024 } // 旧版本的设置里没有
   s.mcp.targets ??= []
   s.mcp.confirmIn ??= ''
   s.mcp.clientConfirmScope ??= ''
   s.mcp.clientConfirmFallback ??= ''
   s.mcp.forceDesktopOnDanger ??= true
+  s.mcp.cardWaitMode ??= ''
   s.mcp.logKeepDays ||= 30
   s.mcp.logMaxMB ||= 20
   s.mcp.downloadKeepDays ||= 30

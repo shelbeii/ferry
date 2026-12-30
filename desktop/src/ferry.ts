@@ -1826,6 +1826,7 @@ export interface AppSettings {
     clientConfirmScope?: string
     clientConfirmFallback?: string
     forceDesktopOnDanger?: boolean
+    cardWaitMode?: string
     logKeepDays: number
     logMaxMB: number
     downloadKeepDays?: number

@@ -23,6 +23,7 @@ const props = defineProps<{
     clientConfirmScope?: string
     clientConfirmFallback?: string
     forceDesktopOnDanger?: boolean
+    cardWaitMode?: string
     hideChangesWhenReadOnly?: boolean
     disabledToolGroups?: string[] | null
   }
@@ -58,6 +59,14 @@ const forceDesktopOnDanger = computed({
   get: () => props.mcp.forceDesktopOnDanger !== false,
   set: (v: boolean) => {
     props.mcp.forceDesktopOnDanger = v
+  },
+})
+
+// 确认卡片等待方式：'' = 同会话等待（默认，AI 调 task_status 保持等待）| 'auto_resume' = 结束后自动续接（零轮询防部分软件卡片闪烁）
+const cardWaitMode = computed({
+  get: () => (props.mcp.cardWaitMode === 'auto_resume' ? 'auto_resume' : ''),
+  set: (v: string) => {
+    props.mcp.cardWaitMode = v === 'auto_resume' ? 'auto_resume' : ''
   },
 })
 
@@ -445,6 +454,13 @@ onMounted(() => {
           </GlassToggle>
         </div>
         <div class="confirm-in">
+          <span class="small">卡片等待方式：</span>
+          <el-radio-group v-model="cardWaitMode" size="small">
+            <el-radio value="">同会话等待（默认，AI 保持等待不另起消息）</el-radio>
+            <el-radio value="auto_resume">结束后自动续接（零轮询，减少部分软件卡片重排闪烁）</el-radio>
+          </el-radio-group>
+        </div>
+        <div class="confirm-in">
           <span class="small">不支持卡片 / 表单时：</span>
           <el-radio-group v-model="clientFallback" size="small">
             <el-radio value="">自动切回 Ferry 桌面端确认（推荐）</el-radio>
@@ -455,6 +471,9 @@ onMounted(() => {
           优先使用编程软件的 MCP 交互卡片（支持 diff 高亮与实时进度），其次使用 MCP 表单（Elicitation）；若软件秒回未展示确认框，会自动回退保护。
           Ferry 桌面端开着时会在后台静默进任务面板执行（不抢焦点、可随时停止）；桌面端未打开时，只有必须在桌面端确认或执行的操作（填密码、高危拦截、多台灰度暂停部署等）才提示先打开 Ferry，可在编程软件里确认的改动会直接执行并记入审计。
           提示：在 Cursor / Claude Code / VS Code 里可以把 Ferry 改动工具设为允许调用，只保留 Ferry 的确认卡片或表单，避免点两次。
+        </p>
+        <p v-if="cardWaitMode === 'auto_resume'" class="muted small confirm-hint">
+          说明：「结束后自动续接」在卡片展示后会先结束当前回复，避免部分编程软件因紧跟调用 <span class="mono">task_status</span> 重排工具组导致卡片短暂重载闪烁；点击同意或拒绝并出结果后，卡片通过 <span class="mono">ui/message</span> 自动代发消息唤醒 AI 继续。若所用软件不支持卡片自动发消息，需手动回复「继续」。
         </p>
         <p v-if="clientFallback === 'two_step'" class="warn small confirm-hint">
           注意：两段式确认依赖编程软件自身的工具确认栏（对 <span class="mono">confirm_change</span> 弹窗询问）；如果你在编程软件里开启了全自动放行 / YOLO（如跳过权限），确认会被自动通过，请仅在受信任的开发环境使用。
