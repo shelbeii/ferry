@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  FRESH_CARD_WINDOW_MS,
   UNLISTENED_HINT_DELAY_MS,
   actionTone,
   canNotifyOutcome,
@@ -8,11 +9,13 @@ import {
   formatCountdown,
   formatDbTargetLine,
   formatOutcomeMessage,
+  isFreshConfirmCard,
   isTerminalState,
   manualNotifyLabel,
   mountConfirmApp,
   normalizePersistedSnapshot,
   resolveManualNotifyState,
+  shouldAutoNotifyOutcome,
   shouldIgnoreToolResult,
   shouldStartCompact,
   shouldSubmitRejectOnKeydown,
@@ -124,8 +127,8 @@ describe('MCP App 确认卡片辅助逻辑', () => {
     expect(errMsg).toContain('task_status(id="op-123")')
   })
 
-  it('手动续接状态机：绝不自动发送，按 modelDelivered / modelListening / 静默时长准确切换', () => {
-    // 非终态、过期、持久化旧记录、已投递给模型、宿主无通知能力 -> 全部隐藏
+  it('续接状态机：按 modelDelivered / modelListening / 宿主能力准确判定自动续接与降级提示', () => {
+    // 非终态、过期、持久化旧记录、已投递给模型、宿主无通知能力 -> canNotifyOutcome 返回 false
     expect(canNotifyOutcome(null, true)).toBe(false)
     expect(canNotifyOutcome({ state: 'running' }, true)).toBe(false)
     expect(canNotifyOutcome({ state: 'expired' }, true)).toBe(false)
@@ -134,11 +137,36 @@ describe('MCP App 确认卡片辅助逻辑', () => {
     expect(canNotifyOutcome({ state: 'done', modelDelivered: false }, false)).toBe(false)
     expect(canNotifyOutcome({ state: 'done', modelDelivered: false }, true)).toBe(true)
 
-    // 模型正在 task_status 阻塞等待或宽限期内：静默 waiting，不展示按钮避免闪烁
+    // 自动续接守卫：默认模式（autoResume=false）绝不自动发送；仅 autoResume=true 且实时终态 + 宿主支持 + 模型未监听时返回 true
+    expect(shouldAutoNotifyOutcome({ state: 'done', modelListening: false, modelDelivered: false }, { message: true, updateModelContext: true }, false)).toBe(false)
+    expect(shouldAutoNotifyOutcome({ state: 'done', modelListening: false, modelDelivered: false }, { message: true, updateModelContext: false }, true)).toBe(true)
+    expect(shouldAutoNotifyOutcome({ state: 'rejected', modelListening: false, modelDelivered: false }, { message: false, updateModelContext: true }, true)).toBe(true)
+    expect(shouldAutoNotifyOutcome({ state: 'done', modelListening: true, modelDelivered: false }, { message: true, updateModelContext: true }, true)).toBe(false)
+    expect(shouldAutoNotifyOutcome({ state: 'done', modelListening: false, modelDelivered: true }, { message: true, updateModelContext: true }, true)).toBe(false)
+    expect(shouldAutoNotifyOutcome({ state: 'done', persisted: true }, { message: true, updateModelContext: true }, true)).toBe(false)
+    expect(shouldAutoNotifyOutcome({ state: 'expired' }, { message: true, updateModelContext: true }, true)).toBe(false)
+    expect(shouldAutoNotifyOutcome({ state: 'done', modelListening: false, modelDelivered: false }, { message: false, updateModelContext: false }, true)).toBe(false)
+
+    // 模型正在 task_status 阻塞等待或宽限期内：静默 waiting，不展示按钮或引导提示避免闪烁
     expect(
       resolveManualNotifyState({ state: 'done', modelListening: true, modelDelivered: false }, true, 30_000, 'hidden'),
     ).toBe('waiting')
+    expect(
+      resolveManualNotifyState({ state: 'done', modelListening: true, modelDelivered: false }, false, 30_000, 'hidden', true),
+    ).toBe('waiting')
     expect(manualNotifyLabel('waiting').showBtn).toBe(false)
+
+    // 宿主不支持 message / updateModelContext：默认同会话模式下保持 hidden；autoResume 模式下提示用户手动回复继续
+    expect(
+      resolveManualNotifyState({ state: 'done', modelListening: false, modelDelivered: false }, false, 0, 'hidden', false),
+    ).toBe('hidden')
+    expect(
+      resolveManualNotifyState({ state: 'done', modelListening: false, modelDelivered: false }, false, 0, 'hidden', true),
+    ).toBe('unsupported')
+    expect(manualNotifyLabel('unsupported')).toMatchObject({
+      showBtn: false,
+      hintText: '请回复「继续」让 AI 处理结果',
+    })
 
     // 模型尚未监听且未满 15s：提供低调的手动「继续对话」入口
     expect(
@@ -191,9 +219,23 @@ describe('MCP App 确认卡片辅助逻辑', () => {
       ),
     ).toBe('delivered')
     expect(manualNotifyLabel('sent')).toMatchObject({ showBtn: false, hintText: '已通知 AI', hintTone: 'ok' })
-    expect(manualNotifyLabel('context')).toMatchObject({ showBtn: false, hintText: '已附加到下条消息', hintTone: 'ok' })
+    expect(manualNotifyLabel('context')).toMatchObject({
+      showBtn: false,
+      hintText: '已附到下条消息，回复即可继续',
+      hintTone: 'ok',
+    })
     expect(manualNotifyLabel('delivered')).toMatchObject({ showBtn: false, hintText: 'AI 已读取结果', hintTone: 'ok' })
     expect(manualNotifyLabel('error')).toMatchObject({ showBtn: true, btnText: '重试通知 AI', hintTone: 'fail' })
+  })
+
+  it('识别新建卡片免同步占位窗口（createdAt 在 15 秒内且未过期）', () => {
+    const now = Date.parse('2026-12-30T10:00:10.000Z')
+    const validExp = '2026-12-30T10:05:00.000Z'
+    expect(isFreshConfirmCard({ createdAt: '2026-12-30T10:00:08.000Z', expiresAt: validExp }, now)).toBe(true)
+    expect(isFreshConfirmCard({ createdAt: new Date(now - FRESH_CARD_WINDOW_MS).toISOString(), expiresAt: validExp }, now)).toBe(true)
+    expect(isFreshConfirmCard({ createdAt: new Date(now - FRESH_CARD_WINDOW_MS - 1).toISOString(), expiresAt: validExp }, now)).toBe(false)
+    expect(isFreshConfirmCard({ createdAt: undefined, expiresAt: validExp }, now)).toBe(false)
+    expect(isFreshConfirmCard({ createdAt: '2026-12-30T10:00:09.000Z', expiresAt: '2026-12-30T09:59:59.000Z' }, now)).toBe(false)
   })
 
   it('格式化批量数据库目标行（SQL / Redis / 本机直连 / 经服务器）', () => {
@@ -703,6 +745,247 @@ describe('MCP App 确认卡片 DOM 交互回归测试', () => {
       expect(root.textContent).toContain('桌面端确认')
     } finally {
       dispose()
+    }
+  })
+
+  it('autoResume=true：新鲜卡片立即直出不闪同步态、延后开启 autoResize，点同意后自动 sendMessage 并回执 notified', async () => {
+    const root = setupFakeDom()
+    const cleanupResize = vi.fn()
+    const setupSizeChangedNotifications = vi.fn(() => cleanupResize)
+    let resolveStatus!: (v: { structuredContent: Record<string, unknown> }) => void
+    const callServerTool = vi.fn(async ({ name, arguments: args }: { name: string; arguments?: Record<string, unknown> }) => {
+      if (name === 'mcp_app_status' && !args?.notified) {
+        return await new Promise<{ structuredContent: Record<string, unknown> }>((resolve) => {
+          resolveStatus = resolve
+        })
+      }
+      if (name === 'mcp_app_decide') {
+        return { structuredContent: { state: 'done', id: 'op-auto', title: '执行命令', modelListening: false, modelDelivered: false, result: { ok: true } } }
+      }
+      return { structuredContent: { state: 'done', modelDelivered: true } }
+    })
+    const sendMessage = vi.fn<ConfirmAppClient['sendMessage']>(async () => ({}))
+    const client: ConfirmAppClient = {
+      connect: vi.fn(async () => {}),
+      getHostContext: () => undefined,
+      getHostCapabilities: () => ({ message: { text: {} } }),
+      callServerTool,
+      sendMessage,
+      updateModelContext: vi.fn(async () => ({})),
+      setupSizeChangedNotifications,
+    }
+
+    const { dispose } = mountConfirmApp(root as unknown as HTMLElement, client)
+    try {
+      await flushMicrotasks()
+      // connect 完成但尚未渲染实际卡片内容前，绝不提前上报空 DOM 尺寸（防 16px 塌陷）
+      expect(setupSizeChangedNotifications).not.toHaveBeenCalled()
+
+      const now = Date.now()
+      client.ontoolresult?.({
+        _meta: { appToken: 'tok-fresh' },
+        structuredContent: {
+          kind: 'ferry-confirm-card',
+          approvalId: 'appr-fresh',
+          opId: 'op-auto',
+          title: '执行命令（OnlineMER）',
+          action: 'exec',
+          actionLabel: '执行命令',
+          targetSummary: 'online-mer/OnlineMER',
+          reason: '测试一步渲染与自动续接',
+          desktopOnline: true,
+          autoResume: true,
+          createdAt: new Date(now).toISOString(),
+          expiresAt: new Date(now + 300_000).toISOString(),
+        },
+      })
+
+      // 未等 mcp_app_status 返回，已直接渲染出完整确认按钮（无「正在同步状态…」闪跳），且已启动 autoResize
+      expect(root.textContent).not.toContain('正在同步状态')
+      const approveBtn = collectElements(root).find((n) => n.tagName === 'BUTTON' && n.textContent === '同意执行')
+      expect(approveBtn).toBeTruthy()
+      expect(setupSizeChangedNotifications).toHaveBeenCalledTimes(1)
+
+      // 后台静默校准返回 waiting 时不做无谓重绘，原按钮引用保持不变
+      await flushMicrotasks()
+      resolveStatus({ structuredContent: { state: 'waiting' } })
+      await flushMicrotasks()
+      expect(collectElements(root).find((n) => n.tagName === 'BUTTON' && n.textContent === '同意执行')).toBe(approveBtn)
+
+      // 点击同意执行后：自动通过 sendMessage 唤醒 AI，并向服务端回执 notified=true
+      approveBtn!.dispatch('click')
+      await flushMicrotasks()
+      expect(sendMessage).toHaveBeenCalledTimes(1)
+      expect(sendMessage.mock.calls[0]?.[0].content[0]?.text).toContain('同意执行「执行命令（OnlineMER）」')
+      expect(callServerTool).toHaveBeenCalledWith({
+        name: 'mcp_app_status',
+        arguments: { approvalId: 'appr-fresh', appToken: 'tok-fresh', notified: true },
+      })
+      expect(root.textContent).toContain('已通知 AI')
+    } finally {
+      dispose()
+      expect(cleanupResize).toHaveBeenCalledTimes(1)
+    }
+  })
+
+  it('方案1防重与兼容：历史重挂载绝不自动 sendMessage；modelListening=true 时不打断；无 message 能力时展示降级引导', async () => {
+    // 1) 历史重挂载（即使 autoResume=true，hydrateFromServer 返回已拒绝也不自动发消息）
+    const root1 = setupFakeDom()
+    const send1 = vi.fn(async () => ({}))
+    const client1: ConfirmAppClient = {
+      connect: vi.fn(async () => {}),
+      getHostContext: () => undefined,
+      getHostCapabilities: () => ({ message: { text: {} } }),
+      callServerTool: vi.fn(async () => ({
+        structuredContent: { state: 'rejected', message: '已拒绝，未执行任何改动', modelListening: false, modelDelivered: false },
+      })),
+      sendMessage: send1,
+      updateModelContext: vi.fn(async () => ({})),
+    }
+    const m1 = mountConfirmApp(root1 as unknown as HTMLElement, client1)
+    try {
+      client1.ontoolresult?.({
+        _meta: { appToken: 'tok-old' },
+        structuredContent: {
+          kind: 'ferry-confirm-card',
+          approvalId: 'appr-old',
+          opId: 'op-old',
+          title: '重启 api',
+          action: 'restart',
+          actionLabel: '重启',
+          desktopOnline: true,
+          autoResume: true,
+          createdAt: new Date(Date.now() - 60_000).toISOString(),
+          expiresAt: new Date(Date.now() + 240_000).toISOString(),
+        },
+      })
+      await flushMicrotasks()
+      expect(send1).not.toHaveBeenCalled()
+      expect(collectElements(root1).find((n) => n.tagName === 'BUTTON' && n.textContent === '继续对话')).toBeTruthy()
+    } finally {
+      m1.dispose()
+    }
+
+    // 2) 默认同会话等待模式（autoResume=false）：即便 modelListening=false，点击同意后也绝不自动 sendMessage，仅保留手动「继续对话」兜底
+    const rootDefault = setupFakeDom()
+    const sendDefault = vi.fn(async () => ({}))
+    const clientDefault: ConfirmAppClient = {
+      connect: vi.fn(async () => {}),
+      getHostContext: () => undefined,
+      getHostCapabilities: () => ({ message: { text: {} } }),
+      callServerTool: vi.fn(async ({ name }) => {
+        if (name === 'mcp_app_status') return { structuredContent: { state: 'waiting' } }
+        return { structuredContent: { state: 'done', modelListening: false, modelDelivered: false } }
+      }),
+      sendMessage: sendDefault,
+      updateModelContext: vi.fn(async () => ({})),
+    }
+    const mDefault = mountConfirmApp(rootDefault as unknown as HTMLElement, clientDefault)
+    try {
+      const now = Date.now()
+      clientDefault.ontoolresult?.({
+        _meta: { appToken: 'tok-default' },
+        structuredContent: {
+          kind: 'ferry-confirm-card',
+          approvalId: 'appr-default',
+          opId: 'op-default',
+          title: '重启 api',
+          action: 'restart',
+          actionLabel: '重启',
+          desktopOnline: true,
+          autoResume: false,
+          createdAt: new Date(now).toISOString(),
+          expiresAt: new Date(now + 60_000).toISOString(),
+        },
+      })
+      await flushMicrotasks()
+      collectElements(rootDefault).find((n) => n.tagName === 'BUTTON' && n.textContent === '同意执行')!.dispatch('click')
+      await flushMicrotasks()
+      expect(sendDefault).not.toHaveBeenCalled()
+      expect(collectElements(rootDefault).find((n) => n.tagName === 'BUTTON' && n.textContent === '继续对话')).toBeTruthy()
+    } finally {
+      mDefault.dispose()
+    }
+
+    // 3) 模型仍在 task_status 阻塞监听（modelListening=true）：即使 autoResume=true 点拒绝也绝不自动 sendMessage
+    const root2 = setupFakeDom()
+    const send2 = vi.fn(async () => ({}))
+    const client2: ConfirmAppClient = {
+      connect: vi.fn(async () => {}),
+      getHostContext: () => undefined,
+      getHostCapabilities: () => ({ message: { text: {} } }),
+      callServerTool: vi.fn(async ({ name }) => {
+        if (name === 'mcp_app_status') return { structuredContent: { state: 'waiting' } }
+        return { structuredContent: { state: 'rejected', message: '已拒绝', modelListening: true, modelDelivered: false } }
+      }),
+      sendMessage: send2,
+      updateModelContext: vi.fn(async () => ({})),
+    }
+    const m2 = mountConfirmApp(root2 as unknown as HTMLElement, client2)
+    try {
+      const now = Date.now()
+      client2.ontoolresult?.({
+        _meta: { appToken: 'tok-listen' },
+        structuredContent: {
+          kind: 'ferry-confirm-card',
+          approvalId: 'appr-listen',
+          opId: 'op-listen',
+          title: '重启 api',
+          action: 'restart',
+          actionLabel: '重启',
+          desktopOnline: true,
+          autoResume: true,
+          createdAt: new Date(now).toISOString(),
+          expiresAt: new Date(now + 60_000).toISOString(),
+        },
+      })
+      await flushMicrotasks()
+      collectElements(root2).find((n) => n.tagName === 'BUTTON' && n.textContent === '拒绝')!.dispatch('click')
+      await flushMicrotasks()
+      expect(send2).not.toHaveBeenCalled()
+    } finally {
+      m2.dispose()
+    }
+
+    // 4) autoResume=true 且宿主无 message 与 updateModelContext 能力：不报错，展示清晰回复引导
+    const root3 = setupFakeDom()
+    const send3 = vi.fn(async () => ({}))
+    const client3: ConfirmAppClient = {
+      connect: vi.fn(async () => {}),
+      getHostContext: () => undefined,
+      getHostCapabilities: () => ({}),
+      callServerTool: vi.fn(async ({ name }) => {
+        if (name === 'mcp_app_status') return { structuredContent: { state: 'waiting' } }
+        return { structuredContent: { state: 'done', modelListening: false, modelDelivered: false } }
+      }),
+      sendMessage: send3,
+      updateModelContext: vi.fn(async () => ({})),
+    }
+    const m3 = mountConfirmApp(root3 as unknown as HTMLElement, client3)
+    try {
+      const now = Date.now()
+      client3.ontoolresult?.({
+        _meta: { appToken: 'tok-nocap' },
+        structuredContent: {
+          kind: 'ferry-confirm-card',
+          approvalId: 'appr-nocap',
+          opId: 'op-nocap',
+          title: '部署 api',
+          action: 'deploy',
+          actionLabel: '部署',
+          desktopOnline: true,
+          autoResume: true,
+          createdAt: new Date(now).toISOString(),
+          expiresAt: new Date(now + 60_000).toISOString(),
+        },
+      })
+      await flushMicrotasks()
+      collectElements(root3).find((n) => n.tagName === 'BUTTON' && n.textContent === '同意执行')!.dispatch('click')
+      await flushMicrotasks()
+      expect(send3).not.toHaveBeenCalled()
+      expect(root3.textContent).toContain('请回复「继续」让 AI 处理结果')
+    } finally {
+      m3.dispose()
     }
   })
 })

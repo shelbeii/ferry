@@ -30,11 +30,12 @@ const css = `
 * { box-sizing: border-box; }
 html, body {
   overflow-x: hidden;
+  background: transparent;
 }
 body {
   margin: 0;
-  padding: 8px;
-  background: var(--color-background-primary, transparent);
+  padding: 0;
+  background: transparent;
   color: var(--color-text-primary, #1f2328);
   font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
   font-size: 13px;
@@ -307,7 +308,7 @@ const html = `<!doctype html>
 <style>${css.trim()}</style>
 </head>
 <body>
-<div id="app"></div>
+<div id="app"><div class="card compact"><div class="compact-row"><span class="badge primary">Ferry</span><span class="compact-title muted">正在准备确认卡片…</span></div></div></div>
 <script>${js}</script>
 </body>
 </html>

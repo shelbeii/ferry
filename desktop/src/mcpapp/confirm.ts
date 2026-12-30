@@ -42,6 +42,8 @@ export interface ConfirmCardData {
   reason?: string
   client?: string
   desktopOnline: boolean
+  autoResume?: boolean
+  createdAt?: string
   expiresAt: string
 }
 
@@ -77,22 +79,46 @@ export type ManualNotifyState =
   | 'sent'
   | 'context'
   | 'delivered'
+  | 'unsupported'
   | 'error'
 
+export interface HostNotifyCapabilities {
+  message: boolean
+  updateModelContext: boolean
+}
+
+/** 新建卡片免同步占位窗口：创建 15 秒内且未过期的卡片收到 tool-result 后直接一步渲染完整表单，同时后台静默校准服务端状态。 */
+export const FRESH_CARD_WINDOW_MS = 15_000
 /** AI 未通过 task_status 读取终态结果达到此时长后，在卡片上高亮提示用户可手动通知 AI 继续。 */
 export const UNLISTENED_HINT_DELAY_MS = 15_000
 /** 终态后静默回查服务端 modelDelivered/modelListening 的间隔。 */
 export const DELIVERY_WATCH_INTERVAL_MS = 2_000
 /** 终态静默观察的最长持续时间（超过后停止后台轮询，保留手动按钮供用户按需触发）。 */
 export const DELIVERY_WATCH_MAX_MS = 60_000
-/** 手动通知消息中内联结果 JSON 的最大长度；超过时仅附精简摘要并引导模型调用 task_status 取完整结果。 */
+/** 续接消息中内联结果 JSON 的最大长度；超过时仅附精简摘要并引导模型调用 task_status 取完整结果。 */
 export const OUTCOME_INLINE_RESULT_LIMIT = 400
 
-export function canNotifyOutcome(snap: OpSnapshot | null, hostCanNotify: boolean): boolean {
-  if (!snap || !hostCanNotify) return false
+export function needsModelContinuation(snap: OpSnapshot | null): boolean {
+  if (!snap) return false
   if (!isTerminalState(snap.state) || snap.state === 'expired') return false
   if (snap.persisted || snap.modelDelivered) return false
   return true
+}
+
+export function canNotifyOutcome(snap: OpSnapshot | null, hostCanNotify: boolean): boolean {
+  return hostCanNotify && needsModelContinuation(snap)
+}
+
+/** 仅在开启「结束后自动续接」模式、卡片实时流转进入终态（非历史重挂载）、宿主具备消息/上下文能力且模型未在 task_status 监听时自动续接。 */
+export function shouldAutoNotifyOutcome(
+  snap: OpSnapshot | null,
+  caps: HostNotifyCapabilities,
+  autoResume = false,
+): boolean {
+  if (!autoResume) return false
+  if (!caps.message && !caps.updateModelContext) return false
+  if (!needsModelContinuation(snap)) return false
+  return !snap?.modelListening
 }
 
 export function resolveManualNotifyState(
@@ -100,16 +126,20 @@ export function resolveManualNotifyState(
   hostCanNotify: boolean,
   unlistenedElapsedMs: number,
   current: ManualNotifyState,
+  autoResume = false,
 ): ManualNotifyState {
   if (current === 'sending' || current === 'sent' || current === 'context' || current === 'delivered') {
     return current
   }
-  if (!canNotifyOutcome(snap, hostCanNotify)) {
+  if (!needsModelContinuation(snap)) {
     return 'hidden'
   }
-  // 模型正在 task_status 阻塞等待或处于两轮轮询宽限期内：静默观察，不展示催促按钮避免误触
+  // 模型正在 task_status 阻塞等待或处于两轮轮询宽限期内：静默观察，不展示催促或引导提示避免误触
   if (snap?.modelListening) {
     return 'waiting'
+  }
+  if (!hostCanNotify) {
+    return autoResume ? 'unsupported' : 'hidden'
   }
   if (current === 'error') {
     return 'error'
@@ -140,14 +170,14 @@ export function manualNotifyLabel(state: ManualNotifyState): ManualNotifyPresent
         disabled: false,
       }
     case 'sending':
-      return { showBtn: true, btnText: '正在发送…', hintText: '', hintTone: '', highlighted: false, disabled: true }
+      return { showBtn: false, btnText: '', hintText: '正在通知 AI…', hintTone: '', highlighted: false, disabled: true }
     case 'sent':
       return { showBtn: false, btnText: '', hintText: '已通知 AI', hintTone: 'ok', highlighted: false, disabled: false }
     case 'context':
       return {
         showBtn: false,
         btnText: '',
-        hintText: '已附加到下条消息',
+        hintText: '已附到下条消息，回复即可继续',
         hintTone: 'ok',
         highlighted: false,
         disabled: false,
@@ -158,6 +188,15 @@ export function manualNotifyLabel(state: ManualNotifyState): ManualNotifyPresent
         btnText: '',
         hintText: 'AI 已读取结果',
         hintTone: 'ok',
+        highlighted: false,
+        disabled: false,
+      }
+    case 'unsupported':
+      return {
+        showBtn: false,
+        btnText: '',
+        hintText: '请回复「继续」让 AI 处理结果',
+        hintTone: '',
         highlighted: false,
         disabled: false,
       }
@@ -356,6 +395,18 @@ export function formatCountdown(expiresAt: string, nowMs = Date.now()): { text: 
   }
 }
 
+export function isFreshConfirmCard(
+  card: Pick<ConfirmCardData, 'createdAt' | 'expiresAt'>,
+  nowMs = Date.now(),
+): boolean {
+  if (formatCountdown(card.expiresAt, nowMs).expired) return false
+  if (!card.createdAt) return false
+  const createdMs = Date.parse(card.createdAt)
+  if (!Number.isFinite(createdMs)) return false
+  const ageMs = nowMs - createdMs
+  return ageMs >= -5_000 && ageMs <= FRESH_CARD_WINDOW_MS
+}
+
 export function classifyCodeLine(line: string): 'add' | 'del' | 'hunk' | '' {
   if (line.startsWith('+ ') || (line.startsWith('+') && !line.startsWith('+++'))) return 'add'
   if (line.startsWith('- ') || (line.startsWith('-') && !line.startsWith('---'))) return 'del'
@@ -480,6 +531,7 @@ export interface ConfirmAppClient {
   }>
   sendMessage(params: { role: 'user'; content: { type: 'text'; text: string }[] }): Promise<{ isError?: boolean }>
   updateModelContext(params: { content: { type: 'text'; text: string }[] }): Promise<unknown>
+  setupSizeChangedNotifications?: () => () => void
   onhostcontextchanged?: (ctx: McpUiHostContext) => void
   ontoolinput?: (params: unknown) => void
   ontoolcancelled?: (params: unknown) => void
@@ -498,6 +550,7 @@ export function mountConfirmApp(root: HTMLElement, app: ConfirmAppClient): { dis
   let busy = false
   let cancelling = false
   let notifyState: ManualNotifyState = 'hidden'
+  let autoNotified = false
   let unlistenedSince = 0
   let showRejectReason = false
   let rejectReason = ''
@@ -506,6 +559,9 @@ export function mountConfirmApp(root: HTMLElement, app: ConfirmAppClient): { dis
 
   let syncSeq = 0
   let lastRenderedSig = ''
+  let connected = false
+  let hasRenderedView = false
+  let cleanupResize: (() => void) | undefined
   let countdownTimer: number | undefined
   let pollTimer: number | undefined
   let deliveryWatchTimer: number | undefined
@@ -514,6 +570,16 @@ export function mountConfirmApp(root: HTMLElement, app: ConfirmAppClient): { dis
   // 局部更新引用：倒计时与运行中轮询只更新文字节点，不整树 replaceChildren，彻底消除 1Hz/1.5Hz 闪烁
   let countdownEl: HTMLElement | null = null
   let runningRefs: RunningDomRefs | null = null
+
+  function maybeStartAutoResize() {
+    if (cleanupResize || !connected || !hasRenderedView) return
+    cleanupResize = app.setupSizeChangedNotifications?.()
+  }
+
+  function markRendered() {
+    hasRenderedView = true
+    maybeStartAutoResize()
+  }
 
   function clearCountdown() {
     if (countdownTimer !== undefined) {
@@ -553,6 +619,7 @@ export function mountConfirmApp(root: HTMLElement, app: ConfirmAppClient): { dis
         ]),
       ]),
     )
+    markRendered()
   }
 
   function renderSyncingCard(c: ConfirmCardData) {
@@ -567,6 +634,7 @@ export function mountConfirmApp(root: HTMLElement, app: ConfirmAppClient): { dis
         ]),
       ]),
     )
+    markRendered()
   }
 
   function renderGenericResult(data: Record<string, unknown>, isError?: boolean) {
@@ -589,6 +657,7 @@ export function mountConfirmApp(root: HTMLElement, app: ConfirmAppClient): { dis
         el('pre', { class: 'code-pre compact' }, [body]),
       ]),
     )
+    markRendered()
   }
 
   async function fetchServerStatus(currentCard: ConfirmCardData): Promise<OpSnapshot | null> {
@@ -602,13 +671,33 @@ export function mountConfirmApp(root: HTMLElement, app: ConfirmAppClient): { dis
     return data
   }
 
-  function hostCanNotify(): boolean {
+  async function ackModelNotified(currentCard: ConfirmCardData): Promise<void> {
+    if (!currentCard.appToken?.trim()) return
+    try {
+      await app.callServerTool({
+        name: 'mcp_app_status',
+        arguments: { approvalId: currentCard.approvalId, appToken: currentCard.appToken, notified: true },
+      })
+    } catch {
+      // 忽略回执失败，不影响已发出的续接消息
+    }
+  }
+
+  function getHostNotifyCapabilities(): HostNotifyCapabilities {
     try {
       const caps = app.getHostCapabilities()
-      return !!(caps?.message || caps?.updateModelContext)
+      return {
+        message: !!caps?.message,
+        updateModelContext: !!caps?.updateModelContext,
+      }
     } catch {
-      return false
+      return { message: false, updateModelContext: false }
     }
+  }
+
+  function hostCanNotify(): boolean {
+    const caps = getHostNotifyCapabilities()
+    return caps.message || caps.updateModelContext
   }
 
   async function sendOutcomeToModel(
@@ -617,8 +706,8 @@ export function mountConfirmApp(root: HTMLElement, app: ConfirmAppClient): { dis
   ): Promise<'sent' | 'context' | 'error'> {
     if (snap.state === 'expired') return 'error'
     const text = formatOutcomeMessage(currentCard, snap)
-    const caps = app.getHostCapabilities()
-    if (caps?.message) {
+    const caps = getHostNotifyCapabilities()
+    if (caps.message) {
       try {
         const res = await app.sendMessage({ role: 'user', content: [{ type: 'text', text }] })
         if (!res?.isError) return 'sent'
@@ -626,7 +715,7 @@ export function mountConfirmApp(root: HTMLElement, app: ConfirmAppClient): { dis
         // 宿主发送消息失败时尝试降级到 updateModelContext
       }
     }
-    if (caps?.updateModelContext) {
+    if (caps.updateModelContext) {
       try {
         await app.updateModelContext({ content: [{ type: 'text', text }] })
         return 'context'
@@ -647,10 +736,10 @@ export function mountConfirmApp(root: HTMLElement, app: ConfirmAppClient): { dis
       unlistenedSince = 0
     }
     const elapsed = unlistenedSince > 0 ? now - unlistenedSince : 0
-    const next = resolveManualNotifyState(snap, canHost, elapsed, notifyState)
+    const next = resolveManualNotifyState(snap, canHost, elapsed, notifyState, !!currentCard.autoResume)
     const changed = next !== notifyState
     notifyState = next
-    const shouldWatch = next === 'waiting' || next === 'ready' || next === 'highlighted'
+    const shouldWatch = next === 'waiting' || next === 'ready' || next === 'highlighted' || next === 'unsupported'
     if (shouldWatch) {
       if (deliveryWatchTimer === undefined && deliveryWatchStartedAt === 0) {
         startDeliveryWatch(currentCard)
@@ -701,12 +790,42 @@ export function mountConfirmApp(root: HTMLElement, app: ConfirmAppClient): { dis
     }
   }
 
-  function enterTerminalState(currentCard: ConfirmCardData, data: OpSnapshot) {
+  async function autoNotifyModel(currentCard: ConfirmCardData) {
+    if (card !== currentCard || !snapshot || !isTerminalState(snapshot.state)) return
+    clearDeliveryWatch()
+    notifyState = 'sending'
+    renderCard()
+    try {
+      const outcome = await sendOutcomeToModel(currentCard, snapshot)
+      if (card !== currentCard) return
+      notifyState = outcome
+      if (outcome === 'sent') {
+        snapshot = { ...snapshot, modelDelivered: true }
+        void ackModelNotified(currentCard)
+      }
+      renderCard()
+    } catch {
+      if (card !== currentCard) return
+      notifyState = 'error'
+      renderCard()
+    }
+  }
+
+  function enterTerminalState(currentCard: ConfirmCardData, data: OpSnapshot, autoNotify = false) {
     clearPoll()
     clearCountdown()
     snapshot = data
     lastRenderedSig = snapshotSignature(data)
     detailsExpanded = !shouldStartCompact(data.state)
+    if (
+      autoNotify &&
+      !autoNotified &&
+      shouldAutoNotifyOutcome(data, getHostNotifyCapabilities(), !!currentCard.autoResume)
+    ) {
+      autoNotified = true
+      void autoNotifyModel(currentCard)
+      return
+    }
     updateNotifyState(currentCard, data)
     renderCard()
   }
@@ -740,6 +859,10 @@ export function mountConfirmApp(root: HTMLElement, app: ConfirmAppClient): { dis
       const outcome = await sendOutcomeToModel(currentCard, snapshot)
       if (card !== currentCard) return
       notifyState = outcome
+      if (outcome === 'sent') {
+        snapshot = { ...snapshot, modelDelivered: true }
+        void ackModelNotified(currentCard)
+      }
       renderCard()
     } catch {
       if (card !== currentCard) return
@@ -838,14 +961,18 @@ export function mountConfirmApp(root: HTMLElement, app: ConfirmAppClient): { dis
         return
       }
       if (isTerminalState(data.state)) {
-        enterTerminalState(currentCard, data)
+        enterTerminalState(currentCard, data, true)
       }
     } catch {
       // 单次轮询失败时等待下一次
     }
   }
 
-  function applyAuthoritativeSnapshot(currentCard: ConfirmCardData, raw: OpSnapshot) {
+  function applyAuthoritativeSnapshot(
+    currentCard: ConfirmCardData,
+    raw: OpSnapshot,
+    opts?: { autoNotify?: boolean },
+  ) {
     if (card !== currentCard) return
     syncing = false
     const data = normalizePersistedSnapshot(raw)
@@ -876,10 +1003,10 @@ export function mountConfirmApp(root: HTMLElement, app: ConfirmAppClient): { dis
       return
     }
 
-    enterTerminalState(currentCard, data)
+    enterTerminalState(currentCard, data, !!opts?.autoNotify)
   }
 
-  async function hydrateFromServer(currentCard: ConfirmCardData, seq: number) {
+  async function hydrateFromServer(currentCard: ConfirmCardData, seq: number, silent = false) {
     if (!currentCard.appToken?.trim()) {
       syncing = false
       snapshot = null
@@ -888,14 +1015,24 @@ export function mountConfirmApp(root: HTMLElement, app: ConfirmAppClient): { dis
     }
     try {
       await connectPromise
+      if (seq !== syncSeq || card !== currentCard) return
       const latest = await fetchServerStatus(currentCard)
       if (seq !== syncSeq || card !== currentCard) return
       if (latest) {
-        applyAuthoritativeSnapshot(currentCard, latest)
+        if (silent && latest.state === 'waiting') {
+          if (formatCountdown(currentCard.expiresAt).expired) {
+            applyAuthoritativeSnapshot(currentCard, latest, { autoNotify: false })
+          }
+          return
+        }
+        applyAuthoritativeSnapshot(currentCard, latest, { autoNotify: false })
         return
       }
     } catch {
       if (seq !== syncSeq || card !== currentCard) return
+    }
+    if (silent) {
+      return
     }
     // 服务端暂不可达时，按本地过期时间降级展示（未过期才显示交互按钮）
     syncing = false
@@ -915,7 +1052,8 @@ export function mountConfirmApp(root: HTMLElement, app: ConfirmAppClient): { dis
   async function decide(decision: 'approve' | 'reject') {
     if (!card || !card.appToken?.trim() || busy || syncing) return
     const currentCard = card
-    // 提交审批期间暂停本地过期倒计时，避免临近 5 分钟边界时短暂误显为已过期
+    // 取消可能仍在途的后台静默校准，并暂停本地过期倒计时，避免临近 5 分钟边界时短暂误显为已过期
+    syncSeq++
     clearCountdown()
     busy = true
     renderCard()
@@ -940,7 +1078,7 @@ export function mountConfirmApp(root: HTMLElement, app: ConfirmAppClient): { dis
         if (card !== currentCard) return
         if (latest && latest.state !== 'waiting') {
           busy = false
-          applyAuthoritativeSnapshot(currentCard, latest)
+          applyAuthoritativeSnapshot(currentCard, latest, { autoNotify: false })
           return
         }
       }
@@ -953,19 +1091,20 @@ export function mountConfirmApp(root: HTMLElement, app: ConfirmAppClient): { dis
             error: '未收到服务端响应',
           }
       busy = false
-      applyAuthoritativeSnapshot(currentCard, resolved)
+      applyAuthoritativeSnapshot(currentCard, resolved, { autoNotify: !res?.isError })
     } catch (e) {
       if (card !== currentCard) return
       const latest = await fetchServerStatus(currentCard).catch(() => null)
       if (card !== currentCard) return
       busy = false
       if (latest && latest.state !== 'waiting') {
-        applyAuthoritativeSnapshot(currentCard, latest)
+        applyAuthoritativeSnapshot(currentCard, latest, { autoNotify: false })
         return
       }
       applyAuthoritativeSnapshot(
         currentCard,
         { state: 'error', error: e instanceof Error ? e.message : String(e) },
+        { autoNotify: false },
       )
     }
   }
@@ -1014,7 +1153,7 @@ export function mountConfirmApp(root: HTMLElement, app: ConfirmAppClient): { dis
       cancelling = false
       if (card === currentCard) {
         if (snapshot && isTerminalState(snapshot.state)) {
-          enterTerminalState(currentCard, snapshot)
+          enterTerminalState(currentCard, snapshot, true)
         } else if (snapshot && !updateRunningDomInPlace(snapshot)) {
           renderCard()
         }
@@ -1064,6 +1203,7 @@ export function mountConfirmApp(root: HTMLElement, app: ConfirmAppClient): { dis
     actionNodes.push(expandBtn)
     rowChildren.push(el('div', { class: 'compact-actions' }, actionNodes))
     root!.replaceChildren(el('div', { class: 'card compact' }, [el('div', { class: 'compact-row' }, rowChildren)]))
+    markRendered()
   }
 
   function renderCard() {
@@ -1341,6 +1481,7 @@ export function mountConfirmApp(root: HTMLElement, app: ConfirmAppClient): { dis
     }
 
     root!.replaceChildren(el('div', { class: 'card' }, bodyNodes))
+    markRendered()
   }
 
   app.onhostcontextchanged = (ctx) => applyContext(ctx)
@@ -1373,6 +1514,7 @@ export function mountConfirmApp(root: HTMLElement, app: ConfirmAppClient): { dis
       busy = false
       cancelling = false
       notifyState = 'hidden'
+      autoNotified = false
       unlistenedSince = 0
       deliveryWatchStartedAt = 0
       showRejectReason = false
@@ -1385,9 +1527,16 @@ export function mountConfirmApp(root: HTMLElement, app: ConfirmAppClient): { dis
         renderCard()
         return
       }
+      if (isFreshConfirmCard(nextCard)) {
+        syncing = false
+        renderCard()
+        startCountdown(nextCard)
+        void hydrateFromServer(nextCard, seq, true)
+        return
+      }
       syncing = true
       renderSyncingCard(nextCard)
-      void hydrateFromServer(nextCard, seq)
+      void hydrateFromServer(nextCard, seq, false)
       return
     }
     card = null
@@ -1403,13 +1552,17 @@ export function mountConfirmApp(root: HTMLElement, app: ConfirmAppClient): { dis
   const connectPromise = app
     .connect()
     .then(() => {
+      connected = true
       applyContext(app.getHostContext())
+      maybeStartAutoResize()
     })
     .catch(() => undefined)
 
   return {
     dispose: () => {
       clearTimers()
+      cleanupResize?.()
+      cleanupResize = undefined
     },
   }
 }
@@ -1417,7 +1570,7 @@ export function mountConfirmApp(root: HTMLElement, app: ConfirmAppClient): { dis
 function mount() {
   const root = document.getElementById('app')
   if (!root) return
-  const app = new App({ name: 'ferry-confirm', version: '1.0.0' }, {})
+  const app = new App({ name: 'ferry-confirm', version: '1.0.0' }, {}, { autoResize: false })
   mountConfirmApp(root, app as unknown as ConfirmAppClient)
 }
 
