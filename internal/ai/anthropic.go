@@ -138,9 +138,17 @@ func (p *anthropicProvider) Step(ctx context.Context, system string, msgs []Mess
 			tc := ToolCall{ID: v.ID, Name: v.Name, Input: json.RawMessage(raw)}
 			if raw == "" {
 				tc.Input = json.RawMessage("{}")
+				out.Raw = nil
 			} else if !json.Valid(tc.Input) {
+				safe := Redact(MaskSecretsJSON(convIDFromContext(ctx), raw))
 				tc.Input = json.RawMessage("{}")
-				tc.ParseError = "参数 JSON 不完整：" + Clip(raw, 200)
+				tc.ParseError = "参数 JSON 不完整：" + Clip(safe, 200)
+				out.Raw = nil
+			} else if !isJSONObject(tc.Input) {
+				safe := Redact(MaskSecretsJSON(convIDFromContext(ctx), raw))
+				tc.Input = json.RawMessage("{}")
+				tc.ParseError = "工具参数必须是 JSON 对象：" + Clip(safe, 200)
+				out.Raw = nil
 			}
 			out.Calls = append(out.Calls, tc)
 		}
@@ -159,19 +167,31 @@ func (p *anthropicProvider) Step(ctx context.Context, system string, msgs []Mess
 			if last.ParseError == "" {
 				last.ParseError = "模型输出达到单次最大长度限制，工具参数可能被截断"
 			}
+			out.Raw = nil
 		}
 	}
 	return out, nil
 }
 
 // anthropicMessages 对话 → Anthropic 的消息。模型自己的回复用原始内容带回（思考内容要原样保留）；
-// 连续的工具结果合成一条 user 消息。用户附的图片放在文字前面；images 为 false（模型看不了图片）时换成一句说明。
+// 连续的工具结果与相邻 user 消息合并以严格维持 user/assistant 交替角色；用户附的图片放在文字前面；
+// images 为 false（模型看不了图片）时换成一句说明；tool_use.input 始终保证为合法 JSON 对象。
 func anthropicMessages(msgs []Message, model string, images bool) []anthropic.BetaMessageParam {
 	var out []anthropic.BetaMessageParam
 	var results []anthropic.BetaContentBlockParamUnion
+	appendUser := func(blocks ...anthropic.BetaContentBlockParamUnion) {
+		if len(blocks) == 0 {
+			return
+		}
+		if len(out) > 0 && out[len(out)-1].Role == anthropic.BetaMessageParamRoleUser {
+			out[len(out)-1].Content = append(out[len(out)-1].Content, blocks...)
+			return
+		}
+		out = append(out, anthropic.NewBetaUserMessage(blocks...))
+	}
 	flush := func() {
 		if len(results) > 0 {
-			out = append(out, anthropic.NewBetaUserMessage(results...))
+			appendUser(results...)
 			results = nil
 		}
 	}
@@ -198,12 +218,12 @@ func anthropicMessages(msgs []Message, model string, images bool) []anthropic.Be
 			if text != "" || len(blocks) == 0 {
 				blocks = append(blocks, anthropic.NewBetaTextBlock(text))
 			}
-			out = append(out, anthropic.NewBetaUserMessage(blocks...))
+			appendUser(blocks...)
 		case "assistant":
 			flush()
-			if m.Provider == Anthropic && len(m.Raw) > 0 && (m.Model == "" || m.Model == model) {
+			if m.Provider == Anthropic && len(m.Raw) > 0 && (m.Model == "" || m.Model == model) && !hasToolCallParseError(m.Calls) {
 				var bm anthropic.BetaMessage
-				if json.Unmarshal(m.Raw, &bm) == nil {
+				if json.Unmarshal(m.Raw, &bm) == nil && len(bm.Content) > 0 && betaMessageToolInputsValid(&bm) {
 					out = append(out, bm.ToParam())
 					continue
 				}
@@ -213,13 +233,16 @@ func anthropicMessages(msgs []Message, model string, images bool) []anthropic.Be
 				blocks = append(blocks, anthropic.NewBetaTextBlock(m.Text))
 			}
 			for _, c := range m.Calls {
-				var in any
-				json.Unmarshal(c.Input, &in)
+				var in map[string]any
+				if err := json.Unmarshal(c.Input, &in); err != nil || in == nil {
+					in = map[string]any{}
+				}
 				blocks = append(blocks, anthropic.NewBetaToolUseBlock(c.ID, in, c.Name))
 			}
-			if len(blocks) > 0 {
-				out = append(out, anthropic.BetaMessageParam{Role: anthropic.BetaMessageParamRoleAssistant, Content: blocks})
+			if len(blocks) == 0 {
+				blocks = append(blocks, anthropic.NewBetaTextBlock("（无回复内容）"))
 			}
+			out = append(out, anthropic.BetaMessageParam{Role: anthropic.BetaMessageParamRoleAssistant, Content: blocks})
 		}
 	}
 	flush()
@@ -240,6 +263,39 @@ func anthropicMessages(msgs []Message, model string, images bool) []anthropic.Be
 		}
 	}
 	return out
+}
+
+// hasToolCallParseError 判断消息里的工具调用是否存在解析/截断错误，避免把不可回放的 Raw 原样发回服务端。
+func hasToolCallParseError(calls []ToolCall) bool {
+	for _, c := range calls {
+		if c.ParseError != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// betaMessageToolInputsValid 纵深校验 BetaMessage 内所有 tool_use 块的 input 均为合法 JSON 对象，
+// 防止旧历史或异常代理响应中的非对象/空 input 经 bm.ToParam() 绕过兜底逻辑触发 HTTP 400。
+func betaMessageToolInputsValid(bm *anthropic.BetaMessage) bool {
+	for _, b := range bm.Content {
+		if v, ok := b.AsAny().(anthropic.BetaToolUseBlock); ok {
+			raw := strings.TrimSpace(v.JSON.Input.Raw())
+			if raw == "" || !json.Valid([]byte(raw)) || !isJSONObject([]byte(raw)) {
+				return false
+			}
+			if _, ok := v.Input.(map[string]any); !ok {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// isJSONObject 检查 JSON 字节切片的顶层值是否为合法 JSON 对象（拒绝数组、原始值与 null）。
+func isJSONObject(b []byte) bool {
+	var obj map[string]json.RawMessage
+	return json.Unmarshal(b, &obj) == nil && obj != nil
 }
 
 func shortBody(s string) string {

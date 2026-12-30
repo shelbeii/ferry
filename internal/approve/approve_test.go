@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -492,4 +494,908 @@ func TestExtendPendingAndLegacyCompatibility(t *testing.T) {
 		t.Fatalf("旧客户端应直接收到 Decision 而不应收到 ExtendedUntil：err=%v msg=%+v", err, lm)
 	}
 	<-gone
+}
+
+func TestRunPendingRaceTimeoutVsDecide(t *testing.T) {
+	t.Run("DecideApproveWinsAtTimeoutBoundary", func(t *testing.T) {
+		oldTimeout, oldMax := waitTimeoutNs.Swap(int64(40*time.Millisecond)), maxWaitTimeoutNs.Swap(int64(400*time.Millisecond))
+		t.Cleanup(func() {
+			waitTimeoutNs.Store(oldTimeout)
+			maxWaitTimeoutNs.Store(oldMax)
+		})
+
+		file := filepath.Join(t.TempDir(), "mcp", "approver.json")
+		h := NewHub(file)
+		timeoutHit := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		h.testBeforeWaitCommit = func(event, id string) {
+			if event == "timeout" && id == "race-approve" {
+				once.Do(func() {
+					close(timeoutHit)
+					<-release
+				})
+			}
+		}
+
+		reqs := make(chan Request, 4)
+		gone := make(chan map[string]any, 4)
+		cancels := make(chan string, 4)
+		unsub, err := h.Subscribe(func(kind string, v any) {
+			switch kind {
+			case "request":
+				reqs <- v.(Request)
+			case "gone":
+				gone <- v.(map[string]any)
+			case "cancel":
+				cancels <- v.(map[string]any)["id"].(string)
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unsub()
+
+		res := ask(context.Background(), file, Request{ID: "race-approve", Session: "s-race", Action: "deploy", Target: "test"})
+		<-reqs
+		select {
+		case <-timeoutHit:
+		case <-time.After(2 * time.Second):
+			t.Fatal("未进入 timeout 竞态窗口")
+		}
+
+		// 在 timer.C 已触发但 runPending 尚未加锁的窗口内，DecideWithBlock 抢先批准
+		if err := h.DecideWithBlock("race-approve", Decision{Approve: true, Note: "桌面同意"}, false); err != nil {
+			t.Fatalf("DecideWithBlock 应胜出返回 nil：%v", err)
+		}
+		close(release)
+
+		// 释放 runPending 后，Progress / CancelRunning / Done 必须继续完整生效，不能被超时分支误删 h.running
+		h.Progress("race-approve", "step-1")
+		if !h.CancelRunning("race-approve", "s-race") {
+			t.Fatal("h.running 不应被超时分支误删，CancelRunning 应返回 true")
+		}
+		select {
+		case cid := <-cancels:
+			if cid != "race-approve" {
+				t.Fatalf("cancel 事件 ID 不对：%q", cid)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("未收到 cancel 事件")
+		}
+		h.Done("race-approve", Outcome{OK: true, Data: json.RawMessage(`{"ok":true}`)})
+
+		select {
+		case out := <-res:
+			if out.err != nil || !out.d.Approve || out.d.Note != "桌面同意" || out.o == nil || !out.o.OK {
+				t.Fatalf("客户端应收到胜出的同意决策与执行结果：%+v %+v", out, out.o)
+			}
+			if len(out.log) != 1 || out.log[0] != "step-1" {
+				t.Fatalf("Progress 进展丢失：%v", out.log)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("等待 Ask 返回超时")
+		}
+
+		select {
+		case ev := <-gone:
+			t.Fatalf("已批准的请求不应收到 gone 事件：%+v", ev)
+		default:
+		}
+	})
+
+	t.Run("DecideRejectWinsAtTimeoutBoundary", func(t *testing.T) {
+		oldTimeout, oldMax := waitTimeoutNs.Swap(int64(40*time.Millisecond)), maxWaitTimeoutNs.Swap(int64(400*time.Millisecond))
+		t.Cleanup(func() {
+			waitTimeoutNs.Store(oldTimeout)
+			maxWaitTimeoutNs.Store(oldMax)
+		})
+
+		file := filepath.Join(t.TempDir(), "mcp", "approver.json")
+		h := NewHub(file)
+		timeoutHit := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		h.testBeforeWaitCommit = func(event, id string) {
+			if event == "timeout" && id == "race-reject" {
+				once.Do(func() {
+					close(timeoutHit)
+					<-release
+				})
+			}
+		}
+
+		reqs := make(chan Request, 4)
+		gone := make(chan map[string]any, 4)
+		unsub, err := h.Subscribe(func(kind string, v any) {
+			switch kind {
+			case "request":
+				reqs <- v.(Request)
+			case "gone":
+				gone <- v.(map[string]any)
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unsub()
+
+		res := ask(context.Background(), file, Request{ID: "race-reject", Session: "s-race", Action: "stop", Target: "test"})
+		<-reqs
+		select {
+		case <-timeoutHit:
+		case <-time.After(2 * time.Second):
+			t.Fatal("未进入 timeout 竞态窗口")
+		}
+
+		if err := h.DecideWithBlock("race-reject", Decision{Approve: false, Note: "用户手动拒绝"}, false); err != nil {
+			t.Fatalf("DecideWithBlock 拒绝应成功：%v", err)
+		}
+		close(release)
+
+		out := <-res
+		if out.err != nil || out.d.Approve || out.d.Note != "用户手动拒绝" {
+			t.Fatalf("客户端应收到用户权威拒绝理由而非超时理由：%+v", out)
+		}
+		select {
+		case ev := <-gone:
+			if ev["id"] != "race-reject" || ev["note"] != "用户手动拒绝" {
+				t.Fatalf("gone 事件应携带用户拒绝理由：%+v", ev)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("未收到 gone 事件")
+		}
+	})
+
+	t.Run("TimeoutWinsBlocksLateDecide", func(t *testing.T) {
+		oldTimeout, oldMax := waitTimeoutNs.Swap(int64(30*time.Millisecond)), maxWaitTimeoutNs.Swap(int64(200*time.Millisecond))
+		t.Cleanup(func() {
+			waitTimeoutNs.Store(oldTimeout)
+			maxWaitTimeoutNs.Store(oldMax)
+		})
+
+		file := filepath.Join(t.TempDir(), "mcp", "approver.json")
+		h := NewHub(file)
+		reqs := make(chan Request, 4)
+		gone := make(chan map[string]any, 4)
+		unsub, err := h.Subscribe(func(kind string, v any) {
+			switch kind {
+			case "request":
+				reqs <- v.(Request)
+			case "gone":
+				gone <- v.(map[string]any)
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unsub()
+
+		res := ask(context.Background(), file, Request{ID: "race-timeout", Session: "s-race", Action: "deploy", Target: "test"})
+		<-reqs
+		select {
+		case ev := <-gone:
+			if ev["id"] != "race-timeout" {
+				t.Fatalf("gone ID 不对：%+v", ev)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("请求未按预期超时")
+		}
+
+		if err := h.DecideWithBlock("race-timeout", Decision{Approve: true}, false); err == nil {
+			t.Fatal("已超时的请求不能再被 DecideWithBlock 同意")
+		}
+		out := <-res
+		if out.err != nil || out.d.Approve {
+			t.Fatalf("超时后客户端应收到拒绝：%+v", out)
+		}
+	})
+}
+
+func TestRunPendingRaceGoneVsDecide(t *testing.T) {
+	t.Run("DecideApproveWinsAtGoneBoundary", func(t *testing.T) {
+		file := filepath.Join(t.TempDir(), "mcp", "approver.json")
+		h := NewHub(file)
+		goneHit := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		h.testBeforeWaitCommit = func(event, id string) {
+			if event == "gone" && id == "race-gone" {
+				once.Do(func() {
+					close(goneHit)
+					<-release
+				})
+			}
+		}
+
+		reqs := make(chan Request, 4)
+		gone := make(chan map[string]any, 4)
+		unsub, err := h.Subscribe(func(kind string, v any) {
+			switch kind {
+			case "request":
+				reqs <- v.(Request)
+			case "gone":
+				gone <- v.(map[string]any)
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unsub()
+
+		cctx, cancel := context.WithCancel(context.Background())
+		res := ask(cctx, file, Request{ID: "race-gone", Session: "s-gone", Action: "restart", Target: "test"})
+		<-reqs
+		cancel()
+		select {
+		case <-goneHit:
+		case <-time.After(2 * time.Second):
+			t.Fatal("未进入 gone 竞态窗口")
+		}
+
+		if err := h.DecideWithBlock("race-gone", Decision{Approve: true}, false); err != nil {
+			t.Fatalf("DecideWithBlock 应胜出返回 nil：%v", err)
+		}
+		close(release)
+		<-res
+
+		// 即使客户端随后断开，桌面端已获准执行，不能收到伪造的 gone 事件
+		select {
+		case ev := <-gone:
+			t.Fatalf("已胜出批准的请求不应广播 gone：%+v", ev)
+		default:
+		}
+		h.Done("race-gone", Outcome{OK: true})
+	})
+
+	t.Run("GoneWinsBlocksLateDecide", func(t *testing.T) {
+		file := filepath.Join(t.TempDir(), "mcp", "approver.json")
+		h := NewHub(file)
+		reqs := make(chan Request, 4)
+		gone := make(chan map[string]any, 4)
+		unsub, err := h.Subscribe(func(kind string, v any) {
+			switch kind {
+			case "request":
+				reqs <- v.(Request)
+			case "gone":
+				gone <- v.(map[string]any)
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unsub()
+
+		cctx, cancel := context.WithCancel(context.Background())
+		res := ask(cctx, file, Request{ID: "gone-first", Session: "s-gone", Action: "restart", Target: "test"})
+		<-reqs
+		cancel()
+		select {
+		case ev := <-gone:
+			if ev["id"] != "gone-first" {
+				t.Fatalf("gone ID 不对：%+v", ev)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("客户端取消后未收到 gone")
+		}
+		if err := h.DecideWithBlock("gone-first", Decision{Approve: true}, false); err == nil {
+			t.Fatal("已取消的请求不能再被同意")
+		}
+		<-res
+	})
+}
+
+func TestRunPendingRaceTimeoutVsExtend(t *testing.T) {
+	t.Run("ExtendWinsAtTimeoutBoundary", func(t *testing.T) {
+		oldTimeout, oldMax := waitTimeoutNs.Swap(int64(40*time.Millisecond)), maxWaitTimeoutNs.Swap(int64(800*time.Millisecond))
+		t.Cleanup(func() {
+			waitTimeoutNs.Store(oldTimeout)
+			maxWaitTimeoutNs.Store(oldMax)
+		})
+
+		file := filepath.Join(t.TempDir(), "mcp", "approver.json")
+		h := NewHub(file)
+		timeoutHit := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		h.testBeforeWaitCommit = func(event, id string) {
+			if event == "timeout" && id == "race-ext" {
+				once.Do(func() {
+					close(timeoutHit)
+					<-release
+				})
+			}
+		}
+
+		reqs := make(chan Request, 4)
+		extended := make(chan map[string]any, 4)
+		gone := make(chan map[string]any, 4)
+		unsub, err := h.Subscribe(func(kind string, v any) {
+			switch kind {
+			case "request":
+				reqs <- v.(Request)
+			case "extended":
+				extended <- v.(map[string]any)
+			case "gone":
+				gone <- v.(map[string]any)
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unsub()
+
+		extNotified := make(chan struct{}, 2)
+		res := make(chan result, 1)
+		go func() {
+			var out result
+			out.d, out.o, out.err = Ask(context.Background(), file, Request{ID: "race-ext", Session: "s-ext", Action: "db-exec", Target: "test"}, nil, func(s string) {
+				out.log = append(out.log, s)
+				select {
+				case extNotified <- struct{}{}:
+				default:
+				}
+			})
+			res <- out
+		}()
+
+		<-reqs
+		select {
+		case <-timeoutHit:
+		case <-time.After(2 * time.Second):
+			t.Fatal("未进入 timeout 竞态窗口")
+		}
+
+		// 在 timer.C 已触发但 runPending 尚未加锁的窗口内，用户点击续期并成功返回
+		next, canMore, err := h.Extend("race-ext", 350*time.Millisecond)
+		if err != nil || !canMore || next.IsZero() {
+			t.Fatalf("Extend 应成功：next=%v canMore=%v err=%v", next, canMore, err)
+		}
+		select {
+		case ev := <-extended:
+			if ev["id"] != "race-ext" {
+				t.Fatalf("extended 事件不对：%+v", ev)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("未收到 extended 事件")
+		}
+
+		// 释放 runPending：必须采纳新截止时间并通知客户端，不得按超时销毁
+		close(release)
+		select {
+		case <-extNotified:
+		case ev := <-gone:
+			t.Fatalf("续期成功后不应按超时广播 gone：%+v", ev)
+		case <-time.After(2 * time.Second):
+			t.Fatal("客户端未收到 ExtendedUntil 续期通知")
+		}
+		select {
+		case ev := <-gone:
+			t.Fatalf("续期生效期内不应收到 gone：%+v", ev)
+		default:
+		}
+
+		if err := h.Decide("race-ext", Decision{Approve: true}); err != nil {
+			t.Fatalf("续期后同意失败：%v", err)
+		}
+		h.Done("race-ext", Outcome{OK: true, Data: json.RawMessage(`{"extended":true}`)})
+		out := <-res
+		if out.err != nil || !out.d.Approve || out.o == nil || !out.o.OK {
+			t.Fatalf("续期后执行结果不对：%+v %+v", out, out.o)
+		}
+	})
+
+	t.Run("TimeoutWinsBlocksLateExtend", func(t *testing.T) {
+		oldTimeout, oldMax := waitTimeoutNs.Swap(int64(30*time.Millisecond)), maxWaitTimeoutNs.Swap(int64(300*time.Millisecond))
+		t.Cleanup(func() {
+			waitTimeoutNs.Store(oldTimeout)
+			maxWaitTimeoutNs.Store(oldMax)
+		})
+
+		file := filepath.Join(t.TempDir(), "mcp", "approver.json")
+		h := NewHub(file)
+		reqs := make(chan Request, 4)
+		extended := make(chan map[string]any, 4)
+		gone := make(chan map[string]any, 4)
+		unsub, err := h.Subscribe(func(kind string, v any) {
+			switch kind {
+			case "request":
+				reqs <- v.(Request)
+			case "extended":
+				extended <- v.(map[string]any)
+			case "gone":
+				gone <- v.(map[string]any)
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unsub()
+
+		res := ask(context.Background(), file, Request{ID: "ext-late", Session: "s-ext", Action: "deploy", Target: "test"})
+		<-reqs
+		select {
+		case <-gone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("未超时")
+		}
+		if _, _, err := h.Extend("ext-late", 200*time.Millisecond); err == nil {
+			t.Fatal("超时后 Extend 必须失败")
+		}
+		select {
+		case ev := <-extended:
+			t.Fatalf("超时后不应广播 extended：%+v", ev)
+		default:
+		}
+		out := <-res
+		if out.err != nil || out.d.Approve {
+			t.Fatalf("超时后客户端应收到拒绝：%+v", out)
+		}
+	})
+
+	t.Run("ExtendRejectedAfterMaxDeadlinePassed", func(t *testing.T) {
+		file := filepath.Join(t.TempDir(), "mcp", "approver.json")
+		h := NewHub(file)
+		past := time.Now().Add(-time.Second)
+		h.pending["past-max"] = &pendingEntry{
+			ch:             make(chan Decision, 1),
+			extendCh:       make(chan time.Time, 1),
+			deadline:       past.Add(-time.Second),
+			maxDeadline:    past,
+			supportsExtend: true,
+		}
+		if _, _, err := h.Extend("past-max", time.Minute); err == nil {
+			t.Fatal("当前时间已超过 maxDeadline 时 Extend 不应返回成功")
+		}
+	})
+}
+
+func TestRunPendingConcurrentStressNoSplitBrain(t *testing.T) {
+	oldTimeout, oldMax := waitTimeoutNs.Swap(int64(25*time.Millisecond)), maxWaitTimeoutNs.Swap(int64(250*time.Millisecond))
+	t.Cleanup(func() {
+		waitTimeoutNs.Store(oldTimeout)
+		maxWaitTimeoutNs.Store(oldMax)
+	})
+
+	file := filepath.Join(t.TempDir(), "mcp", "approver.json")
+	h := NewHub(file)
+	reqs := make(chan Request, 64)
+	unsub, err := h.Subscribe(func(kind string, v any) {
+		if kind == "request" {
+			reqs <- v.(Request)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unsub()
+
+	const total = 24
+	var wg sync.WaitGroup
+	var splitBrain atomic.Int32
+	for i := range total {
+		id := fmt.Sprintf("stress-%d", i)
+		res := ask(context.Background(), file, Request{ID: id, Session: "s-stress", Action: "restart", Target: "test"})
+		wg.Add(1)
+		go func(id string, i int, res chan result) {
+			defer wg.Done()
+			// 在超时边界附近并发触发 Extend 与 Decide(Approve: true)
+			delay := time.Duration(18+(i%14)) * time.Millisecond
+			time.Sleep(delay)
+			if i%2 == 0 {
+				go func() { _, _, _ = h.Extend(id, 60*time.Millisecond) }()
+			}
+			err := h.DecideWithBlock(id, Decision{Approve: true}, false)
+			if err == nil {
+				h.Progress(id, "running")
+				h.Done(id, Outcome{OK: true})
+			}
+			out := <-res
+			if err == nil {
+				if out.err != nil || !out.d.Approve || out.o == nil || !out.o.OK {
+					splitBrain.Add(1)
+					t.Errorf("脑裂[%s]：Decide 返回成功，但客户端收到 err=%v d=%+v o=%+v", id, out.err, out.d, out.o)
+				}
+			} else {
+				if out.d.Approve {
+					splitBrain.Add(1)
+					t.Errorf("脑裂[%s]：Decide 返回失败(%v)，但客户端收到同意 %+v", id, err, out.d)
+				}
+			}
+		}(id, i, res)
+	}
+	for range total {
+		select {
+		case <-reqs:
+		case <-time.After(3 * time.Second):
+			t.Fatal("并发压力测试未收齐全部请求")
+		}
+	}
+	wg.Wait()
+	if splitBrain.Load() != 0 {
+		t.Fatalf("检测到 %d 次审批脑裂", splitBrain.Load())
+	}
+}
+
+func TestBlockSessionRejectsQueuedAndBlocksApproval(t *testing.T) {
+	t.Run("DecideWithBlockRejectsQueuedSiblingsAndIsolatesOtherSession", func(t *testing.T) {
+		file := filepath.Join(t.TempDir(), "mcp", "approver.json")
+		h := NewHub(file)
+		h.PrepareClient = func(*Request) (bool, string, error) { return true, "", nil }
+
+		reqs := make(chan Request, 8)
+		gone := make(chan map[string]any, 8)
+		unsub, err := h.Subscribe(func(kind string, v any) {
+			switch kind {
+			case "request":
+				reqs <- v.(Request)
+			case "gone":
+				gone <- v.(map[string]any)
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unsub()
+
+		ctx := context.Background()
+		badPrep, err := Prepare(ctx, file, Request{ID: "p-bad", Session: "s-bad", Action: "restart", Target: "test"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		goodPrep, err := Prepare(ctx, file, Request{ID: "p-good", Session: "s-good", Action: "restart", Target: "test"})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// 同一会话并发排队 3 个待审请求（含 secret 填密）+ 另一会话 1 个待审请求
+		res1 := ask(ctx, file, Request{ID: "q1", Session: "s-bad", Action: "deploy", Target: "test"})
+		res2 := ask(ctx, file, Request{ID: "q2", Session: "s-bad", Action: "restart", Target: "test"})
+		res3 := ask(ctx, file, Request{ID: "q3", Session: "s-bad", Action: "secret", Target: "test"})
+		resGood := ask(ctx, file, Request{ID: "q-good", Session: "s-good", Action: "deploy", Target: "test"})
+
+		seen := map[string]bool{}
+		for len(seen) < 4 {
+			select {
+			case r := <-reqs:
+				seen[r.ID] = true
+			case <-time.After(2 * time.Second):
+				t.Fatalf("未收齐 4 个排队请求，当前仅收到：%v", seen)
+			}
+		}
+
+		// 拉黑 s-bad：q1 拒绝并拉黑，同会话排队的 q2、q3 必须立即被移除并拒绝
+		if err := h.DecideWithBlock("q1", Decision{Approve: false, Note: "拒绝并拉黑"}, true); err != nil {
+			t.Fatalf("DecideWithBlock 失败：%v", err)
+		}
+
+		// 同会话的其余排队请求（含 secret 填密）不能再被同意或续期
+		if err := h.Decide("q2", Decision{Approve: true}); err == nil {
+			t.Fatal("已拉黑会话的排队改动 q2 不能再被同意")
+		}
+		if err := h.Decide("q3", Decision{Approve: true}); err == nil {
+			t.Fatal("已拉黑会话的排队填密 q3 不能再被同意")
+		}
+		if _, _, err := h.Extend("q2", time.Minute); err == nil {
+			t.Fatal("已拉黑会话的排队请求不能再续期")
+		}
+
+		// 三个同会话请求全部收到拒绝决策
+		o1, o2, o3 := <-res1, <-res2, <-res3
+		if o1.err != nil || o1.d.Approve || o1.d.Note != "拒绝并拉黑" {
+			t.Fatalf("q1 应收到原拒绝原因：%+v", o1)
+		}
+		if o2.err != nil || o2.d.Approve || o2.d.Note != blockedSessionNote {
+			t.Fatalf("q2 应因会话拉黑被自动拒绝：%+v", o2)
+		}
+		if o3.err != nil || o3.d.Approve || o3.d.Note != blockedSessionNote {
+			t.Fatalf("q3 (secret) 应因会话拉黑被自动拒绝：%+v", o3)
+		}
+
+		// 桌面端应收到 q1、q2、q3 全部 3 条 gone 事件
+		goneIDs := map[string]string{}
+		for len(goneIDs) < 3 {
+			select {
+			case ev := <-gone:
+				goneIDs[ev["id"].(string)] = ev["note"].(string)
+			case <-time.After(2 * time.Second):
+				t.Fatalf("未收齐 3 条 gone 事件，当前：%v", goneIDs)
+			}
+		}
+		if goneIDs["q2"] != blockedSessionNote || goneIDs["q3"] != blockedSessionNote {
+			t.Fatalf("同会话排队请求的 gone 原因不对：%v", goneIDs)
+		}
+
+		// s-bad 的预检令牌已失效，s-good 的排队请求和预检令牌均不受影响
+		if d, _, err := Commit(ctx, file, badPrep.Token, "s-bad", ConfirmEvidence{Channel: "mcp-app"}, nil, nil); err != nil || d.Approve {
+			t.Fatalf("已拉黑会话的预检令牌应已清理：err=%v d=%+v", err, d)
+		}
+		if err := h.Decide("q-good", Decision{Approve: true}); err != nil {
+			t.Fatalf("其他会话的排队请求不应受影响：%v", err)
+		}
+		h.Done("q-good", Outcome{OK: true})
+		og := <-resGood
+		if og.err != nil || !og.d.Approve || og.o == nil || !og.o.OK {
+			t.Fatalf("其他会话执行失败：%+v %+v", og, og.o)
+		}
+
+		commitRes := make(chan result, 1)
+		go func() {
+			var out result
+			out.d, out.o, out.err = Commit(ctx, file, goodPrep.Token, "s-good", ConfirmEvidence{Channel: "mcp-app"}, nil, nil)
+			commitRes <- out
+		}()
+		gr := <-reqs
+		if err := h.Decide(gr.ID, Decision{Approve: true}); err != nil {
+			t.Fatalf("其他会话的预检提交应仍有效：%v", err)
+		}
+		h.Done(gr.ID, Outcome{OK: true})
+		if out := <-commitRes; out.err != nil || !out.d.Approve || out.o == nil || !out.o.OK {
+			t.Fatalf("其他会话 Commit 执行失败：%+v %+v", out, out.o)
+		}
+	})
+
+	t.Run("BlockSessionDirectlyRejectsQueuedPending", func(t *testing.T) {
+		file := filepath.Join(t.TempDir(), "mcp", "approver.json")
+		h := NewHub(file)
+		reqs := make(chan Request, 4)
+		gone := make(chan string, 4)
+		unsub, err := h.Subscribe(func(kind string, v any) {
+			switch kind {
+			case "request":
+				reqs <- v.(Request)
+			case "gone":
+				gone <- v.(map[string]any)["id"].(string)
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unsub()
+
+		ctx := context.Background()
+		r1 := ask(ctx, file, Request{ID: "bs-1", Session: "s-dir", Action: "deploy", Target: "test"})
+		r2 := ask(ctx, file, Request{ID: "bs-2", Session: "s-dir", Action: "secret", Target: "test"})
+		<-reqs
+		<-reqs
+
+		h.BlockSession("s-dir")
+		if o1 := <-r1; o1.err != nil || o1.d.Approve || o1.d.Note != blockedSessionNote {
+			t.Fatalf("bs-1 应被 BlockSession 拒绝：%+v", o1)
+		}
+		if o2 := <-r2; o2.err != nil || o2.d.Approve || o2.d.Note != blockedSessionNote {
+			t.Fatalf("bs-2 应被 BlockSession 拒绝：%+v", o2)
+		}
+		gotGone := map[string]bool{}
+		for len(gotGone) < 2 {
+			select {
+			case id := <-gone:
+				gotGone[id] = true
+			case <-time.After(2 * time.Second):
+				t.Fatalf("未收齐 BlockSession 触发的 gone：%v", gotGone)
+			}
+		}
+	})
+
+	t.Run("InFlightPrepareBlockedBeforePendingAndPrepared", func(t *testing.T) {
+		file := filepath.Join(t.TempDir(), "mcp", "approver.json")
+		h := NewHub(file)
+		inPrep := make(chan struct{})
+		releasePrep := make(chan struct{})
+		inTwoPhase := make(chan struct{})
+		releaseTwoPhase := make(chan struct{})
+		h.Prepare = func(r *Request) error {
+			switch r.ID {
+			case "inflight-ask":
+				close(inPrep)
+				<-releasePrep
+			case "inflight-prep":
+				close(inTwoPhase)
+				<-releaseTwoPhase
+			}
+			return nil
+		}
+
+		reqs := make(chan Request, 4)
+		unsub, err := h.Subscribe(func(kind string, v any) {
+			if kind == "request" {
+				reqs <- v.(Request)
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unsub()
+
+		ctx := context.Background()
+		askRes := ask(ctx, file, Request{ID: "inflight-ask", Session: "s-toctou", Action: "deploy", Target: "test"})
+		prepErrCh := make(chan error, 1)
+		go func() {
+			_, err := Prepare(ctx, file, Request{ID: "inflight-prep", Session: "s-toctou", Action: "deploy", Target: "test"})
+			prepErrCh <- err
+		}()
+		<-inPrep
+		<-inTwoPhase
+
+		// 在两个请求仍在执行 Prepare 期间拉黑会话
+		h.BlockSession("s-toctou")
+		close(releasePrep)
+		close(releaseTwoPhase)
+
+		if out := <-askRes; out.err != nil || out.d.Approve || out.d.Note != blockedSessionNote {
+			t.Fatalf("拉黑期间完成 Prepare 的 Ask 必须被 runPending 直接拒绝：%+v", out)
+		}
+		if err := <-prepErrCh; err == nil {
+			t.Fatal("拉黑期间完成 Prepare 的预检请求必须失败且不写入 prepared")
+		}
+		select {
+		case r := <-reqs:
+			t.Fatalf("已拉黑会话的在途请求不应推送给桌面端：%+v", r)
+		default:
+		}
+	})
+
+	t.Run("DecideAndExtendRejectAlreadyBlockedPendingEntry", func(t *testing.T) {
+		file := filepath.Join(t.TempDir(), "mcp", "approver.json")
+		h := NewHub(file)
+		reqs := make(chan Request, 4)
+		gone := make(chan string, 4)
+		unsub, err := h.Subscribe(func(kind string, v any) {
+			switch kind {
+			case "request":
+				reqs <- v.(Request)
+			case "gone":
+				gone <- v.(map[string]any)["id"].(string)
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unsub()
+
+		ctx := context.Background()
+		resSecret := ask(ctx, file, Request{ID: "def-secret", Session: "s-def", Action: "secret", Target: "test"})
+		resExt := ask(ctx, file, Request{ID: "def-ext", Session: "s-def", Action: "deploy", Target: "test"})
+		<-reqs
+		<-reqs
+
+		// 模拟防御纵深场景：pending 中尚存在某会话条目，但该会话已被标记 blocked
+		h.mu.Lock()
+		h.blocked["s-def"] = true
+		h.mu.Unlock()
+
+		if err := h.DecideWithBlock("def-secret", Decision{Approve: true}, false); err == nil {
+			t.Fatal("已拉黑会话的 secret 填密批准必须返回错误")
+		}
+		if h.CancelRunning("def-secret", "s-def") {
+			t.Fatal("被拒绝批准的条目绝不能进入 h.running")
+		}
+		if out := <-resSecret; out.err != nil || out.d.Approve || out.d.Note != blockedSessionNote {
+			t.Fatalf("被拦截的 secret 填密应收到拒绝：%+v", out)
+		}
+
+		if _, _, err := h.Extend("def-ext", time.Minute); err == nil {
+			t.Fatal("已拉黑会话的条目不允许 Extend")
+		}
+		if out := <-resExt; out.err != nil || out.d.Approve || out.d.Note != blockedSessionNote {
+			t.Fatalf("被 Extend 拦截的条目应收到拒绝：%+v", out)
+		}
+
+		gotGone := map[string]bool{}
+		for len(gotGone) < 2 {
+			select {
+			case id := <-gone:
+				gotGone[id] = true
+			case <-time.After(2 * time.Second):
+				t.Fatalf("未收齐防御拦截触发的 gone：%v", gotGone)
+			}
+		}
+	})
+}
+
+func TestDBTargetJSONContract(t *testing.T) {
+	req := Request{
+		ID:            "batch-1",
+		Action:        "db-exec",
+		DBKind:        "mysql",
+		DBEstimate:    "库A：约 12 行；库B：约 2500 行",
+		DBEstimateMax: 2500,
+		DBTargets: []DBTarget{
+			{
+				DB:          "conn-a",
+				DBName:      "库A",
+				DBKind:      "mysql",
+				Database:    "app_a",
+				Estimate:    "约 12 行",
+				EstimateMax: 12,
+			},
+			{
+				DB:          "conn-b",
+				DBName:      "库B",
+				DBKind:      "mysql",
+				Database:    "app_b",
+				Estimate:    "约 2500 行",
+				EstimateMax: 2500,
+			},
+			{
+				DB:       "conn-c",
+				DBName:   "库C",
+				DBKind:   "mysql",
+				Database: "app_c",
+			},
+		},
+	}
+
+	raw, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	targets, ok := m["dbTargets"].([]any)
+	if !ok || len(targets) != 3 {
+		t.Fatalf("dbTargets 序列化结构不对：%#v", m["dbTargets"])
+	}
+
+	t0 := targets[0].(map[string]any)
+	if t0["dbEstimate"] != "约 12 行" || t0["dbEstimateMax"] != float64(12) {
+		t.Fatalf("DBTarget[0] 应序列化为 dbEstimate / dbEstimateMax：%#v", t0)
+	}
+	if _, hasOld := t0["estimate"]; hasOld {
+		t.Fatalf("DBTarget[0] 不应包含旧键 estimate：%#v", t0)
+	}
+	if _, hasOld := t0["estimateMax"]; hasOld {
+		t.Fatalf("DBTarget[0] 不应包含旧键 estimateMax：%#v", t0)
+	}
+
+	t1 := targets[1].(map[string]any)
+	if t1["dbEstimate"] != "约 2500 行" || t1["dbEstimateMax"] != float64(2500) {
+		t.Fatalf("DBTarget[1] 高危估算字段不对：%#v", t1)
+	}
+
+	t2 := targets[2].(map[string]any)
+	if _, ok := t2["dbEstimate"]; ok {
+		t.Fatalf("空估算应遵循 omitempty：%#v", t2)
+	}
+	if _, ok := t2["dbEstimateMax"]; ok {
+		t.Fatalf("零估算最大值应遵循 omitempty：%#v", t2)
+	}
+
+	// 反序列化往返一致性
+	var roundTrip Request
+	if err := json.Unmarshal(raw, &roundTrip); err != nil {
+		t.Fatal(err)
+	}
+	if len(roundTrip.DBTargets) != 3 ||
+		roundTrip.DBTargets[0].Estimate != "约 12 行" || roundTrip.DBTargets[0].EstimateMax != 12 ||
+		roundTrip.DBTargets[1].Estimate != "约 2500 行" || roundTrip.DBTargets[1].EstimateMax != 2500 ||
+		roundTrip.DBTargets[2].Estimate != "" || roundTrip.DBTargets[2].EstimateMax != 0 {
+		t.Fatalf("DBTarget JSON 往返丢失估算字段：%+v", roundTrip.DBTargets)
+	}
+
+	// 端到端通过 Hub.Prepare 跨 TCP 序列化验证
+	file := filepath.Join(t.TempDir(), "mcp", "approver.json")
+	h := NewHub(file)
+	h.Prepare = func(r *Request) error {
+		r.DBTargets = append([]DBTarget(nil), req.DBTargets...)
+		r.DBEstimate = req.DBEstimate
+		r.DBEstimateMax = req.DBEstimateMax
+		return nil
+	}
+	h.PrepareClient = func(*Request) (bool, string, error) { return true, "", nil }
+	unsub, err := h.Subscribe(func(string, any) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unsub()
+
+	prep, err := Prepare(context.Background(), file, Request{ID: "batch-wire", Session: "s-db", Action: "db-exec"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(prep.Request.DBTargets) != 3 || prep.Request.DBTargets[1].Estimate != "约 2500 行" || prep.Request.DBTargets[1].EstimateMax != 2500 {
+		t.Fatalf("Prepare 跨连接返回的 DBTargets 估算字段不对：%+v", prep.Request.DBTargets)
+	}
 }

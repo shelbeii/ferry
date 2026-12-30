@@ -51,8 +51,8 @@ type DBTarget struct {
 	Target      string `json:"target,omitempty"`
 	Host        string `json:"host,omitempty"`
 	Where       string `json:"where,omitempty"`
-	Estimate    string `json:"estimate,omitempty"`
-	EstimateMax int64  `json:"estimateMax,omitempty"`
+	Estimate    string `json:"dbEstimate,omitempty"`
+	EstimateMax int64  `json:"dbEstimateMax,omitempty"`
 }
 
 // Request 一个待确认的改动。桌面版只按 Action、Config、Target、Targets、Apps、SkipBuild、Batch、Canary、ObserveSec、OnFailure、To、Software、Port、Pids、Allow、RestartDocker、Backup、Spec、Tool、Input、Fields、DB、DBTargets、Database、Stmts 执行；其余是给人看的。
@@ -237,10 +237,24 @@ type preparedEntry struct {
 type pendingEntry struct {
 	ch             chan Decision
 	extendCh       chan time.Time
+	outbox         chan message
 	session        string
 	deadline       time.Time
 	maxDeadline    time.Time
 	supportsExtend bool
+}
+
+const blockedSessionNote = "用户已拒绝这次连接的所有改动请求"
+
+func timeoutDecision(wt time.Duration, extended bool) Decision {
+	if extended {
+		return Decision{Note: "等待确认已超时（已到最长等待时间）"}
+	}
+	mins := int(wt / time.Minute)
+	if mins < 1 {
+		return Decision{Note: "等待确认已超时"}
+	}
+	return Decision{Note: fmt.Sprintf("%d 分钟内没有确认", mins)}
 }
 
 // Hub 桌面版（ferry serve）里收请求、等用户决定、把执行过程交回去。
@@ -255,18 +269,18 @@ type Hub struct {
 	// OnSessionClose 当某个 ferry mcp 进程正常退出通知 bye 时回调（用于清理桌面端内存中的 mcp-<session> 密码）
 	OnSessionClose func(session string)
 
-	mu              sync.Mutex
-	ln              net.Listener
-	token           string
-	subs            map[int]func(kind string, v any) // 桌面版订阅（通常只有一个）
-	nextSub         int
-	pending         map[string]*pendingEntry // 等决定的
-	running         map[string]chan message  // 已同意、桌面版正在执行的
-	runningSessions map[string]string        // running ID → session（支持跨进程取消任务校验）
-	outbox          map[string]chan message  // 每个等决定的请求收进展和结果的通道（同意时放进 running）
-	prepared        map[string]*preparedEntry
-	blocked         map[string]bool         // 被用户拉黑的 MCP session
-	sessions        map[string]*SessionInfo // 近期活跃的 MCP 连接（会话诊断与解封用）
+	mu                   sync.Mutex
+	ln                   net.Listener
+	token                string
+	subs                 map[int]func(kind string, v any) // 桌面版订阅（通常只有一个）
+	nextSub              int
+	pending              map[string]*pendingEntry // 等决定的
+	running              map[string]chan message  // 已同意、桌面版正在执行的
+	runningSessions      map[string]string        // running ID → session（支持跨进程取消任务校验）
+	prepared             map[string]*preparedEntry
+	blocked              map[string]bool         // 被用户拉黑的 MCP session
+	sessions             map[string]*SessionInfo // 近期活跃的 MCP 连接（会话诊断与解封用）
+	testBeforeWaitCommit func(event, id string)  // 仅单测使用：在 waitLoop 收到超时/断连后、加锁裁决前触发，用于确定性复现竞态
 }
 
 // NewHub file 是写端口和令牌的文件（数据目录的 mcp/approver.json）。
@@ -277,20 +291,18 @@ func NewHub(file string) *Hub {
 		pending:         map[string]*pendingEntry{},
 		running:         map[string]chan message{},
 		runningSessions: map[string]string{},
-		outbox:          map[string]chan message{},
 		prepared:        map[string]*preparedEntry{},
 		blocked:         map[string]bool{},
 		sessions:        map[string]*SessionInfo{},
 	}
 }
 
-// BlockSession 拉黑某个 MCP 连接会话：本次桌面版运行期间不再接受该会话的改动请求，并清理其未提交的预检令牌。
-func (h *Hub) BlockSession(session string) {
+// blockSessionLocked 将指定会话加入拉黑集合，清空其预检令牌，并立即拒绝该会话仍在排队中的所有待审请求。
+// 调用方必须持有 h.mu。
+func (h *Hub) blockSessionLocked(session string) {
 	if session == "" {
 		return
 	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
 	h.blocked[session] = true
 	if si, ok := h.sessions[session]; ok {
 		si.Blocked = true
@@ -300,6 +312,23 @@ func (h *Hub) BlockSession(session string) {
 			delete(h.prepared, tok)
 		}
 	}
+	for rid, entry := range h.pending {
+		if entry.session == session {
+			delete(h.pending, rid)
+			entry.ch <- Decision{Note: blockedSessionNote}
+		}
+	}
+}
+
+// BlockSession 拉黑某个 MCP 连接会话：本次桌面版运行期间不再接受该会话的改动请求，
+// 清理其未提交的预检令牌，并立即拒绝该会话仍在排队中的所有待审请求。
+func (h *Hub) BlockSession(session string) {
+	if session == "" {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.blockSessionLocked(session)
 }
 
 // UnblockSession 解除对某个 MCP 连接会话的拉黑，并通知桌面端同步清理前端拦截表。
@@ -653,7 +682,7 @@ func (h *Hub) handlePrepare(w wireRequest, send func(message) error) {
 	req.ConfirmChannel = ""
 	req.ConfirmNote = ""
 	if h.IsSessionBlocked(req.Session) {
-		send(message{Error: "用户已拒绝这次连接的所有改动请求"})
+		send(message{Error: blockedSessionNote})
 		return
 	}
 	h.mu.Lock()
@@ -692,6 +721,16 @@ func (h *Hub) handlePrepare(w wireRequest, send func(message) error) {
 	exp := now.Add(Timeout)
 	frozen := cloneRequest(req)
 	h.mu.Lock()
+	if req.Session != "" && h.blocked[req.Session] {
+		h.mu.Unlock()
+		send(message{Error: blockedSessionNote})
+		return
+	}
+	if len(h.subs) == 0 {
+		h.mu.Unlock()
+		send(message{Error: "Ferry 桌面版没有在等确认"})
+		return
+	}
 	h.sweepPreparedLocked(now)
 	h.recordSessionLocked(req.Session, 0, "", req.Client, "", "", nil)
 	h.prepared[tok] = &preparedEntry{
@@ -744,8 +783,8 @@ func (h *Hub) handleCommit(c net.Conn, r *bufio.Reader, w wireRequest, send func
 		reject("确认令牌与当前连接不匹配")
 		return
 	}
-	if h.IsSessionBlocked(entry.session) {
-		reject("用户已拒绝这次连接的所有改动请求")
+	if h.IsSessionBlocked(cmp.Or(entry.session, w.Session)) {
+		reject(blockedSessionNote)
 		return
 	}
 	// 始终执行服务端冻结的 Request，完全不接受 commit 阶段重新传入的参数
@@ -787,7 +826,7 @@ func (h *Hub) handleAsk(c net.Conn, r *bufio.Reader, req Request, supportsExtend
 	req.ConfirmChannel = ""
 	req.ConfirmNote = ""
 	if h.IsSessionBlocked(req.Session) {
-		reject("用户已拒绝这次连接的所有改动请求")
+		reject(blockedSessionNote)
 		return
 	}
 	if req.ID == "" {
@@ -805,6 +844,23 @@ func (h *Hub) handleAsk(c net.Conn, r *bufio.Reader, req Request, supportsExtend
 	h.runPending(c, r, req, supportsExtend, send, reject)
 }
 
+// claimPendingLocked 在持有 h.mu 时原子裁决 pending 条目：
+// 若仍在 h.pending 中则删除并返回 fallback；否则说明已被 DecideWithBlock / BlockSession / Subscribe 抢先消费，
+// 必须读出其写入 entry.ch 的权威决策并遵循，杜绝审批脑裂或误删 h.running。
+func (h *Hub) claimPendingLocked(id string, entry *pendingEntry, fallback Decision) Decision {
+	var d Decision
+	if h.pending[id] == entry {
+		delete(h.pending, id)
+		d = fallback
+	} else {
+		d = <-entry.ch
+	}
+	if !d.Approve {
+		h.emitLocked("gone", map[string]any{"id": id, "note": d.Note})
+	}
+	return d
+}
+
 func (h *Hub) runPending(c net.Conn, r *bufio.Reader, req Request, supportsExtend bool, send func(message) error, reject func(string)) {
 	now := time.Now()
 	wt := currentWaitTimeout()
@@ -816,15 +872,22 @@ func (h *Hub) runPending(c net.Conn, r *bufio.Reader, req Request, supportsExten
 	req.ExpiresAt = deadline
 	req.CanExtend = supportsExtend && deadline.Before(maxDeadline)
 
+	msgs := make(chan message, 64)
 	entry := &pendingEntry{
 		ch:             make(chan Decision, 1),
 		extendCh:       make(chan time.Time, 1),
+		outbox:         msgs,
 		session:        req.Session,
 		deadline:       deadline,
 		maxDeadline:    maxDeadline,
 		supportsExtend: supportsExtend,
 	}
 	h.mu.Lock()
+	if req.Session != "" && h.blocked[req.Session] {
+		h.mu.Unlock()
+		reject(blockedSessionNote)
+		return
+	}
 	if len(h.subs) == 0 {
 		h.mu.Unlock()
 		reject("Ferry 桌面版没有在等确认")
@@ -835,12 +898,11 @@ func (h *Hub) runPending(c net.Conn, r *bufio.Reader, req Request, supportsExten
 		reject("请求 ID 重复")
 		return
 	}
-	msgs := make(chan message, 64)
 	h.pending[req.ID] = entry
 	if req.Session != "" {
 		h.recordSessionLocked(req.Session, 0, "", req.Client, "", req.ConfirmChannel, nil)
 	}
-	h.outbox[req.ID] = msgs
+	beforeWaitCommit := h.testBeforeWaitCommit
 	h.emitLocked("request", req)
 	h.mu.Unlock()
 
@@ -856,63 +918,118 @@ func (h *Hub) runPending(c net.Conn, r *bufio.Reader, req Request, supportsExten
 	defer timer.Stop()
 
 	var d Decision
+	curDeadline := deadline
 	extended := false
+	applyExtend := func(nextDeadline time.Time) bool {
+		if !nextDeadline.After(curDeadline) {
+			return true
+		}
+		curDeadline = nextDeadline
+		extended = true
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		rem := time.Until(nextDeadline)
+		if rem <= 0 {
+			rem = time.Millisecond
+		}
+		timer.Reset(rem)
+		if supportsExtend {
+			t := nextDeadline
+			if send(message{ExtendedUntil: &t}) != nil {
+				if beforeWaitCommit != nil {
+					beforeWaitCommit("extend-send-fail", req.ID)
+				}
+				h.mu.Lock()
+				d = h.claimPendingLocked(req.ID, entry, Decision{Note: "编程软件已断开"})
+				h.mu.Unlock()
+				return false
+			}
+		}
+		return true
+	}
+
 waitLoop:
 	for {
 		select {
 		case d = <-entry.ch:
+			if !d.Approve {
+				h.mu.Lock()
+				h.emitLocked("gone", map[string]any{"id": req.ID, "note": d.Note})
+				h.mu.Unlock()
+			}
 			break waitLoop
 		case <-gone:
-			d = Decision{Note: "编程软件取消了"}
+			if beforeWaitCommit != nil {
+				beforeWaitCommit("gone", req.ID)
+			}
+			h.mu.Lock()
+			d = h.claimPendingLocked(req.ID, entry, Decision{Note: "编程软件取消了"})
+			h.mu.Unlock()
 			break waitLoop
 		case <-timer.C:
-			if extended {
-				d = Decision{Note: "等待确认已超时（已到最长等待时间）"}
-			} else {
-				mins := int(wt / time.Minute)
-				if mins < 1 {
-					d = Decision{Note: "等待确认已超时"}
-				} else {
-					d = Decision{Note: fmt.Sprintf("%d 分钟内没有确认", mins)}
-				}
+			if beforeWaitCommit != nil {
+				beforeWaitCommit("timeout", req.ID)
 			}
-			break waitLoop
-		case nextDeadline := <-entry.extendCh:
-			extended = true
-			if !timer.Stop() {
+			h.mu.Lock()
+			if h.pending[req.ID] != entry {
+				d = h.claimPendingLocked(req.ID, entry, Decision{})
+				h.mu.Unlock()
+				break waitLoop
+			}
+			if entry.deadline.After(curDeadline) {
+				nextDeadline := entry.deadline
 				select {
-				case <-timer.C:
+				case <-entry.extendCh:
 				default:
 				}
-			}
-			rem := time.Until(nextDeadline)
-			if rem <= 0 {
-				rem = time.Millisecond
-			}
-			timer.Reset(rem)
-			if supportsExtend {
-				t := nextDeadline
-				if send(message{ExtendedUntil: &t}) != nil {
-					d = Decision{Note: "编程软件已断开"}
+				h.mu.Unlock()
+				if !applyExtend(nextDeadline) {
 					break waitLoop
 				}
+				continue
+			}
+			if rem := time.Until(entry.deadline); rem > 0 {
+				h.mu.Unlock()
+				timer.Reset(rem)
+				continue
+			}
+			d = h.claimPendingLocked(req.ID, entry, timeoutDecision(wt, extended))
+			h.mu.Unlock()
+			break waitLoop
+		case nextDeadline := <-entry.extendCh:
+			h.mu.Lock()
+			if h.pending[req.ID] != entry {
+				d = h.claimPendingLocked(req.ID, entry, Decision{})
+				h.mu.Unlock()
+				break waitLoop
+			}
+			if entry.deadline.After(nextDeadline) {
+				nextDeadline = entry.deadline
+			}
+			select {
+			case <-entry.extendCh:
+			default:
+			}
+			h.mu.Unlock()
+			if !applyExtend(nextDeadline) {
+				break waitLoop
 			}
 		}
 	}
-	h.mu.Lock()
-	delete(h.pending, req.ID)
-	delete(h.outbox, req.ID)
+
 	if !d.Approve {
-		delete(h.running, req.ID)
-		h.emitLocked("gone", map[string]any{"id": req.ID, "note": d.Note})
-	}
-	h.mu.Unlock()
-	if send(message{Decision: &d}) != nil || !d.Approve {
-		h.finish(req.ID)
+		_ = send(message{Decision: &d})
 		return
 	}
 	// 执行中：把桌面版报来的进展交给对方，直到结果出来。对方断开了也照样执行完（结果没人收）。
-	defer h.finish(req.ID)
+	defer h.finish(req.ID, msgs)
+	if send(message{Decision: &d}) != nil {
+		return
+	}
 	for m := range msgs {
 		if send(m) != nil {
 			return
@@ -923,11 +1040,13 @@ waitLoop:
 	}
 }
 
-func (h *Hub) finish(id string) {
+func (h *Hub) finish(id string, ch chan message) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	delete(h.running, id)
-	delete(h.runningSessions, id)
+	if h.running[id] == ch {
+		delete(h.running, id)
+		delete(h.runningSessions, id)
+	}
 }
 
 // Decide 用户在桌面版里做了决定。请求已经不在了（超时、取消）时返回错误。
@@ -946,13 +1065,18 @@ func (h *Hub) Extend(id string, extra time.Duration) (time.Time, bool, error) {
 	if !ok {
 		return time.Time{}, false, errors.New("这个请求已经结束了（超时或编程软件取消了）")
 	}
+	if entry.session != "" && h.blocked[entry.session] {
+		delete(h.pending, id)
+		entry.ch <- Decision{Note: blockedSessionNote}
+		return time.Time{}, false, errors.New(blockedSessionNote)
+	}
 	if !entry.supportsExtend {
 		return time.Time{}, false, errors.New("当前连接的编程软件不支持延长等待时间")
 	}
-	if !entry.deadline.Before(entry.maxDeadline) {
+	now := time.Now()
+	if !entry.deadline.Before(entry.maxDeadline) || !now.Before(entry.maxDeadline) {
 		return entry.deadline, false, errors.New("已达到最长等待上限，请尽快在 Ferry 中确认或拒绝")
 	}
-	now := time.Now()
 	base := entry.deadline
 	if base.Before(now) {
 		base = now
@@ -976,7 +1100,7 @@ func (h *Hub) Extend(id string, extra time.Duration) (time.Time, bool, error) {
 	return next, canMore, nil
 }
 
-// DecideWithBlock 用户在桌面版里做了决定；blockSession 为 true 且拒绝时，拉黑该请求的 MCP 会话。
+// DecideWithBlock 用户在桌面版里做了决定；blockSession 为 true 且拒绝时，拉黑该请求的 MCP 会话并拒绝同会话其余排队请求。
 func (h *Hub) DecideWithBlock(id string, d Decision, blockSession bool) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -985,23 +1109,20 @@ func (h *Hub) DecideWithBlock(id string, d Decision, blockSession bool) error {
 		return errors.New("这个请求已经结束了（超时或编程软件取消了）")
 	}
 	session := entry.session
+	if d.Approve && session != "" && h.blocked[session] {
+		delete(h.pending, id)
+		entry.ch <- Decision{Note: blockedSessionNote}
+		return errors.New(blockedSessionNote)
+	}
 	delete(h.pending, id)
 	if d.Approve {
 		// 同意时马上开始收进展和结果：桌面版紧接着报结果（如填写密码）也不会丢
-		h.running[id] = h.outbox[id]
+		h.running[id] = entry.outbox
 		if session != "" {
 			h.runningSessions[id] = session
 		}
 	} else if blockSession && session != "" {
-		h.blocked[session] = true
-		if si, ok := h.sessions[session]; ok {
-			si.Blocked = true
-		}
-		for tok, p := range h.prepared {
-			if p.session == session {
-				delete(h.prepared, tok)
-			}
-		}
+		h.blockSessionLocked(session)
 	}
 	entry.ch <- d
 	return nil

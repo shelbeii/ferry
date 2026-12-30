@@ -341,12 +341,20 @@ func (c *Conversation) Items() []Item {
 }
 
 // auditMax 改动记录超过这么大时换一个文件（旧的改名为 audit-1.jsonl，再旧的删掉）。
-const auditMax = 10 << 20
+var auditMax int64 = 10 << 20
 
-func rotateAudit(file string) {
-	if fi, err := os.Stat(file); err == nil && fi.Size() > auditMax {
-		os.Rename(file, strings.TrimSuffix(file, ".jsonl")+"-1.jsonl")
+func rotateAudit(file string) error {
+	fi, err := os.Stat(file)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
 	}
+	if err != nil {
+		return err
+	}
+	if fi.Size() <= auditMax {
+		return nil
+	}
+	return os.Rename(file, strings.TrimSuffix(file, ".jsonl")+"-1.jsonl")
 }
 
 // MarshalItems 方便命令行输出。
@@ -478,6 +486,8 @@ func relinkConversation(dir, id, from, to string) bool {
 		return false
 	}
 	p := filepath.Join(dir, id+".json")
+	unlockSave := lockConvSave(p)
+	defer unlockSave()
 	if appdir.WriteFileAtomic(p, b, 0o600) != nil {
 		return false
 	}

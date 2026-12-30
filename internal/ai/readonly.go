@@ -47,15 +47,13 @@ func ReadOnly(cmd string) error {
 	if s == "" {
 		return fmt.Errorf("命令是空的")
 	}
-	for _, ok := range []string{"2>/dev/null", "2> /dev/null", "2>&1", ">/dev/null 2>&1"} {
-		s = strings.ReplaceAll(s, ok, " ")
-	}
+	s = stripSafeReadOnlyRedirects(s)
 	for _, bad := range []string{"\n", "\r", "`", "$(", ">", "<(", "<<"} {
 		if strings.Contains(s, bad) {
 			return fmt.Errorf("不能用 %q（只允许只读命令，不能重定向输出、嵌套命令）", strings.TrimSpace(bad))
 		}
 	}
-	if lower := strings.ToLower(s); containsAny(lower, sensitive) || patternHitsSensitive(s) {
+	if lower := strings.ToLower(s); containsAny(lower, sensitive) || hasSensitivePathToken(s) || patternHitsSensitive(s) {
 		return fmt.Errorf("不能读取私钥、密码文件等敏感内容（内容会发给模型服务商）")
 	}
 	for _, seg := range splitCommands(s) {
@@ -67,6 +65,118 @@ func ReadOnly(cmd string) error {
 		return fmt.Errorf("要访问 %s：自动执行的查看命令只能访问本机和内网地址，访问其他地址要用户确认", h)
 	}
 	return nil
+}
+
+// stripSafeReadOnlyRedirects 仅在引号外且位于词边界时移除 2>/dev/null、2> /dev/null、2>&1、>/dev/null 2>&1，
+// 防止 2>/dev/null_evil 或 12>/dev/null 借无边界替换绕过重定向检测。
+func stripSafeReadOnlyRedirects(s string) string {
+	safeRedirects := []string{">/dev/null 2>&1", "2>/dev/null", "2> /dev/null", "2>&1"}
+	isLeftBoundary := func(i int) bool {
+		if i == 0 {
+			return true
+		}
+		switch s[i-1] {
+		case ' ', '\t', ';', '|', '&', '(':
+			return true
+		}
+		return false
+	}
+	isRightBoundary := func(end int) bool {
+		if end >= len(s) {
+			return true
+		}
+		switch s[end] {
+		case ' ', '\t', ';', '|', '&', ')':
+			return true
+		}
+		return false
+	}
+	var out strings.Builder
+	out.Grow(len(s))
+	quote := byte(0)
+	for i := 0; i < len(s); {
+		c := s[i]
+		switch {
+		case quote == '\'':
+			if c == '\'' {
+				quote = 0
+			}
+			out.WriteByte(c)
+			i++
+		case quote == '"':
+			if c == '\\' && i+1 < len(s) {
+				out.WriteByte(c)
+				out.WriteByte(s[i+1])
+				i += 2
+			} else {
+				if c == '"' {
+					quote = 0
+				}
+				out.WriteByte(c)
+				i++
+			}
+		case c == '\\' && i+1 < len(s):
+			out.WriteByte(c)
+			out.WriteByte(s[i+1])
+			i += 2
+		case c == '\'' || c == '"':
+			quote = c
+			out.WriteByte(c)
+			i++
+		default:
+			matched := false
+			if isLeftBoundary(i) {
+				for _, tok := range safeRedirects {
+					if strings.HasPrefix(s[i:], tok) && isRightBoundary(i+len(tok)) {
+						out.WriteByte(' ')
+						i += len(tok)
+						matched = true
+						break
+					}
+				}
+			}
+			if !matched {
+				out.WriteByte(c)
+				i++
+			}
+		}
+	}
+	return out.String()
+}
+
+// hasSensitivePathToken 对去引号、去反斜杠后的每个词做路径规范化（path.Clean）再做敏感路径检测，
+// 阻断 /etc//shadow、/etc/'sha'dow、/etc/\shadow、/tmp/../etc/shadow 等混淆读取。
+func hasSensitivePathToken(cmd string) bool {
+	checkToken := func(tok string) bool {
+		if tok == "" {
+			return false
+		}
+		cands := []string{tok}
+		if strings.HasPrefix(tok, "~/") {
+			cands = append(cands, "/root"+tok[1:], "/home/u"+tok[1:])
+		}
+		for _, c := range cands {
+			if SensitiveRemotePath(c) != "" {
+				return true
+			}
+			clean := strings.ToLower(path.Clean(strings.ReplaceAll(c, "\\", "/")))
+			if containsAny(clean, sensitive) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, seg := range splitCommands(cmd) {
+		for _, w := range words(seg) {
+			if checkToken(w) {
+				return true
+			}
+			if _, val, ok := strings.Cut(w, "="); ok && checkToken(val) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // SensitiveRemotePath reports why a remote file path must not be read or downloaded
@@ -128,14 +238,21 @@ func patternHitsSensitive(cmd string) bool {
 			continue
 		}
 		for _, alt := range expandBraces(w, 0) {
-			if containsAny(strings.ToLower(alt), sensitive) {
+			cleanAlt := path.Clean(strings.ReplaceAll(alt, "\\", "/"))
+			if SensitiveRemotePath(cleanAlt) != "" || containsAny(strings.ToLower(cleanAlt), sensitive) {
 				return true
 			}
-			pats := []string{alt}
+			pats := []string{cleanAlt}
 			if strings.HasPrefix(alt, "~") {
-				pats = []string{"/root" + alt[1:], "/home/u" + alt[1:]}
+				pats = []string{
+					path.Clean("/root" + strings.ReplaceAll(alt[1:], "\\", "/")),
+					path.Clean("/home/u" + strings.ReplaceAll(alt[1:], "\\", "/")),
+				}
 			}
 			for _, p := range pats {
+				if SensitiveRemotePath(p) != "" || containsAny(strings.ToLower(p), sensitive) {
+					return true
+				}
 				for _, c := range sensitivePaths {
 					segs := strings.Split(c, "/")
 					tail2 := strings.Join(segs[max(len(segs)-2, 0):], "/")
@@ -221,6 +338,264 @@ func splitCommands(s string) []string {
 	return out
 }
 
+// scanBacktick 从 start（指向开反引号 '`'）扫描 POSIX 反引号命令替换，返回反转义后的内部命令、闭合反引号位置及是否完整闭合。
+func scanBacktick(s string, start int, inDoubleQuote bool) (string, int, bool) {
+	var inner strings.Builder
+	for j := start + 1; j < len(s); j++ {
+		if s[j] == '\\' {
+			if j+1 < len(s) {
+				next := s[j+1]
+				if next == '$' || next == '`' || next == '\\' || (inDoubleQuote && next == '"') {
+					inner.WriteByte(next)
+				} else {
+					inner.WriteByte('\\')
+					inner.WriteByte(next)
+				}
+				j++
+				continue
+			}
+			inner.WriteByte('\\')
+			continue
+		}
+		if s[j] == '`' {
+			return inner.String(), j, true
+		}
+		inner.WriteByte(s[j])
+	}
+	return inner.String(), len(s) - 1, false
+}
+
+// scanDollarParen 从 start（指向 '$' 且 s[start+1]=='('）扫描 $(...) 或 $((...))，
+// 正确处理嵌套引号、嵌套 $(...)、反引号、括号与 case/esac，保持 O(N) 单遍线性扫描。
+func scanDollarParen(s string, start int, nestDepth int) (inner string, endIdx int, isArith bool, ok bool) {
+	if nestDepth > 16 || start+1 >= len(s) || s[start] != '$' || s[start+1] != '(' {
+		return "", len(s) - 1, false, false
+	}
+	mayBeArith := start+2 < len(s) && s[start+2] == '('
+	minDepthAfterArith := 2
+	depth := 1
+	quote := byte(0)
+	caseDepth := 0
+	cmdPos := true
+	wordStart := -1
+	flushWord := func(end int) {
+		if wordStart < 0 {
+			return
+		}
+		tok := s[wordStart:end]
+		wordStart = -1
+		if cmdPos {
+			switch tok {
+			case "case":
+				caseDepth++
+				cmdPos = false
+			case "esac":
+				if caseDepth > 0 {
+					caseDepth--
+				}
+				cmdPos = true
+			case "then", "do", "else", "elif", "if", "while", "until", "!", "{":
+				cmdPos = true
+			default:
+				cmdPos = false
+			}
+		} else if tok == "esac" && caseDepth > 0 {
+			caseDepth--
+		}
+	}
+	for j := start + 2; j < len(s); j++ {
+		c := s[j]
+		switch {
+		case quote == '\'':
+			if c == '\'' {
+				quote = 0
+			}
+		case quote == '"':
+			if c == '\\' && j+1 < len(s) {
+				j++
+			} else if c == '"' {
+				quote = 0
+			} else if c == '$' && j+1 < len(s) && s[j+1] == '(' {
+				_, subEnd, _, subOK := scanDollarParen(s, j, nestDepth+1)
+				if !subOK {
+					return s[start+2:], len(s) - 1, false, false
+				}
+				j = subEnd
+			} else if c == '`' {
+				_, subEnd, subOK := scanBacktick(s, j, true)
+				if !subOK {
+					return s[start+2:], len(s) - 1, false, false
+				}
+				j = subEnd
+			}
+		default:
+			if c == '\\' && j+1 < len(s) {
+				if wordStart < 0 {
+					wordStart = j
+				}
+				j++
+				continue
+			}
+			if c == '\'' || c == '"' {
+				quote = c
+				if wordStart < 0 {
+					cmdPos = false
+				}
+				continue
+			}
+			if c == '`' {
+				flushWord(j)
+				_, subEnd, subOK := scanBacktick(s, j, false)
+				if !subOK {
+					return s[start+2:], len(s) - 1, false, false
+				}
+				j = subEnd
+				continue
+			}
+			if c == '$' && j+1 < len(s) && s[j+1] == '(' {
+				flushWord(j)
+				_, subEnd, _, subOK := scanDollarParen(s, j, nestDepth+1)
+				if !subOK {
+					return s[start+2:], len(s) - 1, false, false
+				}
+				j = subEnd
+				continue
+			}
+			if c == '(' {
+				flushWord(j)
+				depth++
+				cmdPos = true
+				continue
+			}
+			if c == ')' {
+				flushWord(j)
+				if depth == 1 && caseDepth > 0 {
+					cmdPos = true
+					continue
+				}
+				depth--
+				if depth == 0 {
+					arith := mayBeArith && minDepthAfterArith >= 2 && j > start+3 && s[j-1] == ')'
+					if arith {
+						return s[start+3 : j-1], j, true, true
+					}
+					return s[start+2 : j], j, false, true
+				}
+				if mayBeArith && depth == 1 && !(j+1 < len(s) && s[j+1] == ')') {
+					minDepthAfterArith = 1
+				}
+				continue
+			}
+			if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ';' || c == '|' || c == '&' {
+				flushWord(j)
+				if c == ';' || c == '|' || c == '&' || c == '\n' || c == '\r' {
+					cmdPos = true
+				}
+				continue
+			}
+			if wordStart < 0 {
+				wordStart = j
+			}
+		}
+	}
+	return s[start+2:], len(s) - 1, false, false
+}
+
+// extractCommandSubstitutions 提取非单引号内的 $(...) 与 `...` 命令替换（含双引号内与算术展开内的嵌套替换）；
+// 遇到未闭合、嵌套过深或无法安全拆解的语法时返回 suspicious=true 供上层 fail-closed。
+func extractCommandSubstitutions(s string) (subs []string, suspicious bool) {
+	return extractCommandSubstitutionsDepth(s, 0)
+}
+
+func extractCommandSubstitutionsDepth(s string, depth int) (subs []string, suspicious bool) {
+	if depth > 6 {
+		return nil, strings.Contains(s, "$(") || strings.Contains(s, "`")
+	}
+	quote := byte(0)
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case quote == '\'':
+			if c == '\'' {
+				quote = 0
+			}
+		case quote == '"':
+			if c == '\\' && i+1 < len(s) {
+				i++
+			} else if c == '"' {
+				quote = 0
+			} else if c == '$' && i+1 < len(s) && s[i+1] == '(' {
+				inner, endIdx, isArith, ok := scanDollarParen(s, i, 0)
+				if !ok {
+					suspicious = true
+					if strings.TrimSpace(inner) != "" {
+						subs = append(subs, inner)
+					}
+					return subs, suspicious
+				}
+				if isArith {
+					nested, ns := extractCommandSubstitutionsDepth(inner, depth+1)
+					subs = append(subs, nested...)
+					suspicious = suspicious || ns
+				} else if strings.TrimSpace(inner) != "" {
+					subs = append(subs, inner)
+				}
+				i = endIdx
+			} else if c == '`' {
+				inner, endIdx, ok := scanBacktick(s, i, true)
+				if !ok {
+					suspicious = true
+					if strings.TrimSpace(inner) != "" {
+						subs = append(subs, inner)
+					}
+					return subs, suspicious
+				}
+				if strings.TrimSpace(inner) != "" {
+					subs = append(subs, inner)
+				}
+				i = endIdx
+			}
+		default:
+			if c == '\\' && i+1 < len(s) {
+				i++
+			} else if c == '\'' || c == '"' {
+				quote = c
+			} else if c == '$' && i+1 < len(s) && s[i+1] == '(' {
+				inner, endIdx, isArith, ok := scanDollarParen(s, i, 0)
+				if !ok {
+					suspicious = true
+					if strings.TrimSpace(inner) != "" {
+						subs = append(subs, inner)
+					}
+					return subs, suspicious
+				}
+				if isArith {
+					nested, ns := extractCommandSubstitutionsDepth(inner, depth+1)
+					subs = append(subs, nested...)
+					suspicious = suspicious || ns
+				} else if strings.TrimSpace(inner) != "" {
+					subs = append(subs, inner)
+				}
+				i = endIdx
+			} else if c == '`' {
+				inner, endIdx, ok := scanBacktick(s, i, false)
+				if !ok {
+					suspicious = true
+					if strings.TrimSpace(inner) != "" {
+						subs = append(subs, inner)
+					}
+					return subs, suspicious
+				}
+				if strings.TrimSpace(inner) != "" {
+					subs = append(subs, inner)
+				}
+				i = endIdx
+			}
+		}
+	}
+	return subs, suspicious
+}
+
 func splitCommandsWithPipes(s string) []cmdSeg {
 	var out []cmdSeg
 	var cur strings.Builder
@@ -244,6 +619,20 @@ func splitCommandsWithPipes(s string) []cmdSeg {
 				cur.WriteByte(c)
 				cur.WriteByte(s[i+1])
 				i++
+			} else if c == '$' && i+1 < len(s) && s[i+1] == '(' {
+				if _, endIdx, _, ok := scanDollarParen(s, i, 0); ok {
+					cur.WriteString(s[i : endIdx+1])
+					i = endIdx
+				} else {
+					cur.WriteByte(c)
+				}
+			} else if c == '`' {
+				if _, endIdx, ok := scanBacktick(s, i, true); ok {
+					cur.WriteString(s[i : endIdx+1])
+					i = endIdx
+				} else {
+					cur.WriteByte(c)
+				}
 			} else {
 				if c == '"' {
 					quote = 0
@@ -257,6 +646,22 @@ func splitCommandsWithPipes(s string) []cmdSeg {
 		case c == '\'' || c == '"':
 			quote = c
 			cur.WriteByte(c)
+		case c == '$' && i+1 < len(s) && s[i+1] == '(':
+			if _, endIdx, _, ok := scanDollarParen(s, i, 0); ok {
+				cur.WriteString(s[i : endIdx+1])
+				i = endIdx
+			} else {
+				cur.WriteByte(c)
+			}
+		case c == '`':
+			if _, endIdx, ok := scanBacktick(s, i, false); ok {
+				cur.WriteString(s[i : endIdx+1])
+				i = endIdx
+			} else {
+				cur.WriteByte(c)
+			}
+		case c == '|' && i > 0 && s[i-1] == '>':
+			cur.WriteByte(c) // >| 是 noclobber 重定向，不是管道
 		case c == '|':
 			if i+1 < len(s) && s[i+1] == '|' {
 				flush(false)
@@ -289,7 +694,7 @@ func splitCommandsWithPipes(s string) []cmdSeg {
 	return append(out, cmdSeg{text: cur.String(), afterPipe: nextPipe})
 }
 
-// words 简单按空白（含换行）拆参数（去掉引号）。
+// words 按 POSIX 词法拆参数（去掉引号并处理非单引号反斜杠转义，保持 $(...) / `...` 作为同一词段）。
 func words(s string) []string {
 	var out []string
 	var cur strings.Builder
@@ -305,16 +710,63 @@ func words(s string) []string {
 				cur.WriteByte(c)
 			}
 		case quote == '"':
-			if c == '\\' && i+1 < len(s) && (s[i+1] == '"' || s[i+1] == '\\') {
+			if c == '\\' && i+1 < len(s) && (s[i+1] == '"' || s[i+1] == '\\' || s[i+1] == '$' || s[i+1] == '`') {
 				cur.WriteByte(s[i+1])
 				i++
+			} else if c == '$' && i+1 < len(s) && s[i+1] == '(' {
+				if _, endIdx, _, ok := scanDollarParen(s, i, 0); ok {
+					cur.WriteString(s[i : endIdx+1])
+					i = endIdx
+				} else {
+					cur.WriteByte(c)
+				}
+			} else if c == '`' {
+				if _, endIdx, ok := scanBacktick(s, i, true); ok {
+					cur.WriteString(s[i : endIdx+1])
+					i = endIdx
+				} else {
+					cur.WriteByte(c)
+				}
 			} else if c == '"' {
 				quote = 0
 			} else {
 				cur.WriteByte(c)
 			}
+		case c == '\\':
+			if i+1 < len(s) {
+				if s[i+1] == '\n' {
+					i++
+					continue
+				}
+				if s[i+1] == '\r' && i+2 < len(s) && s[i+2] == '\n' {
+					i += 2
+					continue
+				}
+				cur.WriteByte(s[i+1])
+				has = true
+				i++
+			} else {
+				cur.WriteByte(c)
+				has = true
+			}
 		case c == '\'' || c == '"':
 			quote, has = c, true
+		case c == '$' && i+1 < len(s) && s[i+1] == '(':
+			if _, endIdx, _, ok := scanDollarParen(s, i, 0); ok {
+				cur.WriteString(s[i : endIdx+1])
+				has = true
+				i = endIdx
+			} else {
+				cur.WriteByte(c)
+			}
+		case c == '`':
+			if _, endIdx, ok := scanBacktick(s, i, false); ok {
+				cur.WriteString(s[i : endIdx+1])
+				has = true
+				i = endIdx
+			} else {
+				cur.WriteByte(c)
+			}
 		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
 			if cur.Len() > 0 || has {
 				out = append(out, cur.String())
@@ -355,7 +807,7 @@ var subcommands = map[string][]string{
 	"dnf":         {"list", "info", "search", "repolist", "provides", "repoquery", "history", "check-update"},
 	"apt":         {"list", "show", "search", "policy"},
 	"apt-cache":   {"show", "search", "policy", "depends", "rdepends", "showpkg", "madison"},
-	"ip":          {"a", "addr", "address", "r", "route", "link", "l", "neigh", "n", "rule", "-br", "-4", "-6", "-s"},
+	"ip":          {"a", "addr", "address", "r", "route", "link", "l", "neigh", "n", "rule"},
 	"timedatectl": {"status", "show", "list-timezones"},
 	"hostnamectl": {"status"},
 	"firewall-cmd": {"--state", "--list-all", "--list-ports", "--list-services", "--get-active-zones", "--get-default-zone",
@@ -375,21 +827,25 @@ var badFlags = map[string][]string{
 	"dmesg":      {"-c", "-C", "--clear", "--read-clear", "-n", "--console", "-w", "--follow", "-D", "-E"},
 	"find":       {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"},
 	"sort":       {"-o", "--output", "--compress-program"},
-	"xxd":        {"-r", "-revert"},
+	"xxd":        {"-r", "-revert", "--revert"},
 	"tree":       {"-o"},
 	"lastlog":    {"-C", "--clear", "-S", "--set"},
 	"file":       {"-C", "--compile"},
 	"blkid":      {"-g", "--garbage-collect"},
 	"curl": {"-X", "--request", "-d", "--data", "--data-binary", "--data-raw", "--data-urlencode", "--json", "-F", "--form", "-T",
-		"--upload-file", "-o", "--output", "-O", "--remote-name", "-K", "--config"},
-	"nginx":        {"-s"},
+		"--upload-file", "-o", "--output", "-O", "--remote-name", "--remote-name-all", "-J", "--remote-header-name",
+		"-D", "--dump-header", "-c", "--cookie-jar", "--trace", "--trace-ascii", "--stderr",
+		"--create-dirs", "--output-dir", "--etag-save", "--hsts", "--alt-svc", "-K", "--config"},
+	"nginx":        {"-s", "-e", "-g"},
 	"crontab":      {"-r", "-e", "-i"},
 	"firewall-cmd": {"--add", "--remove", "--reload", "--complete-reload", "--permanent", "--set", "--change", "--new", "--delete", "--runtime-to-permanent", "--panic", "--lockdown"},
 	"top":          {},
 	"sysctl":       {"-w", "--write", "-p", "--load", "--system"},
 	"iptables":     {"-A", "-D", "-I", "-R", "-F", "-X", "-P", "-N", "-E", "-Z", "--append", "--delete", "--insert", "--replace", "--flush", "--policy", "--new-chain", "--delete-chain", "--zero"},
 	"ip6tables":    {"-A", "-D", "-I", "-R", "-F", "-X", "-P", "-N", "-E", "-Z"},
-	"openssl":      {"-out", "genrsa", "genpkey", "req"},
+	"openssl":      {"-out", "-sess_out", "-keylogfile", "-engine", "-keyout", "-writerand", "-provider", "-provider-path", "genrsa", "genpkey", "req"},
+	"nc":           {"-e", "-c", "--exec", "--sh-exec", "--lua-exec", "-o", "--output", "-l", "--listen"},
+	"unzip":        {"-d", "-o", "-n", "-u", "-f"},
 	"rpm":          {"-i", "-U", "-F", "-e", "--install", "--upgrade", "--freshen", "--erase", "--import", "--rebuilddb", "--initdb", "--setperms", "--setugids", "--restore"},
 	"dpkg":         {"-i", "-r", "-P", "--install", "--remove", "--purge", "--configure", "--unpack", "--set-selections", "--clear-selections"},
 }
@@ -423,9 +879,13 @@ func strictArgs(name string, args []string) error {
 			a := args[i]
 			switch {
 			case strings.HasPrefix(a, "+"):
-			case a == "-d" || a == "--date" || a == "-r" || a == "--reference" || a == "-f" || a == "--file":
+			case a == "-d" || a == "--date" || a == "-r" || a == "--reference" || a == "-f" || a == "--file" ||
+				shortOptTakesNextArg(a, "drf"):
+				if isShortFlagWithChar(a, "drfI", 's') {
+					return fmt.Errorf("date 只能查看时间，不能设置")
+				}
 				i++ // 后面是值
-			case strings.HasPrefix(a, "--set") || strings.HasPrefix(a, "-s"):
+			case strings.HasPrefix(a, "--set") || isShortFlagWithChar(a, "drfI", 's'):
 				return fmt.Errorf("date 只能查看时间，不能设置")
 			case strings.HasPrefix(a, "-"):
 			default:
@@ -446,20 +906,54 @@ func strictArgs(name string, args []string) error {
 				return fmt.Errorf("sysctl 只能查看，不能设置（%s）", a)
 			}
 		}
-	case "uniq": // 第二个文件名是输出文件
+	case "uniq": // 第二个文件名是输出文件（"-" 代表 stdin，也算输入文件）
 		n := 0
+		afterSep := false
 		for i := 0; i < len(args); i++ {
 			a := args[i]
-			if a == "-f" || a == "-s" || a == "-w" {
-				i++
-				continue
+			if !afterSep {
+				if a == "--" {
+					afterSep = true
+					continue
+				}
+				if a == "-f" || a == "-s" || a == "-w" || a == "--skip-fields" || a == "--skip-chars" || a == "--check-chars" ||
+					shortOptTakesNextArg(a, "fsw") {
+					i++
+					continue
+				}
+				if strings.HasPrefix(a, "-") && a != "-" {
+					continue
+				}
 			}
-			if !strings.HasPrefix(a, "-") {
-				n++
-			}
+			n++
 		}
 		if n > 1 {
 			return fmt.Errorf("uniq 只能读一个文件（第二个文件名会被写入）")
+		}
+	case "xxd": // 第二个位置参数是输出文件
+		n := 0
+		afterSep := false
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			if !afterSep {
+				if a == "--" {
+					afterSep = true
+					continue
+				}
+				if a == "-c" || a == "-cols" || a == "--cols" || a == "-g" || a == "-groupsize" || a == "--groupsize" ||
+					a == "-l" || a == "-len" || a == "--len" || a == "-o" || a == "-s" || a == "-seek" || a == "--seek" ||
+					a == "-n" || a == "-name" || a == "--name" || shortOptTakesNextArg(a, "cglosn") {
+					i++
+					continue
+				}
+				if strings.HasPrefix(a, "-") && a != "-" {
+					continue
+				}
+			}
+			n++
+		}
+		if n > 1 {
+			return fmt.Errorf("xxd 只能读一个文件（第二个文件名会被写入）")
 		}
 	case "tar": // 只能列出内容：只认 -t v z j J f 这几个选项和 --list
 		for i, a := range args {
@@ -477,6 +971,180 @@ func strictArgs(name string, args []string) error {
 	return nil
 }
 
+type globalFlagSpec struct {
+	shortValued string
+	longValued  map[string]bool
+	singleWord  bool // true 表示类似 ip 的单横线多字符选项（不按 POSIX 短选项合写拆解）
+}
+
+var cmdGlobalFlags = map[string]globalFlagSpec{
+	"docker": {
+		shortValued: "Hlc",
+		longValued: map[string]bool{
+			"--config": true, "--context": true, "--host": true, "--log-level": true,
+			"--tlscacert": true, "--tlscert": true, "--tlskey": true,
+		},
+	},
+	"podman": {
+		shortValued: "c",
+		longValued: map[string]bool{
+			"--cgroup-manager": true, "--cni-config-dir": true, "--conmon": true, "--connection": true,
+			"--events-backend": true, "--hooks-dir": true, "--identity": true, "--log-level": true,
+			"--module": true, "--namespace": true, "--network-cmd-path": true, "--network-config-dir": true,
+			"--out": true, "--root": true, "--runroot": true, "--runtime": true, "--runtime-flag": true,
+			"--storage-driver": true, "--storage-opt": true, "--tmpdir": true, "--url": true, "--volumepath": true,
+			"--config": true, "--context": true, "--host": true,
+		},
+	},
+	"systemctl": {
+		shortValued: "tpHMnos",
+		longValued: map[string]bool{
+			"--type": true, "--state": true, "--property": true, "--host": true, "--machine": true,
+			"--root": true, "--image": true, "--lines": true, "--output": true, "--signal": true,
+			"--kill-who": true, "--kill-whom": true, "--preset-mode": true, "--timestamp": true,
+			"--marked": true, "--drop-in": true, "--check-inhibitors": true, "--what": true,
+			"--job-mode": true, "--reboot-argument": true, "--when": true,
+		},
+	},
+	"yum": {
+		shortValued: "cRdex",
+		longValued: map[string]bool{
+			"--config": true, "--installroot": true, "--releasever": true, "--enablerepo": true,
+			"--disablerepo": true, "--repoid": true, "--repo": true, "--setopt": true, "--exclude": true,
+			"--excludepkgs": true, "--color": true, "--rpmverbosity": true, "--comment": true,
+			"--downloaddir": true, "--destdir": true, "--arch": true, "--forcearch": true,
+			"--advisory": true, "--bz": true, "--cve": true, "--sec-severity": true,
+			"--disableplugin": true, "--enableplugin": true, "--debuglevel": true, "--errorlevel": true,
+		},
+	},
+	"dnf": {
+		shortValued: "cRdex",
+		longValued: map[string]bool{
+			"--config": true, "--installroot": true, "--releasever": true, "--enablerepo": true,
+			"--disablerepo": true, "--repoid": true, "--repo": true, "--setopt": true, "--exclude": true,
+			"--excludepkgs": true, "--color": true, "--rpmverbosity": true, "--comment": true,
+			"--downloaddir": true, "--destdir": true, "--arch": true, "--forcearch": true,
+			"--advisory": true, "--bz": true, "--cve": true, "--sec-severity": true,
+			"--disableplugin": true, "--enableplugin": true, "--debuglevel": true, "--errorlevel": true,
+		},
+	},
+	"zypper": {
+		shortValued: "cCRD",
+		longValued: map[string]bool{
+			"--root": true, "--installroot": true, "--config": true, "--userdata": true,
+			"--reposd-dir": true, "--cache-dir": true, "--raw-cache-dir": true, "--solv-cache-dir": true,
+			"--pkg-cache-dir": true, "--plus-repo": true, "--plus-content": true,
+		},
+	},
+	"apt": {
+		shortValued: "octa",
+		longValued: map[string]bool{
+			"--option": true, "--config-file": true, "--target-release": true,
+			"--default-release": true, "--host-architecture": true,
+		},
+	},
+	"apt-get": {
+		shortValued: "octa",
+		longValued: map[string]bool{
+			"--option": true, "--config-file": true, "--target-release": true,
+			"--default-release": true, "--host-architecture": true,
+		},
+	},
+	"apt-cache": {
+		shortValued: "octa",
+		longValued: map[string]bool{
+			"--option": true, "--config-file": true, "--target-release": true,
+			"--default-release": true, "--host-architecture": true,
+		},
+	},
+	"aptitude": {
+		shortValued: "octa",
+		longValued: map[string]bool{
+			"--option": true, "--config-file": true, "--target-release": true,
+			"--default-release": true, "--host-architecture": true,
+		},
+	},
+	"ip": {
+		singleWord: true,
+		longValued: map[string]bool{
+			"-f": true, "-family": true, "--family": true,
+			"-n": true, "-netns": true, "--netns": true,
+			"-b": true, "-batch": true, "--batch": true,
+			"-l": true, "-loops": true, "--loops": true,
+			"-rcvbuf": true, "--rcvbuf": true,
+		},
+	},
+	"git": {
+		shortValued: "Cc",
+		longValued: map[string]bool{
+			"--git-dir": true, "--work-tree": true, "--namespace": true, "--config-env": true,
+		},
+	},
+	"kubectl": {
+		shortValued: "ns",
+		longValued: map[string]bool{
+			"--namespace": true, "--context": true, "--kubeconfig": true, "--server": true,
+			"--cluster": true, "--user": true, "--token": true,
+		},
+	},
+}
+
+var composeGlobalFlags = globalFlagSpec{
+	shortValued: "fp",
+	longValued: map[string]bool{
+		"--file": true, "--project-name": true, "--env-file": true, "--profile": true,
+		"--project-directory": true, "--ansi": true, "--progress": true, "--parallel": true,
+	},
+}
+
+// extractSubcommand 跳过带参全局选项，返回真实子命令和其后的参数列表。
+func extractSubcommand(name string, args []string) (string, []string) {
+	spec, hasSpec := cmdGlobalFlags[name]
+	return extractFirstPositional(args, spec, hasSpec)
+}
+
+func extractFirstPositional(args []string, spec globalFlagSpec, hasSpec bool) (string, []string) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			if i+1 < len(args) {
+				return args[i+1], args[i+2:]
+			}
+			return "", nil
+		}
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			return a, args[i+1:]
+		}
+		if hasSpec {
+			if spec.longValued[a] {
+				i++
+				continue
+			}
+			if !spec.singleWord && spec.shortValued != "" && shortOptTakesNextArg(a, spec.shortValued) {
+				i++
+				continue
+			}
+		}
+	}
+	return "", nil
+}
+
+// extractDockerAction 返回 docker/podman 的一级子命令、组命令（如 container/volume/compose）的二级动作以及其后的参数。
+func extractDockerAction(name string, args []string) (sub, action string, rest, actionRest []string) {
+	sub, rest = extractSubcommand(name, args)
+	if sub == "" {
+		return "", "", nil, nil
+	}
+	if sub == "compose" {
+		action, actionRest = extractFirstPositional(rest, composeGlobalFlags, true)
+		return sub, action, rest, actionRest
+	}
+	if contains(dockerGroups, sub) {
+		action, actionRest = extractFirstPositional(rest, globalFlagSpec{}, false)
+	}
+	return sub, action, rest, actionRest
+}
+
 func checkOne(seg string) error {
 	w := words(strings.TrimSpace(seg))
 	if len(w) == 0 {
@@ -487,8 +1155,9 @@ func checkOne(seg string) error {
 	}
 	// 前缀：sudo（只读命令以 root 执行）、timeout N
 	for len(w) > 0 {
+		base := path.Base(w[0])
 		switch {
-		case w[0] == "sudo":
+		case base == "sudo":
 			w = w[1:]
 			for len(w) > 0 && (w[0] == "-n" || w[0] == "-E") {
 				w = w[1:]
@@ -497,7 +1166,7 @@ func checkOne(seg string) error {
 				return fmt.Errorf("sudo 只能直接跟命令（不能用 %s）", w[0])
 			}
 			continue
-		case w[0] == "timeout" && len(w) > 2:
+		case base == "timeout" && len(w) > 2 && !strings.HasPrefix(w[1], "-"):
 			w = w[2:]
 			continue
 		}
@@ -524,7 +1193,7 @@ func checkOne(seg string) error {
 	}
 	joined := " " + strings.Join(args, " ") + " "
 	for _, f := range badFlags[name] {
-		if hasFlag(args, joined, f) || (name == "firewall-cmd" && strings.Contains(joined, " "+f)) {
+		if hasBadFlag(args, joined, f) || (name == "firewall-cmd" && strings.Contains(joined, " "+f)) {
 			return fmt.Errorf("%s 不能用 %s（会改动服务器、或一直不结束）", name, strings.TrimSpace(f))
 		}
 	}
@@ -536,7 +1205,11 @@ func checkOne(seg string) error {
 		return fmt.Errorf("service 只能用来看状态（service <名字> status）")
 	case "ip":
 		for _, a := range args {
-			if contains([]string{"add", "del", "delete", "set", "flush", "change", "replace", "append", "save", "restore"}, a) {
+			if a == "-b" || a == "-batch" || a == "--batch" || strings.HasPrefix(a, "-batch=") || strings.HasPrefix(a, "--batch=") ||
+				a == "-force" || a == "--force" {
+				return fmt.Errorf("ip 不能用 %s（会改动网络配置）", a)
+			}
+			if contains([]string{"add", "del", "delete", "set", "flush", "change", "chg", "replace", "append", "prepend", "save", "restore", "exec"}, a) {
 				return fmt.Errorf("ip 不能用 %s（会改动网络配置）", a)
 			}
 		}
@@ -546,33 +1219,34 @@ func checkOne(seg string) error {
 	}
 	if subs, ok := subcommands[name]; ok {
 		first := ""
-		for _, a := range args {
-			if !strings.HasPrefix(a, "-") || contains(subs, a) {
-				first = a
-				break
+		if _, hasSpec := cmdGlobalFlags[name]; hasSpec {
+			first, _ = extractSubcommand(name, args)
+		} else {
+			for _, a := range args {
+				if !strings.HasPrefix(a, "-") || contains(subs, a) {
+					first = a
+					break
+				}
 			}
 		}
 		if (first == "" && name != "systemctl" && name != "docker") || (first != "" && !contains(subs, first)) {
 			return fmt.Errorf("%s %s 不是只读的用法（只能用 %s）", name, first, strings.Join(subs, "、"))
 		}
 		if name == "docker" || name == "podman" {
-			if contains(args, "-f") || contains(args, "--follow") {
+			sub, action, rest, actionRest := extractDockerAction(name, args)
+			if sub == "logs" && (contains(rest, "-f") || contains(rest, "--follow") || hasBadFlag(rest, " "+strings.Join(rest, " ")+" ", "-f")) {
 				return fmt.Errorf("docker logs 不能用 -f（会一直不结束）")
 			}
-			// docker container / image / network … 后面的操作也只放行查看类的
-			var pos []string
-			for _, a := range args {
-				if !strings.HasPrefix(a, "-") {
-					pos = append(pos, a)
-				}
+			if action == "logs" && (contains(actionRest, "-f") || contains(actionRest, "--follow") || hasBadFlag(actionRest, " "+strings.Join(actionRest, " ")+" ", "-f")) {
+				return fmt.Errorf("docker logs 不能用 -f（会一直不结束）")
 			}
-			if len(pos) > 0 && contains(dockerGroups, pos[0]) {
-				if len(pos) < 2 || !contains(dockerViews, pos[1]) {
-					op := ""
-					if len(pos) > 1 {
-						op = pos[1]
-					}
-					return fmt.Errorf("%s %s %s 不是只读的用法（只能用 %s）", name, pos[0], op, strings.Join(dockerViews, "、"))
+			if contains(rest, "--follow") {
+				return fmt.Errorf("docker 不能用 --follow（会一直不结束）")
+			}
+			// docker container / image / network / compose … 后面的操作也只放行查看类的
+			if sub != "" && contains(dockerGroups, sub) {
+				if action == "" || !contains(dockerViews, action) {
+					return fmt.Errorf("%s %s %s 不是只读的用法（只能用 %s）", name, sub, action, strings.Join(dockerViews, "、"))
 				}
 			}
 		}
@@ -585,10 +1259,8 @@ func checkOne(seg string) error {
 			}
 			return fmt.Errorf("mount 只能不带参数（列出已挂载的）")
 		}
-		for _, f := range flags {
-			if hasFlag(args, joined, f) {
-				return nil
-			}
+		if hasRequiredFlag(name, args, flags) {
+			return nil
 		}
 		return fmt.Errorf("%s 只有加 %s 时才放行", name, strings.Join(flags, " / "))
 	}
@@ -617,18 +1289,99 @@ func contains(list []string, v string) bool {
 	return false
 }
 
-// hasFlag 参数里有没有这个选项：完全相同，或 -X 后面直接跟值（-Xfoo）、--x=foo；含空格的按子串找
-func hasFlag(args []string, joined, f string) bool {
+// hasBadFlag 黑名单匹配（保守 fail-closed）：参数里出现危险选项（完全匹配、--x=foo、--prefix 或单字母短选项合写）即拦截。
+func hasBadFlag(args []string, joined, f string) bool {
 	if strings.Contains(f, " ") || !strings.HasPrefix(f, "-") {
 		return strings.Contains(joined, f) || contains(args, f)
 	}
 	for _, a := range args {
-		if a == f || strings.HasPrefix(a, f+"=") || strings.HasPrefix(f, "--") && strings.HasPrefix(a, f) {
+		if a == "--" {
+			break
+		}
+		if a == f || strings.HasPrefix(a, f+"=") || (strings.HasPrefix(f, "--") && strings.HasPrefix(a, f)) {
 			return true
 		}
 		// 单字母选项合写：-tf、-bn1；或直接跟值：-ofile
 		if len(f) == 2 && strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.Contains(a[1:], f[1:]) {
 			return true
+		}
+	}
+	return false
+}
+
+// needFlagArgOpts 各白名单必选选项命令中「带值的短选项」集合，防止把其他选项的参数值里的字母（如 unzip -d/tmp/evil 的 'l'、nc -e/tmp/z 的 'z'）误判成必选开关。
+var needFlagArgOpts = map[string]string{
+	"top":       "dnpuUw",
+	"ping":      "FIMQSTWilmpstw",
+	"nc":        "GIOPTVWXYcegiopqsxw",
+	"sysctl":    "fpr",
+	"tar":       "fC",
+	"unzip":     "dPxOI",
+	"dpkg":      "irPRAC",
+	"rpm":       "rDE",
+	"iptables":  "tmpsdiogjwW",
+	"ip6tables": "tmpsdiogjwW",
+}
+
+// hasRequiredFlag 白名单严格匹配：只识别真正的选项开关，跳过带值选项的参数与 "--" 后的位置参数，
+// 绝不把带值短选项内联参数中的字母当作必选开关命中。
+func hasRequiredFlag(name string, args []string, required []string) bool {
+	argOpts := needFlagArgOpts[name]
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			break
+		}
+		// tar 旧式无横线选项簇仅允许出现在 args[0]（如 tar tvf a.tar）
+		if name == "tar" && i == 0 && !strings.HasPrefix(a, "-") && !strings.Contains(a, "/") && !strings.Contains(a, ".") {
+			if isShortFlagWithChar("-"+a, argOpts, 't') {
+				return true
+			}
+			continue
+		}
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			continue
+		}
+		for _, f := range required {
+			if strings.Contains(f, " ") {
+				parts := strings.Fields(f)
+				if len(parts) == 2 && a == parts[0] && i+1 < len(args) && args[i+1] == parts[1] {
+					return true
+				}
+				continue
+			}
+			if !strings.HasPrefix(f, "-") {
+				continue
+			}
+			if a == f {
+				return true
+			}
+			if strings.HasPrefix(f, "--") && strings.HasPrefix(a, f+"=") {
+				return true
+			}
+			if !strings.HasPrefix(f, "--") && !strings.HasPrefix(a, "--") {
+				if len(f) == 2 {
+					if isShortFlagWithChar(a, argOpts, f[1]) {
+						return true
+					}
+				} else if strings.HasPrefix(a, f) {
+					// 多字符合写白名单如 -bn1、-nL、-nvL、-tvf：要求短选项前缀字符均非带值选项后再匹配
+					okAll := true
+					for k := 1; k < len(f); k++ {
+						if !isShortFlagWithChar(a, argOpts, f[k]) {
+							okAll = false
+							break
+						}
+					}
+					if okAll {
+						return true
+					}
+				}
+			}
+		}
+		// 若当前短选项消耗下一个独立参数（如 ping -I eth0、iptables -t nat），跳过其值防止值被当开关
+		if argOpts != "" && shortOptTakesNextArg(a, argOpts) {
+			i++
 		}
 	}
 	return false

@@ -34,6 +34,9 @@ func compactForModel(msgs []Message) []Message {
 				m.Text = Clip(m.Text, oldResultMax) + "\n…（早先的输出太长，已省略；需要的话重新查看）"
 			}
 		case "assistant":
+			if len(m.Raw) > 0 && strings.TrimSpace(m.Text) == "" && len(m.Calls) == 0 {
+				m.Text = "（无回复内容）"
+			}
 			m.Raw = nil // 不再带回思考内容，用文字和工具调用重建
 		case "user":
 			if n := len(m.Images); n > 0 {
@@ -92,6 +95,9 @@ func compactForModel(msgs []Message) []Message {
 		lastAssistant := lastRoleIndex(out, "assistant")
 		for i := 0; i < lastAssistant; i++ {
 			if out[i].Role == "assistant" {
+				if len(out[i].Raw) > 0 && strings.TrimSpace(out[i].Text) == "" && len(out[i].Calls) == 0 {
+					out[i].Text = "（无回复内容）"
+				}
 				out[i].Raw = nil
 			}
 		}

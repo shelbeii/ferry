@@ -94,10 +94,11 @@ func (p *openaiProvider) Step(ctx context.Context, system string, msgs []Message
 		return Message{}, err
 	}
 	defer resp.Body.Close()
+	convID := convIDFromContext(ctx)
 	if !strings.Contains(resp.Header.Get("Content-Type"), "event-stream") {
 		// 不支持流式的服务：按一次性返回解析
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
-		return p.parseFull(raw)
+		return p.parseFull(convID, raw)
 	}
 	var text, reasoning strings.Builder
 	thinkSplit := newThinkSplitter(func(kind, s string) {
@@ -112,8 +113,15 @@ func (p *openaiProvider) Step(ctx context.Context, system string, msgs []Message
 		id, name string
 		args     strings.Builder
 	}
-	calls := map[int]*pendingCall{}
-	var order []int
+	var calls []*pendingCall
+	byIndex := map[int]*pendingCall{}
+	byID := map[string]*pendingCall{}
+	var active *pendingCall
+	newCall := func() *pendingCall {
+		pc := &pendingCall{}
+		calls = append(calls, pc)
+		return pc
+	}
 	finish := ""
 	var usage *oaUsage
 	sc := bufio.NewScanner(resp.Body)
@@ -134,7 +142,7 @@ func (p *openaiProvider) Step(ctx context.Context, system string, msgs []Message
 					Reasoning    *string `json:"reasoning_content"`
 					ReasoningAlt *string `json:"reasoning"`
 					ToolCalls    []struct {
-						Index    int    `json:"index"`
+						Index    *int   `json:"index"`
 						ID       string `json:"id"`
 						Function struct {
 							Name      string `json:"name"`
@@ -173,19 +181,42 @@ func (p *openaiProvider) Step(ctx context.Context, system string, msgs []Message
 			thinkSplit.Write(*d)
 		}
 		for _, tc := range c.Delta.ToolCalls {
-			pc := calls[tc.Index]
+			var pc *pendingCall
+			if tc.ID != "" {
+				pc = byID[tc.ID]
+			}
+			if pc == nil && tc.Index != nil {
+				if existing := byIndex[*tc.Index]; existing != nil {
+					if (tc.ID != "" && existing.id != "" && existing.id != tc.ID) ||
+						(tc.ID == "" && tc.Function.Name != "" && existing.name != "" && existing.name != tc.Function.Name) {
+						pc = newCall()
+					} else {
+						pc = existing
+					}
+				} else {
+					pc = newCall()
+				}
+				byIndex[*tc.Index] = pc
+			}
 			if pc == nil {
-				pc = &pendingCall{}
-				calls[tc.Index] = pc
-				order = append(order, tc.Index)
+				switch {
+				case tc.ID != "":
+					pc = newCall()
+				case active != nil && (tc.Function.Name == "" || (tc.Function.Name == active.name && !isJSONObject([]byte(strings.TrimSpace(active.args.String()))))):
+					pc = active
+				default:
+					pc = newCall()
+				}
 			}
 			if tc.ID != "" {
 				pc.id = tc.ID
+				byID[tc.ID] = pc
 			}
 			if tc.Function.Name != "" {
 				pc.name = tc.Function.Name
 			}
 			pc.args.WriteString(tc.Function.Arguments)
+			active = pc
 		}
 	}
 	thinkSplit.Flush()
@@ -199,9 +230,8 @@ func (p *openaiProvider) Step(ctx context.Context, system string, msgs []Message
 	if reasoning.Len() > 0 {
 		out.Raw, _ = json.Marshal(reasoning.String())
 	}
-	for _, i := range order {
-		pc := calls[i]
-		out.Calls = append(out.Calls, parseOpenAIToolCall(pc.id, pc.name, pc.args.String(), finish == "length"))
+	for _, pc := range calls {
+		out.Calls = append(out.Calls, parseOpenAIToolCallForConv(convID, pc.id, pc.name, pc.args.String(), finish == "length"))
 	}
 	if finish == "length" && len(out.Calls) == 0 {
 		out.Text += "\n（回答太长被截断了）"
@@ -230,6 +260,10 @@ func isStreamOptionsUnsupported(err error) bool {
 }
 
 func parseOpenAIToolCall(id, name, rawArgs string, truncated bool) ToolCall {
+	return parseOpenAIToolCallForConv("", id, name, rawArgs, truncated)
+}
+
+func parseOpenAIToolCallForConv(convID, id, name, rawArgs string, truncated bool) ToolCall {
 	trimmed := strings.TrimSpace(rawArgs)
 	if trimmed == "" {
 		tc := ToolCall{ID: id, Name: name, Input: json.RawMessage("{}")}
@@ -240,11 +274,16 @@ func parseOpenAIToolCall(id, name, rawArgs string, truncated bool) ToolCall {
 	}
 	in := json.RawMessage(trimmed)
 	if !json.Valid(in) {
-		reason := "不是合法 JSON：" + Clip(trimmed, 200)
+		safe := Redact(MaskSecretsJSON(convID, trimmed))
+		reason := "不是合法 JSON：" + Clip(safe, 200)
 		if truncated {
-			reason = "输出达到长度限制导致 JSON 被截断：" + Clip(trimmed, 200)
+			reason = "输出达到长度限制导致 JSON 被截断：" + Clip(safe, 200)
 		}
 		return ToolCall{ID: id, Name: name, Input: json.RawMessage("{}"), ParseError: reason}
+	}
+	if !isJSONObject(in) {
+		safe := Redact(MaskSecretsJSON(convID, trimmed))
+		return ToolCall{ID: id, Name: name, Input: json.RawMessage("{}"), ParseError: "工具参数必须是 JSON 对象：" + Clip(safe, 200)}
 	}
 	tc := ToolCall{ID: id, Name: name, Input: in}
 	if truncated {
@@ -461,7 +500,7 @@ func (u *oaUsage) toUsage() *Usage {
 }
 
 // parseFull 一次性返回的回复（不支持流式的服务）。
-func (p *openaiProvider) parseFull(raw []byte) (Message, error) {
+func (p *openaiProvider) parseFull(convID string, raw []byte) (Message, error) {
 	var r struct {
 		Choices []struct {
 			Message      oaMessage `json:"message"`
@@ -496,7 +535,7 @@ func (p *openaiProvider) parseFull(raw []byte) (Message, error) {
 	}
 	truncated := r.Choices[0].FinishReason == "length"
 	for _, c := range m.ToolCalls {
-		out.Calls = append(out.Calls, parseOpenAIToolCall(c.ID, c.Function.Name, c.Function.Arguments, truncated))
+		out.Calls = append(out.Calls, parseOpenAIToolCallForConv(convID, c.ID, c.Function.Name, c.Function.Arguments, truncated))
 	}
 	if truncated && len(out.Calls) == 0 {
 		out.Text += "\n（回答太长被截断了）"

@@ -94,3 +94,69 @@ func TestRedactHardening(t *testing.T) {
 		t.Errorf("命令行引号中的 secret 代号被误伤：\n%s", out)
 	}
 }
+
+func TestR06RedactMongoExtendedJSONSensitiveKeys(t *testing.T) {
+	// MongoDB Extended JSON 字符串单元格中的敏感键（含下划线、连字符与驼峰变体）
+	doc := `{"_id":{"$oid":"507f1f77bcf86cd799439011"},` +
+		`"passphrase":"my-key-passphrase-1",` +
+		`"signing_key":"sig-key-secret-2",` +
+		`"signingKey":"sig-camel-secret-3",` +
+		`"master_key":"master-key-secret-4",` +
+		`"master-key":"master-kebab-secret-5",` +
+		`"client_key":"client-key-secret-6",` +
+		`"encryption_key":"enc-key-secret-7",` +
+		`"secret_key":"sec-key-secret-8",` +
+		`"access_key":"acc-key-secret-9",` +
+		`"private_key":"priv-key-secret-10",` +
+		`"api_secret":"api-sec-secret-11",` +
+		`"client_secret":"cli-sec-secret-12",` +
+		`"primary_key":"keep-primary-id",` +
+		`"public_key":"keep-public-id",` +
+		`"name":"alice",` +
+		`"note":"master plan for signing docs"}`
+
+	out := Redact(doc)
+	for _, leaked := range []string{
+		"my-key-passphrase-1",
+		"sig-key-secret-2",
+		"sig-camel-secret-3",
+		"master-key-secret-4",
+		"master-kebab-secret-5",
+		"client-key-secret-6",
+		"enc-key-secret-7",
+		"sec-key-secret-8",
+		"acc-key-secret-9",
+		"priv-key-secret-10",
+		"api-sec-secret-11",
+		"cli-sec-secret-12",
+	} {
+		if strings.Contains(out, leaked) {
+			t.Errorf("R06 MongoDB Extended JSON 敏感值未脱敏 %q：\n%s", leaked, out)
+		}
+	}
+	// 确认普通文本与非敏感键名零误伤
+	for _, kept := range []string{
+		`"primary_key":"keep-primary-id"`,
+		`"public_key":"keep-public-id"`,
+		`"name":"alice"`,
+		`"note":"master plan for signing docs"`,
+		`"passphrase":"******"`,
+		`"signing_key":"******"`,
+		`"master_key":"******"`,
+		`"client_key":"******"`,
+		`"encryption_key":"******"`,
+	} {
+		if !strings.Contains(out, kept) {
+			t.Errorf("R06 输出应保留 %q：\n%s", kept, out)
+		}
+	}
+	// 同时验证配置文件行级 passphrase 与 Authorization: Bearer 未受干扰
+	cfg := "passphrase super-line-pass\nAuthorization: Bearer my-bearer-tok\n"
+	cfgOut := Redact(cfg)
+	if strings.Contains(cfgOut, "super-line-pass") || strings.Contains(cfgOut, "my-bearer-tok") {
+		t.Fatalf("R06 行级 passphrase 或 Bearer 脱敏失效：%q", cfgOut)
+	}
+	if !strings.Contains(cfgOut, "Authorization: Bearer ******") {
+		t.Fatalf("R06 Authorization: Bearer 格式不应被 reKV 破坏：%q", cfgOut)
+	}
+}

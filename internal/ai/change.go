@@ -167,7 +167,24 @@ func stripPrefixDetail(w []string) ([]string, bool, bool) {
 				w = w[1:]
 			}
 			continue
-		case base == "command":
+		case base == "doas":
+			sudo = true
+			w = w[1:]
+			for len(w) > 0 && strings.HasPrefix(w[0], "-") {
+				if w[0] == "--" {
+					w = w[1:]
+					break
+				}
+				if w[0] == "-s" || isShortFlagWithChar(w[0], "Cu", 's') {
+					sudoShell = true
+				}
+				if shortOptTakesNextArg(w[0], "Cu") && len(w) > 1 {
+					w = w[1:]
+				}
+				w = w[1:]
+			}
+			continue
+		case base == "command" || base == "builtin":
 			w = w[1:]
 			for len(w) > 0 && strings.HasPrefix(w[0], "-") {
 				if w[0] == "--" {
@@ -177,8 +194,24 @@ func stripPrefixDetail(w []string) ([]string, bool, bool) {
 				w = w[1:]
 			}
 			continue
-		case base == "nohup" || base == "time":
+		case base == "nohup":
 			w = w[1:]
+			if len(w) > 0 && w[0] == "--" {
+				w = w[1:]
+			}
+			continue
+		case base == "time":
+			w = w[1:]
+			for len(w) > 0 && strings.HasPrefix(w[0], "-") {
+				if w[0] == "--" {
+					w = w[1:]
+					break
+				}
+				if (shortOptTakesNextArg(w[0], "fo") || w[0] == "--format" || w[0] == "--output") && len(w) > 1 {
+					w = w[1:]
+				}
+				w = w[1:]
+			}
 			continue
 		case strings.Contains(w[0], "=") && !strings.HasPrefix(w[0], "-") && !strings.HasPrefix(w[0], "/"):
 			w = w[1:]
@@ -209,8 +242,21 @@ func stripCommandLead(w []string) ([]string, bool, bool) {
 	return w, sudo, sudoShell
 }
 
-// UsesSudo 命令里有没有用 sudo。
+// UsesSudo 命令里有没有用 sudo / doas（含命令替换内部）。
 func UsesSudo(cmd string) bool {
+	return usesSudoDepth(cmd, 0)
+}
+
+func usesSudoDepth(cmd string, depth int) bool {
+	if depth > 6 {
+		return false
+	}
+	subs, _ := extractCommandSubstitutions(cmd)
+	for _, sub := range subs {
+		if usesSudoDepth(sub, depth+1) {
+			return true
+		}
+	}
 	for _, seg := range splitCommands(cmd) {
 		if _, sudo, _ := stripCommandLead(words(strings.TrimSpace(seg))); sudo {
 			return true
@@ -232,7 +278,27 @@ var (
 // CommandKind 一条要改动服务器的命令属于哪类，如「yum install」「systemctl restart」「mkdir」；多条命令时把各条的类合起来。
 func CommandKind(cmd string) string {
 	set := map[string]bool{}
-	for _, seg := range splitCommands(strings.TrimSpace(cmd)) {
+	collectCommandKinds(strings.TrimSpace(cmd), set, 0)
+	var ks []string
+	for k := range set {
+		ks = append(ks, k)
+	}
+	sort.Strings(ks)
+	if len(ks) == 0 {
+		return "其他命令"
+	}
+	return strings.Join(ks, " + ")
+}
+
+func collectCommandKinds(cmd string, set map[string]bool, depth int) {
+	if depth > 6 || cmd == "" {
+		return
+	}
+	subs, _ := extractCommandSubstitutions(cmd)
+	for _, sub := range subs {
+		collectCommandKinds(strings.TrimSpace(sub), set, depth+1)
+	}
+	for _, seg := range splitCommands(cmd) {
 		if strings.TrimSpace(seg) == "" || checkOne(seg) == nil {
 			continue // 只读的部分不算
 		}
@@ -253,11 +319,8 @@ func CommandKind(cmd string) string {
 				}
 			}
 		case withSub[k]:
-			for _, a := range w[1:] {
-				if !strings.HasPrefix(a, "-") {
-					k += " " + a
-					break
-				}
+			if sub, _ := extractSubcommand(k, w[1:]); sub != "" {
+				k += " " + sub
 			}
 		}
 		set[k] = true
@@ -265,18 +328,69 @@ func CommandKind(cmd string) string {
 	for _, f := range redirectTargets(cmd) {
 		set["写 "+WriteScope(f)] = true
 	}
-	var ks []string
-	for k := range set {
-		ks = append(ks, k)
-	}
-	sort.Strings(ks)
-	if len(ks) == 0 {
-		return "其他命令"
-	}
-	return strings.Join(ks, " + ")
 }
 
-// redirectTargets 命令里用 > 或 >> 写入的文件（引号里的不算；2>&1、/dev/null 不算）。
+// isFDTarget 判断 >& 后紧跟的目标是否为文件描述符（如 1、2、-、1-）而非文件路径。
+func isFDTarget(tok string) bool {
+	if tok == "" {
+		return false
+	}
+	if tok == "-" {
+		return true
+	}
+	s := strings.TrimSuffix(tok, "-")
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// scanRedirectWord 从 j 位置读取单个 shell 目标词（支持单/双引号与反斜杠转义），返回去引号后的路径与结束偏移。
+func scanRedirectWord(cmd string, j int) (string, int) {
+	k := j
+	quote := byte(0)
+	for k < len(cmd) {
+		c := cmd[k]
+		switch {
+		case quote == '\'':
+			if c == '\'' {
+				quote = 0
+			}
+			k++
+		case quote == '"':
+			if c == '\\' && k+1 < len(cmd) {
+				k += 2
+			} else {
+				if c == '"' {
+					quote = 0
+				}
+				k++
+			}
+		case c == '\\' && k+1 < len(cmd):
+			k += 2
+		case c == '\'' || c == '"':
+			quote = c
+			k++
+		case c == ' ' || c == '\t' || c == ';' || c == '|' || c == '&' || c == '<' || c == '>' || c == '\n' || c == '\r' || c == '(' || c == ')':
+			goto done
+		default:
+			k++
+		}
+	}
+done:
+	raw := cmd[j:k]
+	if ws := words(raw); len(ws) > 0 {
+		return ws[0], k
+	}
+	return strings.Trim(raw, `"'`), k
+}
+
+// redirectTargets 命令里用 >、>>、>|、>& file、&>、<> 写入的文件（引号里的不算；2>&1、>&2、>&-、/dev/null 不算）。
 func redirectTargets(cmd string) []string {
 	var out []string
 	quote := byte(0)
@@ -297,26 +411,42 @@ func redirectTargets(cmd string) []string {
 			i++
 		case c == '\'' || c == '"':
 			quote = c
-		case c == '>':
-			j := i + 1
-			if j < len(cmd) && cmd[j] == '>' {
+		case c == '<' && i+1 < len(cmd) && cmd[i+1] == '>':
+			// <> 以读写方式打开文件
+			j := i + 2
+			for j < len(cmd) && (cmd[j] == ' ' || cmd[j] == '\t') {
 				j++
 			}
-			if j < len(cmd) && cmd[j] == '&' { // 2>&1
-				i = j
-				continue
-			}
-			for j < len(cmd) && cmd[j] == ' ' {
-				j++
-			}
-			k := j
-			for k < len(cmd) && !strings.ContainsRune(" ;|&<>", rune(cmd[k])) {
-				k++
-			}
-			if f := strings.Trim(cmd[j:k], `"'`); f != "" && f != "/dev/null" {
+			f, k := scanRedirectWord(cmd, j)
+			if f != "" && f != "/dev/null" {
 				out = append(out, f)
 			}
-			i = k - 1
+			i = max(k-1, i+1)
+		case c == '>':
+			j := i + 1
+			if j < len(cmd) && cmd[j] == '(' {
+				// >(...) 进程替换，不是重定向到文件
+				continue
+			}
+			isAmp := false
+			if j < len(cmd) && (cmd[j] == '>' || cmd[j] == '|') {
+				j++
+			} else if j < len(cmd) && cmd[j] == '&' {
+				isAmp = true
+				j++
+			}
+			for j < len(cmd) && (cmd[j] == ' ' || cmd[j] == '\t') {
+				j++
+			}
+			f, k := scanRedirectWord(cmd, j)
+			if isAmp && isFDTarget(f) {
+				i = max(k-1, j-1)
+				continue
+			}
+			if f != "" && f != "/dev/null" {
+				out = append(out, f)
+			}
+			i = max(k-1, j-1)
 		}
 	}
 	return out
@@ -345,13 +475,14 @@ func SensitiveWrite(file string) string {
 	f := path.Clean(strings.ReplaceAll(raw, "\\", "/"))
 	base := path.Base(f)
 	switch {
-	case strings.Contains(f, "/.ssh/") || strings.HasPrefix(f, ".ssh/") || base == "authorized_keys":
+	case strings.Contains(f, "/.ssh/") || strings.HasPrefix(f, ".ssh/") || strings.HasSuffix(f, "/.ssh") || f == ".ssh" || base == "authorized_keys":
 		return "改 SSH 登录相关的文件"
-	case strings.Contains(f, "cron") || strings.HasPrefix(f, "/var/spool/"):
+	case strings.Contains(f, "cron") || f == "/var/spool" || strings.HasPrefix(f, "/var/spool/"):
 		return "改定时任务"
-	case strings.Contains(f, "/systemd/") || strings.HasSuffix(f, ".service") || strings.HasSuffix(f, ".timer"):
+	case strings.Contains(f, "/systemd/") || strings.HasSuffix(f, "/systemd") || strings.HasSuffix(f, ".service") || strings.HasSuffix(f, ".timer"):
 		return "改系统服务"
-	case strings.HasPrefix(f, "/etc/") || strings.HasPrefix(f, "/boot/") || strings.HasPrefix(f, "/usr/") || strings.HasPrefix(f, "/lib"):
+	case f == "/etc" || strings.HasPrefix(f, "/etc/") || f == "/boot" || strings.HasPrefix(f, "/boot/") ||
+		f == "/usr" || strings.HasPrefix(f, "/usr/") || strings.HasPrefix(f, "/lib"):
 		return "改系统文件"
 	case strings.HasPrefix(base, ".") && base != "." && base != "..":
 		return "改隐藏的配置文件（如 .bashrc）"
@@ -359,11 +490,452 @@ func SensitiveWrite(file string) string {
 	return ""
 }
 
+// writeCommandTargets 提取写文件类命令的真实目标路径（涵盖 cp/mv/install/ln 的 -t/--target-directory 与尾随选项、
+// tee、dd of=、sed -i、curl -o/-D/-c、wget -O、sort -o）。
+func writeCommandTargets(name string, args []string) []string {
+	var targets []string
+	switch name {
+	case "tee":
+		afterSep := false
+		for _, a := range args {
+			if !afterSep {
+				if a == "--" {
+					afterSep = true
+					continue
+				}
+				if strings.HasPrefix(a, "-") && a != "-" {
+					continue
+				}
+			}
+			if a != "" && a != "-" && a != "/dev/null" {
+				targets = append(targets, a)
+			}
+		}
+	case "dd":
+		for _, a := range args {
+			if v, ok := strings.CutPrefix(a, "of="); ok && v != "" && v != "/dev/null" {
+				targets = append(targets, v)
+			}
+		}
+	case "cp", "mv", "install", "ln":
+		var valShort string
+		var valLong map[string]bool
+		switch name {
+		case "install":
+			valShort = "gmoSZ"
+			valLong = map[string]bool{"--group": true, "--mode": true, "--owner": true, "--suffix": true, "--context": true, "--backup": true}
+		case "cp":
+			valShort = "S"
+			valLong = map[string]bool{"--suffix": true, "--context": true, "--preserve": true, "--no-preserve": true, "--sparse": true, "--reflink": true}
+		default:
+			valShort = "S"
+			valLong = map[string]bool{"--suffix": true, "--context": true}
+		}
+		var pos []string
+		hasTargetDir := false
+		afterSep := false
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			if !afterSep {
+				if a == "--" {
+					afterSep = true
+					continue
+				}
+				if a == "--target-directory" {
+					hasTargetDir = true
+					if i+1 < len(args) {
+						targets = append(targets, args[i+1])
+						i++
+					}
+					continue
+				}
+				if v, ok := strings.CutPrefix(a, "--target-directory="); ok {
+					hasTargetDir = true
+					if v != "" {
+						targets = append(targets, v)
+					}
+					continue
+				}
+				if valLong[a] {
+					i++
+					continue
+				}
+				if strings.HasPrefix(a, "--") {
+					continue
+				}
+				if strings.HasPrefix(a, "-") && len(a) > 1 {
+					// 检查短选项中是否含 -t（支持 -t dir、-tdir、-rt dir、-rtdir）
+					handled := false
+					for k := 1; k < len(a); k++ {
+						ch := a[k]
+						if ch == 't' {
+							hasTargetDir = true
+							handled = true
+							if k+1 < len(a) {
+								targets = append(targets, a[k+1:])
+							} else if i+1 < len(args) {
+								targets = append(targets, args[i+1])
+								i++
+							}
+							break
+						}
+						if strings.IndexByte(valShort, ch) >= 0 {
+							handled = true
+							if k == len(a)-1 && i+1 < len(args) {
+								i++
+							}
+							break
+						}
+					}
+					if handled {
+						continue
+					}
+					continue
+				}
+			}
+			pos = append(pos, a)
+		}
+		if !hasTargetDir && len(pos) > 0 {
+			targets = append(targets, pos[len(pos)-1])
+		}
+	case "sed":
+		inPlace := false
+		hasScriptFlag := false
+		var pos []string
+		afterSep := false
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			if !afterSep {
+				if a == "--" {
+					afterSep = true
+					continue
+				}
+				if a == "--in-place" || strings.HasPrefix(a, "--in-place=") {
+					inPlace = true
+					continue
+				}
+				if a == "-e" || a == "--expression" || a == "-f" || a == "--file" {
+					hasScriptFlag = true
+					i++
+					continue
+				}
+				if strings.HasPrefix(a, "--expression=") || strings.HasPrefix(a, "--file=") {
+					hasScriptFlag = true
+					continue
+				}
+				if strings.HasPrefix(a, "--") {
+					continue
+				}
+				if strings.HasPrefix(a, "-") && len(a) > 1 {
+					for k := 1; k < len(a); k++ {
+						ch := a[k]
+						if ch == 'i' {
+							inPlace = true
+							break // -i.bak 后面紧跟扩展名
+						}
+						if ch == 'e' || ch == 'f' {
+							hasScriptFlag = true
+							if k == len(a)-1 && i+1 < len(args) {
+								i++
+							}
+							break
+						}
+					}
+					continue
+				}
+			}
+			pos = append(pos, a)
+		}
+		if inPlace {
+			start := 0
+			if !hasScriptFlag && len(pos) > 0 {
+				start = 1 // 第一个位置参数是 sed 脚本，后面才是被原地改写的文件
+			}
+			targets = append(targets, pos[start:]...)
+		}
+	case "curl":
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			if a == "--" {
+				break
+			}
+			switch {
+			case a == "-o" || a == "--output" || a == "-D" || a == "--dump-header" || a == "-c" || a == "--cookie-jar":
+				if i+1 < len(args) && args[i+1] != "/dev/null" {
+					targets = append(targets, args[i+1])
+				}
+				i++
+			case strings.HasPrefix(a, "--output=") || strings.HasPrefix(a, "--dump-header=") || strings.HasPrefix(a, "--cookie-jar="):
+				if _, v, ok := strings.Cut(a, "="); ok && v != "" && v != "/dev/null" {
+					targets = append(targets, v)
+				}
+			case strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && len(a) > 1:
+				for k := 1; k < len(a); k++ {
+					ch := a[k]
+					if ch == 'o' || ch == 'D' || ch == 'c' {
+						if k+1 < len(a) {
+							if v := a[k+1:]; v != "/dev/null" {
+								targets = append(targets, v)
+							}
+						} else if i+1 < len(args) {
+							if v := args[i+1]; v != "/dev/null" {
+								targets = append(targets, v)
+							}
+							i++
+						}
+						break
+					}
+					if strings.IndexByte("AbCdEFHKmQrtTuUwXxyYz", ch) >= 0 {
+						if k == len(a)-1 && i+1 < len(args) {
+							i++
+						}
+						break
+					}
+				}
+			}
+		}
+	case "wget":
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			if a == "--" {
+				break
+			}
+			switch {
+			case a == "-O" || a == "--output-document" || a == "-o" || a == "--output-file" || a == "-a" || a == "--append-output":
+				if i+1 < len(args) && args[i+1] != "-" && args[i+1] != "/dev/null" {
+					targets = append(targets, args[i+1])
+				}
+				i++
+			case strings.HasPrefix(a, "--output-document=") || strings.HasPrefix(a, "--output-file=") || strings.HasPrefix(a, "--append-output="):
+				if _, v, ok := strings.Cut(a, "="); ok && v != "" && v != "-" && v != "/dev/null" {
+					targets = append(targets, v)
+				}
+			case strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && len(a) > 1:
+				for k := 1; k < len(a); k++ {
+					ch := a[k]
+					if ch == 'O' || ch == 'o' || ch == 'a' {
+						if k+1 < len(a) {
+							if v := a[k+1:]; v != "-" && v != "/dev/null" {
+								targets = append(targets, v)
+							}
+						} else if i+1 < len(args) {
+							if v := args[i+1]; v != "-" && v != "/dev/null" {
+								targets = append(targets, v)
+							}
+							i++
+						}
+						break
+					}
+					if strings.IndexByte("eiBtTwQPUlARDXI", ch) >= 0 {
+						if k == len(a)-1 && i+1 < len(args) {
+							i++
+						}
+						break
+					}
+				}
+			}
+		}
+	case "sort":
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			if a == "--" {
+				break
+			}
+			if a == "-o" || a == "--output" {
+				if i+1 < len(args) && args[i+1] != "/dev/null" {
+					targets = append(targets, args[i+1])
+				}
+				i++
+				continue
+			}
+			if v, ok := strings.CutPrefix(a, "--output="); ok && v != "" && v != "/dev/null" {
+				targets = append(targets, v)
+				continue
+			}
+			if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && len(a) > 1 {
+				for k := 1; k < len(a); k++ {
+					ch := a[k]
+					if ch == 'o' {
+						if k+1 < len(a) {
+							if v := a[k+1:]; v != "/dev/null" {
+								targets = append(targets, v)
+							}
+						} else if i+1 < len(args) {
+							if v := args[i+1]; v != "/dev/null" {
+								targets = append(targets, v)
+							}
+							i++
+						}
+						break
+					}
+					if strings.IndexByte("kStT", ch) >= 0 {
+						if k == len(a)-1 && i+1 < len(args) {
+							i++
+						}
+						break
+					}
+				}
+			}
+		}
+	}
+	return targets
+}
+
+// prefixWriteTargets 检查命令前缀（如 GNU time -o /etc/cron.d/job）里隐藏的写文件目标。
+func prefixWriteTargets(raw []string) []string {
+	var out []string
+	w := raw
+	for len(w) > 0 {
+		for len(w) > 0 && shellLead[w[0]] {
+			w = w[1:]
+		}
+		if len(w) == 0 {
+			break
+		}
+		base := path.Base(w[0])
+		if base == "time" {
+			w = w[1:]
+			for len(w) > 0 && strings.HasPrefix(w[0], "-") {
+				if w[0] == "--" {
+					w = w[1:]
+					break
+				}
+				if (w[0] == "-o" || w[0] == "--output" || shortOptTakesNextArg(w[0], "o")) && len(w) > 1 {
+					out = append(out, w[1])
+					w = w[2:]
+					continue
+				}
+				if v, ok := strings.CutPrefix(w[0], "--output="); ok && v != "" {
+					out = append(out, v)
+					w = w[1:]
+					continue
+				}
+				if strings.HasPrefix(w[0], "-") && !strings.HasPrefix(w[0], "--") {
+					if idx := strings.IndexByte(w[0][1:], 'o'); idx >= 0 && 2+idx < len(w[0]) {
+						out = append(out, w[0][2+idx:])
+					}
+				}
+				if (shortOptTakesNextArg(w[0], "f") || w[0] == "--format") && len(w) > 1 {
+					w = w[2:]
+					continue
+				}
+				w = w[1:]
+			}
+			continue
+		}
+		next, _, _ := stripPrefixDetail(w)
+		if len(next) == len(w) {
+			break
+		}
+		w = next
+	}
+	return out
+}
+
+func isAwkName(name string) bool {
+	return name == "awk" || name == "gawk" || name == "mawk" || name == "nawk"
+}
+
+// awkDanger 检查 awk 程序里是否含 system()/管道命令执行或向敏感路径写文件。
+func awkDanger(args []string) string {
+	joined := strings.Join(args, " ")
+	low := strings.ToLower(joined)
+	if strings.Contains(low, "system(") || strings.Contains(low, "system (") ||
+		(strings.Contains(low, "getline") && strings.Contains(low, "|")) {
+		return "用代码删除文件或执行命令"
+	}
+	for _, arg := range args {
+		// 逐参数扫描 awk 中的 | "cmd" / | 'cmd' / |& 管道命令执行与 > "path" / >> "path" 写文件，
+		// 跟踪双引号字符串字面量状态（处理 \" 与 \\ 转义），避免误杀 OFS="|"、print $1 "|" $2 等格式化脚本，
+		// 也避免 -F '"' 等单引号分隔符参数污染后续脚本参数的引号配对。
+		inStr := false
+		for i := 0; i < len(arg); i++ {
+			if inStr {
+				if arg[i] == '\\' && i+1 < len(arg) {
+					i++
+					continue
+				}
+				if arg[i] == '"' {
+					inStr = false
+				}
+				continue
+			}
+			if arg[i] == '"' {
+				inStr = true
+				continue
+			}
+			if arg[i] == '|' {
+				if i+1 < len(arg) && arg[i+1] == '|' {
+					i++
+					continue
+				}
+				j := i + 1
+				if j < len(arg) && arg[j] == '&' {
+					return "用代码删除文件或执行命令"
+				}
+				for j < len(arg) && (arg[j] == ' ' || arg[j] == '\t') {
+					j++
+				}
+				if j < len(arg) && (arg[j] == '"' || arg[j] == '\'') {
+					return "用代码删除文件或执行命令"
+				}
+				continue
+			}
+			if arg[i] == '>' {
+				j := i + 1
+				if j < len(arg) && arg[j] == '>' {
+					j++
+				}
+				for j < len(arg) && (arg[j] == ' ' || arg[j] == '\t') {
+					j++
+				}
+				if j < len(arg) && (arg[j] == '"' || arg[j] == '\'') {
+					q := arg[j]
+					k := j + 1
+					for k < len(arg) && arg[k] != q {
+						if arg[k] == '\\' && k+1 < len(arg) {
+							k += 2
+							continue
+						}
+						k++
+					}
+					if k > j+1 {
+						target := arg[j+1 : k]
+						if r := SensitiveWrite(target); r != "" {
+							return r
+						}
+					}
+					if q == '"' {
+						i = k
+					}
+				}
+			}
+		}
+	}
+	return ""
+}
+
 // AlwaysAsk 每次都要用户确认的原因（不能「同类不再询问」）；没有时返回空。
 // 执行脚本、代码或别的命令的，以及访问本机和内网以外地址的。
 func AlwaysAsk(cmd string) string {
+	return alwaysAsk(cmd, 0)
+}
+
+func alwaysAsk(cmd string, depth int) string {
+	if depth > 6 {
+		return "命令嵌套层数过深"
+	}
 	if h := ExternalHost(cmd); h != "" {
 		return "访问外部地址 " + h
+	}
+	subs, susp := extractCommandSubstitutions(cmd)
+	for _, sub := range subs {
+		if r := alwaysAsk(sub, depth+1); r != "" {
+			return r
+		}
+	}
+	if susp {
+		return "命令替换语法不完整，无法安全检查"
 	}
 	for _, f := range redirectTargets(cmd) {
 		if r := SensitiveWrite(f); r != "" {
@@ -371,13 +943,25 @@ func AlwaysAsk(cmd string) string {
 		}
 	}
 	for _, seg := range splitCommands(strings.TrimSpace(cmd)) {
-		raw := words(strings.TrimSpace(seg))
+		trimmed := strings.TrimSpace(seg)
+		if trimmed == "" {
+			continue
+		}
+		raw := words(trimmed)
+		for _, f := range prefixWriteTargets(raw) {
+			if r := SensitiveWrite(f); r != "" {
+				return r
+			}
+		}
 		w, _, sudoShell := stripCommandLead(raw)
 		if sudoShell {
 			return "打开 root 的 shell"
 		}
 		if len(w) == 0 {
 			continue
+		}
+		if (len(subs) > 0 || susp) && (strings.Contains(w[0], "$(") || strings.Contains(w[0], "`")) {
+			return "用命令替换动态执行命令"
 		}
 		name := path.Base(w[0])
 		switch {
@@ -386,6 +970,10 @@ func AlwaysAsk(cmd string) string {
 		case strings.HasPrefix(name, "python") || strings.HasPrefix(name, "perl") || strings.HasPrefix(name, "ruby") ||
 			strings.HasPrefix(name, "php") || strings.HasPrefix(name, "node") || strings.HasPrefix(name, "lua"):
 			return "用 " + name + " 执行代码"
+		case isAwkName(name):
+			if r := awkDanger(w[1:]); r != "" {
+				return r
+			}
 		case name == "find":
 			for _, a := range w[1:] {
 				if a == "-exec" || a == "-execdir" || a == "-ok" || a == "-okdir" || a == "-delete" {
@@ -400,17 +988,11 @@ func AlwaysAsk(cmd string) string {
 			}
 		case name == "crontab" || name == "at":
 			return "安排以后自动执行的任务"
-		case name == "tee" || name == "cp" || name == "mv" || name == "install" || name == "ln":
-			// 写到的文件：tee 的参数、cp / mv / install / ln 的最后一个参数
-			targets := w[1:]
-			if name != "tee" && len(targets) > 0 {
-				targets = targets[len(targets)-1:]
-			}
-			for _, a := range targets {
-				if !strings.HasPrefix(a, "-") {
-					if r := SensitiveWrite(a); r != "" {
-						return r
-					}
+		case name == "tee" || name == "cp" || name == "mv" || name == "install" || name == "ln" ||
+			name == "sed" || name == "curl" || name == "wget" || name == "sort":
+			for _, a := range writeCommandTargets(name, w[1:]) {
+				if r := SensitiveWrite(a); r != "" {
+					return r
 				}
 			}
 		case strings.HasSuffix(name, ".sh") || strings.HasPrefix(w[0], "./") || strings.HasPrefix(w[0], "/tmp/"):
@@ -529,8 +1111,8 @@ func hasHereDoc(seg string) bool {
 func Danger(cmd string) string { return danger(cmd, 0) }
 
 func danger(cmd string, depth int) string {
-	if depth > 3 {
-		return ""
+	if depth > 6 {
+		return "命令嵌套层数过深，无法安全检查"
 	}
 	low := strings.ToLower(cmd)
 	if rePipeShell.MatchString(low) {
@@ -538,6 +1120,15 @@ func danger(cmd string, depth int) string {
 			return "直接执行网上下载的脚本"
 		}
 		return "把别的命令的输出当成命令执行"
+	}
+	subs, susp := extractCommandSubstitutions(cmd)
+	for _, sub := range subs {
+		if r := danger(sub, depth+1); r != "" {
+			return r
+		}
+	}
+	if susp {
+		return "命令替换语法不完整或嵌套过深，可能执行隐藏命令"
 	}
 	for _, f := range redirectTargets(cmd) {
 		for _, dev := range []string{"/dev/sd", "/dev/nvme", "/dev/vd", "/dev/xvd", "/dev/mapper/"} {
@@ -556,11 +1147,20 @@ func danger(cmd string, depth int) string {
 		if trimmed == "" {
 			continue
 		}
-		w, _, sudoShell := stripCommandLead(words(trimmed))
+		raw := words(trimmed)
+		for _, f := range prefixWriteTargets(raw) {
+			if r := SensitiveWrite(f); r != "" {
+				return r
+			}
+		}
+		w, _, sudoShell := stripCommandLead(raw)
 		if len(w) == 0 {
 			continue
 		}
-		// sudo -s / -i 后面若带单字符串脚本（如 sudo -s 'rm -rf /'），递归检查整段命令文本。
+		if (len(subs) > 0 || susp) && (strings.Contains(w[0], "$(") || strings.Contains(w[0], "`")) {
+			return "用命令替换动态执行命令"
+		}
+		// sudo -s / -i / doas -s 后面若带单字符串脚本（如 sudo -s 'rm -rf /'），递归检查整段命令文本。
 		if sudoShell {
 			if r := danger(strings.Join(w, " "), depth+1); r != "" {
 				return r
@@ -717,15 +1317,17 @@ func danger(cmd string, depth int) string {
 					return "用代码删除文件或执行命令"
 				}
 			}
-		case name == "tee" || name == "cp" || name == "mv" || name == "install" || name == "ln" || name == "dd":
-			targets := args
-			if name != "tee" && name != "dd" && len(args) > 0 {
-				targets = args[len(args)-1:]
+		case isAwkName(name):
+			if r := awkDanger(args); r != "" {
+				return r
 			}
-			for _, a := range targets {
-				a = strings.TrimPrefix(a, "of=")
-				if strings.HasPrefix(a, "-") {
-					continue
+		case name == "tee" || name == "cp" || name == "mv" || name == "install" || name == "ln" || name == "dd" ||
+			name == "sed" || name == "curl" || name == "wget" || name == "sort":
+			for _, a := range writeCommandTargets(name, args) {
+				for _, dev := range []string{"/dev/sd", "/dev/nvme", "/dev/vd", "/dev/xvd", "/dev/mapper/"} {
+					if strings.HasPrefix(a, dev) {
+						return "直接写磁盘"
+					}
 				}
 				if r := SensitiveWrite(a); r != "" {
 					return r
@@ -771,13 +1373,7 @@ func afterFlags(args []string, shortValued string, longValued ...string) []strin
 }
 
 func dangerOne(name string, args []string) string {
-	sub := ""
-	for _, a := range args {
-		if !strings.HasPrefix(a, "-") {
-			sub = a
-			break
-		}
-	}
+	sub, subRest := extractSubcommand(name, args)
 	joined := " " + strings.Join(args, " ") + " "
 	hasArg := func(list ...string) bool {
 		for _, a := range args {
@@ -797,8 +1393,8 @@ func dangerOne(name string, args []string) string {
 		}
 		return false
 	}
-	touchesKey := func() string {
-		for _, a := range args {
+	touchesKey := func(list []string) string {
+		for _, a := range list {
 			s := strings.TrimSuffix(a, ".service")
 			for _, k := range keyServices {
 				if strings.EqualFold(s, k) || strings.HasPrefix(strings.ToLower(s), strings.ToLower(k)+"@") {
@@ -834,7 +1430,7 @@ func dangerOne(name string, args []string) string {
 		case "reboot", "poweroff", "halt", "kexec", "rescue", "emergency", "isolate":
 			return "关机、重启或切换系统状态"
 		case "stop", "disable", "mask", "kill", "restart":
-			if s := touchesKey(); s != "" {
+			if s := touchesKey(subRest); s != "" {
 				if sub == "restart" {
 					if s == "sshd" || s == "ssh" || s == "network" || s == "NetworkManager" || s == "firewalld" {
 						return "重启 " + s + "，可能断开连接"
@@ -846,7 +1442,7 @@ func dangerOne(name string, args []string) string {
 		}
 	case "service":
 		if hasArg("stop") {
-			if s := touchesKey(); s != "" {
+			if s := touchesKey(args); s != "" {
 				return fmt.Sprintf("停止 %s，依赖它的服务会受影响", s)
 			}
 		}
@@ -875,8 +1471,10 @@ func dangerOne(name string, args []string) string {
 			return "卸载软件包"
 		}
 	case "docker", "podman":
-		if sub == "rm" || sub == "rmi" || sub == "prune" || strings.Contains(joined, " prune") ||
-			(sub == "volume" && strings.Contains(joined, " rm")) || (sub == "compose" && strings.Contains(joined, " down") && hasArg("-v", "--volumes")) {
+		dSub, dAction, _, dActionRest := extractDockerAction(name, args)
+		if dSub == "rm" || dSub == "rmi" || dSub == "prune" || dAction == "prune" || strings.Contains(joined, " prune") ||
+			((dSub == "volume" || dSub == "container" || dSub == "image" || dSub == "network") && (dAction == "rm" || dAction == "remove")) ||
+			(dSub == "compose" && dAction == "down" && (contains(dActionRest, "-v") || contains(dActionRest, "--volumes"))) {
 			return "删除容器、镜像或数据卷"
 		}
 	case "mysql", "mariadb", "psql", "redis-cli", "mongo", "mongosh":

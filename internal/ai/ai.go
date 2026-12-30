@@ -22,6 +22,9 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/captain/ferry/internal/appdir"
+	"github.com/captain/ferry/internal/flock"
 )
 
 // Config 模型配置（设置 → AI）。APIKey 存在系统凭据库，不在设置文件里。
@@ -140,10 +143,26 @@ func (c *Conversation) UsageByModel() map[string]Usage {
 }
 
 type deltaKey struct{}
+type convIDKey struct{}
 
 // withDeltas 模型回复的过程中，把逐段生成的文字（kind = delta）和思考内容（kind = thinking）交给 f。
 func withDeltas(ctx context.Context, f func(kind, text string)) context.Context {
 	return context.WithValue(ctx, deltaKey{}, f)
+}
+
+func withConvID(ctx context.Context, id string) context.Context {
+	if id == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, convIDKey{}, id)
+}
+
+func convIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	id, _ := ctx.Value(convIDKey{}).(string)
+	return id
 }
 
 // emitDelta 服务商把收到的一小段回复交给界面。
@@ -389,8 +408,27 @@ func Load(dir, id string) (*Conversation, error) {
 	return &c, nil
 }
 
+// convSaveMu 按路径分片串行化同一对话文件的原子写入与摘要刷新，
+// 避免未持对话锁并发 Save 时在 Windows 上触发 MoveFileExW 共享冲突或写入过期摘要。
+var convSaveMu [64]sync.Mutex
+
+func lockConvSave(p string) func() {
+	var h uint32 = 2166136261
+	clean := filepath.Clean(p)
+	for i := 0; i < len(clean); i++ {
+		h ^= uint32(clean[i])
+		h *= 16777619
+	}
+	mu := &convSaveMu[h%uint32(len(convSaveMu))]
+	mu.Lock()
+	return mu.Unlock
+}
+
 // Save 保存对话（只有本人能读：里面有服务器上的命令输出）。
 func (c *Conversation) Save(dir string) error {
+	if !ValidConversationID(c.ID) {
+		return fmt.Errorf("对话 ID 无效：%q", c.ID)
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
@@ -400,16 +438,16 @@ func (c *Conversation) Save(dir string) error {
 	if err != nil {
 		return err
 	}
-	tmp := filepath.Join(dir, c.ID+".json.tmp")
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	p := filepath.Join(dir, c.ID+".json")
+	unlock := lockConvSave(p)
+	defer unlock()
+	if err := appdir.WriteFileAtomic(p, b, 0o600); err != nil {
 		return err
 	}
-	path := filepath.Join(dir, c.ID+".json")
-	if err := os.Rename(tmp, path); err != nil {
-		return err
-	}
-	if fi, err := os.Stat(path); err == nil {
+	if fi, err := os.Stat(p); err == nil {
 		saveSummary(dir, c.ID, c, fi)
+	} else {
+		_ = os.Remove(summaryPath(dir, c.ID))
 	}
 	return nil
 }
@@ -517,7 +555,7 @@ func (l *Loop) loop(ctx context.Context, conv *Conversation) error {
 		} else {
 			l.Emit(Event{Type: "status", Text: "正在分析工具结果…"})
 		}
-		sctx := withDeltas(ctx, func(kind, text string) { l.Emit(Event{Type: kind, Text: text}) })
+		sctx := withConvID(withDeltas(ctx, func(kind, text string) { l.Emit(Event{Type: kind, Text: text}) }), conv.ID)
 		reply, err := l.Provider.Step(sctx, l.System, compactForModel(conv.Messages), l.Tools)
 		if err != nil {
 			return err
@@ -980,21 +1018,42 @@ func maskJSONValue(convID string, v any) (any, bool) {
 	}
 }
 
+var auditMu sync.Mutex
+
+const auditLockWait = 5 * time.Second
+
 // AppendAudit 把一条改动记录追加到文件（每行一条 JSON，只有本人能读）。
+// 使用进程内互斥锁与跨进程文件锁串行保护轮转与追加，避免并发写入覆盖历史审计或 Windows 共享冲突。
 func AppendAudit(file string, e AuditEntry) error {
-	if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+	dir := filepath.Dir(file)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	makePrivate(filepath.Dir(file))
-	rotateAudit(file)
+	makePrivate(dir)
+	b, err := json.Marshal(e)
+	if err != nil {
+		return err
+	}
+	auditMu.Lock()
+	defer auditMu.Unlock()
+	unlock, err := flock.Lock(file+".lock", auditLockWait, nil)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	rotErr := rotateAudit(file)
 	f, err := os.OpenFile(file, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	b, _ := json.Marshal(e)
-	_, err = f.Write(append(b, '\n'))
-	return err
+	if _, err := f.Write(append(b, '\n')); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return rotErr
 }
 
 // Clip 太长的文本保留开头和结尾。

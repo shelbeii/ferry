@@ -15,10 +15,10 @@ const mask = "******"
 
 var (
 	rePEM = regexp.MustCompile(`-----BEGIN ([A-Z ]*)PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END ([A-Z ]*)PRIVATE KEY(?: BLOCK)?-----`)
-	// key = value、key: value、"key": "value"（名字里带 password、secret、token、apikey……）
-	reKV = regexp.MustCompile(`(?i)([\w.-]*(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|requirepass|masterauth)[\w.-]*["']?[ \t]*[:=][ \t]*)("(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|[^\s"',;}]+)`)
+	// key = value、key: value、"key": "value"（名字里带 password、passphrase、secret、token、apikey、*_key……）
+	reKV = regexp.MustCompile(`(?i)([\w.-]*(?:password|passwd|pwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|secret[_-]?key|signing[_-]?key|encryption[_-]?key|master[_-]?key|client[_-]?key|credential|requirepass|masterauth)[\w.-]*["']?[ \t]*[:=][ \t]*)("(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|[^\s"',;}]+)`)
 	// 配置文件里「名字 值」一行（如 redis 的 requirepass xxx）
-	reLineKV = regexp.MustCompile(`(?im)^(\s*[\w.-]*(?:password|passwd|secret|token|requirepass|masterauth)[\w.-]*[ \t]+)(\S+)[ \t]*$`)
+	reLineKV = regexp.MustCompile(`(?im)^(\s*[\w.-]*(?:password|passwd|passphrase|secret|token|requirepass|masterauth)[\w.-]*[ \t]+)(\S+)[ \t]*$`)
 	reURL    = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/@]+):([^\s@/]+)@`)
 	reBearer = regexp.MustCompile(`(?i)(authorization:\s*(?:bearer|basic)\s+)(\S+)`)
 	reSK     = regexp.MustCompile(`\b(sk-[A-Za-z0-9_-]{4})[A-Za-z0-9_-]{12,}`)

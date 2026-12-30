@@ -197,86 +197,148 @@ func MaskSecrets(conv, s string) string {
 	return maskSecretsWithOpts(conv, s, false)
 }
 
-// MaskSecretsJSON 额外遮住 JSON 字符串字面量转义形式（含 RFC 8259 \uXXXX、\/、\b、\f、\"、\\、\n 等及截断的未闭合字符串），
-// 用于遮罩损坏/截断的工具调用 ParseError 片段、模型正文或思考文本中的 JSON 秘密片段。
+// MaskSecretsJSON 额外遮住 JSON 字符串字面量转义形式（含 RFC 8259 \uXXXX、\/、\b、\f、\"、\\、\n 等、
+// 截断的未闭合字符串、Clip 省略片段及引号奇偶错位文本），用于遮罩损坏/截断的工具调用 ParseError、模型正文或思考文本中的秘密片段。
 func MaskSecretsJSON(conv, s string) string {
-	if s == "" || !hasConversationSecrets(conv) {
+	if s == "" || conv == "" {
 		return s
 	}
-	s = maskJSONStringSpans(conv, s)
-	return maskSecretsWithOpts(conv, s, true)
+	baseVals, allVals := secretMaskCandidates(conv, true)
+	if len(baseVals) == 0 {
+		return s
+	}
+	if strings.ContainsRune(s, '\\') {
+		s = maskEscapedJSON(s, baseVals)
+	}
+	for _, v := range allVals {
+		s = strings.ReplaceAll(s, v, mask)
+	}
+	return s
 }
 
-func hasConversationSecrets(conv string) bool {
+// secretMaskCandidates 一次性持锁收集某对话需要遮罩的候选值（按长度降序排列）。
+func secretMaskCandidates(conv string, includeJSON bool) (baseVals, allVals []string) {
+	if conv == "" {
+		return nil, nil
+	}
 	secretStore.Lock()
-	defer secretStore.Unlock()
+	rawVals := make([]string, 0, len(secretStore.m[conv]))
 	for _, v := range secretStore.m[conv] {
 		if len(v) >= minMaskLen {
-			return true
+			rawVals = append(rawVals, v)
 		}
 	}
-	return false
+	secretStore.Unlock()
+	if len(rawVals) == 0 {
+		return nil, nil
+	}
+	seenBase := make(map[string]bool, len(rawVals)*5)
+	addBase := func(cand string) {
+		if len(cand) >= minMaskLen && !seenBase[cand] {
+			seenBase[cand] = true
+			baseVals = append(baseVals, cand)
+		}
+	}
+	for _, v := range rawVals {
+		addBase(v)
+		addBase(base64.StdEncoding.EncodeToString([]byte(v)))
+		addBase(base64.RawStdEncoding.EncodeToString([]byte(v)))
+		addBase(base64.URLEncoding.EncodeToString([]byte(v)))
+		addBase(base64.RawURLEncoding.EncodeToString([]byte(v)))
+	}
+	sort.Slice(baseVals, func(i, j int) bool { return len(baseVals[i]) > len(baseVals[j]) })
+	if !includeJSON {
+		return baseVals, baseVals
+	}
+	seenAll := make(map[string]bool, len(baseVals)+len(rawVals)*2)
+	allVals = make([]string, 0, len(baseVals)+len(rawVals)*2)
+	for _, c := range baseVals {
+		seenAll[c] = true
+		allVals = append(allVals, c)
+	}
+	addAll := func(cand string) {
+		if len(cand) >= minMaskLen && !seenAll[cand] {
+			seenAll[cand] = true
+			allVals = append(allVals, cand)
+		}
+	}
+	for _, v := range rawVals {
+		// 默认关闭 HTML 转义（与大模型输出的普通 JSON 一致，避免含 &/< / > 的密码被转为 \u0026 而漏遮）；
+		// 同时保留 json.Marshal 默认形式（含 \u0026）作为补充，覆盖 Go 序列化输出。
+		addAll(encodeJSONStringInner(v))
+		if jb, err := json.Marshal(v); err == nil && len(jb) >= 2 {
+			addAll(string(jb[1 : len(jb)-1]))
+		}
+	}
+	sort.Slice(allVals, func(i, j int) bool { return len(allVals[i]) > len(allVals[j]) })
+	return baseVals, allVals
 }
 
-// maskJSONStringSpans 扫描文本中的 JSON 字符串字面量（含截断文本末尾未闭合的 "...），
-// 按 RFC 8259 完整反转义后执行 MaskSecrets，命中时重新编码回写（不启用 HTML 转义），阻断 \uXXXX / \/ / \b / \f / 部分转义绕过。
-func maskJSONStringSpans(conv, s string) string {
-	if !strings.ContainsRune(s, '"') {
-		return s
-	}
-	var out strings.Builder
-	n := len(s)
-	last := 0
-	changed := false
-	for i := 0; i < n; i++ {
-		if s[i] != '"' {
-			continue
-		}
-		j := i + 1
-		hasEsc := false
-		closed := false
-		for j < n {
-			if s[j] == '\\' {
-				hasEsc = true
-				if j+1 >= n {
-					j = n
-					break
-				}
-				j += 2
-				continue
-			}
-			if s[j] == '"' {
-				closed = true
+// maskEscapedJSON 无引号依赖地对 s 中的 RFC 8259 转义序列（含 \uXXXX、UTF-16 代理对、\/、\b、\f 及双重转义）
+// 做带字节偏移映射的解码匹配，并仅把命中的原始转义区间替换为 mask，保留非敏感内容原样，
+// 彻底免疫 Clip 截断与未配对引号造成的引号奇偶反转。
+func maskEscapedJSON(s string, vals []string) string {
+	type span struct{ start, end int }
+	dec1, st1, en1 := unescapeJSONMapped(s)
+	var spans []span
+	for _, v := range vals {
+		offset := 0
+		for {
+			idx := strings.Index(dec1[offset:], v)
+			if idx < 0 {
 				break
 			}
-			j++
+			pos := offset + idx
+			endPos := pos + len(v) - 1
+			spans = append(spans, span{start: st1[pos], end: en1[endPos]})
+			offset = pos + len(v)
 		}
-		if hasEsc {
-			inner := s[i+1 : j]
-			decoded := unescapeJSONString(inner)
-			masked := MaskSecrets(conv, decoded)
-			if masked != decoded {
-				out.WriteString(s[last : i+1])
-				out.WriteString(encodeJSONStringInner(masked))
-				if closed {
-					out.WriteByte('"')
-					last = j + 1
-				} else {
-					last = j
+	}
+	// 兼容 JSON 字符串嵌套 JSON 字符串被截断后的双重转义（如 \\u6d4b、\\\"）
+	if strings.ContainsRune(dec1, '\\') {
+		dec2, st2, en2 := unescapeJSONMapped(dec1)
+		for _, v := range vals {
+			offset := 0
+			for {
+				idx := strings.Index(dec2[offset:], v)
+				if idx < 0 {
+					break
 				}
-				changed = true
+				pos := offset + idx
+				endPos := pos + len(v) - 1
+				spans = append(spans, span{start: st1[st2[pos]], end: en1[en2[endPos]-1]})
+				offset = pos + len(v)
 			}
 		}
-		if closed {
-			i = j
-		} else {
-			break
-		}
 	}
-	if !changed {
+	if len(spans) == 0 {
 		return s
 	}
-	out.WriteString(s[last:])
+	sort.Slice(spans, func(i, j int) bool {
+		if spans[i].start != spans[j].start {
+			return spans[i].start < spans[j].start
+		}
+		return spans[i].end > spans[j].end
+	})
+	var out strings.Builder
+	out.Grow(len(s))
+	curStart, curEnd := spans[0].start, spans[0].end
+	last := 0
+	for _, sp := range spans[1:] {
+		if sp.start <= curEnd {
+			if sp.end > curEnd {
+				curEnd = sp.end
+			}
+			continue
+		}
+		out.WriteString(s[last:curStart])
+		out.WriteString(mask)
+		last = curEnd
+		curStart, curEnd = sp.start, sp.end
+	}
+	out.WriteString(s[last:curStart])
+	out.WriteString(mask)
+	out.WriteString(s[curEnd:])
 	return out.String()
 }
 
@@ -294,35 +356,43 @@ func encodeJSONStringInner(v string) string {
 	return raw
 }
 
-// unescapeJSONString 宽容解码 JSON 字符串内容中的标准 RFC 8259 转义序列（含 UTF-16 代理对），用于坏/截断 JSON 秘密检测。
-func unescapeJSONString(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
+// unescapeJSONMapped 宽容解码文本中的标准 RFC 8259 转义序列（含 UTF-16 代理对），
+// 并为每个解码字节记录其在原串中对应的 [start, end) 字节区间，O(N) 单遍完成。
+func unescapeJSONMapped(s string) (string, []int, []int) {
 	n := len(s)
+	buf := make([]byte, 0, n)
+	starts := make([]int, 0, n)
+	ends := make([]int, 0, n)
+	appendByte := func(b byte, st, en int) {
+		buf = append(buf, b)
+		starts = append(starts, st)
+		ends = append(ends, en)
+	}
+	var rbuf [utf8.UTFMax]byte
 	for i := 0; i < n; {
 		if s[i] != '\\' || i+1 >= n {
-			b.WriteByte(s[i])
+			appendByte(s[i], i, i+1)
 			i++
 			continue
 		}
 		switch s[i+1] {
 		case '"', '\\', '/':
-			b.WriteByte(s[i+1])
+			appendByte(s[i+1], i, i+2)
 			i += 2
 		case 'b':
-			b.WriteByte('\b')
+			appendByte('\b', i, i+2)
 			i += 2
 		case 'f':
-			b.WriteByte('\f')
+			appendByte('\f', i, i+2)
 			i += 2
 		case 'n':
-			b.WriteByte('\n')
+			appendByte('\n', i, i+2)
 			i += 2
 		case 'r':
-			b.WriteByte('\r')
+			appendByte('\r', i, i+2)
 			i += 2
 		case 't':
-			b.WriteByte('\t')
+			appendByte('\t', i, i+2)
 			i += 2
 		case 'u':
 			if i+6 <= n {
@@ -332,62 +402,43 @@ func unescapeJSONString(s string) string {
 						if u2, err2 := strconv.ParseUint(s[i+8:i+12], 16, 16); err2 == nil {
 							r := utf16.DecodeRune(r1, rune(u2))
 							if r != utf8.RuneError {
-								b.WriteRune(r)
+								k := utf8.EncodeRune(rbuf[:], r)
+								for j := 0; j < k; j++ {
+									appendByte(rbuf[j], i, i+12)
+								}
 								i += 12
 								continue
 							}
 						}
 					}
 					if utf8.ValidRune(r1) {
-						b.WriteRune(r1)
+						k := utf8.EncodeRune(rbuf[:], r1)
+						for j := 0; j < k; j++ {
+							appendByte(rbuf[j], i, i+6)
+						}
 						i += 6
 						continue
 					}
 				}
 			}
-			b.WriteByte(s[i])
+			appendByte(s[i], i, i+1)
 			i++
 		default:
-			b.WriteByte(s[i])
+			appendByte(s[i], i, i+1)
 			i++
 		}
 	}
-	return b.String()
+	return string(buf), starts, ends
 }
 
 func maskSecretsWithOpts(conv, s string, includeJSON bool) string {
-	secretStore.Lock()
-	seen := map[string]bool{}
-	var vals []string
-	add := func(cand string) {
-		if len(cand) >= minMaskLen && !seen[cand] {
-			seen[cand] = true
-			vals = append(vals, cand)
-		}
-	}
-	for _, v := range secretStore.m[conv] {
-		if len(v) < minMaskLen {
-			continue
-		}
-		add(v)
-		add(base64.StdEncoding.EncodeToString([]byte(v)))
-		add(base64.RawStdEncoding.EncodeToString([]byte(v)))
-		add(base64.URLEncoding.EncodeToString([]byte(v)))
-		add(base64.RawURLEncoding.EncodeToString([]byte(v)))
-		if includeJSON {
-			// 默认关闭 HTML 转义（与大模型输出的普通 JSON 一致，避免含 &/< / > 的密码被转为 \u0026 而漏遮）；
-			// 同时保留 json.Marshal 默认形式（含 \u0026）作为补充，覆盖 Go 序列化输出。
-			add(encodeJSONStringInner(v))
-			if jb, err := json.Marshal(v); err == nil && len(jb) >= 2 {
-				add(string(jb[1 : len(jb)-1]))
-			}
-		}
-	}
-	secretStore.Unlock()
-	if len(vals) == 0 || s == "" {
+	if s == "" || conv == "" {
 		return s
 	}
-	sort.Slice(vals, func(i, j int) bool { return len(vals[i]) > len(vals[j]) }) // 长的先遮
+	_, vals := secretMaskCandidates(conv, includeJSON)
+	if len(vals) == 0 {
+		return s
+	}
 	for _, v := range vals {
 		s = strings.ReplaceAll(s, v, mask)
 	}
