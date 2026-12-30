@@ -63,17 +63,31 @@ func ExplainSudoError(output string) error {
 	return nil
 }
 
+// sudoAuthTimeout 等待服务器 sudo 提示或认证确认的超时上限（交互式等待用户输入密码期间暂停计时；测试可缩短）。
+var sudoAuthTimeout = 30 * time.Second
+
+// sudoAuthAfterTimeoutUnlock 仅用于测试：在超时回调释放 authMu 后、关闭 pipe 前触发，用于确定性验证竞态窗口。
+var sudoAuthAfterTimeoutUnlock func()
+
 // StartSudoPipe only sends the credential if sudo prompts for it. Command input
 // is sent separately, after the privileged shell acknowledges that it has started.
 func (c *Client) StartSudoPipe(ctx context.Context, cmd string, password func() (string, error)) (*Pipe, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	parent := ctx
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
+	if parent.Err() != nil {
+		if errors.Is(parent.Err(), context.DeadlineExceeded) {
+			return nil, &SudoError{"sudo-timeout", "等待服务器 sudo 认证超时，请检查连接或服务器的 sudo 策略后重试"}
+		}
+		return nil, ErrCanceled
+	}
+	var timedOut atomic.Bool
 	stopped := func(err error) error {
 		if errors.Is(parent.Err(), context.Canceled) {
 			return ErrCanceled
 		}
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		if timedOut.Load() || errors.Is(parent.Err(), context.DeadlineExceeded) {
 			return &SudoError{"sudo-timeout", "等待服务器 sudo 认证超时，请检查连接或服务器的 sudo 策略后重试"}
 		}
 		return err
@@ -82,8 +96,14 @@ func (c *Client) StartSudoPipe(ctx context.Context, cmd string, password func() 
 	prompt, ready := "FERRY_SUDO_PROMPT_"+token+":", "FERRY_SUDO_READY_"+token+":"
 	signals := &sudoSignals{prompt: []byte(prompt), ready: []byte(ready), events: make(chan bool, 3)}
 	script := "printf %s " + sudoQuote(ready) + " >&2; exec /bin/sh -c " + sudoQuote(cmd)
-	p, err := c.startPipe(ctx, "LC_ALL=C /usr/bin/sudo -k -S -u root -p "+sudoQuote(prompt)+" -- /bin/sh -c "+sudoQuote(script), signals)
+	openCtx, openCancel := context.WithTimeout(parent, sudoAuthTimeout)
+	p, err := c.startPipe(openCtx, "LC_ALL=C /usr/bin/sudo -k -S -u root -p "+sudoQuote(prompt)+" -- /bin/sh -c "+sudoQuote(script), signals)
+	openErr := openCtx.Err()
+	openCancel()
 	if err != nil {
+		if errors.Is(openErr, context.DeadlineExceeded) && parent.Err() == nil {
+			timedOut.Store(true)
+		}
 		return nil, stopped(err)
 	}
 	p.markers = []string{prompt, ready}
@@ -92,8 +112,98 @@ func (c *Client) StartSudoPipe(ctx context.Context, cmd string, password func() 
 		p.err = p.s.Wait()
 		close(p.done)
 	}()
-	stop := context.AfterFunc(ctx, func() { p.Close() })
-	defer stop()
+
+	var (
+		cancelMu       sync.Mutex
+		handshakeEnded bool
+		parentCanceled bool
+		parentStopDone = make(chan struct{})
+		finishOnce     sync.Once
+	)
+	stopParent := context.AfterFunc(parent, func() {
+		defer close(parentStopDone)
+		cancelMu.Lock()
+		if handshakeEnded {
+			cancelMu.Unlock()
+			return
+		}
+		parentCanceled = true
+		cancelMu.Unlock()
+		p.Close()
+	})
+	finishParentWatch := func() bool {
+		finishOnce.Do(func() {
+			cancelMu.Lock()
+			handshakeEnded = true
+			cancelMu.Unlock()
+			if !stopParent() {
+				<-parentStopDone
+			}
+		})
+		cancelMu.Lock()
+		wasCanceled := parentCanceled
+		cancelMu.Unlock()
+		return wasCanceled
+	}
+	defer func() {
+		_ = finishParentWatch()
+	}()
+
+	var (
+		authMu      sync.Mutex
+		authDone    bool
+		authTimer   *time.Timer
+		timeoutCh   = make(chan struct{})
+		afterUnlock = sudoAuthAfterTimeoutUnlock
+	)
+	armTimeout := func() {
+		authMu.Lock()
+		defer authMu.Unlock()
+		if authDone {
+			return
+		}
+		if authTimer != nil {
+			authTimer.Stop()
+		}
+		var t *time.Timer
+		t = time.AfterFunc(sudoAuthTimeout, func() {
+			authMu.Lock()
+			if authTimer != t || authDone {
+				authMu.Unlock()
+				return
+			}
+			authTimer = nil
+			authDone = true
+			timedOut.Store(true)
+			authMu.Unlock()
+			if afterUnlock != nil {
+				afterUnlock()
+			}
+			close(timeoutCh)
+			p.Close()
+		})
+		authTimer = t
+	}
+	pauseTimeout := func() {
+		authMu.Lock()
+		if authTimer != nil {
+			authTimer.Stop()
+			authTimer = nil
+		}
+		authMu.Unlock()
+	}
+	stopTimeout := func() {
+		authMu.Lock()
+		authDone = true
+		if authTimer != nil {
+			authTimer.Stop()
+			authTimer = nil
+		}
+		authMu.Unlock()
+	}
+	defer stopTimeout()
+	armTimeout()
+
 	keep := false
 	defer func() {
 		if !keep {
@@ -105,7 +215,9 @@ func (c *Client) StartSudoPipe(ctx context.Context, cmd string, password func() 
 		select {
 		case isReady := <-signals.events:
 			if isReady {
-				if !stop() && ctx.Err() != nil {
+				stopTimeout()
+				wasCanceled := finishParentWatch()
+				if wasCanceled || timedOut.Load() || parent.Err() != nil {
 					return nil, stopped(ErrCanceled)
 				}
 				keep = true
@@ -114,6 +226,14 @@ func (c *Client) StartSudoPipe(ctx context.Context, cmd string, password func() 
 			if sent {
 				return nil, ErrSudoRejected
 			}
+			// 交互式等待用户输入 sudo 密码期间暂停超时计时，避免翻找密码管理器超时误杀会话。
+			pauseTimeout()
+			if timedOut.Load() {
+				return nil, stopped(ErrCanceled)
+			}
+			if password == nil {
+				return nil, &SudoError{"sudo-auth-mode", "服务器要求 sudo 密码，请把此目标的 sudo 认证设为使用密码"}
+			}
 			v, err := password()
 			if err != nil {
 				return nil, stopped(err)
@@ -121,6 +241,10 @@ func (c *Client) StartSudoPipe(ctx context.Context, cmd string, password func() 
 			if v == "" || strings.ContainsAny(v, "\r\n\x00") {
 				return nil, errors.New("sudo 密码不能为空，也不能包含换行或 NUL")
 			}
+			if parent.Err() != nil {
+				return nil, stopped(ErrCanceled)
+			}
+			armTimeout()
 			if _, err := io.WriteString(p.In, v+"\n"); err != nil {
 				return nil, stopped(err)
 			}
@@ -128,6 +252,11 @@ func (c *Client) StartSudoPipe(ctx context.Context, cmd string, password func() 
 		case <-p.done:
 			// The command may finish before the waiting goroutine sees the marker.
 			if signals.started {
+				stopTimeout()
+				wasCanceled := finishParentWatch()
+				if wasCanceled || timedOut.Load() || parent.Err() != nil {
+					return nil, stopped(ErrCanceled)
+				}
 				keep = true
 				return p, nil
 			}
@@ -143,7 +272,9 @@ func (c *Client) StartSudoPipe(ctx context.Context, cmd string, password func() 
 				msg = "服务器未确认 sudo 命令已启动"
 			}
 			return nil, stopped(fmt.Errorf("sudo 执行失败：%s", msg))
-		case <-ctx.Done():
+		case <-timeoutCh:
+			return nil, stopped(ErrCanceled)
+		case <-parent.Done():
 			return nil, stopped(ErrCanceled)
 		}
 	}

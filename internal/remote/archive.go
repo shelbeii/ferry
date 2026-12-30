@@ -15,7 +15,6 @@ import (
 	"io/fs"
 	"os"
 	"path"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -35,33 +34,48 @@ type remoteArchiveResult struct {
 	Message string `json:"message"`
 }
 
+func archiveResultError(out remoteArchiveResult) error {
+	switch out.Kind {
+	case "permission":
+		return fs.ErrPermission
+	case "notfound":
+		return fs.ErrNotExist
+	case "exists", "bad", "failed":
+		if out.Message != "" {
+			return errors.New(out.Message)
+		}
+	}
+	return errors.New("服务器归档操作失败")
+}
+
 func (c *FileClient) runRemoteArchive(ctx context.Context, op string, args []string, progress TransferProgress) error {
 	if c.run == nil {
 		return errArchiveFallback
 	}
-	cmdArgs := make([]string, 0, len(args)+2)
-	cmdArgs = append(cmdArgs, sudoQuote(fileArchiveProgram), sudoQuote(op))
+	token := rand.Text()
+	progressPrefix := "P_" + token + "\t"
+	resultPrefix := "R_" + token + "\t"
+	cmdArgs := make([]string, 0, len(args)+3)
+	cmdArgs = append(cmdArgs, sudoQuote(fileArchiveProgram), sudoQuote(op), sudoQuote("--token="+token))
 	for _, a := range args {
 		cmdArgs = append(cmdArgs, sudoQuote(a))
 	}
 	var rawResult string
 	res, err := c.run(ctx, "/usr/bin/python3 -I -c "+strings.Join(cmdArgs, " "), nil, func(line string) {
-		if rest, ok := strings.CutPrefix(line, "P\t"); ok {
+		if rest, ok := strings.CutPrefix(line, progressPrefix); ok {
 			if progress != nil {
-				parts := strings.Split(rest, "\t")
-				if len(parts) >= 3 {
-					done, err1 := strconv.ParseInt(parts[1], 10, 64)
-					total, err2 := strconv.ParseInt(parts[2], 10, 64)
-					if err1 == nil && err2 == nil {
-						progress(parts[0], done, total)
-						return
-					}
+				var frame struct {
+					Name  string `json:"name"`
+					Done  int64  `json:"done"`
+					Total int64  `json:"total"`
 				}
-				progress(parts[0], 0, 0)
+				if json.Unmarshal([]byte(rest), &frame) == nil {
+					progress(frame.Name, frame.Done, frame.Total)
+				}
 			}
 			return
 		}
-		if r, ok := strings.CutPrefix(line, "R\t"); ok {
+		if r, ok := strings.CutPrefix(line, resultPrefix); ok {
 			rawResult = r
 		}
 	})
@@ -74,11 +88,19 @@ func (c *FileClient) runRemoteArchive(ctx context.Context, op string, args []str
 		}
 		return errArchiveFallback
 	}
-	if rawResult == "" {
-		// /usr/bin/python3 不存在、被策略禁止或输出未收到结果行：无缝回退到 SFTP
-		if res.Code != 0 {
-			return errArchiveFallback
+	if res.Code != 0 {
+		// 非零退出码严禁采信 out.OK == true，防止脚本中途崩溃或协议注入造成静默假成功。
+		if rawResult != "" {
+			var out remoteArchiveResult
+			if json.Unmarshal([]byte(rawResult), &out) == nil && !out.OK {
+				return archiveResultError(out)
+			}
+			return fmt.Errorf("服务器归档操作异常退出（退出码 %d）", res.Code)
 		}
+		// /usr/bin/python3 不存在或被策略禁止导致无结果行：无缝回退到 SFTP
+		return errArchiveFallback
+	}
+	if rawResult == "" {
 		return errArchiveFallback
 	}
 	var out remoteArchiveResult
@@ -88,17 +110,7 @@ func (c *FileClient) runRemoteArchive(ctx context.Context, op string, args []str
 	if out.OK {
 		return nil
 	}
-	switch out.Kind {
-	case "permission":
-		return fs.ErrPermission
-	case "notfound":
-		return fs.ErrNotExist
-	case "exists", "bad", "failed":
-		if out.Message != "" {
-			return errors.New(out.Message)
-		}
-	}
-	return errors.New("服务器归档操作失败")
+	return archiveResultError(out)
 }
 
 func (c *FileClient) absArchivePaths(ctx context.Context, paths ...string) ([]string, error) {
@@ -859,7 +871,7 @@ func readTarGzip(in io.Reader, ex *sftpArchiveExtractor) error {
 }
 
 func archiveEntryName(name string) bool {
-	return name != "." && fs.ValidPath(name) && !strings.ContainsAny(name, "\\:\x00")
+	return name != "." && fs.ValidPath(name) && !strings.ContainsAny(name, "\\:\x00\r\n")
 }
 
 func archiveDestination(s *sftp.Client, dst string) error {

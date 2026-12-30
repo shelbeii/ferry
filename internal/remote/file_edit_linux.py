@@ -15,8 +15,33 @@ def stamp(info):
     ))
 
 
+XATTR_UNSUPPORTED = {
+    code
+    for code in (
+        getattr(errno, "ENOTSUP", None),
+        getattr(errno, "EOPNOTSUPP", None),
+        getattr(errno, "ENOSYS", None),
+    )
+    if code is not None
+}
+
+
 def attributes(fd):
-    return {key: os.getxattr(fd, key) for key in os.listxattr(fd)}
+    try:
+        keys = os.listxattr(fd)
+    except OSError as exc:
+        if exc.errno in XATTR_UNSUPPORTED:
+            return {}
+        raise
+    out = {}
+    for key in keys:
+        try:
+            out[key] = os.getxattr(fd, key)
+        except OSError as exc:
+            if exc.errno in XATTR_UNSUPPORTED:
+                return {}
+            raise
+    return out
 
 
 def replace(requested, target, expected):

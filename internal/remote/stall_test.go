@@ -92,7 +92,7 @@ func TestDialPasswordPromptNotTimed(t *testing.T) {
 	}
 }
 
-// 服务器不答应开会话时，取消马上生效。
+// 服务器不答应开会话时，取消返回 ErrCanceled，超时保留 context.DeadlineExceeded，两者都马上生效。
 func TestRunContextCancelWhileOpening(t *testing.T) {
 	addr, key := stuckSSHD(t)
 	c, err := Dial(Options{Host: "127.0.0.1", Port: addr.Port, User: "u", Auth: "password",
@@ -101,19 +101,33 @@ func TestRunContextCancelWhileOpening(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
+
+	// 1. 超时（WithTimeout）必须保留 context.DeadlineExceeded，不得被误转为 ErrCanceled
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	if _, err := c.RunContext(ctx, "true", nil, nil); !errors.Is(err, ErrCanceled) {
-		t.Fatalf("应该是已取消：%v", err)
+	if _, err := c.RunContext(ctx, "true", nil, nil); !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrCanceled) {
+		t.Fatalf("超时应保留 context.DeadlineExceeded：%v", err)
 	}
 	if d := time.Since(start); d > 2*time.Second {
-		t.Fatalf("取消后等了 %v", d)
+		t.Fatalf("超时后等了 %v", d)
 	}
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel2()
-	if _, err := c.StartPipeContext(ctx2, "cat"); !errors.Is(err, ErrCanceled) {
-		t.Fatalf("StartPipeContext 应该是已取消：%v", err)
+	if _, err := c.StartPipeContext(ctx2, "cat"); !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrCanceled) {
+		t.Fatalf("StartPipeContext 超时应保留 context.DeadlineExceeded：%v", err)
+	}
+
+	// 2. 主动取消（WithCancel）必须仍返回 ErrCanceled
+	cctx, ccancel := context.WithCancel(context.Background())
+	time.AfterFunc(60*time.Millisecond, ccancel)
+	if _, err := c.RunContext(cctx, "true", nil, nil); !errors.Is(err, ErrCanceled) {
+		t.Fatalf("主动取消应返回 ErrCanceled：%v", err)
+	}
+	cctx2, ccancel2 := context.WithCancel(context.Background())
+	time.AfterFunc(60*time.Millisecond, ccancel2)
+	if _, err := c.StartPipeContext(cctx2, "cat"); !errors.Is(err, ErrCanceled) {
+		t.Fatalf("StartPipeContext 主动取消应返回 ErrCanceled：%v", err)
 	}
 }
 

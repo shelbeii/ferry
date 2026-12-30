@@ -29,16 +29,48 @@ func DefaultSSHConfigPath() string {
 }
 
 type sshBlock struct {
-	patterns            []string
+	parentFilters       [][]string // 来自外层 Host 块（经 Include 传递）的匹配条件，全部满足才生效
+	ownPatterns         []string   // 本块自身 Host 模式；为空表示文件顶部无头全局/继承块
 	hostName            string
 	port                int
 	user                string
 	identityFile        string
 	proxyJump           string
+	proxyCommandSet     bool
 	ignoredProxyCommand bool
 }
 
-// ParseSSHConfig 只读解析 OpenSSH config（支持 Include 与 Host 继承，忽略 ProxyCommand）。
+func (b *sshBlock) matches(alias string) bool {
+	if !matchAllFilters(alias, b.parentFilters) {
+		return false
+	}
+	if len(b.ownPatterns) == 0 {
+		return true
+	}
+	return matchHostPatterns(alias, b.ownPatterns)
+}
+
+func matchAllFilters(alias string, filters [][]string) bool {
+	for _, pats := range filters {
+		if !matchHostPatterns(alias, pats) {
+			return false
+		}
+	}
+	return true
+}
+
+func cloneFilters(in [][]string) [][]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([][]string, len(in))
+	for i, f := range in {
+		out[i] = append([]string(nil), f...)
+	}
+	return out
+}
+
+// ParseSSHConfig 只读解析 OpenSSH config（支持顶层全局指令、Include 条件继承、Host 继承与 ProxyCommand none 语义）。
 func ParseSSHConfig(configPath string) ([]SSHConfigHost, error) {
 	if strings.TrimSpace(configPath) == "" {
 		configPath = DefaultSSHConfigPath()
@@ -47,17 +79,20 @@ func ParseSSHConfig(configPath string) ([]SSHConfigHost, error) {
 		return nil, nil
 	}
 	var blocks []*sshBlock
-	seen := map[string]bool{}
-	if err := parseSSHConfigFile(configPath, filepath.Dir(configPath), 0, seen, &blocks); err != nil {
+	inStack := map[string]bool{}
+	if err := parseSSHConfigFile(configPath, filepath.Dir(configPath), 0, inStack, nil, &blocks); err != nil {
 		return nil, err
 	}
 
-	// 收集全部非通配符的具体 Host 别名（保持出现顺序去重）
+	// 收集全部非通配符的具体 Host 别名（保持出现顺序去重，且必须满足外层 Include 的父 Host 条件）
 	var aliases []string
 	aliasSeen := map[string]bool{}
 	for _, b := range blocks {
-		for _, pat := range b.patterns {
+		for _, pat := range b.ownPatterns {
 			if strings.HasPrefix(pat, "!") || strings.ContainsAny(pat, "*?") {
+				continue
+			}
+			if !matchAllFilters(pat, b.parentFilters) {
 				continue
 			}
 			key := strings.ToLower(pat)
@@ -71,9 +106,10 @@ func ParseSSHConfig(configPath string) ([]SSHConfigHost, error) {
 	out := make([]SSHConfigHost, 0, len(aliases))
 	for _, alias := range aliases {
 		h := SSHConfigHost{Alias: alias}
+		proxyCommandSet := false
 		// OpenSSH 语义：先匹配到的指令优先生效（first match wins）
 		for _, b := range blocks {
-			if !matchHostPatterns(alias, b.patterns) {
+			if !b.matches(alias) {
 				continue
 			}
 			if h.HostName == "" && b.hostName != "" {
@@ -91,8 +127,9 @@ func ParseSSHConfig(configPath string) ([]SSHConfigHost, error) {
 			if h.ProxyJump == "" && b.proxyJump != "" {
 				h.ProxyJump = b.proxyJump
 			}
-			if b.ignoredProxyCommand {
-				h.IgnoredProxyCommand = true
+			if !proxyCommandSet && b.proxyCommandSet {
+				proxyCommandSet = true
+				h.IgnoredProxyCommand = b.ignoredProxyCommand
 			}
 		}
 		if h.Port == 0 {
@@ -114,7 +151,7 @@ func ParseSSHConfig(configPath string) ([]SSHConfigHost, error) {
 	return out, nil
 }
 
-func parseSSHConfigFile(filePath, baseDir string, depth int, seen map[string]bool, blocks *[]*sshBlock) error {
+func parseSSHConfigFile(filePath, baseDir string, depth int, inStack map[string]bool, parentFilters [][]string, blocks *[]*sshBlock) error {
 	if depth > 4 {
 		return nil
 	}
@@ -122,10 +159,11 @@ func parseSSHConfigFile(filePath, baseDir string, depth int, seen map[string]boo
 	if err != nil {
 		return err
 	}
-	if seen[abs] {
+	if inStack[abs] {
 		return nil
 	}
-	seen[abs] = true
+	inStack[abs] = true
+	defer delete(inStack, abs)
 
 	f, err := os.Open(abs)
 	if err != nil {
@@ -137,6 +175,22 @@ func parseSSHConfigFile(filePath, baseDir string, depth int, seen map[string]boo
 	defer f.Close()
 
 	var cur *sshBlock
+	var curPatterns []string
+	inMatch := false
+	ensureBlock := func() *sshBlock {
+		if inMatch {
+			return nil
+		}
+		if cur == nil {
+			cur = &sshBlock{
+				parentFilters: cloneFilters(parentFilters),
+				ownPatterns:   append([]string(nil), curPatterns...),
+			}
+			*blocks = append(*blocks, cur)
+		}
+		return cur
+	}
+
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
@@ -149,6 +203,14 @@ func parseSSHConfigFile(filePath, baseDir string, depth int, seen map[string]boo
 		}
 		switch strings.ToLower(key) {
 		case "include":
+			// Match 条件块内的 Include 不能提升为全局导入
+			if inMatch {
+				continue
+			}
+			childFilters := cloneFilters(parentFilters)
+			if len(curPatterns) > 0 {
+				childFilters = append(childFilters, append([]string(nil), curPatterns...))
+			}
 			for _, pat := range splitSSHFields(val) {
 				pat = expandTildePath(pat)
 				if !filepath.IsAbs(pat) {
@@ -156,43 +218,55 @@ func parseSSHConfigFile(filePath, baseDir string, depth int, seen map[string]boo
 				}
 				matches, _ := filepath.Glob(pat)
 				for _, m := range matches {
-					_ = parseSSHConfigFile(m, baseDir, depth+1, seen, blocks)
+					_ = parseSSHConfigFile(m, baseDir, depth+1, inStack, childFilters, blocks)
 				}
 			}
+			// Include 之后的同块指令需排在被包含文件的块之后，保持 OpenSSH 精确先匹配优先顺序
+			cur = nil
 		case "host":
 			pats := splitSSHFields(val)
 			if len(pats) > 0 {
-				cur = &sshBlock{patterns: pats}
+				inMatch = false
+				curPatterns = pats
+				cur = &sshBlock{
+					parentFilters: cloneFilters(parentFilters),
+					ownPatterns:   pats,
+				}
 				*blocks = append(*blocks, cur)
 			}
 		case "match":
-			// Match 块不作为静态 Host 导入，避免误把条件块套用到前面的 Host 上
+			// Match 块不作为静态 Host 导入，同时抑制其内部的 Include 与指令
+			inMatch = true
+			curPatterns = nil
 			cur = nil
 		case "hostname":
-			if cur != nil && cur.hostName == "" {
-				cur.hostName = unquoteSSH(val)
+			if b := ensureBlock(); b != nil && b.hostName == "" {
+				b.hostName = unquoteSSH(val)
 			}
 		case "port":
-			if cur != nil && cur.port == 0 {
+			if b := ensureBlock(); b != nil && b.port == 0 {
 				if p, err := strconv.Atoi(unquoteSSH(val)); err == nil && p >= 1 && p <= 65535 {
-					cur.port = p
+					b.port = p
 				}
 			}
 		case "user":
-			if cur != nil && cur.user == "" {
-				cur.user = unquoteSSH(val)
+			if b := ensureBlock(); b != nil && b.user == "" {
+				b.user = unquoteSSH(val)
 			}
 		case "identityfile":
-			if cur != nil && cur.identityFile == "" {
-				cur.identityFile = unquoteSSH(val)
+			if b := ensureBlock(); b != nil && b.identityFile == "" {
+				b.identityFile = unquoteSSH(val)
 			}
 		case "proxyjump":
-			if cur != nil && cur.proxyJump == "" {
-				cur.proxyJump = unquoteSSH(val)
+			if b := ensureBlock(); b != nil && b.proxyJump == "" {
+				b.proxyJump = unquoteSSH(val)
 			}
 		case "proxycommand":
-			if cur != nil && !strings.EqualFold(unquoteSSH(val), "none") {
-				cur.ignoredProxyCommand = true
+			if b := ensureBlock(); b != nil && !b.proxyCommandSet {
+				b.proxyCommandSet = true
+				if !strings.EqualFold(unquoteSSH(val), "none") {
+					b.ignoredProxyCommand = true
+				}
 			}
 		}
 	}

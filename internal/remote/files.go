@@ -172,12 +172,14 @@ func (c *FileClient) ListDirOrdered(ctx context.Context, dir string, sorted bool
 		}
 		e := &out[rest[i]]
 		p := path.Join(dir, e.Name)
-		if target, err := s.ReadLink(p); err == nil {
-			e.LinkTarget = target
+		if e.LinkTarget == "" {
+			if target, err := s.ReadLink(p); err == nil {
+				e.LinkTarget = target
+			}
 		}
 		if st, err := s.Stat(p); err == nil {
-			e.Dir, e.Size = st.IsDir(), st.Size()
-		} else if errors.Is(err, fs.ErrNotExist) {
+			e.Dir, e.Size, e.BrokenLink = st.IsDir(), st.Size(), false
+		} else if isBrokenSymlinkStatErr(err) {
 			e.BrokenLink = true
 		}
 	})
@@ -243,10 +245,50 @@ func (c *FileClient) ChmodContext(ctx context.Context, p string, mode os.FileMod
 	return nil
 }
 
+// hasDotDotSegment 检查原始远程路径是否包含 ".." 路径段（禁止借助前驱软链上跳绕过路径校验）。
+func hasDotDotSegment(p string) bool {
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+// isBrokenSymlinkStatErr 判断对符号链接执行 SFTP Stat 失败是否由断链或循环软链（ELOOP）导致。
+func isBrokenSymlinkStatErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, fs.ErrNotExist) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "too many levels of symbolic links") ||
+		strings.Contains(msg, "too many links") ||
+		strings.Contains(msg, "cannot be resolved by the system") {
+		return true
+	}
+	var se *sftp.StatusError
+	return errors.As(err, &se) && se.FxCode() == sftp.ErrSSHFxFailure
+}
+
+// isRestrictiveRemoteMode 判断远端文件或目录是否限制了其他用户访问（如 0600、0640、0400、0700、0000）。
+func isRestrictiveRemoteMode(fi os.FileInfo) bool {
+	if fi == nil {
+		return false
+	}
+	return fi.Mode().Perm()&0o007 == 0
+}
+
 // MkdirOwned publishes a new owned directory only under trusted parents.
 // Ownership is set on a temporary directory before the requested name becomes visible.
 func (c *FileClient) MkdirOwned(p string, uid, gid int) error {
-	if !path.IsAbs(p) || path.Clean(p) == "/" {
+	if hasDotDotSegment(p) {
+		return errors.New("指定属主的新文件夹路径不能包含上级目录引用（..）")
+	}
+	p = path.Clean(p)
+	if !path.IsAbs(p) || p == "/" {
 		return errors.New("指定属主时需要新文件夹的绝对路径")
 	}
 	s, err := c.sftpClient()
@@ -329,31 +371,41 @@ func (c *FileClient) RemoveAllContext(ctx context.Context, p string) error {
 	if p == "" || clean == "/" || clean == "." || clean == ".." {
 		return errors.New("不能删除根目录")
 	}
+	if hasDotDotSegment(p) {
+		return errors.New("删除路径不能包含上级目录引用（..）")
+	}
 	s, err := c.sftp(ctx)
 	if err != nil {
 		return err
 	}
 	stopXfer := c.watchTransfer(ctx, s)
 	defer stopXfer()
-	if err := removeAllSFTP(ctx, s, p); err != nil {
+	if err := removeAllSFTP(ctx, s, clean); err != nil {
 		if ctx.Err() != nil {
 			return ErrCanceled
 		}
-		return fileErr("删除", p, err)
+		return fileErr("删除", clean, err)
 	}
 	return nil
 }
 
 // removeAllSFTP 安全递归删除：基于 Lstat 绝不跟随目录软链，文件/软链并发删除，空目录自底向上清理。
 func removeAllSFTP(ctx context.Context, s *sftp.Client, root string) error {
-	lst, err := s.Lstat(root)
+	if root == "" || strings.HasSuffix(root, "/") || hasDotDotSegment(root) {
+		return fmt.Errorf("非法的删除路径：%q", root)
+	}
+	clean := path.Clean(root)
+	if clean == "/" || clean == "." || clean == ".." {
+		return errors.New("不能删除根目录")
+	}
+	lst, err := s.Lstat(clean)
 	if err != nil {
 		return err
 	}
 	if lst.Mode()&fs.ModeSymlink != 0 || !lst.IsDir() {
-		return s.Remove(root)
+		return s.Remove(clean)
 	}
-	dirs := []string{root}
+	dirs := []string{clean}
 	var allDirs []string
 	var leafFiles []string
 	for len(dirs) > 0 {
@@ -675,8 +727,7 @@ func (c *FileClient) UploadTree(ctx context.Context, locals []string, dir string
 	}
 	tr := newTransfer(ctx, total, progress)
 	defer tr.cancel()
-	stopBatch := c.watchTransfer(tr.ctx, s)
-	defer stopBatch()
+	// 仅由外层 stopXfer 监视调用方 ctx 取消；单文件业务失败仅通过 tr.cancel() 让兄弟协程自然收尾并清理远端 .part，不强拆健康 SFTP 会话。
 	eachLimit(len(files), transferParallel, func(i int) {
 		it := files[i]
 		if tr.ctx.Err() != nil {
@@ -1038,7 +1089,7 @@ func (c *FileClient) downloadTree(ctx context.Context, remotes []string, dir str
 		// 直接使用 ReadDirContext 遍历目录：不依赖 SFTP RealPath 是否展开符号链接（pkg/sftp.NewServer 与部分受限服务端不解引用软链），
 		// 根目录本身是目录软链时可稳定进入；子层级遇到目录软链则按 Lstat 模式跳过，避免成环，且始终保留原始软链路径前缀。
 		const maxRemoteWalkDepth = 128
-		items = append(items, item{remote: r, local: root, dir: true})
+		items = append(items, item{remote: r, local: root, dir: true, source: st})
 		type dirTask struct {
 			remote string
 			local  string
@@ -1170,7 +1221,11 @@ func (c *FileClient) downloadTree(ctx context.Context, remotes []string, dir str
 			files = append(files, it)
 			continue
 		}
-		if err := os.Mkdir(dir, 0o755); err != nil {
+		dirMode := os.FileMode(0o755)
+		if isRestrictiveRemoteMode(it.source) {
+			dirMode = 0o700
+		}
+		if err := os.Mkdir(dir, dirMode); err != nil {
 			st, e := os.Lstat(dir)
 			if !it.existed || !os.IsExist(err) || e != nil || !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
 				return err
@@ -1179,6 +1234,8 @@ func (c *FileClient) downloadTree(ctx context.Context, remotes []string, dir str
 	}
 	tr := newTransfer(ctx, total, progress)
 	defer tr.cancel()
+	// 仅将外层用户取消上下文 ctx 绑定到 newSFTPWatch（800ms 强拆看门狗）；
+	// 单文件业务失败通过 tr.cancel() 让兄弟协程协作早退并自然关闭远端句柄，不误杀健康的共享 SFTP 会话。
 	eachLimit(len(files), transferParallel, func(i int) {
 		it := files[i]
 		if tr.ctx.Err() != nil {
@@ -1186,7 +1243,7 @@ func (c *FileClient) downloadTree(ctx context.Context, remotes []string, dir str
 		}
 		name, _ := filepath.Rel(dir, it.local)
 		var got int64
-		n, err := c.downloadCheckedFile(tr.ctx, it.remote, it.local, it.existed, it.source, func(d int64) {
+		n, err := c.downloadCheckedFile(ctx, tr.ctx, it.remote, it.local, it.existed, it.source, func(d int64) {
 			tr.add(name, d-got)
 			got = d
 		})
@@ -1201,23 +1258,29 @@ func (c *FileClient) downloadTree(ctx context.Context, remotes []string, dir str
 }
 
 func (c *FileClient) downloadFile(ctx context.Context, remotePath, local string, overwrite bool, progress func(done int64)) (int64, error) {
-	return c.downloadCheckedFile(ctx, remotePath, local, overwrite, nil, progress)
+	return c.downloadCheckedFile(ctx, ctx, remotePath, local, overwrite, nil, progress)
 }
 
-func (c *FileClient) downloadCheckedFile(ctx context.Context, remotePath, local string, overwrite bool, expected os.FileInfo, progress func(done int64)) (int64, error) {
-	if ctx.Err() != nil {
+func (c *FileClient) downloadCheckedFile(abortCtx, workCtx context.Context, remotePath, local string, overwrite bool, expected os.FileInfo, progress func(done int64)) (int64, error) {
+	if workCtx == nil {
+		workCtx = abortCtx
+	}
+	if abortCtx == nil {
+		abortCtx = workCtx
+	}
+	if workCtx.Err() != nil {
 		return 0, ErrCanceled
 	}
-	s, err := c.sftp(ctx)
+	s, err := c.sftp(workCtx)
 	if err != nil {
 		return 0, err
 	}
-	watch := c.newSFTPWatch(ctx, s, transferCancelGrace)
+	watch := c.newSFTPWatch(abortCtx, s, transferCancelGrace)
 	defer watch.stop()
 	watch.begin()
 	src, err := s.Open(remotePath)
 	if err != nil {
-		if ctx.Err() != nil {
+		if workCtx.Err() != nil {
 			return 0, ErrCanceled
 		}
 		return 0, fileErr("下载", remotePath, err)
@@ -1228,12 +1291,12 @@ func (c *FileClient) downloadCheckedFile(ctx context.Context, remotePath, local 
 		watch.end()
 	})
 	defer closeSource()
-	if ctx.Err() != nil {
+	if workCtx.Err() != nil {
 		return 0, ErrCanceled
 	}
 	before, err := src.Stat()
 	watch.end()
-	if ctx.Err() != nil {
+	if workCtx.Err() != nil {
 		return 0, ErrCanceled
 	}
 	if err != nil {
@@ -1242,23 +1305,27 @@ func (c *FileClient) downloadCheckedFile(ctx context.Context, remotePath, local 
 	if expected != nil && (before.Size() != expected.Size() || !before.ModTime().Equal(expected.ModTime())) {
 		return 0, fmt.Errorf("扫描后远程文件 %s 已变化，请重新下载", remotePath)
 	}
+	fileMode := os.FileMode(0o666)
+	if isRestrictiveRemoteMode(before) {
+		fileMode = 0o600
+	}
 	tmp := filepath.Join(filepath.Dir(local), ".ferry-download-"+rand.Text()+".part")
-	dst, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
+	dst, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, fileMode)
 	if err != nil {
 		return 0, err
 	}
 	defer os.Remove(tmp)
-	if ctx.Err() != nil {
+	if workCtx.Err() != nil {
 		_ = dst.Close()
 		return 0, ErrCanceled
 	}
-	w := &progressWriter{ctx: ctx, w: dst, progress: progress, watch: watch}
+	w := &progressWriter{ctx: workCtx, w: dst, progress: progress, watch: watch}
 	watch.begin()
 	n, err := src.WriteTo(w)
 	// 复核并关闭远端句柄后立即结束取消监视，避免本地刷盘或清理误伤可复用的 SFTP 会话。
 	var after os.FileInfo
 	var statErr error
-	if err == nil && ctx.Err() == nil {
+	if err == nil && workCtx.Err() == nil {
 		after, statErr = src.Stat()
 	}
 	closeSource()
@@ -1266,12 +1333,12 @@ func (c *FileClient) downloadCheckedFile(ctx context.Context, remotePath, local 
 		err = cerr
 	}
 	if err != nil {
-		if ctx.Err() != nil {
+		if workCtx.Err() != nil {
 			return n, ErrCanceled
 		}
 		return n, fileErr("下载", remotePath, err)
 	}
-	if ctx.Err() != nil {
+	if workCtx.Err() != nil {
 		return n, ErrCanceled
 	}
 	if statErr != nil {

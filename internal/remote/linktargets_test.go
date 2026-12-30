@@ -12,23 +12,31 @@ func TestParseLinkTargets(t *testing.T) {
 		"d\t4096\tlibdir",
 		"f\t123\tlibfile",
 		"l\t7\tbroken",
+		"L\t5\tloop",
 		"f\t9\t名\t带制表符",
+		"T\tlibdir\x00/usr/lib64/real",
+		"T\tlibfile\x00real.so",
+		"T\tloop\x00loop",
+		"T\t名\t带制表符\x00目标\t带制表符",
 		"坏行",
 		"f\t不是数字\tx",
 	})
-	if len(got) != 4 {
+	if len(got) != 5 {
 		t.Fatalf("解析出 %d 条：%v", len(got), got)
 	}
-	if v := got["libdir"]; !v.dir || v.size != 4096 {
+	if v := got["libdir"]; !v.dir || v.size != 4096 || v.target != "/usr/lib64/real" || !v.hasTarget {
 		t.Errorf("指向目录：%+v", v)
 	}
-	if v := got["libfile"]; v.dir || v.size != 123 {
+	if v := got["libfile"]; v.dir || v.size != 123 || v.target != "real.so" || !v.hasTarget {
 		t.Errorf("指向文件：%+v", v)
 	}
-	if v := got["broken"]; v.dir || v.size != 7 {
+	if v := got["broken"]; v.dir || v.size != 7 || !v.broken {
 		t.Errorf("断链按链接本身：%+v", v)
 	}
-	if v := got["名\t带制表符"]; v.dir || v.size != 9 {
+	if v := got["loop"]; v.dir || v.size != 5 || !v.broken || v.target != "loop" {
+		t.Errorf("循环软链应标为断链并保留目标：%+v", v)
+	}
+	if v := got["名\t带制表符"]; v.dir || v.size != 9 || v.target != "目标\t带制表符" {
 		t.Errorf("名字里有制表符：%+v", v)
 	}
 }
@@ -41,7 +49,12 @@ func TestLinkTargetsOneCommand(t *testing.T) {
 		if cmd != linkTargetsCommand("/usr/lib64") || !strings.Contains(cmd, "find -L ") || !strings.Contains(cmd, "-maxdepth 1") {
 			t.Errorf("命令不对：%s", cmd)
 		}
-		for _, l := range []string{"d\t4096\tlibdir", "f\t123\tlibfile"} {
+		for _, l := range []string{
+			"d\t4096\tlibdir",
+			"f\t123\tlibfile",
+			"T\tlibdir\x00/usr/lib",
+			"T\tlibfile\x00/usr/lib/foo.so",
+		} {
 			onLine(l)
 		}
 		return RunResult{Code: 1}, nil // 有断链时 find 返回非零，已列出的照样用
@@ -51,7 +64,8 @@ func TestLinkTargetsOneCommand(t *testing.T) {
 	if calls != 1 {
 		t.Fatalf("发了 %d 条命令", calls)
 	}
-	if !out[0].Dir || out[0].Size != 4096 || out[1].Dir || out[1].Size != 123 {
+	if !out[0].Dir || out[0].Size != 4096 || out[0].LinkTarget != "/usr/lib" ||
+		out[1].Dir || out[1].Size != 123 || out[1].LinkTarget != "/usr/lib/foo.so" {
 		t.Fatalf("没套用命令的结果：%+v", out)
 	}
 	if len(rest) != 1 || rest[0] != 2 {
@@ -81,14 +95,15 @@ func TestLinkTargetsFallback(t *testing.T) {
 // 走真正的 SSH 通道：一条命令的输出能逐行收回来。
 func TestLinkTargetsOverSSH(t *testing.T) {
 	d := newFakeSSHD(t, 4)
-	d.out = "d\t4096\tlibdir\nf\t123\tlibfile\n"
+	d.out = "d\t4096\tlibdir\nf\t123\tlibfile\nT\tlibdir\x00/usr/lib\nT\tlibfile\x00/usr/lib/a.so\n"
 	client := d.dial(t)
 	c := &FileClient{run: client.RunContext}
 	out := []FileEntry{{Name: "libdir", Link: true}, {Name: "libfile", Link: true}}
 	if rest := c.linkTargets("/usr/lib64", out, []int{0, 1}); len(rest) != 0 {
 		t.Fatalf("还有没问到的：%v", rest)
 	}
-	if !out[0].Dir || out[0].Size != 4096 || out[1].Dir || out[1].Size != 123 {
+	if !out[0].Dir || out[0].Size != 4096 || out[0].LinkTarget != "/usr/lib" ||
+		out[1].Dir || out[1].Size != 123 || out[1].LinkTarget != "/usr/lib/a.so" {
 		t.Fatalf("%+v", out)
 	}
 }

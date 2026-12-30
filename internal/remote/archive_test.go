@@ -131,6 +131,21 @@ func assertArchiveAbsent(t *testing.T, dir, name string) {
 	}
 }
 
+func extractArchiveCmdToken(t *testing.T, cmd string) string {
+	t.Helper()
+	const marker = "'--token="
+	i := strings.Index(cmd, marker)
+	if i < 0 {
+		t.Fatalf("远端归档命令缺少随机令牌：%s", cmd)
+	}
+	rest := cmd[i+len(marker):]
+	end := strings.IndexByte(rest, '\'')
+	if end <= 0 {
+		t.Fatalf("远端归档命令令牌格式无效：%s", cmd)
+	}
+	return rest[:end]
+}
+
 // 远端同身份通道可用时优先在服务器端完成压缩与解压（转发进度、零 SFTP 大文件往返）；
 // 远端无 python3 时无缝回退至 SFTP 实现；远端返回的业务错误（如目标已存在）直接返回不重复尝试。
 func TestRemoteArchiveCommandAndFallback(t *testing.T) {
@@ -145,8 +160,9 @@ func TestRemoteArchiveCommandAndFallback(t *testing.T) {
 	var progressItems []string
 	fc := c.Files().WithCommands(func(_ context.Context, cmd string, _ []byte, onLine func(string)) (RunResult, error) {
 		gotCmd = cmd
-		onLine("P\ta.txt")
-		onLine("R\t{\"ok\":true}")
+		tok := extractArchiveCmdToken(t, cmd)
+		onLine("P_" + tok + "\t{\"name\":\"a.txt\",\"done\":0,\"total\":0}")
+		onLine("R_" + tok + "\t{\"ok\":true}")
 		return RunResult{Code: 0}, nil
 	})
 	if err := fc.CompressFiles(context.Background(), []string{"/srv/a.txt"}, "/srv/out.zip", func(n string) {
@@ -162,8 +178,9 @@ func TestRemoteArchiveCommandAndFallback(t *testing.T) {
 	}
 
 	// 2. 远端返回目标已存在：直接报错，不回退 SFTP 覆盖
-	fcExists := c.Files().WithCommands(func(_ context.Context, _ string, _ []byte, onLine func(string)) (RunResult, error) {
-		onLine("R\t{\"kind\":\"exists\",\"message\":\"/srv/out.zip 已经存在，请使用其他名字\"}")
+	fcExists := c.Files().WithCommands(func(_ context.Context, cmd string, _ []byte, onLine func(string)) (RunResult, error) {
+		tok := extractArchiveCmdToken(t, cmd)
+		onLine("R_" + tok + "\t{\"kind\":\"exists\",\"message\":\"/srv/out.zip 已经存在，请使用其他名字\"}")
 		return RunResult{Code: 0}, nil
 	})
 	if err := fcExists.CompressFiles(context.Background(), []string{"/srv/a.txt"}, "/srv/out.zip", nil); err == nil || !strings.Contains(err.Error(), "已经存在") {
