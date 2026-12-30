@@ -141,6 +141,7 @@ type Table struct {
 	Updated   string `json:"updated,omitempty"`   // 最后改数据的时间（MySQL，InnoDB 重启后会清空）
 	Collation string `json:"collation,omitempty"` // MySQL 排序规则
 	Owner     string `json:"owner,omitempty"`     // PostgreSQL 所有者
+	relkind   string // PostgreSQL pg_class.relkind（r/p/v/m/f），不序列化到前端
 }
 
 // Tables 列出库里的表和视图（PostgreSQL 是全部用户模式里的）。
@@ -206,6 +207,9 @@ func (cl *Client) tables(ctx context.Context, dbName string, detail bool) ([]Tab
 		t.Comment, t.Engine, t.Created, t.Updated, t.Collation, t.Owner =
 			comment.String, engine.String, created.String, updated.String, collation.String, owner.String
 		t.Type = "table"
+		if cl.Conn.Kind != MySQL {
+			t.relkind = typ
+		}
 		switch typ {
 		case "VIEW", "SYSTEM VIEW", "v", "m":
 			t.Type = "view"
@@ -310,6 +314,8 @@ type TableInfo struct {
 	pkDef       string
 	unlogged    bool
 	unpopulated bool
+	// pgNonOrdinary PostgreSQL 非普通表（relkind != 'r'、启用 RLS、分区表或继承表），供 Dump 免额外 RTT 校验
+	pgNonOrdinary bool
 	// checks PostgreSQL 的检查约束（导出时不带外键重新拼建表语句用）
 	checks []string
 }
@@ -636,151 +642,234 @@ func mysqlDefault(def sql.NullString, dataType, extra string, maria bool) *strin
 	return &v
 }
 
+type pgTableMetaRow struct {
+	kind        string
+	unlogged    bool
+	unpopulated bool
+	nonOrdinary bool
+	comment     sql.NullString
+	viewDef     sql.NullString
+	relOpts     sql.NullString
+}
+
+type pgTableConstraintsRow struct {
+	pkDef   string
+	foreign []ForeignKey
+	checks  []string
+}
+
+type pgTableIndexesRow struct {
+	indexes    []IndexInfo
+	primaryKey []string
+	pkName     string
+}
+
+func queryPGTableMeta(ctx context.Context, q migrationQueryer, schema, table string) (pgTableMetaRow, error) {
+	var m pgTableMetaRow
+	err := q.QueryRowContext(ctx, `SELECT c.relkind::text, c.relpersistence='u', NOT c.relispopulated, obj_description(c.oid, 'pg_class'),
+			CASE WHEN c.relkind IN ('v', 'm') THEN pg_get_viewdef(c.oid, true) ELSE '' END,
+			COALESCE(array_to_string(c.reloptions, chr(31)), ''),
+			c.relkind <> 'r' OR c.relrowsecurity OR c.relispartition
+				OR EXISTS (SELECT 1 FROM pg_inherits WHERE inhrelid = c.oid OR inhparent = c.oid)
+		FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2`, schema, table).
+		Scan(&m.kind, &m.unlogged, &m.unpopulated, &m.comment, &m.viewDef, &m.relOpts, &m.nonOrdinary)
+	return m, err
+}
+
+func queryPGTableCols(ctx context.Context, q migrationQueryer, reg string) ([]ColumnInfo, error) {
+	rows, err := q.QueryContext(ctx, `SELECT a.attname, format_type(a.atttypid, a.atttypmod), NOT a.attnotnull,
+			pg_get_expr(d.adbin, d.adrelid), col_description(a.attrelid, a.attnum),
+			a.attidentity::text, a.attgenerated::text, co.collname
+		FROM pg_attribute a
+		LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+		LEFT JOIN pg_collation co ON co.oid = a.attcollation AND a.attcollation <> (SELECT typcollation FROM pg_type WHERE oid = a.atttypid)
+		WHERE a.attrelid = $1::regclass AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum`, reg)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var cols []ColumnInfo
+	for rows.Next() {
+		var c ColumnInfo
+		var def, comment, ident, gen, collation sql.NullString
+		if err := rows.Scan(&c.Name, &c.Type, &c.Nullable, &def, &comment, &ident, &gen, &collation); err != nil {
+			return nil, err
+		}
+		c.Comment, c.Collation = comment.String, collation.String
+		if gen.String != "" {
+			c.Generated = true
+			if def.Valid {
+				c.Extra = "GENERATED ALWAYS AS (" + def.String + ") STORED"
+			}
+		}
+		if ident.String != "" {
+			c.Auto = true
+			if ident.String == "a" {
+				c.Extra = "GENERATED ALWAYS AS IDENTITY"
+			}
+		}
+		if def.Valid && !c.Generated {
+			v := def.String
+			if strings.HasPrefix(v, "nextval(") {
+				c.Auto = true
+			}
+			c.Default = &v
+		}
+		cols = append(cols, c)
+	}
+	return cols, rows.Err()
+}
+
+func queryPGTableIndexes(ctx context.Context, q migrationQueryer, reg string) (pgTableIndexesRow, error) {
+	irows, err := q.QueryContext(ctx, `SELECT i.relname, ix.indisunique, ix.indisprimary, am.amname, pg_get_indexdef(ix.indexrelid),
+			array_to_string(ARRAY(SELECT pg_get_indexdef(ix.indexrelid, k, true) FROM generate_series(1, ix.indnkeyatts) k ORDER BY k), chr(31)),
+			ix.indexprs IS NOT NULL OR ix.indpred IS NOT NULL OR ix.indnatts > ix.indnkeyatts,
+			(SELECT conname FROM pg_constraint WHERE conindid = ix.indexrelid AND conrelid = ix.indrelid AND contype IN ('p','u','x') LIMIT 1)
+		FROM pg_index ix JOIN pg_class i ON i.oid = ix.indexrelid JOIN pg_am am ON am.oid = i.relam
+		WHERE ix.indrelid = $1::regclass AND ix.indisvalid ORDER BY ix.indisprimary DESC, i.relname`, reg)
+	if err != nil {
+		return pgTableIndexesRow{}, err
+	}
+	defer irows.Close()
+	var res pgTableIndexesRow
+	for irows.Next() {
+		var ix IndexInfo
+		var def string
+		var colsStr, con sql.NullString
+		var expr bool
+		if err := irows.Scan(&ix.Name, &ix.Unique, &ix.Primary, &ix.Method, &def, &colsStr, &expr, &con); err != nil {
+			return pgTableIndexesRow{}, err
+		}
+		ix.Columns = []string{}
+		for _, c := range strings.Split(colsStr.String, "\x1f") {
+			if c != "" {
+				ix.Columns = append(ix.Columns, unquotePGIdent(c))
+			}
+		}
+		ix.rawDef = def
+		if expr {
+			ix.Def = def
+		}
+		if ix.Primary {
+			res.primaryKey = ix.Columns
+			res.pkName = con.String
+		} else if con.String != "" {
+			ix.Method += "（约束 " + con.String + "）"
+		}
+		res.indexes = append(res.indexes, ix)
+	}
+	return res, irows.Err()
+}
+
+func queryPGTableConstraints(ctx context.Context, q migrationQueryer, reg string) (pgTableConstraintsRow, error) {
+	crows, err := q.QueryContext(ctx, `SELECT conname, contype::text, pg_get_constraintdef(oid, true) FROM pg_constraint
+		WHERE conrelid = $1::regclass ORDER BY contype, conname`, reg)
+	if err != nil {
+		return pgTableConstraintsRow{}, err
+	}
+	defer crows.Close()
+	var res pgTableConstraintsRow
+	for crows.Next() {
+		var name, typ, def string
+		if err := crows.Scan(&name, &typ, &def); err != nil {
+			return pgTableConstraintsRow{}, err
+		}
+		switch typ {
+		case "p":
+			res.pkDef = def
+		case "f":
+			res.foreign = append(res.foreign, ForeignKey{Name: name, Def: def})
+		case "u", "c", "x":
+			res.checks = append(res.checks, "CONSTRAINT "+Quote(Postgres, name)+" "+def)
+		}
+	}
+	return res, crows.Err()
+}
+
+func assemblePGTableInfo(schema, table, reg string, meta pgTableMetaRow, cols []ColumnInfo, idx pgTableIndexesRow, con pgTableConstraintsRow) *TableInfo {
+	ti := &TableInfo{
+		Schema:        schema,
+		Name:          table,
+		Type:          "table",
+		Columns:       []ColumnInfo{},
+		Indexes:       []IndexInfo{},
+		Foreign:       []ForeignKey{},
+		PrimaryKey:    []string{},
+		unlogged:      meta.unlogged,
+		unpopulated:   meta.unpopulated,
+		pgNonOrdinary: meta.nonOrdinary,
+		Comment:       meta.comment.String,
+	}
+	if meta.kind == "v" || meta.kind == "m" {
+		ti.Type = "view"
+	}
+	if cols != nil {
+		ti.Columns = cols
+	}
+	if idx.indexes != nil {
+		ti.Indexes = idx.indexes
+	}
+	if idx.primaryKey != nil {
+		ti.PrimaryKey = idx.primaryKey
+		ti.PKName = idx.pkName
+	}
+	ti.pkDef = con.pkDef
+	if con.foreign != nil {
+		ti.Foreign = con.foreign
+	}
+	for i := range ti.Columns {
+		for _, k := range ti.PrimaryKey {
+			if ti.Columns[i].Name == k {
+				ti.Columns[i].Key = true
+			}
+		}
+	}
+	if ti.Type == "view" {
+		def := meta.viewDef.String
+		if meta.kind == "m" && ti.unpopulated {
+			def = strings.TrimRight(strings.TrimSpace(def), ";") + "\nWITH NO DATA"
+		}
+		ti.DDL = buildPGViewDDL(meta.kind, reg, def, meta.relOpts.String, ti.Indexes)
+		return ti
+	}
+	ti.checks = con.checks
+	ti.DDL = pgDDL(ti, con.checks)
+	return ti
+}
+
 func pgTable(ctx context.Context, db *sql.DB, schema, table string) (*TableInfo, error) {
 	if schema == "" {
 		schema = "public"
 	}
-	ti := &TableInfo{Schema: schema, Name: table, Type: "table", Columns: []ColumnInfo{}, Indexes: []IndexInfo{}, Foreign: []ForeignKey{}, PrimaryKey: []string{}}
 	reg := TableName(Postgres, "", schema, table)
 	// 表信息（含视图定义）、列、索引、约束全部一次并发查询，避免两轮串行 RTT。
 	var (
-		kind       string
-		comment    sql.NullString
-		viewDef    sql.NullString
-		relOpts    sql.NullString
-		cols       []ColumnInfo
-		indexes    []IndexInfo
-		primaryKey []string
-		pkName     string
-		pkDef      string
-		foreign    []ForeignKey
-		checks     []string
-		errMeta    error
-		errCols    error
-		errIdx     error
-		errCon     error
-		wg         sync.WaitGroup
+		meta    pgTableMetaRow
+		cols    []ColumnInfo
+		idx     pgTableIndexesRow
+		con     pgTableConstraintsRow
+		errMeta error
+		errCols error
+		errIdx  error
+		errCon  error
+		wg      sync.WaitGroup
 	)
 	wg.Add(4)
 	go func() {
 		defer wg.Done()
-		errMeta = db.QueryRowContext(ctx, `SELECT c.relkind::text, c.relpersistence='u', NOT c.relispopulated, obj_description(c.oid, 'pg_class'),
-				CASE WHEN c.relkind IN ('v', 'm') THEN pg_get_viewdef(c.oid, true) ELSE '' END,
-				COALESCE(array_to_string(c.reloptions, chr(31)), '')
-			FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2`, schema, table).Scan(&kind, &ti.unlogged, &ti.unpopulated, &comment, &viewDef, &relOpts)
+		meta, errMeta = queryPGTableMeta(ctx, db, schema, table)
 	}()
 	go func() {
 		defer wg.Done()
-		rows, err := db.QueryContext(ctx, `SELECT a.attname, format_type(a.atttypid, a.atttypmod), NOT a.attnotnull,
-				pg_get_expr(d.adbin, d.adrelid), col_description(a.attrelid, a.attnum),
-				a.attidentity::text, a.attgenerated::text, co.collname
-			FROM pg_attribute a
-			LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
-			LEFT JOIN pg_collation co ON co.oid = a.attcollation AND a.attcollation <> (SELECT typcollation FROM pg_type WHERE oid = a.atttypid)
-			WHERE a.attrelid = $1::regclass AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum`, reg)
-		if err != nil {
-			errCols = err
-			return
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var c ColumnInfo
-			var def, comment, ident, gen, collation sql.NullString
-			if err := rows.Scan(&c.Name, &c.Type, &c.Nullable, &def, &comment, &ident, &gen, &collation); err != nil {
-				errCols = err
-				return
-			}
-			c.Comment, c.Collation = comment.String, collation.String
-			if gen.String != "" {
-				c.Generated = true
-				if def.Valid {
-					c.Extra = "GENERATED ALWAYS AS (" + def.String + ") STORED"
-				}
-			}
-			if ident.String != "" {
-				c.Auto = true
-				if ident.String == "a" {
-					c.Extra = "GENERATED ALWAYS AS IDENTITY"
-				}
-			}
-			if def.Valid && !c.Generated {
-				v := def.String
-				if strings.HasPrefix(v, "nextval(") {
-					c.Auto = true
-				}
-				c.Default = &v
-			}
-			cols = append(cols, c)
-		}
-		errCols = rows.Err()
+		cols, errCols = queryPGTableCols(ctx, db, reg)
 	}()
 	go func() {
 		defer wg.Done()
-		irows, err := db.QueryContext(ctx, `SELECT i.relname, ix.indisunique, ix.indisprimary, am.amname, pg_get_indexdef(ix.indexrelid),
-				array_to_string(ARRAY(SELECT pg_get_indexdef(ix.indexrelid, k, true) FROM generate_series(1, ix.indnkeyatts) k ORDER BY k), chr(31)),
-				ix.indexprs IS NOT NULL OR ix.indpred IS NOT NULL OR ix.indnatts > ix.indnkeyatts,
-				(SELECT conname FROM pg_constraint WHERE conindid = ix.indexrelid AND conrelid = ix.indrelid AND contype IN ('p','u','x') LIMIT 1)
-			FROM pg_index ix JOIN pg_class i ON i.oid = ix.indexrelid JOIN pg_am am ON am.oid = i.relam
-			WHERE ix.indrelid = $1::regclass AND ix.indisvalid ORDER BY ix.indisprimary DESC, i.relname`, reg)
-		if err != nil {
-			errIdx = err
-			return
-		}
-		defer irows.Close()
-		for irows.Next() {
-			var ix IndexInfo
-			var def string
-			var colsStr, con sql.NullString
-			var expr bool
-			if err := irows.Scan(&ix.Name, &ix.Unique, &ix.Primary, &ix.Method, &def, &colsStr, &expr, &con); err != nil {
-				errIdx = err
-				return
-			}
-			ix.Columns = []string{}
-			for _, c := range strings.Split(colsStr.String, "\x1f") {
-				if c != "" {
-					ix.Columns = append(ix.Columns, unquotePGIdent(c))
-				}
-			}
-			ix.rawDef = def
-			if expr {
-				ix.Def = def
-			}
-			if ix.Primary {
-				primaryKey = ix.Columns
-				pkName = con.String
-			} else if con.String != "" {
-				ix.Method += "（约束 " + con.String + "）"
-			}
-			indexes = append(indexes, ix)
-		}
-		errIdx = irows.Err()
+		idx, errIdx = queryPGTableIndexes(ctx, db, reg)
 	}()
 	go func() {
 		defer wg.Done()
-		crows, err := db.QueryContext(ctx, `SELECT conname, contype::text, pg_get_constraintdef(oid, true) FROM pg_constraint
-			WHERE conrelid = $1::regclass ORDER BY contype, conname`, reg)
-		if err != nil {
-			errCon = err
-			return
-		}
-		defer crows.Close()
-		for crows.Next() {
-			var name, typ, def string
-			if err := crows.Scan(&name, &typ, &def); err != nil {
-				errCon = err
-				return
-			}
-			switch typ {
-			case "p":
-				pkDef = def
-			case "f":
-				foreign = append(foreign, ForeignKey{Name: name, Def: def})
-			case "u", "c", "x":
-				checks = append(checks, "CONSTRAINT "+Quote(Postgres, name)+" "+def)
-			}
-		}
-		errCon = crows.Err()
+		con, errCon = queryPGTableConstraints(ctx, db, reg)
 	}()
 	wg.Wait()
 	if errMeta == sql.ErrNoRows {
@@ -794,42 +883,35 @@ func pgTable(ctx context.Context, db *sql.DB, schema, table string) (*TableInfo,
 			return nil, e
 		}
 	}
-	ti.Comment = comment.String
-	if kind == "v" || kind == "m" {
-		ti.Type = "view"
+	return assemblePGTableInfo(schema, table, reg, meta, cols, idx, con), nil
+}
+
+// pgTableTx 在单个事务快照内顺序读取表/视图元数据，用于 Dump 在持有 ACCESS SHARE 锁后保持与快照严格一致。
+func pgTableTx(ctx context.Context, q migrationQueryer, schema, table string) (*TableInfo, error) {
+	if schema == "" {
+		schema = "public"
 	}
-	if cols != nil {
-		ti.Columns = cols
+	reg := TableName(Postgres, "", schema, table)
+	meta, err := queryPGTableMeta(ctx, q, schema, table)
+	if err == sql.ErrNoRows {
+		return nil, fmt.Errorf("模式 %s 里没有表 %s", schema, table)
 	}
-	if indexes != nil {
-		ti.Indexes = indexes
+	if err != nil {
+		return nil, err
 	}
-	if primaryKey != nil {
-		ti.PrimaryKey = primaryKey
-		ti.PKName = pkName
+	cols, err := queryPGTableCols(ctx, q, reg)
+	if err != nil {
+		return nil, err
 	}
-	ti.pkDef = pkDef
-	if foreign != nil {
-		ti.Foreign = foreign
+	idx, err := queryPGTableIndexes(ctx, q, reg)
+	if err != nil {
+		return nil, err
 	}
-	for i := range ti.Columns {
-		for _, k := range ti.PrimaryKey {
-			if ti.Columns[i].Name == k {
-				ti.Columns[i].Key = true
-			}
-		}
+	con, err := queryPGTableConstraints(ctx, q, reg)
+	if err != nil {
+		return nil, err
 	}
-	if ti.Type == "view" {
-		def := viewDef.String
-		if kind == "m" && ti.unpopulated {
-			def = strings.TrimRight(strings.TrimSpace(def), ";") + "\nWITH NO DATA"
-		}
-		ti.DDL = buildPGViewDDL(kind, reg, def, relOpts.String, ti.Indexes)
-		return ti, nil
-	}
-	ti.checks = checks
-	ti.DDL = pgDDL(ti, checks)
-	return ti, nil
+	return assemblePGTableInfo(schema, table, reg, meta, cols, idx, con), nil
 }
 
 // buildPGViewDDL 重构 PostgreSQL 视图/物化视图定义，保留 reloptions（CHECK OPTION、security_invoker、

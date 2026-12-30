@@ -9,6 +9,9 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5/stdlib"
 )
 
 // Routine 一个函数或存储过程。
@@ -200,15 +203,77 @@ func RoutineSQL(text string) (string, error) {
 	return s, nil
 }
 
+// mysqlRestoreTimeout MySQL 修改例程/触发器失败或取消后，用独立连接重建原定义的超时时间。
+var mysqlRestoreTimeout = 10 * time.Second
+
+func restoreMySQLObject(ctx context.Context, db *sql.DB, prev string) error {
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), mysqlRestoreTimeout)
+	defer cancel()
+	// 先按原样（带 DEFINER）建回；无权限时去掉 DEFINER 建成当前用户，走连接池 db 自动获取健康连接。
+	if _, err := db.ExecContext(rctx, prev); err == nil {
+		return nil
+	} else {
+		stripped := stripMySQLDefiner(prev)
+		if stripped == prev {
+			return err
+		}
+		_, err2 := db.ExecContext(rctx, stripped)
+		return err2
+	}
+}
+
+func checkSinglePGDef(kind, s, what string) error {
+	if hasUnterminatedSQL(kind, s) {
+		return fmt.Errorf("%s 定义里有未闭合的引号或注释", what)
+	}
+	if len(Split(kind, s)) != 1 {
+		return fmt.Errorf("这里只能写一条 %s 语句，不能附带其他 SQL", what)
+	}
+	return nil
+}
+
+type execer interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+// pgExecSingle 通过 pgx 扩展协议（ExecParams）从 wire 协议层强制锁死单语句执行，防止无参 Exec 退化为 SimpleProtocol 执行多语句。
+func pgExecSingle(ctx context.Context, rawConn *sql.Conn, fallback execer, s string) error {
+	used := false
+	err := rawConn.Raw(func(drv any) error {
+		sc, ok := drv.(*stdlib.Conn)
+		if !ok {
+			return nil
+		}
+		used = true
+		rr := sc.Conn().PgConn().ExecParams(ctx, s, nil, nil, nil, nil).Read()
+		return rr.Err
+	})
+	if used {
+		return err
+	}
+	_, err = fallback.ExecContext(ctx, s)
+	return err
+}
+
 // SaveRoutine 保存函数或存储过程：old 为空是新建。
 // MySQL 不能直接替换：先删掉原来的再建，建不成时把原来的建回去。PostgreSQL 用 CREATE OR REPLACE（参数变了是另一个函数，原来的还在）。
 func (cl *Client) SaveRoutine(ctx context.Context, dbName string, old *RoutineRef, text string) error {
 	if cl.Conn.ReadOnly {
 		return ErrReadOnly
 	}
+	if cl.Conn.Kind == SQLite {
+		return errors.New("SQLite 不支持存储过程或 SQL 函数")
+	}
 	s, err := RoutineSQL(text)
 	if err != nil {
 		return err
+	}
+	if postgresProtocol(cl.Conn.Kind) {
+		if err := checkSinglePGDef(cl.Conn.Kind, s, "CREATE FUNCTION / PROCEDURE"); err != nil {
+			return err
+		}
+	} else if hasUnterminatedSQL(cl.Conn.Kind, s) {
+		return errors.New("定义里有未闭合的引号或注释")
 	}
 	db, err := cl.DB(ctx, dbName)
 	if err != nil {
@@ -220,6 +285,12 @@ func (cl *Client) SaveRoutine(ctx context.Context, dbName string, old *RoutineRe
 	}
 	defer conn.Close()
 	if cl.Conn.Kind != MySQL || old == nil {
+		if postgresProtocol(cl.Conn.Kind) {
+			if err := pgExecSingle(ctx, conn, conn, s); err != nil {
+				return cl.explain(err)
+			}
+			return nil
+		}
 		if _, err := conn.ExecContext(ctx, s); err != nil {
 			return cl.explain(err)
 		}
@@ -236,13 +307,14 @@ func (cl *Client) SaveRoutine(ctx context.Context, dbName string, old *RoutineRe
 	if _, err := conn.ExecContext(ctx, "DROP "+word+" IF EXISTS "+TableName(MySQL, dbName, "", old.Name)); err != nil {
 		return cl.explain(err)
 	}
-	if _, err := conn.ExecContext(ctx, s); err != nil {
-		err = cl.explain(err)
-		// 建回原来的：先按原样（带 DEFINER），没权限时去掉 DEFINER（建成当前用户的）
-		if _, e2 := conn.ExecContext(ctx, prev); e2 != nil {
-			if _, e3 := conn.ExecContext(ctx, stripMySQLDefiner(prev)); e3 != nil {
-				return fmt.Errorf("%w\n\n原来的 %s 已经删了，也没能建回去（%v）。原来的定义：\n%s", err, old.Name, e3, prev)
-			}
+	stop := cl.withCancelStop(ctx, dbName, conn)
+	_, createErr := conn.ExecContext(ctx, s)
+	stop()
+	if createErr != nil {
+		err := cl.explain(createErr)
+		_ = conn.Close()
+		if rerr := restoreMySQLObject(ctx, db, prev); rerr != nil {
+			return fmt.Errorf("%w\n\n原来的 %s 已经删了，也没能建回去（%v）。原来的定义：\n%s", err, old.Name, rerr, prev)
 		}
 		return fmt.Errorf("%w\n\n没有保存，原来的 %s 还在。", err, old.Name)
 	}

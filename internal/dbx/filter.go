@@ -44,7 +44,7 @@ type BrowseOptions struct {
 	Limit   int
 }
 
-// placeholders 生成参数占位符：MySQL 是 ?，PostgreSQL 是 $1、$2……
+// placeholders 按方言生成参数占位符：Postgres/Kingbase 是 $1、$2……，SQL Server 是 @p1、@p2……，其余为 ?。
 type placeholders struct {
 	kind string
 	args []any
@@ -52,10 +52,14 @@ type placeholders struct {
 
 func (p *placeholders) add(v any) string {
 	p.args = append(p.args, v)
-	if p.kind == MySQL {
+	switch {
+	case postgresProtocol(p.kind):
+		return fmt.Sprintf("$%d", len(p.args))
+	case p.kind == SQLServer:
+		return fmt.Sprintf("@p%d", len(p.args))
+	default:
 		return "?"
 	}
-	return fmt.Sprintf("$%d", len(p.args))
 }
 
 // likeEscape 「包含」等运算里，值里的 % _ 和转义符按原样匹配。
@@ -85,11 +89,12 @@ func WhereSQL(kind, raw string, filters []Filter) (string, []any, error) {
 		if postgresProtocol(kind) {
 			text = "CAST(" + col + " AS TEXT)"
 		}
-		esc := ""
-		if kind == MySQL {
+		esc := ` ESCAPE '\'`
+		switch kind {
+		case MySQL:
 			esc = ` ESCAPE '\\'`
-		} else {
-			esc = ` ESCAPE '\'`
+		case ClickHouse:
+			esc = ""
 		}
 		var cond string
 		switch f.Op {
@@ -152,14 +157,19 @@ func WhereSQL(kind, raw string, filters []Filter) (string, []any, error) {
 		if len(Split(kind, raw)) > 1 {
 			return "", nil, errors.New("筛选条件里不能有分号")
 		}
+		if kind == SQLServer {
+			if err := checkSQLServerWhere(raw); err != nil {
+				return "", nil, err
+			}
+		}
 		if built != "" && rawHasPlaceholder(kind, raw) {
 			return "", nil, errors.New("自定义筛选条件与结构化筛选混用时，不能包含未加引号的参数占位符")
 		}
 	}
 	switch {
 	case raw != "" && built != "":
-		if kind == MySQL {
-			// MySQL 参数插值模式下把参数化条件放在前面，避免原始 WHERE 中复杂表达式影响占位符计数。
+		if usesQuestionPlaceholder(kind) {
+			// 位置占位符 ? 方言把参数化条件放在前面，避免原始 WHERE 中复杂表达式影响占位符计数。
 			return "(" + built + ") AND (" + raw + ")", p.args, nil
 		}
 		return "(" + raw + ") AND (" + built + ")", p.args, nil
@@ -169,17 +179,43 @@ func WhereSQL(kind, raw string, filters []Filter) (string, []any, error) {
 	return built, p.args, nil
 }
 
+func usesQuestionPlaceholder(kind string) bool {
+	return !postgresProtocol(kind) && kind != SQLServer
+}
+
+func checkSQLServerWhere(raw string) error {
+	stmts, err := sqlServerStatements("SELECT 1 WHERE " + raw)
+	if err != nil {
+		return err
+	}
+	if len(stmts) != 1 {
+		return errors.New("筛选条件只能是单个条件表达式")
+	}
+	stmts2, err := sqlServerStatements("SELECT 1 WHERE (" + raw + ")")
+	if err != nil {
+		return err
+	}
+	if len(stmts2) != 1 {
+		return errors.New("筛选条件只能是单个条件表达式")
+	}
+	return nil
+}
+
 func rawHasPlaceholder(kind, raw string) bool {
 	tokens := lexSQL(kind, raw)
 	for i, tok := range tokens {
 		if tok.Kind != tokOther {
 			continue
 		}
-		if kind == MySQL && tok.Text == "?" {
+		if usesQuestionPlaceholder(kind) && tok.Text == "?" {
 			return true
 		}
 		if postgresProtocol(kind) && tok.Text == "$" && i+1 < len(tokens) && tokens[i+1].Kind == tokOther &&
 			len(tokens[i+1].Text) == 1 && tokens[i+1].Text[0] >= '1' && tokens[i+1].Text[0] <= '9' {
+			return true
+		}
+		if kind == SQLServer && tok.Text == "@" && (i == 0 || tokens[i-1].Text != "@") &&
+			i+1 < len(tokens) && tokens[i+1].Kind == tokWord {
 			return true
 		}
 	}
@@ -227,6 +263,11 @@ func (cl *Client) Rows(ctx context.Context, dbName, schema, table string, o Brow
 	if err != nil {
 		return nil, err
 	}
+	if cl.isTiDB() && strings.TrimSpace(o.Where) != "" {
+		if err := checkTiDBRead(cl.databaseName(dbName), q); err != nil {
+			return nil, err
+		}
+	}
 	if o.Limit <= 0 || o.Limit > 10000 {
 		o.Limit = 200
 	}
@@ -256,6 +297,20 @@ func (cl *Client) Count(ctx context.Context, dbName, schema, table string, o Bro
 	}
 	var n int64
 	if strings.TrimSpace(o.Where) != "" {
+		if kind == SQLServer {
+			stmts, serr := sqlServerStatements(q)
+			if serr != nil {
+				return 0, serr
+			}
+			if len(stmts) != 1 {
+				return 0, errors.New("SQL Server 筛选条件只能生成单条只读查询")
+			}
+		}
+		if cl.isTiDB() {
+			if err := checkTiDBRead(cl.databaseName(dbName), q); err != nil {
+				return 0, err
+			}
+		}
 		if adapterSQL(kind) && kind != Kingbase {
 			// 达梦/SQLite/SQLServer/ClickHouse 带手写 WHERE 时走统一只读会话（含达梦 SP_SET_SESSION_READONLY(1) 与只读连接池），避免表达式副作用改数据。
 			rq, done, err := cl.readSession(ctx, dbName)

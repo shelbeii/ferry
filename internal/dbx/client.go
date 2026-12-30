@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"strconv"
 	"strings"
@@ -214,9 +215,10 @@ func (m *Manager) reapIdle() {
 			}
 		}
 		for sid, s := range c.rsess {
-			if time.Since(s.lastUsed) > IdleClose {
+			if (idle || dead || time.Since(s.lastUsed) > IdleClose) && s.tryLock() {
 				delete(c.rsess, sid)
 				expiredRSess = append(expiredRSess, s)
+				s.unlock()
 			}
 		}
 		if idle || dead {
@@ -276,8 +278,32 @@ func (m *Manager) preserveSessionsLocked(id string, cl *Client) {
 	if m.expiredSessions == nil {
 		m.expiredSessions = make(map[string]map[string]bool)
 	}
-	m.expiredSessions[id] = cl.expiredSessions
+	if existing := m.expiredSessions[id]; existing != nil {
+		maps.Copy(existing, cl.expiredSessions)
+	} else {
+		m.expiredSessions[id] = cl.expiredSessions
+	}
 	cl.expiredSessions = nil
+}
+
+// cloneExpiredSessionsLocked 在持有 m.mu 期间深拷贝该连接的失效会话墓碑（合并待认领与当前缓存实例已认领的墓碑，不删除原记录）。
+func (m *Manager) cloneExpiredSessionsLocked(id string) map[string]bool {
+	var out map[string]bool
+	if exp := m.expiredSessions[id]; len(exp) > 0 {
+		out = maps.Clone(exp)
+	}
+	if cur := m.clients[id]; cur != nil {
+		cur.mu.Lock()
+		if len(cur.expiredSessions) > 0 {
+			if out == nil {
+				out = maps.Clone(cur.expiredSessions)
+			} else {
+				maps.Copy(out, cur.expiredSessions)
+			}
+		}
+		cur.mu.Unlock()
+	}
+	return out
 }
 
 func (m *Manager) removeClientLocked(id string, c *Client) {
@@ -348,11 +374,27 @@ func (m *Manager) Open(ctx context.Context, c *Conn, password string, open OpenT
 	for {
 		m.mu.Lock()
 		if m.gen != entryGen {
-			// 等待或进入前已发生全量/凭据失效：本次请求独立建连完成当前操作，不读取也不污染新缓存。
+			// 等待或进入前已发生全量/凭据失效：本次请求独立建连完成当前操作，不读取也不污染新缓存，
+			// 但必须深拷贝该连接的 expiredSessions 墓碑，防止断线事务窗口静默落回自动提交。
+			expired := m.cloneExpiredSessionsLocked(c.ID)
 			m.mu.Unlock()
 			cl, err := connect(ctx, c, key, password, open)
 			if err != nil {
 				return nil, nil, err
+			}
+			m.mu.Lock()
+			if cur := m.cloneExpiredSessionsLocked(c.ID); len(cur) > 0 {
+				if expired == nil {
+					expired = cur
+				} else {
+					maps.Copy(expired, cur)
+				}
+			}
+			m.mu.Unlock()
+			if len(expired) > 0 {
+				cl.mu.Lock()
+				cl.expiredSessions = expired
+				cl.mu.Unlock()
 			}
 			return cl, func() { cl.close() }, nil
 		}
@@ -410,6 +452,9 @@ func (m *Manager) Open(ctx context.Context, c *Conn, password string, open OpenT
 		if err == nil {
 			if m.gen != entryGen {
 				invalidated = true
+				if expired := m.cloneExpiredSessionsLocked(c.ID); len(expired) > 0 {
+					cl.expiredSessions = expired
+				}
 			} else {
 				if old := m.clients[c.ID]; old != nil {
 					m.removeClientLocked(c.ID, old)
@@ -1289,6 +1334,8 @@ func pgTxStatus(conn *sql.Conn) byte {
 	conn.Raw(func(dc any) error {
 		if c, ok := dc.(*stdlib.Conn); ok {
 			status = c.Conn().PgConn().TxStatus()
+		} else if p, ok := dc.(interface{ PgTxStatus() byte }); ok {
+			status = p.PgTxStatus()
 		}
 		return nil
 	})

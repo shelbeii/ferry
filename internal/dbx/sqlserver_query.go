@@ -23,6 +23,28 @@ CURSOR NEXT OPENQUERY OPENROWSET OPENDATASOURCE READTEXT RECEIVE UPDLOCK XLOCK T
 	return blocked
 }()
 
+// ALTER TABLE <name> [WITH CHECK|NOCHECK] ADD 后仅拦截会构成特权/敏感分类子句的关键字，
+// 放行 event、member、role、master 等常见非保留业务列名（状态机已隔离 ALTER TABLE 后的单次动作位置）。
+var sqlServerAlterAddForbidden = map[string]bool{
+	"SIGNATURE":   true,
+	"SENSITIVITY": true,
+}
+
+type sqlServerAlterStage int
+
+const (
+	alterStageNone sqlServerAlterStage = iota
+	alterStageExpectTarget
+	alterStageExpectTableName
+	alterStageAfterTableIdent
+	alterStageExpectWithCheck
+	alterStageAfterWithCheck
+	alterStageExpectColumn
+	alterStageExpectDropTarget
+	alterStageExpectAddTarget
+	alterStageDone
+)
+
 func sqlServerStatements(src string) ([]string, error) {
 	return scanSQLServer(src, false)
 }
@@ -31,7 +53,8 @@ func scanSQLServer(src string, write bool) ([]string, error) {
 	var stmts []string
 	start, depth := 0, 0
 	first, previous := "", ""
-	foundSelect, foundSet, foundAlter := false, false, false
+	foundSelect, foundSet := false, false
+	alterStage := alterStageNone
 	finish := func(end int) error {
 		if first == "" {
 			return nil
@@ -39,8 +62,13 @@ func scanSQLServer(src string, write bool) ([]string, error) {
 		if depth != 0 || (!write || first == "WITH") && !foundSelect {
 			return errors.New("SQL Server 只接受完整的 SELECT 查询")
 		}
+		switch alterStage {
+		case alterStageExpectColumn, alterStageExpectDropTarget, alterStageExpectAddTarget:
+			return errors.New("SQL Server ALTER TABLE 语句不完整")
+		}
 		stmts = append(stmts, strings.TrimSpace(src[start:end]))
-		first, previous, foundSelect, foundSet, foundAlter = "", "", false, false, false
+		first, previous, foundSelect, foundSet = "", "", false, false
+		alterStage = alterStageNone
 		return nil
 	}
 	for i := 0; i < len(src); {
@@ -102,12 +130,43 @@ func scanSQLServer(src string, write bool) ([]string, error) {
 			if err != nil {
 				return nil, err
 			}
+			if write && depth == 0 && first == "ALTER" {
+				switch alterStage {
+				case alterStageExpectTableName:
+					if c == '\'' {
+						alterStage = alterStageDone
+					} else {
+						alterStage = alterStageAfterTableIdent
+					}
+				case alterStageExpectColumn:
+					return nil, errors.New("SQL Server ALTER TABLE 子句中 ALTER 后必须为 COLUMN")
+				case alterStageExpectDropTarget:
+					return nil, errors.New("SQL Server ALTER TABLE 子句中 DROP 后必须为 COLUMN 或 CONSTRAINT")
+				case alterStageExpectAddTarget:
+					if c == '\'' {
+						return nil, errors.New("SQL Server ALTER TABLE ADD 子句语法不正确")
+					}
+					alterStage = alterStageDone
+				default:
+					alterStage = alterStageDone
+				}
+			}
 			i, previous = next, ""
 			continue
 		}
 		if c >= '0' && c <= '9' {
 			if first == "" {
 				return nil, errors.New("SQL Server 查询必须以 SELECT 或 WITH 开头")
+			}
+			if write && depth == 0 && first == "ALTER" {
+				switch alterStage {
+				case alterStageExpectColumn:
+					return nil, errors.New("SQL Server ALTER TABLE 子句中 ALTER 后必须为 COLUMN")
+				case alterStageExpectDropTarget:
+					return nil, errors.New("SQL Server ALTER TABLE 子句中 DROP 后必须为 COLUMN 或 CONSTRAINT")
+				default:
+					alterStage = alterStageDone
+				}
 			}
 			i, previous = sqlServerNumberEnd(src, i), ""
 			continue
@@ -127,11 +186,75 @@ func scanSQLServer(src string, write bool) ([]string, error) {
 					return nil, errors.New("SQL Server 查询必须以 SELECT 或 WITH 开头")
 				}
 				first = word
+				if write && word == "ALTER" {
+					alterStage = alterStageExpectTarget
+				}
 				switch word {
 				case "SELECT", "WITH":
 				default:
 					i, previous = j, word
 					continue
+				}
+			}
+			// 推进 ALTER TABLE 子句位置状态机，仅允许在表名后的合法动作位置出现单次 ADD/DROP/ALTER，
+			// 且严格限制后续对象关键字，杜绝无分号走私 ALTER AUTHORIZATION / DROP USER / DROP SCHEMA 等语句。
+			alterActionOK := false
+			if write && depth == 0 && first == "ALTER" {
+				switch alterStage {
+				case alterStageExpectTarget:
+					if word == "TABLE" {
+						alterStage = alterStageExpectTableName
+					} else {
+						alterStage = alterStageDone
+					}
+				case alterStageExpectTableName:
+					alterStage = alterStageAfterTableIdent
+				case alterStageAfterTableIdent:
+					switch word {
+					case "WITH":
+						alterStage = alterStageExpectWithCheck
+					case "ADD":
+						alterActionOK = true
+						alterStage = alterStageExpectAddTarget
+					case "DROP":
+						alterActionOK = true
+						alterStage = alterStageExpectDropTarget
+					case "ALTER":
+						alterActionOK = true
+						alterStage = alterStageExpectColumn
+					default:
+						alterStage = alterStageDone
+					}
+				case alterStageExpectWithCheck:
+					if word == "CHECK" || word == "NOCHECK" {
+						alterStage = alterStageAfterWithCheck
+					} else {
+						alterStage = alterStageDone
+					}
+				case alterStageAfterWithCheck:
+					if word == "ADD" {
+						alterActionOK = true
+						alterStage = alterStageExpectAddTarget
+					} else {
+						alterStage = alterStageDone
+					}
+				case alterStageExpectColumn:
+					if word != "COLUMN" {
+						return nil, fmt.Errorf("SQL Server ALTER TABLE 子句中 ALTER 后只能接 COLUMN，不允许 %s", word)
+					}
+					alterStage = alterStageDone
+				case alterStageExpectDropTarget:
+					switch word {
+					case "COLUMN", "CONSTRAINT", "INDEX", "PERIOD":
+						alterStage = alterStageDone
+					default:
+						return nil, fmt.Errorf("SQL Server ALTER TABLE 子句中 DROP 后只能接 COLUMN 或 CONSTRAINT，不允许 %s", word)
+					}
+				case alterStageExpectAddTarget:
+					if sqlServerAlterAddForbidden[word] {
+						return nil, fmt.Errorf("SQL Server ALTER TABLE ADD 后不允许 %s；同名列请用方括号引用，如 [%s]", word, src[i:j])
+					}
+					alterStage = alterStageDone
 				}
 			}
 			// NEXT 是分页语法的一部分，也用于会改变序列的 NEXT VALUE FOR。
@@ -140,8 +263,7 @@ func scanSQLServer(src string, write bool) ([]string, error) {
 				case write && depth == 0 && first == "UPDATE" && word == "SET" && !foundSet:
 					foundSet = true
 				case write && depth == 0 && first == "INSERT" && (word == "INTO" && previous == "INSERT" || word == "WITH"):
-				case write && depth == 0 && first == "ALTER" && (word == "ADD" || word == "DROP" || word == "ALTER") && !foundAlter:
-					foundAlter = true
+				case alterActionOK:
 				default:
 					return nil, fmt.Errorf("SQL Server 不允许 %s；同名列请用方括号引用", word)
 				}
@@ -157,6 +279,18 @@ func scanSQLServer(src string, write bool) ([]string, error) {
 		}
 		if first == "" {
 			return nil, errors.New("SQL Server 查询必须以 SELECT 或 WITH 开头")
+		}
+		if write && depth == 0 && first == "ALTER" {
+			switch {
+			case c == '.' && alterStage == alterStageAfterTableIdent:
+				alterStage = alterStageExpectTableName
+			case alterStage == alterStageExpectColumn:
+				return nil, errors.New("SQL Server ALTER TABLE 子句中 ALTER 后必须为 COLUMN")
+			case alterStage == alterStageExpectDropTarget:
+				return nil, errors.New("SQL Server ALTER TABLE 子句中 DROP 后必须为 COLUMN 或 CONSTRAINT")
+			default:
+				alterStage = alterStageDone
+			}
 		}
 		switch c {
 		case '(':

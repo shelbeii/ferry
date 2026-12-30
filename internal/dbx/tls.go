@@ -54,12 +54,38 @@ func (cl *Client) tlsConfig() *tls.Config {
 	return &tls.Config{InsecureSkipVerify: true}
 }
 
+// tlsConfigForAddr 按目标节点地址构造 TLS 配置：
+// 集群重定向到域名节点或同为 IP 的节点时使用目标主机名校验，云托管集群（域名入口重定向到内网 IP）回退保留种子域名。
+func (cl *Client) tlsConfigForAddr(addr string) *tls.Config {
+	cfg := cl.tlsConfig()
+	if cl.tlsMode() != TLSVerify || addr == "" {
+		return cfg
+	}
+	target := addr
+	if h, _, err := net.SplitHostPort(addr); err == nil {
+		target = h
+	}
+	target = strings.Trim(target, "[]")
+	if target == "" {
+		return cfg
+	}
+	seed := strings.Trim(cl.Conn.Host, "[]")
+	if net.ParseIP(target) == nil || seed == "" || net.ParseIP(seed) != nil {
+		cfg.ServerName = target
+	}
+	return cfg
+}
+
 // redisTLS Redis 加密时在连上之后做 TLS 握手。
 func (cl *Client) redisTLS(ctx context.Context, c net.Conn) (net.Conn, error) {
+	return cl.redisTLSAddr(ctx, c, "")
+}
+
+func (cl *Client) redisTLSAddr(ctx context.Context, c net.Conn, addr string) (net.Conn, error) {
 	if cl.tlsMode() == TLSOff {
 		return c, nil
 	}
-	tc := tls.Client(c, cl.tlsConfig())
+	tc := tls.Client(c, cl.tlsConfigForAddr(addr))
 	if err := tc.HandshakeContext(ctx); err != nil {
 		c.Close()
 		return nil, err

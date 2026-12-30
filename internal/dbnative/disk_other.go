@@ -3,5 +3,5 @@
 package dbnative
 
 func diskFree(path string) (uint64, error) {
-	return 0, nil
+	return 0, errDiskFreeUnsupported
 }

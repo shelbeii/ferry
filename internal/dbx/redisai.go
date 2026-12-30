@@ -228,7 +228,11 @@ func (cl *Client) AIRedisQuery(ctx context.Context, dbName, line string) (*AIRed
 	if err != nil {
 		return nil, err
 	}
-	if !cl.redisReadOnlyOK(ctx, r, args) {
+	ro, rerr := cl.redisReadOnlyOK(ctx, r, args)
+	if rerr != nil {
+		return nil, cl.explain(rerr)
+	}
+	if !ro {
 		return nil, fmt.Errorf("只能执行只读的命令（GET、HGETALL、LRANGE、SCAN、TYPE、TTL……），%s 会改数据：要改的话用 redis_execute，或者请用户在 Ferry 的「数据库」里改", strings.ToUpper(args[0]))
 	}
 	cctx, cancel := context.WithTimeout(ctx, AIRedisTimeout)

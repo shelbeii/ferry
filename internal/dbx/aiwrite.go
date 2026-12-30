@@ -48,26 +48,44 @@ const (
 		definerAtom + `(?:\s*@\s*\S+)?\s+)`
 )
 
-// aiWriteBanned 改数据时不许用的写法（在 aiFlatten 后的大写文本上匹配）。
+const (
+	aiBannedServerDDLPattern = `(CREATE|ALTER|DROP|RENAME)\s+(OR\s+REPLACE\s+)?(` + definerClauseRe + `)?(?:(?:TRUSTED|PROCEDURAL)\s+)*` +
+		`(?:USER|ROLE|GROUP|SERVER|EXTENSION|LANGUAGE|PUBLICATION|SUBSCRIPTION|TABLESPACE|EVENT|SYSTEM|LOGIN|AUTHORIZATION|` +
+		`DEFAULT\s+PRIVILEGES|FOREIGN\s+(?:DATA\s+WRAPPER|TABLE)|RESOURCE\s+GROUP|LOGFILE\s+GROUP|INSTANCE|UNDO\s+TABLESPACE)\b`
+	aiBannedServerDDLWhy = "不能建、改、删数据库账号、权限和服务器级的对象（账号、角色、扩展、表空间、外部服务器、定时事件、系统设置……）"
+
+	aiBannedDBDDLPattern = `(CREATE|DROP|ALTER)\s+(OR\s+REPLACE\s+)?(DATABASE|SCHEMA)\b`
+	aiBannedDBDDLWhy     = "不能建库、删库、改库：请用户在 Ferry 的「数据库」里做"
+)
+
+// aiWriteBanned 改数据时不许用的写法（在 aiSQLText / stmtFlat 后的大写文本上匹配）。
 var aiWriteBanned = []struct {
-	re  *regexp.Regexp
-	why string
+	re       *regexp.Regexp
+	why      string
+	codeOnly bool // 仅匹配顶层语句 code，避免误杀 INSERT/UPDATE 字符串字面量或 ALTER TABLE 列名
 }{
-	{regexp.MustCompile(`^(CREATE|ALTER|DROP|RENAME)\s+(OR\s+REPLACE\s+)?(` + definerClauseRe + `)?(?:(?:TRUSTED|PROCEDURAL)\s+)*` +
-		`(USER|ROLE|GROUP|SERVER|EXTENSION|LANGUAGE|PUBLICATION|SUBSCRIPTION|TABLESPACE|EVENT|FOREIGN|SYSTEM|DEFAULT|RESOURCE|LOGFILE|INSTANCE|UNDO)\b`),
-		"不能建、改、删数据库账号、权限和服务器级的对象（账号、角色、扩展、表空间、外部服务器、定时事件、系统设置……）"},
-	{regexp.MustCompile(`^(CREATE|DROP|ALTER)\s+(OR\s+REPLACE\s+)?(DATABASE|SCHEMA)\b`), "不能建库、删库、改库：请用户在 Ferry 的「数据库」里做"},
-	{regexp.MustCompile(`\b(TO|FROM)\s+PROGRAM\b`), "不能执行系统命令（COPY … PROGRAM）"},
-	{regexp.MustCompile(`\bCOPY\b.*\b(TO|FROM)\s+(/|[A-Z]:)`), "不能读写服务器上的文件（COPY … TO / FROM 文件）"},
-	{regexp.MustCompile(`\bCONCURRENTLY\b`), "不能用 CONCURRENTLY（不能在事务里执行）"},
-	{regexp.MustCompile(`\bINTO\s+(OUTFILE|DUMPFILE)\b|\b(DATA|INDEX)\s+DIRECTORY\b`), "不能写服务器上的文件"},
-	{regexp.MustCompile(`\bSONAME\b|\bLANGUAGE\s+(C|INTERNAL|PLPYTHON\w*|PLPERLU|PLTCLU|PLSH|PLV8)\b`), "不能建能执行系统命令的函数（C、plpython 等语言，MySQL 的 SONAME）"},
+	{regexp.MustCompile(`^` + aiBannedServerDDLPattern), aiBannedServerDDLWhy, true},
+	{regexp.MustCompile(`^` + aiBannedDBDDLPattern), aiBannedDBDDLWhy, true},
+	{regexp.MustCompile(`\b(TO|FROM)\s+PROGRAM\b`), "不能执行系统命令（COPY … PROGRAM）", false},
+	{regexp.MustCompile(`\bCOPY\b.*\b(TO|FROM)\s+(/|[A-Z]:)`), "不能读写服务器上的文件（COPY … TO / FROM 文件）", false},
+	{regexp.MustCompile(`\bCONCURRENTLY\b`), "不能用 CONCURRENTLY（不能在事务里执行）", false},
+	{regexp.MustCompile(`\bINTO\s+(OUTFILE|DUMPFILE)\b|\b(DATA|INDEX)\s+DIRECTORY\b`), "不能写服务器上的文件", false},
+	{regexp.MustCompile(`\bSONAME\b|\bLANGUAGE\s+(C|INTERNAL|PLPYTHON\w*|PLPERLU|PLTCLU|PLSH|PLV8)\b`), "不能建能执行系统命令的函数（C、plpython 等语言，MySQL 的 SONAME）", false},
 	{regexp.MustCompile(`\b(SLEEP|BENCHMARK|GET_LOCK|RELEASE_LOCK|RELEASE_ALL_LOCKS|IS_FREE_LOCK|LOAD_FILE|` +
 		`PG_SLEEP\w*|PG_TERMINATE_BACKEND|PG_CANCEL_BACKEND|PG_READ_FILE|PG_READ_BINARY_FILE|PG_LS_\w+|PG_STAT_FILE|PG_FILE_\w+|` +
 		`LO_\w+|DBLINK\w*|PG_ADVISORY\w*|PG_TRY_ADVISORY\w*|SET_CONFIG|PG_RELOAD_CONF|PG_ROTATE_LOGFILE|PG_SWITCH_WAL|` +
 		`PG_CREATE_\w+|PG_DROP_\w+|PG_LOGICAL_\w+|PG_REPLICATION_\w+|PG_PROMOTE|PG_WAL_REPLAY_\w+|PG_NOTIFY|PG_IMPORT_SYSTEM_COLLATIONS|` +
-		`QUERY_TO_XML\w*|CURSOR_TO_XML\w*|TABLE_TO_XML\w*|SCHEMA_TO_XML\w*|DATABASE_TO_XML\w*)\s*\(`), "用到了不允许的函数"},
-	{regexp.MustCompile(`\bMYSQL\s*\.\s*\w|\bPG_(AUTHID|SHADOW|USER_MAPPINGS?)\b|\bPG_CATALOG\s*\.\s*PG_`), "不能动数据库的系统表（账号、权限……）"},
+		`QUERY_TO_XML\w*|CURSOR_TO_XML\w*|TABLE_TO_XML\w*|SCHEMA_TO_XML\w*|DATABASE_TO_XML\w*)\s*\(`), "用到了不允许的函数", false},
+	{regexp.MustCompile(`\bMYSQL\s*\.\s*\w|\bPG_(AUTHID|SHADOW|USER_MAPPINGS?)\b|\bPG_CATALOG\s*\.\s*PG_`), "不能动数据库的系统表（账号、权限……）", false},
+}
+
+// aiRoutineDDLBanned 仅在创建例程（函数/过程/触发器/规则/聚合）时对其正文做非锚定 DDL 禁令扫描。
+var aiRoutineDDLBanned = []struct {
+	re  *regexp.Regexp
+	why string
+}{
+	{regexp.MustCompile(`\b` + aiBannedServerDDLPattern), aiBannedServerDDLWhy},
+	{regexp.MustCompile(`\b` + aiBannedDBDDLPattern), aiBannedDBDDLWhy},
 }
 
 // CheckAIWrite 检查 AI 要执行的改动，返回拆好的语句。dbName 是在哪个库里执行。
@@ -149,13 +167,16 @@ func CheckAIWriteStmts(kind, dbName string, stmts []string) error {
 		if len(parts) != 1 {
 			return fmt.Errorf("第 %d 条不是一条语句", i+1)
 		}
-		if kind == Dameng && len(stmts) > 1 && reDDL.MatchString(stmtFlat(kind, s)) {
+		lex := inspectTopLevelSQL(kind, s)
+		rawCode := stmtFlatFromTokens(lex.tokens)
+		if kind == Dameng && len(stmts) > 1 && reDDL.MatchString(rawCode) {
 			return errors.New("达梦的建表改表需要单独确认")
 		}
-		if err := checkAdapterAISQL(kind, dbName, aiSQLText(kind, s)); err != nil {
+		rawFlat := aiSQLTextFromTokens(kind, lex.tokens, 0)
+		if err := checkAdapterAISQL(kind, dbName, rawFlat); err != nil {
 			return err
 		}
-		if err := checkAIWriteStmt(kind, s); err != nil {
+		if err := checkAIWriteStmtParsed(kind, s, lex, strings.TrimLeft(rawCode, "( "), strings.TrimLeft(rawFlat, "( ")); err != nil {
 			if len(stmts) > 1 {
 				return fmt.Errorf("第 %d 条（%s）%v", i+1, firstLine(s), err)
 			}
@@ -166,38 +187,253 @@ func CheckAIWriteStmts(kind, dbName string, stmts []string) error {
 }
 
 func checkAIWriteStmt(kind, s string) error {
-	if hasUnterminatedSQL(kind, s) {
+	lex := inspectTopLevelSQL(kind, s)
+	code := strings.TrimLeft(stmtFlatFromTokens(lex.tokens), "( ")
+	flat := strings.TrimLeft(aiSQLTextFromTokens(kind, lex.tokens, 0), "( ")
+	return checkAIWriteStmtParsed(kind, s, lex, code, flat)
+}
+
+func checkAIWriteStmtParsed(kind, s string, lex sqlLexInfo, code, flat string) error {
+	if lex.unterminated {
 		return errors.New("语句里有未闭合的引号或注释")
 	}
-	if kind == MySQL && mySQLDirective(s) {
+	if kind == MySQL && lex.hasDirective {
 		return errors.New("不能用 MySQL / MariaDB / TiDB 的 /*!、/*M! 或 /*T! 指令注释")
+	}
+	if kind == MySQL && lex.hasOptHint {
+		return errors.New("不能用 MySQL 的 /*+ … */ 优化器提示注释（可能覆盖锁等待或会话变量）")
 	}
 	w := FirstWord(kind, s)
 	if !aiWriteWords[w] && !aiStartWords[w] {
 		return fmt.Errorf("不能执行 %s：只能插入、修改、删除数据（INSERT、UPDATE、DELETE），建表改表（CREATE、ALTER、DROP、TRUNCATE、RENAME）和查询；"+
 			"事务由 Ferry 管（不要写 BEGIN、COMMIT），账号权限（GRANT）、SET、CALL、LOAD DATA、COPY 这类不行", w)
 	}
-	if hasPGUnicodeEscape(kind, s) {
+	if hasPGUnicodeEscapeFromTokens(kind, s, lex.tokens) {
 		return errors.New("不能用 U&'…' 转义写法")
 	}
-	code := strings.TrimLeft(stmtFlat(kind, s), "( ")
+	// 非例程语句仅检查顶层 Q-quote，不递归拆解普通单引号数据值（如 'Q''s Coffee'）。
+	// 例程体内的 Q-quote 由下方 checkAIRoutineBody 对例程代码单元递归深检。
+	if lex.hasTopQQuote {
+		return errors.New("不能用 q'…' 引号写法，请改用普通单引号字符串")
+	}
 	if w == "EXPLAIN" && reExplainAnalyze.MatchString(code) {
 		return errors.New("改动模式不能用 EXPLAIN ANALYZE（请直接写要执行的语句）")
 	}
-	flat := strings.TrimLeft(aiSQLText(kind, s), "( ")
 	if adapterSQL(kind) && reDDL.MatchString(code) && !aiAdapterDDL.MatchString(code) {
 		return errors.New("AI 只能创建、修改或删除表、视图和索引")
 	}
-	if kind == ClickHouse && (!clickHouseLocalEngineOK(s) || aiClickHouseClause.MatchString(code) || aiClickHouseClause.MatchString(flat)) {
+	if kind == ClickHouse && (!clickHouseLocalEngineOKTokens(lex.tokens) || aiClickHouseClause.MatchString(code) || aiClickHouseClause.MatchString(flat)) {
 		return errors.New("AI 只能使用本地 ClickHouse 表引擎和本地表改动")
 	}
 	for _, b := range aiWriteBanned {
+		var m string
+		if b.codeOnly {
+			m = b.re.FindString(code)
+		} else {
+			m = b.re.FindString(flat)
+			if m == "" {
+				m = b.re.FindString(code)
+			}
+		}
+		if m != "" {
+			return fmt.Errorf("%s：%s", b.why, strings.TrimSpace(strings.TrimSuffix(m, "(")))
+		}
+	}
+	if reRoutine.MatchString(code) {
+		if err := checkAIRoutineBody(kind, s, lex.tokens, code, flat); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+var (
+	reCreateTrigger  = regexp.MustCompile(`^CREATE\s+(OR\s+REPLACE\s+)?(` + definerClauseRe + `)?(CONSTRAINT\s+)?TRIGGER\b`)
+	reRoutinePriv    = regexp.MustCompile(`\b(GRANT|REVOKE|DENY)\b`)
+	reRoutineRoleSet = regexp.MustCompile(
+		`\bSET\s+(?:LOCAL\s+|SESSION\s+|GLOBAL\s+|PERSIST(?:_ONLY)?\s+)?(?:ROLE|SESSION[\s_]+AUTHORIZATION|TRANSACTION\s+READ|DEFAULT_TRANSACTION_READ_ONLY)\b|` +
+			`\bSET\s+(?:GLOBAL|PERSIST(?:_ONLY)?)\b|` +
+			`\bSET\s+@@\s*(?:GLOBAL|PERSIST(?:_ONLY)?)\b|` +
+			`\bSET\s+[^;]*,\s*(?:@@\s*(?:GLOBAL|PERSIST(?:_ONLY)?)\b|(?:GLOBAL|PERSIST(?:_ONLY)?)\s+[A-Z_])|` +
+			`\bSET\s+PASSWORD\b|` +
+			`\bSET\s+DEFAULT\s+ROLE\b|` +
+			`\bRESET\s+(?:ROLE|SESSION[\s_]+AUTHORIZATION|ALL)\b`)
+	reRoutineOwned = regexp.MustCompile(`\b(?:REASSIGN|DROP)\s+OWNED\b`)
+	reRoutineExec  = regexp.MustCompile(`\bEXECUTE\b`)
+)
+
+// collectRoutineCodeUnits 提取例程语句的顶层代码以及所有可执行例程体/动态 SQL 代码块的 token 流：
+// - 任意美元引号块 $tag$...$tag$；
+// - PostgreSQL / Kingbase / 达梦中紧跟在 AS 之后的单引号例程体；
+// - DO [LANGUAGE <lang>] 之后的单引号代码块；
+// - EXECUTE [IMMEDIATE] 之后的单引号动态 SQL；
+// - PREPARE <name> FROM 之后的单引号动态 SQL。
+// 普通数据字符串（如 VALUES ('grant')、DEFAULT 'grant'、'Q”s Coffee'）不会被当作代码单元展开。
+func collectRoutineCodeUnits(kind string, topTokens []sqlToken) [][]sqlToken {
+	var units [][]sqlToken
+	var walk func(toks []sqlToken, depth int)
+	walk = func(toks []sqlToken, depth int) {
+		units = append(units, toks)
+		if depth >= 16 {
+			return
+		}
+		sig := make([]sqlToken, 0, len(toks))
+		for _, tok := range toks {
+			if tok.Kind == tokSpace || tok.Kind == tokLineComment || (tok.Kind == tokBlockComment && !tok.Executable) {
+				continue
+			}
+			sig = append(sig, tok)
+		}
+		wordEq := func(idx int, w string) bool {
+			return idx >= 0 && idx < len(sig) && sig[idx].Kind == tokWord && strings.EqualFold(sig[idx].Text, w)
+		}
+		for i, tok := range sig {
+			switch tok.Kind {
+			case tokDollarQuote:
+				if inner := unquoteSQLToken(kind, tok); inner != "" {
+					walk(lexSQL(kind, inner), depth+1)
+				}
+			case tokSingleQuote:
+				isCodeLit := false
+				switch {
+				case (postgresProtocol(kind) || kind == Dameng) && wordEq(i-1, "AS"):
+					isCodeLit = true
+				case wordEq(i-1, "DO"):
+					isCodeLit = true
+				case i >= 3 && wordEq(i-3, "DO") && wordEq(i-2, "LANGUAGE") && (sig[i-1].Kind == tokWord || sig[i-1].Kind == tokIdentQuote):
+					isCodeLit = true
+				case wordEq(i-1, "EXECUTE"):
+					isCodeLit = true
+				case i >= 2 && wordEq(i-2, "EXECUTE") && wordEq(i-1, "IMMEDIATE"):
+					isCodeLit = true
+				case i >= 3 && wordEq(i-3, "PREPARE") && (sig[i-2].Kind == tokWord || sig[i-2].Kind == tokIdentQuote) && wordEq(i-1, "FROM"):
+					isCodeLit = true
+				}
+				if isCodeLit {
+					if inner := unquoteSQLToken(kind, tok); inner != "" {
+						walk(lexSQL(kind, inner), depth+1)
+					}
+				}
+			}
+		}
+	}
+	walk(topTokens, 0)
+	return units
+}
+
+// hasRoutineLoadTokens 在词法 token 流上精确识别 MySQL（LOAD DATA/XML/INDEX）与 PG（LOAD '...' / LOAD E'...' / LOAD $$...$$），
+// 避免误伤名为 load 的列、参数或普通数据字符串。
+func hasRoutineLoadTokens(tokens []sqlToken) bool {
+	for i := 0; i < len(tokens); i++ {
+		tok := tokens[i]
+		if tok.Kind != tokWord || !strings.EqualFold(tok.Text, "LOAD") {
+			continue
+		}
+		for j := i + 1; j < len(tokens); j++ {
+			next := tokens[j]
+			if next.Kind == tokSpace || next.Kind == tokLineComment || (next.Kind == tokBlockComment && !next.Executable) {
+				continue
+			}
+			if next.Kind == tokSingleQuote || next.Kind == tokDollarQuote {
+				return true
+			}
+			if next.Kind == tokWord {
+				u := strings.ToUpper(next.Text)
+				if u == "DATA" || u == "XML" || u == "INDEX" {
+					return true
+				}
+				if u == "E" && j+1 < len(tokens) && tokens[j+1].Kind == tokSingleQuote && next.End == tokens[j+1].Start {
+					return true
+				}
+			}
+			break
+		}
+	}
+	return false
+}
+
+// hasRoutineDoBlockTokens 在词法 token 流上识别嵌套匿名 DO 代码块（DO '...' / DO E'...' / DO $$...$$ / DO LANGUAGE ...），
+// 放行 ON CONFLICT DO NOTHING / DO UPDATE 及普通数据字符串。
+func hasRoutineDoBlockTokens(tokens []sqlToken) bool {
+	for i := 0; i < len(tokens); i++ {
+		tok := tokens[i]
+		if tok.Kind != tokWord || !strings.EqualFold(tok.Text, "DO") {
+			continue
+		}
+		for j := i + 1; j < len(tokens); j++ {
+			next := tokens[j]
+			if next.Kind == tokSpace || next.Kind == tokLineComment || (next.Kind == tokBlockComment && !next.Executable) {
+				continue
+			}
+			if next.Kind == tokSingleQuote || next.Kind == tokDollarQuote {
+				return true
+			}
+			if next.Kind == tokWord {
+				u := strings.ToUpper(next.Text)
+				if u == "LANGUAGE" {
+					return true
+				}
+				if u == "E" && j+1 < len(tokens) && tokens[j+1].Kind == tokSingleQuote && next.End == tokens[j+1].Start {
+					return true
+				}
+			}
+			break
+		}
+	}
+	return false
+}
+
+func checkAIRoutineBody(kind, stmt string, topTokens []sqlToken, code, flat string) error {
+	for _, b := range aiRoutineDDLBanned {
 		m := b.re.FindString(flat)
 		if m == "" {
 			m = b.re.FindString(code)
 		}
 		if m != "" {
 			return fmt.Errorf("%s：%s", b.why, strings.TrimSpace(strings.TrimSuffix(m, "(")))
+		}
+	}
+	switch {
+	case reRoutineRoleSet.MatchString(flat) || reRoutineRoleSet.MatchString(code):
+		return errors.New("例程体内不能切换角色或修改会话权限设置")
+	case reRoutineOwned.MatchString(flat) || reRoutineOwned.MatchString(code):
+		return errors.New("例程体内不能批量变更或删除角色对象")
+	}
+	units := collectRoutineCodeUnits(kind, topTokens)
+	for idx, unit := range units {
+		if supportsOracleQQuote(kind) {
+			for _, tok := range unit {
+				if tok.QQuote {
+					return errors.New("不能用 q'…' 引号写法，请改用普通单引号字符串")
+				}
+			}
+		}
+		unitCode := stmtFlatFromTokens(unit)
+		if reRoutinePriv.MatchString(unitCode) {
+			return errors.New("例程体内不能执行权限变更语句（GRANT / REVOKE / DENY）")
+		}
+		if hasRoutineLoadTokens(unit) {
+			return errors.New("例程体内不能执行 LOAD 语句")
+		}
+		if idx > 0 && hasRoutineDoBlockTokens(unit) {
+			return errors.New("例程体内不能嵌套匿名 DO 代码块")
+		}
+	}
+	if !reCreateTrigger.MatchString(code) {
+		if reRoutineExec.MatchString(flat) || reRoutineExec.MatchString(code) {
+			return errors.New("例程体内不能使用动态 EXECUTE 执行语句")
+		}
+	} else {
+		// CREATE TRIGGER 允许 PostgreSQL 顶层 EXECUTE FUNCTION/PROCEDURE 子句，但禁止在引号/美元引号或 MySQL 触发器体内使用动态 EXECUTE。
+		for _, tok := range topTokens {
+			if tok.Kind == tokSingleQuote || tok.Kind == tokDollarQuote {
+				if reRoutineExec.MatchString(aiSQLText(kind, unquoteSQLToken(kind, tok))) {
+					return errors.New("触发器体内不能使用动态 EXECUTE 执行语句")
+				}
+			}
+		}
+		if kind == MySQL && reRoutineExec.MatchString(code) {
+			return errors.New("触发器体内不能使用动态 EXECUTE 执行语句")
 		}
 	}
 	return nil
@@ -222,7 +458,7 @@ var (
 	reDDL              = regexp.MustCompile(`^(CREATE|ALTER|DROP|TRUNCATE|RENAME)\b`)
 	reRoutine          = regexp.MustCompile(`^CREATE\s+(OR\s+REPLACE\s+)?(` + definerClauseRe + `)?(CONSTRAINT\s+)?(TRIGGER|FUNCTION|PROCEDURE|RULE|AGGREGATE)\b`)
 	reDefiner          = regexp.MustCompile(`\bSECURITY\s+DEFINER\b`)
-	reOwner            = regexp.MustCompile(`\bOWNER\s+TO\b`)
+	reOwner            = regexp.MustCompile(`\bOWNER\s+TO\b|\bALTER\s+AUTHORIZATION\b`)
 )
 
 // clickHouseLocalEngineOK 在词法层（顶层括号深度 0）检查 ClickHouse CREATE TABLE / MATERIALIZED VIEW 语句中的 ENGINE [=] <name>：
@@ -230,8 +466,12 @@ var (
 // 2. 放行普通 CREATE [OR REPLACE] VIEW（无表引擎）；
 // 3. 在顶层 SELECT / WITH 处停止扫描，仅在明确的表达式列位置（PRIMARY KEY engine / ORDER BY engine / TTL engine 等）跳过 engine 列名。
 func clickHouseLocalEngineOK(stmt string) bool {
+	return clickHouseLocalEngineOKTokens(lexSQL(ClickHouse, stmt))
+}
+
+func clickHouseLocalEngineOKTokens(tokens []sqlToken) bool {
 	var sig []sqlToken
-	for _, tok := range lexSQL(ClickHouse, stmt) {
+	for _, tok := range tokens {
 		if tok.Kind != tokSpace && tok.Kind != tokLineComment && !(tok.Kind == tokBlockComment && !tok.Executable) {
 			sig = append(sig, tok)
 		}
@@ -352,28 +592,7 @@ func clickHouseLocalEngineOK(stmt string) bool {
 
 // stmtFlat 去掉注释、字符串与美元引号内容后的大写文本（判断危险与子句结构用，不用来放行）。
 func stmtFlat(kind, s string) string {
-	var b strings.Builder
-	for _, tok := range lexSQL(kind, s) {
-		switch tok.Kind {
-		case tokLineComment:
-			b.WriteByte(' ')
-		case tokBlockComment:
-			if tok.Executable {
-				b.WriteString(tok.Text)
-			} else {
-				b.WriteByte(' ')
-			}
-		case tokSingleQuote, tokDollarQuote:
-			b.WriteString(" '' ")
-		case tokIdentQuote:
-			b.WriteString(` "" `)
-		case tokSpace:
-			b.WriteByte(' ')
-		default:
-			b.WriteString(tok.Text)
-		}
-	}
-	return strings.Join(strings.Fields(strings.ToUpper(b.String())), " ")
+	return stmtFlatFromTokens(lexSQL(kind, s))
 }
 
 // AIWriteDanger 这些语句危险在哪（给 AI 改动的确认框标红）；空 = 没发现特别危险的。
@@ -649,6 +868,8 @@ func (cl *Client) AIExec(ctx context.Context, dbName string, stmts []string) (*A
 			}()
 		}
 	}
+	stop := cl.withCancelStop(ctx, dbName, conn)
+	defer stop()
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, cl.explain(err)

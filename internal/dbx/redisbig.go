@@ -235,16 +235,176 @@ func aiRedisTooBig(ctx context.Context, r *redis.Client, args []string) error {
 				}
 			}
 		}
-	case "GET", "GETRANGE":
+	case "GET", "GETRANGE", "SUBSTR":
+		if r == nil {
+			return nil
+		}
 		n := size(r.StrLen(ctx, key))
-		if name == "GETRANGE" && len(args) >= 4 {
+		if (name == "GETRANGE" || name == "SUBSTR") && len(args) >= 4 {
 			n = rangeLen(n, args[2], args[3])
 		}
 		if n > aiRedisBigBytes {
 			return fmt.Errorf("%s 的值有 %.1f MB，太大了：用 GETRANGE %s 0 4095 读前面一部分", key, float64(n)/(1<<20), key)
 		}
+	case "MGET":
+		keys := args[1:]
+		if len(keys) > aiRedisBigItems {
+			return fmt.Errorf("MGET 一次最多查 %d 个键（当前 %d 个），请分批读取", aiRedisBigItems, len(keys))
+		}
+		if r == nil {
+			return nil
+		}
+		counts := make(map[string]int64, len(keys))
+		uniq := make([]string, 0, len(keys))
+		for _, k := range keys {
+			if counts[k] == 0 {
+				uniq = append(uniq, k)
+			}
+			counts[k]++
+		}
+		pipe := r.Pipeline()
+		cmds := make([]*redis.IntCmd, len(uniq))
+		for i, k := range uniq {
+			cmds[i] = pipe.StrLen(ctx, k)
+		}
+		_, _ = pipe.Exec(ctx)
+		var total int64
+		for i, k := range uniq {
+			n := size(cmds[i])
+			if n <= 0 {
+				continue
+			}
+			if n > aiRedisBigBytes || total > aiRedisBigBytes-n*counts[k] || counts[k] > aiRedisBigBytes/max(n, 1)+1 {
+				total = aiRedisBigBytes + 1
+				break
+			}
+			total += n * counts[k]
+		}
+		if total > aiRedisBigBytes {
+			return fmt.Errorf("这几个键的值总大小超过 %.1f MB，%s 一次读这么多会让 Redis 卡住、回复也太长：先用 STRLEN 看大小，再用 GETRANGE 分段读", float64(aiRedisBigBytes)/(1<<20), name)
+		}
+	case "ZUNION", "ZINTER", "ZDIFF":
+		numkeys, perr := strconv.ParseInt(args[1], 10, 64)
+		if perr != nil || numkeys <= 0 {
+			return nil
+		}
+		if numkeys > aiRedisBigItems {
+			return fmt.Errorf("%s 的 numkeys 不能超过 %d", name, aiRedisBigItems)
+		}
+		if r == nil || len(args) < 3 {
+			return nil
+		}
+		avail := args[2:]
+		take := int(min(numkeys, int64(len(avail))))
+		keys := avail[:take]
+		counts := make(map[string]int64, len(keys))
+		uniq := make([]string, 0, len(keys))
+		for _, k := range keys {
+			if counts[k] == 0 {
+				uniq = append(uniq, k)
+			}
+			counts[k]++
+		}
+		pipe := r.Pipeline()
+		cmds := make([]*redis.IntCmd, len(uniq))
+		for i, k := range uniq {
+			cmds[i] = pipe.ZCard(ctx, k)
+		}
+		_, _ = pipe.Exec(ctx)
+		var sum int64
+		addZCard := func(n, mult int64) {
+			if n <= 0 {
+				return
+			}
+			if n > aiRedisBigItems || mult > aiRedisBigItems/n || sum > aiRedisBigItems-n*mult {
+				sum = aiRedisBigItems + 1
+				return
+			}
+			sum += n * mult
+		}
+		var setKeys []string
+		for i, k := range uniq {
+			n, err := cmds[i].Result()
+			if err != nil {
+				// Redis 6.2+ 允许 ZUNION/ZINTER/ZDIFF 接受普通 set 键；ZCARD 会返回 WRONGTYPE，需补查 SCARD。
+				if isRedisWrongType(err) {
+					setKeys = append(setKeys, k)
+				}
+				continue
+			}
+			addZCard(n, counts[k])
+			if sum > aiRedisBigItems {
+				break
+			}
+		}
+		if sum <= aiRedisBigItems && len(setKeys) > 0 {
+			spipe := r.Pipeline()
+			scmds := make([]*redis.IntCmd, len(setKeys))
+			for i, k := range setKeys {
+				scmds[i] = spipe.SCard(ctx, k)
+			}
+			_, _ = spipe.Exec(ctx)
+			for i, k := range setKeys {
+				n, err := scmds[i].Result()
+				if err != nil {
+					continue
+				}
+				addZCard(n, counts[k])
+				if sum > aiRedisBigItems {
+					break
+				}
+			}
+		}
+		if sum > aiRedisBigItems {
+			return fmt.Errorf("这几个集合元素总数超过 %d，%s 会让 Redis 卡住：先用 ZCARD / SCARD 看大小，或者用 ZRANGE / ZSCAN / SSCAN 分批读", aiRedisBigItems, name)
+		}
+	case "HMGET":
+		if len(args) < 3 {
+			return nil
+		}
+		fields := args[2:]
+		if len(fields) > aiRedisBigItems {
+			return fmt.Errorf("HMGET 一次最多读 %d 个字段（当前 %d 个），请分批读取", aiRedisBigItems, len(fields))
+		}
+		if r == nil {
+			return nil
+		}
+		counts := make(map[string]int64, len(fields))
+		uniq := make([]string, 0, len(fields))
+		for _, f := range fields {
+			if counts[f] == 0 {
+				uniq = append(uniq, f)
+			}
+			counts[f]++
+		}
+		pipe := r.Pipeline()
+		cmds := make([]*redis.IntCmd, len(uniq))
+		for i, f := range uniq {
+			cmds[i] = pipe.HStrLen(ctx, key, f)
+		}
+		_, _ = pipe.Exec(ctx)
+		var total int64
+		for i, f := range uniq {
+			n := size(cmds[i])
+			if n <= 0 {
+				continue
+			}
+			if n > aiRedisBigBytes || total > aiRedisBigBytes-n*counts[f] || counts[f] > aiRedisBigBytes/max(n, 1)+1 {
+				total = aiRedisBigBytes + 1
+				break
+			}
+			total += n * counts[f]
+		}
+		if total > aiRedisBigBytes {
+			return fmt.Errorf("%s 请求字段的值总大小超过 %.1f MB，HMGET 一次读这么多会让回复过大：请减少字段数量或分批读取", key, float64(aiRedisBigBytes)/(1<<20))
+		}
 	}
 	return nil
+}
+
+func isRedisWrongType(err error) bool {
+	var re redis.Error
+	return errors.As(err, &re) && strings.Contains(strings.ToUpper(re.Error()), "WRONGTYPE")
 }
 
 // rangeLen LRANGE、ZRANGE 这类 start stop（可以是负数）在 n 个元素里取到多少个。

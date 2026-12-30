@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // ExplainStep 执行计划中的一个节点或步骤。
@@ -170,15 +172,32 @@ func (cl *Client) explainPostgres(ctx context.Context, dbName, stmt string, out 
 	}
 	defer tx.Rollback()
 
+	_, spErr := tx.ExecContext(ctx, "SAVEPOINT ferry_explain")
+
 	var raw string
-	if err := tx.QueryRowContext(ctx, "EXPLAIN (FORMAT JSON) "+stmt).Scan(&raw); err == nil && strings.HasPrefix(strings.TrimSpace(raw), "[") {
+	jsonErr := tx.QueryRowContext(ctx, "EXPLAIN (FORMAT JSON) "+stmt).Scan(&raw)
+	if jsonErr == nil && strings.HasPrefix(strings.TrimSpace(raw), "[") {
 		out.Format = "json"
 		out.Raw = raw
 		out.Steps = parsePostgresExplainJSON(raw)
 		return nil
 	}
+	if jsonErr != nil {
+		if ctx.Err() != nil || isConnError(jsonErr) || !shouldFallbackExplainJSON(jsonErr) {
+			return jsonErr
+		}
+		if spErr != nil {
+			return jsonErr
+		}
+		if _, rbErr := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT ferry_explain"); rbErr != nil {
+			return jsonErr
+		}
+	}
 	rows, err := tx.QueryContext(ctx, "EXPLAIN "+stmt)
 	if err != nil {
+		if jsonErr != nil && ErrorCode(err) == "25P02" {
+			return jsonErr
+		}
 		return err
 	}
 	defer rows.Close()
@@ -201,6 +220,22 @@ func (cl *Client) explainPostgres(ctx context.Context, dbName, stmt string, out 
 		}
 	}
 	return nil
+}
+
+// shouldFallbackExplainJSON 判断 EXPLAIN (FORMAT JSON) 报错是否可能源于服务端不支持 FORMAT JSON 语法：
+// 对表不存在（42P01）、列不存在（42703）、权限不足（42501）等明确查询错误直接返回原始错误，不浪费往返也不触发 25P02。
+func shouldFallbackExplainJSON(err error) bool {
+	var pe *pgconn.PgError
+	if errors.As(err, &pe) {
+		return pe.Code == "0A000" || pe.Code == "42601"
+	}
+	s := strings.ToLower(err.Error())
+	for _, kw := range []string{"format", "json", "not supported", "unsupported", "unrecognized", "syntax"} {
+		if strings.Contains(s, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 func (cl *Client) explainSQLite(ctx context.Context, dbName, stmt string, out *ExplainResult) error {

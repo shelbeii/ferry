@@ -297,7 +297,7 @@ func (src *Client) PlanMigration(ctx context.Context, srcDB string, dst *Client,
 	if err := p.orderTables(targetObjects); err != nil {
 		return nil, err
 	}
-	if (replaceCount > 0 || src.Conn.Kind == MySQL) && ddb != nil {
+	if replaceCount > 0 && ddb != nil {
 		if src.Conn.Kind == Postgres {
 			if err := p.checkPGReplaceForeignKeys(ctx, ddb); err != nil {
 				return nil, err
@@ -314,6 +314,10 @@ func (src *Client) PlanMigration(ctx context.Context, srcDB string, dst *Client,
 		}
 	} else if src.Conn.Kind == Postgres && !o.Whole && !o.DataOnly && targetMissing {
 		if err := p.planPostgresEnumsMissingTarget(ctx, sdb); err != nil {
+			return nil, err
+		}
+	} else if src.Conn.Kind == Postgres && o.Whole && !targetMissing && (o.IfExists == "replace" || o.IfExists == "skip") {
+		if err := p.checkPGWholeConflicts(ctx, sdb, ddb); err != nil {
 			return nil, err
 		}
 	}
@@ -376,10 +380,10 @@ func (p *MigrationPlan) orderTables(existing map[MigrationTable]Table) error {
 				return fmt.Errorf("表 %s 依赖 %s，请补选依赖表或在目标库准备该表", t.String(), dep.String())
 			}
 		}
-		if !t.Create {
+		if !t.Create && !t.Skip {
 			for _, dep := range t.existingDepends {
 				parent, selected := tables[dep]
-				if !selected {
+				if !selected || parent.Skip {
 					continue
 				}
 				if err := visit(parent); err != nil {
@@ -416,6 +420,10 @@ func (src *Client) Migrate(ctx context.Context, srcDB string, dst *Client, o Mig
 			return nil, fmt.Errorf("检查目标库：%w", err)
 		}
 		if !exists {
+			// 先执行只读 PlanMigration 预检，避免预检失败后在目标实例残留孤立空库。
+			if _, err := src.PlanMigration(ctx, srcDB, dst, o); err != nil {
+				return nil, err
+			}
 			if step != nil {
 				step("创建目标库 " + o.TargetDB)
 			}

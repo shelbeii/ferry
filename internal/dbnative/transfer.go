@@ -23,14 +23,18 @@ import (
 )
 
 type transfer struct {
-	spec           proto.DBTransfer
-	source, target *sql.DB
-	result         proto.DBTransferResult
-	output         func(proto.DBTransferEvent)
-	mariaSourceID  string
-	createTarget   bool
-	dumpTool       string
-	clientTool     string
+	spec              proto.DBTransfer
+	source, target    *sql.DB
+	result            proto.DBTransferResult
+	outputMu          sync.Mutex
+	output            func(proto.DBTransferEvent)
+	mariaSourceID     string
+	createTarget      bool
+	dumpTool          string
+	clientTool        string
+	clonePollInterval time.Duration
+	sshStopGrace      time.Duration
+	diskFreeFn        func(string) (uint64, error)
 }
 
 func Run(ctx context.Context, spec proto.DBTransfer, emit func(proto.DBTransferEvent)) (proto.DBTransferResult, error) {
@@ -249,10 +253,19 @@ func newDestination(path string) error {
 	return nil
 }
 
-func (t *transfer) stage(text string) { t.output(proto.DBTransferEvent{Kind: "step", Text: text}) }
+func (t *transfer) emit(e proto.DBTransferEvent) {
+	if t.output == nil {
+		return
+	}
+	t.outputMu.Lock()
+	defer t.outputMu.Unlock()
+	t.output(e)
+}
+
+func (t *transfer) stage(text string) { t.emit(proto.DBTransferEvent{Kind: "step", Text: text}) }
 
 func (t *transfer) progress(label string, done, total int64) {
-	t.output(proto.DBTransferEvent{Kind: "progress", Progress: &proto.DBTransferProgress{Label: label, Done: done, Total: total}})
+	t.emit(proto.DBTransferEvent{Kind: "progress", Progress: &proto.DBTransferProgress{Label: label, Done: done, Total: total}})
 }
 
 func (t *transfer) filter(text string) string {
@@ -300,7 +313,7 @@ func (t *transfer) command(ctx context.Context, env []string, name string, args 
 	tableTotal := int64(t.result.Tables)
 	out := &commandOutput{log: func(line string) {
 		clean := t.filter(line)
-		t.output(proto.DBTransferEvent{Kind: "info", Text: clean})
+		t.emit(proto.DBTransferEvent{Kind: "info", Text: clean})
 		if pct, ok := parsePercentProgress(clean); ok {
 			t.progress(base, pct, 100)
 			return
@@ -371,7 +384,7 @@ func (w *commandOutput) Write(p []byte) (int, error) {
 	defer w.mu.Unlock()
 	for _, c := range p {
 		if c == '\n' || c == '\r' {
-			w.flush()
+			w.flushLocked()
 		} else if len(w.buf) < 16<<10 {
 			w.buf = append(w.buf, c)
 		}
@@ -380,6 +393,12 @@ func (w *commandOutput) Write(p []byte) (int, error) {
 }
 
 func (w *commandOutput) flush() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.flushLocked()
+}
+
+func (w *commandOutput) flushLocked() {
 	if len(w.buf) != 0 {
 		w.log(string(w.buf))
 		w.buf = w.buf[:0]

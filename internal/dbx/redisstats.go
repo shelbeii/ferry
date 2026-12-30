@@ -66,11 +66,14 @@ type RedisServerStats struct {
 }
 
 // redisClusterClient 返回按槽位自动路由的 Redis Cluster 客户端（经 SSH 隧道时自动通过 cl.dialAddr 拨号到目标节点）。
-func (cl *Client) redisClusterClient() *redis.ClusterClient {
+func (cl *Client) redisClusterClient() (*redis.ClusterClient, error) {
 	cl.mu.Lock()
 	defer cl.mu.Unlock()
+	if cl.closed {
+		return nil, errors.New("连接已关闭，请重试")
+	}
 	if cl.rcluster != nil {
-		return cl.rcluster
+		return cl.rcluster, nil
 	}
 	addrs := []string{cl.addr}
 	cl.rcluster = redis.NewClusterClient(&redis.ClusterOptions{
@@ -82,7 +85,7 @@ func (cl *Client) redisClusterClient() *redis.ClusterClient {
 			if err != nil {
 				return nil, err
 			}
-			return cl.redisTLS(ctx, c)
+			return cl.redisTLSAddr(ctx, c, addr)
 		},
 		Protocol:                 2,
 		DisableIdentity:          true,
@@ -93,7 +96,7 @@ func (cl *Client) redisClusterClient() *redis.ClusterClient {
 		ContextTimeoutEnabled:    true,
 		PoolSize:                 4,
 	})
-	return cl.rcluster
+	return cl.rcluster, nil
 }
 
 func isRedisClusterRedirect(err error) bool {

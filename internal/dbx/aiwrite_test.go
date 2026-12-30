@@ -153,3 +153,54 @@ func TestConnAIWriteNormalized(t *testing.T) {
 		t.Fatal("应该保留")
 	}
 }
+
+func TestP1_AIWrite_StringLiteralsAndAlterTableColumnsNotFalselyBlocked(t *testing.T) {
+	// 1. 合法 INSERT/UPDATE 字符串字面量及省略 COLUMN 关键字的 ALTER TABLE 列操作不得被误拦截
+	allowed := []struct {
+		kind string
+		sql  string
+	}{
+		{MySQL, "INSERT INTO tickets (title) VALUES ('Create server for staging')"},
+		{Postgres, "INSERT INTO tickets (title) VALUES ('Create server for staging')"},
+		{MySQL, "INSERT INTO audit_logs (msg) VALUES ('user clicked create event')"},
+		{Postgres, "INSERT INTO audit_logs (msg) VALUES ('user clicked create event')"},
+		{MySQL, "UPDATE docs SET body = 'never run drop database or alter role' WHERE id = 1"},
+		{Postgres, "UPDATE docs SET body = 'never run drop database or alter language' WHERE id = 1"},
+		{MySQL, "INSERT INTO notes (body) VALUES ('create user, create group, create login, drop schema')"},
+		{Postgres, "INSERT INTO notes (body) VALUES ('create user, create group, create login, drop schema')"},
+		{MySQL, "ALTER TABLE users DROP event"},
+		{Postgres, "ALTER TABLE users DROP event"},
+		{Postgres, "ALTER TABLE users ALTER role SET DEFAULT 'member'"},
+		{MySQL, "ALTER TABLE users DROP server"},
+		{Postgres, "CREATE TABLE audit (id INT, note TEXT DEFAULT 'create user')"},
+	}
+	for _, tc := range allowed {
+		if _, err := CheckAIWrite(tc.kind, "app", tc.sql); err != nil {
+			t.Errorf("%s 不应误杀合法写语句 %q：%v", tc.kind, tc.sql, err)
+		}
+	}
+
+	// 2. 顶层禁控 DDL 与 PG/MySQL 例程体内的禁控 DDL 仍须严格拦截
+	blocked := []struct {
+		kind string
+		sql  string
+	}{
+		{MySQL, "CREATE USER 'u'@'%' IDENTIFIED BY 'p'"},
+		{Postgres, "ALTER ROLE app WITH SUPERUSER"},
+		{Postgres, "DROP DATABASE app"},
+		{MySQL, "CREATE DEFINER=`root`@`%` EVENT ev ON SCHEDULE EVERY 1 DAY DO SELECT 1"},
+		{Postgres, "CREATE FUNCTION pwn() RETURNS void LANGUAGE plpgsql AS $$ BEGIN ALTER ROLE app WITH SUPERUSER; END $$"},
+		{Postgres, "CREATE FUNCTION pwn() RETURNS void LANGUAGE plpgsql AS $$ BEGIN CREATE EXTENSION dblink; END $$"},
+		{Postgres, "CREATE FUNCTION pwn() RETURNS void LANGUAGE plpgsql AS $$ BEGIN DROP SCHEMA public CASCADE; END $$"},
+		{Postgres, "CREATE FUNCTION pwn() RETURNS void LANGUAGE plpgsql AS $$ BEGIN CREATE DATABASE hacked; END $$"},
+		{Postgres, "CREATE PROCEDURE pwn() LANGUAGE plpgsql AS $$ BEGIN ALTER SYSTEM SET work_mem = '1GB'; END $$"},
+		{Postgres, "CREATE OR REPLACE RULE r AS ON INSERT TO t DO ALSO DROP DATABASE app"},
+		{MySQL, "CREATE PROCEDURE pwn() BEGIN CREATE USER 'x'@'%' IDENTIFIED BY 'p'; END"},
+		{MySQL, "CREATE TRIGGER tg AFTER INSERT ON t FOR EACH ROW BEGIN CREATE EVENT ev ON SCHEDULE EVERY 1 DAY DO SELECT 1; END"},
+	}
+	for _, tc := range blocked {
+		if _, err := CheckAIWrite(tc.kind, "app", tc.sql); err == nil {
+			t.Errorf("%s 应继续拦截禁控 DDL 或例程体越权语句：%q", tc.kind, tc.sql)
+		}
+	}
+}

@@ -73,13 +73,26 @@ func checkMigrationTable(ctx context.Context, q migrationQueryer, db, kind strin
 	return "", fmt.Errorf("表 %s.%s 依赖域类型 %s，请使用 pg_dump 保留域定义和约束", t.Schema, t.Name, domain)
 }
 
+var errPGUnsupportedTable = errors.New("unsupported PostgreSQL table")
+
+type pgUnsupportedTableErr struct {
+	schema string
+	name   string
+}
+
+func (e pgUnsupportedTableErr) Error() string {
+	return fmt.Sprintf("%s.%s 是分区表、继承表、外部表或启用了行级安全", e.schema, e.name)
+}
+
+func (e pgUnsupportedTableErr) Unwrap() error { return errPGUnsupportedTable }
+
 func checkPGTable(ctx context.Context, q migrationQueryer, t *TableInfo) error {
 	var ordinary bool
 	err := q.QueryRowContext(ctx, `SELECT c.relkind = 'r' AND NOT c.relrowsecurity AND NOT c.relispartition
 		AND NOT EXISTS (SELECT 1 FROM pg_inherits WHERE inhrelid = c.oid OR inhparent = c.oid)
 		FROM pg_class c WHERE c.oid = $1::regclass`, migrationTableID(t).sqlName(Postgres)).Scan(&ordinary)
 	if err == nil && !ordinary {
-		return fmt.Errorf("%s.%s 是分区表、继承表、外部表或启用了行级安全", t.Schema, t.Name)
+		return pgUnsupportedTableErr{schema: t.Schema, name: t.Name}
 	}
 	return err
 }

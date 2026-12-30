@@ -24,6 +24,8 @@ type sqlToken struct {
 	Start, End   int
 	Text         string
 	Executable   bool // MySQL / MariaDB / TiDB 可执行注释：/*! ... */、/*M! ... */、/*T! ... */
+	Hint         bool // MySQL / TiDB 优化器提示注释：/*+ ... */
+	QQuote       bool // KingbaseES / Dameng Oracle 兼容模式 Q-quote：q'...' / Q'...' / nq'...' / NQ'...'
 	Unterminated bool
 }
 
@@ -42,6 +44,77 @@ func isExecutableBlockComment(kind, s string) bool {
 		return true
 	}
 	return false
+}
+
+func isMySQLOptimizerHint(kind, s string) bool {
+	return kind == MySQL && len(s) >= 3 && s[0] == '/' && s[1] == '*' && s[2] == '+'
+}
+
+func supportsOracleQQuote(kind string) bool {
+	return kind == Kingbase || kind == Dameng
+}
+
+func oracleQQuotePos(kind, src string, i int) (int, bool) {
+	if !supportsOracleQQuote(kind) || isPrevWordChar(kind, src, i) {
+		return 0, false
+	}
+	n := len(src)
+	if i+1 < n && (src[i] == 'q' || src[i] == 'Q') && src[i+1] == '\'' {
+		return i + 1, true
+	}
+	if i+2 < n && (src[i] == 'n' || src[i] == 'N') && (src[i+1] == 'q' || src[i+1] == 'Q') && src[i+2] == '\'' {
+		return i + 2, true
+	}
+	return 0, false
+}
+
+func oracleQQuoteClose(open rune) rune {
+	switch open {
+	case '[':
+		return ']'
+	case '(':
+		return ')'
+	case '{':
+		return '}'
+	case '<':
+		return '>'
+	default:
+		return open
+	}
+}
+
+func scanOracleQQuote(src string, quotePos int) (end int, unterminated bool) {
+	n := len(src)
+	delimPos := quotePos + 1
+	if delimPos >= n {
+		return n, true
+	}
+	openRune, delimSize := utf8.DecodeRuneInString(src[delimPos:])
+	bodyStart := delimPos + delimSize
+	closer := string(oracleQQuoteClose(openRune)) + "'"
+	idx := strings.Index(src[bodyStart:], closer)
+	if idx < 0 {
+		return n, true
+	}
+	return bodyStart + idx + len(closer), false
+}
+
+func unquoteOracleQQuote(t string) string {
+	quotePos := strings.IndexByte(t, '\'')
+	if quotePos < 0 || quotePos+1 >= len(t) {
+		return ""
+	}
+	openRune, delimSize := utf8.DecodeRuneInString(t[quotePos+1:])
+	bodyStart := quotePos + 1 + delimSize
+	if bodyStart > len(t) {
+		return ""
+	}
+	closer := string(oracleQQuoteClose(openRune)) + "'"
+	body := t[bodyStart:]
+	if strings.HasSuffix(body, closer) {
+		return body[:len(body)-len(closer)]
+	}
+	return body
 }
 
 func isMySQLLineComment(src string, i int) bool {
@@ -93,8 +166,11 @@ func isPrevWordChar(kind, src string, i int) bool {
 
 // lexSQL 按方言把 SQL 拆成精确词法 token 流。
 func lexSQL(kind, src string) []sqlToken {
-	var out []sqlToken
 	n := len(src)
+	if n == 0 {
+		return nil
+	}
+	out := make([]sqlToken, 0, min(n/6+4, 8192))
 	for i := 0; i < n; {
 		c := src[i]
 
@@ -147,6 +223,7 @@ func lexSQL(kind, src string) []sqlToken {
 		// 3. 块注释 /* ... */（PG / Kingbase / SQLServer / ClickHouse 支持嵌套计数）
 		if c == '/' && i+1 < n && src[i+1] == '*' {
 			exec := isExecutableBlockComment(kind, src[i:])
+			hint := isMySQLOptimizerHint(kind, src[i:])
 			if nestedBlockComment(kind) {
 				depth := 1
 				j := i + 2
@@ -169,6 +246,7 @@ func lexSQL(kind, src string) []sqlToken {
 					End:          j,
 					Text:         src[i:j],
 					Executable:   exec,
+					Hint:         hint,
 					Unterminated: depth != 0,
 				})
 				i = j
@@ -188,13 +266,22 @@ func lexSQL(kind, src string) []sqlToken {
 				End:          j,
 				Text:         src[i:j],
 				Executable:   exec,
+				Hint:         hint,
 				Unterminated: unterm,
 			})
 			i = j
 			continue
 		}
 
-		// 4. PostgreSQL / Kingbase C 风格转义字符串 E'...' / e'...'（含跨行续串 <xe>{quotecontinue}）
+		// 4. KingbaseES / Dameng Oracle 兼容模式 Q-quote 字符串 q'...' / Q'...' / nq'...' / NQ'...'
+		if quotePos, ok := oracleQQuotePos(kind, src, i); ok {
+			j, unterm := scanOracleQQuote(src, quotePos)
+			out = append(out, sqlToken{Kind: tokSingleQuote, Start: i, End: j, Text: src[i:j], QQuote: true, Unterminated: unterm})
+			i = j
+			continue
+		}
+
+		// 5. PostgreSQL / Kingbase C 风格转义字符串 E'...' / e'...'（含跨行续串 <xe>{quotecontinue}）
 		if postgresProtocol(kind) && (c == 'E' || c == 'e') && i+1 < n && src[i+1] == '\'' && !isPrevWordChar(kind, src, i) {
 			j, unterm := scanPGQuotedString(src, i+1, true)
 			out = append(out, sqlToken{Kind: tokSingleQuote, Start: i, End: j, Text: src[i:j], Unterminated: unterm})
@@ -355,6 +442,63 @@ func scanBracketIdent(src string, start int, doubledEscape bool) (end int, unter
 	return n, true
 }
 
+// sqlLexInfo 单遍顶层词法扫描汇总结果，供 AI 查询/写校验复用同一份 []sqlToken，避免在大 SQL 上重复多次 lexSQL。
+type sqlLexInfo struct {
+	tokens       []sqlToken
+	unterminated bool
+	hasDirective bool
+	hasOptHint   bool
+	hasTopQQuote bool
+}
+
+func inspectTopLevelSQL(kind, src string) sqlLexInfo {
+	tokens := lexSQL(kind, src)
+	info := sqlLexInfo{tokens: tokens}
+	for _, tok := range tokens {
+		if tok.Unterminated {
+			info.unterminated = true
+		}
+		if tok.Kind == tokBlockComment {
+			if tok.Executable {
+				info.hasDirective = true
+			}
+			if tok.Hint {
+				info.hasOptHint = true
+			}
+		}
+		if tok.QQuote {
+			info.hasTopQQuote = true
+		}
+	}
+	return info
+}
+
+// stmtFlatFromTokens 基于已词法化的 token 切片生成去掉注释、字符串与美元引号内容后的大写文本。
+func stmtFlatFromTokens(tokens []sqlToken) string {
+	var b strings.Builder
+	for _, tok := range tokens {
+		switch tok.Kind {
+		case tokLineComment:
+			b.WriteByte(' ')
+		case tokBlockComment:
+			if tok.Executable {
+				b.WriteString(tok.Text)
+			} else {
+				b.WriteByte(' ')
+			}
+		case tokSingleQuote, tokDollarQuote:
+			b.WriteString(" '' ")
+		case tokIdentQuote:
+			b.WriteString(` "" `)
+		case tokSpace:
+			b.WriteByte(' ')
+		default:
+			b.WriteString(tok.Text)
+		}
+	}
+	return strings.Join(strings.Fields(strings.ToUpper(b.String())), " ")
+}
+
 // hasSQLDirective 判断语句是否包含 MySQL/MariaDB/TiDB 可执行注释指令（/*!、/*M!、/*T!）。
 func hasSQLDirective(kind, src string) bool {
 	if kind != MySQL {
@@ -363,6 +507,44 @@ func hasSQLDirective(kind, src string) bool {
 	for _, tok := range lexSQL(kind, src) {
 		if tok.Kind == tokBlockComment && tok.Executable {
 			return true
+		}
+	}
+	return false
+}
+
+// hasMySQLOptimizerHint 判断语句是否包含 MySQL/TiDB 优化器提示注释（/*+ ... */）。
+func hasMySQLOptimizerHint(src string) bool {
+	for _, tok := range lexSQL(MySQL, src) {
+		if tok.Kind == tokBlockComment && tok.Hint {
+			return true
+		}
+	}
+	return false
+}
+
+// hasOracleQQuote 递归检查 KingbaseES / Dameng 语句（含引号/美元引号内部动态 SQL，仅用于例程体深检）是否包含 Q-quote 字面量写法。
+func hasOracleQQuote(kind, src string) bool {
+	if !supportsOracleQQuote(kind) {
+		return false
+	}
+	return hasOracleQQuoteDepth(kind, lexSQL(kind, src), 0)
+}
+
+func hasOracleQQuoteDepth(kind string, tokens []sqlToken, depth int) bool {
+	for _, tok := range tokens {
+		if tok.QQuote {
+			return true
+		}
+	}
+	if depth >= 16 {
+		return false
+	}
+	for _, tok := range tokens {
+		if tok.Kind == tokSingleQuote || tok.Kind == tokDollarQuote {
+			inner := unquoteSQLToken(kind, tok)
+			if inner != "" && hasOracleQQuoteDepth(kind, lexSQL(kind, inner), depth+1) {
+				return true
+			}
 		}
 	}
 	return false
@@ -406,6 +588,9 @@ func unquoteSQLToken(kind string, tok sqlToken) string {
 		qq := string([]byte{q, q})
 		return strings.ReplaceAll(inner, qq, string(q))
 	case tokSingleQuote:
+		if tok.QQuote {
+			return unquoteOracleQQuote(t)
+		}
 		if (t[0] == 'E' || t[0] == 'e') && len(t) >= 2 && t[1] == '\'' {
 			return unquotePGQuotedString(t, 1, true)
 		}
@@ -465,12 +650,12 @@ func stripAllComments(kind, s string) string {
 // - 剥离标识符引号并反转义（阻断 "pg_sleep"(1) / `mysql`.`user`）；
 // - 保留并递归剥离单引号/美元引号内部文本中的注释与引号（确保 EXECUTE 'COPY ...' 与 $$ BEGIN COPY ... END $$ 被可靠拦下）。
 func aiSQLText(kind, stmt string) string {
-	return aiSQLTextDepth(kind, stmt, 0)
+	return aiSQLTextFromTokens(kind, lexSQL(kind, stmt), 0)
 }
 
-func aiSQLTextDepth(kind, stmt string, depth int) string {
+func aiSQLTextFromTokens(kind string, tokens []sqlToken, depth int) string {
 	var b strings.Builder
-	for _, tok := range lexSQL(kind, stmt) {
+	for _, tok := range tokens {
 		switch tok.Kind {
 		case tokLineComment:
 			b.WriteByte(' ')
@@ -502,7 +687,7 @@ func aiSQLTextDepth(kind, stmt string, depth int) string {
 			b.WriteByte(' ')
 			if inner != "" {
 				if depth < 16 {
-					b.WriteString(aiSQLTextDepth(kind, inner, depth+1))
+					b.WriteString(aiSQLTextFromTokens(kind, lexSQL(kind, inner), depth+1))
 				} else {
 					b.WriteString(stripAllComments(kind, inner))
 				}
@@ -513,7 +698,7 @@ func aiSQLTextDepth(kind, stmt string, depth int) string {
 			b.WriteByte(' ')
 			if inner != "" {
 				if depth < 16 {
-					b.WriteString(aiSQLTextDepth(kind, inner, depth+1))
+					b.WriteString(aiSQLTextFromTokens(kind, lexSQL(kind, inner), depth+1))
 				} else {
 					b.WriteString(stripAllComments(kind, inner))
 				}
@@ -593,15 +778,25 @@ func fromHexByte(c byte) (byte, bool) {
 }
 
 // hasPGUnicodeEscape 递归检查原文本、去注释文本以及 E'...' / '...' / $tag$...$tag$ 解码内容中是否包含 PG U&'...' / U&"..." 转义写法。
+// 非 PostgreSQL 协议方言（MySQL/SQLite/SQLServer/ClickHouse/Dameng）不支持 U& 语法，直接跳过避免冗余扫描。
 func hasPGUnicodeEscape(kind, src string) bool {
-	return hasPGUnicodeEscapeDepth(kind, src, 0)
+	if !postgresProtocol(kind) {
+		return false
+	}
+	return hasPGUnicodeEscapeDepth(kind, src, lexSQL(kind, src), 0)
 }
 
-func hasPGUnicodeEscapeDepth(kind, src string, depth int) bool {
+func hasPGUnicodeEscapeFromTokens(kind, src string, tokens []sqlToken) bool {
+	if !postgresProtocol(kind) {
+		return false
+	}
+	return hasPGUnicodeEscapeDepth(kind, src, tokens, 0)
+}
+
+func hasPGUnicodeEscapeDepth(kind, src string, tokens []sqlToken, depth int) bool {
 	if reUnicodeEscape.MatchString(src) {
 		return true
 	}
-	tokens := lexSQL(kind, src)
 	if reUnicodeEscape.MatchString(stripCommentsFromTokens(tokens, false)) {
 		return true
 	}
@@ -611,7 +806,7 @@ func hasPGUnicodeEscapeDepth(kind, src string, depth int) bool {
 	for _, tok := range tokens {
 		if tok.Kind == tokSingleQuote || tok.Kind == tokDollarQuote {
 			inner := unquoteSQLToken(kind, tok)
-			if inner != "" && hasPGUnicodeEscapeDepth(kind, inner, depth+1) {
+			if inner != "" && hasPGUnicodeEscapeDepth(kind, inner, lexSQL(kind, inner), depth+1) {
 				return true
 			}
 		}

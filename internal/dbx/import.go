@@ -335,11 +335,20 @@ func (cl *Client) ImportSQL(ctx context.Context, dbName string, o ImportSQLOptio
 			}
 			res.Stmts += int64(n)
 			r, _ := cl.runOneOpts(ctx, conn, dbName, id, s, 0, false)
-			if r.Error != "" {
+			rolledBackCommit := r.Error == "" && r.Transaction == "rolled_back"
+			if r.Error != "" || rolledBackCommit {
 				updateTxBoundary(stmts[i], false)
 				res.Failed += int64(n)
+				if rolledBackCommit {
+					res.LastSuccessfulStatement = lastCommittedStmt
+					res.LastSuccessfulOffset = lastCommittedOffset
+				}
 				if len(res.Errors) < 20 {
-					e := ImportError{N: res.Stmts - int64(n) + 1, SQL: firstLine(stmts[i]), Error: r.Error}
+					errMsg := r.Error
+					if rolledBackCommit {
+						errMsg = "事务因前置语句出错已自动回滚，未提交"
+					}
+					e := ImportError{N: res.Stmts - int64(n) + 1, SQL: firstLine(stmts[i]), Error: errMsg}
 					if n > 1 {
 						e.End = res.Stmts
 					}

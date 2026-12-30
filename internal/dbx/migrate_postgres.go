@@ -298,7 +298,7 @@ func isPGAlreadyExists(err error) bool {
 		return false
 	}
 	switch pgErr.Code {
-	case "42710", "42P07", "42723", "42P06": // duplicate_object, duplicate_table, duplicate_function, duplicate_schema
+	case "42P07", "42723", "42P06": // duplicate_table, duplicate_function, duplicate_schema（ENUM 与触发器已精准比对并跳过，不再静默吞掉 42710 duplicate_object）
 		return true
 	}
 	return false
@@ -536,8 +536,78 @@ func (p *MigrationPlan) planPostgresEnumsWithTarget(ctx context.Context, src, ds
 	return nil
 }
 
+type pgTriggerInfo struct {
+	name    string
+	def     string
+	enabled string
+}
+
+func readPGTriggers(ctx context.Context, q migrationQueryer, reg string) ([]pgTriggerInfo, error) {
+	rows, err := q.QueryContext(ctx, `SELECT tgname, pg_get_triggerdef(oid, true), tgenabled::text FROM pg_trigger WHERE tgrelid = $1::regclass AND NOT tgisinternal ORDER BY tgname`, reg)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []pgTriggerInfo
+	for rows.Next() {
+		var trg pgTriggerInfo
+		if err := rows.Scan(&trg.name, &trg.def, &trg.enabled); err != nil {
+			return nil, err
+		}
+		out = append(out, trg)
+	}
+	return out, rows.Err()
+}
+
+// diffPGTriggersForRelation 比对源端与目标端同一表/视图上的非内部触发器：
+// 同名异义、tgenabled 不一致或目标端存在多余触发器时立即报错；完全一致则跳过，仅返回需补建的缺失触发器。
+func diffPGTriggersForRelation(ctx context.Context, src, dst migrationQueryer, ti *TableInfo) ([]pgTriggerInfo, error) {
+	reg := TableName(Postgres, "", ti.Schema, ti.Name)
+	srcTrgs, err := readPGTriggers(ctx, src, reg)
+	if err != nil {
+		return nil, err
+	}
+	var dstExists bool
+	if err := dst.QueryRowContext(ctx, "SELECT to_regclass($1) IS NOT NULL", reg).Scan(&dstExists); err != nil {
+		return nil, err
+	}
+	if !dstExists {
+		return srcTrgs, nil
+	}
+	dstTrgs, err := readPGTriggers(ctx, dst, reg)
+	if err != nil {
+		return nil, err
+	}
+	if len(dstTrgs) == 0 {
+		return srcTrgs, nil
+	}
+	dstByName := make(map[string]pgTriggerInfo, len(dstTrgs))
+	for _, dt := range dstTrgs {
+		dstByName[dt.name] = dt
+	}
+	srcByName := make(map[string]bool, len(srcTrgs))
+	var missing []pgTriggerInfo
+	for _, st := range srcTrgs {
+		srcByName[st.name] = true
+		if dt, ok := dstByName[st.name]; ok {
+			if dt.def != st.def || dt.enabled != st.enabled {
+				return nil, fmt.Errorf("目标对象 %s.%s 的触发器 %s 定义或状态与源库不一致，请核对后再迁移", ti.Schema, ti.Name, st.name)
+			}
+			continue
+		}
+		missing = append(missing, st)
+	}
+	for _, dt := range dstTrgs {
+		if !srcByName[dt.name] {
+			return nil, fmt.Errorf("目标对象 %s.%s 存在源库没有的触发器 %s，请核对后再迁移", ti.Schema, ti.Name, dt.name)
+		}
+	}
+	return missing, nil
+}
+
 // 仅对类型和定义相同的目标对象允许幂等重试，避免在复制后静默沿用旧逻辑。
-func checkPGProgramConflicts(ctx context.Context, src, dst *sql.Tx, schema string) error {
+// 返回目标端已存在且定义完全一致的 ENUM 名称集合，供建表阶段跳过重建而非吞掉 42710。
+func checkPGProgramConflicts(ctx context.Context, src, dst migrationQueryer, schema string) (map[string]bool, error) {
 	const objects = `SELECT 'routine', p.proname, oidvectortypes(p.proargtypes), pg_get_functiondef(p.oid)
  FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
  WHERE n.nspname=$1 AND p.prokind IN ('f','p')
@@ -548,31 +618,140 @@ func checkPGProgramConflicts(ctx context.Context, src, dst *sql.Tx, schema strin
  FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1`
 	type objectKey struct{ kind, name, args string }
 	existing := map[objectKey]string{}
-	for _, tx := range []*sql.Tx{dst, src} {
-		rows, err := tx.QueryContext(ctx, objects, schema)
+	for _, q := range []migrationQueryer{dst, src} {
+		rows, err := q.QueryContext(ctx, objects, schema)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		for rows.Next() {
 			var k objectKey
 			var def string
 			if err := rows.Scan(&k.kind, &k.name, &k.args, &def); err != nil {
 				rows.Close()
-				return err
+				return nil, err
 			}
-			if tx == dst {
+			if q == dst {
 				existing[k] = def
 				continue
 			}
 			if prev, ok := existing[k]; ok && def != "" && def != prev {
 				rows.Close()
-				return fmt.Errorf("目标库同名视图或函数 %s.%s (%s) 定义冲突，请核对后再迁移", schema, k.name, k.args)
+				return nil, fmt.Errorf("目标库同名视图或函数 %s.%s (%s) 定义冲突，请核对后再迁移", schema, k.name, k.args)
 			}
 		}
 		if err := rows.Err(); err != nil {
-			return err
+			return nil, err
 		}
 		rows.Close()
+	}
+	// 比对 ENUM 类型：检查目标同模式同名类型是否为 ENUM 且标签及顺序完全一致。
+	srcEnums := map[string]string{}
+	var enumNames []string
+	erows, err := src.QueryContext(ctx, `SELECT t.typname, COALESCE(string_agg(quote_literal(e.enumlabel), ', ' ORDER BY e.enumsortorder), '')
+		FROM pg_type t
+		JOIN pg_namespace n ON n.oid = t.typnamespace
+		LEFT JOIN pg_enum e ON e.enumtypid = t.oid
+		WHERE n.nspname = $1 AND t.typtype = 'e'
+		GROUP BY t.oid, t.typname
+		ORDER BY t.typname`, schema)
+	if err != nil {
+		return nil, err
+	}
+	for erows.Next() {
+		var name, labels string
+		if err := erows.Scan(&name, &labels); err != nil {
+			erows.Close()
+			return nil, err
+		}
+		srcEnums[name] = labels
+		enumNames = append(enumNames, name)
+	}
+	if err := erows.Err(); err != nil {
+		erows.Close()
+		return nil, err
+	}
+	erows.Close()
+	matchingEnums := map[string]bool{}
+	if len(enumNames) > 0 {
+		drows, err := dst.QueryContext(ctx, `SELECT t.typname, t.typtype::text, COALESCE(string_agg(quote_literal(e.enumlabel), ', ' ORDER BY e.enumsortorder), '')
+			FROM pg_type t
+			JOIN pg_namespace n ON n.oid = t.typnamespace
+			LEFT JOIN pg_enum e ON e.enumtypid = t.oid
+			WHERE n.nspname = $1 AND t.typname = ANY($2::text[])
+			GROUP BY t.oid, t.typname, t.typtype`, schema, enumNames)
+		if err != nil {
+			return nil, err
+		}
+		for drows.Next() {
+			var name, typType, labels string
+			if err := drows.Scan(&name, &typType, &labels); err != nil {
+				drows.Close()
+				return nil, err
+			}
+			if typType != "e" || labels != srcEnums[name] {
+				drows.Close()
+				return nil, fmt.Errorf("目标类型 %s.%s 与源枚举不兼容", schema, name)
+			}
+			matchingEnums[name] = true
+		}
+		if err := drows.Err(); err != nil {
+			drows.Close()
+			return nil, err
+		}
+		drows.Close()
+	}
+	return matchingEnums, nil
+}
+
+// checkPGWholeConflicts 在整库 replace/skip 预检阶段提前核验函数、视图、ENUM 与触发器冲突。
+func (p *MigrationPlan) checkPGWholeConflicts(ctx context.Context, sdb, ddb *sql.DB) error {
+	srcTx, err := sdb.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer srcTx.Rollback()
+	dstTx, err := ddb.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer dstTx.Rollback()
+	for _, tx := range []*sql.Tx{srcTx, dstTx} {
+		if _, err := tx.ExecContext(ctx, "SET LOCAL search_path = public, pg_catalog"); err != nil {
+			return err
+		}
+	}
+	rows, err := srcTx.QueryContext(ctx, `SELECT nspname FROM pg_namespace WHERE nspname NOT LIKE 'pg\_%' AND nspname <> 'information_schema' ORDER BY 1`)
+	if err != nil {
+		return err
+	}
+	schemas, err := readMigrationStrings(rows)
+	if err != nil {
+		return err
+	}
+	for _, s := range schemas {
+		var exists bool
+		if err := dstTx.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = $1)", s).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			continue
+		}
+		if _, err := checkPGProgramConflicts(ctx, srcTx, dstTx, s); err != nil {
+			return err
+		}
+	}
+	for _, t := range p.checks {
+		if t.Create {
+			continue
+		}
+		if _, err := diffPGTriggersForRelation(ctx, srcTx, dstTx, t.source); err != nil {
+			return err
+		}
+	}
+	for _, v := range p.views {
+		if _, err := diffPGTriggersForRelation(ctx, srcTx, dstTx, v); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -611,12 +790,15 @@ func pgMigrationSchema(ctx context.Context, src, dst *sql.Tx, db string, o Migra
 			d.printf("CREATE SCHEMA IF NOT EXISTS %s;\n", Quote(Postgres, s))
 		}
 		if o.Whole {
+			var matchingEnums map[string]bool
 			if exists && (o.IfExists == "replace" || o.IfExists == "skip") {
-				if err := checkPGProgramConflicts(ctx, src, dst, s); err != nil {
+				var err error
+				matchingEnums, err = checkPGProgramConflicts(ctx, src, dst, s)
+				if err != nil {
 					return pgMigrationDefinition{}, err
 				}
 			}
-			if err := d.pgEnums(s); err != nil {
+			if err := d.pgEnumsExcluding(s, matchingEnums); err != nil {
 				return pgMigrationDefinition{}, err
 			}
 		}
@@ -624,7 +806,6 @@ func pgMigrationSchema(ctx context.Context, src, dst *sql.Tx, db string, o Migra
 	for _, e := range p.pgEnums {
 		d.printf("CREATE TYPE %s AS ENUM (%s);\n", TableName(Postgres, "", e.schema, e.name), e.labels)
 	}
-	activeTables := migrationActiveTables(p)
 	allTables := make([]*TableInfo, 0, len(p.checks))
 	for _, t := range p.checks {
 		allTables = append(allTables, t.source)
@@ -633,16 +814,38 @@ func pgMigrationSchema(ctx context.Context, src, dst *sql.Tx, db string, o Migra
 	if err != nil {
 		return pgMigrationDefinition{}, err
 	}
+	// 指定表迁移可能引用其他模式下的独立序列或 OWNED BY 序列，必须补齐其模式并纳入已有序列检测。
+	for _, s := range seqs {
+		if !slices.Contains(schemas, s.schema) {
+			schemas = append(schemas, s.schema)
+			var exists bool
+			if err := dst.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = $1)", s.schema).Scan(&exists); err != nil {
+				return pgMigrationDefinition{}, err
+			}
+			if !exists {
+				d.printf("CREATE SCHEMA IF NOT EXISTS %s;\n", Quote(Postgres, s.schema))
+			}
+		}
+	}
 	existingSeqs, err := pgExistingSequences(ctx, dst, schemas)
 	if err != nil {
 		return pgMigrationDefinition{}, err
 	}
+	identity := make(map[string]map[string]string)
 	for _, s := range seqs {
-		if s.dep == "i" || migrationSkipsPGSequence(p, s) {
+		if s.dep == "i" {
+			key := s.ownSchema + "\x00" + s.ownTable
+			if identity[key] == nil {
+				identity[key] = make(map[string]string)
+			}
+			identity[key][s.col] = s.options()
+			continue
+		}
+		if migrationSkipsPGSequence(p, s) {
 			continue
 		}
 		if s.dep == "" {
-			if !o.Whole || existingSeqs[s.reg()] {
+			if o.DataOnly || existingSeqs[s.reg()] {
 				continue
 			}
 		} else if !migrationCreatesPGSequence(p, s) {
@@ -681,7 +884,7 @@ func pgMigrationSchema(ctx context.Context, src, dst *sql.Tx, db string, o Migra
 			create := *t.source
 			create.Indexes, create.PrimaryKey, create.Foreign = nil, nil, nil
 			create.pkDef, create.PKName, create.checks = "", "", nil
-			d.printf("%s\n", pgDDL(&create, nil))
+			d.printf("%s\n", pgDDLWithIdentity(&create, nil, identity[t.Schema+"\x00"+t.Name]))
 			for _, s := range seqs {
 				if s.dep == "a" && s.ownSchema == t.Schema && s.ownTable == t.Name {
 					seqOwned = append(seqOwned, fmt.Sprintf("ALTER SEQUENCE %s OWNED BY %s.%s;",
@@ -733,7 +936,10 @@ func pgMigrationSchema(ctx context.Context, src, dst *sql.Tx, db string, o Migra
 		}
 	}
 	if o.Whole {
-		views := viewOrder(Postgres, p.views)
+		views, err := pgViewOrder(ctx, src, p.views)
+		if err != nil {
+			return pgMigrationDefinition{}, err
+		}
 		for i, batch := range pgRowFunctionsByView(postFuncs, views) {
 			for _, fn := range batch {
 				post.printf("%s;\n", strings.TrimRight(strings.TrimSpace(fn.def), ";"))
@@ -747,19 +953,23 @@ func pgMigrationSchema(ctx context.Context, src, dst *sql.Tx, db string, o Migra
 				post.printf("REFRESH MATERIALIZED VIEW %s;\n", TableName(Postgres, "", view.Schema, view.Name))
 			}
 		}
-		triggerTables := append([]*TableInfo(nil), activeTables...)
-		if !o.DataOnly {
-			for _, t := range p.checks {
-				if !t.Skip {
-					continue
+		triggerObjs := append(append([]*TableInfo(nil), allTables...), p.views...)
+		if o.IfExists == "replace" || o.IfExists == "skip" {
+			for _, ti := range triggerObjs {
+				missingTrgs, err := diffPGTriggersForRelation(ctx, src, dst, ti)
+				if err != nil {
+					return pgMigrationDefinition{}, err
 				}
-				// 重试跳过非空表时，若目标表上没有任何触发器（上次迁移在后置步骤前中断），仍需补齐源表触发器。
-				if err := migrationExistingTriggers(ctx, dst, Postgres, o.TargetDB, t.MigrationTable); err == nil {
-					triggerTables = append(triggerTables, t.source)
+				for _, trg := range missingTrgs {
+					post.writePGTrigger(ti, trg)
 				}
 			}
+		} else {
+			if err := post.pgTriggers(triggerObjs); err != nil {
+				return pgMigrationDefinition{}, err
+			}
 		}
-		if err := post.pgTriggers(append(triggerTables, p.views...)); err != nil {
+		if err := migrationNotes(post); err != nil {
 			return pgMigrationDefinition{}, err
 		}
 	}
@@ -982,10 +1192,11 @@ func restorePGMigrationSequences(ctx context.Context, src, dest *sql.Tx, sequenc
 		}
 		created := migrationCreatesPGSequence(p, s)
 		if s.dep == "" {
-			if !o.Whole {
+			created = !existingSeqs[s.reg()]
+			if !o.Whole && !created {
+				// 指定表迁移仅初始化新建的独立序列，不回拨目标库已有独立序列。
 				continue
 			}
-			created = !existingSeqs[s.reg()]
 			if !created && o.IfExists == "skip" {
 				continue
 			}
@@ -1011,16 +1222,15 @@ func restorePGMigrationSequences(ctx context.Context, src, dest *sql.Tx, sequenc
 				return err
 			}
 		}
-		// identity 序列的参数（INCREMENT BY/MINVALUE/MAXVALUE/CYCLE）在重试场景（created=false）同样需同步，避免 RESTART WITH 失配。
-		if s.dep == "i" {
-			q := "ALTER SEQUENCE " + reg + " " + s.options()
-			if _, err := dest.ExecContext(ctx, q); err != nil {
-				return err
-			}
-		}
+		// 对 identity 序列，将参数选项与 RESTART / RESTART WITH 合并为单条 ALTER SEQUENCE，
+		// 避免递减（MAXVALUE < 1）或 MINVALUE > 1 序列在中间态触发边界校验报错。
 		if created {
 			// 并行迁移的建表阶段已提交，序列可能在事务之前就存在。
-			if _, err := dest.ExecContext(ctx, "ALTER SEQUENCE "+reg+" RESTART"); err != nil {
+			alter := "ALTER SEQUENCE " + reg + " RESTART"
+			if s.dep == "i" {
+				alter = "ALTER SEQUENCE " + reg + " " + s.options() + " RESTART"
+			}
+			if _, err := dest.ExecContext(ctx, alter); err != nil {
 				return err
 			}
 			if _, err := dest.ExecContext(ctx, "SELECT pg_catalog.setval($1::regclass, $2::bigint, $3)", reg, last, called); err != nil {
@@ -1033,7 +1243,11 @@ func restorePGMigrationSequences(ctx context.Context, src, dest *sql.Tx, sequenc
 		if err != nil {
 			return err
 		}
-		if _, err := dest.ExecContext(ctx, "ALTER SEQUENCE "+reg+" RESTART WITH "+next); err != nil {
+		alter := "ALTER SEQUENCE " + reg + " RESTART WITH " + next
+		if s.dep == "i" {
+			alter = "ALTER SEQUENCE " + reg + " " + s.options() + " RESTART WITH " + next
+		}
+		if _, err := dest.ExecContext(ctx, alter); err != nil {
 			return err
 		}
 	}

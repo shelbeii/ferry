@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	sqlitedriver "github.com/ncruces/go-sqlite3/driver"
 )
 
 func readOnlySQLStatements(kind, src string) ([]string, error) {
@@ -148,6 +150,17 @@ func (cl *Client) readOnlySQLExport(ctx context.Context, dbName string, o Export
 			return nil, errors.New("导出只能是一条查询")
 		}
 		q = stmts[0]
+		if hasUnterminatedSQL(kind, q) {
+			return nil, errors.New("查询里有未闭合的引号或注释")
+		}
+		if cl.isTiDB() {
+			if err := checkTiDBRead(cl.databaseName(dbName), q); err != nil {
+				return nil, err
+			}
+		}
+		if !stoppable(kind, q) || queryWrite(kind, q) {
+			return nil, errors.New("导出只能是查询（SELECT）")
+		}
 	}
 	var (
 		qr          querier
@@ -198,14 +211,37 @@ func (cl *Client) readOnlySQLExport(ctx context.Context, dbName string, o Export
 			}
 			return nil, cl.explain(txErr)
 		}
+		var restoreSQLiteAuth func() error
+		if kind == SQLite {
+			restoreSQLiteAuth, txErr = sqliteTempReadOnly(conn)
+			if txErr != nil {
+				_ = rollback()
+				if stopCancel != nil {
+					stopCancel()
+				}
+				var detached *sql.Conn
+				if ctx.Err() != nil || isConnError(txErr) {
+					detached = cl.detachSessionIf(o.Session, sess)
+				}
+				relSess()
+				if detached != nil {
+					_ = detached.Close()
+				}
+				return nil, cl.explain(txErr)
+			}
+		}
 		qr = qRead
 		release = func() {
+			var authErr error
+			if restoreSQLiteAuth != nil {
+				authErr = restoreSQLiteAuth()
+			}
 			rbErr := rollback()
 			if stopCancel != nil {
 				stopCancel()
 			}
 			var detached *sql.Conn
-			if dropSession || rbErr != nil || ctx.Err() != nil {
+			if dropSession || rbErr != nil || authErr != nil || ctx.Err() != nil {
 				detached = cl.detachSessionIf(o.Session, sess)
 			}
 			relSess()
@@ -245,6 +281,39 @@ func (cl *Client) readOnlySQLExport(ctx context.Context, dbName string, o Export
 
 func (cl *Client) isTiDB() bool {
 	return cl.Conn.Kind == MySQL && strings.Contains(strings.ToLower(cl.Version), "tidb-")
+}
+
+// sqliteTempReadOnly 在可写 SQLite 会话复用导出期间临时将 authorizer 切换为 sqliteReadOnly，
+// 从引擎层彻底阻断任何隐式写入（同时保留对本会话临时表的只读访问），导出结束后恢复 sqliteWritable。
+func sqliteTempReadOnly(conn *sql.Conn) (func() error, error) {
+	switched := false
+	err := conn.Raw(func(dc any) error {
+		c, ok := dc.(sqlitedriver.Conn)
+		if !ok {
+			return nil
+		}
+		if err := c.Raw().SetAuthorizer(sqliteReadOnly); err != nil {
+			return err
+		}
+		switched = true
+		return nil
+	})
+	if err != nil || !switched {
+		return nil, err
+	}
+	return func() error {
+		rerr := conn.Raw(func(dc any) error {
+			c, ok := dc.(sqlitedriver.Conn)
+			if !ok {
+				return nil
+			}
+			return c.Raw().SetAuthorizer(sqliteWritable)
+		})
+		if rerr != nil {
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		}
+		return rerr
+	}, nil
 }
 
 func (cl *Client) readSession(ctx context.Context, db string) (querier, func(), error) {

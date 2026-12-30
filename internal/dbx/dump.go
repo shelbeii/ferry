@@ -206,6 +206,45 @@ func (d *dumper) section(what, name string) {
 	d.printf("-- ----------------------------\n-- %s %s\n-- ----------------------------\n", what, name)
 }
 
+const pgDumpLockBatchSize = 100
+
+// pgDumpLockChunks 按 (Schema, Name) 确定性顺序筛出需要加 ACCESS SHARE 锁的表并分批，将 N 次 LOCK RTT 压缩为 ceil(N/batchSize) 次。
+func pgDumpLockChunks(selected []Table, batchSize int) [][]Table {
+	if batchSize <= 0 {
+		batchSize = pgDumpLockBatchSize
+	}
+	lockOrder := make([]Table, 0, len(selected))
+	for _, t := range selected {
+		if t.Type != "table" || (t.relkind != "" && t.relkind != "r" && t.relkind != "p") {
+			continue
+		}
+		lockOrder = append(lockOrder, t)
+	}
+	if len(lockOrder) == 0 {
+		return nil
+	}
+	sort.Slice(lockOrder, func(i, j int) bool {
+		if lockOrder[i].Schema != lockOrder[j].Schema {
+			return lockOrder[i].Schema < lockOrder[j].Schema
+		}
+		return lockOrder[i].Name < lockOrder[j].Name
+	})
+	chunks := make([][]Table, 0, (len(lockOrder)+batchSize-1)/batchSize)
+	for i := 0; i < len(lockOrder); i += batchSize {
+		end := min(i+batchSize, len(lockOrder))
+		chunks = append(chunks, lockOrder[i:end])
+	}
+	return chunks
+}
+
+func pgDumpLockSQL(chunk []Table) string {
+	regs := make([]string, len(chunk))
+	for i, t := range chunk {
+		regs[i] = TableName(Postgres, "", t.Schema, t.Name)
+	}
+	return "LOCK TABLE " + strings.Join(regs, ", ") + " IN ACCESS SHARE MODE"
+}
+
 // Dump 导出结构（和数据）。
 func (cl *Client) Dump(ctx context.Context, dbName string, o DumpOptions, progress func(msg string)) (*ExportResult, error) {
 	kind := cl.Conn.Kind
@@ -219,18 +258,22 @@ func (cl *Client) Dump(ctx context.Context, dbName string, o DumpOptions, progre
 		return nil, err
 	}
 	var tables, views []*TableInfo
-	for _, t := range selected {
-		ti, err := cl.TableInfo(ctx, dbName, t.Schema, t.Name)
-		if err != nil {
-			return nil, err
+	if kind != Postgres {
+		for _, t := range selected {
+			ti, err := cl.TableInfo(ctx, dbName, t.Schema, t.Name)
+			if err != nil {
+				return nil, err
+			}
+			if t.Type == "view" {
+				views = append(views, ti)
+			} else {
+				tables = append(tables, ti)
+			}
 		}
-		if t.Type == "view" {
-			views = append(views, ti)
-		} else {
-			tables = append(tables, ti)
+		if len(tables)+len(views) == 0 {
+			return nil, errors.New("没有要导出的表")
 		}
-	}
-	if len(tables)+len(views) == 0 && (kind != Postgres || len(o.Tables) > 0) {
+	} else if len(selected) == 0 && len(o.Tables) > 0 {
 		return nil, errors.New("没有要导出的表")
 	}
 	db, err := cl.pool(dbName, roleImport)
@@ -256,9 +299,48 @@ func (cl *Client) Dump(ctx context.Context, dbName string, o DumpOptions, progre
 	}
 	defer tx.Rollback()
 	if kind == Postgres {
-		for _, ti := range tables {
-			if err := checkPGTable(ctx, tx, ti); err != nil {
-				return nil, fmt.Errorf("无法完整导出 %s，请使用 pg_dump 备份：%w", ti.Name, err)
+		// 先在 REPEATABLE READ 事务冻结快照前按固定顺序批量对所有待导出表（relkind IN ('r','p')）加 ACCESS SHARE 锁，
+		// 再在同一事务快照内读取表结构与检查表清单漂移，防止并发 DDL 导致结构与数据/触发器分裂。
+		// 与 pg_dump 及 migrate_postgres.go 保持一致：不对物化视图（'m'）、外部表（'f'）或普通视图（'v'）执行 LOCK TABLE，
+		// 避免 PostgreSQL 抛出 SQLSTATE 42809 导致备份事务中止。
+		for _, chunk := range pgDumpLockChunks(selected, pgDumpLockBatchSize) {
+			if _, err := tx.ExecContext(ctx, pgDumpLockSQL(chunk)); err != nil {
+				// 仅在未取消且底层为 PostgreSQL SQLSTATE 42809（wrong_object_type，例如表被并发替换为视图/外部表）时，
+				// 才进一步检查具体哪个对象不受支持；取消、断连、42P01 等错误统一经 cl.explain 透传。
+				if ctx.Err() == nil && ErrorCode(err) == "42809" {
+					if plainDB, dbErr := cl.DB(ctx, dbName); dbErr == nil {
+						for _, t := range chunk {
+							cerr := checkPGTable(ctx, plainDB, &TableInfo{Schema: t.Schema, Name: t.Name})
+							if errors.Is(cerr, errPGUnsupportedTable) {
+								return nil, fmt.Errorf("无法完整导出 %s，请使用 pg_dump 备份：%w", t.Name, cerr)
+							}
+							if ctx.Err() != nil || isConnError(cerr) {
+								break
+							}
+						}
+					}
+				}
+				return nil, cl.explain(err)
+			}
+		}
+		if len(o.Tables) == 0 {
+			if err := checkPGDumpTableListDrift(ctx, tx, cl.Conn.Kind == Kingbase, o.Schema, selected); err != nil {
+				return nil, cl.explain(err)
+			}
+		}
+		for _, t := range selected {
+			ti, err := pgTableTx(ctx, tx, t.Schema, t.Name)
+			if err != nil {
+				return nil, cl.explain(err)
+			}
+			ti.Key = rowKey(ti)
+			if ti.Type == "view" {
+				views = append(views, ti)
+			} else {
+				if ti.pgNonOrdinary {
+					return nil, fmt.Errorf("无法完整导出 %s，请使用 pg_dump 备份：%w", ti.Name, pgUnsupportedTableErr{schema: ti.Schema, name: ti.Name})
+				}
+				tables = append(tables, ti)
 			}
 		}
 	}
@@ -617,6 +699,7 @@ func (d *dumper) pg(tables, views []*TableInfo, data bool, schemaFilter string) 
 	}
 	sort.Strings(schemas)
 	for _, s := range schemas {
+		seen[s] = true
 		if s != "public" {
 			d.printf("CREATE SCHEMA IF NOT EXISTS %s;\n", Quote(Postgres, s))
 		}
@@ -640,7 +723,10 @@ func (d *dumper) pg(tables, views []*TableInfo, data bool, schemaFilter string) 
 	// 按视图逆依赖顺序删视图、仅清理本次备份表自身的外键后再删表（不使用 CASCADE，防止静默删掉备份外新建的视图或外键）
 	d.printf("\n")
 	// 函数放到其引用的最后一个行类型之后，依赖该函数的视图之前。删除时严格反序。
-	orderedViews := viewOrder(Postgres, views)
+	orderedViews, err := pgViewOrder(d.ctx, d.tx, views)
+	if err != nil {
+		return err
+	}
 	funcsAt := pgRowFunctionsByView(postFuncs, orderedViews)
 	for i := len(orderedViews); i >= 0; i-- {
 		for _, fn := range funcsAt[i] {
@@ -670,12 +756,8 @@ func (d *dumper) pg(tables, views []*TableInfo, data bool, schemaFilter string) 
 	}
 	d.printf("\n")
 
-	if d.whole {
-		for _, s := range schemas {
-			if err := d.pgEnums(s); err != nil {
-				return err
-			}
-		}
+	if err := d.pgDumpEnums(schemas, seen, tables, views); err != nil {
+		return err
 	}
 	if err := d.pgDomains(schemas, tables, views); err != nil {
 		return err
@@ -694,16 +776,16 @@ func (d *dumper) pg(tables, views []*TableInfo, data bool, schemaFilter string) 
 			identity[key][s.col] = s.options()
 			continue
 		}
+		if s.schema != "public" && !seen[s.schema] {
+			d.printf("CREATE SCHEMA IF NOT EXISTS %s;\n", Quote(Postgres, s.schema))
+			seen[s.schema] = true
+		}
 		if !d.whole && s.dep == "" {
 			// 选表时保留已有共享序列的进度，只初始化新建的序列。
 			var last string
 			var called bool
 			if err := d.tx.QueryRowContext(d.ctx, "SELECT last_value::text, is_called FROM "+s.reg()).Scan(&last, &called); err != nil {
 				return err
-			}
-			if s.schema != "public" && !seen[s.schema] {
-				d.printf("CREATE SCHEMA IF NOT EXISTS %s;\n", Quote(Postgres, s.schema))
-				seen[s.schema] = true
 			}
 			name := Literal(Postgres, s.reg())
 			body := fmt.Sprintf("BEGIN IF pg_catalog.to_regclass(%s) IS NULL THEN CREATE SEQUENCE %s AS %s %s; PERFORM pg_catalog.setval(%s, %s, %v); END IF; END", name, s.reg(), s.typ, s.options(), name, last, called)
@@ -891,9 +973,13 @@ func pgViewWord(ti *TableInfo) string {
 
 // pgEnums 枚举类型（已经有了就不建）。
 func (d *dumper) pgEnums(schema string) error {
-	rows, err := d.tx.QueryContext(d.ctx, `SELECT t.typname, string_agg(quote_literal(e.enumlabel), ', ' ORDER BY e.enumsortorder)
-		FROM pg_type t JOIN pg_enum e ON e.enumtypid = t.oid JOIN pg_namespace n ON n.oid = t.typnamespace
-		WHERE n.nspname = $1 GROUP BY t.typname ORDER BY t.typname`, schema)
+	return d.pgEnumsExcluding(schema, nil)
+}
+
+func (d *dumper) pgEnumsExcluding(schema string, skip map[string]bool) error {
+	rows, err := d.tx.QueryContext(d.ctx, `SELECT t.typname, COALESCE(string_agg(quote_literal(e.enumlabel), ', ' ORDER BY e.enumsortorder), '')
+		FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace LEFT JOIN pg_enum e ON e.enumtypid = t.oid
+		WHERE n.nspname = $1 AND t.typtype = 'e' GROUP BY t.oid, t.typname ORDER BY t.typname`, schema)
 	if err != nil {
 		return err
 	}
@@ -903,14 +989,65 @@ func (d *dumper) pgEnums(schema string) error {
 		if err := rows.Scan(&name, &labels); err != nil {
 			return err
 		}
-		reg := TableName(Postgres, "", schema, name)
-		if d.createOnly {
-			d.printf("CREATE TYPE %s AS ENUM (%s);\n", reg, labels)
-		} else {
-			body := fmt.Sprintf(" BEGIN CREATE TYPE %s AS ENUM (%s); EXCEPTION WHEN duplicate_object THEN NULL; END ", reg, labels)
-			tag := pgDollarTag(body, "_ferry_enum_")
-			d.printf("DO %s%s%s;\n", tag, body, tag)
+		if skip[name] {
+			continue
 		}
+		d.writePGEnum(schema, name, labels)
+	}
+	return rows.Err()
+}
+
+func (d *dumper) writePGEnum(schema, name, labels string) {
+	reg := TableName(Postgres, "", schema, name)
+	if d.createOnly {
+		d.printf("CREATE TYPE %s AS ENUM (%s);\n", reg, labels)
+		return
+	}
+	body := fmt.Sprintf(" BEGIN CREATE TYPE %s AS ENUM (%s); EXCEPTION WHEN duplicate_object THEN NULL; END ", reg, labels)
+	tag := pgDollarTag(body, "_ferry_enum_")
+	d.printf("DO %s%s%s;\n", tag, body, tag)
+}
+
+// pgDumpEnums 导出整库模式枚举以及所选表/视图列（含数组元素 typelem）依赖的枚举类型。
+func (d *dumper) pgDumpEnums(schemas []string, seen map[string]bool, tables, views []*TableInfo) error {
+	var filters, refs []string
+	if d.whole && len(schemas) > 0 {
+		var names []string
+		for _, name := range schemas {
+			names = append(names, Literal(Postgres, name))
+		}
+		filters = append(filters, "n.nspname IN ("+strings.Join(names, ",")+")")
+	}
+	for _, group := range [][]*TableInfo{tables, views} {
+		for _, ti := range group {
+			refs = append(refs, Literal(Postgres, migrationTableID(ti).sqlName(Postgres))+"::regclass")
+		}
+	}
+	if len(refs) > 0 {
+		filters = append(filters, `EXISTS (SELECT 1 FROM pg_attribute a JOIN pg_type col ON col.oid=a.atttypid
+ WHERE a.attnum>0 AND NOT a.attisdropped AND a.attrelid IN (`+strings.Join(refs, ",")+`) AND t.oid IN (col.oid,col.typelem))`)
+	}
+	if len(filters) == 0 {
+		return nil
+	}
+	rows, err := d.tx.QueryContext(d.ctx, `SELECT n.nspname, t.typname, COALESCE(string_agg(quote_literal(e.enumlabel), ', ' ORDER BY e.enumsortorder), '')
+		FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace LEFT JOIN pg_enum e ON e.enumtypid = t.oid
+		WHERE t.typtype = 'e' AND (`+strings.Join(filters, " OR ")+`)
+		GROUP BY t.oid, n.nspname, t.typname ORDER BY 1, 2`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var schema, name, labels string
+		if err := rows.Scan(&schema, &name, &labels); err != nil {
+			return err
+		}
+		if schema != "public" && !seen[schema] {
+			d.printf("CREATE SCHEMA IF NOT EXISTS %s;\n", Quote(Postgres, schema))
+			seen[schema] = true
+		}
+		d.writePGEnum(schema, name, labels)
 	}
 	return rows.Err()
 }
@@ -921,22 +1058,30 @@ func (d *dumper) pgSequences(schemas []string, tables []*TableInfo) ([]pgSeq, er
 	for _, ti := range tables {
 		in[ti.Schema+"\x00"+ti.Name] = true
 	}
-	// pg_attrdef 的依赖指向确切的序列 OID。文本常量、注释及相似名称不算引用。
+	// pg_attrdef 的依赖指向确切的序列 OID（含跨模式独立序列），同时纳入跨模式 OWNED BY/IDENTITY 序列所在模式。
 	referenced := map[string]bool{}
 	if !d.whole {
-		rows, err := d.tx.QueryContext(d.ctx, `SELECT tn.nspname,t.relname,sn.nspname,seq.relname
+		rows, err := d.tx.QueryContext(d.ctx, `SELECT tn.nspname,t.relname,sn.nspname,seq.relname,false
 			FROM pg_attrdef ad JOIN pg_depend dep ON dep.classid='pg_attrdef'::regclass AND dep.objid=ad.oid
 			AND dep.refclassid='pg_class'::regclass
 			JOIN pg_class seq ON seq.oid=dep.refobjid AND seq.relkind='S'
 			JOIN pg_namespace sn ON sn.oid=seq.relnamespace
 			JOIN pg_class t ON t.oid=ad.adrelid JOIN pg_namespace tn ON tn.oid=t.relnamespace
-			ORDER BY sn.nspname,seq.relname`)
+			UNION
+			SELECT tn.nspname,t.relname,sn.nspname,seq.relname,true
+			FROM pg_depend dep
+			JOIN pg_class seq ON seq.oid=dep.objid AND seq.relkind='S'
+			JOIN pg_namespace sn ON sn.oid=seq.relnamespace
+			JOIN pg_class t ON t.oid=dep.refobjid JOIN pg_namespace tn ON tn.oid=t.relnamespace
+			WHERE dep.classid='pg_class'::regclass AND dep.refclassid='pg_class'::regclass AND dep.deptype IN ('a','i')
+			ORDER BY 3,4`)
 		if err != nil {
 			return nil, err
 		}
 		for rows.Next() {
 			var owner, table, schema, name string
-			if err := rows.Scan(&owner, &table, &schema, &name); err != nil {
+			var owned bool
+			if err := rows.Scan(&owner, &table, &schema, &name, &owned); err != nil {
 				rows.Close()
 				return nil, err
 			}
@@ -944,7 +1089,9 @@ func (d *dumper) pgSequences(schemas []string, tables []*TableInfo) ([]pgSeq, er
 				if !slices.Contains(schemas, schema) {
 					schemas = append(schemas, schema)
 				}
-				referenced[schema+"\x00"+name] = true
+				if !owned {
+					referenced[schema+"\x00"+name] = true
+				}
 			}
 		}
 		rows.Close()
@@ -1015,36 +1162,68 @@ func (d *dumper) pgOptional(label string, read func() error) (bool, error) {
 func (d *dumper) pgTriggers(objs []*TableInfo) error {
 	for _, ti := range objs {
 		reg := TableName(Postgres, "", ti.Schema, ti.Name)
-		rows, err := d.tx.QueryContext(d.ctx, `SELECT tgname, pg_get_triggerdef(oid, true), tgenabled::text FROM pg_trigger WHERE tgrelid = $1::regclass AND NOT tgisinternal ORDER BY tgname`, reg)
+		trgs, err := readPGTriggers(d.ctx, d.tx, reg)
 		if err != nil {
 			return err
 		}
-		for rows.Next() {
-			var name, def, enabled string
-			if err := rows.Scan(&name, &def, &enabled); err != nil {
-				rows.Close()
-				return err
-			}
-			d.printf("%s;\n", def)
-			if ti.Type == "view" {
-				if enabled != "O" && enabled != "" {
-					d.notes = append(d.notes, fmt.Sprintf("视图 %s.%s 的触发器 %s 状态为 %s，无法通过 ALTER TABLE 恢复", ti.Schema, ti.Name, name, enabled))
-				}
-				continue
-			}
-			switch enabled {
-			case "D":
-				d.printf("ALTER TABLE %s DISABLE TRIGGER %s;\n", reg, Quote(Postgres, name))
-			case "A":
-				d.printf("ALTER TABLE %s ENABLE ALWAYS TRIGGER %s;\n", reg, Quote(Postgres, name))
-			case "R":
-				d.printf("ALTER TABLE %s ENABLE REPLICA TRIGGER %s;\n", reg, Quote(Postgres, name))
-			}
+		for _, trg := range trgs {
+			d.writePGTrigger(ti, trg)
 		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
+	}
+	return nil
+}
+
+func (d *dumper) writePGTrigger(ti *TableInfo, trg pgTriggerInfo) {
+	reg := TableName(Postgres, "", ti.Schema, ti.Name)
+	d.printf("%s;\n", trg.def)
+	if ti.Type == "view" {
+		if trg.enabled != "O" && trg.enabled != "" {
+			d.notes = append(d.notes, fmt.Sprintf("视图 %s.%s 的触发器 %s 状态为 %s，无法通过 ALTER TABLE 恢复", ti.Schema, ti.Name, trg.name, trg.enabled))
+		}
+		return
+	}
+	switch trg.enabled {
+	case "D":
+		d.printf("ALTER TABLE %s DISABLE TRIGGER %s;\n", reg, Quote(Postgres, trg.name))
+	case "A":
+		d.printf("ALTER TABLE %s ENABLE ALWAYS TRIGGER %s;\n", reg, Quote(Postgres, trg.name))
+	case "R":
+		d.printf("ALTER TABLE %s ENABLE REPLICA TRIGGER %s;\n", reg, Quote(Postgres, trg.name))
+	}
+}
+
+func checkPGDumpTableListDrift(ctx context.Context, tx *sql.Tx, isKingbase bool, schemaFilter string, selected []Table) error {
+	rows, err := tx.QueryContext(ctx, `SELECT n.nspname, c.relname
+		FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE c.relkind IN ('r','p','v','m','f') AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+			AND (NOT $1 OR n.nspname NOT IN ('sys_catalog', 'sys'))
+			AND n.nspname NOT LIKE 'pg\_toast%' AND n.nspname NOT LIKE 'pg\_temp%' AND NOT c.relispartition
+			AND ($2 = '' OR n.nspname = $2)
+		ORDER BY n.nspname, c.relname`, isKingbase, schemaFilter)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	want := make(map[string]bool, len(selected))
+	for _, t := range selected {
+		want[t.Schema+"\x00"+t.Name] = true
+	}
+	gotCount := 0
+	for rows.Next() {
+		var s, n string
+		if err := rows.Scan(&s, &n); err != nil {
 			return err
 		}
+		if !want[s+"\x00"+n] {
+			return fmt.Errorf("备份期间库中的表或视图发生变化（新增 %s.%s），请在变更完成后重试", s, n)
+		}
+		gotCount++
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if gotCount != len(want) {
+		return errors.New("备份期间库中的表或视图发生变化，请在变更完成后重试")
 	}
 	return nil
 }
@@ -1294,6 +1473,109 @@ func mentions(body, name string) bool {
 		}
 		i = j + 1
 	}
+}
+
+// pgViewOrder 基于 PostgreSQL 系统目录 pg_depend 对视图和物化视图做真实拓扑排序：
+// 覆盖视图直接依赖另一视图（pg_rewrite -> pg_class）以及经函数间接依赖另一视图行类型或关系
+// （pg_rewrite -> pg_proc+ -> pg_type/pg_class）的全部传递边。
+func pgViewOrder(ctx context.Context, q migrationQueryer, views []*TableInfo) ([]*TableInfo, error) {
+	if len(views) <= 1 {
+		return append([]*TableInfo(nil), views...), nil
+	}
+	schemas := make([]string, len(views))
+	names := make([]string, len(views))
+	for i, v := range views {
+		schemas[i] = v.Schema
+		names[i] = v.Name
+	}
+	rows, err := q.QueryContext(ctx, `WITH RECURSIVE selected AS (
+		SELECT c.oid, n.nspname, c.relname
+		FROM unnest($1::text[], $2::text[]) AS t(s, n)
+		JOIN pg_namespace n ON n.nspname = t.s
+		JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = t.n
+	),
+	view_procs(view_oid, proc_oid, path) AS (
+		SELECT s.oid, d.refobjid, ARRAY[d.refobjid]
+		FROM selected s
+		JOIN pg_rewrite rw ON rw.ev_class = s.oid
+		JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = rw.oid AND d.refclassid = 'pg_proc'::regclass
+		UNION
+		SELECT vp.view_oid, d.refobjid, vp.path || d.refobjid
+		FROM view_procs vp
+		JOIN pg_depend d ON d.classid = 'pg_proc'::regclass AND d.objid = vp.proc_oid AND d.refclassid = 'pg_proc'::regclass
+		WHERE NOT (d.refobjid = ANY(vp.path))
+	),
+	edges(view_oid, dep_oid) AS (
+		SELECT s.oid, d.refobjid
+		FROM selected s
+		JOIN pg_rewrite rw ON rw.ev_class = s.oid
+		JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = rw.oid AND d.refclassid = 'pg_class'::regclass
+		WHERE d.refobjid <> s.oid
+		UNION
+		SELECT vp.view_oid, COALESCE(NULLIF(elem.typrelid, 0), ty.typrelid)
+		FROM view_procs vp
+		JOIN pg_depend d ON d.classid = 'pg_proc'::regclass AND d.objid = vp.proc_oid AND d.refclassid = 'pg_type'::regclass
+		JOIN pg_type ty ON ty.oid = d.refobjid
+		LEFT JOIN pg_type elem ON elem.oid = ty.typelem AND elem.typarray = ty.oid
+		WHERE COALESCE(NULLIF(elem.typrelid, 0), ty.typrelid) <> 0
+			AND COALESCE(NULLIF(elem.typrelid, 0), ty.typrelid) <> vp.view_oid
+		UNION
+		SELECT vp.view_oid, d.refobjid
+		FROM view_procs vp
+		JOIN pg_depend d ON d.classid = 'pg_proc'::regclass AND d.objid = vp.proc_oid AND d.refclassid = 'pg_class'::regclass
+		WHERE d.refobjid <> vp.view_oid
+	)
+	SELECT DISTINCT sv.nspname, sv.relname, sd.nspname, sd.relname
+	FROM edges e
+	JOIN selected sv ON sv.oid = e.view_oid
+	JOIN selected sd ON sd.oid = e.dep_oid
+	ORDER BY 1, 2, 3, 4`, schemas, names)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	deps := make(map[string][]string, len(views))
+	for rows.Next() {
+		var vs, vn, ds, dn string
+		if err := rows.Scan(&vs, &vn, &ds, &dn); err != nil {
+			return nil, err
+		}
+		k := vs + "\x00" + vn
+		deps[k] = append(deps[k], ds+"\x00"+dn)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return orderViewsByDeps(views, deps), nil
+}
+
+func orderViewsByDeps(views []*TableInfo, deps map[string][]string) []*TableInfo {
+	byKey := make(map[string]*TableInfo, len(views))
+	for _, v := range views {
+		byKey[v.Schema+"\x00"+v.Name] = v
+	}
+	var out []*TableInfo
+	done := make(map[*TableInfo]bool, len(views))
+	visiting := make(map[*TableInfo]bool, len(views))
+	var visit func(v *TableInfo)
+	visit = func(v *TableInfo) {
+		if done[v] || visiting[v] {
+			return
+		}
+		visiting[v] = true
+		for _, depKey := range deps[v.Schema+"\x00"+v.Name] {
+			if dep := byKey[depKey]; dep != nil && dep != v {
+				visit(dep)
+			}
+		}
+		visiting[v] = false
+		done[v] = true
+		out = append(out, v)
+	}
+	for _, v := range views {
+		visit(v)
+	}
+	return out
 }
 
 // viewOrder 视图按依赖排：用到别的视图的放在后面（仅扫描视图定义正文，排除物化视图末尾附加的索引语句）。

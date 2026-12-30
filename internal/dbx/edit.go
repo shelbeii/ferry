@@ -42,10 +42,31 @@ func (s Stmt) Preview(kind string) string {
 			b.WriteString(tok.Text)
 			continue
 		}
-		if kind == MySQL && tok.Text == "?" && n < len(s.Args) {
+		if usesQuestionPlaceholder(kind) && tok.Text == "?" && n < len(s.Args) {
 			b.WriteString(literalArg(kind, s.Args[n]))
 			n++
 			continue
+		}
+		if kind == SQLServer && tok.Text == "@" && (i == 0 || tokens[i-1].Text != "@") && i+1 < len(tokens) && tokens[i+1].Kind == tokWord {
+			w := tokens[i+1].Text
+			if len(w) >= 2 && (w[0] == 'p' || w[0] == 'P') {
+				allDigits := true
+				for j := 1; j < len(w); j++ {
+					if w[j] < '0' || w[j] > '9' {
+						allDigits = false
+						break
+					}
+				}
+				if allDigits {
+					var k int
+					fmt.Sscan(w[1:], &k)
+					if k >= 1 && k <= len(s.Args) {
+						b.WriteString(literalArg(kind, s.Args[k-1]))
+						i++
+						continue
+					}
+				}
+			}
 		}
 		if postgresProtocol(kind) && tok.Text == "$" && i+1 < len(tokens) && tokens[i+1].Kind == tokOther &&
 			len(tokens[i+1].Text) == 1 && tokens[i+1].Text[0] >= '1' && tokens[i+1].Text[0] <= '9' {

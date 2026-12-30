@@ -104,30 +104,39 @@ func aiQueryStatement(kind, dbName, src string) (string, error) {
 		return "", errors.New("一次只能执行一条查询")
 	}
 	s := stmts[0]
-	if hasUnterminatedSQL(kind, s) {
+	lex := inspectTopLevelSQL(kind, s)
+	if lex.unterminated {
 		return "", errors.New("查询里有未闭合的引号或注释")
 	}
-	if kind == MySQL && mySQLDirective(s) {
+	if kind == MySQL && lex.hasDirective {
 		return "", errors.New("不能用 MySQL 的 /*! … */、MariaDB 的 /*M! … */ 或 TiDB 的 /*T! … */ 执行指令注释")
 	}
-	switch w := FirstWord(kind, s); {
+	if kind == MySQL && lex.hasOptHint {
+		return "", errors.New("不能用 MySQL 的 /*+ … */ 优化器提示注释（可能覆盖执行超时或会话变量）")
+	}
+	w := FirstWord(kind, s)
+	switch {
 	case w == "":
 		return "", errors.New("没有要执行的查询")
 	case !aiStartWords[w]:
 		return "", fmt.Errorf("只能执行查询（SELECT、WITH、SHOW、EXPLAIN 等），不能执行 %s", w)
 	}
-	if hasPGUnicodeEscape(kind, s) {
+	if hasPGUnicodeEscapeFromTokens(kind, s, lex.tokens) {
 		return "", errors.New("不能用 U&'…' 转义写法")
+	}
+	// 只读查询中普通单引号字符串仅为数据值（如 'Q''s Coffee'），仅拒绝顶层 Oracle Q-quote 字面量。
+	if lex.hasTopQQuote {
+		return "", errors.New("不能用 q'…' 引号写法，请改用普通单引号字符串")
 	}
 	if kind == MySQL && strings.EqualFold(dbName, "mysql") {
 		return "", errors.New("不能在 mysql 系统库里查（里面有账号的密码）")
 	}
-	flat := aiSQLText(kind, s)
-	code := stmtFlat(kind, s)
+	flat := aiSQLTextFromTokens(kind, lex.tokens, 0)
+	code := stmtFlatFromTokens(lex.tokens)
 	if err := checkAdapterAISQL(kind, dbName, flat); err != nil {
 		return "", err
 	}
-	if FirstWord(kind, s) == "EXPLAIN" && reExplainAnalyze.MatchString(code) {
+	if w == "EXPLAIN" && reExplainAnalyze.MatchString(code) {
 		if !postgresProtocol(kind) || reModify.MatchString(code) {
 			return "", errors.New("不能用 EXPLAIN ANALYZE（会执行语句）")
 		}
@@ -229,6 +238,10 @@ func (cl *Client) aiRun(ctx context.Context, conn *sql.Conn, dbName, stmt string
 				}
 			}()
 		}
+	}
+	if id != "" {
+		stop := context.AfterFunc(ctx, func() { cl.stopStmt(dbName, id) })
+		defer stop()
 	}
 	q, release, err := cl.beginReadQuery(ctx, conn)
 	if err != nil {

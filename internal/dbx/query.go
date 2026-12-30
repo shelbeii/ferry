@@ -77,6 +77,15 @@ func splitScan(kind, src, delim string, final, importFile bool, onStatement func
 		case isSQLQuote(kind, c):
 			hasSQL = true
 			i = skipQuoted(kind, src, i)
+		case supportsOracleQQuote(kind) && (c == 'q' || c == 'Q' || c == 'n' || c == 'N'):
+			if quotePos, ok := oracleQQuotePos(kind, src, i); ok {
+				hasSQL = true
+				j, _ := scanOracleQQuote(src, quotePos)
+				i = j
+				continue
+			}
+			hasSQL = true
+			i++
 		case postgresProtocol(kind) && (c == 'E' || c == 'e') && i+1 < n && src[i+1] == '\'' && !isPrevWordChar(kind, src, i):
 			hasSQL = true
 			j, _ := scanPGEscapeString(src, i+1)
@@ -311,8 +320,11 @@ func FirstWord(kind, stmt string) string {
 			i++
 			continue
 		}
-		// 5. PostgreSQL / Kingbase C 风格转义字符串 E'...' / e'...' 不是关键字
+		// 5. PostgreSQL / Kingbase C 风格转义字符串 E'...' / e'...' 与 Kingbase / Dameng Q-quote 不是关键字
 		if postgresProtocol(kind) && (c == 'E' || c == 'e') && i+1 < n && stmt[i+1] == '\'' {
+			return ""
+		}
+		if _, ok := oracleQQuotePos(kind, stmt, i); ok {
 			return ""
 		}
 		// 6. ASCII 关键字 / 标识符词
@@ -475,7 +487,7 @@ func (cl *Client) Query(ctx context.Context, dbName, src string, o QueryOptions)
 	// 单条查询中的函数或视图也可能改写 search_path。比较解析前后的服务端状态。
 	invalidThrough := -1
 	for i, s := range stmts {
-		checkScope := sess != nil && kind == Postgres && stoppable(kind, s) && pgTxStatus(conn) == 'I'
+		checkScope := sess != nil && postgresProtocol(kind) && stoppable(kind, s) && pgTxStatus(conn) == 'I'
 		var before string
 		if checkScope {
 			before = pgReplayScope(ctx, conn)
@@ -539,8 +551,8 @@ func (cl *Client) Query(ctx context.Context, dbName, src string, o QueryOptions)
 	}
 	rs, err := finishQuery(kind, stmts, out)
 	if sess != nil && dropSess == nil && ctx.Err() == nil {
-		// PostgreSQL 的用户函数可能隐式修改搜索路径，旧批次结果不能再重放。
-		mutated := kind == Postgres || hasExplicitTransaction(rs)
+		// PostgreSQL / Kingbase 的用户函数可能隐式修改搜索路径，旧批次结果不能再重放。
+		mutated := postgresProtocol(kind) || hasExplicitTransaction(rs)
 		if !mutated {
 			for _, r := range rs {
 				if r.State == "success" && mutatesSessionState(kind, r.SQL) {
@@ -570,19 +582,15 @@ func (cl *Client) Query(ctx context.Context, dbName, src string, o QueryOptions)
 		closeDetached = cl.detachSessionIf(o.Session, dropSess)
 	}
 	if o.Session == "" {
-		// 临时调用没有窗口可以继续这笔事务。禁止把状态未明的连接交回普通连接池。
-		// MySQL 的 USE、自动提交、用户变量即使不在显式事务中也会污染下一次请求。
-		// PostgreSQL 的 SET、临时表和用户函数也会改变物理连接状态。
-		discard := kind == MySQL || postgresProtocol(kind)
+		// 临时调用没有窗口可以继续这笔事务或承载会话状态变更。
+		// 对全部 SQL 方言统一丢弃物理连接，禁止 MySQL/PG/Kingbase/达梦/SQLite/ClickHouse/SQL Server
+		// 的选库、SET、临时表或未结束事务污染 rolePlain 共享连接池。
 		for i := range rs {
 			if rs[i].Transaction == "pending" || rs[i].Transaction == "unknown" {
 				rs[i].Transaction = "unknown"
-				discard = true
 			}
 		}
-		if discard {
-			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
-		}
+		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 	}
 	releaseOnce()
 	if closeDetached != nil {
@@ -755,4 +763,84 @@ func (cl *Client) Exec(ctx context.Context, dbName string, stmts []string) ([]Re
 		}
 	}
 	return out, nil
+}
+
+// ExecTx 在单个显式事务内依次执行多条语句（供 PostgreSQL 等支持事务性 DDL 的表设计路径使用）。
+// 任一条语句失败或上下文取消时立即尝试 ROLLBACK：rolledBack 为 true 表示整批已干净回滚，
+// 前序语句不会半截落地；若 ROLLBACK 失败则丢弃底层连接避免污染连接池并返回 rolledBack=false。
+func (cl *Client) ExecTx(ctx context.Context, dbName string, stmts []string) ([]Result, bool, error) {
+	if cl.Conn.ReadOnly || cl.Conn.LimitedDesktop() {
+		return nil, false, ErrReadOnly
+	}
+	if len(stmts) == 0 {
+		return []Result{}, false, nil
+	}
+	conn, release, err := cl.Session(ctx, "", dbName)
+	if err != nil {
+		return nil, false, err
+	}
+	defer release()
+	defer cl.invalidateTableInfo(dbName)
+	id := cl.connID(ctx, conn)
+	if _, err := conn.ExecContext(ctx, "BEGIN"); err != nil {
+		if ctx.Err() != nil || isConnError(err) {
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		}
+		return nil, false, cl.explain(err)
+	}
+	rollback := func() bool {
+		rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if _, rbErr := conn.ExecContext(rbCtx, "ROLLBACK"); rbErr != nil {
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+			return false
+		}
+		return true
+	}
+	out := make([]Result, 0, len(stmts))
+	failed := false
+	for _, s := range stmts {
+		r, _ := cl.runOne(ctx, conn, dbName, id, s, 100)
+		out = append(out, r)
+		if r.Error != "" || ctx.Err() != nil {
+			failed = true
+			break
+		}
+	}
+	if failed {
+		rb := rollback()
+		txState := "unknown"
+		if rb {
+			txState = "rolled_back"
+		}
+		for i := range out {
+			out[i].Transaction = txState
+		}
+		if len(out) > 0 && out[len(out)-1].Error == "" && ctx.Err() != nil {
+			return out, rb, cl.explain(ctx.Err())
+		}
+		return out, rb, nil
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		if ctx.Err() != nil || isConnError(err) {
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+			for i := range out {
+				out[i].Transaction = "unknown"
+			}
+			return out, false, cl.explain(err)
+		}
+		rb := rollback()
+		txState := "unknown"
+		if rb {
+			txState = "rolled_back"
+		}
+		for i := range out {
+			out[i].Transaction = txState
+		}
+		return out, rb, cl.explain(err)
+	}
+	for i := range out {
+		out[i].Transaction = "committed"
+	}
+	return out, false, nil
 }

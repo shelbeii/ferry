@@ -65,10 +65,13 @@ func migrateMySQL(ctx context.Context, sc, dc *sql.Conn, src *Client, srcDB stri
 	var foreign []string
 	result.Phase = "建表"
 	progress.step("准备目标表")
+	keepEagerFK := func(ref string) bool {
+		return ref != "" && !mySQLFKTargetCovered(ref, p.checks)
+	}
 	for _, t := range p.checks {
 		if t.Create {
 			result.Table = &t.MigrationTable
-			ddl, constraints := mySQLMigrationTableDDL(t.source)
+			ddl, constraints := mySQLMigrationTableDDLFor(t.source, keepEagerFK)
 			if _, err := dc.ExecContext(ctx, mysqlMigrationSchemaName(ddl, srcDB, o.TargetDB)); err != nil {
 				return fail(fmt.Errorf("%s：%w", t.String(), err))
 			}
@@ -84,7 +87,22 @@ func migrateMySQL(ctx context.Context, sc, dc *sql.Conn, src *Client, srcDB stri
 		if len(conflicts) > 0 {
 			return fail(fmt.Errorf("目标表 %s 的约束或索引与源表存在不明确差异，已中止以免改写已有结构：%s", t.String(), strings.Join(conflicts, "；")))
 		}
-		foreign = append(foreign, missingFKs...)
+		if t.Skip {
+			foreign = append(foreign, missingFKs...)
+			continue
+		}
+		// 指向“目标库已存在且本次不修改（父表 Skip 或未选中）”的外键必须在复制数据前补齐，
+		// 使 InnoDB 在数据写入事务内实时校验外键，避免写入孤儿行。
+		result.Table = &t.MigrationTable
+		for _, stmt := range missingFKs {
+			if keepEagerFK(parseMySQLFKRefTable(stmt)) {
+				if _, err := dc.ExecContext(ctx, mysqlMigrationSchemaName(stmt, srcDB, o.TargetDB)); err != nil {
+					return fail(fmt.Errorf("补齐表 %s 外键失败：%w", t.String(), err))
+				}
+				continue
+			}
+			foreign = append(foreign, stmt)
+		}
 	}
 	count := progress.counter()
 	dependent := hasExistingTableDeps(toCopy)
@@ -223,17 +241,6 @@ func (p *MigrationPlan) checkMySQLReplaceForeignKeys(ctx context.Context, dst *s
 			covered[c.Name] = true
 		}
 	}
-	// 迁移要补建的外键在复制期间尚不存在。未复制的父表无法由目标引擎代为核验。
-	for _, child := range p.checks {
-		if child.Skip {
-			continue
-		}
-		for _, parent := range child.depends {
-			if !covered[parent.Name] && !slices.Contains(child.existingDepends, parent) {
-				return fmt.Errorf("目标表 %s 尚无指向 %s 的外键，请同时迁移父表或先补齐约束", child.Name, parent.Name)
-			}
-		}
-	}
 	if len(replacing) == 0 || targetDB == "" {
 		return nil
 	}
@@ -365,15 +372,40 @@ func mySQLMigrationParallel(ctx context.Context, src *Client, srcDB string, dst 
 	return firstErr
 }
 
+// mySQLFKTargetCovered 判断外键引用的父表是否在本次迁移数据复制范围内（选中且非 Skip）。
+// 未在复制范围内的父表（已被 Skip 或未选中但已存在于目标库）应在复制子表前就地保留或补建外键。
+func mySQLFKTargetCovered(ref string, checks []migrationTableCheck) bool {
+	if ref == "" {
+		return false
+	}
+	for _, c := range checks {
+		if c.Name == ref {
+			return !c.Skip
+		}
+	}
+	for _, c := range checks {
+		if strings.EqualFold(c.Name, ref) {
+			return !c.Skip
+		}
+	}
+	return false
+}
+
 func mySQLMigrationTableDDL(t *TableInfo) (string, []string) {
+	return mySQLMigrationTableDDLFor(t, nil)
+}
+
+func mySQLMigrationTableDDLFor(t *TableInfo, keepFK func(ref string) bool) (string, []string) {
 	lines := strings.Split(t.DDL, "\n")
 	kept := make([]string, 0, len(lines))
 	var foreign []string
 	for _, line := range lines {
 		d := strings.TrimSuffix(strings.TrimSpace(line), ",")
 		if strings.HasPrefix(d, "CONSTRAINT ") && strings.Contains(d, " FOREIGN KEY (") {
-			foreign = append(foreign, "ALTER TABLE "+Quote(MySQL, t.Name)+" ADD "+d)
-			continue
+			if keepFK == nil || !keepFK(parseMySQLFKRefTable(d)) {
+				foreign = append(foreign, "ALTER TABLE "+Quote(MySQL, t.Name)+" ADD "+d)
+				continue
+			}
 		}
 		if strings.HasPrefix(line, ")") && len(kept) > 0 {
 			kept[len(kept)-1] = strings.TrimSuffix(kept[len(kept)-1], ",")
@@ -719,12 +751,17 @@ func mySQLReplaceGroup(ctx context.Context, src *sql.Tx, dc *sql.Conn, tables []
 
 // 调用方先锁定父表，防止检查与实际 DELETE / REPLACE 使用不同的元数据。
 // 迁移还要拒绝 RESTRICT 引用，CSV 只需保护会被隐式改写的关联表。
-func checkMySQLDeleteReferences(ctx context.Context, tx *sql.Tx, db, table string, covered map[string]bool, cascadeOnly bool) error {
-	rows, err := tx.QueryContext(ctx, `SELECT CONSTRAINT_SCHEMA,TABLE_NAME,DELETE_RULE
+// includeSelf 为 true 时不排除自引用外键（用于 MySQL REPLACE 逐行覆盖，避免级联删除子树）。
+func checkMySQLDeleteReferences(ctx context.Context, tx *sql.Tx, db, table string, covered map[string]bool, cascadeOnly, includeSelf bool) error {
+	query := `SELECT CONSTRAINT_SCHEMA,TABLE_NAME,DELETE_RULE
  FROM information_schema.REFERENTIAL_CONSTRAINTS
  WHERE UNIQUE_CONSTRAINT_SCHEMA=? AND REFERENCED_TABLE_NAME=?
- AND (@@lower_case_table_names<>0 OR (CAST(UNIQUE_CONSTRAINT_SCHEMA AS BINARY)=? AND CAST(REFERENCED_TABLE_NAME AS BINARY)=?))
- AND (CAST(CONSTRAINT_SCHEMA AS BINARY)<>CAST(UNIQUE_CONSTRAINT_SCHEMA AS BINARY) OR CAST(TABLE_NAME AS BINARY)<>CAST(REFERENCED_TABLE_NAME AS BINARY))`, db, table, db, table)
+ AND (@@lower_case_table_names<>0 OR (CAST(UNIQUE_CONSTRAINT_SCHEMA AS BINARY)=? AND CAST(REFERENCED_TABLE_NAME AS BINARY)=?))`
+	if !includeSelf {
+		query += `
+ AND (CAST(CONSTRAINT_SCHEMA AS BINARY)<>CAST(UNIQUE_CONSTRAINT_SCHEMA AS BINARY) OR CAST(TABLE_NAME AS BINARY)<>CAST(REFERENCED_TABLE_NAME AS BINARY))`
+	}
+	rows, err := tx.QueryContext(ctx, query, db, table, db, table)
 	if err != nil {
 		return err
 	}
@@ -769,7 +806,7 @@ func prepareMySQLCopy(ctx context.Context, tx *sql.Tx, db string, key MigrationT
 		return migrationTableEmpty(ctx, tx, key, MySQL, true)
 	}
 	// 计划检查后可能出现新外键。只有同一事务内的子表才能安全地一起覆盖。
-	if err := checkMySQLDeleteReferences(ctx, tx, db, key.Name, covered, false); err != nil {
+	if err := checkMySQLDeleteReferences(ctx, tx, db, key.Name, covered, false, false); err != nil {
 		return err
 	}
 	_, err := tx.ExecContext(ctx, "DELETE FROM "+key.sqlName(MySQL))

@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/captain/ferry/internal/proto"
@@ -303,12 +304,22 @@ func (t *transfer) checkTempSpace(ctx context.Context, selected map[proto.DBTran
 	if err != nil || !st.IsDir() {
 		return &proto.DBTransferProblem{Code: "disk-space", Message: fmt.Sprintf("执行服务器的临时目录不可用：%s，请先创建或更换临时目录", dir)}
 	}
-	free, err := diskFree(dir)
-	if err != nil || free == 0 {
+	df := t.diskFreeFn
+	if df == nil {
+		df = diskFree
+	}
+	free, err := df(dir)
+	if err != nil {
 		return nil
 	}
 	need := t.estimateSourceBytes(ctx, selected)
 	if need == 0 {
+		if free == 0 {
+			return &proto.DBTransferProblem{
+				Code:    "disk-space",
+				Message: fmt.Sprintf("执行服务器临时目录 %s 剩余可用空间为 0 B。请在高级选项中更换临时目录，或改用流式 / 本机直连迁移", dir),
+			}
+		}
 		return nil
 	}
 	safeMin := need + need/5 + 64<<20
@@ -729,33 +740,11 @@ func (t *transfer) mysqlDumpStream(ctx context.Context, work string) error {
 	dumpHelpStr, clientHelpStr := string(dumpHelp), string(clientHelp)
 
 	addTLS := func(args []string, e proto.DBEndpoint, help string) ([]string, error) {
-		if e.TLS == "" {
-			return args, nil
+		tlsArgs, err := mysqlClientTLSArgs(e.TLS, help, t.isMaria())
+		if err != nil {
+			return nil, err
 		}
-		if strings.Contains(help, "--ssl-mode") {
-			mode := map[string]string{"off": "DISABLED", "require": "REQUIRED", "verify": "VERIFY_IDENTITY"}[e.TLS]
-			if mode != "" {
-				return append(args, "--ssl-mode="+mode), nil
-			}
-		}
-		switch e.TLS {
-		case "off":
-			if strings.Contains(help, "--skip-ssl") {
-				return append(args, "--skip-ssl"), nil
-			}
-			return args, nil
-		case "require":
-			if strings.Contains(help, "--ssl") {
-				return append(args, "--ssl"), nil
-			}
-			return nil, errors.New("当前数据库客户端不支持强制 TLS 加密（缺少 --ssl-mode 或 --ssl）")
-		case "verify":
-			if strings.Contains(help, "--ssl") && strings.Contains(help, "--ssl-verify-server-cert") {
-				return append(args, "--ssl", "--ssl-verify-server-cert"), nil
-			}
-			return nil, errors.New("当前数据库客户端不支持严格校验证书与主机名（需要 --ssl-mode=VERIFY_IDENTITY 或 --ssl-verify-server-cert）")
-		}
-		return args, nil
+		return append(args, tlsArgs...), nil
 	}
 
 	dumpArgs := []string{
@@ -805,39 +794,92 @@ func (t *transfer) mysqlDumpStream(ctx context.Context, work string) error {
 	consumer := nativeCommand(streamCtx, clientBin, clientArgs...)
 	consumer.Env = env
 
-	pipe, err := producer.StdoutPipe()
+	prodR, prodW, err := os.Pipe()
 	if err != nil {
 		return err
 	}
-	defer pipe.Close()
-	progressPipe := &streamCountReader{r: pipe, report: func(n int64) { t.progress("流式传输", n, 0) }}
-	out := &commandOutput{log: func(line string) { t.output(proto.DBTransferEvent{Kind: "info", Text: t.filter(line)}) }}
-	producer.Stderr, consumer.Stderr, consumer.Stdout, consumer.Stdin = out, out, out, progressPipe
+	consR, consW, err := os.Pipe()
+	if err != nil {
+		_ = prodR.Close()
+		_ = prodW.Close()
+		return err
+	}
+	progressPipe := &streamCountReader{r: prodR, report: func(n int64) { t.progress("流式传输", n, 0) }}
+	out := &commandOutput{log: func(line string) { t.emit(proto.DBTransferEvent{Kind: "info", Text: t.filter(line)}) }}
+	producer.Stdout, producer.Stderr = prodW, out
+	consumer.Stdin, consumer.Stderr, consumer.Stdout = consR, out, out
 
 	t.stage(t.result.Method + " 管道迁移中")
 	if err := consumer.Start(); err != nil {
+		_ = prodR.Close()
+		_ = prodW.Close()
+		_ = consR.Close()
+		_ = consW.Close()
 		return err
 	}
+	_ = consR.Close()
 	if err := producer.Start(); err != nil {
+		_ = prodR.Close()
+		_ = prodW.Close()
+		_ = consW.Close()
 		cancel()
 		_ = consumer.Wait()
 		return err
 	}
-	readErr := consumer.Wait()
-	if readErr != nil {
-		cancel()
+	_ = prodW.Close()
+
+	var copyErr error
+	var copyEOF atomic.Bool
+	copyDone := make(chan struct{})
+	go func() {
+		defer close(copyDone)
+		defer prodR.Close()
+		_, copyErr = io.Copy(consW, progressPipe)
+		if copyErr == nil {
+			copyEOF.Store(true)
+		}
+		_ = consW.Close()
+	}()
+
+	prodDone := make(chan error, 1)
+	go func() { prodDone <- producer.Wait() }()
+	consDone := make(chan error, 1)
+	go func() { consDone <- consumer.Wait() }()
+
+	var readErr, writeErr error
+	producerFailedFirst := false
+	select {
+	case readErr = <-consDone:
+		if readErr != nil || !copyEOF.Load() {
+			cancel()
+			_ = consW.Close()
+		}
+		writeErr = <-prodDone
+	case writeErr = <-prodDone:
+		if writeErr != nil {
+			producerFailedFirst = true
+			cancel()
+			_ = consW.Close()
+		}
+		readErr = <-consDone
 	}
-	writeErr := producer.Wait()
+	<-copyDone
 	progressPipe.flush()
 	out.flush()
-	if ctx.Err() != nil && readErr != nil && writeErr != nil {
+	if ctx.Err() != nil && (readErr != nil || writeErr != nil || copyErr != nil) {
 		return ctx.Err()
+	}
+	if producerFailedFirst && writeErr != nil {
+		return fmt.Errorf("%s：%w", filepath.Base(dumpBin), writeErr)
 	}
 	if readErr != nil {
 		return fmt.Errorf("%s：%w", filepath.Base(clientBin), readErr)
 	}
 	if writeErr != nil {
 		return fmt.Errorf("%s：%w", filepath.Base(dumpBin), writeErr)
+	}
+	if copyErr != nil {
+		return fmt.Errorf("流式传输管道中断：%w", copyErr)
 	}
 	return nil
 }

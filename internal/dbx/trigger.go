@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+
+	sqlitedriver "github.com/ncruces/go-sqlite3/driver"
 )
 
 // Trigger 表（或视图）上的一个触发器。
@@ -287,6 +289,44 @@ func TriggerSQL(text string) (string, error) {
 	return s, nil
 }
 
+// sqliteExecSingle 通过底层 sqlite3.Conn.Prepare 校验并只执行单条语句，允许 BEGIN ...; END 内部分号，
+// 但严格拒绝尾部附带的任何额外 SQL 语句。
+func sqliteExecSingle(ctx context.Context, conn *sql.Conn, s string) error {
+	if hasUnterminatedSQL(SQLite, s) {
+		return errors.New("触发器定义里有未闭合的引号或注释")
+	}
+	used := false
+	err := conn.Raw(func(drv any) error {
+		c, ok := drv.(sqlitedriver.Conn)
+		if !ok {
+			return nil
+		}
+		used = true
+		raw := c.Raw()
+		stmt, tail, err := raw.Prepare(s)
+		if err != nil {
+			return err
+		}
+		if stmt == nil {
+			return errors.New("触发器定义是空的")
+		}
+		defer stmt.Close()
+		rem := strings.TrimSpace(stripAllComments(SQLite, tail))
+		rem = strings.TrimSpace(strings.Trim(rem, ";"))
+		if rem != "" {
+			return errors.New("这里只能写一条 CREATE TRIGGER 语句，不能附带其他 SQL")
+		}
+		oldCtx := raw.SetInterrupt(ctx)
+		defer raw.SetInterrupt(oldCtx)
+		return stmt.Exec()
+	})
+	if used {
+		return err
+	}
+	_, err = conn.ExecContext(ctx, s)
+	return err
+}
+
 // SaveTrigger 保存触发器：old 为空表示新建。
 //   - MySQL 不支持 CREATE OR REPLACE TRIGGER：先读取原定义，再 DROP + CREATE，建不成时自动建回原触发器。
 //   - PostgreSQL 在事务内执行 DROP + CREATE（兼容 PG 14 之前版本且支持改名），新定义有误时事务整体回滚，原触发器不受影响。
@@ -297,6 +337,13 @@ func (cl *Client) SaveTrigger(ctx context.Context, dbName string, old *TriggerRe
 	s, err := TriggerSQL(text)
 	if err != nil {
 		return err
+	}
+	if postgresProtocol(cl.Conn.Kind) {
+		if err := checkSinglePGDef(cl.Conn.Kind, s, "CREATE TRIGGER"); err != nil {
+			return err
+		}
+	} else if hasUnterminatedSQL(cl.Conn.Kind, s) {
+		return errors.New("触发器定义里有未闭合的引号或注释")
 	}
 	defer cl.invalidateTableInfo(dbName)
 	db, err := cl.DB(ctx, dbName)
@@ -310,8 +357,19 @@ func (cl *Client) SaveTrigger(ctx context.Context, dbName string, old *TriggerRe
 	defer conn.Close()
 
 	if old == nil {
-		if _, err := conn.ExecContext(ctx, s); err != nil {
-			return cl.explain(err)
+		switch {
+		case cl.Conn.Kind == SQLite:
+			if err := sqliteExecSingle(ctx, conn, s); err != nil {
+				return cl.explain(err)
+			}
+		case postgresProtocol(cl.Conn.Kind):
+			if err := pgExecSingle(ctx, conn, conn, s); err != nil {
+				return cl.explain(err)
+			}
+		default:
+			if _, err := conn.ExecContext(ctx, s); err != nil {
+				return cl.explain(err)
+			}
 		}
 		return nil
 	}
@@ -324,12 +382,14 @@ func (cl *Client) SaveTrigger(ctx context.Context, dbName string, old *TriggerRe
 		if _, err := conn.ExecContext(ctx, "DROP TRIGGER IF EXISTS "+TableName(MySQL, dbName, "", old.Name)); err != nil {
 			return cl.explain(err)
 		}
-		if _, err := conn.ExecContext(ctx, s); err != nil {
-			err = cl.explain(err)
-			if _, e2 := conn.ExecContext(ctx, prev); e2 != nil {
-				if _, e3 := conn.ExecContext(ctx, stripMySQLDefiner(prev)); e3 != nil {
-					return fmt.Errorf("%w\n\n原来的触发器 %s 已经删了，也没能建回去（%v）。原来的定义：\n%s", err, old.Name, e3, prev)
-				}
+		stop := cl.withCancelStop(ctx, dbName, conn)
+		_, createErr := conn.ExecContext(ctx, s)
+		stop()
+		if createErr != nil {
+			err := cl.explain(createErr)
+			_ = conn.Close()
+			if rerr := restoreMySQLObject(ctx, db, prev); rerr != nil {
+				return fmt.Errorf("%w\n\n原来的触发器 %s 已经删了，也没能建回去（%v）。原来的定义：\n%s", err, old.Name, rerr, prev)
 			}
 			return fmt.Errorf("%w\n\n没有保存，原来的触发器 %s 还在。", err, old.Name)
 		}
@@ -345,7 +405,7 @@ func (cl *Client) SaveTrigger(ctx context.Context, dbName string, old *TriggerRe
 		if _, err := tx.ExecContext(ctx, "DROP TRIGGER IF EXISTS "+Quote(SQLite, old.Name)); err != nil {
 			return cl.explain(err)
 		}
-		if _, err := tx.ExecContext(ctx, s); err != nil {
+		if err := sqliteExecSingle(ctx, conn, s); err != nil {
 			return cl.explain(err)
 		}
 		if err := tx.Commit(); err != nil {
@@ -367,7 +427,7 @@ func (cl *Client) SaveTrigger(ctx context.Context, dbName string, old *TriggerRe
 	if _, err := tx.ExecContext(ctx, dropSQL); err != nil {
 		return cl.explain(err)
 	}
-	if _, err := tx.ExecContext(ctx, s); err != nil {
+	if err := pgExecSingle(ctx, conn, tx, s); err != nil {
 		return cl.explain(err)
 	}
 	if err := tx.Commit(); err != nil {
