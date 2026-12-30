@@ -12,7 +12,7 @@ on:
     tags: ['v*']
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -124,11 +124,18 @@ jobs:
       - name: 安装前端依赖
         working-directory: desktop
         run: npm ci
-      - name: 前端类型检查与单元测试
+      - name: 前端类型检查（vue-tsc）
         working-directory: desktop
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           npx vue-tsc --noEmit
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: 前端单元测试
+        working-directory: desktop
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           npm test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: 构建安装包
         working-directory: desktop
         run: npx tauri build --bundles nsis --ci
@@ -159,6 +166,8 @@ jobs:
   release:
     name: 建 Release
     needs: [check, linux, windows, macos, e2e]
+    permissions:
+      contents: write
     if: >-
       ${{ !cancelled() && needs.check.result == 'success' && needs.linux.result == 'success' &&
         needs.windows.result == 'success' && needs.macos.result == 'success' &&
@@ -206,12 +215,30 @@ jobs:
             local n=1
             until "$@"; do
               if [ "$n" -ge 3 ]; then return 1; fi
-              echo "命令失败，5 秒后重试（第 $((n + 1)) 次）：$*"
+              echo "命令失败，5 秒后重试（第 $((n + 1)) 次）：$*" >&2
               sleep 5
               n=$((n + 1))
             done
           }
-          retry gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" > releases.json
+          retry_to_file() {
+            local out="$1"
+            shift
+            local tmp="${out}.tmp.$$"
+            local n=1
+            while true; do
+              rm -f "$tmp"
+              if "$@" > "$tmp"; then
+                mv -f "$tmp" "$out"
+                return 0
+              fi
+              rm -f "$tmp"
+              if [ "$n" -ge 3 ]; then return 1; fi
+              echo "命令失败，5 秒后重试（第 $((n + 1)) 次）：$*" >&2
+              sleep 5
+              n=$((n + 1))
+            done
+          }
+          retry_to_file releases.json gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100"
           node scripts/release-notes.mjs --tag "$TAG" --repo "$GITHUB_REPOSITORY" --releases releases.json --output notes.md --assets-dir files --meta-output release.json
           if gh release view "$TAG" >/dev/null 2>&1; then
             retry gh release edit "$TAG" --notes-file notes.md

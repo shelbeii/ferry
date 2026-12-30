@@ -40,6 +40,12 @@ function Assert-PEHeader([string]$filePath, [string]$label) {
     Assert-True ($read -eq 2 -and $bytes[0] -eq 0x4D -and $bytes[1] -eq 0x5A) "$label 具有合法的 Windows PE (MZ) 文件头"
 }
 
+function Test-ValidEmbeddedAgent([object]$agent) {
+    return ($null -ne $agent) `
+        -and ([string]$agent.sha256 -match '^[0-9a-f]{12,}$') `
+        -and (-not [string]::IsNullOrWhiteSpace([string]$agent.size))
+}
+
 function Test-FerrySidecar([string]$exePath, [string]$expectedVer) {
     Assert-PEHeader $exePath 'ferry sidecar'
     $isolatedHome = Join-Path ([IO.Path]::GetTempPath()) ('ferry-installer-check-' + [Guid]::NewGuid().ToString('N'))
@@ -67,7 +73,7 @@ function Test-FerrySidecar([string]$exePath, [string]$expectedVer) {
             $archs = @($verObj.data.agents | ForEach-Object { $_.arch })
             Assert-True ($archs -contains 'amd64' -and $archs -contains 'arm64') "内嵌 linux/amd64 与 linux/arm64 双架构 agent"
             foreach ($ag in $verObj.data.agents) {
-                Assert-True (-not [string]::IsNullOrWhiteSpace($ag.sha256) -and $ag.sha256 -ne 'missing') "agent linux/$($ag.arch) 具有非空 sha256 ($($ag.sha256))"
+                Assert-True (Test-ValidEmbeddedAgent $ag) "agent linux/$($ag.arch) 具有有效十六进制 sha256 ($($ag.sha256)) 与非空体积 ($($ag.size))"
             }
 
             # 验证 ferry serve 常驻 JSON-RPC 握手与优雅退出
@@ -118,6 +124,18 @@ $hooksText = Get-Content -LiteralPath $hooksPath -Raw -Encoding UTF8
 Assert-True ($hooksText -match 'Function FerryPreInstall') "hooks.nsh 定义 FerryPreInstall 函数"
 Assert-True ($hooksText -match 'Rename "\$INSTDIR\\ferry\.exe" "\$INSTDIR\\ferry\.exe\.old-\$9"') "hooks.nsh 包含占用中 ferry.exe 改名为 .old-* 的逻辑"
 Assert-True ($hooksText -match '\$\{AndIf\} \$UpdateMode <> 1') "hooks.nsh 在升级模式下保护应用数据目录 data 不被删除"
+
+# B241 回归断言：CopyFiles 失败分支不得回跳 ferry_pre_check 创建 0 字节文件，且 PATH 移除必须在确认卸载后（POSTUNINSTALL）执行
+Assert-True ($hooksText -match '(?s)ferry_pre_check:\s*\$\{IfNot\}\s*\$\{FileExists\}\s*"\$INSTDIR\\ferry\.exe"') "hooks.nsh ferry_pre_check 在 FileOpen 前先校验 ferry.exe 存在，避免新建 0 字节空文件"
+Assert-True ($hooksText -match '(?s)CopyFiles /SILENT "\$7" "\$INSTDIR\\ferry\.exe".*?Abort "无法更新 \$INSTDIR\\ferry\.exe"') "hooks.nsh CopyFiles 失败分支恢复原文件并中止，绝不落入 FileOpen ... a"
+Assert-True ($hooksText -match '(?s)!macro NSIS_HOOK_PREUNINSTALL\s*!macroend') "hooks.nsh NSIS_HOOK_PREUNINSTALL 不再提前移除用户 PATH"
+Assert-True ($hooksText -match '(?s)!macro NSIS_HOOK_POSTUNINSTALL.*?Call un\.FerryRemoveFromUserPath') "hooks.nsh 将 PATH 移除延后至卸载确认后的 NSIS_HOOK_POSTUNINSTALL"
+
+# B244 回归自检：未内置占位符必须被严格拒绝，仅合法十六进制摘要与非空体积才通过
+Assert-True (-not (Test-ValidEmbeddedAgent ([pscustomobject]@{ arch = 'amd64'; sha256 = '未内置' }))) "未内置 agent 占位符被严格拦截"
+Assert-True (-not (Test-ValidEmbeddedAgent ([pscustomobject]@{ arch = 'amd64'; sha256 = 'missing'; size = '4 MB' }))) "missing 占位符被严格拦截"
+Assert-True (-not (Test-ValidEmbeddedAgent ([pscustomobject]@{ arch = 'amd64'; sha256 = '0123456789ab'; size = '' }))) "空体积 agent 被严格拦截"
+Assert-True (Test-ValidEmbeddedAgent ([pscustomobject]@{ arch = 'amd64'; sha256 = '0123456789ab'; size = '4.2 MB' })) "有效 12 位十六进制 sha256 与非空体积通过校验"
 
 if (-not $InstallerPath) {
     $nsisDir = Join-Path $root 'desktop\src-tauri\target\release\bundle\nsis'

@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { buildReleaseMeta, generateReleaseNotes } from './release-notes.mjs';
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 function fixture(t) {
   const cwd = mkdtempSync(join(tmpdir(), 'ferry-release-notes-'));
@@ -110,4 +113,29 @@ test('release metadata captures version, notes, published time, and asset sizes'
   assert.match(meta.notes, /修复问题/);
   assert.equal(meta.assets['Ferry_1.0.2_x64-setup.exe'], Buffer.byteLength('hello-installer'));
   assert.equal(meta.assets['SHA256SUMS.txt'], 3);
+});
+
+test('CI workflows enforce least-privilege permissions, fail-fast pwsh, and clean retry_to_file', () => {
+  const releaseYml = readFileSync(join(REPO_ROOT, '.github', 'workflows', 'release.yml'), 'utf8');
+  const testYml = readFileSync(join(REPO_ROOT, '.github', 'workflows', 'test.yml'), 'utf8');
+
+  // B245: release.yml 顶层最小化为 contents: read，仅 release job 拥有 contents: write
+  const beforeJobs = releaseYml.slice(0, releaseYml.indexOf('\njobs:'));
+  assert.match(beforeJobs, /permissions:\s*\r?\n\s+contents:\s*read\b/);
+  assert.doesNotMatch(beforeJobs, /contents:\s*write\b/);
+  const writeMatches = releaseYml.match(/contents:\s*write\b/g) ?? [];
+  assert.equal(writeMatches.length, 1, 'release.yml 只允许 release job 一处声明 contents: write');
+  assert.match(releaseYml, /\n  release:\r?\n[\s\S]*?permissions:\r?\n\s+contents:\s*write\b/);
+
+  // B243: retry() 重试日志输出到 stderr，落盘 releases.json 走临时文件原子 mv，绝不把日志重定向进 JSON
+  assert.match(releaseYml, /echo "命令失败，5 秒后重试（第 \$\(\(n \+ 1\)\) 次）：\$\*" >&2/);
+  assert.doesNotMatch(releaseYml, /retry gh api[^>]*>\s*releases\.json/);
+  assert.match(releaseYml, /retry_to_file releases\.json gh api/);
+  assert.match(releaseYml, /mv -f "\$tmp" "\$out"/);
+
+  // B242: Windows pwsh 步骤开启 $PSNativeCommandUseErrorActionPreference = $true 并拆分/校验 $LASTEXITCODE
+  assert.match(testYml, /\$PSNativeCommandUseErrorActionPreference = \$true[\s\S]*test-release\.ps1/);
+  assert.match(testYml, /\$PSNativeCommandUseErrorActionPreference = \$true[\s\S]*test-installer-windows\.ps1/);
+  assert.match(releaseYml, /\$PSNativeCommandUseErrorActionPreference = \$true[\s\S]*npx vue-tsc --noEmit/);
+  assert.match(releaseYml, /\$PSNativeCommandUseErrorActionPreference = \$true[\s\S]*npm test/);
 });
