@@ -238,8 +238,45 @@ func CheckBackupDBFields(at, kind, database, host, user, authSource, container, 
 	return nil
 }
 
+// ValidateS3Prefix 校验异地对象存储前缀，拒绝路径穿越段（..）与 ASCII 控制字符（[\x00-\x1f\x7f]）。
+func ValidateS3Prefix(prefix string) error {
+	for i := 0; i < len(prefix); i++ {
+		if prefix[i] < 0x20 || prefix[i] == 0x7f {
+			return fmt.Errorf("upload.s3.prefix 包含非法控制字符：%q", prefix)
+		}
+	}
+	cleaned := strings.ReplaceAll(strings.TrimSpace(prefix), "\\", "/")
+	for _, seg := range strings.Split(cleaned, "/") {
+		if seg == ".." {
+			return fmt.Errorf("upload.s3.prefix 不能包含路径穿越段 ..：%q", prefix)
+		}
+	}
+	return nil
+}
+
+// NormalizeS3Prefix 统一规范化 S3 前缀：去除首尾空白与前导斜杠、折叠重复斜杠与 "." 段，
+// 非空时确保以单个 "/" 结尾，保证上传、列举、拉取、策略比较与远端轮换使用完全一致的对象路径。
+func NormalizeS3Prefix(prefix string) string {
+	cleaned := strings.ReplaceAll(strings.TrimSpace(prefix), "\\", "/")
+	if cleaned == "" {
+		return ""
+	}
+	var parts []string
+	for _, seg := range strings.Split(cleaned, "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		parts = append(parts, seg)
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return strings.Join(parts, "/") + "/"
+}
+
 // CheckBackupUploadFields 校验展开后的异地备份字段（供运行前展开后校验）。
-func CheckBackupUploadFields(at, endpoint, bucket, region string, recipients []string) error {
+// 可选参数 prefix 用于校验展开后的 upload.s3.prefix。
+func CheckBackupUploadFields(at, endpoint, bucket, region string, recipients []string, prefix ...string) error {
 	if !reEndpoint.MatchString(endpoint) {
 		return fmt.Errorf("%s.upload.s3.endpoint：写成 https://域名 或 http://地址:端口（当前 %q）", at, endpoint)
 	}
@@ -248,6 +285,11 @@ func CheckBackupUploadFields(at, endpoint, bucket, region string, recipients []s
 	}
 	if !reRegion.MatchString(region) {
 		return fmt.Errorf("%s.upload.s3.region 无效 %q", at, region)
+	}
+	for _, p := range prefix {
+		if err := ValidateS3Prefix(p); err != nil {
+			return fmt.Errorf("%s.%w", at, err)
+		}
 	}
 	for _, pk := range recipients {
 		if _, err := age.ParseX25519Recipient(pk); err != nil {

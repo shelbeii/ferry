@@ -71,6 +71,79 @@ backups:
 	}
 }
 
+// R45 (B115): ValidateS3Prefix / NormalizeS3Prefix 与 CheckBackupUploadFields 展开后 prefix 校验。
+func TestR45ValidateAndNormalizeS3Prefix(t *testing.T) {
+	// 1. ValidateS3Prefix 放行合法前缀（含非穿越段 foo..bar / ..hidden 与待折叠的 //）
+	for _, ok := range []string{
+		"",
+		"ferry/prod/",
+		"ferry//prod/./",
+		"/leading/slash/",
+		"foo..bar/baz",
+		"..hidden/2026",
+		"backups/中文目录",
+	} {
+		if err := ValidateS3Prefix(ok); err != nil {
+			t.Fatalf("ValidateS3Prefix(%q) unexpected error: %v", ok, err)
+		}
+	}
+
+	// 2. ValidateS3Prefix 拒绝 .. 路径穿越段与全部 ASCII 控制字符 [\x00-\x1f\x7f]
+	for _, bad := range []string{
+		"..",
+		"../escape",
+		"ferry/../escape",
+		"ferry/..",
+		`ferry\..\escape`,
+		" /../ ",
+		"ferry\nprod",
+		"ferry\rprod",
+		"ferry\x00prod",
+		"ferry\tprod",
+		"ferry\x1fprod",
+		"ferry\x7fprod",
+	} {
+		if err := ValidateS3Prefix(bad); err == nil {
+			t.Fatalf("ValidateS3Prefix(%q) expected error, got nil", bad)
+		}
+	}
+
+	// 3. NormalizeS3Prefix 与 agent/backupupload.go 语义完全一致
+	normCases := []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{"   ", ""},
+		{"/", ""},
+		{"///", ""},
+		{"./.", ""},
+		{"ferry/prod", "ferry/prod/"},
+		{"/ferry//prod/./", "ferry/prod/"},
+		{`  ferry\prod//app/ `, "ferry/prod/app/"},
+		{"ferry//prod/", "ferry/prod/"},
+	}
+	for _, tc := range normCases {
+		if got := NormalizeS3Prefix(tc.in); got != tc.want {
+			t.Fatalf("NormalizeS3Prefix(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	// 4. CheckBackupUploadFields 向后兼容 5 参，同时支持传入展开后 prefix 校验
+	if err := CheckBackupUploadFields("backups.main-db", "https://oss.example.com", "demo-backups", "cn-hangzhou", nil); err != nil {
+		t.Fatalf("5-arg valid call failed: %v", err)
+	}
+	if err := CheckBackupUploadFields("backups.main-db", "https://oss.example.com", "demo-backups", "cn-hangzhou", nil, "ferry/prod/"); err != nil {
+		t.Fatalf("6-arg valid prefix call failed: %v", err)
+	}
+	if err := CheckBackupUploadFields("backups.main-db", "https://oss.example.com", "demo-backups", "cn-hangzhou", nil, "ferry/../escape"); err == nil {
+		t.Fatal("expected CheckBackupUploadFields to reject .. prefix")
+	}
+	if err := CheckBackupUploadFields("backups.main-db", "https://oss.example.com", "demo-backups", "cn-hangzhou", nil, "ferry\x1fprod"); err == nil {
+		t.Fatal("expected CheckBackupUploadFields to reject control char prefix")
+	}
+}
+
 func TestExpandTargetIdentityExpandsVars(t *testing.T) {
 	dir := t.TempDir()
 	keyDir := filepath.Join(dir, "keys")

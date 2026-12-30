@@ -28,6 +28,7 @@ import (
 
 	"github.com/captain/ferry/internal/build"
 	"github.com/captain/ferry/internal/flock"
+	"github.com/captain/ferry/internal/logmask"
 	"github.com/captain/ferry/internal/proto"
 	"github.com/captain/ferry/internal/safe"
 	"github.com/captain/ferry/internal/zipx"
@@ -269,20 +270,59 @@ type DockerBuildOptions struct {
 	OnWait          func(lock string)
 }
 
+func dockerBuildLockName(contextDir string) string {
+	sum := sha256.Sum256([]byte(strings.ToLower(contextDir)))
+	return "docker-" + hex.EncodeToString(sum[:8])
+}
+
+func redactDockerBuildArgs(args []string) []string {
+	out := make([]string, len(args))
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--build-arg" && i+1 < len(args) {
+			out[i] = args[i]
+			i++
+			if k, _, ok := strings.Cut(args[i], "="); ok {
+				out[i] = k + "=******"
+			} else {
+				out[i] = args[i]
+			}
+			continue
+		}
+		if rest, ok := strings.CutPrefix(args[i], "--build-arg="); ok {
+			if k, _, hasEq := strings.Cut(rest, "="); hasEq {
+				out[i] = "--build-arg=" + k + "=******"
+			} else {
+				out[i] = args[i]
+			}
+			continue
+		}
+		out[i] = args[i]
+	}
+	return out
+}
+
 // BuildDockerImage 在本机执行 docker build（优先 buildx --load 保证跨架构与产物可被 docker save 读取）。
 func BuildDockerImage(ctx context.Context, opts DockerBuildOptions) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if st, err := os.Stat(opts.ContextDir); err != nil || !st.IsDir() {
 		return fmt.Errorf("构建上下文目录 %s 不存在", opts.ContextDir)
 	}
 	if opts.LockDir != "" {
-		sum := sha256.Sum256([]byte(strings.ToLower(opts.ContextDir)))
-		lockName := "docker-" + hex.EncodeToString(sum[:8])
-		unlock, err := flock.Lock(filepath.Join(opts.LockDir, lockName+".lock"), time.Hour, func() {
+		lockName := dockerBuildLockName(opts.ContextDir)
+		unlock, err := flock.LockContext(ctx, filepath.Join(opts.LockDir, lockName+".lock"), time.Hour, func() {
 			if opts.OnWait != nil {
 				opts.OnWait(lockName)
 			}
 		})
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			return fmt.Errorf("获取 Docker 构建锁失败：%w", err)
 		}
 		defer unlock()
@@ -308,10 +348,27 @@ func BuildDockerImage(ctx context.Context, opts DockerBuildOptions) error {
 		argKeys = append(argKeys, k)
 	}
 	sort.Strings(argKeys)
+	var maskCmdParts []string
 	for _, k := range argKeys {
-		args = append(args, "--build-arg", k+"="+opts.Args[k])
+		kv := k + "=" + opts.Args[k]
+		args = append(args, "--build-arg", kv)
+		maskCmdParts = append(maskCmdParts, kv)
 	}
 	args = append(args, "-t", opts.Tag, opts.ContextDir)
+
+	cmd, err := dockerCommand(ctx, opts.Env, args...)
+	if err != nil {
+		return err
+	}
+	maskCmd := ""
+	if len(maskCmdParts) > 0 {
+		// 使用 \x00 前缀避免将非敏感参数行误当作完整命令替换为 [命令已隐藏]，同时让 logmask 捕获 URL 凭据与键值密文。
+		maskCmd = "\x00" + strings.Join(maskCmdParts, "\n")
+	}
+	// 在 filterEnv 剔除 Ferry 专用环境变量之前构建脱敏器，避免经参数展开的密文绕过脱敏。
+	mask := logmask.New(maskCmd, cmd.Env, opts.Args)
+	cmd.Dir = opts.ContextDir
+	cmd.Env = filterEnv(cmd.Env, opts.OmitEnv, opts.OmitEnvPrefixes)
 
 	var logFile *os.File
 	logPath := ""
@@ -324,21 +381,20 @@ func BuildDockerImage(ctx context.Context, opts DockerBuildOptions) error {
 				return '_'
 			}, opts.App)
 			logPath = filepath.Join(opts.LogDir, fmt.Sprintf("build-%s-docker-%s.log", time.Now().Format("20060102-150405"), safeApp))
-			if f, err := os.Create(logPath); err == nil {
+			if f, err := os.OpenFile(logPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600); err == nil {
 				logFile = f
 				defer logFile.Close()
-				fmt.Fprintf(logFile, "# %s\n# 上下文：%s\n# 命令：docker %s\n\n", time.Now().Format(time.RFC3339), opts.ContextDir, strings.Join(args, " "))
+				loggedCmd := "docker " + strings.Join(redactDockerBuildArgs(args), " ")
+				fmt.Fprintf(logFile, "# %s\n# 上下文：%s\n# 命令：%s\n\n",
+					time.Now().Format(time.RFC3339),
+					mask.Text(opts.ContextDir),
+					mask.Text(loggedCmd),
+				)
 			}
 		}
 	}
 
-	cmd, err := dockerCommand(ctx, opts.Env, args...)
-	if err != nil {
-		return err
-	}
-	cmd.Dir = opts.ContextDir
-	cmd.Env = filterEnv(cmd.Env, opts.OmitEnv, opts.OmitEnvPrefixes)
-	return runStreamCommand(ctx, cmd, logFile, opts.Out, logPath, "docker build")
+	return runStreamCommand(ctx, cmd, logFile, opts.Out, logPath, "docker build", mask)
 }
 
 // PushLocalDockerImage 推送本机镜像到仓库。
@@ -347,7 +403,7 @@ func PushLocalDockerImage(ctx context.Context, imageRef string, out io.Writer) e
 	if err != nil {
 		return err
 	}
-	return runStreamCommand(ctx, cmd, nil, out, "", "docker push "+imageRef)
+	return runStreamCommand(ctx, cmd, nil, out, "", "docker push "+imageRef, logmask.New("", cmd.Env))
 }
 
 // PullLocalDockerImage 在本机按目标平台拉取镜像（用于仅配置 docker.image 且 transfer: save）。
@@ -361,7 +417,7 @@ func PullLocalDockerImage(ctx context.Context, imageRef, platform string, out io
 	if err != nil {
 		return err
 	}
-	return runStreamCommand(ctx, cmd, nil, out, "", "docker pull "+imageRef)
+	return runStreamCommand(ctx, cmd, nil, out, "", "docker pull "+imageRef, logmask.New("", cmd.Env))
 }
 
 func filterEnv(env, omit, omitPrefixes []string) []string {
@@ -388,7 +444,11 @@ func filterEnv(env, omit, omitPrefixes []string) []string {
 	return out
 }
 
-func runStreamCommand(ctx context.Context, cmd *exec.Cmd, logFile *os.File, out io.Writer, logPath, label string) error {
+func runStreamCommand(ctx context.Context, cmd *exec.Cmd, logFile *os.File, out io.Writer, logPath, label string, mask *logmask.Mask) error {
+	if mask == nil {
+		mask = logmask.New("", nil)
+	}
+	filter := mask.Lines()
 	pr, pw := io.Pipe()
 	cmd.Stdout, cmd.Stderr = pw, pw
 	var tail []string
@@ -400,7 +460,7 @@ func runStreamCommand(ctx context.Context, cmd *exec.Cmd, logFile *os.File, out 
 		sc := bufio.NewScanner(pr)
 		sc.Buffer(make([]byte, 64<<10), 4<<20)
 		for sc.Scan() {
-			line := sc.Text()
+			line := filter(sc.Text())
 			if logFile != nil {
 				fmt.Fprintln(logFile, line)
 			}
@@ -424,14 +484,15 @@ func runStreamCommand(ctx context.Context, cmd *exec.Cmd, logFile *os.File, out 
 		return ctx.Err()
 	}
 	if err != nil {
+		maskedErr := mask.Error(err)
 		hint := ""
 		if len(tail) > 0 {
 			hint = "\n" + strings.Join(tail[max(0, len(tail)-8):], "\n")
 		}
 		if logPath != "" {
-			return fmt.Errorf("%s 失败：%v（日志：%s）%s", label, err, logPath, hint)
+			return fmt.Errorf("%s 失败：%v（日志：%s）%s", label, maskedErr, logPath, hint)
 		}
-		return fmt.Errorf("%s 失败：%v%s", label, err, hint)
+		return fmt.Errorf("%s 失败：%v%s", label, maskedErr, hint)
 	}
 	return nil
 }

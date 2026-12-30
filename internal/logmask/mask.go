@@ -17,8 +17,9 @@ var (
 	sensitive    = regexp.MustCompile(`(?i)` + field + `|(?:^|_)PASS$`)
 	pair         = regexp.MustCompile(`(?i)([\w.-]*(?:` + field + `|--pass)[\w.-]*["']?[ \t]*(?:[:=][ \t]*|[ \t]+))("(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|[^\s"';,}&|]+)`)
 	auth         = regexp.MustCompile(`(?i)(\b(?:authorization\s*[:=]\s*(?:(?:bearer|basic)\s+)?|bearer\s+|basic\s+))([^\s"';,]+)`)
-	userinfo     = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.\-]*://[^\s:/@]+:)([^@\s/]+)@`)
+	userinfo     = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.\-]*://[^\s:/@]*:)([^@\s/]+)@`)
 	privateBlock = regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----|$)`)
+	pemBoundary  = regexp.MustCompile(`^-----(?:BEGIN|END) [A-Z0-9 ]+-----$`)
 )
 
 type Mask struct {
@@ -60,7 +61,7 @@ func New(cmd string, env []string, layers ...map[string]string) *Mask {
 		for _, s := range strings.Split(v, "\n") {
 			s = strings.TrimSuffix(s, "\r")
 			trimmed := strings.TrimSpace(s)
-			if len(trimmed) < 4 || trivialMaskValues[strings.ToLower(trimmed)] {
+			if len(trimmed) < 4 || trivialMaskValues[strings.ToLower(trimmed)] || pemBoundary.MatchString(trimmed) {
 				continue
 			}
 			set[s] = true
@@ -107,8 +108,8 @@ func (m *Mask) Text(s string) string {
 	if m.command != "" {
 		s = strings.ReplaceAll(s, m.command, "[命令已隐藏]")
 	}
-	s = m.known.Replace(s)
 	s = privateBlock.ReplaceAllString(s, hidden)
+	s = m.known.Replace(s)
 	s = auth.ReplaceAllString(s, "${1}"+hidden)
 	s = userinfo.ReplaceAllString(s, "${1}"+hidden+"@")
 	return pair.ReplaceAllString(s, "${1}"+hidden)

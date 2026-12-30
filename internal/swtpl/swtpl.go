@@ -272,6 +272,9 @@ func (t *Template) Validate() error {
 		if v.User == "" || (v.User == "root" && !v.Service.AllowRoot) {
 			return fmt.Errorf("%s：user 要写一个非 root 的运行用户", where)
 		}
+		if !v.Service.AllowRoot && hasPrivilegedExecPrefix(v.Service.Exec) {
+			return fmt.Errorf("%s：service.exec 不能使用 systemd 特权前缀（+、!、!!），除非显式声明 service.allowRoot: true", where)
+		}
 		for _, c := range v.Configs {
 			if c.Path == "" || (c.Apply != "" && c.Apply != "reload" && c.Apply != "restart") {
 				return fmt.Errorf("%s：configs 需要 path，apply 只能是 reload 或 restart", where)
@@ -292,6 +295,9 @@ func (t *Template) Validate() error {
 			case "", "tar.gz", "tar.xz", "tar.bz2", "tar.zst", "tar", "zip", "jar", "binary", "rpm", "deb":
 			default:
 				return fmt.Errorf("%s：package.format 只能是 tar.gz、tar.xz、tar.bz2、tar.zst、tar、zip、jar、binary、rpm、deb", where)
+			}
+			if p.Strip < 0 || p.Strip > maxPackageStrip {
+				return fmt.Errorf("%s：package.strip 必须是 0～%d 的整数：%d", where, maxPackageStrip, p.Strip)
 			}
 		}
 		for _, s := range v.Steps {
@@ -315,15 +321,27 @@ func (t *Template) Validate() error {
 		// 用到的变量都要有；随机串不能太长（AI 写错成很大的数时会一下子用掉大量内存）
 		var unknown, badRandom []string
 		walk(&v, func(s string) {
-			for _, m := range reRandom.FindAllStringSubmatch(s, -1) {
-				if n, err := strconv.Atoi(m[2]); err != nil || n < 1 || n > maxRandom {
-					badRandom = append(badRandom, m[0])
-				}
-			}
-			for _, name := range varNames(s) {
+			scanExprs(s, func(name string) {
 				if !keys[name] && !builtinVars[name] {
 					unknown = append(unknown, name)
 				}
+			}, func(raw, ns string) {
+				if n, err := strconv.Atoi(ns); err != nil || n < 1 || n > maxRandom {
+					badRandom = append(badRandom, raw)
+				}
+			})
+		})
+		walkConds(&v, func(cond string) {
+			name, ok := condVar(cond)
+			if !ok {
+				return
+			}
+			if name == "" {
+				unknown = append(unknown, strings.TrimSpace(cond))
+				return
+			}
+			if !keys[name] && !builtinVars[name] {
+				unknown = append(unknown, name)
 			}
 		})
 		if len(badRandom) > 0 {
@@ -339,7 +357,39 @@ func (t *Template) Validate() error {
 // maxRandom ${random:N} 最长多少。
 const maxRandom = 1024
 
-var reRandom = regexp.MustCompile(`\$\{(base64)?random:([^}]*)\}`)
+// maxPackageStrip package.strip 允许的最大剥离目录层数。
+const maxPackageStrip = 16
+
+// hasPrivilegedExecPrefix 检查 systemd ExecStart 首个可执行项前是否带有提权前缀（+、!、!!），
+// 包括与其它 systemd 前缀（-、@、:）组合或外层加引号的写法。
+func hasPrivilegedExecPrefix(exec string) bool {
+	s := strings.TrimSpace(exec)
+	if s == "" {
+		return false
+	}
+	scan := func(str string) bool {
+		for i := 0; i < len(str); i++ {
+			switch str[i] {
+			case '+', '!':
+				return true
+			case '-', '@', ':':
+				continue
+			default:
+				return false
+			}
+		}
+		return false
+	}
+	if scan(s) {
+		return true
+	}
+	if toks := strings.Fields(s); len(toks) > 0 {
+		if scan(strings.Trim(toks[0], "'\"")) {
+			return true
+		}
+	}
+	return false
+}
 
 var builtinVars = map[string]bool{"name": true, "dir": true, "user": true, "version": true, "java": true, "package": true, "host": true, "random": true, "base64random": true}
 
@@ -373,11 +423,26 @@ func BuiltinSource(id string) ([]byte, error) {
 	return b, nil
 }
 
-// All 内置 + 用户目录里的模板（同 ID 用户的优先）；读不了的用户模板放在 errs 里。
+func templateFilePriority(fileName, id string) int {
+	switch {
+	case fileName == id+".yaml":
+		return 3
+	case fileName == id+".yml":
+		return 2
+	case strings.HasSuffix(fileName, ".yaml"):
+		return 1
+	default:
+		return 0
+	}
+}
+
+// All 内置 + 用户目录里的模板（同 ID 用户的优先；用户目录内 .yaml 优先于 .yml）；读不了的用户模板放在 errs 里。
 func All(userDir string) (list []*Template, errs []error) {
 	byID := map[string]*Template{}
+	builtinIDs := map[string]bool{}
 	for _, t := range Builtin() {
 		byID[t.ID] = t
+		builtinIDs[t.ID] = true
 	}
 	ents, _ := os.ReadDir(userDir)
 	for _, e := range ents {
@@ -396,8 +461,14 @@ func All(userDir string) (list []*Template, errs []error) {
 			continue
 		}
 		t.File = p
-		if old, ok := byID[t.ID]; ok && old.Builtin {
+		if builtinIDs[t.ID] {
 			t.Overrides = true
+		}
+		if old, ok := byID[t.ID]; ok && !old.Builtin {
+			if templateFilePriority(e.Name(), t.ID) > templateFilePriority(filepath.Base(old.File), t.ID) {
+				byID[t.ID] = t
+			}
+			continue
 		}
 		byID[t.ID] = t
 	}
@@ -435,7 +506,7 @@ func Find(userDir, id string) (*Template, error) {
 	return nil, fmt.Errorf("没有模板 %q", id)
 }
 
-// Save 把模板存进用户目录（文件名 <id>.yaml）。
+// Save 把模板存进用户目录（文件名 <id>.yaml），并清理同 ID 残留的 <id>.yml。
 func Save(userDir string, content []byte) (*Template, error) {
 	t, err := Parse(content)
 	if err != nil {
@@ -448,22 +519,36 @@ func Save(userDir string, content []byte) (*Template, error) {
 	if err := os.WriteFile(p, content, 0o644); err != nil {
 		return nil, err
 	}
+	legacy := filepath.Join(userDir, t.ID+".yml")
+	if err := os.Remove(legacy); err != nil && !os.IsNotExist(err) {
+		return nil, fmt.Errorf("已写入 %s，但清理旧文件 %s 失败：%w", filepath.Base(p), filepath.Base(legacy), err)
+	}
 	t.File = p
 	return t, nil
 }
 
-// Delete 删除用户模板（内置的删不了）。
+// Delete 删除用户模板（内置的删不了）；若 .yaml 与 .yml 并存则一并删除。
 func Delete(userDir, id string) error {
 	if !reID.MatchString(id) {
 		return fmt.Errorf("模板 ID 不合法：%q", id)
 	}
+	removed := false
+	var removeErr error
 	for _, ext := range []string{".yaml", ".yml"} {
 		p := filepath.Join(userDir, id+ext)
-		if _, err := os.Stat(p); err == nil {
-			return os.Remove(p)
+		if err := os.Remove(p); err == nil {
+			removed = true
+		} else if !os.IsNotExist(err) && removeErr == nil {
+			removeErr = err
 		}
 	}
-	return fmt.Errorf("没有自己的模板 %s（内置模板不能删除）", id)
+	if removeErr != nil {
+		return removeErr
+	}
+	if !removed {
+		return fmt.Errorf("没有自己的模板 %s（内置模板不能删除）", id)
+	}
+	return nil
 }
 
 // ---------------------------------------------------------------- 选变体
@@ -524,31 +609,82 @@ func (t *Template) Pick(os OS, arch string, want int) (int, error) {
 // Vars 渲染用的变量。
 type Vars map[string]string
 
-var reVar = regexp.MustCompile(`\$\{([^{}]+)\}`)
-
-// varNames 字符串里用到的变量名。
+// varNames 字符串里用到的变量名（与 Expand 同源的配对花括号解析，完整提取嵌套三元的外层条件与分支变量）。
 func varNames(s string) []string {
 	var out []string
-	s = strings.ReplaceAll(s, "$${", escaped)
-	for _, m := range reVar.FindAllStringSubmatch(s, -1) {
-		e := m[1]
-		if strings.HasPrefix(e, "random:") || strings.HasPrefix(e, "base64random:") {
+	scanExprs(s, func(name string) {
+		out = append(out, name)
+	}, nil)
+	return out
+}
+
+func scanExprs(s string, onVar func(string), onRandom func(raw, nStr string)) {
+	scanExprsDepth(s, onVar, onRandom, 0)
+}
+
+func scanExprsDepth(s string, onVar func(string), onRandom func(raw, nStr string), depth int) {
+	if depth > maxExpandDepth {
+		return
+	}
+	for i := 0; i < len(s); {
+		if i+2 < len(s) && s[i] == '$' && s[i+1] == '$' && s[i+2] == '{' {
+			i += 3
 			continue
 		}
-		name := e
-		if i := strings.IndexAny(e, "?+"); i >= 0 {
-			name = e[:i]
+		if i+1 < len(s) && s[i] == '$' && s[i+1] == '{' {
+			end := findBalancedBrace(s, i+2)
+			if end < 0 {
+				i += 2
+				continue
+			}
+			e := s[i+2 : end]
+			raw := s[i : end+1]
+			scanOneExpr(e, raw, onVar, onRandom, depth+1)
+			i = end + 1
+			continue
 		}
-		out = append(out, strings.TrimSpace(name))
+		next := strings.IndexByte(s[i+1:], '$')
+		if next < 0 {
+			return
+		}
+		i += 1 + next
 	}
-	return out
+}
+
+func scanOneExpr(e, raw string, onVar func(string), onRandom func(raw, nStr string), depth int) {
+	if strings.HasPrefix(e, "random:") || strings.HasPrefix(e, "base64random:") {
+		if onRandom != nil {
+			_, ns, _ := strings.Cut(e, ":")
+			onRandom(raw, ns)
+		}
+		return
+	}
+	if i := indexTopLevel(e, '?'); i >= 0 {
+		if onVar != nil {
+			onVar(strings.TrimSpace(e[:i]))
+		}
+		rest := e[i+1:]
+		if pipe := indexTopLevel(rest, '|'); pipe >= 0 {
+			scanExprsDepth(rest[:pipe], onVar, onRandom, depth)
+			scanExprsDepth(rest[pipe+1:], onVar, onRandom, depth)
+		} else {
+			scanExprsDepth(rest, onVar, onRandom, depth)
+		}
+		return
+	}
+	if i := indexTopLevel(e, '+'); i >= 0 {
+		if onVar != nil {
+			onVar(strings.TrimSpace(e[:i]))
+		}
+		return
+	}
+	if onVar != nil {
+		onVar(strings.TrimSpace(e))
+	}
 }
 
 // Truthy bool 参数的值算不算「是」。
 func Truthy(v string) bool { return v == "true" || v == "1" || v == "yes" }
-
-// escaped $${…} 在占位期间换成的字符（渲染完再换回 ${）
-const escaped = "\x00ESC{"
 
 // Expand 把 ${…} 换成值。支持嵌套三元（${public?…${password}…|}）与 $${…} 字面量转义，
 // 代入的变量值本身不再二次展开，避免含 ${...} 或 | / } 的合法密码被破坏。
@@ -688,13 +824,22 @@ func (vs Vars) evalExprInto(b *strings.Builder, e, raw string, depth int) error 
 		if pipe := indexTopLevel(rest, '|'); pipe >= 0 {
 			yes, no = rest[:pipe], rest[pipe+1:]
 		}
-		if Truthy(vs[cond]) {
+		v, ok := vs[cond]
+		if !ok {
+			return fmt.Errorf("没有变量 %s", raw)
+		}
+		if Truthy(v) {
 			return vs.expandInto(b, yes, depth)
 		}
 		return vs.expandInto(b, no, depth)
 	}
 	if i := indexTopLevel(e, '+'); i >= 0 {
-		a, err1 := strconv.Atoi(vs[strings.TrimSpace(e[:i])])
+		name := strings.TrimSpace(e[:i])
+		val, ok := vs[name]
+		if !ok {
+			return fmt.Errorf("没有变量 %s", raw)
+		}
+		a, err1 := strconv.Atoi(val)
 		bVal, err2 := strconv.Atoi(strings.TrimSpace(e[i+1:]))
 		if err1 != nil || err2 != nil {
 			return fmt.Errorf("%s 不是数字", raw)
@@ -709,16 +854,28 @@ func (vs Vars) evalExprInto(b *strings.Builder, e, raw string, depth int) error 
 	return appendVal(v)
 }
 
-// Cond if 条件：参数名（为 true 时）或 !参数名（为 false 时）；空 = 总是。
-func (vs Vars) Cond(c string) bool {
+// condVar 解析 File.If / Step.If 中的条件变量名（支持 "flag" 与 "!flag"）；空条件返回 ok=false。
+func condVar(c string) (string, bool) {
 	c = strings.TrimSpace(c)
 	if c == "" {
+		return "", false
+	}
+	if n, neg := strings.CutPrefix(c, "!"); neg {
+		return strings.TrimSpace(n), true
+	}
+	return c, true
+}
+
+// Cond if 条件：参数名（为 true 时）或 !参数名（为 false 时）；空 = 总是。
+func (vs Vars) Cond(c string) bool {
+	name, ok := condVar(c)
+	if !ok {
 		return true
 	}
-	if n, ok := strings.CutPrefix(c, "!"); ok {
-		return !Truthy(vs[strings.TrimSpace(n)])
+	if strings.HasPrefix(strings.TrimSpace(c), "!") {
+		return !Truthy(vs[name])
 	}
-	return Truthy(vs[c])
+	return Truthy(vs[name])
 }
 
 // RandomString 随机字母数字串（避开容易看错的 0O1lI）。
@@ -768,8 +925,27 @@ func walk(v *Variant, fn func(string)) {
 	for _, s := range append(append([]string{}, v.Logs...), v.Notes...) {
 		fn(s)
 	}
+	for _, c := range v.Configs {
+		fn(c.Path)
+	}
+	if h := v.Hosting; h != nil {
+		fn(h.Binary)
+		fn(h.Config)
+		fn(h.Prefix)
+		fn(h.Sites)
+	}
 	if v.System != nil {
 		fn(v.System.Require)
+	}
+}
+
+// walkConds 对变体里每个 File.If / Step.If 条件表达式调用 fn。
+func walkConds(v *Variant, fn func(string)) {
+	for _, f := range v.Files {
+		fn(f.If)
+	}
+	for _, s := range v.Steps {
+		fn(s.If)
 	}
 }
 

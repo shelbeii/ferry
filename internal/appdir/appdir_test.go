@@ -217,6 +217,60 @@ func TestMove(t *testing.T) {
 	}
 }
 
+func TestB162MoveAbortsOnTargetConflictWithoutDeletingSource(t *testing.T) {
+	home := sandbox(t)
+	from := filepath.Join(home, "from")
+	to := filepath.Join(home, "to")
+	if err := os.MkdirAll(filepath.Join(from, "keys"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(from, "projects", "demo"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(to, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(from, "settings.json"), []byte(`{"active":true}`), 0o600)
+	os.WriteFile(filepath.Join(from, "keys", "id_ed25519"), []byte("ACTIVE-KEY"), 0o600)
+	os.WriteFile(filepath.Join(from, "projects", "demo", "local.json"), []byte(`{"vars":{"x":"new"}}`), 0o600)
+	// 目标目录已有同名旧 settings.json
+	os.WriteFile(filepath.Join(to, "settings.json"), []byte(`{"active":false}`), 0o600)
+
+	err := Move(from, to)
+	if err == nil || !strings.Contains(err.Error(), "settings.json") {
+		t.Fatalf("目标存在同名文件时 Move 必须报错中止，实际：%v", err)
+	}
+	// 所有源数据必须完整保留
+	for rel, want := range map[string]string{
+		"settings.json":            `{"active":true}`,
+		"keys/id_ed25519":          "ACTIVE-KEY",
+		"projects/demo/local.json": `{"vars":{"x":"new"}}`,
+	} {
+		got, rerr := os.ReadFile(filepath.Join(from, filepath.FromSlash(rel)))
+		if rerr != nil || string(got) != want {
+			t.Fatalf("冲突中止后源文件 %s 不得被删改：err=%v got=%q", rel, rerr, string(got))
+		}
+	}
+	// 目标旧文件不得被覆盖，且非冲突文件也不应半途复制到目标
+	if got, _ := os.ReadFile(filepath.Join(to, "settings.json")); string(got) != `{"active":false}` {
+		t.Fatalf("目标原有文件不应被修改：%q", string(got))
+	}
+	if _, err := os.Stat(filepath.Join(to, "keys", "id_ed25519")); !os.IsNotExist(err) {
+		t.Fatalf("预检冲突中止后不应向目标复制残缺副本：%v", err)
+	}
+
+	// 目录 vs 同名文件冲突同样必须中止并保留源数据
+	toDirConflict := filepath.Join(home, "to-dir-conflict")
+	os.MkdirAll(toDirConflict, 0o700)
+	os.WriteFile(filepath.Join(toDirConflict, "keys"), []byte("not-a-dir"), 0o600)
+	if err := Move(from, toDirConflict); err == nil || !strings.Contains(err.Error(), "keys") {
+		t.Fatalf("目录与目标同名文件冲突时 Move 必须报错中止，实际：%v", err)
+	}
+	if got, rerr := os.ReadFile(filepath.Join(from, "keys", "id_ed25519")); rerr != nil || string(got) != "ACTIVE-KEY" {
+		t.Fatalf("目录冲突中止后源私钥必须完好：%v %q", rerr, string(got))
+	}
+}
+
 // 配置文件移动后，项目目录跟着改名；新位置已有项目目录时合并
 func TestMoveProject(t *testing.T) {
 	t.Setenv("FERRY_HOME", t.TempDir())

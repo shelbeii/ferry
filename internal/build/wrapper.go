@@ -14,12 +14,14 @@ func normalizeWrapperCommand(command, workdir, shell, goos string) string {
 		return command
 	}
 	dialect := shellDialect(shell, goos)
+	multiLineCmd := dialect == "cmd" && isMultiLineCmd(command)
 	var b strings.Builder
 	b.Grow(len(command) + 16)
 
 	i := 0
 	n := len(command)
 	atCmdStart := true
+	precededByCall := false
 	inSingle, inDouble := false, false
 
 	for i < n {
@@ -43,9 +45,22 @@ func normalizeWrapperCommand(command, workdir, shell, goos string) string {
 			i++
 			continue
 		}
-		if c == '\'' {
+		if dialect == "cmd" && c == '^' && i+1 < n {
+			b.WriteByte(c)
+			i++
+			if command[i] == '\r' && i+1 < n && command[i+1] == '\n' {
+				b.WriteString("\r\n")
+				i += 2
+			} else {
+				b.WriteByte(command[i])
+				i++
+			}
+			continue
+		}
+		if c == '\'' && dialect != "cmd" {
 			inSingle = true
 			atCmdStart = false
+			precededByCall = false
 			b.WriteByte(c)
 			i++
 			continue
@@ -53,21 +68,24 @@ func normalizeWrapperCommand(command, workdir, shell, goos string) string {
 		if c == '"' {
 			inDouble = true
 			atCmdStart = false
+			precededByCall = false
 			b.WriteByte(c)
 			i++
 			continue
 		}
-		// 命令分隔符：&&、||、;、|
+		// 命令分隔符：&&、||、;、|、&（cmd 下排除 >& / <& 重定向）
 		if (c == '&' && i+1 < n && command[i+1] == '&') || (c == '|' && i+1 < n && command[i+1] == '|') {
 			b.WriteString(command[i : i+2])
 			i += 2
 			atCmdStart = true
+			precededByCall = false
 			continue
 		}
-		if c == ';' || c == '|' || c == '\n' {
+		if c == ';' || c == '|' || c == '\n' || (dialect == "cmd" && c == '&' && (i == 0 || (command[i-1] != '>' && command[i-1] != '<'))) {
 			b.WriteByte(c)
 			i++
 			atCmdStart = true
+			precededByCall = false
 			continue
 		}
 		if !atCmdStart {
@@ -81,27 +99,46 @@ func normalizeWrapperCommand(command, workdir, shell, goos string) string {
 			i++
 			continue
 		}
+		if dialect == "cmd" && (c == '@' || c == '(') {
+			b.WriteByte(c)
+			i++
+			continue
+		}
 		// 读取命令首 token（到空白或分隔符）
 		start := i
 		for i < n {
 			ch := command[i]
-			if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == ';' || ch == '|' || ch == '&' || ch == '\'' || ch == '"' {
+			if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == ';' || ch == '|' || ch == '&' || ch == '"' || (dialect != "cmd" && ch == '\'') || (dialect == "cmd" && (ch == '(' || ch == ')')) {
 				break
 			}
 			i++
 		}
 		tok := command[start:i]
+		if tok == "" {
+			b.WriteByte(command[i])
+			i++
+			atCmdStart = false
+			precededByCall = false
+			continue
+		}
 		// POSIX 下支持前置环境变量赋值（如 JAVA_HOME=/jdk mvnw package）
 		if dialect == "posix" && isPosixEnvAssign(tok) {
 			b.WriteString(tok)
 			continue
 		}
-		if repl, ok := resolveWrapperToken(tok, workdir, dialect, goos); ok {
+		// cmd 下已显式写 call 时保留 call 并继续规范化紧随其后的 wrapper（且不重复补 call）
+		if dialect == "cmd" && strings.EqualFold(tok, "call") {
+			b.WriteString(tok)
+			precededByCall = true
+			continue
+		}
+		if repl, ok := resolveWrapperToken(tok, workdir, dialect, goos, multiLineCmd && !precededByCall); ok {
 			b.WriteString(repl)
 		} else {
 			b.WriteString(tok)
 		}
 		atCmdStart = false
+		precededByCall = false
 	}
 	return b.String()
 }
@@ -139,7 +176,7 @@ func isPosixEnvAssign(tok string) bool {
 	return true
 }
 
-func resolveWrapperToken(tok, workdir, dialect, goos string) (string, bool) {
+func resolveWrapperToken(tok, workdir, dialect, goos string, useCmdCall bool) (string, bool) {
 	base, winExt, ok := matchWrapper(tok)
 	if !ok {
 		return "", false
@@ -161,6 +198,9 @@ func resolveWrapperToken(tok, workdir, dialect, goos string) (string, bool) {
 		return "./" + base, true
 	case "cmd":
 		if hasWin {
+			if useCmdCall {
+				return "call " + winFile, true
+			}
 			return winFile, true
 		}
 		return "", false

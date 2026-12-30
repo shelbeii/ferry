@@ -240,25 +240,27 @@ func (r *Runner) Run(s *Step) (time.Time, error) {
 	effectiveCmd := normalizeWrapperCommand(s.Command, s.Workdir, s.Shell, runtime.GOOS)
 
 	WaitHydrateEnv()
-	cmd, cleanScript := shellCommand(s.Shell, effectiveCmd)
-	if cleanScript != nil {
-		defer cleanScript()
-	}
-	cmd.Dir = s.Workdir
-	cmd.Env = append(append(os.Environ(), r.Env...), s.Env...)
+	rawEnv := append(append(os.Environ(), r.Env...), s.Env...)
 	// 配置展开可能已引用稍后要从子进程环境中排除的值。
-	mask := logmask.New(effectiveCmd, cmd.Env, s.layers...)
+	mask := logmask.New(effectiveCmd, rawEnv, s.layers...)
+	cmdEnv := rawEnv
 	if len(r.OmitEnv) > 0 || len(r.OmitEnvPrefixes) > 0 {
-		env := cmd.Env[:0]
-		for _, kv := range cmd.Env {
+		env := make([]string, 0, len(rawEnv))
+		for _, kv := range rawEnv {
 			key, _, _ := strings.Cut(kv, "=")
 			key = strings.ToUpper(key)
 			if !slices.Contains(r.OmitEnv, key) && !slices.ContainsFunc(r.OmitEnvPrefixes, func(prefix string) bool { return strings.HasPrefix(key, prefix) }) {
 				env = append(env, kv)
 			}
 		}
-		cmd.Env = env
+		cmdEnv = env
 	}
+	cmd, cleanScript := shellCommand(s.Shell, effectiveCmd, s.Workdir, cmdEnv)
+	if cleanScript != nil {
+		defer cleanScript()
+	}
+	cmd.Dir = s.Workdir
+	cmd.Env = cmdEnv
 	filter := mask.Lines()
 	fmt.Fprintf(logFile, "# %s\n# 构建：%s\n# 目录：%s\n\n", start.Format(time.RFC3339), s.Name, mask.Text(s.Workdir))
 	pr, pw := io.Pipe()
@@ -336,16 +338,16 @@ func (e *Error) Error() string {
 	return fmt.Sprintf("构建 %s 失败：%v（日志：%s）", e.Step.Name, e.Err, e.Log)
 }
 
-func shellCommand(shell, command string) (*exec.Cmd, func()) {
+func shellCommand(shell, command, workdir string, env []string) (*exec.Cmd, func()) {
 	switch strings.ToLower(shell) {
 	case "bash", "sh", "zsh":
 		return exec.Command(shell, "-c", command), nil
 	case "powershell", "pwsh":
 		return exec.Command(shell, "-NoProfile", "-NonInteractive", "-Command", command), nil
 	case "cmd":
-		return cmdExe(command)
+		return cmdExe(command, workdir, env)
 	case "":
-		return defaultShell(command)
+		return defaultShell(command, workdir, env)
 	}
 	return exec.Command(shell, "-c", command), nil
 }

@@ -6,12 +6,16 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/binary"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
+	"github.com/captain/ferry/internal/swtpl"
 	"github.com/klauspost/compress/zstd"
 )
 
@@ -179,5 +183,106 @@ func TestInspectArchiveDeepDetection(t *testing.T) {
 	hasWrongStrip, err := ArchiveHasPath(context.Background(), nested, "tar.zst", 0, "bin/mytool")
 	if err != nil || hasWrongStrip {
 		t.Fatalf("strip=0 时不应包含 bin/mytool：%v %v", hasWrongStrip, err)
+	}
+}
+
+func TestNegativeStripNeverPanics(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. ZIP
+	zipPath := filepath.Join(dir, "app-1.0.zip")
+	zf, err := os.Create(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(zf)
+	w, err := zw.Create("app/bin/app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := zf.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. tar.gz
+	tgzPath := filepath.Join(dir, "app-1.0.tar.gz")
+	if err := os.WriteFile(tgzPath, makeTestTarGz(t, map[string]string{"app/bin/app": "x"}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. tar.xz (文件头即可)
+	txzPath := filepath.Join(dir, "app-1.0.tar.xz")
+	if err := os.WriteFile(txzPath, []byte{0xFD, '7', 'z', 'X', 'Z', 0}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		file, format string
+	}{
+		{zipPath, "zip"},
+		{tgzPath, "tar.gz"},
+		{txzPath, "tar.xz"},
+	} {
+		for _, badStrip := range []int{-1, -100} {
+			if err := Check(tc.file, tc.format, badStrip, "bin/app"); err == nil {
+				t.Fatalf("Check(%s, strip=%d) 应返回错误而非放行", tc.format, badStrip)
+			}
+			if err := Check(tc.file, tc.format, badStrip, ""); err == nil {
+				t.Fatalf("Check(%s, strip=%d, check=\"\") 应返回错误", tc.format, badStrip)
+			}
+			if has, err := ArchiveHasPath(context.Background(), tc.file, tc.format, badStrip, "bin/app"); err == nil || has {
+				t.Fatalf("ArchiveHasPath(%s, strip=%d) 应返回错误，实际 has=%v err=%v", tc.format, badStrip, has, err)
+			}
+		}
+	}
+
+	// InspectArchive 约定 strip < 0 使用自动推荐层数，不应越界 panic
+	prev, err := InspectArchive(context.Background(), zipPath, "zip", -5)
+	if err != nil || prev.Strip != 1 || prev.RecommendedStrip != 1 {
+		t.Fatalf("InspectArchive(strip=-5) 异常：%+v err=%v", prev, err)
+	}
+
+	// Import 命中带负 strip 的模板时返回错误而非 panic
+	badTpl := []*swtpl.Template{{
+		ID: "badapp",
+		Variants: []swtpl.Variant{{
+			Package: &swtpl.Package{
+				File:   "app-${version}.zip",
+				Format: "zip",
+				Strip:  -1,
+				Check:  "bin/app",
+			},
+		}},
+	}}
+	if _, err := Import(zipPath, t.TempDir(), badTpl); err == nil {
+		t.Fatal("Import 遇到负数 strip 模板时应返回错误")
+	}
+
+	// Download 遇到负数 strip 时应在发起网络下载前快速失败
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	_, err = Download(context.Background(), Sources{}, "badapp", &swtpl.Package{
+		URL:    srv.URL + "/app-${version}.tar.gz",
+		File:   "app-${version}.tar.gz",
+		Format: "tar.gz",
+		Strip:  -1,
+		Check:  "bin/app",
+	}, "1.0", t.TempDir(), nil)
+	if err == nil {
+		t.Fatal("Download 遇到负数 strip 时应返回错误")
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("负数 strip 应在发请求前拒绝，实际发起了 %d 次请求", hits.Load())
 	}
 }

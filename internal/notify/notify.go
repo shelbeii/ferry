@@ -422,8 +422,14 @@ func EnvTargets(getenv func(string) string) ([]Target, error) {
 	return out, nil
 }
 
+func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
 // Client 发送用的 HTTP 客户端（测试时换掉）。
-var Client = &http.Client{Timeout: 10 * time.Second}
+// 禁用自动重定向：防止 301/302 把 POST 降级为 GET 静默丢告警，也防止 307/308 把签名头与正文跨站转发。
+var Client = &http.Client{
+	Timeout:       10 * time.Second,
+	CheckRedirect: noRedirect,
+}
 
 // RetryDelays 瞬时网络错误或 429/5xx 时的重试退避间隔（测试可置零加速）。
 var RetryDelays = []time.Duration{250 * time.Millisecond, 750 * time.Millisecond}
@@ -556,7 +562,15 @@ func sendHTTPOnce(ctx context.Context, rawURL, kind string, payload []byte, head
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
-	resp, err := Client.Do(req)
+	cl := Client
+	if cl == nil {
+		cl = &http.Client{Timeout: 10 * time.Second, CheckRedirect: noRedirect}
+	} else if cl.CheckRedirect == nil {
+		cp := *cl
+		cp.CheckRedirect = noRedirect
+		cl = &cp
+	}
+	resp, err := cl.Do(req)
 	if err != nil {
 		var ue *url.Error
 		if errors.As(err, &ue) {
@@ -566,6 +580,9 @@ func sendHTTPOnce(ctx context.Context, rawURL, kind string, payload []byte, head
 	}
 	defer resp.Body.Close()
 	rb, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if resp.StatusCode/100 == 3 {
+		return false, fmt.Errorf("接口返回重定向 %d（不支持自动跳转，请直接填写最终的 https:// 回调地址）", resp.StatusCode)
+	}
 	if resp.StatusCode/100 != 2 {
 		isTransient := resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
 		return isTransient, fmt.Errorf("接口返回 %d：%s", resp.StatusCode, cut(oneLine(string(rb)), 200))

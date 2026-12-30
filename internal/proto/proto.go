@@ -1068,6 +1068,8 @@ type LogTail struct {
 	Text LogText `json:"text"`
 	// Follow 持续输出时 ferry 接着运行的命令（从读到的地方之后接着看，不重复也不漏）；空 = 不用接着看
 	Follow string `json:"follow,omitempty"`
+	// FollowOffset 已有普通应用日志在初次读取后的字节偏移（1-based，供引擎安全追踪循环从断点继续读取）
+	FollowOffset int64 `json:"followOffset,omitempty"`
 	// Path 日志文件在服务器上的完整路径
 	Path string `json:"path,omitempty"`
 	// Stream 这里没有读（diagLogs 不在应用目录下、要持续看的文件有通配符或还不存在）：由 ferry 直接 tail Path
@@ -1265,7 +1267,8 @@ type SoftwarePlan struct {
 
 	Exec        string            `json:"exec"`
 	Workdir     string            `json:"workdir,omitempty"`
-	Env         map[string]string `json:"env,omitempty"` // 写进只有 root 能读的文件
+	Env         map[string]string `json:"env,omitempty"`    // 写进只有 root 能读的文件
+	EnvRaw      bool              `json:"envRaw,omitempty"` // Env 均为未转义原始值，由 agent 统一按 systemd EnvironmentFile 规范编码
 	ServiceType string            `json:"serviceType,omitempty"`
 	AllowRoot   bool              `json:"allowRoot,omitempty"`
 	KeepOnFail  bool              `json:"keepOnFail,omitempty"`
@@ -1318,6 +1321,7 @@ type PlanPackage struct {
 type SwCheckSpec struct {
 	Dir          string       `json:"dir,omitempty"`
 	User         string       `json:"user,omitempty"`
+	AllowRoot    bool         `json:"allowRoot,omitempty"`
 	Java         int          `json:"java,omitempty"`    // 要的 JDK 大版本
 	JavaDir      string       `json:"javaDir,omitempty"` // 放 JDK 的目录（JDK 装在它下面以版本命名的文件夹里；空 = Ferry 的公共目录）
 	PackageSHA   string       `json:"packageSha,omitempty"`

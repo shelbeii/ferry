@@ -203,6 +203,8 @@ func (f *File) normalize(setupTarget string) error {
 		}
 		if t.Host == "" {
 			bad("%s：host 不能为空", where)
+		} else if err := validateHost(t.Host); err != nil {
+			bad("%s：%v", where, err)
 		}
 		if t.Port == 0 {
 			t.Port = 22
@@ -1200,16 +1202,10 @@ func checkZD(z *ZeroDowntime, where string, bad func(string, ...any)) {
 		}
 	}
 	if z.Listen != "" {
-		host, port := z.Listen, ""
-		if i := strings.LastIndexByte(host, ':'); i >= 0 {
-			host, port = host[:i], host[i+1:]
-		} else {
-			host, port = "", host
-		}
-		n, err := strconv.Atoi(port)
+		n, ok := parseZDListen(z.Listen)
 		switch {
-		case err != nil || n <= 0 || n > 65535 || strings.ContainsAny(host, " ;"):
-			bad("%s.listen 写端口或 地址:端口，如 8080、0.0.0.0:8080（当前 %q）", at, z.Listen)
+		case !ok:
+			bad("%s.listen 写端口或 地址:端口，如 8080、0.0.0.0:8080、[::1]:8080（当前 %q）", at, z.Listen)
 		case n == z.Ports[0] || n == z.Ports[1]:
 			bad("%s.listen 不能和 ports 里的端口一样：nginx 监听 %d，程序轮流用 ports 里的两个", at, n)
 		}
@@ -1222,6 +1218,49 @@ func checkZD(z *ZeroDowntime, where string, bad func(string, ...any)) {
 	} else if z.Drain != nil && *z.Drain > 0 && z.Drain.Std() < time.Second {
 		bad("%s.drain 写 0 或至少 1s（不支持毫秒，当前 %s）", at, z.Drain.Std())
 	}
+}
+
+// parseZDListen 严格校验 zeroDowntime.listen（nginx `listen %s;`）：
+// 仅允许纯端口（1..65535），或 `*` / `localhost` / IPv4 / 方括号 IPv6 + `:端口`，
+// 拒绝任何空白、换行、控制字符、分号或花括号等可能破坏 nginx.conf 的字符。
+func parseZDListen(listen string) (int, bool) {
+	if listen == "" {
+		return 0, false
+	}
+	for _, r := range listen {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || r < 0x20 || r == 0x7f || strings.ContainsRune(";{}#\"'\\", r) {
+			return 0, false
+		}
+	}
+	host, portStr := "", listen
+	if i := strings.LastIndexByte(listen, ':'); i >= 0 {
+		host, portStr = listen[:i], listen[i+1:]
+		if host == "" {
+			return 0, false
+		}
+		switch {
+		case host == "*" || host == "localhost":
+		case strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]"):
+			inner := host[1 : len(host)-1]
+			ip := net.ParseIP(inner)
+			if ip == nil || ip.To4() != nil {
+				return 0, false
+			}
+		default:
+			if strings.Contains(host, ":") {
+				return 0, false
+			}
+			ip := net.ParseIP(host)
+			if ip == nil || ip.To4() == nil {
+				return 0, false
+			}
+		}
+	}
+	n, err := strconv.Atoi(portStr)
+	if err != nil || n <= 0 || n > 65535 || strconv.Itoa(n) != portStr {
+		return 0, false
+	}
+	return n, true
 }
 
 // jdkMajor 完整版本的大版本：25.0.4.1+1 → 25。

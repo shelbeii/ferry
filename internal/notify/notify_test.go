@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -229,5 +230,88 @@ func TestMultiTargetMarkdown(t *testing.T) {
 	// 失败明细应排在成功列表之前，避免 4KB 截断丢失错误原因
 	if strings.Index(pmd, "❌ s2") > strings.Index(pmd, "✅ 成功") {
 		t.Errorf("失败明细应优先展示：\n%s", pmd)
+	}
+}
+
+func TestSendDisablesRedirects(t *testing.T) {
+	if Client.CheckRedirect == nil {
+		t.Fatal("默认 notify.Client 必须禁用自动重定向")
+	}
+	oldClient, oldDelays := Client, RetryDelays
+	RetryDelays = []time.Duration{0, 0}
+	t.Cleanup(func() { Client, RetryDelays = oldClient, oldDelays })
+
+	var targetHits atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "<html>ok</html>")
+	}))
+	t.Cleanup(target.Close)
+
+	var statusCode atomic.Int32
+	var redirHits atomic.Int32
+	redir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirHits.Add(1)
+		w.Header().Set("Location", target.URL+"/land?access_token=TOPSECRET")
+		w.WriteHeader(int(statusCode.Load()))
+		_, _ = io.WriteString(w, `<a href="`+target.URL+`/land?access_token=TOPSECRET">Redirect</a>`)
+	}))
+	t.Cleanup(redir.Close)
+
+	ev := sample(false)
+	cases := []struct {
+		code int
+		kind string
+		sign string
+	}{
+		{http.StatusMovedPermanently, "webhook", "hmac-secret"},
+		{http.StatusFound, "wecom", ""},
+		{http.StatusSeeOther, "dingtalk", "SEC"},
+		{http.StatusTemporaryRedirect, "webhook", "hmac-secret"},
+		{http.StatusPermanentRedirect, "slack", ""},
+		{http.StatusTemporaryRedirect, "feishu", "SEC"},
+		{http.StatusFound, "telegram", "-100999"},
+	}
+	for _, c := range cases {
+		statusCode.Store(int32(c.code))
+		redirHits.Store(0)
+		targetHits.Store(0)
+		err := Send(context.Background(), Target{
+			Channel: settings.NotifyChannel{Kind: c.kind},
+			URL:     redir.URL + "/hook?access_token=TOPSECRET",
+			Sign:    c.sign,
+		}, ev)
+		if err == nil {
+			t.Fatalf("status=%d kind=%s：遇到重定向必须报错而非静默成功", c.code, c.kind)
+		}
+		if !strings.Contains(err.Error(), "重定向") || !strings.Contains(err.Error(), "https://") {
+			t.Fatalf("status=%d kind=%s：错误信息应说明重定向并提示填写最终地址：%v", c.code, c.kind, err)
+		}
+		if strings.Contains(err.Error(), "TOPSECRET") {
+			t.Fatalf("status=%d kind=%s：错误信息不得泄露令牌：%v", c.code, c.kind, err)
+		}
+		if got := targetHits.Load(); got != 0 {
+			t.Fatalf("status=%d kind=%s：重定向目标收到了 %d 次请求，期望 0 次", c.code, c.kind, got)
+		}
+		if got := redirHits.Load(); got != 1 {
+			t.Fatalf("status=%d kind=%s：3xx 不应重试，期望请求 1 次，实际 %d 次", c.code, c.kind, got)
+		}
+	}
+
+	// 即便外部替换了一个未设置 CheckRedirect 的 Client，也不应跟随重定向且不修改外部对象
+	custom := &http.Client{Timeout: 5 * time.Second}
+	Client = custom
+	statusCode.Store(http.StatusTemporaryRedirect)
+	targetHits.Store(0)
+	if err := Send(context.Background(), Target{
+		Channel: settings.NotifyChannel{Kind: "webhook"},
+		URL:     redir.URL + "/hook",
+		Sign:    "hmac-secret",
+	}, ev); err == nil || targetHits.Load() != 0 {
+		t.Fatalf("自定义未设 CheckRedirect 的 Client 也不应跟随重定向：err=%v targetHits=%d", err, targetHits.Load())
+	}
+	if custom.CheckRedirect != nil {
+		t.Fatal("sendHTTPOnce 不应修改调用方传入的 Client.CheckRedirect")
 	}
 }

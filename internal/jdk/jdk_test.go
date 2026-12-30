@@ -242,3 +242,103 @@ func TestDownloadVersion(t *testing.T) {
 		}
 	}
 }
+
+func makePaddedJDK(t *testing.T, extraTrailingZeros int) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gw)
+	top := "jdk-17.0.13+11/"
+	add := func(name, body string, mode int64) {
+		if err := tw.WriteHeader(&tar.Header{Name: top + name, Mode: mode, Size: int64(len(body)), Typeflag: tar.TypeReg}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write([]byte(body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("release", "IMPLEMENTOR=\"Eclipse Adoptium\"\nJAVA_RUNTIME_VERSION=\"17.0.13+11\"\nJAVA_VERSION=\"17.0.13\"\nOS_ARCH=\"x86_64\"\nOS_NAME=\"Linux\"\n", 0o644)
+	add("bin/java", "#!/bin/sh\necho java\n", 0o755)
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if extraTrailingZeros > 0 {
+		if _, err := gw.Write(make([]byte, extraTrailingZeros)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestInspectVerifiesGzipTrailer(t *testing.T) {
+	dir := t.TempDir()
+	valid := makePaddedJDK(t, 16384)
+	validPath := filepath.Join(dir, "valid.tar.gz")
+	if err := os.WriteFile(validPath, valid, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	meta, err := Inspect(validPath)
+	if err != nil {
+		t.Fatalf("合法 JDK 包应通过 Inspect：%v", err)
+	}
+	if meta.Size != int64(len(valid)) || meta.SHA256 != sum(valid) {
+		t.Fatalf("合法 JDK 元数据不匹配：size=%d want=%d sha=%s want=%s", meta.Size, len(valid), meta.SHA256, sum(valid))
+	}
+
+	// 1. gzip 尾部 CRC32 字节被篡改（tar 结束零块完整，仅 gzip 8 字节尾部损坏）
+	badCRC := append([]byte(nil), valid...)
+	badCRC[len(badCRC)-8] ^= 0xff
+	badCRCPath := filepath.Join(dir, "bad-crc.tar.gz")
+	if err := os.WriteFile(badCRCPath, badCRC, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Inspect(badCRCPath); err == nil {
+		t.Fatal("gzip CRC32 损坏的 JDK 包必须被 Inspect 拒绝")
+	}
+
+	// 2. gzip 尾部 ISIZE 字节被篡改
+	badISize := append([]byte(nil), valid...)
+	badISize[len(badISize)-1] ^= 0x01
+	badISizePath := filepath.Join(dir, "bad-isize.tar.gz")
+	if err := os.WriteFile(badISizePath, badISize, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Inspect(badISizePath); err == nil {
+		t.Fatal("gzip ISIZE 损坏的 JDK 包必须被 Inspect 拒绝")
+	}
+
+	// 3. gzip 尾部被截断
+	for _, cut := range []int{1, 4, 8} {
+		trunc := valid[:len(valid)-cut]
+		p := filepath.Join(dir, fmt.Sprintf("trunc-%d.tar.gz", cut))
+		if err := os.WriteFile(p, trunc, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Inspect(p); err == nil {
+			t.Fatalf("尾部截断 %d 字节的 JDK 包必须被 Inspect 拒绝", cut)
+		}
+	}
+
+	// 4. 合法 gzip 流后拼接非法尾随垃圾
+	garbage := append(append([]byte(nil), valid...), []byte("not-gzip-tail")...)
+	garbagePath := filepath.Join(dir, "garbage-tail.tar.gz")
+	if err := os.WriteFile(garbagePath, garbage, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Inspect(garbagePath); err == nil {
+		t.Fatal("包含非 gzip 尾随数据的包必须被 Inspect 拒绝")
+	}
+
+	// 5. tar EOF 后隐藏超大解压尾部（>1MiB）必须被拒绝
+	bomb := makePaddedJDK(t, maxGzipTrailerBytes+4096)
+	bombPath := filepath.Join(dir, "bomb-tail.tar.gz")
+	if err := os.WriteFile(bombPath, bomb, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Inspect(bombPath); err == nil || !strings.Contains(err.Error(), "归档尾部超出大小限制") {
+		t.Fatalf("超大尾部填充应被拒绝：%v", err)
+	}
+}

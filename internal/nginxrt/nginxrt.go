@@ -15,11 +15,14 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/captain/ferry/internal/flock"
 	"github.com/captain/ferry/internal/jdk"
 )
 
@@ -147,10 +150,23 @@ func Find(dir, series, arch string) *Meta {
 
 // Remove 从库里删除。
 func Remove(dir, id string) error {
+	if _, err := os.Stat(dir); err != nil {
+		return fmt.Errorf("库里没有 %s", id)
+	}
+	unlock, err := lockDir(context.Background(), dir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	for _, m := range List(dir) {
 		if m.ID == id {
-			os.Remove(filepath.Join(dir, m.File))
-			return os.Remove(filepath.Join(dir, m.ID+".json"))
+			if err := os.Remove(filepath.Join(dir, m.ID+".json")); err != nil {
+				return err
+			}
+			if err := os.Remove(filepath.Join(dir, m.File)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			return nil
 		}
 	}
 	return fmt.Errorf("库里没有 %s", id)
@@ -182,16 +198,24 @@ func Import(file, dir, version, arch string) (*Meta, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	m := newMeta(version, arch)
-	if err := copyFile(file, filepath.Join(dir, m.File)); err != nil {
-		return nil, err
-	}
-	sum, size, err := fileSums(filepath.Join(dir, m.File))
+	tmpPath, sum, size, err := stageCopyFile(file, dir)
 	if err != nil {
 		return nil, err
 	}
+	defer os.Remove(tmpPath)
+
+	unlock, err := lockDir(context.Background(), dir)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
+	m := newMeta(version, arch)
 	m.SHA256, m.Size, m.Source = sum.sha256, size, file
-	return m, saveMeta(dir, m)
+	if err := installBinaryLocked(tmpPath, filepath.Join(dir, m.File), m.SHA256); err != nil {
+		return nil, err
+	}
+	return m, saveMetaLocked(dir, m)
 }
 
 func newMeta(version, arch string) *Meta {
@@ -289,9 +313,17 @@ func Download(ctx context.Context, source, series, arch, dir string, progress jd
 	defer os.Remove(tmp.Name())
 	link := strings.TrimRight(source, "/") + "/" + e.Filename
 	_, err = jdk.Fetch(ctx, link, tmp, progress)
-	tmp.Close()
+	if err == nil {
+		err = tmp.Sync()
+	}
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
 	if err != nil {
 		return nil, err
+	}
+	if runtime.GOOS != "windows" {
+		_ = os.Chmod(tmp.Name(), 0o644)
 	}
 	sum, size, err := fileSums(tmp.Name())
 	if err != nil {
@@ -318,12 +350,101 @@ func Download(ctx context.Context, source, series, arch, dir string, progress jd
 	if err := checkELF(tmp.Name()); err != nil {
 		return nil, err
 	}
-	m := newMeta(e.Version, arch)
-	m.SHA256, m.Size, m.Source = sum.sha256, size, link
-	if err := os.Rename(tmp.Name(), filepath.Join(dir, m.File)); err != nil {
+	unlock, err := lockDir(ctx, dir)
+	if err != nil {
 		return nil, err
 	}
-	return m, saveMeta(dir, m)
+	defer unlock()
+	m := newMeta(e.Version, arch)
+	m.SHA256, m.Size, m.Source = sum.sha256, size, link
+	if err := installBinaryLocked(tmp.Name(), filepath.Join(dir, m.File), m.SHA256); err != nil {
+		return nil, err
+	}
+	return m, saveMetaLocked(dir, m)
+}
+
+var (
+	dirLocksMu sync.Mutex
+	dirLocks   = map[string]chan struct{}{}
+)
+
+const nginxLockWait = 30 * time.Second
+
+func canonicalLockKey(dir string) string {
+	key := filepath.Clean(dir)
+	if abs, err := filepath.Abs(key); err == nil {
+		key = filepath.Clean(abs)
+	}
+	if real, err := filepath.EvalSymlinks(key); err == nil {
+		key = filepath.Clean(real)
+	}
+	if runtime.GOOS == "windows" {
+		key = strings.ToLower(key)
+	}
+	return key
+}
+
+// lockDir 对单个 nginx 缓存目录施加“进程内互斥 + 跨进程 flock”双层排他锁，
+// 防止多进程或并发 goroutine 同时写入目标二进制与元数据导致文件损坏或共享违例。
+func lockDir(ctx context.Context, dir string) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	key := canonicalLockKey(dir)
+	dirLocksMu.Lock()
+	ch := dirLocks[key]
+	if ch == nil {
+		ch = make(chan struct{}, 1)
+		dirLocks[key] = ch
+	}
+	dirLocksMu.Unlock()
+
+	select {
+	case ch <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+
+	unlockFile, err := flock.LockContext(ctx, filepath.Join(dir, ".nginxrt.lock"), nginxLockWait, nil)
+	if err != nil {
+		<-ch
+		return nil, err
+	}
+	return func() {
+		unlockFile()
+		<-ch
+	}, nil
+}
+
+func installBinaryLocked(tmpPath, dstPath, wantSHA256 string) error {
+	if sum, _, err := fileSums(dstPath); err == nil && strings.EqualFold(sum.sha256, wantSHA256) {
+		return nil
+	}
+	return renameAtomic(tmpPath, dstPath)
+}
+
+// renameAtomic 在 Unix 上直接原子改名；在 Windows 上若并发只读 List/Find 或杀软短暂占用目标文件，
+// 对短暂的共享/拒绝访问错误做短退避重试，避免误报失败。
+func renameAtomic(src, dst string) error {
+	err := os.Rename(src, dst)
+	if err == nil || runtime.GOOS != "windows" {
+		return err
+	}
+	delay := 5 * time.Millisecond
+	for range 8 {
+		time.Sleep(delay)
+		err = os.Rename(src, dst)
+		if err == nil {
+			return nil
+		}
+		if delay < 40*time.Millisecond {
+			delay *= 2
+		}
+	}
+	return err
 }
 
 type sums struct{ sha1, sha256 string }
@@ -343,29 +464,91 @@ func fileSums(p string) (sums, int64, error) {
 }
 
 func saveMeta(dir string, m *Meta) error {
-	b, _ := json.MarshalIndent(m, "", "  ")
-	return os.WriteFile(filepath.Join(dir, m.ID+".json"), b, 0o644)
+	unlock, err := lockDir(context.Background(), dir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return saveMetaLocked(dir, m)
 }
 
-func copyFile(src, dst string) error {
+func saveMetaLocked(dir string, m *Meta) error {
+	b, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	target := filepath.Join(dir, m.ID+".json")
+	f, err := os.CreateTemp(dir, "."+m.ID+".json.tmp-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	cleanup := func() {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+	}
+	if runtime.GOOS != "windows" {
+		if err := f.Chmod(0o644); err != nil {
+			cleanup()
+			return err
+		}
+	}
+	if _, err := f.Write(b); err != nil {
+		cleanup()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := renameAtomic(tmp, target); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+func stageCopyFile(src, dir string) (string, sums, int64, error) {
 	in, err := os.Open(src)
 	if err != nil {
-		return err
+		return "", sums{}, 0, err
 	}
 	defer in.Close()
-	tmp := dst + ".tmp"
-	out, err := os.Create(tmp)
+	out, err := os.CreateTemp(dir, ".import-*")
 	if err != nil {
-		return err
+		return "", sums{}, 0, err
 	}
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
-		os.Remove(tmp)
-		return err
+	tmpPath := out.Name()
+	cleanup := func() {
+		_ = out.Close()
+		_ = os.Remove(tmpPath)
+	}
+	h1, h2 := sha1.New(), sha256.New()
+	n, err := io.Copy(io.MultiWriter(out, h1, h2), in)
+	if err != nil {
+		cleanup()
+		return "", sums{}, 0, err
+	}
+	if err := out.Sync(); err != nil {
+		cleanup()
+		return "", sums{}, 0, err
+	}
+	if runtime.GOOS != "windows" {
+		if err := out.Chmod(0o644); err != nil {
+			cleanup()
+			return "", sums{}, 0, err
+		}
 	}
 	if err := out.Close(); err != nil {
-		os.Remove(tmp)
-		return err
+		_ = os.Remove(tmpPath)
+		return "", sums{}, 0, err
 	}
-	return os.Rename(tmp, dst)
+	return tmpPath, sums{hex.EncodeToString(h1.Sum(nil)), hex.EncodeToString(h2.Sum(nil))}, n, nil
 }

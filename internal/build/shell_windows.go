@@ -9,29 +9,34 @@ import (
 )
 
 // cmd.exe 不按 CommandLineToArgv 规则解析参数，直接给出整条命令行。
-// 多行命令会写入临时 .cmd 脚本执行，避免 cmd.exe /c 在首个换行处截断后续命令。
-func cmdExe(command string) (*exec.Cmd, func()) {
-	if strings.ContainsAny(command, "\r\n") {
+// 仅含首尾空白行（如 YAML `|` 单行块末尾换行）时按单行直接执行；
+// 真正的多行命令会写入经 call 与失败即停改写后的临时 .cmd 脚本，避免子 .cmd/.bat 静默跳过后续步骤。
+func cmdExe(command, workdir string, env []string) (*exec.Cmd, func()) {
+	trimmed := trimCmdBlankLines(command)
+	if strings.Contains(trimmed, "\n") {
 		f, err := os.CreateTemp("", "ferry-build-*.cmd")
 		if err == nil {
-			body := "@echo off\r\n" + strings.ReplaceAll(strings.ReplaceAll(command, "\r\n", "\n"), "\n", "\r\n") + "\r\n"
+			body := prepareCmdScript(trimmed, workdir, env)
 			_, werr := f.WriteString(body)
 			cerr := f.Close()
 			if werr == nil && cerr == nil {
 				p := f.Name()
 				c := exec.Command("cmd.exe")
-				c.SysProcAttr = &syscall.SysProcAttr{CmdLine: `cmd.exe /d /s /c ""` + p + `""`}
+				// 通过 call 执行临时脚本，避免 cmd.exe 在顶层脚本代码块内执行 exit /b 时吞掉非零退出码。
+				c.SysProcAttr = &syscall.SysProcAttr{CmdLine: `cmd.exe /d /s /c "call "` + p + `""`}
 				return c, func() { _ = os.Remove(p) }
 			}
 			_ = os.Remove(f.Name())
 		}
 	}
 	c := exec.Command("cmd.exe")
-	c.SysProcAttr = &syscall.SysProcAttr{CmdLine: `cmd.exe /d /s /c "` + command + `"`}
+	c.SysProcAttr = &syscall.SysProcAttr{CmdLine: `cmd.exe /d /s /c "` + trimmed + `"`}
 	return c, nil
 }
 
-func defaultShell(command string) (*exec.Cmd, func()) { return cmdExe(command) }
+func defaultShell(command, workdir string, env []string) (*exec.Cmd, func()) {
+	return cmdExe(command, workdir, env)
+}
 
 func ownGroup(*exec.Cmd) {}
 

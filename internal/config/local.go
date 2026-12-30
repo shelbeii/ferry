@@ -120,24 +120,66 @@ func CheckLocal(f *File, l *Local) error {
 			errs = append(errs, fmt.Errorf("目标 %s：%w", name, err))
 		}
 		if !t.Jump.Empty() {
-			validateJumpSpec(t.Jump, "local.targets."+name, func(format string, a ...any) {
+			jc := *t.Jump
+			validateJumpSpec(&jc, "local.targets."+name, func(format string, a ...any) {
 				errs = append(errs, fmt.Errorf(format, a...))
 			})
 		}
-		effProxy := strings.TrimSpace(t.Proxy)
-		if effProxy == "" && ft != nil {
-			effProxy = strings.TrimSpace(ft.Proxy)
+	}
+	// 在合并了 ferry.yaml 与 local.json 的完整目标图上校验跳板机环路、目标引用存在性、跳数上限与第一跳 proxy 冲突。
+	merged := &File{Targets: make(map[string]*Target, len(f.Targets))}
+	for name, ft := range f.Targets {
+		if ft == nil {
+			continue
 		}
-		effJump := t.Jump
-		if effJump.Empty() && ft != nil {
-			effJump = ft.Jump
+		cp := *ft
+		if ft.Jump != nil {
+			jc := *ft.Jump
+			cp.Jump = &jc
 		}
-		if effProxy != "" && !effJump.Empty() {
-			if hopProxy, hopLabel := firstJumpHopProxy(f, effJump, map[string]bool{name: true}, 0); hopProxy != "" {
-				errs = append(errs, fmt.Errorf("目标 %s：同时配置了 proxy 和跳板机 %s 的 proxy（两者不会串联；请只保留一处 proxy）", name, hopLabel))
-			}
+		merged.Targets[name] = &cp
+	}
+	for name, lt := range l.Targets {
+		if lt == nil {
+			continue
+		}
+		mt, ok := merged.Targets[name]
+		if !ok {
+			continue
+		}
+		if strings.TrimSpace(lt.Proxy) != "" {
+			mt.Proxy = lt.Proxy
+		}
+		if !lt.Jump.Empty() {
+			jc := *lt.Jump
+			mt.Jump = &jc
 		}
 	}
+	validateTargetJumps(merged, func(format string, a ...any) {
+		errs = append(errs, fmt.Errorf(format, a...))
+	})
+	return errors.Join(errs...)
+}
+
+// ValidateTargetJumps 校验当前配置（含已套用的本机设置）的代理地址、跳板机定义与合并后目标图（环路、跳数上限、代理冲突）。
+func (f *File) ValidateTargetJumps() error {
+	if f == nil {
+		return nil
+	}
+	var errs []error
+	bad := func(format string, a ...any) { errs = append(errs, fmt.Errorf(format, a...)) }
+	for _, name := range f.TargetNames() {
+		t := f.Targets[name]
+		if t == nil {
+			continue
+		}
+		where := "targets." + name
+		if err := ValidateProxyURL(t.Proxy); err != nil {
+			bad("%s：%v", where, err)
+		}
+		validateJumpSpec(t.Jump, where, bad)
+	}
+	validateTargetJumps(f, bad)
 	return errors.Join(errs...)
 }
 
@@ -153,6 +195,11 @@ func LoadWithLocal(path string) (*File, error) {
 		return nil, err
 	}
 	f.ApplyLocal(l)
+	if len(l.Targets) > 0 {
+		if err := f.ValidateTargetJumps(); err != nil {
+			return nil, fmt.Errorf("本机设置 %s 与配置合并后无效：\n%w", LocalFile(f.Project, f.Path), err)
+		}
+	}
 	return f, nil
 }
 

@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -228,27 +229,41 @@ func fileExists(p string) bool {
 	return err == nil && !st.IsDir()
 }
 
-// Move 把数据从 from 复制到 to（已存在的文件不覆盖），全部成功后删除 from 里的数据。
+// Move 把数据从 from 复制到 to，全部成功后删除 from 里的数据。
+// 目标目录已存在除 known_hosts / 内部标记文件外的同名文件或冲突条目时，立即报错中止且绝不删除任何源数据。
 // 默认位置下的 location.json 保留（它记录数据目录在哪）。
 func Move(from, to string) error {
+	return MoveWithCommit(from, to, nil)
+}
+
+// MoveWithCommit 按「全量冲突预检 -> 复制到目标（不删源）-> 执行 commit（如 SetLocation）-> 仅清理已确认复制/合并的源条目」
+// 的安全顺序搬迁数据目录。若预检、复制或 commit 任一步失败，自动回滚本次在目标新建的副本并完整保留源目录全部数据。
+func MoveWithCommit(from, to string, commit func() error) error {
 	if samePath(from, to) || samePath(resolveNearest(from), resolveNearest(to)) {
+		if commit != nil {
+			return commit()
+		}
 		return nil
 	}
 	if within(abs(to), abs(from)) {
 		return errors.New("新位置不能在当前数据目录里面")
 	}
-	if err := os.MkdirAll(to, 0o700); err != nil {
-		return err
+	if _, err := os.Stat(from); errors.Is(err, os.ErrNotExist) {
+		if commit != nil {
+			return commit()
+		}
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("检查迁移源目录失败（原数据未删除）：%w", err)
 	}
+	// 迁移前先做全量冲突预检：严禁静默跳过已存在目标文件并在事后删光源目录，也避免半途失败在目标目录留下残缺副本。
+	var conflicts []string
 	err := filepath.WalkDir(from, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		rel, _ := filepath.Rel(from, p)
-		if rel == "." {
-			return nil
-		}
-		if rel == "location.json" {
+		if rel == "." || rel == "location.json" || rel == ".migrate.lock" {
 			return nil
 		}
 		// 界面缓存（WebView 正在用，会重新生成）与临时文件不搬
@@ -259,27 +274,158 @@ func Move(from, to string) error {
 			return nil
 		}
 		target := filepath.Join(to, rel)
-		if d.IsDir() {
-			return os.MkdirAll(target, 0o700)
+		st, statErr := os.Lstat(target)
+		if errors.Is(statErr, os.ErrNotExist) {
+			return nil
 		}
-		if _, err := os.Stat(target); err == nil {
-			if rel == "known_hosts" {
-				_, err := mergeLines(p, target)
-				return err
+		if statErr != nil {
+			return statErr
+		}
+		if d.IsDir() {
+			if !st.IsDir() {
+				conflicts = append(conflicts, filepath.ToSlash(rel))
 			}
 			return nil
 		}
-		return copyFile(p, target)
+		// known_hosts 采用按行去重合并、.migrated-v1 仅为无用户数据的迁移标记，其余同名文件一律视为冲突拒绝静默覆盖/跳过。
+		if (rel == "known_hosts" || rel == ".migrated-v1") && !st.IsDir() {
+			return nil
+		}
+		conflicts = append(conflicts, filepath.ToSlash(rel))
+		return nil
 	})
 	if err != nil {
+		return fmt.Errorf("检查迁移目标失败（原数据未删除）：%w", err)
+	}
+	if len(conflicts) > 0 {
+		sort.Strings(conflicts)
+		shown := conflicts
+		extra := ""
+		if len(shown) > 5 {
+			extra = fmt.Sprintf(" 等共 %d 项", len(conflicts))
+			shown = shown[:5]
+		}
+		return fmt.Errorf("目标目录 %s 已存在同名数据文件，已中止迁移以防原数据丢失（冲突：%s%s）", to, strings.Join(shown, "、"), extra)
+	}
+
+	var (
+		createdFiles   []string
+		createdDirs    []string
+		copiedSrcFiles []string
+		srcDirs        []string
+		hasTmp         bool
+	)
+	ensureDir := func(dir string) error {
+		// 逐级记录本次新建的目录，失败回滚时仅删空目录，绝不误删目标目录原有内容。
+		var missing []string
+		cur := abs(dir)
+		for {
+			if _, statErr := os.Lstat(cur); statErr == nil {
+				break
+			} else if !errors.Is(statErr, os.ErrNotExist) {
+				return statErr
+			}
+			missing = append(missing, cur)
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				break
+			}
+			cur = parent
+		}
+		for i := len(missing) - 1; i >= 0; i-- {
+			if mkErr := os.Mkdir(missing[i], 0o700); mkErr != nil {
+				if !errors.Is(mkErr, os.ErrExist) {
+					return mkErr
+				}
+				continue
+			}
+			createdDirs = append(createdDirs, missing[i])
+		}
+		return nil
+	}
+	rollback := func() {
+		for i := len(createdFiles) - 1; i >= 0; i-- {
+			_ = os.Remove(createdFiles[i])
+		}
+		for i := len(createdDirs) - 1; i >= 0; i-- {
+			_ = os.Remove(createdDirs[i])
+		}
+	}
+
+	if err := ensureDir(to); err != nil {
+		rollback()
+		return err
+	}
+	err = filepath.WalkDir(from, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(from, p)
+		if rel == "." || rel == "location.json" || rel == ".migrate.lock" {
+			return nil
+		}
+		// 界面缓存（WebView 正在用，会重新生成）与临时文件不搬
+		if top := strings.SplitN(filepath.ToSlash(rel), "/", 2)[0]; top == "webview" || top == "tmp" {
+			if top == "tmp" {
+				hasTmp = true
+			}
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		target := filepath.Join(to, rel)
+		if d.IsDir() {
+			if err := ensureDir(target); err != nil {
+				return err
+			}
+			srcDirs = append(srcDirs, p)
+			return nil
+		}
+		if rel == "known_hosts" {
+			if st, statErr := os.Lstat(target); statErr == nil {
+				if st.IsDir() {
+					return fmt.Errorf("目标路径 %s 是目录，无法合并 known_hosts", target)
+				}
+				if _, err := mergeLines(p, target); err != nil {
+					return err
+				}
+				copiedSrcFiles = append(copiedSrcFiles, p)
+				return nil
+			}
+		} else if rel == ".migrated-v1" {
+			if st, statErr := os.Lstat(target); statErr == nil && !st.IsDir() {
+				copiedSrcFiles = append(copiedSrcFiles, p)
+				return nil
+			}
+		}
+		// copyFile 使用 O_CREATE|O_EXCL，即使预检后并发出现同名文件也会立即失败并保留全部源数据。
+		if err := copyFile(p, target); err != nil {
+			return err
+		}
+		createdFiles = append(createdFiles, target)
+		copiedSrcFiles = append(copiedSrcFiles, p)
+		return nil
+	})
+	if err != nil {
+		rollback()
 		return fmt.Errorf("复制数据失败（原数据未删除）：%w", err)
 	}
-	entries, _ := os.ReadDir(from)
-	for _, e := range entries {
-		if e.Name() == "location.json" || e.Name() == "webview" {
-			continue
+	if commit != nil {
+		if err := commit(); err != nil {
+			rollback()
+			return fmt.Errorf("切换数据目录失败（原数据未删除）：%w", err)
 		}
-		os.RemoveAll(filepath.Join(from, e.Name()))
+	}
+	// 仅在复制与 commit 全部成功后，清理已确认复制/合并的源条目与临时目录（location.json 与 webview 始终保留）。
+	for _, p := range copiedSrcFiles {
+		_ = os.Remove(p)
+	}
+	if hasTmp {
+		_ = os.RemoveAll(filepath.Join(from, "tmp"))
+	}
+	for i := len(srcDirs) - 1; i >= 0; i-- {
+		_ = os.Remove(srcDirs[i])
 	}
 	return nil
 }

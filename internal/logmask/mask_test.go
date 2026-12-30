@@ -36,3 +36,45 @@ func TestMaskFieldsAndValues(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestB165PasswordOnlyURIAndMultiplePEMPrivateKeys(t *testing.T) {
+	// 1. 纯密码 URI（空用户名）在正文与命令行中均必须脱敏
+	mURI := New("redis-cli -u redis://:cmdOnlySecret@127.0.0.1:6379/0 ping", nil, nil)
+	for _, tc := range []struct {
+		in, want string
+	}{
+		{"connecting redis://:prod_pass@10.0.0.5:6379/0 ok", "connecting redis://:******@10.0.0.5:6379/0 ok"},
+		{"rediss://:tlsSecret!@cache.internal:6380", "rediss://:******@cache.internal:6380"},
+		{"http://:proxyOnlyPass@proxy.corp:8080", "http://:******@proxy.corp:8080"},
+		{"echo cmdOnlySecret", "echo ******"},
+		{"plain http://127.0.0.1:8080/health ok", "plain http://127.0.0.1:8080/health ok"},
+		{"http://127.0.0.1:8080/path user@example.com", "http://127.0.0.1:8080/path user@example.com"},
+	} {
+		if got := mURI.Text(tc.in); got != tc.want {
+			t.Errorf("Text(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	// 2. 环境中已有 PEM 私钥时，其通用 BEGIN/END 头尾行不得破坏对另一把 PEM 私钥的脱敏
+	key1 := "-----BEGIN RSA PRIVATE KEY-----\nKEY1_SECRET_LINE_AAAA1111\nKEY1_SECRET_LINE_BBBB2222\n-----END RSA PRIVATE KEY-----"
+	key2 := "-----BEGIN RSA PRIVATE KEY-----\nKEY2_OTHER_SECRET_CCCC3333\nKEY2_OTHER_SECRET_DDDD4444\n-----END RSA PRIVATE KEY-----"
+	mKey := New("deploy", []string{"SSH_PRIVATE_KEY=" + key1}, nil)
+
+	outText := mKey.Text("error loading key:\n" + key2 + "\ndone")
+	if strings.Contains(outText, "KEY2_OTHER_SECRET") || strings.Contains(outText, "BEGIN RSA PRIVATE KEY") {
+		t.Fatalf("另一把 PEM 私钥正文泄露：%q", outText)
+	}
+	if !strings.Contains(outText, "error loading key:\n"+hidden+"\ndone") {
+		t.Fatalf("PEM 私钥替换结果异常：%q", outText)
+	}
+
+	outErr := mKey.Error(errors.New("failed with:\n" + key2))
+	if strings.Contains(outErr.Error(), "KEY2_OTHER_SECRET") {
+		t.Fatalf("Mask.Error 泄露另一把 PEM 私钥正文：%q", outErr.Error())
+	}
+
+	// 已知私钥脱离头尾单独泄露某一行正文时，仍应通过 m.known 脱敏
+	if bodyOut := mKey.Text("leak KEY1_SECRET_LINE_AAAA1111 here"); bodyOut != "leak "+hidden+" here" {
+		t.Fatalf("已知私钥正文单行泄露未脱敏：%q", bodyOut)
+	}
+}

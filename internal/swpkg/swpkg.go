@@ -20,6 +20,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -238,6 +239,9 @@ func Identify(name string, templates []*swtpl.Template) (template, version strin
 
 // Check 检查安装包：格式对不对、里面有没有 check 指定的文件（tar.xz 只看文件头）。
 func Check(file, format string, strip int, check string) error {
+	if strip < 0 {
+		return fmt.Errorf("剥离目录层数不能为负数：%d", strip)
+	}
 	f, err := os.Open(file)
 	if err != nil {
 		return err
@@ -245,15 +249,22 @@ func Check(file, format string, strip int, check string) error {
 	defer f.Close()
 	base := filepath.Base(file)
 	inside := func(name string) bool {
-		parts := strings.Split(path.Clean(strings.TrimPrefix(name, "./")), "/")
-		if len(parts) <= strip {
+		clean := path.Clean(strings.TrimPrefix(strings.ReplaceAll(name, "\\", "/"), "./"))
+		if clean == "." || clean == "" || strings.HasPrefix(clean, "../") || path.IsAbs(clean) {
+			return false
+		}
+		parts := strings.Split(clean, "/")
+		if strip < 0 || len(parts) <= strip {
 			return false
 		}
 		return strings.HasPrefix(strings.Join(parts[strip:], "/"), check)
 	}
 	switch format {
 	case "jar", "zip":
-		fi, _ := f.Stat()
+		fi, err := f.Stat()
+		if err != nil {
+			return err
+		}
 		z, err := zip.NewReader(f, fi.Size())
 		if err != nil {
 			return fmt.Errorf("%s 不是 %s：%w", base, format, err)
@@ -355,12 +366,17 @@ func Import(file, dir string, templates []*swtpl.Template) (*Meta, error) {
 	}
 	h := sha256.New()
 	size, err := io.Copy(io.MultiWriter(out, h), in)
-	out.Close()
+	closeErr := closeFile(out)
 	if err != nil {
 		os.Remove(dst + ".part")
 		return nil, err
 	}
+	if closeErr != nil {
+		os.Remove(dst + ".part")
+		return nil, fmt.Errorf("写入安装包失败：%w", closeErr)
+	}
 	if err := os.Rename(dst+".part", dst); err != nil {
+		os.Remove(dst + ".part")
 		return nil, err
 	}
 	m := &Meta{ID: name, Template: tpl, Version: ver, File: name, SHA256: hex.EncodeToString(h.Sum(nil)), Size: size, Source: "导入：" + file}
@@ -484,6 +500,9 @@ func Download(ctx context.Context, src Sources, template string, p *swtpl.Packag
 	if p == nil || p.URL == "" {
 		return nil, swtpl.ErrNoPackage
 	}
+	if p.Strip < 0 {
+		return nil, fmt.Errorf("剥离目录层数不能为负数：%d", p.Strip)
+	}
 	if !validPkgVersion(version) {
 		return nil, fmt.Errorf("安装包版本号无效：%q", version)
 	}
@@ -515,8 +534,14 @@ func Download(ctx context.Context, src Sources, template string, p *swtpl.Packag
 	var sum, used string
 	var lastErr error
 	for _, u := range urls {
-		tmp.Truncate(0)
-		tmp.Seek(0, io.SeekStart)
+		if err := tmp.Truncate(0); err != nil {
+			lastErr = err
+			break
+		}
+		if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+			lastErr = err
+			break
+		}
 		sum, lastErr = jdk.Fetch(ctx, u, tmp, progress)
 		if lastErr == nil {
 			used = u
@@ -526,24 +551,42 @@ func Download(ctx context.Context, src Sources, template string, p *swtpl.Packag
 			break
 		}
 	}
-	tmp.Close()
+	closeErr := closeFile(tmp)
 	if lastErr != nil {
 		return nil, lastErr
+	}
+	if closeErr != nil {
+		return nil, fmt.Errorf("写入下载安装包失败：%w", closeErr)
 	}
 	check, _ := vs.Expand(p.Check)
 	if err := Check(tmp.Name(), swtpl.FormatOf(p.Format, file), p.Strip, check); err != nil {
 		return nil, fmt.Errorf("下载的文件不对（%v）：可能是下载源返回了错误页面，换个下载源或手动下载后导入", err)
 	}
 	if p.MD5URL != "" {
-		if mu, err := vs.Expand(p.MD5URL); err == nil {
-			if b, err := jdk.Get(ctx, src.Rewrite(mu), 4096); err == nil {
-				if fields := strings.Fields(string(b)); len(fields) > 0 {
-					want := strings.ToLower(strings.TrimSpace(fields[0]))
-					if got := fileMD5(tmp.Name()); len(want) == 32 && got != want {
-						return nil, fmt.Errorf("下载的安装包校验失败（md5 %s，应为 %s），请重试", got[:min(len(got), 8)], want[:min(len(want), 8)])
-					}
-				}
+		mu, err := vs.Expand(p.MD5URL)
+		if err != nil || strings.TrimSpace(mu) == "" {
+			if err == nil {
+				err = errors.New("校验地址为空")
 			}
+			return nil, fmt.Errorf("展开安装包 MD5 校验地址失败：%w", err)
+		}
+		b, err := jdk.Get(ctx, src.Rewrite(mu), 16<<10)
+		if err != nil {
+			if ctx != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, fmt.Errorf("获取安装包 MD5 校验文件失败（%w）：换个下载源或手动下载后导入", err)
+		}
+		want, err := parseMD5Checksum(b, file)
+		if err != nil {
+			return nil, fmt.Errorf("解析安装包 MD5 校验文件失败（%w）：可能是下载源返回了错误页面，换个下载源或手动下载后导入", err)
+		}
+		got, err := fileMD5(tmp.Name())
+		if err != nil {
+			return nil, fmt.Errorf("计算下载安装包 MD5 失败：%w", err)
+		}
+		if got != want {
+			return nil, fmt.Errorf("下载的安装包校验失败（md5 %s，应为 %s），请重试", got[:min(len(got), 8)], want[:min(len(want), 8)])
 		}
 	}
 	fi, err := os.Stat(tmp.Name())
@@ -557,13 +600,76 @@ func Download(ctx context.Context, src Sources, template string, p *swtpl.Packag
 	return m, save(dir, m)
 }
 
-func fileMD5(p string) string {
+var (
+	closeFile = func(f *os.File) error { return f.Close() }
+	reMD5Bare = regexp.MustCompile(`^[0-9a-fA-F]{32}$`)
+	reMD5GNU  = regexp.MustCompile(`^\\?([0-9a-fA-F]{32})[ \t]+\*?(.+)$`)
+	reMD5BSD  = regexp.MustCompile(`^(?i:md5)[ \t]*\((.+)\)[ \t]*=[ \t]*([0-9a-fA-F]{32})$`)
+)
+
+// parseMD5Checksum 严格解析 MD5 校验文件，同时兼容裸 32 位 hex、GNU md5sum 与 BSD/OpenSSL 格式。
+// 任何非空非注释行无法解析，或文件为空、多条目中缺少/冲突目标文件名时均返回错误（fail-closed）。
+func parseMD5Checksum(raw []byte, expectedFile string) (string, error) {
+	s := strings.TrimPrefix(string(raw), "\xef\xbb\xbf")
+	type entry struct {
+		hash string
+		name string
+	}
+	var entries []entry
+	for _, line := range strings.Split(s, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		switch {
+		case reMD5Bare.MatchString(line):
+			entries = append(entries, entry{hash: strings.ToLower(line)})
+		case reMD5GNU.MatchString(line):
+			m := reMD5GNU.FindStringSubmatch(line)
+			entries = append(entries, entry{hash: strings.ToLower(m[1]), name: strings.TrimSpace(m[2])})
+		case reMD5BSD.MatchString(line):
+			m := reMD5BSD.FindStringSubmatch(line)
+			entries = append(entries, entry{hash: strings.ToLower(m[2]), name: strings.TrimSpace(m[1])})
+		default:
+			return "", fmt.Errorf("校验文件格式无法识别")
+		}
+	}
+	if len(entries) == 0 {
+		return "", errors.New("校验文件为空或不包含有效的 MD5 摘要")
+	}
+	if len(entries) == 1 {
+		return entries[0].hash, nil
+	}
+	wantBase := path.Base(strings.ReplaceAll(strings.TrimSpace(expectedFile), "\\", "/"))
+	matched := ""
+	for _, e := range entries {
+		if e.name == "" {
+			continue
+		}
+		name := strings.Trim(e.name, "\"'")
+		base := path.Base(strings.ReplaceAll(name, "\\", "/"))
+		if base == wantBase {
+			if matched != "" && matched != e.hash {
+				return "", fmt.Errorf("校验文件中 %s 存在冲突的 MD5 摘要", wantBase)
+			}
+			matched = e.hash
+		}
+	}
+	if matched == "" {
+		return "", fmt.Errorf("校验文件中未找到 %s 对应的 MD5 摘要", wantBase)
+	}
+	return matched, nil
+}
+
+func fileMD5(p string) (string, error) {
 	f, err := os.Open(p)
 	if err != nil {
-		return ""
+		return "", err
 	}
 	defer f.Close()
 	h := md5.New()
-	io.Copy(h, f)
-	return hex.EncodeToString(h.Sum(nil))
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }

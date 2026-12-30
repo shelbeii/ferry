@@ -234,3 +234,319 @@ variants:
 		t.Fatalf("声明 allowRoot 后应允许 root：%v", err)
 	}
 }
+
+func TestValidateRejectsPrivilegedExecPrefix(t *testing.T) {
+	tplFor := func(exec string, allowRoot bool) []byte {
+		ar := ""
+		if allowRoot {
+			ar = "\n      allowRoot: true"
+		}
+		return []byte(fmt.Sprintf(`id: myapp
+name: MyApp
+variants:
+  - label: 导入
+    user: myapp
+    package: {format: binary, into: myapp}
+    service:
+      exec: %s%s
+      ready: {mode: process}
+`, exec, ar))
+	}
+	denied := []string{
+		`"+${dir}/myapp"`,
+		`"!${dir}/myapp"`,
+		`"!!${dir}/myapp"`,
+		`"-+${dir}/myapp"`,
+		`"@:+${dir}/myapp"`,
+		`":!${dir}/myapp"`,
+		`"-@!!${dir}/myapp"`,
+		`"+ ${dir}/myapp"`,
+		`'+"${dir}/myapp"'`,
+		`'"+${dir}/myapp"'`,
+		`'"!${dir}/myapp"'`,
+		`"'!!/usr/bin/myapp'"`,
+		`"  +${dir}/myapp"`,
+	}
+	for _, ex := range denied {
+		if _, err := Parse(tplFor(ex, false)); err == nil || !strings.Contains(err.Error(), "特权前缀") {
+			t.Errorf("未声明 allowRoot 时必须拒绝 %s：%v", ex, err)
+		}
+	}
+	allowedNonRoot := []string{
+		`"${dir}/myapp"`,
+		`"/opt/my+app/bin/server --flag !value +opt"`,
+		`"-${dir}/myapp"`,
+		`"@${dir}/myapp"`,
+		`":${dir}/myapp"`,
+	}
+	for _, ex := range allowedNonRoot {
+		if _, err := Parse(tplFor(ex, false)); err != nil {
+			t.Errorf("合法非特权启动命令 %s 不应被拒绝：%v", ex, err)
+		}
+	}
+	for _, ex := range []string{`"+${dir}/myapp"`, `"!${dir}/myapp"`, `"!!${dir}/myapp"`} {
+		if _, err := Parse(tplFor(ex, true)); err != nil {
+			t.Errorf("显式声明 allowRoot: true 时应允许 %s：%v", ex, err)
+		}
+	}
+}
+
+func TestValidatePackageStripBounds(t *testing.T) {
+	tplFor := func(strip int) []byte {
+		return []byte(fmt.Sprintf(`id: pkgapp
+name: PkgApp
+variants:
+  - label: 包
+    user: pkgapp
+    package: {format: tar.gz, strip: %d}
+    service:
+      exec: ${dir}/pkgapp
+      ready: {mode: process}
+`, strip))
+	}
+	for _, bad := range []int{-1, -10, maxPackageStrip + 1, 100} {
+		if _, err := Parse(tplFor(bad)); err == nil || !strings.Contains(err.Error(), "package.strip") {
+			t.Errorf("strip=%d 应当被拒绝：%v", bad, err)
+		}
+	}
+	for _, ok := range []int{0, 1, 2, maxPackageStrip} {
+		if _, err := Parse(tplFor(ok)); err != nil {
+			t.Errorf("strip=%d 应当通过：%v", ok, err)
+		}
+	}
+}
+
+func TestValidateNestedTernaryAndConfigsHostingIf(t *testing.T) {
+	// 1. 嵌套三元外层条件拼写错误（带内层 ${...}）
+	badNestedOuter := `id: dbapp
+name: DBApp
+params:
+  - {key: port, type: port, default: "3306"}
+  - {key: public, type: bool}
+  - {key: account, type: account, default: "root"}
+  - {key: password, type: password}
+variants:
+  - user: dbapp
+    package: {format: binary}
+    files:
+      - path: ${dir}/init.sql
+        content: "${pubilc?CREATE USER '${account}'@'%' IDENTIFIED BY '${password}';|}"
+    service: {exec: "${dir}/dbapp", ready: {port: "${port}"}}
+`
+	if _, err := Parse([]byte(badNestedOuter)); err == nil || !strings.Contains(err.Error(), "pubilc") {
+		t.Fatalf("嵌套三元外层拼写错误变量必须被拒绝：%v", err)
+	}
+	// 修正拼写后应通过
+	goodNested := strings.ReplaceAll(badNestedOuter, "pubilc", "public")
+	if _, err := Parse([]byte(goodNested)); err != nil {
+		t.Fatalf("正确嵌套三元应当通过：%v", err)
+	}
+
+	// 2. 多层嵌套三元内层条件 / 分支变量 / 转义 $${...}
+	for name, expr := range map[string]string{
+		"内层条件拼写错":  "${public?${innerTypo?${account}|}|}",
+		"假分支拼写错":   "${public?${account}|${branchTypo}}",
+		"含转义外层拼写错": "${pubilc?prefix $${NOT_A_VAR}|fallback}",
+	} {
+		yml := strings.ReplaceAll(goodNested, "${public?CREATE USER '${account}'@'%' IDENTIFIED BY '${password}';|}", expr)
+		if _, err := Parse([]byte(yml)); err == nil {
+			t.Errorf("%s (%s) 应当报错", name, expr)
+		}
+	}
+	escapedOK := strings.ReplaceAll(goodNested, "${public?CREATE USER '${account}'@'%' IDENTIFIED BY '${password}';|}", "${public?prefix $${NOT_A_VAR} ${account}|fallback}")
+	if _, err := Parse([]byte(escapedOK)); err != nil {
+		t.Fatalf("含转义 $${...} 的合法嵌套三元应当通过：%v", err)
+	}
+
+	// 3. Configs[i].Path 引用未定义变量
+	badConfig := `id: cfgapp
+name: CfgApp
+variants:
+  - user: cfgapp
+    package: {format: binary}
+    configs:
+      - {label: 主配置, path: "${typoDir}/app.conf"}
+    service: {exec: "${dir}/cfgapp", ready: {mode: process}}
+`
+	if _, err := Parse([]byte(badConfig)); err == nil || !strings.Contains(err.Error(), "typoDir") {
+		t.Fatalf("configs.path 未定义变量应被拒绝：%v", err)
+	}
+
+	// 4. Hosting 各字段引用未定义变量
+	for _, field := range []string{"binary", "config", "prefix", "sites"} {
+		h := map[string]string{
+			"binary": "/usr/sbin/nginx",
+			"config": "${dir}/nginx.conf",
+			"prefix": "${dir}",
+			"sites":  "${dir}/sites",
+		}
+		h[field] = "${bad_" + field + "}/x"
+		badHosting := fmt.Sprintf(`id: nginx
+name: Nginx
+variants:
+  - user: nginx
+    package: {format: binary}
+    hosting:
+      binary: "%s"
+      config: "%s"
+      prefix: "%s"
+      sites: "%s"
+    service: {exec: "/usr/sbin/nginx", ready: {mode: process}}
+`, h["binary"], h["config"], h["prefix"], h["sites"])
+		if _, err := Parse([]byte(badHosting)); err == nil || !strings.Contains(err.Error(), "bad_"+field) {
+			t.Errorf("hosting.%s 未定义变量应被拒绝：%v", field, err)
+		}
+	}
+
+	// 5. File.If / Step.If 引用未定义变量或非法条件
+	for _, badIf := range []string{"pubilc", "!pubilc", "!", "${public}"} {
+		badFileIf := fmt.Sprintf(`id: iffile
+name: IfFile
+params:
+  - {key: public, type: bool}
+variants:
+  - user: iffile
+    package: {format: binary}
+    files:
+      - {path: "${dir}/a.conf", content: "ok", if: %q}
+    service: {exec: "${dir}/iffile", ready: {mode: process}}
+`, badIf)
+		if _, err := Parse([]byte(badFileIf)); err == nil {
+			t.Errorf("file.if=%q 应当被拒绝", badIf)
+		}
+		badStepIf := fmt.Sprintf(`id: ifstep
+name: IfStep
+params:
+  - {key: public, type: bool}
+variants:
+  - user: ifstep
+    package: {format: binary}
+    steps:
+      - {run: "true", if: %q}
+    service: {exec: "${dir}/ifstep", ready: {mode: process}}
+`, badIf)
+		if _, err := Parse([]byte(badStepIf)); err == nil {
+			t.Errorf("step.if=%q 应当被拒绝", badIf)
+		}
+	}
+	goodIf := `id: goodif
+name: GoodIf
+params:
+  - {key: public, type: bool}
+variants:
+  - user: goodif
+    package: {format: binary}
+    files:
+      - {path: "${dir}/a.conf", content: "ok", if: "!public"}
+    steps:
+      - {run: "true", if: "public"}
+    service: {exec: "${dir}/goodif", ready: {mode: process}}
+`
+	if _, err := Parse([]byte(goodIf)); err != nil {
+		t.Fatalf("合法 file.if / step.if 应当通过：%v", err)
+	}
+
+	// 6. Expand 对未定义三元条件与加法操作数应报错
+	vs := Vars{"account": "root"}
+	if _, err := vs.Expand("${pubilc?${account}|none}"); err == nil || !strings.Contains(err.Error(), "没有变量") {
+		t.Fatalf("Expand 遇到未定义三元条件变量应报错：%v", err)
+	}
+	if _, err := vs.Expand("${typoPort+1000}"); err == nil || !strings.Contains(err.Error(), "没有变量") {
+		t.Fatalf("Expand 遇到未定义加法变量应报错：%v", err)
+	}
+}
+
+func TestYamlAndYmlCoexistence(t *testing.T) {
+	makeTpl := func(id, name string) []byte {
+		return []byte(fmt.Sprintf(`id: %s
+name: %s
+category: 自定义
+variants:
+  - label: 导入
+    user: app
+    package: {format: binary, into: app}
+    service: {exec: "${dir}/app", ready: {mode: process}}
+`, id, name))
+	}
+
+	// 1. 已有 <id>.yml，调用 Save 写入 <id>.yaml 并清理旧 <id>.yml
+	dir := t.TempDir()
+	ymlPath := filepath.Join(dir, "myapp.yml")
+	yamlPath := filepath.Join(dir, "myapp.yaml")
+	if err := os.WriteFile(ymlPath, makeTpl("myapp", "旧版YML"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := Find(dir, "myapp"); err != nil || got.Name != "旧版YML" {
+		t.Fatalf("初始应加载 .yml：%v %+v", err, got)
+	}
+	if _, err := Save(dir, makeTpl("myapp", "新版YAML")); err != nil {
+		t.Fatalf("Save 失败：%v", err)
+	}
+	if _, err := os.Stat(ymlPath); !os.IsNotExist(err) {
+		t.Fatalf("Save 后旧的 .yml 应被删除：err=%v", err)
+	}
+	if got, err := Find(dir, "myapp"); err != nil || got.Name != "新版YAML" || got.File != yamlPath {
+		t.Fatalf("Save 后 Find 应返回新版 .yaml：err=%v got=%+v", err, got)
+	}
+
+	// 2. .yaml 与 .yml 手动并存时，All/Find 必须以 .yaml 优先，不被字典序靠后的 .yml 覆盖
+	if err := os.WriteFile(ymlPath, makeTpl("myapp", "过期YML"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	list, errs := All(dir)
+	if len(errs) != 0 {
+		t.Fatalf("并存时不应有解析错误：%v", errs)
+	}
+	var found *Template
+	for _, tp := range list {
+		if tp.ID == "myapp" {
+			found = tp
+		}
+	}
+	if found == nil || found.Name != "新版YAML" || found.File != yamlPath {
+		t.Fatalf("All 应优先选用 .yaml：%+v", found)
+	}
+
+	// 3. 覆盖内置模板且 .yaml/.yml 并存时，Overrides 标志保持为 true 且 .yaml 优先
+	redisSrc, err := BuiltinSource("redis")
+	if err != nil {
+		t.Fatal(err)
+	}
+	redisYAML := strings.Replace(string(redisSrc), "name: Redis", "name: RedisYAML", 1)
+	redisYML := strings.Replace(string(redisSrc), "name: Redis", "name: RedisYML", 1)
+	if err := os.WriteFile(filepath.Join(dir, "redis.yaml"), []byte(redisYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "redis.yml"), []byte(redisYML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gotRedis, err := Find(dir, "redis")
+	if err != nil || gotRedis.Name != "RedisYAML" || !gotRedis.Overrides || gotRedis.Builtin {
+		t.Fatalf("覆盖内置模板并存时应保留 Overrides 且 .yaml 优先：err=%v got=%+v", err, gotRedis)
+	}
+
+	// 4. Delete 必须一次删净并存的 .yaml 与 .yml
+	if err := Delete(dir, "myapp"); err != nil {
+		t.Fatalf("Delete 失败：%v", err)
+	}
+	for _, p := range []string{yamlPath, ymlPath} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("Delete 后 %s 仍残留：err=%v", filepath.Base(p), err)
+		}
+	}
+	if _, err := Find(dir, "myapp"); err == nil {
+		t.Fatal("Delete 后不应再查到 myapp")
+	}
+
+	// 5. 仅存在 .yml 时 Delete 也能正常删除
+	onlyYML := filepath.Join(dir, "onlyyml.yml")
+	if err := os.WriteFile(onlyYML, makeTpl("onlyyml", "仅YML"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := Delete(dir, "onlyyml"); err != nil {
+		t.Fatalf("删除单个 .yml 失败：%v", err)
+	}
+	if _, err := os.Stat(onlyYML); !os.IsNotExist(err) {
+		t.Fatalf("onlyyml.yml 应已删除：err=%v", err)
+	}
+}

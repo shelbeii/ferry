@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"gopkg.in/yaml.v3"
 )
@@ -123,15 +125,129 @@ func (j *JumpSpec) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+var reSSHHost = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+
+// validateHost 校验 SSH 目标、跳板机或代理主机地址：拒绝空白、换行、控制字符与非法字符，
+// 仅允许合法 IPv4 / IPv6（含可选区域 ID）或由字母、数字、点、下划线、横线组成的主机名。
+func validateHost(host string) error {
+	if host == "" {
+		return errors.New("host 不能为空")
+	}
+	for _, r := range host {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || r < 0x20 || r == 0x7f {
+			return errors.New("host 不能包含空白或控制字符")
+		}
+	}
+	if net.ParseIP(host) != nil {
+		return nil
+	}
+	if ipStr, zone, ok := strings.Cut(host, "%"); ok && zone != "" {
+		if ip := net.ParseIP(ipStr); ip != nil && ip.To4() == nil && reSSHHost.MatchString(zone) {
+			return nil
+		}
+		return fmt.Errorf("host %q 格式无效", host)
+	}
+	if !reSSHHost.MatchString(host) {
+		return fmt.Errorf("host %q 格式无效（只能包含字母、数字、点、下划线、横线或合法 IP 地址）", host)
+	}
+	return nil
+}
+
+func validateBracketIPv6(host string) error {
+	if err := validateHost(host); err != nil {
+		return err
+	}
+	ipPart := host
+	if ip, _, ok := strings.Cut(host, "%"); ok {
+		ipPart = ip
+	}
+	if ip := net.ParseIP(ipPart); ip == nil || ip.To4() != nil {
+		return fmt.Errorf("IPv6 地址 %q 格式无效", host)
+	}
+	return nil
+}
+
+func safeProxyParseError(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) && ue.Err != nil {
+		var esc url.EscapeError
+		if errors.As(ue.Err, &esc) {
+			return errors.New("proxy 格式无效：包含未正确转义的 % 字符（若密码含特殊字符请先做 URL 编码）")
+		}
+		msg := ue.Err.Error()
+		switch {
+		case strings.Contains(msg, "control character"):
+			return errors.New("proxy 格式无效：包含非法控制字符")
+		case strings.Contains(msg, "missing protocol scheme"):
+			return errors.New("proxy 格式无效：缺少协议前缀（仅支持 socks5://、socks5h://、http://、https://）")
+		case strings.Contains(msg, "invalid port"):
+			return errors.New("proxy 格式无效：端口格式无效（若密码含特殊字符请先做 URL 编码）")
+		}
+	}
+	return errors.New("proxy 格式无效，请检查代理 URL 格式（若密码含特殊字符请先做 URL 编码）")
+}
+
+func isSafeMaskUser(u string) bool {
+	for _, r := range u {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || r == '@' || r == ':' || r == '/' || r == '?' || r == '#' {
+			return false
+		}
+	}
+	return true
+}
+
+func sanitizeMaskPart(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if unicode.IsControl(r) || r == '\r' || r == '\n' {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func maskRawProxyURL(raw string) string {
+	if sep := strings.Index(raw, "://"); sep >= 0 {
+		prefix := sanitizeMaskPart(raw[:sep+3])
+		rest := raw[sep+3:]
+		if at := strings.LastIndexByte(rest, '@'); at >= 0 {
+			userinfo := rest[:at]
+			hostPart := sanitizeMaskPart(rest[at+1:])
+			if user, _, hasColon := strings.Cut(userinfo, ":"); hasColon && isSafeMaskUser(user) {
+				return prefix + user + ":***@" + hostPart
+			}
+			return prefix + "***@" + hostPart
+		}
+		return prefix + "***"
+	}
+	if at := strings.LastIndexByte(raw, '@'); at >= 0 {
+		userinfo := raw[:at]
+		hostPart := sanitizeMaskPart(raw[at+1:])
+		if user, _, hasColon := strings.Cut(userinfo, ":"); hasColon && isSafeMaskUser(user) {
+			return user + ":***@" + hostPart
+		}
+		return "***@" + hostPart
+	}
+	return "***"
+}
+
 // ValidateProxyURL 校验 SSH 代理地址（仅允许 socks5 / socks5h / http / https）。
 func ValidateProxyURL(raw string) error {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
+	if strings.TrimSpace(raw) == "" {
 		return nil
+	}
+	if strings.ContainsAny(raw, "\r\n\x00") {
+		return errors.New("proxy 格式无效：包含非法控制字符")
+	}
+	raw = strings.TrimSpace(raw)
+	if !strings.Contains(raw, "://") {
+		return errors.New("proxy 格式无效：缺少协议前缀（仅支持 socks5://、socks5h://、http://、https://）")
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
-		return fmt.Errorf("proxy 格式无效：%w", err)
+		return safeProxyParseError(err)
 	}
 	switch strings.ToLower(u.Scheme) {
 	case "socks5", "socks5h", "http", "https":
@@ -141,23 +257,33 @@ func ValidateProxyURL(raw string) error {
 	if u.Hostname() == "" {
 		return errors.New("proxy 缺少主机地址")
 	}
+	if err := validateHost(u.Hostname()); err != nil {
+		return errors.New("proxy 主机地址无效（不能包含空白、控制字符或非法符号）")
+	}
 	if portStr := u.Port(); portStr != "" {
 		p, err := strconv.Atoi(portStr)
-		if err != nil || p < 1 || p > 65535 {
-			return fmt.Errorf("proxy 端口无效：%q", portStr)
+		if err != nil || p < 1 || p > 65535 || strconv.Itoa(p) != portStr {
+			return errors.New("proxy 端口无效（须为 1～65535）")
 		}
 	}
 	return nil
 }
 
 // MaskProxyURL 隐藏代理地址中的密码，用于日志、连接池标签与错误提示。
+// 即使代理 URL 因特殊字符无法通过 url.Parse 解析，也会按兜底规则脱敏，绝不回显明文凭据。
 func MaskProxyURL(raw string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return ""
 	}
 	u, err := url.Parse(raw)
-	if err != nil || u.User == nil {
+	if err != nil {
+		return maskRawProxyURL(raw)
+	}
+	if u.Opaque != "" && strings.Contains(u.Opaque, "@") {
+		return maskRawProxyURL(raw)
+	}
+	if u.User == nil {
 		return raw
 	}
 	if _, hasPass := u.User.Password(); !hasPass {
@@ -171,9 +297,17 @@ func MaskProxyURL(raw string) string {
 // ParseJumpRef 解析单跳字符串：[user@]host[:port]。
 // 若只写了合法目标名（不含 @、:、.）则返回 isAddr=false（按目标名引用）。
 func ParseJumpRef(ref string) (user, host string, port int, isAddr bool, err error) {
+	if strings.ContainsAny(ref, "\r\n\x00") {
+		return "", "", 0, true, errors.New("跳板机地址不能包含换行或控制字符")
+	}
 	ref = strings.TrimSpace(ref)
 	if ref == "" {
 		return "", "", 0, false, errors.New("跳板机不能为空")
+	}
+	for _, r := range ref {
+		if unicode.IsControl(r) {
+			return "", "", 0, true, errors.New("跳板机地址不能包含控制字符")
+		}
 	}
 	if !strings.ContainsAny(ref, "@:.[") && reTarget.MatchString(ref) {
 		return "", "", 0, false, nil
@@ -182,20 +316,32 @@ func ParseJumpRef(ref string) (user, host string, port int, isAddr bool, err err
 	if u, h, ok := strings.Cut(rest, "@"); ok {
 		user = strings.TrimSpace(u)
 		rest = strings.TrimSpace(h)
+		for _, r := range user {
+			if unicode.IsSpace(r) || unicode.IsControl(r) {
+				return "", "", 0, true, fmt.Errorf("跳板机 %q 的用户名无效", ref)
+			}
+		}
 	}
 	if rest == "" {
 		return "", "", 0, true, fmt.Errorf("跳板机 %q 缺少主机地址", ref)
 	}
 	if strings.HasPrefix(rest, "[") {
 		if h, pStr, splitErr := net.SplitHostPort(rest); splitErr == nil {
+			if err := validateBracketIPv6(h); err != nil {
+				return "", "", 0, true, fmt.Errorf("跳板机 %q 主机无效：%v", ref, err)
+			}
 			p, perr := strconv.Atoi(pStr)
-			if perr != nil || p < 1 || p > 65535 {
+			if perr != nil || p < 1 || p > 65535 || strconv.Itoa(p) != pStr {
 				return "", "", 0, true, fmt.Errorf("跳板机 %q 端口无效", ref)
 			}
 			return user, h, p, true, nil
 		}
 		if strings.HasSuffix(rest, "]") {
-			return user, strings.TrimSuffix(strings.TrimPrefix(rest, "["), "]"), 22, true, nil
+			h := strings.TrimSuffix(strings.TrimPrefix(rest, "["), "]")
+			if err := validateBracketIPv6(h); err != nil {
+				return "", "", 0, true, fmt.Errorf("跳板机 %q 主机无效：%v", ref, err)
+			}
+			return user, h, 22, true, nil
 		}
 		return "", "", 0, true, fmt.Errorf("跳板机 %q IPv6 地址格式无效", ref)
 	}
@@ -204,14 +350,20 @@ func ParseJumpRef(ref string) (user, host string, port int, isAddr bool, err err
 		if splitErr != nil || h == "" {
 			return "", "", 0, true, fmt.Errorf("跳板机 %q 格式无效", ref)
 		}
+		if err := validateHost(h); err != nil {
+			return "", "", 0, true, fmt.Errorf("跳板机 %q 主机无效：%v", ref, err)
+		}
 		p, perr := strconv.Atoi(pStr)
-		if perr != nil || p < 1 || p > 65535 {
+		if perr != nil || p < 1 || p > 65535 || strconv.Itoa(p) != pStr {
 			return "", "", 0, true, fmt.Errorf("跳板机 %q 端口无效", ref)
 		}
 		return user, h, p, true, nil
 	}
 	if strings.Count(rest, ":") > 1 {
 		return "", "", 0, true, fmt.Errorf("跳板机 %q 的 IPv6 地址需要用中括号包裹，如 [::1]:22", ref)
+	}
+	if err := validateHost(rest); err != nil {
+		return "", "", 0, true, fmt.Errorf("跳板机 %q 主机无效：%v", ref, err)
 	}
 	return user, rest, 22, true, nil
 }
@@ -232,6 +384,10 @@ func validateJumpSpec(j *JumpSpec, where string, bad func(string, ...any)) {
 		return
 	}
 	if j.Ref != "" {
+		if strings.ContainsAny(j.Ref, "\r\n\x00") {
+			bad("%s.jump：跳板机地址不能包含换行或控制字符", where)
+			return
+		}
 		hops := SplitJumpRefs(j.Ref)
 		if len(hops) > MaxJumpHops {
 			bad("%s.jump：最多支持 %d 跳跳板机（当前 %d 跳）", where, MaxJumpHops, len(hops))
@@ -245,6 +401,8 @@ func validateJumpSpec(j *JumpSpec, where string, bad func(string, ...any)) {
 	}
 	if strings.TrimSpace(j.Host) == "" {
 		bad("%s.jump：host 不能为空", where)
+	} else if err := validateHost(j.Host); err != nil {
+		bad("%s.jump：%v", where, err)
 	}
 	if j.Port == 0 {
 		j.Port = 22
@@ -254,6 +412,13 @@ func validateJumpSpec(j *JumpSpec, where string, bad func(string, ...any)) {
 	}
 	if j.User == "" {
 		j.User = "root"
+	} else {
+		for _, r := range j.User {
+			if unicode.IsSpace(r) || unicode.IsControl(r) {
+				bad("%s.jump：user 无效", where)
+				break
+			}
+		}
 	}
 	switch j.Auth {
 	case "", "key":
@@ -307,7 +472,7 @@ func validateTargetJumps(f *File, bad func(string, ...any)) {
 					return
 				}
 				next, ok := f.Targets[part]
-				if !ok {
+				if !ok || next == nil {
 					if isAddr {
 						hops++
 						continue

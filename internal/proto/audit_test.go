@@ -68,3 +68,26 @@ func TestServeEligibleSELinux(t *testing.T) {
 		}
 	}
 }
+
+func TestB179AuditKindsIncludesDBMigrationKinds(t *testing.T) {
+	want := map[string]string{
+		"db-migrate":          "数据库迁移",
+		"db-native-migration": "服务器端数据库迁移",
+		"db-tools-install":    "安装迁移工具",
+	}
+	for k, label := range want {
+		if got := AuditKinds[k]; got != label {
+			t.Errorf("AuditKinds[%q] = %q, want %q", k, got, label)
+		}
+		if got := AuditKindText(k); got != label {
+			t.Errorf("AuditKindText(%q) = %q, want %q", k, got, label)
+		}
+	}
+	kind, obj, _, ok := AuditOf("db-tools-install", &Request{DBTools: "mysql"})
+	if !ok || kind != "db-tools-install" || obj != "mysql" {
+		t.Fatalf("AuditOf(db-tools-install) = (%q, %q, %v)", kind, obj, ok)
+	}
+	if _, known := AuditKinds[kind]; !known {
+		t.Fatalf("AuditOf 返回的 %q 未登记到 AuditKinds", kind)
+	}
+}

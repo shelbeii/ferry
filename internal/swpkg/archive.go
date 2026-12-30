@@ -248,6 +248,9 @@ func InspectArchive(ctx context.Context, file, format string, strip int) (Archiv
 	if useStrip < 0 {
 		useStrip = report.RecommendedStrip
 	}
+	if useStrip < 0 {
+		useStrip = 0
+	}
 	report.Strip = useStrip
 
 	archSeen := map[string]bool{}
@@ -294,14 +297,20 @@ func InspectArchive(ctx context.Context, file, format string, strip int) (Archiv
 // ArchiveHasPath 检查压缩包在应用 strip 后是否包含指定相对路径。
 // 对无法列出内容的 tar.xz 环境返回 (true, nil) 以避免误报。
 func ArchiveHasPath(ctx context.Context, file, format string, strip int, relPath string) (bool, error) {
+	if strip < 0 {
+		return false, fmt.Errorf("剥离目录层数不能为负数：%d", strip)
+	}
 	relPath = path.Clean(strings.TrimPrefix(strings.ReplaceAll(relPath, "\\", "/"), "./"))
 	if relPath == "" || relPath == "." {
 		return false, nil
 	}
 	match := func(name string) bool {
 		clean := path.Clean(strings.TrimPrefix(strings.ReplaceAll(name, "\\", "/"), "./"))
+		if clean == "." || clean == "" || strings.HasPrefix(clean, "../") || path.IsAbs(clean) {
+			return false
+		}
 		parts := strings.Split(clean, "/")
-		if len(parts) <= strip {
+		if strip < 0 || len(parts) <= strip {
 			return false
 		}
 		return strings.Join(parts[strip:], "/") == relPath

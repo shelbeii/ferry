@@ -5,6 +5,7 @@ import (
 	"net"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -462,6 +463,48 @@ func checkDockerApp(f *File, a *App, where string, units map[string]string, bad 
 	}
 }
 
+var reComposeEnvKey = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+func isReservedComposeBuiltinEnv(k string) bool {
+	switch k {
+	case "data", "shared", "running", "FERRY_DATA_DIR", "FERRY_RUNNING_DIR", "FERRY_APP_DIR":
+		return true
+	}
+	return strings.HasPrefix(k, "FERRY_")
+}
+
+func checkComposeEnvEntry(k, v string) error {
+	if !reComposeEnvKey.MatchString(k) {
+		return fmt.Errorf("Compose 环境变量名无效：%q", k)
+	}
+	if isReservedComposeBuiltinEnv(k) {
+		return fmt.Errorf("Compose 环境变量 %q 为 Ferry 内置保留变量，不允许覆盖", k)
+	}
+	if strings.ContainsAny(v, "\r\n\x00") {
+		return fmt.Errorf("Compose 环境变量 %q 的值不能包含换行符或空字符", k)
+	}
+	return nil
+}
+
+// CheckComposeEnv 校验 Compose 插值环境变量的键名与值，
+// 规则与 agent 侧 validateComposeEnv 保持一致：合法 POSIX 标识符、禁止覆盖 data/shared/running/FERRY_*、禁止 \r/\n/\x00。
+func CheckComposeEnv(env map[string]string) error {
+	if len(env) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(env))
+	for k := range env {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		if err := checkComposeEnvEntry(k, env[k]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // checkComposeApp 校验并归一化 type: compose 应用。
 func checkComposeApp(f *File, a *App, where string, units map[string]string, bad func(string, ...any)) {
 	c := a.Compose
@@ -524,6 +567,18 @@ func checkComposeApp(f *File, a *App, where string, units map[string]string, bad
 				bad("%s：compose.%s 与 %s 重复指定服务 %q", where, group.name, prev, svc)
 			}
 			roles[svc] = group.name
+		}
+	}
+	if len(s.Env) > 0 {
+		keys := make([]string, 0, len(s.Env))
+		for k := range s.Env {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			if err := checkComposeEnvEntry(k, s.Env[k]); err != nil {
+				bad("%s：%v", where, err)
+			}
 		}
 	}
 	if len(s.EnvFile) > 0 {

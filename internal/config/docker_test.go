@@ -358,3 +358,88 @@ apps:
 		t.Fatalf("compose project = %q", got)
 	}
 }
+
+// R44 (B109): CheckComposeEnv 与 checkComposeApp 前移 Compose service.env 校验，
+// 与 agent 侧 validateComposeEnv 规则保持 100% 一致。
+func TestR44CheckComposeEnvAndComposeConfigValidation(t *testing.T) {
+	// 1. CheckComposeEnv 单元测试
+	if err := CheckComposeEnv(nil); err != nil {
+		t.Fatalf("nil env should pass: %v", err)
+	}
+	if err := CheckComposeEnv(map[string]string{
+		"APP_ENV":   "prod",
+		"_INTERNAL": "value with spaces # not comment $literal",
+		"PORT_1":    "${port}",
+	}); err != nil {
+		t.Fatalf("valid compose env should pass: %v", err)
+	}
+
+	badEnvs := []struct {
+		name string
+		env  map[string]string
+		want string
+	}{
+		{"empty key", map[string]string{"": "v"}, "变量名无效"},
+		{"digit leading key", map[string]string{"1APP": "v"}, "变量名无效"},
+		{"hyphen key", map[string]string{"APP-ENV": "v"}, "变量名无效"},
+		{"space in key", map[string]string{"APP ENV": "v"}, "变量名无效"},
+		{"reserved data", map[string]string{"data": "/tmp"}, "内置保留变量"},
+		{"reserved shared", map[string]string{"shared": "/tmp"}, "内置保留变量"},
+		{"reserved running", map[string]string{"running": "/tmp"}, "内置保留变量"},
+		{"reserved FERRY_FOO", map[string]string{"FERRY_FOO": "1"}, "内置保留变量"},
+		{"reserved FERRY_DATA_DIR", map[string]string{"FERRY_DATA_DIR": "/x"}, "内置保留变量"},
+		{"LF in value", map[string]string{"APP_ENV": "a\nb"}, "换行符或空字符"},
+		{"CR in value", map[string]string{"APP_ENV": "a\rb"}, "换行符或空字符"},
+		{"NUL in value", map[string]string{"APP_ENV": "a\x00b"}, "换行符或空字符"},
+	}
+	for _, tc := range badEnvs {
+		t.Run("unit/"+tc.name, func(t *testing.T) {
+			err := CheckComposeEnv(tc.env)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("CheckComposeEnv(%v) = %v, want substring %q", tc.env, err, tc.want)
+			}
+		})
+	}
+
+	// 2. 配置加载（ferry validate / config_check）前置拦截
+	composeYAML := func(envBlock string) string {
+		return `
+version: 1
+project: shop
+vars:
+  env_tag: prod
+targets:
+  prod:
+    host: 10.0.0.1
+apps:
+  - name: stack
+    type: compose
+    compose:
+      file: [compose.yaml]
+    service:
+      env:
+` + envBlock
+	}
+
+	if _, err := loadDockerYAML(t, composeYAML("        APP_ENV: \"${env_tag}\"\n        _MY_VAR_2: \"hello world\"\n")); err != nil {
+		t.Fatalf("valid compose service.env should load cleanly: %v", err)
+	}
+	for _, tc := range []struct {
+		name  string
+		block string
+		want  string
+	}{
+		{"invalid key", "        BAD-KEY: foo\n", "变量名无效"},
+		{"reserved data", "        data: /override\n", "内置保留变量"},
+		{"reserved running", "        running: /override\n", "内置保留变量"},
+		{"reserved FERRY_FOO", "        FERRY_FOO: bar\n", "内置保留变量"},
+		{"newline value", "        APP_ENV: \"line1\\nline2\"\n", "换行符或空字符"},
+	} {
+		t.Run("load/"+tc.name, func(t *testing.T) {
+			_, err := loadDockerYAML(t, composeYAML(tc.block))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("LoadContent err = %v, want substring %q", err, tc.want)
+			}
+		})
+	}
+}

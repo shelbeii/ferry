@@ -142,11 +142,11 @@ func AddBackup(path string, b SoftwareBackup) error {
 			indent + "  targets: [" + yamlQuote(b.Target) + "]",
 		}
 	}
+	var keyNode, seq *yaml.Node
 	var keyLine int
-	var seq *yaml.Node
 	for i := 0; i+1 < len(top.Content); i += 2 {
 		if top.Content[i].Value == "backups" {
-			keyLine, seq = top.Content[i].Line, top.Content[i+1]
+			keyNode, keyLine, seq = top.Content[i], top.Content[i].Line, top.Content[i+1]
 		}
 	}
 	switch {
@@ -155,6 +155,34 @@ func AddBackup(path string, b SoftwareBackup) error {
 		lines = append(lines, "backups:")
 		lines = append(lines, item("  ")...)
 	case seq.Kind == yaml.ScalarNode && seq.Tag == "!!null":
+		// 显式写了 backups: null / ~ 时先清除原行或下一行的 null 字面量（保留原缩进与行尾注释），再插入列表项。
+		if seq.Line == keyLine {
+			line := lines[keyLine-1]
+			if colon := strings.IndexByte(line, ':'); colon >= 0 {
+				rest := strings.TrimSpace(line[colon+1:])
+				if rest != "" && !strings.HasPrefix(rest, "#") {
+					comment := seq.LineComment
+					if comment == "" && keyNode != nil {
+						comment = keyNode.LineComment
+					}
+					rebuilt := line[:colon+1]
+					if comment != "" {
+						rebuilt += "   " + comment
+					}
+					lines[keyLine-1] = rebuilt
+				}
+			}
+		} else if seq.Line > keyLine && seq.Line <= len(lines) {
+			if seq.LineComment != "" {
+				indentPrefix := ""
+				if seq.Column > 1 {
+					indentPrefix = strings.Repeat(" ", seq.Column-1)
+				}
+				lines[seq.Line-1] = indentPrefix + seq.LineComment
+			} else {
+				lines = append(lines[:seq.Line-1], lines[seq.Line:]...)
+			}
+		}
 		lines = append(lines[:keyLine], append(item("  "), lines[keyLine:]...)...)
 	case seq.Kind != yaml.SequenceNode || seq.Style&yaml.FlowStyle != 0 || len(seq.Content) == 0:
 		return fmt.Errorf("%s 里的 backups 不是块格式书写，无法自动修改：请手工加上 %s", path, b.Name)
@@ -169,9 +197,11 @@ func AddBackup(path string, b SoftwareBackup) error {
 		for end > keyLine && (strings.TrimSpace(lines[end-1]) == "" || strings.HasPrefix(strings.TrimSpace(lines[end-1]), "#")) {
 			end--
 		}
-		indent := strings.Repeat(" ", seq.Content[0].Column-3)
-		if seq.Content[0].Column < 3 {
-			indent = ""
+		indent := ""
+		if seq.Column >= 1 {
+			indent = strings.Repeat(" ", seq.Column-1)
+		} else if seq.Content[0].Column > 3 {
+			indent = strings.Repeat(" ", seq.Content[0].Column-3)
 		}
 		lines = append(lines[:end], append(item(indent), lines[end:]...)...)
 	}

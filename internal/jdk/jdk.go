@@ -162,6 +162,7 @@ func Inspect(p string) (*Meta, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s 不是 tar.gz：%w", filepath.Base(p), err)
 	}
+	defer gz.Close()
 	tr := tar.NewReader(gz)
 	var release map[string]string
 	top, hasJava := "", false
@@ -189,7 +190,13 @@ func Inspect(p string) (*Meta, error) {
 			hasJava = true
 		}
 	}
-	if _, err := io.Copy(h, f); err != nil { // 读完剩余 tar 填充和 gzip 尾部，sha256 才完整
+	if err := drainGzipTrailer(gz); err != nil {
+		return nil, fmt.Errorf("%s 已损坏：%w", filepath.Base(p), err)
+	}
+	if err := gz.Close(); err != nil {
+		return nil, fmt.Errorf("%s 已损坏：%w", filepath.Base(p), err)
+	}
+	if _, err := io.Copy(h, f); err != nil { // 补齐任何底层剩余字节，保证 sha256 完整
 		return nil, fmt.Errorf("读取 %s 失败：%w", filepath.Base(p), err)
 	}
 	if release == nil || !hasJava {
@@ -215,12 +222,29 @@ func Inspect(p string) (*Meta, error) {
 	default:
 		return nil, fmt.Errorf("%s 的架构 %s 不受支持（需要 x86_64 或 aarch64）", filepath.Base(p), release["OS_ARCH"])
 	}
-	fi, _ := os.Stat(p)
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("读取 %s 信息失败：%w", filepath.Base(p), err)
+	}
 	m := &Meta{Java: major, Version: ver, Arch: arch, Vendor: strings.Trim(release["IMPLEMENTOR"], `"`),
 		SHA256: hex.EncodeToString(h.Sum(nil)), Size: fi.Size()}
 	m.ID = "jdk-" + safe(ver) + "-" + arch
 	m.File = m.ID + ".tar.gz"
 	return m, nil
+}
+
+const maxGzipTrailerBytes = 1 << 20
+
+// drainGzipTrailer 排空 tar EOF 后的剩余 gzip 数据流并触发 CRC32/ISIZE 尾部校验，同时限制尾部解压大小防解压炸弹。
+func drainGzipTrailer(r io.Reader) error {
+	_, err := io.CopyN(io.Discard, r, maxGzipTrailerBytes)
+	if err == io.EOF {
+		return nil
+	}
+	if err == nil {
+		return errors.New("归档尾部超出大小限制")
+	}
+	return err
 }
 
 var reUnsafe = regexp.MustCompile(`[^A-Za-z0-9._-]+`)

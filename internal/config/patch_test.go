@@ -238,11 +238,22 @@ func TestPlanEdit(t *testing.T) {
 	src := "version: 1\nproject: shop\ntargets:\n  test: {host: 10.0.0.5, runAs: shop}\n  prod: {host: 10.0.0.9, runAs: shop, production: true}\napps:\n  - name: api\n    type: binary\n    artifact: {path: bin/api}\n"
 	os.WriteFile(p, []byte(src), 0o644)
 
-	plan, err := PlanEdit(p, []Edit{{Op: "set", Path: "apps.api.service.args", Value: val([]string{"--port", "9000"})}})
-	if err != nil || len(plan.Problems) > 0 || plan.Danger != "" || !reflect.DeepEqual(plan.Changed, []string{"apps.api.service.args"}) {
+	plan, err := PlanEdit(p, []Edit{{Op: "set", Path: "apps.api.service.description", Value: val("API service")}})
+	if err != nil || len(plan.Problems) > 0 || plan.Danger != "" || !reflect.DeepEqual(plan.Changed, []string{"apps.api.service.description"}) {
 		t.Fatalf("%+v %v", plan, err)
 	}
 	if err := plan.Write(); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(p); !strings.Contains(string(b), "description: API service") {
+		t.Fatalf("写进去的：%s", b)
+	}
+	// B163：修改 service.args 属于可执行启动参数，必须标记为高危
+	argsPlan, err := PlanEdit(p, []Edit{{Op: "set", Path: "apps.api.service.args", Value: val([]string{"--port", "9000"})}})
+	if err != nil || len(argsPlan.Problems) > 0 || argsPlan.Danger == "" || !reflect.DeepEqual(argsPlan.Changed, []string{"apps.api.service.args"}) {
+		t.Fatalf("service.args 应标记 Danger：%+v %v", argsPlan, err)
+	}
+	if err := argsPlan.Write(); err != nil {
 		t.Fatal(err)
 	}
 	if b, _ := os.ReadFile(p); !strings.Contains(string(b), "args: [--port, \"9000\"]") {

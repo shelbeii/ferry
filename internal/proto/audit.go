@@ -65,6 +65,7 @@ var AuditKinds = map[string]string{
 	"file-save": "保存文件", "file-rename": "改名", "file-remove": "删除文件", "file-upload": "上传文件", "file-mkdir": "新建文件夹",
 	"file-compress": "压缩文件", "file-extract": "解压文件",
 	"db-exec": "执行 SQL", "redis-exec": "执行 Redis 命令",
+	"db-migrate": "数据库迁移", "db-native-migration": "服务器端数据库迁移", "db-tools-install": "安装迁移工具",
 	"software-install": "安装软件", "software-remove": "卸载软件", "software-upgrade": "升级软件", "software-restore": "恢复软件",
 	"software-control": "启停软件", "software-config": "改软件配置",
 	"port": "放行 / 关闭端口", "firewall-on": "打开防火墙", "firewall-off": "关闭防火墙",

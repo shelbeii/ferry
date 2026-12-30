@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -39,6 +40,16 @@ func digest(b []byte) string {
 	}
 	h := sha256.Sum256(b)
 	return hex.EncodeToString(h[:])
+}
+
+// localBaseDigest 将 ferry.yaml 与 local.json 绑定到同一个快照摘要中，
+// 防止确认窗口期内修改 ferry.yaml（如改 project、改 host、切 production/aiChanges）绕过 Base 校验或触发 Write() TOCTOU。
+func localBaseDigest(cfgSrc, localSrc []byte, localExists bool) string {
+	localPart := "absent"
+	if localExists {
+		localPart = digest(localSrc)
+	}
+	return digest(cfgSrc) + ":" + localPart
 }
 
 // Unchanged 改前改后一样。
@@ -111,30 +122,55 @@ func (p *EditPlan) Write() error {
 	if len(p.Problems) > 0 {
 		return errors.New("改后的配置有问题，没有写入：\n" + strings.Join(p.Problems, "\n"))
 	}
-	checkPath := p.File
 	if p.Local {
-		checkPath = p.Config
-	}
-	if fi, err := os.Lstat(checkPath); err == nil && !fi.Mode().IsRegular() {
-		return errors.New("项目配置文件必须是普通文件，拒绝写入符号链接")
-	}
-	cur, err := os.ReadFile(p.File)
-	if err != nil && !(p.Local && errors.Is(err, os.ErrNotExist)) {
-		return err
-	}
-	curBase := digest(cur)
-	if p.Local && errors.Is(err, os.ErrNotExist) {
-		curBase = "absent"
-	}
-	if curBase != p.Base {
-		return fmt.Errorf("%s 在确认期间被改过了，没有写入：请重新读一遍再改", p.File)
-	}
-	if p.Local {
-		f, err := Load(p.Config)
+		if fi, err := os.Lstat(p.Config); err == nil && !fi.Mode().IsRegular() {
+			return errors.New("项目配置文件必须是普通文件，拒绝写入符号链接")
+		}
+		cfgSrc, err := os.ReadFile(p.Config)
 		if err != nil {
 			return err
 		}
+		if fi, err := os.Lstat(p.File); err == nil && !fi.Mode().IsRegular() {
+			return errors.New("本机设置文件必须是普通文件，拒绝写入符号链接")
+		}
+		cur, err := os.ReadFile(p.File)
+		localExists := true
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				localExists = false
+			} else {
+				return err
+			}
+		}
+		curBase := localBaseDigest(cfgSrc, cur, localExists)
+		if curBase != p.Base {
+			expectedCfg, _, _ := strings.Cut(p.Base, ":")
+			if expectedCfg != "" && digest(cfgSrc) != expectedCfg {
+				return fmt.Errorf("%s 在确认期间被改过了，没有写入：请重新读一遍再改", p.Config)
+			}
+			return fmt.Errorf("%s 在确认期间被改过了，没有写入：请重新读一遍再改", p.File)
+		}
+		f, err := LoadContent(cfgSrc, p.Config)
+		if err != nil {
+			return err
+		}
+		if LocalFile(f.Project, f.Path) != p.File {
+			return fmt.Errorf("%s 的项目或路径已变更，没有写入：请重新读一遍再改", p.Config)
+		}
+		if err := CheckLocal(f, p.local); err != nil {
+			return fmt.Errorf("改后的本机设置与当前配置不兼容，没有写入：\n%w", err)
+		}
 		return WriteLocal(f, p.local)
+	}
+	if fi, err := os.Lstat(p.File); err == nil && !fi.Mode().IsRegular() {
+		return errors.New("项目配置文件必须是普通文件，拒绝写入符号链接")
+	}
+	cur, err := os.ReadFile(p.File)
+	if err != nil {
+		return err
+	}
+	if digest(cur) != p.Base {
+		return fmt.Errorf("%s 在确认期间被改过了，没有写入：请重新读一遍再改", p.File)
 	}
 	return writeAtomic(p.File, p.raw)
 }
@@ -149,7 +185,15 @@ func PlanLocalEdit(configPath string, edits []Edit) (*EditPlan, error) {
 	if fi, err := os.Lstat(configPath); err == nil && !fi.Mode().IsRegular() {
 		return nil, errors.New("项目配置文件必须是普通文件，拒绝编辑符号链接")
 	}
-	f, err := Load(configPath)
+	absCfg, err := filepath.Abs(configPath)
+	if err != nil {
+		return nil, err
+	}
+	cfgSrc, err := os.ReadFile(absCfg)
+	if err != nil {
+		return nil, fmt.Errorf("ferry.yaml 有问题，先把它改好再改本机设置：%w", err)
+	}
+	f, err := LoadContent(cfgSrc, absCfg)
 	if err != nil {
 		return nil, fmt.Errorf("ferry.yaml 有问题，先把它改好再改本机设置：%w", err)
 	}
@@ -157,15 +201,22 @@ func PlanLocalEdit(configPath string, edits []Edit) (*EditPlan, error) {
 		return nil, errors.New("这是「新建连接」保存的服务器，没有本机设置")
 	}
 	file := LocalFile(f.Project, f.Path)
+	if fi, err := os.Lstat(file); err == nil && !fi.Mode().IsRegular() {
+		return nil, errors.New("本机设置文件必须是普通文件，拒绝编辑符号链接")
+	}
 	raw, err := os.ReadFile(file)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, err
-	}
-	l, err := ReadLocal(f.Project, f.Path)
+	localExists := true
+	var l Local
 	if err != nil {
-		return nil, err
+		if errors.Is(err, os.ErrNotExist) {
+			localExists = false
+		} else {
+			return nil, err
+		}
+	} else if err := json.Unmarshal(raw, &l); err != nil {
+		return nil, fmt.Errorf("本机设置 %s 有问题：%w", file, err)
 	}
-	before := localJSON(l)
+	before := localJSON(&l)
 	var data any
 	json.Unmarshal([]byte(before), &data)
 	for i, e := range edits {
@@ -220,9 +271,14 @@ func PlanLocalEdit(configPath string, edits []Edit) (*EditPlan, error) {
 			delete(nl.Targets, k)
 		}
 	}
-	p := &EditPlan{Config: f.Path, Local: true, File: file, Base: digest(raw), local: &nl, Old: before, New: localJSON(&nl)}
-	if raw == nil {
-		p.Base = "absent"
+	p := &EditPlan{
+		Config: f.Path,
+		Local:  true,
+		File:   file,
+		Base:   localBaseDigest(cfgSrc, raw, localExists),
+		local:  &nl,
+		Old:    before,
+		New:    localJSON(&nl),
 	}
 	if err := CheckLocal(f, &nl); err != nil {
 		p.Problems = problemLines(err)
@@ -231,11 +287,8 @@ func PlanLocalEdit(configPath string, edits []Edit) (*EditPlan, error) {
 	json.Unmarshal([]byte(p.Old), &od)
 	json.Unmarshal([]byte(p.New), &nd)
 	p.Changed = changedPaths(od, nd)
-	// 生产服务器、不许 AI 改的：按 ferry.yaml 里的设置看
-	var shared any
-	if src, err := os.ReadFile(f.Path); err == nil {
-		shared, _ = decodeGeneric(string(src))
-	}
+	// 生产服务器、不许 AI 改的：按与快照一致的 ferry.yaml 原文看
+	shared, _ := decodeGeneric(string(cfgSrc))
 	p.old = shared
 	return p, p.check()
 }
@@ -376,21 +429,33 @@ func sortedKeys(m map[string]bool) []string {
 
 // 改了要特别提醒用户的字段（规范的路径前缀 → 原因）
 var riskyFields = []struct{ prefix, why string }{
+	{"vars", "项目变量（可能被构建命令、钩子或启动命令引用）"},
+	{"apps.[].vars", "应用变量（可能被构建命令、钩子或启动命令引用）"},
+	{"apps.[].root", "应用的部署根目录"},
 	{"apps.[].build", "构建命令（部署时在这台电脑上执行）"},
 	{"builds", "构建命令（部署时在这台电脑上执行）"},
 	{"apps.[].hooks", "部署时在服务器上执行的命令"},
+	{"apps.[].deps.registry", "依赖安装源地址"},
+	{"apps.[].deps.python", "创建虚拟环境使用的 Python 解释器"},
 	{"apps.[].service.exec", "服务的启动命令"},
 	{"apps.[].service.execStartPre", "服务启动前执行的命令"},
+	{"apps.[].service.env", "服务的运行环境变量"},
 	{"apps.[].service.envFile", "服务的环境变量文件"},
 	{"apps.[].service.secrets", "服务的应用密钥声明"},
 	{"apps.[].service.unitExtra", "systemd 单元文件的原样内容"},
 	{"apps.[].service.java", "服务用的 java"},
+	{"apps.[].service.jvmArgs", "服务的 JVM 启动参数"},
+	{"apps.[].service.args", "服务的启动参数"},
+	{"apps.[].service.workdir", "服务的工作目录"},
 	{"apps.[].service.user", "服务以谁的身份运行"},
 	{"apps.[].static.reload", "切换后在服务器上执行的命令"},
 	{"apps.[].static.server", "nginx 的原样配置"},
 	{"apps.[].static.siteDir", "已有站点的网站目录（部署时会替换目录内容）"},
 	{"apps.[].docker.build", "Docker 构建上下文（部署时在这台电脑上执行 docker build）"},
 	{"apps.[].docker.dockerfile", "Docker 构建文件（部署时在这台电脑上执行 docker build）"},
+	{"apps.[].docker.target", "Docker 多阶段构建目标"},
+	{"apps.[].docker.args", "Docker 构建参数（--build-arg）"},
+	{"apps.[].docker.image", "Docker 容器镜像"},
 	{"apps.[].docker.run", "Docker 容器的附加运行参数"},
 	{"apps.[].docker.entrypoint", "Docker 容器的入口命令"},
 	{"apps.[].docker.ports", "Docker 容器的端口映射"},
@@ -398,10 +463,18 @@ var riskyFields = []struct{ prefix, why string }{
 	{"apps.[].docker.command", "Docker 容器的启动命令"},
 	{"apps.[].docker.user", "Docker 容器的运行用户"},
 	{"apps.[].docker.network", "Docker 容器的网络模式"},
+	{"apps.[].docker.extraHosts", "Docker 容器的域名解析映射"},
 	{"apps.[].compose.file", "Docker Compose 编排文件"},
+	{"apps.[].compose.project", "Docker Compose 项目名"},
+	{"apps.[].compose.profiles", "Docker Compose 启用的服务分组"},
 	{"backups.[].command", "以 root 执行的备份命令"},
 	{"backups.[].restore", "以 root 执行的恢复命令"},
 	{"backups.[].envFile", "备份任务的环境变量文件"},
+	{"backups.[].mysql.bin", "备份任务调用的数据库程序路径"},
+	{"backups.[].postgres.bin", "备份任务调用的数据库程序路径"},
+	{"backups.[].redis.bin", "备份任务调用的数据库程序路径"},
+	{"backups.[].mongodb.bin", "备份任务调用的数据库程序路径"},
+	{"backups.[].sqlite.bin", "备份任务调用的数据库程序路径"},
 	{"rollout.drain.before", "摘流命令（滚动发布切换前执行）"},
 	{"rollout.drain.after", "挂流命令（滚动发布完成后执行）"},
 	{"rollout.drain.host", "执行摘流/挂流命令的目标主机"},
@@ -419,6 +492,8 @@ var riskyFields = []struct{ prefix, why string }{
 	{"targets.*.root", "部署根目录"},
 	{"targets.*.ferryDir", "Ferry 组件目录"},
 	{"targets.*.runAs", "服务默认的运行用户"},
+	{"targets.*.vars", "目标服务器变量（可能被构建命令、钩子或启动命令引用）"},
+	{"targets.*.appRuntimes", "目标服务器的应用运行环境覆盖"},
 }
 
 // 只能由用户在 Ferry 里改的（AI 改了就能绕过限制）
@@ -451,12 +526,17 @@ func (p *EditPlan) check() error {
 		}
 		why := ""
 		if p.Local {
-			if len(segs) >= 3 {
+			switch {
+			case len(segs) >= 1 && segs[0] == "vars":
+				why = "这台电脑的项目变量（可能被构建命令或部署配置引用）"
+			case len(segs) >= 3 && segs[0] == "targets":
 				switch segs[2] {
 				case "auth", "identityFile":
 					why = "这台电脑登录服务器的方式"
 				case "proxy", "jump":
 					why = "这台电脑连接服务器的跳板机或代理"
+				case "vars":
+					why = "目标服务器的本机变量（可能被构建命令、钩子或启动命令引用）"
 				}
 			}
 		} else {

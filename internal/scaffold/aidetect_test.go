@@ -247,3 +247,89 @@ func TestMergeAIAppsPreservesFixes(t *testing.T) {
 		t.Fatalf("AI 的修正不应被 sameRule 覆盖：%+v", got)
 	}
 }
+
+func TestB185ReadFileNonUTF8LargeFileNoInfiniteLoop(t *testing.T) {
+	dir := t.TempDir()
+	// 构造 > 30 KiB 的非 UTF-8（GBK 中文）文本文件，在偏移 100 与 24 KiB 附近均含非 UTF-8 字节
+	data := make([]byte, 32<<10)
+	for i := range data {
+		data[i] = 'a'
+	}
+	// GBK "中文" = 0xD6 0xD0 0xCE 0xC4（非合法 UTF-8）
+	copy(data[100:], []byte{0xD6, 0xD0, 0xCE, 0xC4})
+	copy(data[aiReadMax-2:], []byte{0xD6, 0xD0, 0xCE, 0xC4})
+	if err := os.WriteFile(filepath.Join(dir, "legacy-gbk.xml"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	fs := &aiFS{root: dir}
+	var offset int64
+	reads := 0
+	for {
+		reads++
+		if reads > 5 {
+			t.Fatalf("读取 >24KiB 非 UTF-8 文件陷入死循环（reads=%d offset=%d）", reads, offset)
+		}
+		out, err := fs.readFile("legacy-gbk.xml", offset)
+		if err != nil {
+			t.Fatalf("第 %d 次 readFile(offset=%d) 失败：%v", reads, offset, err)
+		}
+		const marker = "要接着读用 offset: "
+		idx := strings.Index(out, marker)
+		if idx < 0 {
+			break
+		}
+		rest := out[idx+len(marker):]
+		var next int64
+		for i := 0; i < len(rest) && rest[i] >= '0' && rest[i] <= '9'; i++ {
+			next = next*10 + int64(rest[i]-'0')
+		}
+		if next <= offset {
+			t.Fatalf("第 %d 次续读没有向前推进：offset=%d next=%d", reads, offset, next)
+		}
+		offset = next
+	}
+	if reads != 2 {
+		t.Fatalf("32 KiB 文件应在 2 次读取内读完，实际 %d 次", reads)
+	}
+	if fs.read != len(data) {
+		t.Fatalf("读取预算应正确扣减：got=%d want=%d", fs.read, len(data))
+	}
+
+	// 极端情况：预算仅剩 1 字节且首字节为 0xE4，也不得裁剪到 0 字节导致死循环
+	fsTiny := &aiFS{root: dir, read: aiReadTotal - 1}
+	if err := os.WriteFile(filepath.Join(dir, "tiny.txt"), []byte{0xE4, 0xB8, 0xAD, 'x'}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err := fsTiny.readFile("tiny.txt", 0)
+	if err != nil || !strings.Contains(out, "offset: 1") || fsTiny.read != aiReadTotal {
+		t.Fatalf("预算剩 1 字节时不得回退至 0 字节：out=%q read=%d err=%v", out, fsTiny.read, err)
+	}
+}
+
+func TestB185ReadFilePreservesUTF8BoundarySplit(t *testing.T) {
+	dir := t.TempDir()
+	// 构造恰好让 3 字节 UTF-8 汉字 '中'（E4 B8 AD）跨过 aiReadMax 边界的文件
+	var b strings.Builder
+	b.WriteString(strings.Repeat("a", aiReadMax-1))
+	b.WriteString("中文尾部")
+	if err := os.WriteFile(filepath.Join(dir, "utf8.txt"), []byte(b.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	fs := &aiFS{root: dir}
+	part1, err := fs.readFile("utf8.txt", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(part1, "offset: 24575") {
+		t.Fatalf("跨边界的 UTF-8 字符应回退 1 字节到 24575：%q", part1[max(0, len(part1)-100):])
+	}
+	part2, err := fs.readFile("utf8.txt", aiReadMax-1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if part2 != "中文尾部" {
+		t.Fatalf("续读应从完整汉字开始：got=%q", part2)
+	}
+}

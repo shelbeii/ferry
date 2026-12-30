@@ -332,6 +332,7 @@ type NeedError struct {
 	Env      string // 可以用这个环境变量传入
 	Rejected bool   // 提供了，但被拒绝（密码错误）
 	Prompt   string // 给用户看的说明
+	Config   string // 可选：来源配置文件路径，跨项目场景用于精确路由 SecretDialog
 }
 
 func (e *NeedError) Error() string {
@@ -359,5 +360,9 @@ func (e *NeedError) JSONDetail() map[string]any {
 	if e.Rejected {
 		kind = e.Kind + "-rejected"
 	}
-	return map[string]any{"kind": kind, "target": e.Target, "key": e.Key, "env": e.Env, "account": e.Account, "prompt": e.Prompt}
+	d := map[string]any{"kind": kind, "target": e.Target, "key": e.Key, "env": e.Env, "account": e.Account, "prompt": e.Prompt}
+	if e.Config != "" {
+		d["config"] = e.Config
+	}
+	return d
 }

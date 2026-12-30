@@ -392,6 +392,9 @@ func (f *aiFS) readFile(rel string, offset int64) (string, error) {
 		return "", err
 	}
 	defer fh.Close()
+	if offset < 0 {
+		offset = 0
+	}
 	if offset > 0 {
 		if _, err := fh.Seek(offset, io.SeekStart); err != nil {
 			return "", err
@@ -406,9 +409,9 @@ func (f *aiFS) readFile(rel string, offset int64) (string, error) {
 	if strings.ContainsRune(string(buf[:min(len(buf), 8<<10)]), 0) {
 		return "", errors.New("这是二进制文件，不能读")
 	}
-	// 截断处不要切开一个字
-	for len(buf) > 0 && !utf8.Valid(buf) && int64(got) == int64(n) {
-		buf = buf[:len(buf)-1]
+	// 截断处不要切开一个多字节 UTF-8 字符（仅检查并最多回退末尾 1～3 字节，避免非 UTF-8 文件回退至 0 字节死循环）。
+	if got == n && offset+int64(got) < fi.Size() {
+		buf = trimTrailingIncompleteUTF8(buf)
 	}
 	used = len(buf)
 	end := offset + int64(len(buf))
@@ -417,6 +420,35 @@ func (f *aiFS) readFile(rel string, offset int64) (string, error) {
 		text += fmt.Sprintf("\n……（文件共 %d 字节，这次读到第 %d 字节；要接着读用 offset: %d）", fi.Size(), end, end)
 	}
 	return text, nil
+}
+
+// trimTrailingIncompleteUTF8 仅当缓冲区尾部恰好切开了一个合法多字节 UTF-8 字符时回退 1～3 字节；
+// 不会因文件前部存在 GBK/GB18030 等非 UTF-8 字节而扫描整段缓冲区或裁剪到 0 字节。
+func trimTrailingIncompleteUTF8(buf []byte) []byte {
+	maxLook := min(len(buf), 3)
+	for back := 1; back <= maxLook; back++ {
+		start := len(buf) - back
+		b := buf[start]
+		if b&0xC0 == 0x80 {
+			continue
+		}
+		var want int
+		switch {
+		case b >= 0xC2 && b <= 0xDF:
+			want = 2
+		case b >= 0xE0 && b <= 0xEF:
+			want = 3
+		case b >= 0xF0 && b <= 0xF4:
+			want = 4
+		default:
+			return buf
+		}
+		if back < want && !utf8.FullRune(buf[start:]) && start > 0 {
+			return buf[:start]
+		}
+		return buf
+	}
+	return buf
 }
 
 func (f *aiFS) findTool() ai.Tool {
